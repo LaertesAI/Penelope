@@ -27,7 +27,7 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
-penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all [--runs PATH]
+penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store
@@ -632,7 +632,7 @@ fn main() {
                 }
             }
             let (Some(file), Some(setup)) = (file, setup) else {
-                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all [--runs PATH]");
+                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all [--runs PATH]");
                 std::process::exit(2);
             };
             // The project around .penelope keeps its runs in docs/RUNS.md even when the command is called from a subfolder.
@@ -1400,7 +1400,7 @@ mod tests {
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {
-        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all"), "{}", HELP);
+        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all"), "{}", HELP);
         assert!(HELP.contains("penelope replay ID --model MODEL"), "{}", HELP);
         assert!(HELP.contains("penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] [--sequential]"), "{}", HELP);
         assert!(HELP.contains("a shadow profile runs beside the first"), "{}", HELP);

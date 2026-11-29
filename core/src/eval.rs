@@ -7,6 +7,8 @@
 //! - `large`: the main model alone, through the normal chat path.
 //! - `large-subagents`: the main model through `agents::run`, with one worker and one judge.
 //! - `cluster`: `clusters::orchestrate` with the small profile `eval-small` (worker and validator on the weak model).
+//! - `cluster-cascade`: the same cluster as profile `eval-small-cascade`. Its validator runs, and a final FAIL or a
+//!   worker error reruns the failing part once on the main model with the validator's feedback.
 //!
 //! Every setup records passed checks, tokens in and out, euro from `cost.rs`, and wall time. `penelope eval` prints the
 //! table and appends it to `docs/RUNS.md`. `penelope replay ID --model MODEL` runs the stored prompts again through a
@@ -22,10 +24,23 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The setups the runner knows.
-pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster"];
+pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade"];
+
+/// The setups `--setup all` runs. The cascade is not part of it, so `all` keeps its cost and its three comparable arms;
+/// name `cluster-cascade` to measure it.
+pub const ALL_SETUPS: &[&str] = &["large", "large-subagents", "cluster"];
 
 /// The profile the cluster setup writes. It is small on purpose: one worker, one validator, the weak model.
 const CLUSTER_PROFILE: &str = "eval-small";
+
+/// The profile of the cascade setup: `eval-small` without the one-model shortcut, so the validator gives a verdict,
+/// plus `escalate_model: "main"`.
+const CASCADE_PROFILE: &str = "eval-small-cascade";
+
+/// True for the two setups that run a cluster on the weak model.
+fn is_cluster_setup(setup: &str) -> bool {
+    setup == "cluster" || setup == "cluster-cascade"
+}
 
 /// Tools replay may call. Everything else is refused before it reaches a handler, so replay cannot run a command or
 /// change a file. `run_detail` is left out because it reads logs of earlier commands, not the project.
@@ -86,6 +101,8 @@ pub struct TaskResult {
     pub check_output: String,
     pub answer: String,
     pub error: String,
+    /// True when a cluster of this task ran its failing parts again on the escalation model (cascade setup).
+    pub escalated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +122,14 @@ impl SetupResult {
     }
     pub fn eur(&self) -> f64 {
         self.tasks.iter().map(|t| t.eur).sum()
+    }
+    /// The tasks whose cluster escalated.
+    pub fn escalated(&self) -> usize {
+        self.tasks.iter().filter(|t| t.escalated).count()
+    }
+    /// `N of M` for the cascade setup, `-` for a setup that cannot escalate.
+    pub fn escalated_text(&self) -> String {
+        if self.setup == "cluster-cascade" { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
     }
     pub fn wall_ms(&self) -> u128 {
         self.tasks.iter().map(|t| t.wall_ms).sum()
@@ -427,7 +452,7 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     run.cfg["auto_skills"] = json!(false);
     // Every search belongs to the model under test; no hidden scout on the weak model.
     run.cfg["delegate"] = json!("off");
-    if setup == "cluster" {
+    if is_cluster_setup(setup) {
         // The small model gets a low thinking budget. The baseline spent 94.8 % of its output on text that was not
         // stored; this is the lever.
         if run.cfg["weak"].is_object() {
@@ -450,17 +475,19 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
 
 fn setup_model(ctx: &Ctx, setup: &str) -> String {
     let model = match setup {
-        "cluster" => &ctx.cfg["weak"],
+        "cluster" | "cluster-cascade" => &ctx.cfg["weak"],
         _ => &ctx.cfg["main"],
     };
     model["model"].as_str().unwrap_or("?").to_string()
 }
 
-fn ensure_cluster_profile(ctx: &Ctx) -> Result<(), String> {
-    let dir = ctx.root.join("clusters").join("profiles");
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
-    let profile = json!({
-        "name": CLUSTER_PROFILE,
+/// The profile of the cluster setup. With `cascade` it is `eval-small-cascade`: the same parts and limits, but
+/// `single_model` is off, because that shortcut skips the validator and a cascade needs its verdict, and
+/// `escalate_model` is `main`.
+fn eval_profile(cascade: bool) -> (&'static str, Value) {
+    let name = if cascade { CASCADE_PROFILE } else { CLUSTER_PROFILE };
+    let mut profile = json!({
+        "name": "eval-small",
         "workers": [{"name": "coder", "role": "worker", "slot": "small",
                      "model": "weak",
                      "task": "Do the task in the project. Read the project first, change only what the task needs, and report the evidence."}],
@@ -469,7 +496,19 @@ fn ensure_cluster_profile(ctx: &Ctx) -> Result<(), String> {
                       "task": "Check the coder's evidence against the task. Answer PASS or FAIL with one reason."},
         "max_models": 2, "max_depth": 1, "max_steps": 8, "retries": 0, "single_model": true, "worktree": false
     });
-    fs::write(dir.join(format!("{}.json", CLUSTER_PROFILE)), serde_json::to_string_pretty(&profile).unwrap())
+    profile["name"] = json!(name);
+    if cascade {
+        profile["single_model"] = json!(false);
+        profile["escalate_model"] = json!("main");
+    }
+    (name, profile)
+}
+
+fn ensure_cluster_profile(ctx: &Ctx, cascade: bool) -> Result<(), String> {
+    let dir = ctx.root.join("clusters").join("profiles");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    let (name, profile) = eval_profile(cascade);
+    fs::write(dir.join(format!("{}.json", name)), serde_json::to_string_pretty(&profile).unwrap())
         .map_err(|e| format!("cannot write the eval cluster profile: {}", e))
 }
 
@@ -491,6 +530,9 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
         "cluster" => {
             crate::clusters::orchestrate(ctx, &prompt, Some(CLUSTER_PROFILE), false)
         }
+        "cluster-cascade" => {
+            crate::clusters::orchestrate(ctx, &prompt, Some(CASCADE_PROFILE), false)
+        }
         other => Err(format!("unknown setup {} (use {})", other, SETUPS.join(", "))),
     }
 }
@@ -511,8 +553,8 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
     if !SETUPS.contains(&setup) {
         return Err(format!("unknown setup {} (use {} or all)", setup, SETUPS.join(", ")));
     }
-    if setup == "cluster" {
-        ensure_cluster_profile(ctx)?;
+    if is_cluster_setup(setup) {
+        ensure_cluster_profile(ctx, setup == "cluster-cascade")?;
     }
     // The cluster arm runs the eval-small profile: one weak worker at low effort (K9). A routing rule by the number of
     // parts (K7) needs the part count of a plan; a fixed one-worker profile would send every task to the large model.
@@ -525,6 +567,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
     for task in tasks {
         let start = Instant::now();
         let (usage_before, eur_before) = (usage_totals(&run_ctx), crate::cost::total_eur(&run_ctx));
+        let clusters_before: std::collections::HashSet<String> = crate::clusters::list(&run_ctx).into_iter().map(|c| c.id).collect();
         let workspace = match prepare_workspace(&run_ctx, &run_id, task) {
             Ok(w) => w,
             Err(e) => {
@@ -554,6 +597,8 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             check_output: check.output,
             answer: String::new(),
             error: String::new(),
+            // The cluster file says whether the cascade ran. Only clusters this task created count.
+            escalated: crate::clusters::list(&run_ctx).iter().any(|c| c.escalated && !clusters_before.contains(&c.id)),
         };
         match answer {
             Ok(text) => result.answer = text.chars().take(4000).collect(),
@@ -568,7 +613,8 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             "wall_ms": result.wall_ms as u64,
             "check_output": result.check_output,
             "answer": result.answer,
-            "error": result.error
+            "error": result.error,
+            "escalated": result.escalated
         }));
         out.tasks.push(result);
     }
@@ -607,18 +653,19 @@ pub fn load_run(ctx: &Ctx, id: &str) -> Result<Value, String> {
 }
 
 fn table(results: &[SetupResult]) -> String {
-    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall");
+    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8} {:>10}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall", "escalated");
     for r in results {
         let (tin, tout) = r.tokens();
-        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s\n",
-                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0));
+        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10}\n",
+                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text()));
     }
     out.push('\n');
     for r in results {
         for t in &r.tasks {
             let state = if t.passed { "pass" } else { "FAIL" };
-            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s\n",
-                                  r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0));
+            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s · escalated {}\n",
+                                  r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0,
+                                  if t.escalated { "yes" } else { "no" }));
             if !t.error.is_empty() {
                 out.push_str(&format!("    error: {}\n", t.error.chars().take(240).collect::<String>()));
             }
@@ -645,14 +692,18 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
     };
     let setups: Vec<&str> = results.iter().map(|r| r.setup.as_str()).collect();
     text.push_str(&format!("\n## Eval run {} · {}\n\n", crate::sessions::stamp(now()), setups.join(", ")));
-    text.push_str(&format!("`penelope eval {} --setup {}`\n\n", tasks_path, if setups.len() == SETUPS.len() { "all".to_string() } else { setups.join(",") }));
+    text.push_str(&format!("`penelope eval {} --setup {}`\n\n", tasks_path, if setups == ALL_SETUPS { "all".to_string() } else { setups.join(",") }));
     text.push_str(&format!("Tasks: `{}`. Models: {}.\n\n", tasks_path,
                            results.iter().map(|r| format!("{} = {}", r.setup, r.model)).collect::<Vec<_>>().join(", ")));
-    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | run id |\n|---|---|---|---|---|---|---|---|\n");
+    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | run id |\n|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let (tin, tout) = r.tokens();
-        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | `{}` |\n",
-                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.run_id));
+        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | `{}` |\n",
+                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(), r.run_id));
+    }
+    for r in results.iter().filter(|r| r.setup == "cluster-cascade") {
+        text.push_str(&format!("\nCascade: escalated {} of {} tasks ({}); the other tasks stayed at the small-model price.\n",
+                               r.escalated(), r.tasks.len(), r.setup));
     }
     text.push_str("\nPassed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`\n");
     text.push_str("during the task; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
@@ -668,7 +719,7 @@ pub fn eval(ctx: &Ctx, tasks_path: &str, setup: &str, runs_path: Option<&Path>) 
     // when eval returns, also on an error. The root must be a scratch root; the sandbox keeps the machine read-only.
     let _config = widen_eval_config(ctx)?;
     let tasks = parse_tasks(Path::new(tasks_path))?;
-    let list: Vec<&str> = if setup == "all" { SETUPS.to_vec() } else { vec![setup] };
+    let list: Vec<&str> = if setup == "all" { ALL_SETUPS.to_vec() } else { vec![setup] };
     for name in &list {
         if !SETUPS.contains(name) {
             return Err(format!("unknown setup {} (use {} or all)", name, SETUPS.join(", ")));
@@ -1048,6 +1099,85 @@ mod tests {
                 seen.iter().map(|s| s.body["model"].clone()).collect::<Vec<_>>());
         assert!(seen.iter().any(|s| s.body["messages"][0]["content"].as_str().unwrap_or("").contains("part of the Penelope cluster")),
                 "the cluster arm must start the cluster");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_cascade_setup_keeps_the_validator_and_escalates_to_the_main_model() {
+        let (mut ctx, d) = ctx("cluster-cascade");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        // The small worker answers, the validator says FAIL, the main model redoes the part, the validator passes.
+        let (address, seen) = crate::llm::fake::serve(vec![
+            reply("a first try", 30, 3),
+            reply("FAIL: coder named no file", 10, 1),
+            reply("a second try with the file", 30, 3),
+            tool_call("read", json!({"path": "README.md"}), 10, 1),
+            reply("PASS: README.md was read", 10, 1),
+        ]);
+        endpoint(&mut ctx, &address, "main");
+        endpoint(&mut ctx, &address, "weak");
+        ctx.cfg["main"]["model"] = json!("main-model");
+        ctx.cfg["weak"]["model"] = json!("weak-model");
+        let parsed = parse_tasks(&file).unwrap();
+        let result = run_setup(&ctx, file.to_str().unwrap(), "cluster-cascade", &parsed).unwrap();
+        assert_eq!(result.model, "weak-model", "the table names the model that works first");
+        assert_eq!(result.passed(), 1);
+        let profile: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("clusters/profiles").join(format!("{}.json", CASCADE_PROFILE))).unwrap()).unwrap();
+        assert_eq!(profile["single_model"], false, "single_model would skip the validator, and the cascade needs its verdict");
+        assert_eq!(profile["escalate_model"], "main");
+        assert_eq!(profile["name"], CASCADE_PROFILE);
+        assert_eq!(profile["retries"], 0);
+        let plain = eval_profile(false).1;
+        assert_eq!(plain["single_model"], true, "the plain cluster setup stays as measured");
+        assert!(plain.get("escalate_model").is_none());
+        let models: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body["model"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(models, vec!["weak-model", "weak-model", "main-model", "weak-model", "weak-model"], "{:?}", models);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_eval_reports_escalation_per_task_in_the_table_and_in_runs_md() {
+        let (mut ctx, d) = ctx("cascade-report");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let (address, _seen) = crate::llm::fake::serve(vec![
+            reply("a first try", 30, 3),
+            reply("FAIL: coder named no file", 10, 1),
+            reply("a second try with the file", 30, 3),
+            tool_call("read", json!({"path": "README.md"}), 10, 1),
+            reply("PASS: README.md was read", 10, 1),
+        ]);
+        endpoint(&mut ctx, &address, "main");
+        endpoint(&mut ctx, &address, "weak");
+        ctx.cfg["main"]["model"] = json!("main-model");
+        ctx.cfg["weak"]["model"] = json!("weak-model");
+        let parsed = parse_tasks(&file).unwrap();
+        let result = run_setup(&ctx, file.to_str().unwrap(), "cluster-cascade", &parsed).unwrap();
+        assert!(result.tasks[0].escalated, "the cluster file says it escalated");
+        assert_eq!((result.escalated(), result.escalated_text()), (1, "1 of 1".to_string()));
+        let text = table(std::slice::from_ref(&result));
+        assert!(text.lines().next().unwrap().contains("escalated"), "{}", text);
+        assert!(text.contains("1 of 1") && text.contains("· escalated yes"), "{}", text);
+        let runs = d.join("RUNS.md");
+        append_runs_doc(&runs, file.to_str().unwrap(), std::slice::from_ref(&result)).unwrap();
+        let doc = fs::read_to_string(&runs).unwrap();
+        assert!(doc.contains("| escalated |") && doc.contains("escalated 1 of 1 tasks"), "{}", doc);
+        let run: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("eval/runs").join(format!("{}.json", result.run_id))).unwrap()).unwrap();
+        assert_eq!(run["results"][0]["escalated"], true);
+        let plain = SetupResult { setup: "cluster".into(), tasks: vec![TaskResult::default()], ..Default::default() };
+        assert_eq!(plain.escalated_text(), "-");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn all_keeps_its_three_setups_and_the_cascade_is_named_by_hand() {
+        assert_eq!(ALL_SETUPS, &["large", "large-subagents", "cluster"]);
+        assert!(SETUPS.contains(&"cluster-cascade") && !ALL_SETUPS.contains(&"cluster-cascade"));
+        assert!(is_cluster_setup("cluster-cascade") && is_cluster_setup("cluster") && !is_cluster_setup("large"));
+        let (ctx, d) = ctx("cascade-effort");
+        let run = eval_context(&ctx, "cluster-cascade");
+        assert_eq!(run.cfg["weak"]["effort"].as_str(), Some("low"));
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -58,7 +58,9 @@ The tool count comes from `spec::TOOLS`, the provider count from `core/src/provi
   `agent`. A store of memory is shared by every session, and `penelope brain` writes an Obsidian vault of it.
 - Clusters are the larger architecture: an orchestrator builds groups from parts, starts them in parallel, orders
   them with `after`, and gives every cluster one memory file. A part can be a Laertes family, an OpenCode model or the
-  Claude command. The validator can send a result back before the cluster closes.
+  Claude command. The validator can send a result back before the cluster closes. A profile with `escalate_model` is a
+  cascade: the small model works first, and only a final FAIL reruns the failing parts once on the stronger model
+  ([`docs/CLUSTERS.md`](docs/CLUSTERS.md#cascade)).
 
 ## Build
 
@@ -328,6 +330,7 @@ penelope research "How does tokio select work?" --depth standard --pages 4
 penelope scout "Where does this project parse its settings?"
 penelope run --ask "which test fails?" cargo test
 penelope eval tasks.jsonl --setup all   # large, large with subagents, cluster; writes docs/RUNS.md
+penelope eval tasks.jsonl --setup cluster-cascade   # small cluster, failing parts rerun once on the main model
 penelope replay <run-id> --model MODEL  # re-run stored eval prompts read-only
 penelope undo                     # take back the last change of write or edit
 penelope jobs                     # background jobs of this folder

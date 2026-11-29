@@ -27,6 +27,8 @@ fixed role chain.
 - A part may set `quorum: 2`. It runs on its model and on the profile's `second_model` (default `weak`); if the two
   answers agree the part is done, otherwise the profile's `decider_model` (default `main`) is called once. The cluster
   state carries `quorum.agreed` and `quorum.escalated`; the report stream gets a `QUORUM` line.
+- A profile may set `escalate_model` (a cascade, see [Cascade](#cascade)): after the validator's final FAIL, or a worker
+  error, the failing parts run once more on that model with the feedback, then the validator answers again.
 - A profile may set `shadow_of: MAIN`, or `penelope cluster run --shadow PROFILE` names a shadow. The shadow runs on
   the same task in its own worktree after the main clusters; its files are never merged. The match rate of outputs and
   checks is written into the main cluster state, the report stream and `.penelope/clusters/shadow.json`.
@@ -84,6 +86,7 @@ Parts of one project do not hand each other only a summary. Every part prompt ca
 | `second_model` | `weak` | model setting of the second quorum answer |
 | `decider_model` | `main` | model setting that decides a disagreement once |
 | `shadow_of` | `coding` | this profile runs beside `coding` on the same task; its files are never merged |
+| `escalate_model` | `main` | cascade model: after the validator's final FAIL, or a worker error, the failing parts run once more on it. Empty (default) is off |
 
 A profile is a file under `.penelope/clusters/NAME.json`, so the user can keep and reuse profiles.
 
@@ -100,6 +103,52 @@ tree. After the main run the two are compared: worker outputs in order, the fina
 The result is written to the main cluster JSON (`match_rate`), `status`, `reports.jsonl`, `<main>/shadow.txt` and the
 project file `.penelope/clusters/shadow.json` (last 100 runs). A profile-declared shadow runs after the main clusters
 of the same orchestration, not at the same instant.
+
+### Cascade
+
+A cascade lets a small model work first and calls a stronger model only for the parts that failed.
+`escalate_model` takes `main`, `weak`, a role name or a full model object. The default, an empty string, is off. A bad
+name or an object without `model` is refused when the profile is parsed. The key is a JSON profile field; a `.cluster`
+file cannot carry a model.
+
+What triggers it, once per cluster run:
+
+1. The validator says FAIL after the last retry (`retries` rounds used). A PASS never escalates. A validator that gave no
+   verdict (its model failed or ran no check) is not a FAIL and does not escalate.
+2. A worker part errors out (a model call failed, a dependency did not finish). A kill by the person, a zombie stop and
+   a budget stop never escalate.
+
+What happens:
+
+- The parts the feedback names run again on `escalate_model`, each with the validator's feedback in its task. A
+  feedback that names no worker part escalates every worker part. A part that errored runs again with its error text.
+  Parts that already hold a good result keep it and do not run again, except a part that needs a rerun part (directly
+  or through others): it holds a result built on the old one and runs again on its own model. The feedback is the
+  validator's whole answer (2,000 characters at most), wrapped in a block marked as data, not instructions. With a
+  worktree the task says the first attempt's edits are already in the files, so an append is not applied twice.
+- A part that already runs on the escalation model is not run a second time on it; if no part qualifies, nothing is
+  escalated and the first result stands.
+- The part runs without a quorum, and the validator answers once more on its own model.
+- The second verdict is final. There is no third round.
+- `budget_eur` and `max_steps` apply as in every round. A budget used up before the second round skips it; the call
+  that crosses the budget during it is the last call.
+- `single_model: true` skips the validator for a one-worker profile without retries. A cascade needs the verdict, so
+  `escalate_model` turns that shortcut off.
+
+Where it shows: the cluster JSON holds `escalation: {"escalated": true, "parts": [...], "model": "..."}`;
+`penelope cluster status ID` prints `Escalated: yes · parts ... · model ...`; the closing report line carries
+`F:end escalated N`, and the run summary ends with `escalated PARTS to MODEL`. `reports.jsonl` gets an `ESCALATE` line.
+`scores.json` counts each round once, for the parts that ran in it: the first FAIL (or a worker error) against the small
+model and the second verdict against the escalated model, so `penelope cluster advise` sees both. `penelope eval` adds
+an `escalated` column and `escalated N of M tasks` to its output and to `docs/RUNS.md`.
+
+Cost model: a task that passes costs the small price. A task that fails costs the small price plus one attempt of the
+large model on the failing parts and one more validator call. With a small-model pass rate `p`, the cost per task is
+`small + (1 - p) * (large attempt + one validator call)`. The cascade is cheaper than the large model alone while
+`(1 - p)` times the large attempt stays below the saving on the passing tasks. The measured context: on 150 easy tasks
+Sonnet alone solved 150 for 1.58 EUR and a Haiku cluster 149 for 1.37 EUR. The eval setup `cluster-cascade` (profile
+`eval-small-cascade`: `eval-small` with the validator on and `escalate_model: "main"`) measures the harder case; no
+real run of it is recorded yet.
 
 ### Routing by the score table
 
