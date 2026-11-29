@@ -23,6 +23,8 @@ pub struct RunCard {
     pub state: String,
     /// True when the card came from the poll of the background runs, false when the turn made it.
     pub background: bool,
+    /// The background runs this turn card started (cluster ids, workflow name); see `Event::Run`.
+    pub targets: Vec<String>,
 }
 
 /// How often the background runs are read while one of them runs.
@@ -71,6 +73,7 @@ pub fn cards_from(v: &Value) -> Vec<RunCard> {
         eur: r["eur"].as_f64().unwrap_or(0.0),
         state: r["state"].as_str().unwrap_or("running").to_string(),
         background: true,
+        targets: Vec::new(),
     }).filter(|c| !c.id.is_empty()).collect()).unwrap_or_default()
 }
 
@@ -156,7 +159,10 @@ impl App {
             if !known {
                 // The tool call of this turn that started the run left a finished card of the same kind. The
                 // background card replaces it.
-                let at = self.items[started_turn..].iter().rposition(|i| matches!(i, Item::Run(c) if !c.background && c.kind == card.kind && c.state == "done"));
+                // The card names its runs in `targets`; a card without targets falls back to the same kind.
+                let named = |c: &RunCard| c.targets.iter().any(|t| *t == card.id || (card.kind == "workflow" && *t == card.title));
+                let at = self.items[started_turn..].iter().rposition(|i| matches!(i, Item::Run(c) if !c.background && c.state == "done" && named(c)))
+                    .or_else(|| self.items[started_turn..].iter().rposition(|i| matches!(i, Item::Run(c) if !c.background && c.targets.is_empty() && c.kind == card.kind && c.state == "done")));
                 if let Some(at) = at {
                     self.items.remove(started_turn + at);
                 }

@@ -46,7 +46,23 @@ pub enum Event {
     /// at the start and the first line of the result at the end; `done` and `total` count the calls of the card
     /// (0 of 1, then 1 of 1); `eur` is the cost since the start. A cluster or workflow goes on in the background after
     /// its tool call returned: `api::run_cards` has its progress.
-    Run { id: String, kind: String, title: String, phase: String, done: u32, total: u32, eur: f64, state: String },
+    /// `targets` joins the card with `api::run_cards`: the cluster ids a `cluster_start` or `cluster_spawn` started,
+    /// or the workflow name of a `workflow_run` (the `title` of its background card). Empty for scouts and agents.
+    Run { id: String, kind: String, title: String, phase: String, done: u32, total: u32, eur: f64, state: String,
+          #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String> },
+}
+
+/// The background runs a finished tool call started, read from its first result line: `N clusters started: a, b` for
+/// a cluster, the workflow name for `workflow_run`.
+pub fn run_targets(tool: &str, detail: &str, summary: &str) -> Vec<String> {
+    match tool {
+        "cluster_start" | "cluster_spawn" => summary.split_once("started:").map(|(_, ids)| {
+            ids.split(',').map(|s| s.split_whitespace().next().unwrap_or("").trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').to_string())
+                .filter(|s| !s.is_empty()).collect()
+        }).unwrap_or_default(),
+        "workflow_run" => detail.split_whitespace().next().map(|n| vec![n.to_string()]).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// The run-card kind of a tool, or None when the tool is no helper.
@@ -612,7 +628,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
                         runs.push((id.clone(), kind, detail.clone(), crate::cost::total_eur(ctx)));
-                        on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string() });
+                        on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new() });
                     }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {
@@ -622,9 +638,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     }
                     if let Some(i) = runs.iter().position(|r| r.0 == *id) {
                         let (id, kind, title, before) = runs.remove(i);
+                        let tool = ids.iter().position(|x| *x == id).map(|j| trace[j].0.clone()).unwrap_or_default();
+                        let targets = run_targets(&tool, &title, summary);
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
                         on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
-                                        eur: (crate::cost::total_eur(ctx) - before).max(0.0), state: state.to_string() });
+                                        eur: (crate::cost::total_eur(ctx) - before).max(0.0), state: state.to_string(), targets });
                     }
                 }
                 _ => {}
@@ -945,6 +963,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_card_names_the_clusters_and_the_workflow_it_started() {
+        assert_eq!(run_targets("cluster_start", "fix it", "2 clusters started: c-12ab, c-34cd"), vec!["c-12ab".to_string(), "c-34cd".to_string()]);
+        assert_eq!(run_targets("workflow_run", "review-src args", "workflow review-src started as process 9"), vec!["review-src".to_string()]);
+        assert!(run_targets("scout", "x", "found 3").is_empty());
+        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new() }).unwrap();
+        assert!(v["data"].get("targets").is_none(), "an empty list is left out: {}", v);
+    }
+
     use super::*;
 
     /// A folder with a stand-in for the claude command. It logs its arguments and every message it reads.

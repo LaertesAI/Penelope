@@ -468,7 +468,7 @@ fn item_from(v: &serde_json::Value) -> Option<Item> {
             Item::Run(runs::RunCard { id: v["id"].as_str().unwrap_or("").to_string(), kind: v["kind"].as_str().unwrap_or("").to_string(),
                                       title: v["title"].as_str().unwrap_or("").to_string(), phase: v["phase"].as_str().unwrap_or("").to_string(),
                                       done: v["done"].as_u64().unwrap_or(0) as u32, total: v["total"].as_u64().unwrap_or(0) as u32,
-                                      eur: v["eur"].as_f64().unwrap_or(0.0), state: state.to_string(), background: false })
+                                      eur: v["eur"].as_f64().unwrap_or(0.0), state: state.to_string(), background: false, targets: Vec::new() })
         }
         _ => return None,
     })
@@ -1818,8 +1818,8 @@ impl App {
                     self.streaming = false;
                     self.scroll = 0;
                 }
-                Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state }) => {
-                    self.upsert_run(runs::RunCard { id, kind, title, phase, done, total, eur, state, background: false }, true);
+                Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state, targets }) => {
+                    self.upsert_run(runs::RunCard { id, kind, title, phase, done, total, eur, state, background: false, targets }, true);
                 }
                 Msg::Turn(TurnEvent::Masked(n)) => {
                     self.note("◆", "utis", format!("{} masked in the request before the model read it", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
@@ -5331,7 +5331,7 @@ mod tests {
     }
 
     fn run_event(id: &str, kind: &str, done: u32, total: u32, state: &str) -> Msg {
-        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into() })
+        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into(), targets: Vec::new() })
     }
 
     fn write_cluster(a: &App, id: &str, state: &str) {
