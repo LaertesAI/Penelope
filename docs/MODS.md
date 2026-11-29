@@ -121,6 +121,19 @@ The file must be a relative `.css` path inside the mod folder (no `..`, no absol
 | `side.routed` | desktop | escalation of the saving mode |
 | `side.plugins` | desktop | background tasks and servers |
 | `side.questions` | desktop | answered questions |
+| `header.inbox` | desktop | the bell with the count of unread events |
+| `header.screen` | desktop | the pill shown while the screen is in use |
+| `inbox` | desktop | the panel of events under the bell |
+| `inbox.list` | desktop | the list of events |
+| `inbox.readall` | desktop | the button that marks every event read |
+| `inbox.clear` | desktop | the button that clears the events |
+| `chat.runs` | desktop | the run cards in the message list |
+| `chat.note` | desktop | the message notes in the message list |
+| `composer.edit` | desktop | the hint that the last message is being edited |
+| `side.runs.agents` | desktop | run cards and tool calls in the Subagenten section |
+| `side.runs.clusters` | desktop | cluster cards in the Cluster section |
+| `sessions.list` | desktop | the session rows with their actions |
+| `sessions.archive` | desktop | the toggle that shows archived sessions |
 
 The desktop ids come from `ui/index.html` of Penelope Desktop. A test compares this table with the registry in `core/src/mods.rs` (`ui_components()`).
 
