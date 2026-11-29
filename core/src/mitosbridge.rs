@@ -3046,7 +3046,8 @@ if mode.endswith("stubborn"):
 
     /// True when the other side closed the connection and sent nothing.
     fn closed_by_peer(stream: &mut std::net::TcpStream) -> bool {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // macOS refuses setsockopt with EINVAL on a socket the peer already reset; that means closed.
+        if stream.set_read_timeout(Some(Duration::from_secs(5))).is_err() { return true; }
         let mut buf = [0u8; 16];
         match stream.read(&mut buf) {
             Ok(0) => true,
