@@ -104,3 +104,17 @@ penelope inbox clear
 penelope inbox json            {"events": [...], "unread": n}
 penelope message TO TEXT
 ```
+
+## In the terminal interface
+
+- The footer shows `✉ N` for the unread events. Two files are looked at every 5 seconds; a new event raises a toast, and
+  `memory_updated` also leaves a dim line "Knowledge tree updated: ..." in the transcript.
+- `/inbox` lists the events, newest first. `enter` opens the thing an event is about (cluster, factory list, workflow
+  journal, waypoint, skill), `o` opens its session, `r` marks one read, `R` all, `c` twice deletes every event.
+- `/msg TO TEXT` sends a message with `inbox::send_message`; the replies show in `/inbox`. Unread messages for the open
+  session show as `✉ message` notes before its next turn.
+- Run cards: `Event::Run` and `api::run_cards` (polled every 3 seconds while a cluster, workflow or factory runs) give one
+  card per id. `alt+r` selects the next running cluster or workflow card, `alt+x` or `/stop ID` stops it.
+- `/sessions` (F2): `r` rename, `a` archive, `p` pin, `f` fork, `d` delete (asks), `h` shows archived. `/rename TITLE`
+  renames the open session; `/edit` takes the last request back into the input and re-runs the edited one.
+- `/screen` shows the state; `/screen desktop off|ask|on` and `/screen input on|off` save it.
