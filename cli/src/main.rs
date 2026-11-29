@@ -81,6 +81,11 @@ penelope memory unravel [N]   take back the last note, or the last N notes
 penelope memory find QUERY    pointers to the nodes that hold an answer: id, title, one line, path (the memory_find tool)
 penelope memory export --format json|obsidian [--include-person] PATH
                               the knowledge graph as JSON or as an Obsidian vault; level 3 (person) nodes only with the flag
+penelope board               the whiteboard index: entries of this project that every part reads, pinned first, then the newest
+penelope board show ID       one entry in full, with its readers
+penelope board consolidate [--dry-run]
+                              move pinned entries, twice-read decisions and facts and open questions into the memory, archive the board
+penelope board wipe [--yes]  delete every entry of the board without moving anything (asks first)
 penelope search [--engine E] [--fresh] WORDS
                               search several engines, cache, rank, print up to 8 results
 penelope search fanout on|off  ask every configured engine at once and merge the results
@@ -219,6 +224,13 @@ fn main() {
         config::load(&config::find_root(root_arg.as_deref()))
     };
     claudecli::configure(&ctx.cfg);
+    // A board older than board.ttl_hours is consolidated before the command runs. Stdout stays free: a protocol server
+    // and a JSON stream read it.
+    if !matches!(cmd, "board" | "mcp" | "acp") {
+        if let Some(report) = board::consolidate_if_due(&ctx) {
+            eprintln!("penelope: the whiteboard was consolidated. {}", report.text().lines().next().unwrap_or(""));
+        }
+    }
     match cmd {
         "tools" => print!("{}", tools_table(&ctx)),
         "tool" => match args.get(1).map(String::as_str) {
@@ -769,6 +781,7 @@ fn main() {
             }
         }
         "memory" => memory_cmd(&ctx, &args[1..]),
+        "board" => board_cmd(&ctx, &args[1..]),
         "run" => {
             let mut rest: Vec<String> = args[1..].to_vec();
             let mut question = String::new();
@@ -1002,6 +1015,56 @@ fn print_checked(text: String) {
 fn is_refusal(text: &str) -> bool {
     ["NOT ", "no plugin named", "no standalone MCP server named", "no MCP server named", "no worktree named", "no folder ", "no job ", "no plugin command", "git rev-parse"]
         .iter().any(|p| text.starts_with(p))
+}
+
+/// `penelope board`: the index, one entry, a consolidation or a wipe of the whiteboard.
+fn board_cmd(ctx: &config::Ctx, args: &[String]) {
+    match args.first().map(String::as_str) {
+        None => println!("{}", board::index_text(ctx, board::settings(ctx).max_entries)),
+        Some("show") => match args.get(1) {
+            Some(id) => match board::show(ctx, id) {
+                Ok(text) => println!("{}", text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            },
+            None => { loom::warn("usage: penelope board show ID"); std::process::exit(2); }
+        },
+        Some("consolidate") => {
+            let dry = args.iter().any(|a| a == "--dry-run");
+            if args[1..].iter().any(|a| a != "--dry-run") {
+                loom::warn("usage: penelope board consolidate [--dry-run]");
+                std::process::exit(2);
+            }
+            match board::consolidate(ctx, dry) {
+                Ok(report) => println!("{}", report.text()),
+                Err(e) => { loom::warn(&e); std::process::exit(1); }
+            }
+        }
+        Some("wipe") => {
+            let (open, _) = board::counts(ctx);
+            if open == 0 {
+                println!("the board is empty");
+                return;
+            }
+            if !args.iter().any(|a| a == "--yes") {
+                print!("Delete {} entries of the whiteboard without moving anything to the memory? [y/N] ", open);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let mut answer = String::new();
+                let _ = std::io::stdin().read_line(&mut answer);
+                if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                    println!("nothing deleted");
+                    return;
+                }
+            }
+            match board::wipe(ctx) {
+                Ok(n) => println!("deleted {} entries", n),
+                Err(e) => { loom::warn(&e); std::process::exit(1); }
+            }
+        }
+        Some(other) => {
+            loom::warn(&format!("unknown board command: {}. usage: penelope board [show ID | consolidate [--dry-run] | wipe [--yes]]", other));
+            std::process::exit(2);
+        }
+    }
 }
 
 fn memory_cmd(ctx: &config::Ctx, args: &[String]) {

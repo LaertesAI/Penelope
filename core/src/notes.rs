@@ -139,7 +139,11 @@ fn now_ms() -> u64 {
 
 /// The date of today in UTC as `YYYY-MM-DD`, without a clock crate.
 pub fn today() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    date_of(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+/// The UTC date of a unix time as `YYYY-MM-DD`.
+pub fn date_of(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{:04}-{:02}-{:02}", year, month, day)

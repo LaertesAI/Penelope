@@ -18,6 +18,7 @@ pub mod audit;
 pub mod auth;
 pub mod autoroute;
 pub mod backend;
+pub mod board;
 pub mod brain;
 pub mod brief;
 pub mod calibrate;
