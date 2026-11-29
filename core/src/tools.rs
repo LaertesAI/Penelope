@@ -1466,7 +1466,7 @@ mod tests {
         assert!(json_query(&ctx, &p, "").contains("packages: array with 2 items"));
         assert!(json_query(&ctx, &p, "packages.9").contains("has no index 9"));
         let item = serde_json::json!({"k": "user", "t": "Please fix the flaky test in the parser."});
-        crate::sessions::record(&ctx, "s-1", "fix the flaky test", 1, (10, 2));
+        crate::sessions::record(&ctx, "s-1", "fix the flaky test", 1, (10, 2)).unwrap();
         crate::sessions::save_transcript(&ctx, "s-1", &[item]);
         assert!(session_search(&ctx, "flaky", 5).contains("flaky test in the parser"));
         assert!(session_search(&ctx, "nothing-here", 5).starts_with("no stored line"));

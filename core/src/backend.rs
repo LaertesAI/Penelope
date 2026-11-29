@@ -405,7 +405,13 @@ impl Chat {
     }
 
     fn turn_once(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
-        let calibrated = crate::calibrate::apply(ctx);          // the model profile of `penelope calibrate`, when one exists
+        let mut calibrated = crate::calibrate::apply(ctx);          // the model profile of `penelope calibrate`, when one exists
+        if crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli")) && self.session.is_none() {
+            self.session = Some(crate::sessions::new_id());          // the undo records of this turn name their session
+        }
+        if let Some(id) = &self.session {
+            calibrated.cfg["_session"] = serde_json::json!(id);
+        }
         let ctx = &calibrated;
         if let Some(family) = crate::crew::family_of(&ctx.cfg["main"]) {
             return Err(format!("The main model is {} 1, one of the Laertes families. It is in training and cannot answer yet. \
@@ -501,7 +507,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if out.is_ok() {
             self.turns += 1;
             if let Some(id) = &self.session {
-                crate::sessions::record(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens));
+                let _ = crate::sessions::record(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens));
             }
         }
         out

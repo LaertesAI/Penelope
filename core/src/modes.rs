@@ -557,7 +557,7 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
     let items = vec![json!({"k": "note", "label": "mode", "t": format!("mode {} · hand-off from {}", req.to, req.from), "c": [120, 170, 180]}),
                      json!({"k": "user", "t": req.task.trim()}), json!({"k": "reply", "t": text})];
     crate::sessions::save_transcript(ctx, &session, &items);
-    crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
+    let _ = crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
     Ok(Outcome { text, summary, card, session, tainted })
 }
 
