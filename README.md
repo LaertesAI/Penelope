@@ -301,7 +301,11 @@ penelope init                     # create .penelope/ in this folder
 penelope setup [--here]           # seven questions: models, who searches, privacy, policies, web search
 penelope providers                # the provider table and the state of each key
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-penelope sessions                 # stored conversations, newest first
+penelope sessions                 # stored conversations, newest first; rename, archive, pin, fork, delete: docs/SESSIONS.md
+penelope inbox                    # events of factories, clusters, workflows, memory and other sessions: docs/INBOX.md
+penelope message SESSION "TEXT"   # leave a message for another session
+penelope runs [--json]            # clusters, workflows and factories that run now
+penelope factory new NAME --profile P --cron "0 9 * * 1-5"    # a factory on a cron schedule
 penelope crew                     # the eight model families and their stand-ins
 penelope memory map               # the whole memory map
 penelope memory go "how do we name api endpoints in java"
@@ -415,6 +419,7 @@ penelope doctor
 | `auto_learn` | `true`, `false` | `true` lets the weaker model file rules and lessons after a turn. |
 | `screencodec` | `command`, `hosts`, `images`, `args`, `desktop`, `desktop_input`, `input_cmd` | Path of `screencodec-mcp`, allowed hosts, picture folders, extra arguments. `desktop` is `off`, `ask` or `on`; `desktop_input` allows clicks; `input_cmd` names the pointer injector. `penelope input install` and `input enable` fill the last two. An empty `command` looks on the `PATH`. |
 | `roles` | object | One model setting per role: `router`, `filter`, `judge`, `worker`, `condenser`. A role without a model runs on fixed rules. `penelope provider use NAME --role ROLE` writes one. |
+| `notify` | `desktop`, `kinds` | `desktop` true shows a desktop notification for each event kind in `kinds` (default `factory_done`, `factory_failed`, `cluster_done`, `workflow_done`, `message`). See [`docs/INBOX.md`](docs/INBOX.md). |
 | `cursor` | `command`, `enabled` | `command` takes `{x}`, `{y}` and `{label}`; empty tries xdotool or ydotool. `enabled` false turns the pointer off. |
 | `prices` | object | Dollars per million tokens: `{"model-name": [input, output]}`. The longest name that occurs in the model wins. A model without a price is marked `no price`. |
 | `monthly_budget_eur` | number | A monthly euro limit, default 0 (no limit). The side panel and `/cost` show spent and remaining. Set it with `/budget 20`. |

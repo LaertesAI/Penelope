@@ -100,7 +100,7 @@ Penelope reads the request before it asks. It takes values from:
 
 1. Values the caller passes: tool arguments such as `done`, `budget` or `rights` of `cluster_start`, and command flags such as `--every` and `--profile`.
 2. Lines that name a field, for example `Budget: 4 EUR`.
-3. Phrases: `done when ...`, `stop if ...`, `5 EUR`, `200k tokens`, `3 rounds`, `every 3h`, `at 08:00`, `daily`, `read-only`, `may write`, `with network`, `using the solo profile`, `results go to ...`, `ask me before each run`.
+3. Phrases: `done when ...`, `stop if ...`, `5 EUR`, `200k tokens`, `3 rounds`, `every 3h`, `at 08:00`, `cron 0 9 * * mon-fri`, `daily`, `read-only`, `may write`, `with network`, `using the solo profile`, `results go to ...`, `ask me before each run`.
 
 A complete request asks no field question. It still gets the final yes.
 

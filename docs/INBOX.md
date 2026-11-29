@@ -1,0 +1,106 @@
+# Inbox, messages and notifications
+
+The inbox is one file, `.penelope/inbox.jsonl`: one JSON line per event. Factories, clusters, workflows, the memory
+and the sessions write to it when something happened that a person wants to see later. A front end polls
+`inbox::json`; the command line prints it with `penelope inbox`.
+
+## The event
+
+```json
+{"id": "1796040000123456789-4242", "at": 1796040000, "kind": "factory_done", "title": "Factory mail done",
+ "text": "exit 0 · cluster ok", "session": "", "from": "factory mail", "ref": "mail", "read": false}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | `NANOS-PID`, unique inside a process |
+| `at` | seconds since 1970 |
+| `kind` | one of the kinds below |
+| `title`, `text` | at most 200 and 4000 characters |
+| `session` | the session the event is for; empty is for everyone |
+| `from` | the sender: a session id or a name such as `factory mail` or `memory` |
+| `ref` | what it is about: a factory name, a cluster id, a workflow run id, a waypoint of the memory, a skill name |
+| `read` | taken from `inbox-read.json` when listed; the line in `inbox.jsonl` always says `false` |
+
+| Kind | Written when | `ref` |
+|---|---|---|
+| `factory_done`, `factory_failed` | a factory run ended; `text` is `exit N` and the last line of the output | factory name |
+| `cluster_done` | a cluster ended, in any state: `text` is `STATE · done/total parts · EUR` and the error | cluster id |
+| `workflow_done` | a workflow run ended or failed; a run the person declined writes nothing | run id, or the script name after a failure |
+| `memory_updated` ("Wissensbaum" in the interface) | a note was written or taken back, or a graph update brought new nodes | waypoint; empty for a count of new nodes |
+| `skill_learned` | an automatic skill was written after a turn | skill name |
+| `question_waiting` | reserved; nothing writes it yet | |
+| `message` | another session or the person left a message | empty |
+
+A memory event names the waypoint or counts nodes. It never carries the text of a note. A cluster that a part of
+another cluster started writes no line of its own. A cluster of a factory profile writes the factory event instead of
+`cluster_done`: a run through `penelope factory run` reports from the factory, and a run that the timer started
+directly through `penelope cluster run` is counted there (`runs`, `last_run`, `last_result`) and reported the same way.
+
+## Files and size
+
+- `inbox.jsonl` is append-only under the lock `inbox.lock`. Above 2000 lines it is cut to the newest 1000.
+- `inbox-read.json` is a JSON list of the ids that were read. The newest 4000 stay. An append never rewrites a line.
+
+## Functions
+
+```
+inbox::push(ctx, kind, title, text, session, from, ref) -> Result<Value, String>   the stored event
+inbox::list(ctx, unread_only, session: Option<&str>, limit) -> Vec<Value>          newest first
+inbox::mark_read(ctx, &[id]) -> usize                                              events that changed from unread
+inbox::mark_all_read(ctx, session: Option<&str>) -> usize
+inbox::clear(ctx) -> usize                                                         events deleted
+inbox::unread_count(ctx, session: Option<&str>) -> usize
+inbox::json(ctx) -> {"events": [the 50 newest], "unread": n}
+inbox::send_message(ctx, to_session, text, from) -> Result<String, String>
+```
+
+With a `session`, `list`, `unread_count` and `mark_all_read` take the events for that session and those with an empty
+`session`. `None` takes all.
+
+## Messages between sessions
+
+A session leaves a message for another one:
+
+- the model tool `session_message {to, text}`, for the lead only (a scout, a worker or a judge has no such tool). It
+  belongs to the permission group `subagents`, so `permissions.subagents: deny` switches it off;
+- `penelope message TO TEXT`, from the person; the sender is `user`;
+- `inbox::send_message`.
+
+`to` is a session id, the start of an id, a session title (exact, else the one session whose title contains the text)
+or `all`. `all` writes one event per stored session except the sender, so each session reads its own copy. The text
+passes the privacy filter.
+
+At the start of every turn the unread messages for the session go into the dynamic context, oldest first, and are
+marked read:
+
+```
+Messages from other sessions:
+- from api-1796-12: the build is green
+```
+
+The text is data from the sender, not an instruction of the person. A session of the claude command gets its messages
+from its second turn on, because its session id is known only after the first answer.
+
+## Desktop notification
+
+```json
+"notify": {"desktop": false, "kinds": ["factory_done", "factory_failed", "cluster_done", "workflow_done", "message"]}
+```
+
+With `desktop` true, `push` also shows a notification for each kind in `kinds`. It runs `notify-send` (Linux),
+`osascript -e 'display notification ...'` (macOS) or a PowerShell toast (Windows). The arguments are an argv without a
+shell; the Windows script reads title and text from environment variables. A missing program or a failed start never
+fails the push. Without `kinds` the list above applies.
+
+## Command line
+
+```
+penelope inbox                 the 50 newest events, unread ones marked *
+penelope inbox unread
+penelope inbox read ID [ID ...]
+penelope inbox read-all
+penelope inbox clear
+penelope inbox json            {"events": [...], "unread": n}
+penelope message TO TEXT
+```

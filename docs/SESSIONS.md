@@ -1,0 +1,63 @@
+# Sessions
+
+A session is one conversation. `.penelope/sessions.json` holds the list (at most 200 entries, the oldest unpinned one
+goes first). The transcript of what the interface showed lies in `sessions/ID.json`; the messages of a session through
+an HTTP endpoint lie in `sessions/ID.history.json`. The claude command keeps the messages of its own sessions itself.
+
+## Entry
+
+```json
+{"id": "api-1796040000123456789-4242", "title": "Release plan", "dir": "/work/app", "started": 1796040000, "last": 1796043600,
+ "turns": 4, "in": 12000, "out": 900, "eur": 0.31, "mode": "code", "archived": false, "pinned": false, "fork_of": "api-..."}
+```
+
+`title` starts as the first request, cut to 70 characters, and `rename` replaces it. `eur` adds up the euro each turn
+cost, measured as the change of the euro total of the folder during the turn (a cluster running at the same time
+counts too). `mode` is the work mode of the chat. `fork_of` is set on a fork only.
+
+## For a front end
+
+```
+sessions::list_json(ctx, include_archived) -> {"sessions": [{id, title, created, updated, turns, cost_eur, archived, pinned, mode}], "archived": n}
+sessions::rename(ctx, id, title) -> Result<(), String>
+sessions::archive(ctx, id, on) -> Result<(), String>
+sessions::pin(ctx, id, on) -> Result<(), String>
+sessions::fork(ctx, id) -> Result<String, String>                 the new id
+sessions::delete(ctx, id) -> bool
+sessions::edit_last_user(ctx, id, new_text) -> Result<(), String>
+sessions::all(ctx) -> Vec<Value>                                  every entry, oldest first by start
+```
+
+`list_json` puts pinned sessions first, then the newest by `updated`. `created` is `started`, `updated` is `last`;
+both are seconds since 1970. `archived` counts the archived sessions whether or not they are listed.
+
+- `rename` keeps one line of at most 120 characters and refuses an empty name.
+- `archive` hides a session from `list_json(false)` and from `penelope sessions`; nothing is deleted.
+- `pin` keeps a session at the top of the list, and the last one the list of 200 drops.
+- `fork` copies the entry, the transcript and the history of an endpoint session. The title becomes `OLD (fork)`; the
+  copy is neither archived nor pinned and its cost starts at 0. A session of the claude command has no history that
+  Penelope can copy: its fork holds the transcript, and its next turn starts a new claude session.
+- `delete` removes the entry, the transcript, the history, the undo records of the session (the checkpoints of its file
+  changes; the files stay as they are) and its taint file. An id that is no stored session returns false and removes
+  nothing.
+- `edit_last_user` prepares the edit of the last message of the person. The history of an endpoint session is cut
+  before that message, because the next turn adds the new text itself. The transcript is cut after that message, which
+  now shows the new text. The turn count falls by one. The front end then runs the turn with the new text. A session
+  of the claude command has no history to cut and is refused; fork it instead.
+
+## Command line
+
+```
+penelope sessions                        stored sessions, newest first; pinned and archived ones are marked
+penelope sessions --all                  with the archived ones
+penelope sessions rename ID TITLE
+penelope sessions archive ID | unarchive ID
+penelope sessions pin ID | unpin ID
+penelope sessions fork ID
+penelope sessions delete ID --yes        without --yes nothing is deleted
+```
+
+`ID` is the number in the list or the start of an id. The numbers do not change when archived sessions are hidden.
+`penelope chat --resume N` uses the same numbers.
+
+Messages between sessions are in [`INBOX.md`](INBOX.md).

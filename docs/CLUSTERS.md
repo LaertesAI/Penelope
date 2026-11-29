@@ -119,6 +119,24 @@ a systemd user service and timer on Linux, a launchd plist on macOS, a Task Sche
 and writes nothing; `/factory stop NAME` disables the timer and removes its unit files but keeps the profile. The run
 count and the last result are in the registry; the cluster state stays under `.penelope/clusters/`.
 
+Besides `--every` and `--at` a factory takes `--cron "MIN HOUR DOM MON DOW"`; the three are exclusive. The model tool
+`factory_new` takes `cron` as well, and the clarify question for the schedule accepts a typed `cron 0 9 * * 1-5`.
+The fields are `*`, numbers, lists `1,3`, ranges `1-5` and steps `*/15` or `1-10/3`; month names `jan` to `dec` and day
+names `mon` to `sun` work (0 and 7 are Sunday). Penelope stores the schedule with numbers (`0 9 * * mon-fri` becomes
+`0 9 * * 1-5`) in the registry, in the profile (`cron`) and in `penelope factory list`, which adds the words:
+`cron 0 9 * * 1-5 (Mon to Fri at 09:00)`. `rows_json` carries `cron` next to `every` and `at`.
+
+| Timer | What Penelope writes | Refused |
+|---|---|---|
+| systemd | `OnCalendar=Mon..Fri *-*-* 09:00:00`; a step becomes `START/STEP` (`*/15` is `00/15`), because systemd does not read `*/15` | |
+| launchd | `StartCalendarInterval`: an array with one dict per hour, minute, day and month that the schedule names | a schedule that fires more than once an hour (`*/15 * * * *`, `0,30 * * * *`), or more than 200 entries; use `--every 15m` |
+| Task Scheduler | one `CalendarTrigger` per time of day: `ScheduleByDay`, `ScheduleByWeek` for days of the week, `ScheduleByMonth` for days of the month and months | more than 24 times a day, or days of the week together with a month list |
+
+Two more schedules are refused on every system: a day of month together with a day of week (cron runs on either, the
+timers only on both) and a date that no month has (`31 feb`). The refusal comes when the factory is created, with the
+reason, before anything is written. A factory run reports to the inbox (`factory_done`, `factory_failed`; see
+[`INBOX.md`](INBOX.md)); while it runs, `.penelope/factories/NAME/running.json` holds its process id for the run cards.
+
 ## Lifecycle
 
 1. The orchestrator gets the task and writes a plan: which clusters, which profiles, which order.
