@@ -1,7 +1,11 @@
 //! The privacy filter. It masks secrets in requests and tool output before any model reads the text. Today it works
 //! with fixed rules. An Utis model takes this place later. The level "pii" also masks personal data (`pii.rs`).
 
-const KEY_NAMES: &[&str] = &["password", "passwd", "secret", "token", "api_key", "apikey", "api-key", "access_key", "private_key", "authorization"];
+/// Key names after splitting a word at `_`, `-`, `.` and camelCase steps. A part, or two neighbouring parts written
+/// together, must equal one of them: `DB_PASSWORD`, `x-api-key` and `accessToken` match, the German prose words
+/// `Tokenmodell` and `Eingabetoken` do not.
+const KEY_NAMES: &[&str] = &["password", "passwd", "passwort", "kennwort", "secret", "token", "apikey", "accesskey", "privatekey",
+                             "secretkey", "authorization", "authtoken", "accesstoken", "apitoken", "refreshtoken", "bearertoken"];
 /// Prefix of a known key format and the shortest length that counts.
 const PREFIXES: &[(&str, usize)] = &[("sk-", 20), ("ghp_", 20), ("gho_", 20), ("ghs_", 20), ("github_pat_", 30), ("glpat-", 20), ("xoxb-", 20),
                                      ("xoxp-", 20), ("hf_", 20), ("AIza", 30), ("AKIA", 20)];
@@ -20,8 +24,29 @@ fn is_delim(c: char) -> bool {
 }
 
 fn is_key_name(word: &str) -> bool {
-    let w = word.trim_start_matches(['-', '$']).to_lowercase();
-    !w.is_empty() && w.len() <= 40 && KEY_NAMES.iter().any(|k| w.contains(k))
+    let w = word.trim_start_matches(['-', '$']);
+    if w.is_empty() || w.len() > 40 {
+        return false;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut last_lower = false;
+    for c in w.chars() {
+        if matches!(c, '_' | '-' | '.') || (c.is_uppercase() && last_lower) {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+        }
+        if !matches!(c, '_' | '-' | '.') {
+            current.extend(c.to_lowercase());
+        }
+        last_lower = c.is_lowercase() || c.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    let known = |p: &str| KEY_NAMES.contains(&p);
+    parts.iter().any(|p| known(p)) || parts.windows(2).any(|pair| known(&format!("{}{}", pair[0], pair[1])))
 }
 
 /// A value counts as a secret if it has 6 characters or more and is no plain number.
@@ -239,6 +264,11 @@ mod tests {
         let (t, n) = mask("{\"api_key\": \"q7Lw2ZxP91aa\", \"name\": \"demo\"}");
         assert_eq!(n, 1, "{}", t);
         assert!(t.contains("\"name\": \"demo\"") && !t.contains("q7Lw2"), "{}", t);
+        for line in ["accessToken: q7Lw2ZxP91aa", "X-Api-Key: q7Lw2ZxP91aa", "GITHUB_TOKEN=q7Lw2ZxP91aa", "client_secret=q7Lw2ZxP91aa",
+                     "Passwort: q7Lw2ZxP91aa"] {
+            let (t, n) = mask(line);
+            assert!(n == 1 && !t.contains("q7Lw2"), "{} -> {}", line, t);
+        }
         let (t, n) = mask("Authorization: Bearer abc.def.ghi-123456");
         assert_eq!((n, t.as_str()), (1, "Authorization: Bearer [masked:secret]"));
     }
@@ -278,7 +308,8 @@ mod tests {
     #[test]
     fn leaves_plain_text_alone() {
         for plain in ["tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
-                      "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42"] {
+                      "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42",
+                      "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend"] {
             let (t, n) = mask(plain);
             assert_eq!((n, t.as_str()), (0, plain));
         }

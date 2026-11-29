@@ -1,7 +1,7 @@
 <p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="70%"></p>
 
 <p align="center">
-  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.11.0-C4623E?style=flat-square&labelColor=1C1A17" alt="version 0.11.0"></a>
+  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.11.1-C4623E?style=flat-square&labelColor=1C1A17" alt="version 0.11.1"></a>
   <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/Rust_edition-2021-C4623E?style=flat-square&labelColor=1C1A17" alt="Rust edition 2021"></a>
   <a href="#build"><img src="https://img.shields.io/badge/tests-349_passing-C4623E?style=flat-square&labelColor=1C1A17" alt="349 tests passing"></a>
   <a href="#status"><img src="https://img.shields.io/badge/platform-Linux-C4623E?style=flat-square&labelColor=1C1A17" alt="platform Linux"></a>
@@ -22,7 +22,7 @@ model, keeps notes in a memory map, and asks before every change to a file.
 
 | | |
 |---|---|
-| Version | 0.11.0, set in [`cli/Cargo.toml`](cli/Cargo.toml) and [`core/Cargo.toml`](core/Cargo.toml) |
+| Version | 0.11.1, set in [`cli/Cargo.toml`](cli/Cargo.toml) and [`core/Cargo.toml`](core/Cargo.toml) |
 | Date | 2026-11-25 |
 | Stage | alpha: one developer, one PC, no packaged release |
 | Repository | https://github.com/LaertesAI/Penelope, branch `main` |
@@ -359,7 +359,7 @@ penelope doctor
 
 ## Settings
 
-`.penelope/config.json` with its defaults:
+`.penelope/config.json` with its defaults. `penelope init` and `penelope setup --here` start a new project from `~/.penelope/config.json` when it exists, so the main model and privacy level chosen once carry over:
 
 ```json
 {
