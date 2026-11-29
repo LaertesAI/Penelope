@@ -793,7 +793,9 @@ fn escape_outside_strings(css: &str) -> bool {
 
 /// The text of a mod stylesheet is refused when it can load or run anything: `@import`, `url(` that does not point to
 /// `data:image/` or to a `#fragment`, `image-set(`, `src(`, `expression(`, `javascript:`, `behavior:`, `-moz-binding`,
-/// `<`, and CSS escapes outside strings.
+/// `<`, and CSS escapes outside strings. It also refuses the property `content`, a selector that names a dialog
+/// (`.modal`, `#ask-modal`, `#approval-modal`, `#dialog-modal`, `dialog`, `.opt`, `.perm`) and `!important` on `display`,
+/// `visibility`, `opacity` and `pointer-events`.
 pub fn check_css(css: &str) -> Result<(), String> {
     let lower = css.to_ascii_lowercase();
     for word in ["@import", "expression(", "javascript:", "behavior:", "-moz-binding", "image-set(", "src(", "<"] {
@@ -814,6 +816,81 @@ pub fn check_css(css: &str) -> Result<(), String> {
             return Err(format!("the css holds url({}...), but url( may only point to data:image/ or a #fragment", shown));
         }
         rest = &rest[at + 4..];
+    }
+    check_css_rules(css)
+}
+
+/// The refused name in a selector, if any: a word with the character before it, so `.modal` is refused and `.modals`
+/// is not.
+fn dialog_name(selector: &str) -> Option<&'static str> {
+    let chars: Vec<char> = selector.to_ascii_lowercase().chars().collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut i = 0;
+    while i < chars.len() {
+        if !word(chars[i]) { i += 1; continue; }
+        let start = i;
+        while i < chars.len() && word(chars[i]) { i += 1; }
+        let ident: String = chars[start..i].iter().collect();
+        let before = if start > 0 { chars[start - 1] } else { ' ' };
+        match (before, ident.as_str()) {
+            (_, "dialog") => return Some("dialog"),
+            ('.', "modal") => return Some(".modal"),
+            ('.', "opt") => return Some(".opt"),
+            ('.', "perm") => return Some(".perm"),
+            ('#', "ask-modal") => return Some("#ask-modal"),
+            ('#', "approval-modal") => return Some("#approval-modal"),
+            ('#', "dialog-modal") => return Some("#dialog-modal"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Selectors and properties that could cover or change what the person reads in an approval: no `content`, no
+/// selector that names a dialog, and no `!important` on what shows or hides an element.
+fn check_css_rules(css: &str) -> Result<(), String> {
+    let (mut segments, mut cur, mut chars) = (Vec::<(String, char)>::new(), String::new(), css.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() { if prev == '*' && n == '/' { break; } prev = n; }
+                cur.push(' ');
+            }
+            '"' | '\'' => {
+                cur.push(c);
+                for n in chars.by_ref() { cur.push(n); if n == c { break; } }
+            }
+            '(' if cur.to_ascii_lowercase().ends_with("url") => {
+                cur.push(c);
+                for n in chars.by_ref() { cur.push(n); if n == ')' { break; } }
+            }
+            '{' | '}' | ';' => segments.push((std::mem::take(&mut cur), c)),
+            _ => cur.push(c),
+        }
+    }
+    segments.push((cur, ';'));
+    for (text, end) in &segments {
+        let lower = text.to_ascii_lowercase();
+        let lower = lower.trim();
+        if *end == '{' {
+            if lower.starts_with('@') { continue; }
+            for selector in lower.split(',') {
+                if let Some(name) = dialog_name(selector) {
+                    return Err(format!("the css selector `{}` names {}, and a mod may not style the dialogs where the person approves a call (refused: .modal, #ask-modal, #approval-modal, #dialog-modal, dialog, .opt, .perm)", selector.trim(), name));
+                }
+            }
+        } else if let Some((property, value)) = lower.split_once(':') {
+            let property = property.trim();
+            if property == "content" {
+                return Err("the css sets the property content, and a mod may not use it: it could write text into an approval dialog".to_string());
+            }
+            let value: String = value.split_whitespace().collect();
+            if value.ends_with("!important") && matches!(property, "display" | "visibility" | "opacity" | "pointer-events") {
+                return Err(format!("the css sets {} with !important, and a mod may not do that: it could hide or cover a dialog", property));
+            }
+        }
     }
     Ok(())
 }
@@ -1201,8 +1278,28 @@ mod tests {
             let error = open_with(&ctx, "sheet", json!({"css": "a.css"})).unwrap_err();
             assert!(error.contains(wanted), "{}: {}", css, error);
         }
-        fs::write(dir.join("a.css"), "a::before { content: \"\\2022\"; background: url(\"data:image/png;base64,AAAA\"); }").unwrap();
+        fs::write(dir.join("a.css"), "a::before { quotes: \"\\2022\"; background: url(\"data:image/png;base64,AAAA\"); }").unwrap();
         assert!(open_with(&ctx, "sheet", json!({"css": "a.css"})).is_ok(), "a string escape and a data:image url are fine");
+    }
+
+    #[test]
+    fn a_stylesheet_may_not_style_the_dialogs_or_hide_with_important() {
+        for (css, wanted) in [("a::before { content: \"x\" }", "content"),
+                              (".modal { color: red }", ".modal"), ("div.modal.open { color: red }", ".modal"),
+                              ("#ask-modal { color: red }", "#ask-modal"), ("#approval-modal, b { color: red }", "#approval-modal"),
+                              ("#dialog-modal { color: red }", "#dialog-modal"), ("dialog { color: red }", "dialog"),
+                              ("[role=\"dialog\"] { color: red }", "dialog"), ("@media (min-width: 1px) { .opt { color: red } }", ".opt"),
+                              (".perm:hover { color: red }", ".perm"),
+                              ("a { display: none !important }", "display"), ("a { opacity : 0 ! important; }", "opacity"),
+                              ("a { visibility: hidden!important }", "visibility"), ("a { pointer-events: none !IMPORTANT }", "pointer-events")] {
+            let error = check_css(css).unwrap_err();
+            assert!(error.contains(wanted), "{}: {}", css, error);
+        }
+        for css in [".modals { color: red }", ".option { color: red }", "#modal-x { color: red }", "a { color: red !important }",
+                    "a { display: none }", "a { background: url(\"data:image/png;base64,AA;BB\") }", "/* .modal { content: 1 } */ a { color: red }",
+                    "a { font-family: \"dialog\" }", "@keyframes x { from { opacity: 0 } to { opacity: 1 } }"] {
+            assert!(check_css(css).is_ok(), "{}: {:?}", css, check_css(css));
+        }
     }
 
     fn open_with(ctx: &Ctx, folder: &str, ui: Value) -> Result<Mod, String> {
