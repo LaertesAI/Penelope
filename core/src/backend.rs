@@ -21,7 +21,21 @@ pub enum Event {
     /// A finished block of text the main model wrote, also between two tool calls. It replaces the deltas before it.
     Text(String),
     ToolStart { id: String, name: String, detail: String },
-    ToolEnd { id: String, ok: bool, summary: String },
+    /// `path`, `added`, `removed` and `diff` are set when the call changed a file (write, edit, undo): the real line
+    /// counts of the change and the changed lines. Old consumers ignore them.
+    ToolEnd {
+        id: String,
+        ok: bool,
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        added: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        removed: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+    },
     /// The privacy filter masked this many items in the request before the main model read it.
     Masked(usize),
     /// The privacy filter masked this many items in the text block that was reported just before.
@@ -159,6 +173,37 @@ struct Parse {
     first_line: bool,
     first_text: bool,
     tool_at: Vec<(String, std::time::Instant)>,
+    /// Line counts of the file changes the claude command announced, by tool call id.
+    edits: Vec<(String, crate::files::EditStat)>,
+}
+
+/// The counts of a file change that the claude command announces in a tool call: its own Edit, MultiEdit and Write.
+/// An Edit counts the replaced text; a Write counts against the file as it is now, before the call runs.
+fn claude_edit_stat(name: &str, input: &Value) -> Option<crate::files::EditStat> {
+    let path = input["file_path"].as_str()?.to_string();
+    let (mut old, mut new) = (String::new(), String::new());
+    match name {
+        "Edit" => {
+            old = input["old_string"].as_str()?.to_string();
+            new = input["new_string"].as_str()?.to_string();
+        }
+        "MultiEdit" => {
+            for e in input["edits"].as_array()? {
+                old.push_str(e["old_string"].as_str().unwrap_or(""));
+                old.push('\n');
+                new.push_str(e["new_string"].as_str().unwrap_or(""));
+                new.push('\n');
+            }
+        }
+        "Write" => {
+            old = std::fs::read_to_string(&path).unwrap_or_default();
+            new = input["content"].as_str()?.to_string();
+        }
+        _ => return None,
+    }
+    let diff = crate::files::diff_text(&old, &new);
+    let (added, removed) = crate::files::diff_counts(&old, &new);
+    Some(crate::files::EditStat { path: crate::files::show(std::path::Path::new(&path)), added, removed, diff })
 }
 
 impl Parse {
@@ -186,6 +231,9 @@ impl Parse {
                             if c["name"].as_str().unwrap_or("").starts_with("mcp__screencodec__") { self.screen_calls += 1; }
                             let name = short_name(c["name"].as_str().unwrap_or(""));
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
+                            if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
+                                self.edits.push((c["id"].as_str().unwrap_or("").to_string(), stat));
+                            }
                             if crate::timing::on() { self.tool_at.push((c["id"].as_str().unwrap_or("").to_string(), std::time::Instant::now())); }
                             on(Event::ToolStart { id: c["id"].as_str().unwrap_or("").to_string(), name, detail: tool_detail(&c["input"]) })
                         }
@@ -204,8 +252,14 @@ impl Parse {
                         if let Some(i) = self.tool_at.iter().position(|(id, _)| Some(id.as_str()) == c["tool_use_id"].as_str()) {
                             crate::timing::mark("tool round trip", &format!("{} ms", self.tool_at[i].1.elapsed().as_millis()));
                         }
-                        on(Event::ToolEnd { id: c["tool_use_id"].as_str().unwrap_or("").to_string(),
-                                            ok: !c["is_error"].as_bool().unwrap_or(false), summary: first_line(&text) });
+                        let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
+                        let ok = !c["is_error"].as_bool().unwrap_or(false);
+                        let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
+                        let (path, added, removed, diff) = match stat {
+                            Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                            None => (None, None, None, None),
+                        };
+                        on(Event::ToolEnd { id, ok, summary: first_line(&text), path, added, removed, diff });
                     }
                 }
             }
@@ -359,6 +413,11 @@ impl Chat {
         chat
     }
 
+    /// The input tokens of the largest step of the last turn: how full the context of the model was.
+    pub fn context_tokens(&self) -> u64 {
+        self.context_tokens
+    }
+
     pub fn route_id(&self) -> &str {
         &self.route.id
     }
@@ -467,7 +526,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     trace.push((name.clone(), detail.clone(), true, String::new()));
                     ids.push(id.clone());
                 }
-                Event::ToolEnd { id, ok, summary } => {
+                Event::ToolEnd { id, ok, summary, .. } => {
                     if let Some(i) = ids.iter().position(|x| x == id) {
                         trace[i].2 = *ok;
                         trace[i].3 = summary.clone();
@@ -736,6 +795,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short_name(&call.name), detail: tool_detail(&call.args) });
+                crate::files::clear_edit_stat();
                 let called = if call.name == crate::calibrate::DESCRIBE && m["tool_list"].as_str() == Some("index") {
                     crate::calibrate::describe(&full, &call.args)
                 } else if mine.contains(&call.name.as_str()) {
@@ -743,7 +803,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
                 };
-                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0) });
+                let stat = if called.1 { crate::files::take_edit_stat() } else { None };
+                crate::files::clear_edit_stat();
+                let (path, added, removed, diff) = match stat {
+                    Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                    None => (None, None, None, None),
+                };
+                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0), path, added, removed, diff });
                 called
             },
             &mut |text| (*events.borrow_mut())(Event::Text(text.to_string())));
@@ -987,6 +1053,35 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         assert!(servers["db"].is_object() && servers["screencodec"].is_null() && !allowed.iter().any(|a| a.contains("screencodec")));
         assert!(build("code").0["screencodec"].is_object());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tool_end_event_carries_the_counts_only_when_a_file_changed() {
+        let plain = serde_json::to_value(Event::ToolEnd { id: "1".into(), ok: true, summary: "x".into(), path: None, added: None, removed: None, diff: None }).unwrap();
+        assert_eq!(plain, json!({"type": "tool_end", "data": {"id": "1", "ok": true, "summary": "x"}}));
+        let edit = serde_json::to_value(Event::ToolEnd { id: "2".into(), ok: true, summary: "done".into(), path: Some("~/a.rs".into()), added: Some(3), removed: Some(1), diff: Some("+    1  a".into()) }).unwrap();
+        assert_eq!(edit["data"]["added"], 3);
+        assert_eq!(edit["data"]["removed"], 1);
+        assert_eq!(edit["data"]["path"], "~/a.rs");
+        assert_eq!(crate::api::event_json(&Event::Masked(2))["type"], "masked");
+    }
+
+    #[test]
+    fn the_claude_command_edit_calls_give_counts() {
+        let s = claude_edit_stat("Edit", &json!({"file_path": "/tmp/x.rs", "old_string": "a\nb\n", "new_string": "a\nB\nC\n"})).unwrap();
+        assert_eq!((s.added, s.removed), (2, 1));
+        let m = claude_edit_stat("MultiEdit", &json!({"file_path": "/tmp/x.rs", "edits": [{"old_string": "x", "new_string": "y"}, {"old_string": "p", "new_string": "q\nr"}]})).unwrap();
+        assert_eq!((m.added, m.removed), (3, 2));
+        assert!(claude_edit_stat("Read", &json!({"file_path": "/tmp/x.rs"})).is_none());
+        let mut parse = Parse::default();
+        let mut seen: Vec<Event> = Vec::new();
+        parse.feed(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit",
+            "input": {"file_path": "/tmp/x.rs", "old_string": "a", "new_string": "b\nc"}}], "usage": {}}}), &mut |e| seen.push(e));
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}), &mut |e| seen.push(e));
+        match seen.last().unwrap() {
+            Event::ToolEnd { added, removed, path, .. } => assert_eq!((*added, *removed, path.as_deref()), (Some(2), Some(1), Some("/tmp/x.rs"))),
+            other => panic!("{:?}", other),
+        }
     }
 
     #[test]

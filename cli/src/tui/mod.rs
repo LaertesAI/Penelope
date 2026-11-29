@@ -14,10 +14,10 @@ mod weave;
 
 use penelope_core::backend::{Chat, Event as TurnEvent};
 use penelope_core::config::Ctx;
-use penelope_core::{apps, mods, plugins, tools};
+use penelope_core::{apps, mods, panel, plugins, tools};
 use art::Mood;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
-                                KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+                                KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -36,10 +36,21 @@ pub enum ToolState {
     Failed,
 }
 
+/// What a file change of a tool card did: the real counts of added and removed lines and the changed lines to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditNote {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: Vec<String>,
+    /// True while the card shows the diff lines.
+    pub open: bool,
+}
+
 pub enum Item {
     User(String),
     Reply(String),
-    Tool { id: String, name: String, detail: String, state: ToolState, summary: String },
+    Tool { id: String, name: String, detail: String, state: ToolState, summary: String, edit: Option<EditNote> },
     /// A status line of the harness: the way through the memory map, a stored note.
     Note { icon: &'static str, label: &'static str, text: String, colour: art::Rgb },
     Error(String),
@@ -161,7 +172,8 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "/auto", help: "switch auto-learning on or off", key: "", takes_text: false },
     Cmd { name: "/learn", help: "the lessons and the feedback of this folder", key: "", takes_text: false },
     Cmd { name: "/skills", help: "the skills Penelope wrote for this project", key: "", takes_text: false },
-    Cmd { name: "/mod", help: "mods: list, new TEXT, on NAME, off, remove NAME", key: "", takes_text: true },
+    Cmd { name: "/mod", help: "mods: list, new TEXT, on NAME, off, remove NAME, show, components", key: "", takes_text: true },
+    Cmd { name: "/panel", help: "side panel: on, off, left, right, width N, show ID, hide ID, collapse ID, expand ID", key: "", takes_text: true },
     Cmd { name: "/doctor", help: "check the programs and models Penelope needs", key: "", takes_text: false },
     Cmd { name: "/copy", help: "copy the last answer to the clipboard", key: "", takes_text: false },
     Cmd { name: "/shot", help: "save the screen as a picture under .penelope/screens", key: "f12", takes_text: false },
@@ -211,6 +223,10 @@ pub struct Side {
     pub cursor: bool,
     /// The last Claude login status, one process call per refresh, not per frame.
     pub claude: String,
+    /// Clusters for the panel: name, state, parts done, parts total, euro.
+    pub cluster_rows: Vec<(String, String, usize, usize, f64)>,
+    /// The last 5 stored sessions, newest first: id and title.
+    pub session_rows: Vec<(String, String)>,
 }
 
 pub struct App {
@@ -243,6 +259,16 @@ pub struct App {
     pub mod_name: Option<String>,
     /// What to restore on `/mod off`: palette, layout, keys and the side panel as they were before the mod.
     mod_restore: Option<(art::Palette, mods::Layout, mods::Keys, bool)>,
+    /// The ui block of the active mod: hidden components, labels, density and the order of the side panel sections.
+    pub ui: mods::Ui,
+    /// The settings of the side panel (config `panel`): side, width, visible, collapsed and ordered sections.
+    pub panel: panel::Panel,
+    /// The section the keys F8 and F9 act on.
+    pub panel_focus: usize,
+    /// Where the section titles stood in the last frame, for a mouse click.
+    pub panel_hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
+    /// The tokens at the start of the last request, so the panel can show the last turn.
+    pub turn_base: (u64, u64),
     mod_startup: Option<String>,
     last_key: Instant,
     flash: Option<(Mood, Instant)>,
@@ -313,14 +339,20 @@ fn start_cluster_default(ctx: &Ctx, goal: &str, profile: Option<&str>, parallel:
 }
 
 /// Labels and icons of status lines, so that a stored transcript finds its fixed texts again.
-const NOTE_KINDS: &[(&str, &str)] = &[("memory", "◆"), ("learned", "✦"), ("utis", "◆"), ("resumed", "↺"), ("unravel", "↺"), ("stopped", "■"), ("lesson", "✦"), ("scout", "◆"), ("note", "◆"), ("cluster", "◆"), ("answered", "◆"), ("mode", "◆"), ("handoff", "◆")];
+const NOTE_KINDS: &[(&str, &str)] = &[("memory", "◆"), ("learned", "✦"), ("utis", "◆"), ("resumed", "↺"), ("unravel", "↺"), ("stopped", "■"), ("lesson", "✦"), ("scout", "◆"), ("note", "◆"), ("cluster", "◆"), ("answered", "◆"), ("mode", "◆"), ("handoff", "◆"), ("edits", "◆")];
 
 fn item_json(item: &Item) -> serde_json::Value {
     use serde_json::json;
     match item {
         Item::User(t) => json!({"k": "user", "t": t}),
         Item::Reply(t) => json!({"k": "reply", "t": t}),
-        Item::Tool { name, detail, state, summary, .. } => json!({"k": "tool", "name": name, "detail": detail, "ok": *state != ToolState::Failed, "summary": summary}),
+        Item::Tool { name, detail, state, summary, edit, .. } => {
+            let mut v = json!({"k": "tool", "name": name, "detail": detail, "ok": *state != ToolState::Failed, "summary": summary});
+            if let Some(e) = edit {
+                v["edit"] = json!({"path": e.path, "added": e.added, "removed": e.removed, "diff": e.diff});
+            }
+            v
+        }
         Item::Note { label, text, colour, .. } => json!({"k": "note", "label": label, "t": text, "c": [colour.0, colour.1, colour.2]}),
         Item::Error(t) => json!({"k": "error", "t": t}),
     }
@@ -332,7 +364,10 @@ fn item_from(v: &serde_json::Value) -> Option<Item> {
         "user" => Item::User(t()),
         "reply" => Item::Reply(t()),
         "tool" => Item::Tool { id: String::new(), name: v["name"].as_str().unwrap_or("").to_string(), detail: v["detail"].as_str().unwrap_or("").to_string(),
-                               state: if v["ok"].as_bool().unwrap_or(true) { ToolState::Done } else { ToolState::Failed }, summary: v["summary"].as_str().unwrap_or("").to_string() },
+                               state: if v["ok"].as_bool().unwrap_or(true) { ToolState::Done } else { ToolState::Failed }, summary: v["summary"].as_str().unwrap_or("").to_string(),
+                               edit: v["edit"]["path"].as_str().map(|path| EditNote {
+                                   path: path.to_string(), added: v["edit"]["added"].as_u64().unwrap_or(0) as usize, removed: v["edit"]["removed"].as_u64().unwrap_or(0) as usize,
+                                   diff: v["edit"]["diff"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default(), open: false }) },
         "note" => {
             let (label, icon) = NOTE_KINDS.iter().find(|(l, _)| Some(*l) == v["label"].as_str()).copied().unwrap_or(("note", "◆"));
             let c = |i: usize| v["c"][i].as_u64().unwrap_or(180) as u8;
@@ -364,7 +399,8 @@ impl App {
         let mut app = App {
             ctx, items: Vec::new(), input: Vec::new(), cursor: 0, history, hist_at: None, overlay: Overlay::None, slash_sel: 0,
             busy: None, learning: false, streaming: false, thinking: String::new(), scroll: 0, page: 10, sidebar: true, tick: 0, last_key: Instant::now(), flash: None, toast: None,
-            palette: art::Palette::DEFAULT, layout: mods::Layout::Side, keys: mods::Keys::default(), mod_name: None, mod_restore: None, mod_startup: None,
+            palette: art::Palette::DEFAULT, layout: mods::Layout::Side, keys: mods::Keys::default(), mod_name: None, mod_restore: None, mod_startup: None, ui: mods::Ui::default(), panel: panel::Panel::default(), panel_focus: 0,
+            panel_hits: std::cell::RefCell::new(Vec::new()), turn_base: (0, 0),
             chat: Some(Chat::new()), cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), tx, rx,
             tokens: (0, 0), turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(),
             approve_dir, allow_all: false, seen: HashSet::new(), shot: false, quit: false, session_id: None, tabs: Vec::new(), setup: false,
@@ -378,8 +414,129 @@ impl App {
         if let Some(chat) = app.chat.as_mut() { chat.mode = app.mode.clone(); }
         app.refresh_tabs();
         app.refresh_side();
+        app.panel = panel::read(&app.ctx.cfg);
+        app.sidebar = app.panel.open;
         app.load_saved_mod();
         app
+    }
+
+    /// Changes the panel settings through the core, so Desktop and this interface read the same file.
+    pub fn panel_set(&mut self, patch: serde_json::Value) -> Result<(), String> {
+        penelope_core::api::panel_save(&mut self.ctx, &patch)?;
+        self.panel = panel::read(&self.ctx.cfg);
+        Ok(())
+    }
+
+    /// The panel sections as they are drawn: the order of the config, then the mod's `ui.order.sidebar` first, without
+    /// the sections the config or the mod hides.
+    pub fn panel_sections(&self) -> Vec<&'static str> {
+        let mut order: Vec<&'static str> = Vec::new();
+        for id in self.ui.order_sidebar.iter().filter_map(|s| s.strip_prefix("panel.")) {
+            if let Some(known) = panel::SECTIONS.iter().find(|k| **k == id) {
+                order.push(known);
+            }
+        }
+        for id in &self.panel.order {
+            if let Some(known) = panel::SECTIONS.iter().find(|k| **k == id.as_str()) {
+                if !order.contains(known) {
+                    order.push(known);
+                }
+            }
+        }
+        order.retain(|id| self.panel.shown(id) && !self.ui.hidden(&format!("panel.{}", id)));
+        order
+    }
+
+    /// Collapses or expands one section and keeps the choice in the config.
+    pub fn panel_toggle(&mut self, id: &str) {
+        let mut collapsed = self.panel.collapsed.clone();
+        if let Some(at) = collapsed.iter().position(|c| c == id) {
+            collapsed.remove(at);
+        } else {
+            collapsed.push(id.to_string());
+        }
+        if let Err(e) = self.panel_set(serde_json::json!({"collapsed": collapsed})) {
+            self.toast(e);
+        }
+    }
+
+    /// A left click: a section title of the side panel collapses or expands its section.
+    pub fn click(&mut self, col: u16, row: u16) {
+        let hit = self.panel_hits.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).map(|(_, id)| id.clone());
+        if let Some(id) = hit {
+            if let Some(at) = self.panel_sections().iter().position(|s| *s == id) {
+                self.panel_focus = at;
+            }
+            self.panel_toggle(&id);
+        }
+    }
+
+    /// Alt+d: the diff of the newest file change opens under its card, or closes again.
+    pub fn toggle_last_diff(&mut self) {
+        let last = self.items.iter_mut().rev().find_map(|i| match i { Item::Tool { edit: Some(e), .. } => Some(e), _ => None });
+        match last {
+            Some(e) => e.open = !e.open,
+            None => self.toast("no file change in this chat yet".to_string()),
+        }
+    }
+
+    /// `N files changed +A -R` over the tool cards after the last request, or None when no file changed.
+    pub fn edit_summary(&self) -> Option<String> {
+        let from = self.items.iter().rposition(|i| matches!(i, Item::User(_))).map(|i| i + 1).unwrap_or(0);
+        let (mut paths, mut added, mut removed): (Vec<&str>, usize, usize) = (Vec::new(), 0, 0);
+        for item in &self.items[from..] {
+            if let Item::Tool { edit: Some(e), state: ToolState::Done, .. } = item {
+                if !paths.contains(&e.path.as_str()) {
+                    paths.push(&e.path);
+                }
+                added += e.added;
+                removed += e.removed;
+            }
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        Some(format!("{} file{} changed +{} \u{2212}{}", paths.len(), if paths.len() == 1 { "" } else { "s" }, added, removed))
+    }
+
+    /// `/panel ...`: the answer line, or the error.
+    pub fn panel_command(&mut self, arg: &str) -> Result<String, String> {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        let section = |w: Option<&&str>| -> Result<String, String> {
+            let id = w.ok_or("name a section")?;
+            if panel::SECTIONS.contains(id) { Ok(id.to_string()) } else { Err(format!("\"{}\" is not a panel section. The sections are {}", id, panel::SECTIONS.join(", "))) }
+        };
+        match words.as_slice() {
+            [] | ["show"] => {
+                let p = &self.panel;
+                Ok(format!("panel {} on the {} · width {} · sections {} · collapsed {}", if self.sidebar { "open" } else { "closed" },
+                           if p.left { "left" } else { "right" }, p.width,
+                           self.panel_sections().join(", "), if p.collapsed.is_empty() { "none".to_string() } else { p.collapsed.join(", ") }))
+            }
+            ["on"] => { self.panel_set(serde_json::json!({"open": true}))?; self.sidebar = self.layout.shows_sidebar(); Ok("panel on".to_string()) }
+            ["off"] => { self.panel_set(serde_json::json!({"open": false}))?; self.sidebar = false; Ok("panel off".to_string()) }
+            ["left"] => { self.panel_set(serde_json::json!({"side": "left"}))?; Ok("panel on the left".to_string()) }
+            ["right"] => { self.panel_set(serde_json::json!({"side": "right"}))?; Ok("panel on the right".to_string()) }
+            ["width", n] => {
+                let n: u64 = n.parse().map_err(|_| format!("{} is not a width", n))?;
+                self.panel_set(serde_json::json!({"width": n}))?;
+                Ok(format!("panel width {}", n))
+            }
+            ["show", id] => { let id = section(Some(id))?; self.panel_set(serde_json::json!({"sections": {id.clone(): true}}))?; Ok(format!("section {} shown", id)) }
+            ["hide", id] => { let id = section(Some(id))?; self.panel_set(serde_json::json!({"sections": {id.clone(): false}}))?; Ok(format!("section {} hidden", id)) }
+            ["collapse", id] | ["expand", id] => {
+                let id = section(Some(id))?;
+                let collapse = words[0] == "collapse";
+                let mut collapsed = self.panel.collapsed.clone();
+                collapsed.retain(|c| *c != id);
+                if collapse {
+                    collapsed.push(id.clone());
+                }
+                self.panel_set(serde_json::json!({"collapsed": collapsed}))?;
+                Ok(format!("section {} {}", id, if collapse { "collapsed" } else { "expanded" }))
+            }
+            _ => Err("/panel on, off, left, right, width N, show ID, hide ID, collapse ID, expand ID".to_string()),
+        }
     }
 
     pub fn refresh_tabs(&mut self) {
@@ -469,6 +626,14 @@ impl App {
         self.side.plugins = self.plugin_rows.len();
         self.app_rows = apps::installed(&self.ctx);
         self.side.clusters = penelope_core::clusters::working(&self.ctx);
+        let rows = penelope_core::api::clusters_json(&self.ctx);
+        self.side.cluster_rows = rows.as_array().map(|a| a.iter()
+            .filter(|c| matches!(c["state"].as_str(), Some("queued" | "working" | "validating" | "killing")))
+            .map(|c| (c["name"].as_str().unwrap_or("").to_string(), c["state"].as_str().unwrap_or("").to_string(),
+                      c["done"].as_u64().unwrap_or(0) as usize, c["total"].as_u64().unwrap_or(0) as usize, c["eur"].as_f64().unwrap_or(0.0)))
+            .take(6).collect()).unwrap_or_default();
+        self.side.session_rows = penelope_core::sessions::all(&self.ctx).iter().rev().take(5)
+            .map(|s| (s["id"].as_str().unwrap_or("").to_string(), s["title"].as_str().unwrap_or("").to_string())).collect();
         self.side.cost = penelope_core::cost::budget_summary(&self.ctx);
         self.side.cursor = penelope_core::cursor::backend(&self.ctx).1;
         self.side.claude = penelope_core::auth::claude_status();
@@ -508,12 +673,14 @@ impl App {
         self.palette = palette;
         self.layout = module.layout;
         self.keys = keys;
-        self.sidebar = module.layout.shows_sidebar();
+        self.sidebar = module.layout.shows_sidebar() && self.panel.open;
+        self.ui = module.ui.clone();
         self.mod_restore = Some(previous);
         self.mod_name = Some(module.folder.clone());
         self.mod_startup = Some(module.startup.clone()).filter(|s| !s.is_empty());
 
         let mut warnings = module.warnings.clone();
+        warnings.extend(mods::check_panels(&self.ctx, &module));
         match &module.picture {
             Some(path) if path.is_file() => {
                 if let Err(error) = picture::set_path(path) {
@@ -541,7 +708,7 @@ impl App {
         let name = self.mod_name.clone().or_else(|| mods::active(&self.ctx)).unwrap_or_default();
         self.restore_previous();
         let _ = mods::set_active(&self.ctx, None);
-        format!("mod {} off · the previous theme, picture, layout and keys are back", name)
+        format!("mod {} off · the previous theme, picture, layout, keys and interface components are back", name)
     }
 
     fn restore_previous(&mut self) {
@@ -551,6 +718,7 @@ impl App {
         self.layout = layout;
         self.keys = keys;
         self.sidebar = sidebar;
+        self.ui = mods::Ui::default();
         picture::use_default();
         self.mod_name = None;
         self.mod_startup = None;
@@ -1296,6 +1464,7 @@ impl App {
 
     fn start_turn(&mut self, text: String) {
         self.save_checkpoint();
+        self.turn_base = self.tokens;
         let mut chat = self.chat.take().unwrap_or_else(Chat::new);
         self.cancel = chat.cancel.clone();
         self.pid = chat.pid.clone();
@@ -1434,16 +1603,20 @@ impl App {
                 Msg::Turn(TurnEvent::ToolStart { id, name, detail }) => {
                     self.tool_calls += 1;
                     self.streaming = false;
-                    self.items.push(Item::Tool { id, name, detail, state: ToolState::Running, summary: String::new() });
+                    self.items.push(Item::Tool { id, name, detail, state: ToolState::Running, summary: String::new(), edit: None });
                     self.scroll = 0;
                 }
-                Msg::Turn(TurnEvent::ToolEnd { id, ok, summary }) => {
+                Msg::Turn(TurnEvent::ToolEnd { id, ok, summary, path, added, removed, diff }) => {
                     let mut stored = false;
                     for item in self.items.iter_mut().rev() {
-                        if let Item::Tool { id: tid, state, summary: s, name, .. } = item {
+                        if let Item::Tool { id: tid, state, summary: s, name, edit, .. } = item {
                             if *tid == id {
                                 *state = if ok { ToolState::Done } else { ToolState::Failed };
                                 *s = summary;
+                                if let (true, Some(path)) = (ok, path) {
+                                    *edit = Some(EditNote { path, added: added.unwrap_or(0), removed: removed.unwrap_or(0),
+                                                            diff: diff.unwrap_or_default().lines().map(String::from).collect(), open: false });
+                                }
                                 stored = ok && name == "memory_note";
                                 break;
                             }
@@ -1531,6 +1704,9 @@ impl App {
                         }
                         Err(e) if e == "stopped" => self.note("■", "stopped", "the turn was stopped".to_string(), art::ASH),
                         Err(e) => self.items.push(Item::Error(e)),
+                    }
+                    if let Some(line) = self.edit_summary() {
+                        self.note("◆", "edits", line, art::SEA);
                     }
                     self.scroll = 0;
                     // The lasting rules of this session go to the shared memory at its end, without a model call.
@@ -2264,6 +2440,8 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
                         self.start_turn(prompt);
                     }
                     "new" => self.toast("/mod new \"what the mod should change\"".to_string()),
+                    "components" => self.pager("Components", mods::components_text()),
+                    "show" => self.pager("Mod ui", mods::show(&self.ctx)),
                     "on" if !arg.is_empty() => match self.apply_mod(arg) {
                         Ok((message, warnings)) => {
                             self.toast(message);
@@ -2292,9 +2470,13 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
                         }
                     }
                     "remove" => self.toast("/mod remove NAME".to_string()),
-                    other => self.toast(format!("/mod {} is none of list, new TEXT, on NAME, off, remove NAME", other)),
+                    other => self.toast(format!("/mod {} is none of list, new TEXT, on NAME, off, remove NAME, show, components", other)),
                 }
             }
+            "/panel" => match self.panel_command(rest.trim()) {
+                Ok(text) => self.toast(text),
+                Err(error) => self.toast(error),
+            },
             "/forget" if !rest.is_empty() => {
                 let report = tools::memory_forget(&self.ctx, rest, "auto");
                 self.note("↺", "unravel", report, art::SEA);
@@ -3001,6 +3183,16 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
             KeyCode::F(5) => self.command("/new"),
             KeyCode::F(6) => self.arm_delete_session(),
             KeyCode::F(7) => self.command("/app"),
+            KeyCode::F(8) => {
+                let n = self.panel_sections().len().max(1);
+                self.panel_focus = (self.panel_focus + 1) % n;
+            }
+            KeyCode::F(9) => {
+                if let Some(id) = self.panel_sections().get(self.panel_focus).copied() {
+                    self.panel_toggle(id);
+                }
+            }
+            KeyCode::Char('d') if alt && !ctrl => self.toggle_last_diff(),
             KeyCode::Char('e') if alt && !ctrl => self.cycle_main_effort(),
             KeyCode::BackTab => self.cycle_mode(),
             KeyCode::Char(c) if alt && c.is_ascii_digit() && c != '0' => self.open_tab(c as usize - '1' as usize),
@@ -3149,6 +3341,8 @@ fn help_text() -> String {
         page up, down    scroll the transcript (also the mouse wheel)\n\
         esc              stop the running turn, or empty the input\n\
         ctrl+c           empty the input, leave Penelope when it is empty\n\
+        f8, f9           next section of the side panel, collapse or expand it (a click on a title does the same)\n\
+        alt+d            show or hide the diff of the last file change\n\
         shift+drag       mark text with the mouse\n\nCommands\n");
     for c in COMMANDS {
         out.push_str(&format!("{:<10} {:<8} {}\n", c.name, c.key, c.help));
@@ -3259,6 +3453,7 @@ pub fn run(ctx: Ctx, resume: Option<serde_json::Value>) -> Result<(), String> {
                         Event::Paste(s) => app.paste(&s),
                         Event::Resize(..) => painter.reset(&mut std::io::stdout()),
                         Event::Mouse(m) => match m.kind {
+                            MouseEventKind::Down(MouseButton::Left) => app.click(m.column, m.row),
                             MouseEventKind::ScrollUp => app.scroll += 3,
                             MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
                             _ => {}
@@ -3361,7 +3556,7 @@ mod tests {
             screen(&mut a, w, h);
         }
         a.items.push(Item::User("how do commits work in this repo?".into()));
-        a.items.push(Item::Tool { id: "1".into(), name: "run".into(), detail: "git log --oneline".into(), state: ToolState::Running, summary: String::new() });
+        a.items.push(Item::Tool { id: "1".into(), name: "run".into(), detail: "git log --oneline".into(), state: ToolState::Running, summary: String::new(), edit: None });
         a.items.push(Item::Reply("# Commits\n\n- English\n- no emojis\n\n```\ngit commit -m \"text\"\n```".into()));
         a.items.push(Item::Error("the claude command ended without a result".into()));
         a.busy = Some(Instant::now());
@@ -3436,10 +3631,10 @@ mod tests {
         let mut a = app();
         a.items.push(Item::User("go".into()));
         a.busy = Some(Instant::now());
-        a.items.push(Item::Tool { id: "1".into(), name: "run".into(), detail: "ls".into(), state: ToolState::Done, summary: String::new() });
+        a.items.push(Item::Tool { id: "1".into(), name: "run".into(), detail: "ls".into(), state: ToolState::Done, summary: String::new(), edit: None });
         let thinking = screen(&mut a, 120, 40);
         assert!(thinking.contains("▓") && thinking.contains("warping the loom"), "a finished step is a row of cloth: {}", thinking);
-        a.items.push(Item::Tool { id: "2".into(), name: "run".into(), detail: "ls".into(), state: ToolState::Running, summary: String::new() });
+        a.items.push(Item::Tool { id: "2".into(), name: "run".into(), detail: "ls".into(), state: ToolState::Running, summary: String::new(), edit: None });
         assert!(screen(&mut a, 120, 40).contains("a tool runs"));
         a.side.clusters = 2;
         assert!(screen(&mut a, 120, 40).contains("2 clusters weaving"));
@@ -3464,7 +3659,7 @@ mod tests {
         a.items.push(Item::Reply("Three files: **a**, `b` and c.".into()));
         let chat = screen(&mut a, 120, 40);
         assert!(chat.contains("list the files") && chat.contains("Three files: a, b and c."), "{}", chat);
-        assert!(chat.contains("MEMORY") && chat.contains("awake") && chat.contains("CREW") && chat.contains("utis"), "{}", chat);
+        assert!(chat.contains("MEMORY") && chat.contains("awake") && chat.contains("SUBAGENTS") && chat.contains("utis"), "{}", chat);
         let narrow = screen(&mut a, 70, 24);
         assert!(!narrow.contains("MEMORY") && narrow.contains("[#|#]"), "{}", narrow);
     }
@@ -4496,6 +4691,212 @@ mod tests {
             _ => panic!("help must open the pager"),
         }
         assert!(COMMANDS.iter().any(|c| c.name == "/mod"));
+    }
+
+    fn chat_app() -> App {
+        let mut a = app();
+        a.items.push(Item::User("list the files".into()));
+        a.items.push(Item::Reply("Three files.".into()));
+        a
+    }
+
+    #[test]
+    fn a_mod_hides_components_and_the_space_goes_to_the_rest() {
+        let mut a = chat_app();
+        a.tabs = vec![("s1".into(), "first".into())];
+        let before = screen(&mut a, 160, 40);
+        assert!(before.contains("MEMORY") && before.contains("SESSIONS") && before.contains("f2 list"), "{}", before);
+        assert!(before.contains("enter") && before.contains("send"), "the hints show by default");
+        put_mod(&a, "quiet", serde_json::json!({"name": "Quiet", "ui": {"hide": ["tabs", "panel.memory", "hints", "footer"]}}));
+        a.command("/mod on quiet");
+        let after = screen(&mut a, 160, 40);
+        assert!(!after.contains("f2 list") && !after.contains("MEMORY") && !after.contains("alt+enter") && !after.contains("penelope 0."), "{}", after);
+        assert!(after.contains("SESSIONS") && after.contains("list the files"), "{}", after);
+        let first_row = |text: &str| text.lines().position(|l| l.contains("list the files")).unwrap();
+        assert!(first_row(&after) < first_row(&before), "the freed tab row moves the chat up");
+        a.command("/mod off");
+        assert!(a.ui.is_empty());
+        let back = screen(&mut a, 160, 40);
+        assert!(back.contains("MEMORY") && back.contains("f2 list"), "{}", back);
+    }
+
+    #[test]
+    fn a_mod_renames_orders_and_compacts() {
+        let mut a = chat_app();
+        a.items.push(Item::Tool { id: "1".into(), name: "run".into(), detail: "ls".into(), state: ToolState::Done, summary: String::new(), edit: None });
+        let spaced = screen(&mut a, 120, 40);
+        put_mod(&a, "words", serde_json::json!({"name": "Words", "ui": {
+            "labels": {"panel.tokens": "SPEND", "composer": "Tell me", "sidebar.header": "Ithaka"},
+            "order": {"sidebar": ["panel.tokens", "panel.plugins"]}, "density": "compact", "hide": ["transcript.tool"]}}));
+        a.command("/mod on words");
+        let text = screen(&mut a, 120, 40);
+        assert!(text.contains("SPEND") && !text.contains("TOKENS") && text.contains("Tell me") && text.contains("Ithaka"), "{}", text);
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{} missing in {}", needle, text));
+        assert!(at("SPEND") < at("EYES AND PLUGINS") && at("EYES AND PLUGINS") < at("SUBAGENTS"), "{}", text);
+        assert!(!text.contains("● run"), "the tool card is hidden");
+        let blank = |t: &str| t.lines().filter(|l| l.trim().is_empty()).count();
+        assert!(blank(&text) < blank(&spaced), "compact density removes spacer lines");
+        a.command("/mod off");
+        assert!(screen(&mut a, 120, 40).contains("TOKENS"));
+    }
+
+    #[test]
+    fn the_composer_cannot_be_hidden_by_a_mod() {
+        let mut a = chat_app();
+        put_mod(&a, "gone", serde_json::json!({"name": "Gone", "ui": {"hide": ["composer"]}}));
+        a.command("/mod on gone");
+        assert!(a.mod_name.is_none());
+        assert!(a.items.iter().any(|i| matches!(i, Item::Error(e) if e.contains("cannot be hidden"))));
+        assert!(screen(&mut a, 120, 40).contains("Ask Penelope anything"));
+    }
+
+    #[test]
+    fn mod_components_and_show_open_the_pager() {
+        let mut a = app();
+        a.command("/mod components");
+        match &a.overlay {
+            Overlay::Pager { title, lines, .. } => assert!(title == "Components" && lines.join("\n").contains("panel.subagents")),
+            _ => panic!("components must open the pager"),
+        }
+        press(&mut a, KeyCode::Esc);
+        put_mod(&a, "shown", serde_json::json!({"name": "Shown", "ui": {"hide": ["tabs"]}}));
+        a.command("/mod on shown");
+        a.command("/mod show");
+        match &a.overlay {
+            Overlay::Pager { lines, .. } => assert!(lines.join("\n").contains("\"tabs\""), "{:?}", lines),
+            _ => panic!("show must open the pager"),
+        }
+    }
+
+    #[test]
+    fn the_panel_has_five_sections_that_collapse_by_key_and_click_and_stay_collapsed() {
+        let mut a = chat_app();
+        let text = screen(&mut a, 120, 40);
+        for title in ["SUBAGENTS", "CLUSTERS", "SESSIONS", "CONTEXT", "TOKENS"] {
+            assert!(text.contains(title), "{} missing: {}", title, text);
+        }
+        assert!(text.contains("▾ TOKENS") && text.contains("last turn") && text.contains("0 of 200,000 tokens"), "{}", text);
+        // F8 moves the mark, F9 collapses the marked section
+        let order = a.panel_sections();
+        assert_eq!(&order[..5], &["subagents", "clusters", "sessions", "context", "tokens"]);
+        press(&mut a, KeyCode::F(8));
+        press(&mut a, KeyCode::F(9));
+        assert!(a.panel.is_collapsed("clusters"));
+        let text = screen(&mut a, 120, 40);
+        assert!(text.contains("▸ CLUSTERS") && !text.contains("none working\n"), "{}", text);
+        // a click on the title of TOKENS
+        let hit = a.panel_hits.borrow().iter().find(|(_, id)| id == "tokens").map(|(r, _)| *r).unwrap();
+        a.click(hit.x + 3, hit.y);
+        assert!(a.panel.is_collapsed("tokens"));
+        assert!(screen(&mut a, 120, 40).contains("▸ TOKENS"));
+        a.click(hit.x + 3, hit.y);
+        assert!(!a.panel.is_collapsed("tokens"));
+        // the choice is in config.json, so a new start reads it
+        let file: serde_json::Value = serde_json::from_str(&fs::read_to_string(a.ctx.root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(file["panel"]["collapsed"], serde_json::json!(["clusters"]));
+        let b = App::new(penelope_core::config::load(&a.ctx.root));
+        assert!(b.panel.is_collapsed("clusters") && !b.panel.is_collapsed("tokens"));
+    }
+
+    #[test]
+    fn panel_commands_change_the_side_the_width_and_the_sections() {
+        let mut a = chat_app();
+        a.command("/panel left");
+        assert!(a.panel.left);
+        let text = screen(&mut a, 120, 40);
+        let col = text.lines().find(|l| l.contains("SUBAGENTS")).unwrap().find("SUBAGENTS").unwrap();
+        assert!(col < 20, "the panel is on the left: {}", col);
+        a.command("/panel right");
+        a.command("/panel width 40");
+        assert_eq!(a.panel.width, 40);
+        a.command("/panel width 99");
+        assert_eq!(a.panel.width, 40, "a wrong width changes nothing");
+        a.command("/panel hide plan");
+        a.command("/panel hide sessions");
+        a.command("/panel collapse memory");
+        assert!(!a.panel.shown("sessions") && a.panel.is_collapsed("memory"));
+        let text = screen(&mut a, 120, 40);
+        assert!(!text.contains("SESSIONS") && text.contains("▸ MEMORY"), "{}", text);
+        a.command("/panel show sessions");
+        a.command("/panel expand memory");
+        assert!(a.panel.shown("sessions") && !a.panel.is_collapsed("memory"));
+        a.command("/panel off");
+        assert!(!a.sidebar && !a.panel.open);
+        assert!(!screen(&mut a, 120, 40).contains("SUBAGENTS"));
+        a.command("/panel on");
+        assert!(a.sidebar && screen(&mut a, 120, 40).contains("SUBAGENTS"));
+        assert!(a.panel_command("collapse nothing").unwrap_err().contains("subagents"));
+        assert!(a.panel_command("sideways").is_err());
+        let json = penelope_core::api::panel_json(&a.ctx);
+        assert_eq!((json["side"].as_str(), json["width"].as_u64(), json["open"].as_bool()), (Some("right"), Some(40), Some(true)));
+        assert!(COMMANDS.iter().any(|c| c.name == "/panel"));
+        a.command("/help");
+        match &a.overlay {
+            Overlay::Pager { lines, .. } => assert!(lines.join("\n").contains("/panel") && lines.join("\n").contains("f8, f9")),
+            _ => panic!("help must open the pager"),
+        }
+    }
+
+    #[test]
+    fn the_context_section_shows_the_bar_and_the_percent() {
+        let mut a = chat_app();
+        a.ctx.cfg["main"]["context_limit"] = serde_json::json!(1000);
+        let mut chat = Chat::new();
+        chat.input_tokens = 10;
+        a.chat = Some(chat);
+        assert!(screen(&mut a, 120, 40).contains("0 of 1,000 tokens"));
+    }
+
+    fn edit_end(id: &str, path: &str, added: usize, removed: usize) -> Msg {
+        Msg::Turn(TurnEvent::ToolEnd { id: id.into(), ok: true, summary: "done".into(), path: Some(path.into()), added: Some(added), removed: Some(removed),
+                                       diff: Some("-    2  old\n+    2  new\n+    3  more".into()) })
+    }
+
+    #[test]
+    fn a_file_change_card_shows_path_and_counts_and_alt_d_opens_the_diff() {
+        let mut a = app();
+        a.items.push(Item::User("fix it".into()));
+        for (id, name) in [("1", "edit"), ("2", "write"), ("3", "edit")] {
+            a.tx.send(Msg::Turn(TurnEvent::ToolStart { id: id.into(), name: name.into(), detail: "x".into() })).unwrap();
+        }
+        a.tx.send(edit_end("1", "~/p/a.rs", 5, 2)).unwrap();
+        a.tx.send(edit_end("2", "~/p/b.rs", 10, 0)).unwrap();
+        a.tx.send(edit_end("3", "~/p/a.rs", 1, 1)).unwrap();
+        a.drain();
+        let text = screen(&mut a, 120, 40);
+        assert!(text.contains("~/p/a.rs +5 \u{2212}2") && text.contains("~/p/b.rs +10 \u{2212}0"), "{}", text);
+        assert!(!text.contains("+    3  more"), "the diff is closed first");
+        a.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        let text = screen(&mut a, 120, 40);
+        assert!(text.contains("+    3  more") && text.contains("-    2  old"), "{}", text);
+        a.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert!(!screen(&mut a, 120, 40).contains("+    3  more"));
+        assert_eq!(a.edit_summary().unwrap(), "2 files changed +16 \u{2212}3");
+        // a new request starts a new count
+        a.items.push(Item::User("next".into()));
+        assert!(a.edit_summary().is_none());
+    }
+
+    #[test]
+    fn the_end_of_a_turn_that_changed_files_adds_one_summary_line() {
+        let mut a = app();
+        a.items.push(Item::User("fix it".into()));
+        a.items.push(Item::Tool { id: "1".into(), name: "edit".into(), detail: "x".into(), state: ToolState::Running, summary: String::new(), edit: None });
+        a.tx.send(edit_end("1", "~/p/a.rs", 4, 1)).unwrap();
+        a.drain();
+        a.tx.send(Msg::Done(Box::new(Chat::new()), Ok("done".into()))).unwrap();
+        a.drain();
+        assert!(a.items.iter().any(|i| matches!(i, Item::Note { label: "edits", text, .. } if text == "1 file changed +4 \u{2212}1")), "{}", screen(&mut a, 120, 40));
+        // the counts survive a stored transcript
+        let stored: Vec<serde_json::Value> = a.items.iter().map(item_json).collect();
+        let back: Vec<Item> = stored.iter().filter_map(item_from).collect();
+        assert!(back.iter().any(|i| matches!(i, Item::Tool { edit: Some(e), .. } if e.added == 4 && e.removed == 1 && e.path == "~/p/a.rs")));
+        let mut b = app();
+        b.items.push(Item::User("read".into()));
+        b.items.push(Item::Tool { id: "1".into(), name: "read".into(), detail: "x".into(), state: ToolState::Done, summary: "ok".into(), edit: None });
+        b.tx.send(Msg::Done(Box::new(Chat::new()), Ok("done".into()))).unwrap();
+        b.drain();
+        assert!(!b.items.iter().any(|i| matches!(i, Item::Note { label: "edits", .. })));
     }
 
     #[test]

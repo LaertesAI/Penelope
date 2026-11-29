@@ -572,7 +572,7 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
                     "rawInput": {"detail": detail}
                 }));
             }
-            backend::Event::ToolEnd { id, ok, summary } => {
+            backend::Event::ToolEnd { id, ok, summary, .. } => {
                 let tool_id = if id.is_empty() { last_tool.clone().unwrap_or_else(|| "tool".to_string()) } else { id };
                 let summary: String = summary.chars().take(4000).collect();
                 protocol.update(session_id, json!({

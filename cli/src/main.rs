@@ -105,6 +105,8 @@ penelope plugin new NAME [--skill] [--mcp]
                               write a plugin skeleton (manifest and one example file) into .penelope/plugins/NAME and check it
 penelope mod new NAME         write a mod skeleton into .penelope/mods/NAME and check it
 penelope mod list             the mods of this project
+penelope mod components       the interface components a mod can hide, rename or order
+penelope mod show             the ui block of the active mod
 penelope app new NAME         write an app skeleton into .penelope/apps/NAME and check it
 penelope plugin list          show the registered plugins and whether the tools of their MCP servers are allowed
 penelope plugin allow NAME    put the tools of a plugin's MCP servers on the allow list of the main model
@@ -491,6 +493,8 @@ fn main() {
                 Ok(text) => print!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             },
+            Some("components") => print!("{}", penelope_core::mods::components_text()),
+            Some("show") => print!("{}", penelope_core::mods::show(&ctx)),
             _ => print!("{}", penelope_core::mods::report(&ctx)),
         },
         "app" => match apps::cli(&ctx, &args[1..]) {
@@ -1065,7 +1069,11 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Thinking(s) => emit(serde_json::json!({"event": "thinking", "text": s})),
         backend::Event::Text(s) => emit(serde_json::json!({"event": "text", "text": s})),
         backend::Event::ToolStart { id, name, detail } => emit(serde_json::json!({"event": "tool_start", "id": id, "name": name, "detail": detail})),
-        backend::Event::ToolEnd { id, ok, summary } => emit(serde_json::json!({"event": "tool_end", "id": id, "ok": ok, "summary": summary})),
+        backend::Event::ToolEnd { id, ok, summary, path, added, removed, diff } => {
+            let mut line = serde_json::json!({"event": "tool_end", "id": id, "ok": ok, "summary": summary});
+            if let Some(path) = path { line["path"] = serde_json::json!(path); line["added"] = serde_json::json!(added); line["removed"] = serde_json::json!(removed); line["diff"] = serde_json::json!(diff); }
+            emit(line)
+        }
         backend::Event::Masked(n) => emit(serde_json::json!({"event": "masked_request", "items": n})),
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
     });
