@@ -97,7 +97,8 @@ fn the_plain_bridge_speaks_mitos_and_finishes_a_batch_after_its_client_leaves() 
     let id = by_id(4)["result"]["id"].as_str().unwrap().to_string();
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(jobs.join(format!("{}.json", id))).unwrap()).unwrap();
     assert_eq!(doc["state"], "done");
-    assert_eq!(std::fs::read_to_string(cwd.join("state.txt")).unwrap(), "one\ntwo\n");
+    // The fake child writes with the platform line ending; Windows gives \r\n.
+    assert_eq!(std::fs::read_to_string(cwd.join("state.txt")).unwrap().replace("\r\n", "\n"), "one\ntwo\n");
     let argv: Value = serde_json::from_str(&std::fs::read_to_string(cwd.join("state.txt.argv")).unwrap()).unwrap();
     assert_eq!(argv, json!(["--root", "kept"]), "the flags of the server are the server's own");
 }
@@ -158,7 +159,7 @@ fn a_shared_bridge_serves_status_and_a_connect_shim() {
     let _ = shim.wait();
     let status = String::from_utf8(penelope(&cwd).args(["mitos", "status", "cli"]).output().unwrap().stdout).unwrap();
     assert!(status.contains("revision: 1"), "{}", status);
-    assert_eq!(std::fs::read_to_string(cwd.join("state.txt")).unwrap(), "via shim\n");
+    assert_eq!(std::fs::read_to_string(cwd.join("state.txt")).unwrap().replace("\r\n", "\n"), "via shim\n");
 }
 
 #[test]
