@@ -41,6 +41,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The tool that returns full schemas in the `index` variant.
 pub const DESCRIBE: &str = "tool_describe";
+/// Tools used in at least 5 % of the 190 measured runs. The hybrid index keeps their full schemas.
+pub const CORE_TOOLS: &[&str] = &["run", "run_detail", "job_start", "read", "write", "edit", "undo", "tree", "memory_go", "check", "http_request", "verify_fix"];
 /// The most task runs at once.
 pub const MAX_JOBS: usize = 3;
 /// The time one turn may take before its process group is killed.
@@ -117,6 +119,8 @@ pub fn extra_variants(provider: &str, model: &str) -> Vec<Variant> {
     let effort = crate::providers::default_effort(provider, model);
     let base = Variant::default_for(effort);
     let mut out = vec![Variant { name: "stop-green".into(), stop: "green".into(), ..base.clone() }];
+    // Fabrik-H9: 12 core tools keep full schemas, the other 48 get an index. Named explicitly via --variants.
+    out.push(Variant { name: "index-hybrid".into(), tool_list: "index-hybrid".into(), ..base.clone() });
     // Two deliberate two-factor combinations (research loop 3, H6 and H7): the tool index or the text format with low effort.
     if effort == "high" && crate::providers::efforts(provider, model).contains(&"low") {
         out.push(Variant { name: "index-effort-low".into(), tool_list: "index".into(), effort: "low".into(), ..base.clone() });
@@ -241,12 +245,21 @@ pub fn typed_call(full: &[Value], call: &crate::llm::ToolCall) -> crate::llm::To
 
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
-    let tools = if model["tool_list"].as_str() == Some("index") {
-        let mut index: Vec<Value> = tools.iter().map(crate::mitos::index_entry).collect();
-        index.push(describe_spec());
-        index
-    } else {
-        tools
+    let list = model["tool_list"].as_str().unwrap_or("full");
+    let tools = match list {
+        "index-hybrid" => {
+            let mut shaped: Vec<Value> = tools.iter().map(|t| {
+                if CORE_TOOLS.contains(&t["name"].as_str().unwrap_or("")) { t.clone() } else { crate::mitos::index_entry(t) }
+            }).collect();
+            shaped.push(describe_spec());
+            shaped
+        }
+        "index" => {
+            let mut index: Vec<Value> = tools.iter().map(crate::mitos::index_entry).collect();
+            index.push(describe_spec());
+            index
+        }
+        _ => tools,
     };
     if model["tool_format"].as_str() != Some("text") {
         return (tools, system);
@@ -1183,6 +1196,12 @@ mod tests {
         let (tools, _) = shape_tools(&json!({"tool_list": "index"}), specs.clone(), "rules".into());
         assert_eq!(tools.len(), n + 1);
         assert!(tools.iter().filter(|t| t["name"] != DESCRIBE).all(|t| t["inputSchema"] == json!({"type": "object"})));
+        let (hybrid, _) = shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), "rules".into());
+        assert_eq!(hybrid.len(), n + 1);
+        let read = hybrid.iter().find(|t| t["name"] == "read").unwrap();
+        assert!(read["inputSchema"]["properties"].is_object(), "core tools keep full schemas");
+        let screen = hybrid.iter().find(|t| t["name"] == "screen").unwrap();
+        assert_eq!(screen["inputSchema"], json!({"type": "object"}), "rare tools get the index");
         let (text, ok) = describe(&specs, &json!({"names": ["read", "nope"]}));
         assert!(ok && text.contains("\"unknown\":[\"nope\"]") && text.contains("properties"));
     }
@@ -1536,10 +1555,12 @@ mod tests {
         let base = variants("opencode", "deepseek-v4.1-flash");
         assert!(!base.iter().any(|v| v.name == "stop-green"), "a plain calibration leaves it out");
         let extra = extra_variants("opencode", "deepseek-v4.1-flash");
-        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-effort-low", "text-effort-low"]);
-        let combo = &extra[1];
-        assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
+        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-hybrid", "index-effort-low", "text-effort-low"]);
+        let hybrid = &extra[1];
+        assert_eq!((hybrid.tool_list.as_str(), hybrid.stop.as_str()), ("index-hybrid", ""));
         let combo = &extra[2];
+        assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
+        let combo = &extra[3];
         assert_eq!((combo.tool_format.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("text", "low", ""));
         let x = &extra[0];
         assert_eq!(x.name, "stop-green");
