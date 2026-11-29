@@ -458,9 +458,113 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
 /// One replacement of an `edit` call: the old text, the new text, and whether every occurrence changes.
 pub type Replacement = (String, String, bool);
 
+/// A place in the text that holds the old text of a replacement apart from the leading whitespace of its lines.
+struct Tolerant {
+    start: usize,
+    end: usize,
+    /// The new text with the same offset applied that the old text needed.
+    new: String,
+    /// What differed, for the answer of the tool.
+    offset: String,
+}
+
+enum Near {
+    /// No line window matches, or the lines differ by more than one shared offset.
+    None,
+    /// Several windows match; the 1-based first lines of them.
+    Many(Vec<usize>),
+    One(Tolerant),
+}
+
+fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+fn describe_ws(ws: &str) -> String {
+    let (spaces, tabs) = (ws.matches(' ').count(), ws.matches('\t').count());
+    match (spaces, tabs) {
+        (n, 0) => format!("{} {}", n, if n == 1 { "space" } else { "spaces" }),
+        (0, n) => format!("{} {}", n, if n == 1 { "tab" } else { "tabs" }),
+        (a, b) => format!("{} spaces and {} tabs", a, b),
+    }
+}
+
+/// Looks for whole lines of `text` that equal the lines of `old` when the leading spaces and tabs of every line are
+/// ignored. It accepts a single window, and only if the lines differ by one offset that is the same for every line that
+/// has text: the file indents each line by the same extra whitespace as the old text, or by the same amount less. The
+/// new text is then moved by that offset. A text that differs in anything else, or by an offset that changes from
+/// line to line, is no match.
+fn near_match(text: &str, old: &str, new: &str) -> Near {
+    let trailing = old.ends_with('\n');
+    let want: Vec<&str> = old.strip_suffix('\n').unwrap_or(old).split('\n').collect();
+    if want.iter().all(|l| l.trim().is_empty()) {
+        return Near::None;
+    }
+    let key = |l: &str| l.trim_start_matches([' ', '\t']).to_string();
+    let wanted: Vec<String> = want.iter().map(|l| key(l)).collect();
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0;
+    for l in text.split('\n') {
+        lines.push((at, l));
+        at += l.len() + 1;
+    }
+    let mut hits: Vec<usize> = Vec::new();
+    if lines.len() >= want.len() {
+        for s in 0..=lines.len() - want.len() {
+            let last = lines[s + want.len() - 1];
+            // an old text that ends with a newline needs the newline in the file
+            if trailing && last.0 + last.1.len() + 1 > text.len() {
+                continue;
+            }
+            if (0..want.len()).all(|j| lines[s + j].1.trim_start_matches([' ', '\t']) == wanted[j]) {
+                hits.push(s);
+            }
+        }
+    }
+    if hits.len() > 1 {
+        return Near::Many(hits.iter().map(|s| text[..lines[*s].0].matches('\n').count() + 1).collect());
+    }
+    let Some(&s) = hits.first() else { return Near::None };
+    let pairs: Vec<(&str, &str)> = (0..want.len()).filter(|&j| !want[j].trim().is_empty()).map(|j| (indent_of(lines[s + j].1), indent_of(want[j]))).collect();
+    let (file0, old0) = pairs[0];
+    let (adds, offset) = if file0.ends_with(old0) {
+        (true, &file0[..file0.len() - old0.len()])
+    } else if old0.ends_with(file0) {
+        (false, &old0[..old0.len() - file0.len()])
+    } else {
+        return Near::None;
+    };
+    let uniform = pairs.iter().all(|(f, o)| if adds { f.len() == offset.len() + o.len() && f.starts_with(offset) && f.ends_with(o) } else { o.len() == offset.len() + f.len() && o.starts_with(offset) && o.ends_with(f) });
+    if !uniform {
+        return Near::None;
+    }
+    let mut moved: Vec<String> = Vec::new();
+    for line in new.split('\n') {
+        if line.trim().is_empty() {
+            moved.push(line.to_string());
+        } else if adds {
+            moved.push(format!("{}{}", offset, line));
+        } else if let Some(rest) = line.strip_prefix(offset) {
+            moved.push(rest.to_string());
+        } else {
+            return Near::None;
+        }
+    }
+    let last = lines[s + want.len() - 1];
+    let end = last.0 + last.1.len() + usize::from(trailing);
+    let said = if offset.is_empty() { "the lines differ only in blank lines".to_string() }
+               else if adds { format!("the file indents {} more than the old text", describe_ws(offset)) }
+               else { format!("the file indents {} less than the old text", describe_ws(offset)) };
+    Near::One(Tolerant { start: lines[s].0, end, new: moved.join("\n"), offset: said })
+}
+
 /// Replaces pieces of text in a file. Every old text has to occur once in the file as the replacements before it left
 /// it, or its `all` replaces every occurrence. The replacements happen in order and all of them or none: one that
 /// fails stops the call before the file changes. The person gets one question with one diff for the whole call.
+///
+/// When an old text does not occur, the lines of the file that equal it apart from their leading spaces and tabs are
+/// the next try: if exactly one place matches, with the same offset on every line, it is replaced, the new text moves
+/// by the same offset, and the answer says so. Two places or more, or an offset that varies, change nothing.
 pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> String {
     let p = resolve(path, cwd);
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
@@ -475,6 +579,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     let many = replacements.len() > 1;
     let (mut after, mut places, mut first_line, mut lines) = (text.clone(), 0usize, usize::MAX, (0usize, 0usize));
+    let mut tolerant: Vec<String> = Vec::new();
     for (i, (old, new, all)) in replacements.iter().enumerate() {
         let which = if many { format!("replacement {} of {}: ", i + 1, replacements.len()) } else { String::new() };
         let unchanged = if many { " NOT changed, no replacement of this call was applied." } else { "" };
@@ -483,6 +588,23 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
         }
         let count = after.matches(old.as_str()).count();
         if count == 0 {
+            match near_match(&after, old, new) {
+                Near::One(t) => {
+                    first_line = first_line.min(after[..t.start].matches('\n').count() + 1);
+                    places += 1;
+                    lines = (lines.0 + old.lines().count(), lines.1 + new.lines().count());
+                    after = format!("{}{}{}", &after[..t.start], t.new, &after[t.end..]);
+                    tolerant.push(format!("{}{}", if many { format!("replacement {}: ", i + 1) } else { String::new() }, t.offset));
+                    continue;
+                }
+                Near::Many(at) => {
+                    let total = at.len();
+                    let at: Vec<String> = at.iter().take(5).map(|n| n.to_string()).collect();
+                    return format!("{}the old text does not occur in {} exactly, and ignoring leading whitespace it matches {} places (lines {}). Add surrounding lines until it matches one place.{}",
+                                   which, show(&p), total, at.join(", "), unchanged);
+                }
+                Near::None => {}
+            }
             return format!("{}the old text does not occur in {}. Read the file and copy the lines exactly.{}", which, show(&p), unchanged);
         }
         if count > 1 && !all {
@@ -504,7 +626,14 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     keep_for_undo(ctx, &p, &what);
     let level = crate::gates::edit_level(ctx, &p);
     match fs::write(&p, after) {
-        Ok(()) => { crate::gates::note(ctx, &p, level); format!("done: {}", what) }
+        Ok(()) => {
+            crate::gates::note(ctx, &p, level);
+            if tolerant.is_empty() {
+                format!("done: {}", what)
+            } else {
+                format!("done: {}. A whitespace-tolerant match was used ({}); the new text was moved by the same offset. Read the changed lines to check them.", what, tolerant.join("; "))
+            }
+        }
         Err(e) => format!("cannot write {}: {}", show(&p), e),
     }
 }
@@ -790,6 +919,78 @@ mod tests {
         assert!(copied.starts_with("NOT written") && copied.contains("2 [masked:...]"), "{}", copied);
         assert!(write(&ctx, "n.txt", "Herr [masked:name] Berg\n", &cwd).starts_with("NOT written"));
         assert_eq!(fs::read_to_string(dir.join("n.txt")).unwrap(), original.replace("Montag", "Dienstag"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tolerant_fixture(name: &str, body: &str) -> (Ctx, PathBuf, String) {
+        let (ctx, dir) = ctx(name, "all");
+        let cwd = dir.to_string_lossy().to_string();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("c.json"), body).unwrap();
+        (ctx, dir, cwd)
+    }
+
+    const JSON: &str = "{\n    \"server\": {\n        \"host\": \"a\",\n        \"port\": 8080,\n        \"tls\": false\n    },\n    \"log\": {\n        \"level\": \"info\"\n    }\n}\n";
+
+    #[test]
+    fn a_unique_near_miss_in_the_indentation_is_applied_and_reported() {
+        let (ctx, dir, cwd) = tolerant_fixture("near-hit", JSON);
+        // every line of the old text has 2 spaces less than the file: the first replacement is exact, the second is a near miss
+        let list: Vec<Replacement> = vec![
+            ("\"level\": \"info\"".to_string(), "\"level\": \"warn\"".to_string(), false),
+            ("  \"server\": {\n      \"host\": \"a\",\n      \"port\": 8080,\n      \"tls\": false\n  },".to_string(), "  \"server\": {\n      \"host\": \"a\",\n      \"port\": 9090,\n      \"tls\": true,\n      \"mode\": \"fast\"\n  },".to_string(), false),
+        ];
+        let done = edit(&ctx, "c.json", &list, &cwd);
+        assert!(done.starts_with("done: edit") && done.contains("whitespace-tolerant"), "{}", done);
+        assert!(done.contains("replacement 2") && done.contains("2 spaces more"), "{}", done);
+        // the near miss starts at the line of "server" and ends at its closing brace: the replaced block is indented by the file's width
+        let after = fs::read_to_string(dir.join("c.json")).unwrap();
+        assert!(after.contains("    \"server\": {\n        \"host\": \"a\",\n        \"port\": 9090,\n        \"tls\": true,\n        \"mode\": \"fast\"\n    },\n"), "{}", after);
+        assert!(after.contains("\"level\": \"warn\"") && after.starts_with("{\n") && after.ends_with("}\n"));
+        // a file that indents less than the old text
+        fs::write(dir.join("d.txt"), "if x:\n  a = 1\n  b = 2\n").unwrap();
+        let less = edit(&ctx, "d.txt", &one("    a = 1\n    b = 2\n", "    a = 1\n    c = 3\n    b = 2\n"), &cwd);
+        assert!(less.contains("whitespace-tolerant") && less.contains("2 spaces less"), "{}", less);
+        assert_eq!(fs::read_to_string(dir.join("d.txt")).unwrap(), "if x:\n  a = 1\n  c = 3\n  b = 2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ambiguous_or_uneven_near_miss_is_refused_and_the_file_stays() {
+        let twice = "fn a() {\n    x();\n    y();\n}\nfn b() {\n        x();\n        y();\n}\n";
+        let (ctx, dir, cwd) = tolerant_fixture("near-many", twice);
+        let list: Vec<Replacement> = vec![
+            ("fn a()".to_string(), "fn a2()".to_string(), false),
+            ("  x();\n  y();".to_string(), "  z();".to_string(), false),
+        ];
+        let said = edit(&ctx, "c.json", &list, &cwd);
+        assert!(said.contains("replacement 2 of 2") && said.contains("matches 2 places") && said.contains("NOT changed"), "{}", said);
+        assert_eq!(fs::read_to_string(dir.join("c.json")).unwrap(), twice, "no replacement of the call was applied");
+        // the offset changes from line to line: not one offset, no match
+        fs::write(dir.join("e.txt"), "a\n    b\n        c\n").unwrap();
+        let uneven = edit(&ctx, "e.txt", &one("a\n  b\n  c\n", "a\n  B\n  C\n"), &cwd);
+        assert!(uneven.contains("does not occur") && !uneven.contains("whitespace-tolerant"), "{}", uneven);
+        // other text differs, not only the indentation
+        let other = edit(&ctx, "e.txt", &one("a\n  x\n", "a\n"), &cwd);
+        assert!(other.contains("does not occur"), "{}", other);
+        assert_eq!(fs::read_to_string(dir.join("e.txt")).unwrap(), "a\n    b\n        c\n");
+        // a block of blank lines matches everywhere, so it matches nowhere
+        assert!(edit(&ctx, "e.txt", &one("  \n", "x\n"), &cwd).contains("does not occur"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exact_match_is_applied_as_before_without_a_note() {
+        let (ctx, dir, cwd) = tolerant_fixture("near-exact", JSON);
+        // the exact text occurs once; a text with other indentation that would also match a window is not looked at
+        let exact = edit(&ctx, "c.json", &one("        \"port\": 8080,\n        \"tls\": false", "        \"port\": 1,\n        \"tls\": true"), &cwd);
+        assert!(exact.starts_with("done: edit") && !exact.contains("whitespace"), "{}", exact);
+        let two = edit(&ctx, "c.json", &[("\"host\"".to_string(), "\"name\"".to_string(), false), ("\"level\"".to_string(), "\"lvl\"".to_string(), false)], &cwd);
+        assert!(two.starts_with("done: edit") && !two.contains("tolerant"), "{}", two);
+        assert!(fs::read_to_string(dir.join("c.json")).unwrap().contains("        \"port\": 1,\n        \"tls\": true"));
+        // an old text that occurs twice exactly is still refused, even though one place is the indentation of the other
+        fs::write(dir.join("f.txt"), "  a\n  a\n").unwrap();
+        assert!(edit(&ctx, "f.txt", &one("  a", "b"), &cwd).contains("occurs 2 times"));
         let _ = fs::remove_dir_all(&dir);
     }
 

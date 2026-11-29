@@ -270,6 +270,38 @@ def speed(bin_, st, reps=15):
     return res
 
 
+def warmcold(bin_, st, reps=30):
+    """Kerkis `memory_find`: first call, warm calls, the first find after a `memory_add` and after a `memory note`
+    written by another process. Each find after a write also asks for the new entry, which must be found."""
+    f = st.facts
+    q = lambda i: {"query": "%s %s" % (f[i % 50]["attr"], f[i % 50]["ent"])}
+    m = Mcp(bin_, st.root, ["--allow-person"], os.path.join(st.base, "mcp-warm.err"))
+    m.hello()
+    out = {"n": st.n, "first_ms": round(m.call("memory_find", q(0))[1], 1)}
+    warm = [m.call("memory_find", q(i))[1] for i in range(1, reps + 1)]
+    out["warm"] = {"p50": pct(warm, 50), "p95": pct(warm, 95)}
+    after, adds, missed = [], [], 0
+    for i in range(reps):
+        adds.append(m.call("memory_add", {"ENT": "warmadd%d" % i, "ATT": "x", "VAL": "y%d" % i, "level": 1, "source": "bench", "cluster": "warm-add"})[1])
+        r, t = m.call("memory_find", {"query": "x warmadd%d" % i})
+        after.append(t)
+        missed += 0 if "warmadd%d" % i in text_of(r) else 1
+    out["after_add"] = {"p50": pct(after, 50), "p95": pct(after, 95), "add_p50": pct(adds, 50), "not_found": missed}
+    after, notes, missed = [], [], 0
+    for i in range(reps // 3):
+        notes.append(run_cli(bin_, st.root, ["memory", "note", "--path", "bench/warm%d" % (i % 5), "warmnote%d zeta about %s" % (i, f[i % 50]["ent"])])["ms"])
+        r, t = m.call("memory_find", {"query": "warmnote%d" % i})
+        after.append(t)
+        missed += 0 if "bench/warm" in text_of(r) else 1
+    out["after_note"] = {"p50": pct(after, 50), "p95": pct(after, 95), "note_cli_p50": pct(notes, 50), "not_found": missed}
+    again = [m.call("memory_find", q(i))[1] for i in range(reps)]
+    out["warm_again"] = {"p50": pct(again, 50), "p95": pct(again, 95)}
+    r, _ = m.call("memory_find", q(0))
+    out["first_fact_still_found"] = f[0]["ent"] in text_of(r)
+    m.close()
+    return out
+
+
 def rank_of(pointers, gold):
     for i, p in enumerate(pointers):
         if p["id"] in gold:
@@ -581,7 +613,7 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--dir", required=True)
     ap.add_argument("--notes", default="100,1000,10000,50000")
-    ap.add_argument("--sections", default="speed,quality,avail,privacy")
+    ap.add_argument("--sections", default="speed,quality,avail,privacy,warm")
     ap.add_argument("--avail-notes", type=int, default=1000)
     ap.add_argument("--json", default=None)
     a = ap.parse_args()
@@ -592,17 +624,17 @@ def main():
     os.makedirs(os.path.join(base, "home"), exist_ok=True)
     ENV["HOME"] = os.path.join(base, "home")
     sections = a.sections.split(",")
-    result = {"bin": a.bin, "speed": [], "quality": [], "privacy": []}
+    result = {"bin": a.bin, "speed": [], "quality": [], "privacy": [], "warm": []}
     for n in [int(x) for x in a.notes.split(",")]:
-        if not {"speed", "quality", "privacy"} & set(sections):
+        if not {"speed", "quality", "privacy", "warm"} & set(sections):
             break
         t = now_ms()
         st = Store(os.path.join(base, "n%d" % n), n).build()
         gen = round((now_ms() - t) / 1000, 1)
         print("== N=%d store built in %.1fs" % (n, gen), flush=True)
-        for name in ("quality", "privacy", "speed"):   # speed last: it writes notes into the store
+        for name in ("quality", "privacy", "warm", "speed"):   # speed last: it writes notes into the store
             if name in sections:
-                v = {"quality": quality, "privacy": privacy, "speed": speed}[name](a.bin, st)
+                v = {"quality": quality, "privacy": privacy, "speed": speed, "warm": warmcold}[name](a.bin, st)
                 if name == "speed":
                     v["gen_s"] = gen
                 result[name].append(v)

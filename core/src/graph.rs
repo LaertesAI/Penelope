@@ -185,6 +185,9 @@ pub struct Graph {
     adjacent: Vec<Vec<usize>>,
     /// The word lists of `find`, built on the first search and kept as long as the graph.
     finder: std::sync::OnceLock<FindIndex>,
+    /// Per waypoint node: modification time (ns) and size of its notes file when the node was read. `update` compares
+    /// them to find the waypoints that changed since.
+    stamps: HashMap<String, (u128, u64)>,
 }
 
 /// Word lists of a graph for `find`: which nodes hold a word in the title, in the id, in the text, or a word with the
@@ -197,6 +200,52 @@ struct FindIndex {
     stem: HashMap<String, Vec<u32>>,
     /// The lower-case path of every node, for the rule that a query word of 4 letters or more inside a path counts.
     path: Vec<String>,
+}
+
+impl FindIndex {
+    fn put(map: &mut HashMap<String, Vec<u32>>, word: &str, i: u32) {
+        match map.get_mut(word) {
+            Some(list) => {
+                if list.last() != Some(&i) {
+                    list.push(i);
+                }
+            }
+            None => {
+                map.insert(word.to_string(), vec![i]);
+            }
+        }
+    }
+
+    fn add_text(&mut self, i: u32, text: &str) {
+        for w in tokens(&text.to_lowercase()) {
+            FindIndex::put(&mut self.body, w, i);
+            FindIndex::put(&mut self.stem, &stem5(w), i);
+        }
+    }
+
+    /// Takes node `i` out of the lists of the words of its old text. A list may stay empty; `find` does not mind.
+    fn remove_text(&mut self, i: u32, text: &str) {
+        for w in tokens(&text.to_lowercase()) {
+            if let Some(list) = self.body.get_mut(w) {
+                list.retain(|&x| x != i);
+            }
+            if let Some(list) = self.stem.get_mut(&stem5(w)) {
+                list.retain(|&x| x != i);
+            }
+        }
+    }
+
+    /// Adds the node that sits at position `i` (the next free one).
+    fn add_node(&mut self, i: u32, n: &Node) {
+        for w in tokens(&n.title.to_lowercase()) {
+            FindIndex::put(&mut self.title, w, i);
+        }
+        for part in n.id.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()) {
+            FindIndex::put(&mut self.id, part, i);
+        }
+        self.add_text(i, &n.text);
+        self.path.push(n.path.to_lowercase());
+    }
 }
 
 /// The words of a lower-case text: runs of letters, digits, `+` and `#`.
@@ -246,6 +295,11 @@ impl Patterns {
             token: Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}_./-]*").unwrap(),
         }
     }
+}
+
+fn patterns() -> &'static Patterns {
+    static P: std::sync::OnceLock<Patterns> = std::sync::OnceLock::new();
+    P.get_or_init(Patterns::new)
 }
 
 fn trim_url(url: &str) -> String {
@@ -300,38 +354,70 @@ fn is_rule(id: &str, notes: &[String]) -> bool {
     (!notes.is_empty() && (id == "rules" || id.starts_with("rules/"))) || notes.iter().any(|n| crate::memory::scope_for(n) == "global")
 }
 
+fn file_stamp(path: &Path) -> (u128, u64) {
+    let m = fs::metadata(path).ok();
+    let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    (t, m.map(|m| m.len()).unwrap_or(0))
+}
+
+/// The node of one waypoint, or none for the start of a memory that holds nothing. `prefix` is `p` or `g`.
+fn waypoint_node(m: &Memory, prefix: &str, scope: Scope, id: &str, uses: &Value, fallback_time: u64) -> Option<Node> {
+    let notes = m.notes_at(id);
+    if id.is_empty() && notes.is_empty() && m.kids(id).is_empty() {
+        return None;
+    }
+    let file = notes_file(&m.dir, id);
+    let meta = fs::metadata(&file).ok();
+    let changed = meta.as_ref().and_then(|x| x.modified().ok()).map(secs).unwrap_or(fallback_time);
+    let added = meta.as_ref().and_then(|x| x.created().ok()).map(secs).unwrap_or(changed).min(changed);
+    Some(Node {
+        title: m.title(id),
+        kind: if is_rule(id, &notes) { Kind::Rule } else { Kind::Note },
+        scope,
+        level: 3,
+        uses: uses[id].as_u64().unwrap_or(0),
+        added,
+        changed,
+        text: cut(&notes.join("\n"), TEXT_CAP),
+        path: file.file_name().map(|n| format!("{}/notes/{}", if scope == Scope::Global { "global-memory" } else { "memory" }, n.to_string_lossy())).unwrap_or_default(),
+        id: format!("{}:{}", prefix, id),
+    })
+}
+
 /// The waypoints of one memory as nodes and child edges. `prefix` is `p` or `g`.
-fn memory_nodes(m: &Memory, prefix: &str, scope: Scope, fallback_time: u64, out: &mut Vec<Node>, edges: &mut Vec<Edge>) {
+fn memory_nodes(m: &Memory, prefix: &str, scope: Scope, fallback_time: u64, out: &mut Vec<Node>, edges: &mut Vec<Edge>, stamps: &mut HashMap<String, (u128, u64)>) {
     let uses = read_json(&m.dir.join("uses.json"));
     let mut ids = vec![String::new()];
     ids.extend(m.waypoints());
     for id in ids {
-        let notes = m.notes_at(&id);
-        let kids = m.kids(&id);
-        if id.is_empty() && notes.is_empty() && kids.is_empty() {
-            continue;
+        let Some(node) = waypoint_node(m, prefix, scope, &id, &uses, fallback_time) else { continue };
+        stamps.insert(node.id.clone(), file_stamp(&notes_file(&m.dir, &id)));
+        for kid in m.kids(&id) {
+            edges.push(Edge { from: node.id.clone(), to: format!("{}:{}", prefix, kid), kind: EdgeKind::Child });
         }
-        let file = notes_file(&m.dir, &id);
-        let meta = fs::metadata(&file).ok();
-        let changed = meta.as_ref().and_then(|x| x.modified().ok()).map(secs).unwrap_or(fallback_time);
-        let added = meta.as_ref().and_then(|x| x.created().ok()).map(secs).unwrap_or(changed).min(changed);
-        let node_id = format!("{}:{}", prefix, id);
-        out.push(Node {
-            title: m.title(&id),
-            kind: if is_rule(&id, &notes) { Kind::Rule } else { Kind::Note },
-            scope,
-            level: 3,
-            uses: uses[&id].as_u64().unwrap_or(0),
-            added,
-            changed,
-            text: cut(&notes.join("\n"), TEXT_CAP),
-            path: file.file_name().map(|n| format!("{}/notes/{}", if scope == Scope::Global { "global-memory" } else { "memory" }, n.to_string_lossy())).unwrap_or_default(),
-            id: node_id.clone(),
-        });
-        for kid in kids {
-            edges.push(Edge { from: node_id.clone(), to: format!("{}:{}", prefix, kid), kind: EdgeKind::Child });
-        }
+        out.push(node);
     }
+}
+
+/// The entry of one log line (`index` counts from 0), or none for a line that is no entry.
+fn log_node(name: &str, index: usize, line: &str) -> Option<Node> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let text = v["text"].as_str()?;
+    let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(format!("{}: ", key).as_str())).map(str::to_string);
+    let title = field("ENT").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| text.to_string());
+    let t = v["t"].as_u64().unwrap_or(0);
+    Some(Node {
+        id: format!("c:{}:{}", name, index + 1),
+        title: one_line(&title, 60),
+        kind: Kind::ClusterEntry,
+        scope: Scope::Cluster,
+        level: v["L"].as_u64().unwrap_or(3).min(3) as u8, // a line without L: unknown origin, treated as a person's
+        uses: 0,
+        added: t,
+        changed: t,
+        text: cut(text, TEXT_CAP),
+        path: format!("clusters/{}/memory.log:{}", name, index + 1),
+    })
 }
 
 /// The newest entries of every cluster log, each with its line number as the log counts it.
@@ -346,25 +432,7 @@ fn cluster_nodes(ctx: &Ctx, tail: usize) -> Vec<Node> {
         let body = String::from_utf8_lossy(&bytes).into_owned();
         let lines: Vec<(usize, &str)> = body.lines().enumerate().collect();
         let from = lines.len().saturating_sub(tail);
-        for (i, line) in &lines[from..] {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            let Some(text) = v["text"].as_str() else { continue };
-            let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(format!("{}: ", key).as_str())).map(str::to_string);
-            let title = field("ENT").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| text.to_string());
-            let t = v["t"].as_u64().unwrap_or(0);
-            out.push(Node {
-                id: format!("c:{}:{}", name, i + 1),
-                title: one_line(&title, 60),
-                kind: Kind::ClusterEntry,
-                scope: Scope::Cluster,
-                level: v["L"].as_u64().unwrap_or(3).min(3) as u8, // a line without L: unknown origin, treated as a person's
-                uses: 0,
-                added: t,
-                changed: t,
-                text: cut(text, TEXT_CAP),
-                path: format!("clusters/{}/memory.log:{}", name, i + 1),
-            });
-        }
+        out.extend(lines[from..].iter().filter_map(|(i, line)| log_node(&name, *i, line)));
     }
     out
 }
@@ -377,12 +445,13 @@ impl Graph {
     pub fn build_with(ctx: &Ctx, opts: &Opts) -> Graph {
         let mut nodes: Vec<Node> = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
+        let mut stamps: HashMap<String, (u128, u64)> = HashMap::new();
         let project = Memory::open(&ctx.root);
         let shared = crate::memory::shared(ctx);
         let stamp = |dir: &Path| fs::metadata(dir.join("map.json")).and_then(|m| m.modified()).map(secs).unwrap_or(opts.now);
         if opts.person {
-            memory_nodes(&project, "p", Scope::Project, stamp(&project.dir), &mut nodes, &mut edges);
-            memory_nodes(&shared, "g", Scope::Global, stamp(&shared.dir), &mut nodes, &mut edges);
+            memory_nodes(&project, "p", Scope::Project, stamp(&project.dir), &mut nodes, &mut edges, &mut stamps);
+            memory_nodes(&shared, "g", Scope::Global, stamp(&shared.dir), &mut nodes, &mut edges, &mut stamps);
         }
         let mut entries = cluster_nodes(ctx, opts.log_tail);
         entries.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.id.cmp(&b.id)));
@@ -392,7 +461,7 @@ impl Graph {
         entries.truncate(room);
         nodes.truncate(opts.max_nodes);
         nodes.extend(entries);
-        let mut graph = Graph { nodes, edges, total, truncated: total > opts.max_nodes || truncated_entries, ..Graph::default() };
+        let mut graph = Graph { nodes, edges, total, truncated: total > opts.max_nodes || truncated_entries, stamps, ..Graph::default() };
         graph.reindex();
         // A child edge to a waypoint the cap cut would point nowhere.
         let known: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -525,6 +594,209 @@ impl Graph {
         self.edges.extend(extra_edges);
     }
 
+    /// Adds a node at the end, with its slot in the index and in the word lists if those exist.
+    fn push_node(&mut self, n: Node) -> usize {
+        let at = self.nodes.len();
+        if let Some(ix) = self.finder.get_mut() {
+            ix.add_node(at as u32, &n);
+        }
+        self.index.insert(n.id.clone(), at);
+        self.adjacent.push(Vec::new());
+        self.nodes.push(n);
+        at
+    }
+
+    fn push_edge(&mut self, from: usize, to: usize, kind: EdgeKind) {
+        let e = self.edges.len();
+        self.edges.push(Edge { from: self.nodes[from].id.clone(), to: self.nodes[to].id.clone(), kind });
+        self.adjacent[from].push(e);
+        self.adjacent[to].push(e);
+    }
+
+    /// The file and link edges of one node added after the build, with the same rules for the derived nodes as
+    /// `link_text`: a derived node has the highest level of the nodes below 3 that name it and their times, or level 3
+    /// and the newest time of the person nodes if only those name it.
+    fn link_new(&mut self, at: usize, p: &Patterns) {
+        let (id, text, changed, level) = {
+            let n = &self.nodes[at];
+            (n.id.clone(), n.text.clone(), n.changed, n.level)
+        };
+        if text.is_empty() {
+            return;
+        }
+        for (kind, edge, prefix, values) in [(Kind::File, EdgeKind::File, "f", file_paths(p, &text)), (Kind::Link, EdgeKind::Link, "u", urls(p, &text))] {
+            for v in values {
+                let key = format!("{}:{}", prefix, v);
+                if key == id {
+                    continue;
+                }
+                let to = match self.index.get(&key).copied() {
+                    Some(to) => {
+                        let d = &mut self.nodes[to];
+                        if d.level == 3 && level < 3 {
+                            (d.level, d.changed, d.added) = (level, changed, changed);
+                        } else if d.level == 3 {
+                            d.changed = d.changed.max(changed);
+                            d.added = d.changed;
+                        } else if level < 3 {
+                            (d.level, d.changed, d.added) = (d.level.max(level), d.changed.max(changed), d.added.min(changed));
+                        }
+                        to
+                    }
+                    None => self.push_node(Node {
+                        id: key.clone(),
+                        title: if kind == Kind::File { v.rsplit('/').next().unwrap_or(&v).to_string() } else { cut(v.trim_start_matches("https://").trim_start_matches("http://"), 60) },
+                        kind, scope: Scope::Derived, level, uses: 0, added: changed, changed, text: String::new(), path: v.clone(),
+                    }),
+                };
+                self.push_edge(at, to, edge);
+            }
+        }
+    }
+
+    /// Brings a graph built for `find` up to date after the watched files changed from `old` to `new`, without reading
+    /// what did not change. It follows three kinds of change: lines appended to a cluster log, a note added to a
+    /// waypoint, a new waypoint. Anything else (a log that shrank, a waypoint that vanished, the use counts, a note
+    /// that names a file) returns false; the caller then builds the graph again. A false return can leave the graph
+    /// half updated, so the caller must drop it.
+    fn update(&mut self, ctx: &Ctx, old: &[(PathBuf, u128, u64)], new: &[(PathBuf, u128, u64)]) -> bool {
+        let before: HashMap<&Path, (u128, u64)> = old.iter().map(|(p, t, l)| (p.as_path(), (*t, *l))).collect();
+        let after: HashMap<&Path, (u128, u64)> = new.iter().map(|(p, t, l)| (p.as_path(), (*t, *l))).collect();
+        if before.keys().any(|p| !after.contains_key(p)) {
+            return false;
+        }
+        let clusters = ctx.root.join("clusters");
+        let project_map = ctx.root.join("memory").join("map.json");
+        let shared_map = shared_dir(ctx).join("map.json");
+        let (mut logs, mut project, mut shared) = (Vec::new(), false, false);
+        for (path, t, len) in new {
+            let was = before.get(path.as_path()).copied();
+            if was == Some((*t, *len)) {
+                continue;
+            }
+            if *path == project_map {
+                project = true;
+            } else if *path == shared_map {
+                shared = true;
+            } else if *path == clusters {
+                // a new cluster folder: its log shows up as a log below
+            } else if path.file_name().map(|n| n == "memory.log").unwrap_or(false) && path.parent().and_then(|d| d.parent()) == Some(clusters.as_path()) {
+                let from = was.map(|w| w.1).unwrap_or(0);
+                // a log only grows; one with the same size and a new time was written over
+                if *len < from || (*len == from && was.is_some()) {
+                    return false;
+                }
+                logs.push((path.clone(), from, *len));
+            } else {
+                return false;
+            }
+        }
+        let p = patterns();
+        if project && !self.update_waypoints("p", Scope::Project, &Memory::open(&ctx.root), p) {
+            return false;
+        }
+        if shared && !self.update_waypoints("g", Scope::Global, &crate::memory::shared(ctx), p) {
+            return false;
+        }
+        for (path, from, len) in logs {
+            if len == from {
+                continue;
+            }
+            let Some(name) = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()) else { return false };
+            let Ok(bytes) = fs::read(&path) else { return false };
+            let (from, len) = (from as usize, len as usize);
+            // the part that was read before must end at a line end, or the first new line would not be a new line
+            if bytes.len() < len || (from > 0 && bytes[from - 1] != b'\n') {
+                return false;
+            }
+            let first = bytes[..from].iter().filter(|&&b| b == b'\n').count();
+            let tail = String::from_utf8_lossy(&bytes[from..len]).into_owned();
+            for (k, line) in tail.lines().enumerate() {
+                if let Some(node) = log_node(&name, first + k, line) {
+                    // A build that ran after the stamps were taken may hold this line already.
+                    if self.index.contains_key(&node.id) {
+                        continue;
+                    }
+                    let at = self.push_node(node);
+                    self.total += 1;
+                    self.link_new(at, p);
+                }
+            }
+        }
+        true
+    }
+
+    /// The waypoints of one memory whose notes file differs from the one the nodes were read from, and the waypoints
+    /// that are new, with the child edge from their parent.
+    fn update_waypoints(&mut self, prefix: &str, scope: Scope, m: &Memory, p: &Patterns) -> bool {
+        let uses = read_json(&m.dir.join("uses.json"));
+        let fallback = fs::metadata(m.dir.join("map.json")).and_then(|x| x.modified()).map(secs).unwrap_or_else(|_| now());
+        let mut ids = vec![String::new()];
+        ids.extend(m.waypoints());
+        let mut seen: HashSet<String> = HashSet::new();
+        for id in ids {
+            let node_id = format!("{}:{}", prefix, id);
+            let stamp = file_stamp(&notes_file(&m.dir, &id));
+            match self.index.get(&node_id).copied() {
+                Some(at) => {
+                    seen.insert(node_id.clone());
+                    if self.stamps.get(&node_id) == Some(&stamp) {
+                        // a waypoint without a notes file takes the time of the map, as a build gives it
+                        if stamp == (0, 0) && self.nodes[at].changed != fallback {
+                            (self.nodes[at].changed, self.nodes[at].added) = (fallback, fallback);
+                        }
+                        continue;
+                    }
+                    let Some(fresh) = waypoint_node(m, prefix, scope, &id, &uses, fallback) else { return false };
+                    // the same files and links: only the time of the derived nodes that this person's note alone names moves
+                    let named = |t: &str| {
+                        let mut v: Vec<String> = file_paths(p, t).into_iter().map(|x| format!("f:{}", x)).chain(urls(p, t).into_iter().map(|x| format!("u:{}", x))).collect();
+                        v.sort();
+                        v
+                    };
+                    let keys = named(&self.nodes[at].text);
+                    if keys != named(&fresh.text) {
+                        return false;
+                    }
+                    for key in keys {
+                        if let Some(&d) = self.index.get(&key) {
+                            let d = &mut self.nodes[d];
+                            if d.level == 3 {
+                                d.changed = d.changed.max(fresh.changed);
+                                d.added = d.changed;
+                            }
+                        }
+                    }
+                    let old_text = std::mem::replace(&mut self.nodes[at].text, fresh.text.clone());
+                    if let Some(ix) = self.finder.get_mut() {
+                        ix.remove_text(at as u32, &old_text);
+                        ix.add_text(at as u32, &fresh.text);
+                    }
+                    let n = &mut self.nodes[at];
+                    (n.kind, n.changed, n.added) = (fresh.kind, fresh.changed, fresh.added);
+                    self.stamps.insert(node_id, stamp);
+                }
+                None => {
+                    let Some(fresh) = waypoint_node(m, prefix, scope, &id, &uses, fallback) else { continue };
+                    seen.insert(node_id.clone());
+                    let parent = id.rsplit_once('/').map(|(head, _)| head).unwrap_or("");
+                    let parent = (!id.is_empty()).then(|| self.index.get(&format!("{}:{}", prefix, parent)).copied());
+                    let at = self.push_node(fresh);
+                    self.total += 1;
+                    self.stamps.insert(node_id, stamp);
+                    match parent {
+                        Some(Some(from)) => self.push_edge(from, at, EdgeKind::Child),
+                        Some(None) => return false,
+                        None => {}
+                    }
+                    self.link_new(at, p);
+                }
+            }
+        }
+        let lead = format!("{}:", prefix);
+        !self.stamps.keys().any(|k| k.starts_with(&lead) && !seen.contains(k))
+    }
+
     fn reindex(&mut self) {
         self.index = self.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
         self.adjacent = vec![Vec::new(); self.nodes.len()];
@@ -612,31 +884,8 @@ impl Graph {
     fn finder(&self) -> &FindIndex {
         self.finder.get_or_init(|| {
             let mut ix = FindIndex::default();
-            fn add(map: &mut HashMap<String, Vec<u32>>, word: &str, i: u32) {
-                match map.get_mut(word) {
-                    Some(list) => {
-                        if list.last() != Some(&i) {
-                            list.push(i);
-                        }
-                    }
-                    None => {
-                        map.insert(word.to_string(), vec![i]);
-                    }
-                }
-            }
             for (i, n) in self.nodes.iter().enumerate() {
-                let i = i as u32;
-                for w in tokens(&n.title.to_lowercase()) {
-                    add(&mut ix.title, w, i);
-                }
-                for part in n.id.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()) {
-                    add(&mut ix.id, part, i);
-                }
-                for w in tokens(&n.text.to_lowercase()) {
-                    add(&mut ix.body, w, i);
-                    add(&mut ix.stem, &stem5(w), i);
-                }
-                ix.path.push(n.path.to_lowercase());
+                ix.add_node(i as u32, n);
             }
             ix
         })
@@ -730,13 +979,16 @@ fn stamp(path: &Path) -> (PathBuf, u128, u64) {
 
 /// The files whose change makes a built graph stale: the map and the use counts of both memories (every note writes the
 /// map) and every cluster log.
-fn watched(ctx: &Ctx) -> Vec<(PathBuf, u128, u64)> {
-    let shared = match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
+fn shared_dir(ctx: &Ctx) -> PathBuf {
+    match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
         None => crate::memory::global_dir(),
-    };
+    }
+}
+
+fn watched(ctx: &Ctx) -> Vec<(PathBuf, u128, u64)> {
     let mut out = Vec::new();
-    for dir in [ctx.root.join("memory"), shared] {
+    for dir in [ctx.root.join("memory"), shared_dir(ctx)] {
         out.push(stamp(&dir.join("map.json")));
         out.push(stamp(&dir.join("uses.json")));
     }
@@ -750,20 +1002,34 @@ fn watched(ctx: &Ctx) -> Vec<(PathBuf, u128, u64)> {
     out
 }
 
-/// The graph for `ctx`, built again only when a watched file changed or 30 seconds passed. A model that calls
-/// `memory_find` several times in a turn does not read every note each time.
+/// The root of every graph `cached` built from scratch. Tests count them to tell an update from a rebuild.
+#[cfg(test)]
+pub static FULL_BUILDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The graph for `ctx`. It is built again after 30 seconds. When a watched file changed before that, the graph is
+/// updated in place from the change (`Graph::update`: appended log lines, a note, a new waypoint) and built again only
+/// if the change is of another kind or somebody still holds the old graph. A model that calls `memory_find` several
+/// times in a turn does not read every note each time, and the first find after a write costs milliseconds, not a
+/// full read of the memory.
 pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
     use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let signature = watched(ctx);
-    if let Ok(map) = cache.lock() {
-        if let Some((old, at, graph)) = map.get(&ctx.root) {
-            if *old == signature && at.elapsed().as_secs() < 30 {
-                return Arc::clone(graph);
+    let taken = cache.lock().ok().and_then(|mut map| map.remove(&ctx.root));
+    if let Some((old, at, mut graph)) = taken {
+        if at.elapsed().as_secs() < 30 {
+            let fresh = old == signature || Arc::get_mut(&mut graph).map(|g| g.update(ctx, &old, &signature)).unwrap_or(false);
+            if fresh {
+                if let Ok(mut map) = cache.lock() {
+                    map.insert(ctx.root.clone(), (signature, at, Arc::clone(&graph)));
+                }
+                return graph;
             }
         }
     }
+    #[cfg(test)]
+    FULL_BUILDS.lock().unwrap().push(ctx.root.clone());
     let graph = Arc::new(Graph::build_with(ctx, &Opts::for_find()));
     if let Ok(mut map) = cache.lock() {
         if map.len() >= 8 {
@@ -1127,6 +1393,192 @@ pub mod tests {
         assert_eq!(c.get("c:c1-1:4").unwrap().level, 3);
         assert!(c.find("secret", 5, false).is_empty());
         assert!(!c.without_person().nodes.iter().any(|n| n.id == "c:c1-1:4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    fn full_builds(ctx: &Ctx) -> usize {
+        FULL_BUILDS.lock().unwrap().iter().filter(|r| **r == ctx.root).count()
+    }
+
+    /// The warm graph and one built from scratch hold the same nodes, edges and answers.
+    fn assert_same(warm: &Graph, ctx: &Ctx) {
+        let fresh = Graph::build_with(ctx, &Opts::for_find());
+        let key = |g: &Graph| {
+            let mut v: Vec<String> = g.nodes.iter().map(|n| format!("{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}", n.id, n.title, n.kind, n.scope, n.level, n.uses, n.added, n.changed, n.text, n.path)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(key(warm), key(&fresh), "nodes");
+        let edges = |g: &Graph| {
+            let mut v: Vec<String> = g.edges.iter().map(|e| format!("{}>{}:{}", e.from, e.to, e.kind.name())).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(edges(warm), edges(&fresh), "edges");
+        assert_eq!(warm.total, fresh.total);
+        for q in ["parser owner", "anyhow binary", "docs/PLAN.md", "lineaddedlater", "noteaddedlater", "x.pdf", "errors", "newbranch", "gone"] {
+            for person in [false, true] {
+                let ids = |g: &Graph| g.find(q, 20, person).into_iter().map(|p| format!("{} {}", p.id, p.score)).collect::<Vec<_>>();
+                assert_eq!(ids(warm), ids(&fresh), "find {:?} person {}", q, person);
+            }
+        }
+    }
+
+    fn append_log(ctx: &Ctx, lines: &[Value]) {
+        use std::io::Write;
+        let log = ctx.root.join("clusters").join("c1-1").join("memory.log");
+        let mut f = fs::OpenOptions::new().append(true).open(log).unwrap();
+        for l in lines {
+            writeln!(f, "{}", l).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_line_written_during_a_build_is_not_counted_twice() {
+        let (dir, ctx) = filled("zzdup");
+        let old = watched(&ctx);
+        append_log(&ctx, &[json!({"t": now(), "C": "c1-1", "L": 1, "text": "ENT: duringbuild\nVAL: one line"})]);
+        let mut g = Graph::build_with(&ctx, &Opts::for_find());
+        let total = g.total;
+        assert!(g.update(&ctx, &old, &watched(&ctx)));
+        assert_eq!(g.nodes.iter().filter(|n| n.id == "c:c1-1:4").count(), 1);
+        assert_eq!(g.total, total);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_line_added_to_a_warm_graph_is_found_without_a_rebuild() {
+        let (dir, ctx) = filled("warm-log");
+        let _ = cached(&ctx).find("parser", 5, true); // builds the word lists
+        let builds = full_builds(&ctx);
+        let t = now();
+        append_log(&ctx, &[
+            json!({"t": t, "C": "c1-1", "L": 1, "text": "ENT: lineaddedlater\nATT: owner\nVAL: see docs/PLAN.md and https://example.org/a"}),
+            json!({"t": t + 1, "C": "c1-1", "L": 3, "text": "ENT: secret\nVAL: person only, names ~/clients/x.pdf"}),
+            json!({"t": t + 2, "C": "c1-1", "L": 1, "text": "ENT: other\nVAL: names ~/clients/x.pdf too"}),
+        ]);
+        let g = cached(&ctx);
+        assert_eq!(full_builds(&ctx), builds, "an appended line updates the graph");
+        assert_eq!(g.find("lineaddedlater", 5, false)[0].id, "c:c1-1:4");
+        assert_eq!(g.get("f:docs/PLAN.md").unwrap().level, 2, "the level 2 line before keeps the highest level");
+        assert_eq!(g.get("f:~/clients/x.pdf").unwrap().level, 1, "a file a person's line and an agent line name has the agent's level");
+        assert!(g.find("secret", 5, false).is_empty() && !g.find("secret", 5, true).is_empty());
+        assert_same(&g, &ctx);
+        drop(g);
+        // a second append and a log of a new cluster
+        append_log(&ctx, &[json!({"t": t + 3, "C": "c1-1", "L": 1, "text": "ENT: again\nVAL: one more"})]);
+        let second = ctx.root.join("clusters").join("c2-1");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("memory.log"), format!("{}\n", json!({"t": t, "C": "c2-1", "L": 1, "text": "ENT: newcluster\nVAL: first line"}))).unwrap();
+        let g = cached(&ctx);
+        assert_eq!(full_builds(&ctx), builds, "a new log is read from its start");
+        assert!(g.get("c:c2-1:1").is_some() && g.get("c:c1-1:5").is_some());
+        assert_same(&g, &ctx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torn_or_rewritten_log_makes_a_rebuild_and_the_answer_stays_right() {
+        let (dir, ctx) = filled("warm-torn");
+        drop(cached(&ctx));
+        let log = ctx.root.join("clusters").join("c1-1").join("memory.log");
+        let builds = full_builds(&ctx);
+        // half a line at the end of the file, then the rest of it and a new line
+        let mut text = fs::read_to_string(&log).unwrap();
+        text.push_str("{\"t\": 1, \"L\": 1, \"te");
+        fs::write(&log, &text).unwrap();
+        drop(cached(&ctx));
+        text.push_str("xt\": \"ENT: lineaddedlater\"}\n");
+        fs::write(&log, &text).unwrap();
+        let g = cached(&ctx);
+        assert!(full_builds(&ctx) > builds, "the old end was no line end");
+        assert_same(&g, &ctx);
+        drop(g);
+        // a log that shrank
+        let builds = full_builds(&ctx);
+        fs::write(&log, "").unwrap();
+        let g = cached(&ctx);
+        assert!(full_builds(&ctx) > builds);
+        assert!(g.nodes.iter().all(|n| n.kind != Kind::ClusterEntry));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_added_to_a_warm_graph_is_found_without_a_rebuild() {
+        let (dir, ctx) = filled("warm-note");
+        let _ = cached(&ctx).find("parser", 5, true);
+        let builds = full_builds(&ctx);
+        let mut m = Memory::open(&ctx.root);
+        m.note("rust/errors", "noteaddedlater uses thiserror in libraries");
+        m.note("newbranch/leaf", "a new waypoint below a new branch");
+        let g = cached(&ctx);
+        assert_eq!(full_builds(&ctx), builds, "a note and a new waypoint update the graph");
+        assert_eq!(g.find("noteaddedlater", 5, true)[0].id, "p:rust/errors");
+        assert!(g.find("noteaddedlater", 5, false).is_empty(), "a note is level 3");
+        assert_eq!(g.find("anyhow binary", 5, true)[0].id, "p:rust/errors", "the old line of the note is still found");
+        assert!(edge(&g, "p:newbranch", "p:newbranch/leaf", EdgeKind::Child) && edge(&g, "p:", "p:newbranch", EdgeKind::Child));
+        assert_same(&g, &ctx);
+        drop(g);
+        // a note that is rewritten without a line loses the words of that line
+        let file = ctx.root.join("memory").join("notes").join("rust__errors.md");
+        let text = fs::read_to_string(&file).unwrap().replace("- noteaddedlater uses thiserror in libraries\n", "");
+        fs::write(&file, text).unwrap();
+        let mut m = Memory::open(&ctx.root);
+        m.note("rust/errors", "gone from the graph soon");
+        let g = cached(&ctx);
+        assert_eq!(full_builds(&ctx), builds);
+        assert!(g.find("noteaddedlater", 5, true).is_empty() && g.find("thiserror", 5, true).is_empty());
+        assert_same(&g, &ctx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_that_names_a_new_file_or_a_removed_waypoint_makes_a_rebuild() {
+        let (dir, ctx) = filled("warm-file");
+        drop(cached(&ctx));
+        let builds = full_builds(&ctx);
+        let mut m = Memory::open(&ctx.root);
+        // the note names a file it did not name before: a new edge, so the graph is built again
+        m.note("rust/errors", "also see docs/PLAN.md");
+        let g = cached(&ctx);
+        assert!(full_builds(&ctx) > builds, "a changed note that names a new file is rebuilt");
+        assert_same(&g, &ctx);
+        drop(g);
+        // a new waypoint that names a new file is still an update
+        let builds = full_builds(&ctx);
+        let mut m = Memory::open(&ctx.root);
+        m.note("fresh/leaf", "the contract is in ~/clients/x.pdf");
+        let g = cached(&ctx);
+        assert_eq!(full_builds(&ctx), builds);
+        assert_eq!(g.get("f:~/clients/x.pdf").unwrap().level, 3);
+        assert_same(&g, &ctx);
+        drop(g);
+        // a waypoint that vanished
+        let builds = full_builds(&ctx);
+        let file = ctx.root.join("memory").join("notes").join("fresh__leaf.md");
+        let map_file = ctx.root.join("memory").join("map.json");
+        let mut map: Value = serde_json::from_str(&fs::read_to_string(&map_file).unwrap()).unwrap();
+        map.as_object_mut().unwrap().remove("fresh/leaf");
+        map["fresh"]["children"] = json!([]);
+        fs::write(&map_file, serde_json::to_string(&map).unwrap()).unwrap();
+        let _ = fs::remove_file(file);
+        let g = cached(&ctx);
+        assert!(full_builds(&ctx) > builds);
+        assert!(g.get("p:fresh/leaf").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_graph_somebody_still_holds_is_not_changed_under_them() {
+        let (dir, ctx) = filled("warm-held");
+        let held = cached(&ctx);
+        let before = held.nodes.len();
+        append_log(&ctx, &[json!({"t": now(), "C": "c1-1", "L": 1, "text": "ENT: lineaddedlater\nVAL: v"})]);
+        let g = cached(&ctx);
+        assert_eq!(held.nodes.len(), before, "the held graph stays as it was");
+        assert!(g.get("c:c1-1:4").is_some());
+        assert_same(&g, &ctx);
         let _ = fs::remove_dir_all(&dir);
     }
 
