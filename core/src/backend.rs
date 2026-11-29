@@ -254,10 +254,12 @@ impl Parse {
                         }
                         let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
                         let ok = !c["is_error"].as_bool().unwrap_or(false);
+                        let (text, marked) = crate::tools::split_edit_marker(&text);
                         let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
-                        let (path, added, removed, diff) = match stat {
-                            Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
-                            None => (None, None, None, None),
+                        let (path, added, removed, diff) = match (stat, marked) {
+                            (Some(s), _) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                            (None, Some((p, a, r))) if ok => (Some(p), Some(a), Some(r), None),
+                            _ => (None, None, None, None),
                         };
                         on(Event::ToolEnd { id, ok, summary: first_line(&text), path, added, removed, diff });
                     }
@@ -650,6 +652,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers["penelope"]["env"]["PENELOPE_APPROVE_DIR"] = json!(dir);       // the interface answers questions about unsafe commands
         }
         servers["penelope"]["env"]["PENELOPE_CHECK_SESSION"] = json!(crate::checker::session());   // the checker keys its record per session
+        servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
         }
@@ -1143,6 +1146,26 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             Event::ToolEnd { added, removed, path, .. } => assert_eq!((*added, *removed, path.as_deref()), (Some(2), Some(1), Some("/tmp/x.rs"))),
             other => panic!("{:?}", other),
         }
+    }
+
+    #[test]
+    fn the_penelope_mcp_edit_marker_fills_the_tool_end_and_is_removed_from_the_summary() {
+        let mut parse = Parse::default();
+        let mut seen: Vec<Event> = Vec::new();
+        let result = "wrote 4 lines to ~/x.rs\n[penelope-edit {\"path\":\"~/x.rs\",\"added\":4,\"removed\":2}]";
+        parse.feed(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "mcp__penelope__write",
+            "input": {"path": "x.rs", "text": "a"}}], "usage": {}}}), &mut |e| seen.push(e));
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": result}]}}), &mut |e| seen.push(e));
+        match seen.last().unwrap() {
+            Event::ToolEnd { ok, summary, added, removed, path, .. } => {
+                assert!(*ok && !summary.contains("penelope-edit"), "{}", summary);
+                assert_eq!((*added, *removed, path.as_deref()), (Some(4), Some(2), Some("~/x.rs")));
+            }
+            other => panic!("{:?}", other),
+        }
+        // A failed call keeps no counts, and a plain result stays plain.
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m2", "is_error": true, "content": result}]}}), &mut |e| seen.push(e));
+        assert!(matches!(seen.last().unwrap(), Event::ToolEnd { added: None, .. }));
     }
 
     #[test]

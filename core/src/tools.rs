@@ -652,7 +652,35 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
     crate::gates::observe(ctx, name, args);
-    after_edit(ctx, role, name, args, text, ok)
+    let (text, ok) = after_edit(ctx, role, name, args, text, ok);
+    let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
+    (marked, ok)
+}
+
+/// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
+/// parser reads it and removes it again.
+pub const EDIT_MARK: &str = "[penelope-edit ";
+
+/// The machine-readable last line of a file change, only in the MCP child of a claude-cli turn (`PENELOPE_EDIT_MARK`
+/// is set in its environment): the line counts live in this process, and the parent sees only the tool result.
+fn edit_marker(name: &str, ok: bool) -> Option<String> {
+    if !ok || !matches!(name, "write" | "edit" | "undo") || std::env::var_os("PENELOPE_EDIT_MARK").is_none() {
+        return None;
+    }
+    let stat = crate::files::take_edit_stat()?;
+    Some(format!("{}{}]", EDIT_MARK, serde_json::json!({"path": stat.path, "added": stat.added, "removed": stat.removed})))
+}
+
+/// Splits the marker line off a tool result: the text without it and the counts it held.
+pub fn split_edit_marker(text: &str) -> (String, Option<(String, usize, usize)>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| l.starts_with(EDIT_MARK) && l.trim_end().ends_with(']')) else { return (text.to_string(), None) };
+    let json = lines[at].trim_end().trim_start_matches(EDIT_MARK).trim_end_matches(']');
+    let stat = serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| {
+        Some((v["path"].as_str()?.to_string(), v["added"].as_u64()? as usize, v["removed"].as_u64()? as usize))
+    });
+    let rest: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| *l).collect();
+    (rest.join("\n"), stat)
 }
 
 /// Runs a shell command. Short output comes back as it is. Long output is stored and condensed by the weaker model.
@@ -1782,6 +1810,16 @@ mod tests {
         ctx.cfg["run_timeout_secs"] = serde_json::json!(0);
         assert!(run(&ctx, "echo fine", "", &dir.to_string_lossy()).starts_with("exit code 0"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_edit_marker_line_round_trips_and_leaves_the_text() {
+        let line = format!("{}{}]", EDIT_MARK, serde_json::json!({"path": "~/a b.rs", "added": 3, "removed": 1}));
+        let (text, stat) = split_edit_marker(&format!("edited ~/a b.rs\n{}", line));
+        assert_eq!(text, "edited ~/a b.rs");
+        assert_eq!(stat, Some(("~/a b.rs".to_string(), 3, 1)));
+        assert_eq!(split_edit_marker("plain\nresult"), ("plain\nresult".to_string(), None));
+        assert_eq!(split_edit_marker("x\n[penelope-edit {broken]").1, None);
     }
 
     #[test]
