@@ -700,6 +700,7 @@ pub fn count_agents(script: &str) -> usize {
     let calls = Regex::new(r"\bagent\s*\(").unwrap().find_iter(&code).count();
     let prompts = Regex::new(r"\bprompt\s*:").unwrap().find_iter(&code).count();
     let mut plain = 0;
+    let written = Regex::new(r"\bprompt\s*:|\bagent\s*\(").unwrap();
     for m in Regex::new(r"\bparallel\s*\(\s*\[").unwrap().find_iter(&code) {
         let (mut depth, mut item, mut has_item) = (1i32, String::new(), false);
         let mut items: Vec<String> = Vec::new();
@@ -715,7 +716,7 @@ pub fn count_agents(script: &str) -> usize {
                 c => { if !c.is_whitespace() { has_item = true; } item.push(c); }
             }
         }
-        plain += items.iter().filter(|i| i.trim().len() > 0 && !Regex::new(r"\bprompt\s*:|\bagent\s*\(").unwrap().is_match(i)).count();
+        plain += items.iter().filter(|i| !i.trim().is_empty() && !written.is_match(i)).count();
     }
     calls + prompts + plain
 }
@@ -782,6 +783,15 @@ pub fn run_named(ctx: &Ctx, name: &str, options: RunOptions) -> Result<RunResult
         return Err(format!("no workflow named {} at {}", name, path.display()));
     }
     run(ctx, &path, options)
+}
+
+/// The saved workflows as text, one per line, one line with the way to make the first when there is none.
+pub fn list_text(ctx: &Ctx) -> String {
+    let names = list(ctx);
+    if names.is_empty() {
+        return "no workflow yet. Ask Penelope in the chat to write one (the tool workflow_new), or save a Rhai script as .penelope/workflows/NAME.rhai and start it with penelope workflow run NAME.".to_string();
+    }
+    names.join("\n")
 }
 
 /// The saved workflows.
@@ -1003,6 +1013,19 @@ mod tests {
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
         }))
+    }
+
+    #[test]
+    fn an_empty_workflow_list_says_how_to_make_one() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let said = list_text(&ctx);
+        assert!(said.starts_with("no workflow yet") && said.contains("workflow_new") && said.contains(".penelope/workflows/NAME.rhai"), "{}", said);
+        fs::create_dir_all(dir.join(".penelope/workflows")).unwrap();
+        fs::write(dir.join(".penelope/workflows/a.rhai"), "agent(\"x\", #{})").unwrap();
+        assert_eq!(list_text(&ctx), "a");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

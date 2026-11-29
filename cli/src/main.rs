@@ -286,7 +286,7 @@ fn main() {
                 }
             }
             Some("list") | None => {
-                for w in workflows::list(&ctx) { println!("{}", w); }
+                println!("{}", workflows::list_text(&ctx));
             }
             Some("runs") => {
                 for (id, state) in workflows::runs(&ctx) { println!("{}  {}", id, state); }
@@ -490,7 +490,7 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "factory" => match factories::cli(&ctx, &args[1..]) {
-            Ok(text) => print!("{}", text),
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "mod" => match args.get(1).map(String::as_str) {

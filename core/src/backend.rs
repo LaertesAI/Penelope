@@ -148,7 +148,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
-Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
+Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
 a capability no connected tool has: tool_search, then mcp_install with the best match. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
 11. Answer briefly. Today is {today} (UTC). \
@@ -1146,6 +1146,17 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             Event::ToolEnd { added, removed, path, .. } => assert_eq!((*added, *removed, path.as_deref()), (Some(2), Some(1), Some("/tmp/x.rs"))),
             other => panic!("{:?}", other),
         }
+    }
+
+    #[test]
+    fn the_factory_guidance_tells_the_model_to_grant_shell_and_web_and_to_avoid_ask() {
+        let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-rules-{}", std::process::id())).join(".penelope"));
+        let tool = crate::spec::TOOLS.iter().find(|t| t.name == "factory_new").unwrap();
+        for text in [tool.description.to_string(), tool.schema.to_string(), rules(&ctx)] {
+            assert!(text.contains("shell") && text.contains("web: allow") || text.contains("web allow"), "{}", text);
+        }
+        assert!(tool.description.contains("shell: allow") && tool.description.contains("Avoid ask"), "{}", tool.description);
+        assert!(rules(&ctx).contains("shell: allow") && rules(&ctx).contains("never ask"));
     }
 
     #[test]
