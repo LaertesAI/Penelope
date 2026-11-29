@@ -1461,6 +1461,6 @@ mod tests {
         let written: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(written.iter().filter(|n| **n > 0).count(), 1, "one start wrote the refs: {:?}", written);
         let n = load(&c).live().count();
-        assert!(n >= 1 && n <= MAX_LOOKUP_REFS && n == written.iter().sum::<usize>(), "{} {:?}", n, written);
+        assert!((1..=MAX_LOOKUP_REFS).contains(&n) && n == written.iter().sum::<usize>(), "{} {:?}", n, written);
     }
 }
