@@ -17,6 +17,19 @@ enum Wait {
     Separator,
     /// A key name and `=` or `:` came before, the next word is the value.
     Value,
+    /// The bare words `token` and `secret` are also German and English prose ("Token: Minitron"). After them only a
+    /// value that looks generated counts: letters and digits mixed, or 16 characters and more.
+    ProseSeparator,
+    ProseValue,
+}
+
+fn is_prose_key(word: &str) -> bool {
+    matches!(word.trim_start_matches(['-', '$']).to_lowercase().as_str(), "token" | "secret" | "tokens" | "secrets")
+}
+
+fn looks_generated(word: &str) -> bool {
+    let (letters, digits) = (word.chars().any(|c| c.is_alphabetic()), word.chars().any(|c| c.is_ascii_digit()));
+    is_value(word) && ((letters && digits) || word.chars().count() >= 16)
 }
 
 fn is_delim(c: char) -> bool {
@@ -87,7 +100,8 @@ fn url_word(w: &str, hits: &mut usize) -> String {
         let (key, value) = pair.split_once('=').map(|(k, v)| (k, Some(v))).unwrap_or((pair, None));
         match value {
             Some(v) if known_key(v) => { *hits += 1; out.push_str(&format!("{}=[masked:key]", key)); }
-            Some(v) if is_key_name(key) && is_value(v) => { *hits += 1; out.push_str(&format!("{}=[masked:secret]", key)); }
+            Some(v) if is_key_name(key) && !is_prose_key(key) && is_value(v) => { *hits += 1; out.push_str(&format!("{}=[masked:secret]", key)); }
+            Some(v) if is_prose_key(key) && looks_generated(v) => { *hits += 1; out.push_str(&format!("{}=[masked:secret]", key)); }
             _ => out.push_str(pair),
         }
     }
@@ -108,36 +122,41 @@ fn word(w: &str, wait: &mut Wait, hits: &mut usize) -> String {
         *hits += 1;
         return "[masked:key]".to_string();
     }
-    if *wait == Wait::Value {
+    if *wait == Wait::Value || *wait == Wait::ProseValue {
         if w == "Bearer" || w == "Basic" || w == "=" || w == ":" {
             return w.to_string();
         }
+        let prose = *wait == Wait::ProseValue;
         *wait = Wait::Nothing;
-        if is_value(w) {
+        if if prose { looks_generated(w) } else { is_value(w) } {
             *hits += 1;
             return "[masked:secret]".to_string();
         }
         return w.to_string();
     }
-    if *wait == Wait::Separator {
-        *wait = if w == "=" || w == ":" { Wait::Value } else { Wait::Nothing };
-        if *wait == Wait::Value {
+    if *wait == Wait::Separator || *wait == Wait::ProseSeparator {
+        let prose = *wait == Wait::ProseSeparator;
+        *wait = match (w == "=" || w == ":", prose) { (true, false) => Wait::Value, (true, true) => Wait::ProseValue, _ => Wait::Nothing };
+        if *wait != Wait::Nothing {
             return w.to_string();
         }
     }
     if let Some(at) = w.find(['=', ':']) {
         let (key, value) = (&w[..at], &w[at + 1..]);
-        if is_key_name(key) && !value.starts_with("//") {
+        if (is_key_name(key) || is_prose_key(key)) && !value.starts_with("//") {
+            let prose = is_prose_key(key);
             if value.is_empty() {
-                *wait = Wait::Value;
-            } else if is_value(value) {
+                *wait = if prose { Wait::ProseValue } else { Wait::Value };
+            } else if if prose { looks_generated(value) } else { is_value(value) } {
                 *hits += 1;
                 return format!("{}{}[masked:secret]", key, &w[at..at + 1]);
             }
         }
         return w.to_string();
     }
-    if is_key_name(w) {
+    if is_prose_key(w) {
+        *wait = Wait::ProseSeparator;
+    } else if is_key_name(w) {
         *wait = Wait::Separator;
     }
     w.to_string()
@@ -265,7 +284,7 @@ mod tests {
         assert_eq!(n, 1, "{}", t);
         assert!(t.contains("\"name\": \"demo\"") && !t.contains("q7Lw2"), "{}", t);
         for line in ["accessToken: q7Lw2ZxP91aa", "X-Api-Key: q7Lw2ZxP91aa", "GITHUB_TOKEN=q7Lw2ZxP91aa", "client_secret=q7Lw2ZxP91aa",
-                     "Passwort: q7Lw2ZxP91aa"] {
+                     "Passwort: q7Lw2ZxP91aa", "token: q7Lw2ZxP91aa", "Secret = abcdefghijklmnopqrstuv", "token=s3cr3tvalue"] {
             let (t, n) = mask(line);
             assert!(n == 1 && !t.contains("q7Lw2"), "{} -> {}", line, t);
         }
@@ -309,7 +328,8 @@ mod tests {
     fn leaves_plain_text_alone() {
         for plain in ["tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
                       "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42",
-                      "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend"] {
+                      "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend",
+                      "Token: Minitron", "(je Token): MMLU", "Secret: keins", "the token expired: yesterday"] {
             let (t, n) = mask(plain);
             assert_eq!((n, t.as_str()), (0, plain));
         }
