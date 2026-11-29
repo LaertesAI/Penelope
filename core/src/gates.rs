@@ -1294,7 +1294,9 @@ mod tests {
         for bad in ["'rm' -rf x", "\"sudo\" ls", "ls; rm x", "echo 'a;b' | cat", "ls $(id)"] {
             assert!(!crate::tools::is_safe(bad), "{}", bad);
         }
-        for good in ["grep -r skill src", "rg \"->\" src", "cargo test 2>&1", "echo 'a;b'"] {
+        // cmd on Windows reads operators inside quotes too, so the quoted forms stay unsafe there.
+        let good: &[&str] = if cfg!(windows) { &["grep -r skill src"] } else { &["grep -r skill src", "rg \"->\" src", "cargo test 2>&1", "echo 'a;b'"] };
+        for good in good {
             assert!(crate::tools::is_safe(good), "{}", good);
         }
     }

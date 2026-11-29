@@ -157,7 +157,8 @@ pub(crate) fn clean_relative(text: &str) -> Result<PathBuf, String> {
         return Err(format!("{} escapes into the home folder", text));
     }
     let path = Path::new(text);
-    if path.is_absolute() {
+    // `/etc/x` has a root but no drive on Windows; it is refused as absolute there too.
+    if path.is_absolute() || path.has_root() {
         return Err(format!("{} is an absolute path", text));
     }
     let mut out = PathBuf::new();
