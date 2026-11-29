@@ -258,8 +258,10 @@ pub fn set(ctx: &Ctx, target: &str, level: Level) -> Result<String, String> {
         return Err(format!("unknown permission {}. The groups are {}; a single tool is tools.NAME.", target,
                            GROUPS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")));
     }
-    std::fs::write(ctx.root.join("config.json"), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("cannot write config.json: {}", e))?;
+    // Only the permissions key is written, under the lock and atomically; the rest of config.json stays as it is.
+    let mut copy = ctx.clone();
+    copy.cfg["permissions"] = cfg["permissions"].clone();
+    crate::config::save_paths(&copy, &[&["permissions"]])?;
     Ok(format!("{} is {} now.", target, level.word()))
 }
 
