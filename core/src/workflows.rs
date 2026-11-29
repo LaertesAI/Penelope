@@ -782,7 +782,7 @@ struct RunMark(PathBuf);
 impl RunMark {
     fn start(dir: &Path) -> RunMark {
         let path = dir.join("run.json");
-        let _ = fs::write(&path, json!({"pid": std::process::id()}).to_string());
+        let _ = fs::write(&path, json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id())}).to_string());
         RunMark(path)
     }
 }
@@ -808,13 +808,15 @@ pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
     let dir = ctx.root.join("workflows");
     let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
     let mut out = Vec::new();
-    let id_shape = regex::Regex::new(r"^(.*)-\d{4}-\d{2}-\d{2}-\d{6}-\d{3}(?:-\d+)?$").ok();
+    static SHAPE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let id_shape = SHAPE.get_or_init(|| regex::Regex::new(r"^(.*)-\d{4}-\d{2}-\d{2}-\d{6}-\d{3}(?:-\d+)?$").ok()).as_ref();
     for e in entries.flatten() {
         let p = e.path();
         if !p.is_dir() { continue; }
-        let alive = fs::read_to_string(p.join("run.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v["pid"].as_u64()).map(|pid| crate::ask::pid_alive(pid as u32)).unwrap_or(false);
         let finished = p.join("result.json").is_file();
+        // A finished run needs no look at its process (on some systems that starts a program).
+        let alive = !finished && fs::read_to_string(p.join("run.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["pid"].as_u64().map(|pid| crate::ask::same_process(pid as u32, v["pid_start"].as_u64()))).unwrap_or(false);
         let recent = |f: &str| age_secs(&p.join(f)).map(|a| a <= RECENT_SECS).unwrap_or(false);
         let state = if alive && !finished { "running" }
             else if finished && recent("result.json") { "done" }

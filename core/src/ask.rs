@@ -239,15 +239,114 @@ pub fn ask_in(dir: &Path, qs: &[Question], timeout: u64, confirm: bool) -> Reply
     }
 }
 
-/// True if a process with this id runs. Windows cannot tell cheaply, so it counts as alive and the deadline decides.
+/// True if a process with this id runs. Linux reads `/proc`, other Unix systems send signal 0, Windows opens the process
+/// and reads its exit code. A process of another user that cannot be inspected counts as alive.
 pub fn pid_alive(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        return Path::new("/proc").join(pid.to_string()).exists();
+    #[cfg(windows)]
+    {
+        win::alive(pid)
     }
-    if cfg!(unix) {
-        return std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(true);
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
     }
-    true
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(true)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// When the process started, as a number that only compares for equality with the same call later: clock ticks since
+/// boot on Linux (`/proc/PID/stat`, field 22), the creation time on Windows. None where it cannot be read. A marker
+/// file stores it next to the process id, so a new process that got the same id is not taken for the old one.
+pub fn pid_start(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        start_from_stat(&fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?)
+    }
+    #[cfg(windows)]
+    {
+        win::start(pid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Field 22 of a `/proc/PID/stat` line. The command name in field 2 may hold spaces and parentheses, so the fields are
+/// counted from the last `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn start_from_stat(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// True when the process `pid` runs and, if the marker stored a start, is the process that wrote the marker. A start
+/// that cannot be read now (or was not stored) leaves the process id alone to decide.
+pub fn same_process(pid: u32, start: Option<u64>) -> bool {
+    pid_alive(pid) && match (start, pid_start(pid)) {
+        (Some(stored), Some(now)) => stored == now,
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn GetProcessTimes(handle: *mut c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    pub fn alive(pid: u32) -> bool {
+        // SAFETY: plain calls of the Win32 API with a handle that this function opens and closes.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // The process exists but belongs to someone else; any other error means there is no such process.
+                return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok == 0 || code == STILL_ACTIVE
+        }
+    }
+
+    pub fn start(pid: u32) -> Option<u64> {
+        // SAFETY: as above; the four FILETIME structs live for the call.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let (mut created, mut exited, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+            let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+            CloseHandle(handle);
+            (ok != 0).then(|| ((created.high as u64) << 32) | created.low as u64)
+        }
+    }
 }
 
 /// Removes the files of requests nobody waits for: the asking process is gone, or the deadline of a question set passed.
@@ -497,6 +596,33 @@ impl Dialog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dead_process_is_not_alive_and_a_new_process_under_an_old_id_is_not_the_old_one() {
+        let me = std::process::id();
+        assert!(pid_alive(me), "this process runs");
+        assert!(!pid_alive(4_000_000_000), "no process has this id: on Windows too, where OpenProcess says so");
+        assert!(same_process(me, None), "a marker without a start leaves the id alone to decide");
+        assert!(!same_process(4_000_000_000, None));
+        let start = pid_start(me);
+        if cfg!(any(target_os = "linux", windows)) {
+            assert!(start.is_some(), "the start of this process can be read");
+            assert_eq!(pid_start(me), start, "it does not change");
+            assert!(same_process(me, start));
+            assert!(!same_process(me, start.map(|s| s + 1)), "the id is the same, the start is not: another process");
+            assert_eq!(pid_start(4_000_000_000), None);
+        } else {
+            assert!(same_process(me, Some(1)), "where the start cannot be read, the id decides");
+        }
+    }
+
+    #[test]
+    fn the_start_is_field_22_of_the_stat_line_whatever_the_command_name_holds() {
+        let line = "1234 (my (odd) name) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 100 18446744073709551615 0 0 0";
+        assert_eq!(start_from_stat(line), Some(987654));
+        assert_eq!(start_from_stat("1 (a) S 1"), None);
+        assert_eq!(start_from_stat("no parenthesis"), None);
+    }
+
     use super::*;
 
     fn q(n: usize, multi: bool, text: bool) -> Value {

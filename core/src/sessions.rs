@@ -229,10 +229,17 @@ pub fn pin(ctx: &Ctx, id: &str, on: bool) -> Result<(), String> {
     change(ctx, id, |e| e["pinned"] = json!(on))
 }
 
-/// A copy of a stored session under a new id, titled `OLD (fork)`: the entry, the transcript and the history of an
-/// endpoint session. A session of the claude command keeps its messages in the claude command, so its fork holds the
-/// transcript only and goes on in a new claude session (`fork_of` names the original). Returns the new id.
+/// A copy of a stored session under a new id, titled `OLD (fork)`: the entry, the transcript, the history and the taint
+/// of an endpoint session (a fork of a tainted session stays tainted). A session of the claude command keeps its
+/// messages in the claude command, which Penelope cannot copy: its fork would be a blank chat with an orphan entry, so
+/// it is refused. Returns the new id.
 pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
+    if !load(ctx).iter().any(|s| s["id"].as_str() == Some(id)) {
+        return Err(format!("no session {}. penelope sessions lists them.", id));
+    }
+    if load_history(ctx, id).is_none() {
+        return Err("NOT forked. This session runs in the claude command, which keeps the messages itself and cannot be copied. Start a new session and bring the context over.".to_string());
+    }
     let new = new_id();
     let mut created = false;
     update(ctx, |all| {
@@ -257,13 +264,35 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
     let _ = fs::copy(transcript_path(ctx, id), transcript_path(ctx, &new));
     let _ = fs::copy(history_path(ctx, id), history_path(ctx, &new));
+    crate::gates::copy_session(ctx, id, &new);
     Ok(new)
 }
 
-/// Prepares the edit of the last message of the person. The history of an endpoint session is cut before that
-/// message, because the next turn adds the new text itself; the transcript is cut after it and shows the new text.
-/// The turn count falls by one. A session of the claude command has no history Penelope can cut and is refused:
-/// fork it, or start a new session.
+/// The text of a message of a stored history, in any wire format.
+fn history_text(m: &Value) -> String {
+    match &m["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// True for an item of the transcript that the person wrote. The interfaces store it as `role`, `type` or `k`.
+fn is_user_item(i: &Value) -> bool {
+    i["role"].as_str() == Some("user") || i["type"].as_str() == Some("user") || i["k"].as_str() == Some("user")
+}
+
+/// The field of a transcript item that holds its text.
+fn text_field(i: &Value) -> &'static str {
+    if i.get("text").is_some() { "text" } else if i.get("content").is_some() { "content" } else if i.get("t").is_some() { "t" } else { "text" }
+}
+
+/// Prepares the edit of the last message of the person. The transcript is cut after that message and shows the new
+/// text. The history of an endpoint session is cut before the message, because the next turn adds the new text itself,
+/// but only when its last message of the person is that message: after a failed turn the history lacks it (a failed
+/// turn leaves no half exchange), and the cut would remove the turn before. The turn count falls by one when the history
+/// was cut. A session of the claude command has no history Penelope can cut and is refused: fork it, or start a new
+/// session.
 pub fn edit_last_user(ctx: &Ctx, id: &str, new_text: &str) -> Result<(), String> {
     let new_text = new_text.trim();
     if new_text.is_empty() {
@@ -275,21 +304,37 @@ pub fn edit_last_user(ctx: &Ctx, id: &str, new_text: &str) -> Result<(), String>
     let Some((kind, mut messages)) = load_history(ctx, id) else {
         return Err("NOT edited. This session runs in the claude command, which keeps the messages itself and cannot be cut. Fork it or start a new session.".to_string());
     };
-    let Some(at) = messages.iter().rposition(crate::compact::starts_turn) else {
-        return Err("NOT edited. The session holds no message of the person.".to_string());
-    };
-    messages.truncate(at);
-    let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
-    save_history(ctx, id, &kind, &model, &messages);
     let mut items = load_transcript(ctx, id);
-    if let Some(last) = items.iter().rposition(|i| i["role"].as_str() == Some("user") || i["type"].as_str() == Some("user")) {
+    let last_item = items.iter().rposition(is_user_item);
+    let last_history = messages.iter().rposition(crate::compact::starts_turn);
+    if last_item.is_none() && last_history.is_none() {
+        return Err("NOT edited. The session holds no message of the person.".to_string());
+    }
+    // The history message may carry a block of messages from other sessions in front of the text of the person.
+    let same = match (last_history, last_item) {
+        (Some(h), Some(i)) => {
+            let (said, shown) = (history_text(&messages[h]), items[i][text_field(&items[i])].as_str().unwrap_or("").trim().to_string());
+            let said = said.trim();
+            !shown.is_empty() && (said == shown || said.ends_with(&format!("\n{}", shown)))
+        }
+        _ => false,
+    };
+    if same {
+        messages.truncate(last_history.unwrap_or(0));
+        let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+        save_history(ctx, id, &kind, &model, &messages);
+    }
+    if let Some(last) = last_item {
         items.truncate(last + 1);
-        let field = if items[last].get("content").is_some() && items[last].get("text").is_none() { "content" } else { "text" };
+        let field = text_field(&items[last]);
         items[last][field] = json!(new_text);
         save_transcript(ctx, id, &items);
     }
-    change(ctx, id, |e| e["turns"] = json!(e["turns"].as_u64().unwrap_or(1).saturating_sub(1)))
+    if same {
+        change(ctx, id, |e| e["turns"] = json!(e["turns"].as_u64().unwrap_or(1).saturating_sub(1)))?;
+    }
+    Ok(())
 }
 
 /// The sessions for a front end: `{"sessions": [{id, title, created, updated, turns, cost_eur, archived, pinned,
@@ -310,7 +355,8 @@ pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
 }
 
 /// `penelope sessions [list|--all|rename ID TITLE|archive ID|unarchive ID|pin ID|unpin ID|fork ID|delete ID --yes]`.
-/// ID is the number in the list or the start of an id.
+/// ID is the full id, the start of an id that no other session shares, or `#N` for line N of the list. A bare number
+/// is the start of an id, not a line: a command that deletes must not take a line that moved since the list was read.
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let verb = args.first().map(String::as_str).unwrap_or("list");
     let id_of = || -> Result<String, String> {
@@ -318,7 +364,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         if key.is_empty() || key.starts_with("--") {
             return Err(format!("usage: penelope sessions {} ID", verb));
         }
-        pick(ctx, &key).and_then(|e| e["id"].as_str().map(str::to_string)).ok_or_else(|| format!("no session {} in the list (penelope sessions)", key))
+        resolve(ctx, &key).map(|e| e["id"].as_str().unwrap_or("").to_string())
     };
     match verb {
         "list" => Ok(list(ctx)),
@@ -353,7 +399,34 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 }
 
-/// A conversation by its number in the list (1 is the newest) or by the start of its id.
+/// The one session that `key` names: a full id, `#N` (line N of the list, 1 is the newest), or the start of an id that
+/// only one session has. Several sessions with that start are an error that lists them; there is no newest-wins.
+pub fn resolve(ctx: &Ctx, key: &str) -> Result<Value, String> {
+    let all = load(ctx);
+    let key = key.trim();
+    if let Some(n) = key.strip_prefix('#') {
+        let n: usize = n.parse().map_err(|_| format!("no session {}. #N takes a line number of penelope sessions.", key))?;
+        return if n >= 1 && n <= all.len() { Ok(all[all.len() - n].clone()) } else { Err(format!("no session {} in the list (penelope sessions)", key)) };
+    }
+    if key.is_empty() {
+        return Err("no session named. penelope sessions lists them.".to_string());
+    }
+    if let Some(s) = all.iter().find(|s| s["id"].as_str() == Some(key)) {
+        return Ok(s.clone());
+    }
+    let hits: Vec<&Value> = all.iter().rev().filter(|s| s["id"].as_str().map(|id| id.starts_with(key)).unwrap_or(false)).collect();
+    match hits.len() {
+        0 => Err(format!("no session {} in the list (penelope sessions)", key)),
+        1 => Ok(hits[0].clone()),
+        n => {
+            let shown: Vec<String> = hits.iter().take(5).map(|s| format!("{} ({})", s["id"].as_str().unwrap_or(""), s["title"].as_str().unwrap_or("").chars().take(30).collect::<String>())).collect();
+            Err(format!("{} sessions start with {}: {}{}. Use more of the id, or #N for a line of the list.", n, key, shown.join(", "), if n > 5 { ", ..." } else { "" }))
+        }
+    }
+}
+
+/// A conversation by its number in the list (1 is the newest) or by the start of its id, the newest match. For
+/// `chat --resume`, which opens a session and changes nothing; a command that changes a session uses `resolve`.
 pub fn pick(ctx: &Ctx, key: &str) -> Option<Value> {
     let all = load(ctx);
     if let Ok(n) = key.parse::<usize>() {
@@ -476,10 +549,11 @@ mod tests {
         assert_eq!(load_history(&ctx, &copy).unwrap().1.len(), 4);
         assert_eq!(load_transcript(&ctx, &copy).len(), 4);
         assert!(fork(&ctx, "nope").unwrap_err().contains("no session nope"));
-        // the fork of a session that has no stored history (the claude command) goes on in a new claude session
-        let forked = fork(&ctx, "api-b").unwrap();
-        let chat = crate::backend::Chat::resume(&ctx, &pick(&ctx, &forked).unwrap());
-        assert!(chat.session.is_none());
+        // a session of the claude command has no history to copy: its fork would be a blank chat with an orphan entry
+        let before = all(&ctx).len();
+        let refused = fork(&ctx, "api-b").unwrap_err();
+        assert!(refused.starts_with("NOT forked.") && refused.contains("claude command"), "{}", refused);
+        assert_eq!(all(&ctx).len(), before, "no entry was left behind");
         // undo records of the session go with it, the records of another session stay
         for (n, session) in [(1, "api-a"), (2, "api-b")] {
             let dir = ctx.root.join("undo").join(n.to_string());
@@ -491,6 +565,48 @@ mod tests {
         assert!(pick(&ctx, "api-a").is_none() && load_history(&ctx, "api-a").is_none() && load_transcript(&ctx, "api-a").is_empty());
         assert!(!ctx.root.join("undo/1").exists() && ctx.root.join("undo/2").exists());
         assert!(pick(&ctx, &copy).is_some(), "the fork lives on");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fork_of_a_tainted_session_stays_tainted() {
+        let (ctx, root) = two_sessions("forktaint");
+        crate::gates::save_session(&ctx, "api-a", Some("fetch http://x.example"));
+        let copy = fork(&ctx, "api-a").unwrap();
+        assert_eq!(crate::gates::load_session(&ctx, &copy).as_deref(), Some("fetch http://x.example"));
+        assert_eq!(crate::backend::Chat::resume(&ctx, &pick(&ctx, &copy).unwrap()).taint(), Some("fetch http://x.example"));
+        crate::gates::save_session(&ctx, "api-a", None);
+        assert_eq!(crate::gates::load_session(&ctx, &copy).as_deref(), Some("fetch http://x.example"), "the copy is its own file");
+        let clean = fork(&ctx, "api-a").unwrap();
+        assert!(crate::gates::load_session(&ctx, &clean).is_none(), "a clean session forks clean");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn editing_after_a_failed_turn_cuts_the_transcript_and_leaves_the_turn_before_in_the_history() {
+        let (ctx, root) = two_sessions("editfail");
+        // turn 3 failed: its request is in the transcript, the history does not hold it (a failed turn leaves no half exchange)
+        let mut items = load_transcript(&ctx, "api-a");
+        items.push(json!({"role": "user", "text": "q3 that failed"}));
+        save_transcript(&ctx, "api-a", &items);
+        edit_last_user(&ctx, "api-a", "q3 again").unwrap();
+        let (_, messages) = load_history(&ctx, "api-a").unwrap();
+        assert_eq!((messages.len(), messages[2]["content"].as_str()), (4, Some("q2")), "turn 2 is still there");
+        let items = load_transcript(&ctx, "api-a");
+        assert_eq!((items.len(), items[4]["text"].as_str()), (5, Some("q3 again")));
+        assert_eq!(pick(&ctx, "api-a").unwrap()["turns"], 2, "the failed turn was never counted");
+        // the history message of the last turn may carry a block of messages from other sessions before the text
+        let framed = json!({"role": "user", "content": "[Messages from other sessions]\n- from x: y\n\n[The person's request]\nq3 again"});
+        save_history(&ctx, "api-a", "openai", "gpt-x", &[messages.clone(), vec![framed, json!({"role": "assistant", "content": "a3"})]].concat());
+        edit_last_user(&ctx, "api-a", "q3 third").unwrap();
+        assert_eq!(load_history(&ctx, "api-a").unwrap().1.len(), 4, "the matching turn is cut");
+        assert_eq!(load_transcript(&ctx, "api-a")[4]["text"], "q3 third");
+        assert_eq!(pick(&ctx, "api-a").unwrap()["turns"], 1);
+        // the terminal interface stores its items as {k, t}
+        save_transcript(&ctx, "api-a", &[json!({"k": "user", "t": "q1"}), json!({"k": "reply", "t": "a1"}), json!({"k": "user", "t": "q2"})]);
+        edit_last_user(&ctx, "api-a", "q2 b").unwrap();
+        assert_eq!(load_transcript(&ctx, "api-a")[2]["t"], "q2 b");
+        assert_eq!(load_history(&ctx, "api-a").unwrap().1.len(), 2, "q2 matched and was cut");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -511,18 +627,47 @@ mod tests {
     }
 
     #[test]
+    fn a_key_names_one_session_a_prefix_two_sessions_share_is_an_error_and_a_line_number_needs_a_hash() {
+        let root = std::env::temp_dir().join(format!("penelope-sessions-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ctx = crate::config::load(&root);
+        for (id, title) in [("api-1a", "older"), ("api-1b", "newer"), ("zeta-2", "other")] {
+            record(&ctx, id, title, 1, (1, 1)).unwrap();
+        }
+        let args = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let err = cli(&ctx, &args("delete api-1 --yes")).unwrap_err();
+        assert!(err.starts_with("2 sessions start with api-1:") && err.contains("api-1a") && err.contains("api-1b"), "{}", err);
+        assert!(pick(&ctx, "api-1a").is_some() && pick(&ctx, "api-1b").is_some(), "nothing was deleted");
+        for verb in ["rename", "archive", "pin", "fork"] {
+            assert!(cli(&ctx, &args(&format!("{} api-1 x", verb))).unwrap_err().contains("2 sessions start with"), "{}", verb);
+        }
+        assert_eq!(resolve(&ctx, "api-1a").unwrap()["id"], "api-1a");
+        assert_eq!(resolve(&ctx, "zeta").unwrap()["id"], "zeta-2", "a prefix only one session has");
+        assert_eq!(resolve(&ctx, "#1").unwrap()["id"], "zeta-2");
+        assert_eq!(resolve(&ctx, "#3").unwrap()["id"], "api-1a");
+        assert!(resolve(&ctx, "#4").is_err() && resolve(&ctx, "#0").is_err() && resolve(&ctx, "#x").is_err());
+        assert!(resolve(&ctx, "1").unwrap_err().contains("no session 1"), "a bare number is no line number");
+        assert!(cli(&ctx, &args("delete 1 --yes")).unwrap_err().contains("no session 1"));
+        assert!(cli(&ctx, &args("delete #3 --yes")).unwrap().contains("api-1a deleted"));
+        assert!(pick(&ctx, "api-1a").is_none() && pick(&ctx, "api-1b").is_some());
+        assert_eq!(pick(&ctx, "api-1").unwrap()["id"], "api-1b", "resuming a chat still takes the newest match");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_commands_take_a_number_or_an_id_and_delete_needs_a_yes() {
         let (ctx, root) = two_sessions("cli");
         let args = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
         assert!(cli(&ctx, &[]).unwrap().contains("second request"));
-        assert!(cli(&ctx, &args("rename 2 New name here")).unwrap().contains("session api-a renamed"));
+        assert!(cli(&ctx, &args("rename #2 New name here")).unwrap().contains("session api-a renamed"));
         assert_eq!(pick(&ctx, "api-a").unwrap()["title"], "New name here");
         assert!(cli(&ctx, &args("pin api-b")).unwrap().contains("pinned") && cli(&ctx, &args("unpin api-b")).unwrap().contains("unpinned"));
-        assert!(cli(&ctx, &args("archive 1")).unwrap().contains("archived"));
+        assert!(cli(&ctx, &args("archive #1")).unwrap().contains("archived"));
         assert!(!cli(&ctx, &args("list")).unwrap().contains("second request"), "an archived session is left out of the list");
         assert!(cli(&ctx, &args("--all")).unwrap().contains("[archived]"));
-        assert!(cli(&ctx, &args("unarchive 1")).unwrap().contains("back in the list"));
-        assert!(cli(&ctx, &args("fork 1")).unwrap().contains("forked as api-"));
+        assert!(cli(&ctx, &args("unarchive #1")).unwrap().contains("back in the list"));
+        assert!(cli(&ctx, &args("fork api-a")).unwrap().contains("forked as api-"));
+        assert!(cli(&ctx, &args("fork api-b")).unwrap_err().contains("claude command"), "api-b has no history to copy");
         let refused = cli(&ctx, &args("delete api-b")).unwrap_err();
         assert!(refused.contains("NOT deleted") && refused.contains("--yes") && pick(&ctx, "api-b").is_some(), "{}", refused);
         assert!(cli(&ctx, &args("delete api-b --yes")).unwrap().contains("deleted") && pick(&ctx, "api-b").is_none());

@@ -28,6 +28,50 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// The text without terminal control: an escape sequence (CSI, OSC and the two-character ones), every other C0 control
+/// character except newline and tab, DEL and the C1 controls. Text from another session or a web page must not move
+/// the cursor, set the title or recolour the screen when it is drawn.
+pub fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\u{7}' || n == '\u{9c}' {
+                            break;
+                        }
+                        if n == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(n) if ('\u{20}'..='\u{2f}').contains(&n) || ('\u{40}'..='\u{7e}').contains(&n) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct Run {
     pub text: String,
@@ -279,6 +323,19 @@ mod tests {
 
     fn flat(lines: &[Vec<Run>]) -> Vec<String> {
         lines.iter().map(|l| l.iter().map(|r| r.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn terminal_control_leaves_the_text_and_the_words_around_it_stay() {
+        assert_eq!(clean("plain text\twith tab\nand line"), "plain text\twith tab\nand line");
+        assert_eq!(clean("a\u{1b}[31mred\u{1b}[0m b"), "ared b", "colour codes");
+        assert_eq!(clean("x\u{1b}[2J\u{1b}[Hy"), "xy", "clear screen and cursor home");
+        assert_eq!(clean("t\u{1b}]0;new title\u{7}ext"), "text", "an OSC title ends at BEL");
+        assert_eq!(clean("t\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\"), "tlink", "an OSC link ends at ST");
+        assert_eq!(clean("bell\u{7} back\u{8}space cr\r\u{0}nul del\u{7f} c1\u{9b}x"), "bell backspace crnul del c1x");
+        assert_eq!(clean("a\u{1b}"), "a", "a lone escape at the end");
+        assert_eq!(clean("a\u{1b}Mb"), "ab", "a two-character escape");
+        assert_eq!(clean("ünï ✉ 日本"), "ünï ✉ 日本");
     }
 
     #[test]

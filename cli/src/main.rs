@@ -81,8 +81,9 @@ penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace
                               write one model setting from the table to config.json
 penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
-                              manage a session; ID is its number in the list or the start of its id; fork copies the
-                              transcript and the history of an endpoint session; delete also removes its checkpoints
+                              manage a session; ID is a full id, an id prefix that only one session has, or #N for
+                              line N of the list; fork copies the transcript and the history of an endpoint session;
+                              delete also removes its checkpoints
 penelope inbox [list|unread|read ID|read-all|clear|json]
                               the events of factories, clusters, workflows, the memory and other sessions (.penelope/inbox.jsonl)
 penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
