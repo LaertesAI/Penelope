@@ -57,6 +57,30 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// The word as the shell passes it on: quotes and the backslash of an escape are gone, so `'-exec'` reads `-exec`.
+pub(crate) fn unquote(word: &str) -> String {
+    let (mut out, mut quote, mut chars) = (String::new(), None::<char>, word.chars());
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None | Some('"'), '\\') if !cfg!(windows) => {
+                if let Some(n) = chars.next() { out.push(n); }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The unquoted words of a command; an open quote falls back to a split on blanks.
+pub(crate) fn plain_words(command: &str) -> Vec<String> {
+    match shell_words(command) {
+        Some(w) => w.iter().map(|w| unquote(w)).collect(),
+        None => command.split_whitespace().map(unquote).collect(),
+    }
+}
+
 /// True if a word holds a shell operator: `| ; & < >` outside any quote, command substitution (backtick, `$(`)
 /// outside single quotes. On Windows quotes do not protect: `cmd` reads the operators anyway.
 fn has_operator(word: &str) -> bool {
@@ -95,7 +119,7 @@ pub fn is_safe(command: &str) -> bool {
         }
         args.push(w);
     }
-    if args.iter().any(|w| { let b = w.trim_matches(['"', '\'']); UNSAFE_WORDS.contains(&b) || b.starts_with("mkfs") }) {
+    if args.iter().any(|w| { let u = unquote(w); let b = u.as_str(); UNSAFE_WORDS.contains(&b) || b.starts_with("mkfs") }) {
         return false;
     }
     if crate::gates::hidden_effect(command) {
