@@ -713,6 +713,10 @@ impl Graph {
             let tail = String::from_utf8_lossy(&bytes[from..len]).into_owned();
             for (k, line) in tail.lines().enumerate() {
                 if let Some(node) = log_node(&name, first + k, line) {
+                    // A build that ran after the stamps were taken may hold this line already.
+                    if self.index.contains_key(&node.id) {
+                        continue;
+                    }
                     let at = self.push_node(node);
                     self.total += 1;
                     self.link_new(at, p);
@@ -1428,6 +1432,19 @@ pub mod tests {
         for l in lines {
             writeln!(f, "{}", l).unwrap();
         }
+    }
+
+    #[test]
+    fn a_line_written_during_a_build_is_not_counted_twice() {
+        let (dir, ctx) = filled("zzdup");
+        let old = watched(&ctx);
+        append_log(&ctx, &[json!({"t": now(), "C": "c1-1", "L": 1, "text": "ENT: duringbuild\nVAL: one line"})]);
+        let mut g = Graph::build_with(&ctx, &Opts::for_find());
+        let total = g.total;
+        assert!(g.update(&ctx, &old, &watched(&ctx)));
+        assert_eq!(g.nodes.iter().filter(|n| n.id == "c:c1-1:4").count(), 1);
+        assert_eq!(g.total, total);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
