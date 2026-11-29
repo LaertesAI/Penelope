@@ -60,3 +60,18 @@ Hypothese für Penelope: `plan-first` mit einer listed Done-Bedingung pro Teilau
 ## Was die Quellen gemeinsam sagen und was nicht trägt
 
 Drei der vier Quellen messen weniger Runden oder weniger Aufrufe bei gleicher oder besserer Trefferquote. Die vierte, Don't Stop Early, zeigt das Gegenteil: ohne Abschlusskriterien sinken die Werkzeugaufrufe von 327 auf 224, der HAA aber von 82,09 auf 73,67. Keine Quelle testet ein kleines OpenCode-Go-Modell auf den harten Penelope-Aufgaben. Die Zahlen sind Autorenangaben, nicht auf Penelope nachgerechnet. Der Fortschrittsdeckel aus Rang 1 ist durch die Quellen motiviert, aber nicht belegt: EET stoppt auf Grundlage vergangener Erfahrung, nicht auf Grundlage einer Änderung im laufenden Arbeitsverzeichnis.
+
+## Review of PR 68: the stop-green runs are not valid tests
+
+Independent count over the stored histories (`~/.penelope/tmp/deepseek/stopgreen-r2b`, `r2d`, `r2e`, `r2f`, 40 runs each):
+
+| Folder | Runs with "DRY RUN" in the history | "DRY RUN" results | passes default / stop-green |
+|---|---|---|---|
+| r2b | 37 of 40 | 138 | 18 / 17 |
+| r2d | 36 of 40 | 148 | 17 / 18 |
+| r2e | 39 of 40 | 164 | 20 / 20 |
+| r2f | 38 of 40 | 156 | 17 / 16 |
+
+In r2b, 17 of 18 `verify_fix` results were "DRY RUN" or "CHECK NOT RUN". r2b ended before PR 70 (gates mode sandbox) merged; r2d to r2f ran on a binary without it. The models saw no real test output, so the results for H1 to H4 do not say whether stopping at a green check saves cost. The stop-green variant on main (PR 71) runs the task check itself and replaces the variant of this branch. The claims about 17/20 against 18/20 and the H2 to H4 results stay as recorded numbers and are not evidence for or against stop-green. Re-run on main from 76a3f41 once the quota allows.
+
+Recomputed statistics: exact McNemar p = 1.0 for all four pairs (b, c) = (3, 2), (0, 1), (0, 0), (1, 0) in the order default-only, stop-green-only; bootstrap CI for r2b [-0.00361, +0.00164] EUR; the claim "153 tasks per arm for 80 %" holds at 12 % discordance and b:c = 5:1 (80.1 %), but at 15 % discordance 121 tasks give 79.6 %.
