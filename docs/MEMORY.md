@@ -12,10 +12,10 @@ Latencies are milliseconds, p50 / p95 over 14 repeats (CLI, one process per call
 
 ```
 python3 cli/tests/data/memory_bench.py --bin target/release/penelope --dir ~/.penelope/tmp/memory-bench/run \
-    --notes 100,1000,10000,50000 --sections speed,quality,avail,privacy --json result.json
+    --notes 100,1000,10000,50000 --sections speed,quality,avail,privacy,warm --json result.json
 ```
 
-`--dir` must lie under `~/.penelope/tmp/`. The script sets `HOME` to a folder inside `--dir` for every call, so a store without a `config.json` never falls back to the real shared memory. Run it with `systemd-run --user --pipe --wait -p MemoryMax=6G`. A full run takes 80 seconds.
+`--dir` must lie under `~/.penelope/tmp/`. The script sets `HOME` to a folder inside `--dir` for every call, so a store without a `config.json` never falls back to the real shared memory. Run it with `systemd-run --user --pipe --wait -p MemoryMax=6G`. A full run takes about 80 seconds; `--sections warm` alone takes 4 seconds at 1,000 to 50,000 notes.
 
 ## Speed
 
@@ -40,6 +40,9 @@ python3 cli/tests/data/memory_bench.py --bin target/release/penelope --dir ~/.pe
 | | 50,000 | 23 / 28 | 2.9 / 4.1 |
 | Kerkis `memory_find`, first call | 10,000 | 85 | 105 |
 | | 50,000 | 309 | 594 |
+| Kerkis `memory_find`, first call after `memory_add` | 1,000 | 11.2 | 0.08 |
+| | 10,000 | 100 | 0.4 |
+| | 50,000 | 556 | 1.5 |
 | Kerkis `memory_search` | 1,000 | 1.2 / 1.8 | 1.1 / 1.6 |
 | | 10,000 | 11 / 14 | 13 / 14 |
 | | 50,000 | 58 / 68 | 63 / 69 |
@@ -53,11 +56,31 @@ The "before" `memory find` is faster at 10,000 and above because it was wrong: t
 
 ### Where the time goes
 
-At 50,000 notes one cold `memory find` takes 600 ms. A timing taken before the last two optimizations split 900 ms into 150 ms for reading the 10,000 note files, 75 ms for parsing the 500 logs, 240 ms for linking and 370 ms for the word lists; the changes cut the linking (mention edges are skipped) and the word lists (no regex, fewer copies). A Kerkis server pays this once and then answers in 3 ms. A write (a note, a log entry) invalidates the cache, so the next `memory_find` pays it again: 12 ms at 1,000 notes, 105 ms at 10,000, 590 ms at 50,000. Eight servers that add and find on one store of 10,000 notes finished 1,000 calls in 14.4 s (4.9 s before the fix, when each rebuild searched only 3,000 nodes).
+At 50,000 notes one cold `memory find` takes 600 ms. A timing taken before the last two optimizations split 900 ms into 150 ms for reading the 10,000 note files, 75 ms for parsing the 500 logs, 240 ms for linking and 370 ms for the word lists; the changes cut the linking (mention edges are skipped) and the word lists (no regex, fewer copies). A Kerkis server pays this once and then answers in 2 ms. Before 29.11.2026 a write (a note, a log entry) dropped the cache, so the first `memory_find` after it paid the whole cost again: 11 ms at 1,000 notes, 100 ms at 10,000, 556 ms at 50,000 (105 to 389 times a warm find). Now `graph::cached` updates the graph in place (see Cold and warm below). Eight servers that add and find on one store of 10,000 notes finished 1,000 calls in 14.4 s (4.9 s before the fix, when each rebuild searched only 3,000 nodes).
 
 `memory note` and `memory go` read and write `map.json` as a whole: 6.2 MB at 50,000 notes. That is the 80 ms. The cost grows with the number of waypoints, not with the length of a note. `memory_search` reads every log on every call (63 ms at 50,000, no index). Before the fix `memory go` also copied the signpost words of a whole subtree per level and rewrote `map.json` on every stored walk.
 
-Not fixed: a per-source cache so that one added log line does not rebuild the word lists of all notes (the next step if a Kerkis memory ever reaches 10,000 entries a day), and an index for `memory_search`.
+Not fixed: an index for `memory_search`, and the 30-second rebuild of the cached graph (a safety net for changes the file stamps do not show).
+
+## Cold and warm
+
+Kerkis `memory_find` in one server process, p50 / p95 in ms, 30 calls per cell (10 for the note row). "First" is the first call of a new server. "After add" is a `memory_add` followed by a `memory_find` for the new entry. "After note" is a `memory note` by another process followed by a `memory_find` for the new note. Before is the binary from 28.11.2026, after is the binary with the in-place update. `--sections warm` measures it.
+
+| N | first | warm | after add, before | after add, after | after note, before | after note, after |
+|---|---|---|---|---|---|---|
+| 1,000 | 11 | 0.08 / 0.10 before, 0.07 / 0.08 after | 11.2 / 12.8 | 0.08 / 0.09 | 11.4 / 12.5 | 1.4 / 1.7 |
+| 10,000 | 98 before, 129 after | 0.46 / 0.51 before, 0.46 / 0.60 after | 100 / 120 | 0.37 / 0.64 | 102 / 120 | 13 / 15 |
+| 50,000 | 579 before, 511 after | 2.3 / 2.9 before, 2.0 / 2.4 after | 556 / 586 | 1.5 / 2.1 | 566 / 606 | 67 / 73 |
+
+After an add the find costs the same as a warm find within noise (0.08 against 0.07, 0.37 against 0.46, 1.5 against 2.0 ms). After a note it costs 1.4 / 13 / 67 ms; the rest is parsing `map.json` (6 MB at 50,000 notes) and one `stat` per waypoint. The new entry was found in every call (0 misses in 90 adds and 30 notes).
+
+How it works. `graph::cached` keeps the graph of a store with the stamps (time, size) of the files it watched. When a stamp changed it calls `Graph::update` instead of building again:
+
+- A cluster log that grew: only the bytes after the old size are read, the new lines become nodes, and the word lists, the path list and the file and link nodes of those lines are extended. The old part must end at a line end, and the log must not have shrunk.
+- A `memory note`: every waypoint whose notes file has another stamp is read again; its old words leave the word lists and its new words enter. A new waypoint becomes a node with the child edge from its parent.
+- Anything else builds the graph again: a changed `uses.json`, a vanished waypoint or log, a note that names a file or link it did not name before (a derived node would gain or lose an edge), or a graph that another caller still holds (it is never changed under them).
+
+A test compares the updated graph with one built from scratch (nodes, edges, answers for nine queries, with and without the person flag). The graph is still built again after 30 seconds, so a change the stamps miss (a note file edited by hand) shows up within that time.
 
 ## Quality
 
@@ -121,6 +144,7 @@ One change in the export: without `--include-person` the notes are no longer rea
 8. `memory_search` falls back to the entries with the rarest query words when no entry holds every word. The answer says `mode: ranked`.
 9. `memory go` scores a subtree in one walk without copies, and a stored walk writes `paths.json` only. `paths.json` keeps at most 800 walks.
 10. A default export does not read level 3 notes.
+11. `memory_find` after a write updates the cached graph in place instead of building it again: 556 ms became 1.5 ms after a `memory_add` and 566 ms became 67 ms after a `memory note` at 50,000 notes.
 
 ## Assumptions
 
