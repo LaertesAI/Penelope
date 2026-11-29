@@ -172,3 +172,40 @@ fn a_bad_command_line_exits_with_2_and_writes_nothing_to_stdout() {
         assert!(!out.stderr.is_empty(), "{:?}", args);
     }
 }
+
+/// A SIGTERM or SIGINT ends a shared bridge the clean way: its endpoint files are gone and its child has left.
+#[cfg(unix)]
+#[test]
+fn a_signal_removes_the_endpoint_of_a_shared_bridge() {
+    for signal in ["TERM", "INT"] {
+        let cwd = temp(&format!("signal-{}", signal));
+        let mut bridge = penelope(&cwd)
+            .args(["mitos", "bridge", "--shared", "sig", "--"]).args(child_args(&cwd))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let endpoint = cwd.join(".penelope").join("mitos").join("sig");
+        wait_for(&endpoint.join("info.json"));
+        let info: Value = serde_json::from_str(&std::fs::read_to_string(endpoint.join("info.json")).unwrap()).unwrap();
+        let socket = PathBuf::from(info["path"].as_str().unwrap());
+        assert!(socket.exists());
+        // Wait until the bridge answers, so its signal handler is installed.
+        for _ in 0..100 {
+            if penelope(&cwd).args(["mitos", "status", "sig"]).output().unwrap().status.success() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = Command::new("kill").args([&format!("-{}", signal), &bridge.id().to_string()]).status().unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let code = loop {
+            if let Some(status) = bridge.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the bridge did not leave after SIG{}", signal);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(code.success(), "{:?}", code);
+        assert!(!endpoint.join("info.json").exists(), "info.json is removed");
+        assert!(!socket.exists(), "the socket is removed");
+    }
+}
