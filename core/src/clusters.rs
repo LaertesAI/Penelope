@@ -47,6 +47,8 @@ thread_local! {
     static ACTIVE_CLUSTER: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The origin level of the running part. A worker is L:1, a validator L:2, a person outside a cluster L:3.
     static ACTIVE_LEVEL: RefCell<Option<u8>> = const { RefCell::new(None) };
+    /// The part that runs on this thread. The whiteboard counts distinct readers by it.
+    static ACTIVE_PART: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Runs a block of work as a part of one cluster. Nested clusters restore the parent id when they return.
@@ -55,6 +57,22 @@ pub fn with_cluster<T>(id: &str, f: impl FnOnce() -> T) -> T {
     let out = f();
     ACTIVE_CLUSTER.with(|c| *c.borrow_mut() = before);
     out
+}
+
+/// Runs a block as one named part of the cluster. The previous part is restored when the block returns.
+pub fn with_part<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let before = ACTIVE_PART.with(|c| c.replace(Some(name.to_string())));
+    let out = f();
+    ACTIVE_PART.with(|c| *c.borrow_mut() = before);
+    out
+}
+
+/// The part that is running: set by `with_part`, or by `PENELOPE_PART` in the MCP server of a Claude CLI part.
+pub fn current_part() -> Option<String> {
+    if let Some(name) = ACTIVE_PART.with(|c| c.borrow().clone()) {
+        if !name.trim().is_empty() { return Some(name); }
+    }
+    std::env::var("PENELOPE_PART").ok().filter(|name| !name.trim().is_empty())
 }
 
 /// Runs a block at one origin level. A file written inside inherits this level.
@@ -1659,7 +1677,7 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
             }
             None
         };
-        let out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || {
+        let out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
             crate::llm::run_loop_with(&model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
                 &mut |call| {
                     // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
@@ -1673,7 +1691,7 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
                     checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok) });
                     (text, ok)
                 }, &mut |_| {})
-        })));
+        }))));
         crate::cost::record(ctx, &format!("cluster:{}", c.name), &model_name, usage.tokens_in, usage.tokens_out);
         if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {
             return Err(format!("STUCK: {}", cause));
@@ -1689,7 +1707,7 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     // The log keeps every earlier attempt; this attempt reads its checks from the current end on.
     let log = tool_log_path(ctx, c, part);
     let log_start = tool_log_len(&log);
-    let mut env = json!({"PENELOPE_ROLE": part.role, "PENELOPE_CLUSTER": c.id});
+    let mut env = json!({"PENELOPE_ROLE": part.role, "PENELOPE_CLUSTER": c.id, "PENELOPE_PART": part.name});
     // The MCP child reads config.json from disk. Pin the policies of this run so a workflow's safe ctx also holds
     // in the claude-cli path.
     env["PENELOPE_RUN_POLICY"] = json!(ctx.cfg["run_policy"].as_str().unwrap_or("safe"));
@@ -1783,6 +1801,13 @@ Answer on the first line PASS or FAIL: one short reason, then the check and its 
 fn validator_prompt(c: &Cluster, memory: &str) -> String {
     format!("Cluster task: {}\n\nThe parts wrote these notes:\n{}\n\nCheck it. PASS only when the task is really done and the evidence is in the notes. \\
 Otherwise FAIL with the smallest exact correction.", c.task, memory.chars().take(12_000).collect::<String>())
+}
+
+/// The validator prompt and the whiteboard index. The validator reads the board and never starts a lookup on it.
+fn validator_prompt_with_board(ctx: &Ctx, c: &Cluster, memory: &str) -> String {
+    let board = crate::board::prompt_section(ctx, &c.task, false);
+    let prompt = validator_prompt(c, memory);
+    if board.is_empty() { prompt } else { format!("{}\n\n{}", prompt, board) }
 }
 
 /// The answers of two independent runs agree when their whitespace and letter case are the same. The compare is
@@ -1999,8 +2024,11 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, li
             // note is left out by `notes::context`.
             write_part_note(ctx, c, profile, &part, None, crate::notes::Status::Open);
             let notes = prompt_notes_text(&notes_dir(ctx, &c.id), &note_name(&part), 2);
-            let task = format!("Cluster task: {}\n\nYour part: {}\n\nNotes within two links of your task note (stale notes left out):\n{}\n\nDo your part and report the evidence.",
-                               c.task, if part.task.is_empty() { &c.task } else { &part.task },
+            // The whiteboard index comes before the neighbour notes: pinned entries first, then the newest.
+            let board = crate::board::prompt_section(ctx, &c.task, true);
+            let board = if board.is_empty() { board } else { format!("{}\n\n", board) };
+            let task = format!("Cluster task: {}\n\nYour part: {}\n\n{}Notes within two links of your task note (stale notes left out):\n{}\n\nDo your part and report the evidence.",
+                               c.task, if part.task.is_empty() { &c.task } else { &part.task }, board,
                                if notes.trim().is_empty() { "(none yet)" } else { notes.trim() });
             let quorum = quorum_of(profile, &part);
             jobs.push((*i, part, model, system, task, quorum));
@@ -2164,7 +2192,7 @@ fn validate(ctx: &Ctx, c: &mut Cluster, profile: &Profile, limits: Limits, cance
     // human log and is read only when no note exists yet (for example an older cluster from before notes).
     let notes = validator_notes_text(ctx, &c.id);
     let memory = if notes.trim().is_empty() { fs::read_to_string(memory_path(ctx, &c.id)).unwrap_or_default() } else { notes };
-    let out = with_level(2, || run_model(ctx, c, part, &validator_system(c, part, &model), &validator_prompt(c, &memory), 4, cancel, limits, watch));
+    let out = with_level(2, || run_model(ctx, c, part, &validator_system(c, part, &model), &validator_prompt_with_board(ctx, c, &memory), 4, cancel, limits, watch));
     let done = match out {
         Ok(d) => d,
         Err(e) => {

@@ -16,6 +16,7 @@ regex = "1"
 rhai = { version = "1", features = ["serde"] }
 jsonschema = { version = "0.26", default-features = false }
 ureq = { version = "2", features = ["json"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [features]

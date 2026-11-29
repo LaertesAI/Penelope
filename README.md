@@ -286,6 +286,10 @@ and shows the face as text in the input box. A terminal without 24 bit colour ge
 
 <p align="center"><img src="docs/screens/approve-file.png" alt="Question before a change to a file: one removed line in red, two added lines in clay" width="80%"></p>
 
+## Whiteboard
+
+The whiteboard is short-term memory that every part, cluster and session of one project shares. An entry is a decision, a fact, a question, a ref or a warning of at most 400 characters, kept in `.penelope/board/board.jsonl`. Every part of a cluster gets a header and 12 index lines in its prompt (pinned first, then the newest, about 350 tokens) and opens entries with `board_read`, five at most. The tools are `board_write`, `board_read`, `board_pin` and `board_resolve`. After 72 hours (`board.ttl_hours`, 24 to 168) the board is consolidated without a model: pinned entries, decisions and facts that two parts read, and open questions become notes in the project memory, the rest is dropped, and the file is archived as `board-DATE.jsonl.gz` for 7 days. `penelope board`, `board show ID`, `board consolidate [--dry-run]` and `board wipe` manage it. The design and the measurement that decides whether it stays on by default are in [docs/WHITEBOARD.md](docs/WHITEBOARD.md). Settings: `board.enabled`, `board.ttl_hours`, `board.max_entries` (200), `board.prompt_lines` (12).
+
 ## Commands
 
 ```bash
@@ -303,6 +307,7 @@ penelope memory map               # the whole memory map
 penelope memory go "how do we name api endpoints in java"
 penelope memory note --path java/microservices/api "REST endpoints use plural nouns"
 penelope memory unravel 2         # take back the last two notes
+penelope board                    # the whiteboard index; show ID, consolidate [--dry-run], wipe [--yes]
 penelope search "ratatui terminal library"    # ranked results
 penelope search --engine bing --fresh "ratatui"
 penelope search health --probe                # one small query per engine, then the counters

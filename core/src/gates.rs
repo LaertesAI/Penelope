@@ -910,6 +910,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             .then(|| Risk { class: "network_send", what: format!("{} with a secret in the query", name) }),
         "pr_create" => Some(Risk { class: "network_send", what: format!("open a pull request \"{}\" with its body", arg(args, "title")) }),
         "memory_note" | "memory_forget" => Some(Risk { class: "memory", what: format!("{} \"{}\"", name, arg(args, "text").chars().take(80).collect::<String>()) }),
+        // A pin sends a whiteboard entry into the long-term memory at the next consolidation, as memory_note does.
+        "board_pin" => Some(Risk { class: "memory", what: format!("board_pin {}", arg(args, "id")) }),
         "mcp_call" => {
             let tool = arg(args, "tool");
             if tool == "memory_add" {

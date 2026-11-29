@@ -1224,6 +1224,7 @@ dependencies = [
 name = "penelope-core"
 version = "0.11.1"
 dependencies = [
+ "flate2",
  "jsonschema",
  "regex",
  "rhai",
