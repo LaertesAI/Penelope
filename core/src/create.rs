@@ -174,7 +174,7 @@ pub fn skeleton(kind: Kind, name: &str, parts: PluginParts, dir: &Path) -> Vec<(
             (crate::mods::MANIFEST.to_string(), pretty(&json!({
                 "name": name, "version": "1.0.0", "description": format!("The {} mod, written by penelope mod new.", name),
                 "theme": {"ink": "#14161C", "sea": "#5FA8D3"}, "layout": "side", "keys": {}, "startup": format!("mod {} is on", name)}))),
-            ("README.md".to_string(), format!("# {}\n\nEdit {} and run /mod on {}. The theme names are {}; layout is side, top or compact; a picture is a .png or .jpg in this folder named in \"picture\".\n",
+            ("README.md".to_string(), format!("# {}\n\nEdit {} and run /mod on {}. The theme names are {}; layout is side, top or compact; a picture is a .png or .jpg in this folder named in \"picture\". A \"ui\" block hides, renames and orders single components: run /mod components for the ids.\n",
                                               name, crate::mods::MANIFEST, name, crate::theme::NAMES.join(", "))),
         ],
         Kind::App => vec![
@@ -254,10 +254,15 @@ pub fn new_cli(ctx: &Ctx, kind: Kind, args: &[String]) -> Result<String, String>
 pub fn request_prompt(kind: Kind, description: &str) -> String {
     let fields = match kind {
         Kind::Plugin => "name, description and files. Put the manifest at .claude-plugin/plugin.json (Penelope writes a minimal one when you leave it out), \
-commands as commands/NAME.md, skills as skills/NAME/SKILL.md, MCP servers in .mcp.json with their code next to it. A plugin's MCP tools stay denied until the person runs penelope plugin allow NAME",
-        Kind::Mod => "name, description and files. The manifest is .penelope-mod.json: theme (colour names to #RRGGBB), picture, layout side|top|compact, keys, startup",
-        Kind::App => "name, description and files. The manifest is .penelope-app.json with entry (an HTML file in the folder or clusters), version and rights (files, network, shell; ask for none you do not need)",
-        Kind::Factory => "name, description, goal, base (an existing cluster profile) or profile (a new profile object, saved as NAME-base), and every (3h) or at (09:30). The timer is not armed by the yes that creates the factory",
+commands as commands/NAME.md, skills as skills/NAME/SKILL.md, MCP servers in .mcp.json with their code next to it. A plugin's MCP tools stay denied until the person runs penelope plugin allow NAME".to_string(),
+        Kind::Mod => format!("name, description and files. The manifest is .penelope-mod.json: theme (colour names to #RRGGBB), picture, layout side|top|compact, keys, startup, \
+and ui: an object with hide (component ids), labels (id to text, 80 characters at most), order {{\"sidebar\": [panel.* ids]}}, density comfortable|compact, \
+tokens (names {tokens}), css (a .css file in the folder, 64 KB at most, no @import, no url( except data:image/) and panels (id, title, app, place side|bottom). \
+The component ids are: {ids}. composer cannot be hidden. An unknown id refuses the whole mod",
+            tokens = crate::mods::TOKEN_NAMES.join(", "),
+            ids = crate::mods::ui_components().iter().map(|c| format!("{} ({})", c.id, c.surface)).collect::<Vec<_>>().join(", ")),
+        Kind::App => "name, description and files. The manifest is .penelope-app.json with entry (an HTML file in the folder or clusters), version and rights (files, network, shell; ask for none you do not need)".to_string(),
+        Kind::Factory => "name, description, goal, base (an existing cluster profile) or profile (a new profile object, saved as NAME-base), and every (3h) or at (09:30). The timer is not armed by the yes that creates the factory".to_string(),
     };
     format!("The person asks for a new {word}: \"{request}\"\n\n\
 Write it with the tool {tool}: {fields}.\n\
@@ -268,6 +273,8 @@ After the call, say in two sentences what was created or why it was refused.",
 }
 
 struct FactoryReq {
+    /// What the runs may do; None follows the settings.
+    permissions: Option<Value>,
     base: String,
     profile: Option<Value>,
     every: Option<String>,
@@ -339,7 +346,11 @@ fn parse(kind: Kind, args: &Value) -> Result<Req, String> {
         if profile.is_some() && !base.is_empty() {
             return Err("NOT created. Give base or profile, not both.".to_string());
         }
-        Some(FactoryReq { base, profile, every: opt("every"), at: opt("at"), goal })
+        let permissions = match &args["permissions"] {
+            Value::Null => None,
+            v => Some(v.clone()),
+        };
+        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), goal })
     } else {
         if files.is_empty() {
             return Err(format!("NOT created. files is empty. Send the files of the {}.", kind.word()));
@@ -382,7 +393,7 @@ fn complete(req: &mut Req) -> Result<(), String> {
             // A mod that only has a name changes nothing, so a missing manifest is never made up: the model must say
             // what the mod changes.
             if !has(&req.files, crate::mods::MANIFEST) && !has(&req.files, crate::mods::ALT_MANIFEST) {
-                return Err(format!("NOT created. The mod has no {}. Send it with a theme, a layout, keys, a picture or a startup line.", crate::mods::MANIFEST));
+                return Err(format!("NOT created. The mod has no {}. Send it with a theme, a layout, keys, a picture, a startup line or a ui block.", crate::mods::MANIFEST));
             }
         }
         Kind::App => {
@@ -436,8 +447,20 @@ fn inspect_dir(kind: Kind, name: &str, stage: &Path) -> Result<Vec<String>, Stri
                 Value::Object(o) => !o.is_empty(),
                 _ => false,
             };
-            if !["theme", "picture", "layout", "keys", "startup"].iter().any(|k| says(k)) {
-                return Err("NOT created. The mod manifest changes nothing: it has no theme, picture, layout, keys or startup. Say what the mod changes.".to_string());
+            if !["theme", "picture", "layout", "keys", "startup", "ui"].iter().any(|k| says(k)) {
+                return Err("NOT created. The mod manifest changes nothing: it has no theme, picture, layout, keys, startup or ui. Say what the mod changes.".to_string());
+            }
+            if let Some(css) = &m.ui.css {
+                model_path(css).map_err(|e| format!("NOT created. ui.css: {}. A stylesheet is a file inside the mod folder.", e))?;
+            }
+            if !m.ui.is_empty() {
+                lines.push(format!("ui: {}", m.ui.summary()));
+                if !m.ui.hide.is_empty() {
+                    lines.push(format!("ui hides: {}", m.ui.hide.join(", ")));
+                }
+                for panel in &m.ui.panels {
+                    lines.push(format!("ui panel {} shows the app {} ({})", panel.id, panel.app, panel.place));
+                }
             }
             if !m.picture_label.is_empty() {
                 model_path(&m.picture_label).map_err(|e| format!("NOT created. picture: {}. A picture is a file inside the mod folder.", e))?;
@@ -448,7 +471,7 @@ fn inspect_dir(kind: Kind, name: &str, stage: &Path) -> Result<Vec<String>, Stri
                 lines.push(format!("picture: {}", m.picture_label));
             }
             lines.extend(m.warnings.iter().map(|w| format!("warning: {}", w)));
-            lines.push("rights: none. A mod changes colours, picture, layout and keys, and runs no code.".to_string());
+            lines.push("rights: none. A mod changes colours, picture, layout, keys and single interface components, and runs no code.".to_string());
         }
         Kind::App => {
             let app = crate::apps::load_dir(stage).map_err(|e| format!("NOT created. {}", e))?;
@@ -615,6 +638,11 @@ fn inspect_factory(ctx: &Ctx, req: &Req, f: &FactoryReq) -> Result<Vec<String>, 
         lines.push(format!("part {} ({}){} · task: {}", w.name, w.role, if w.mcp.is_empty() { String::new() } else { format!(" · MCP: {}", w.mcp.join(", ")) },
                            w.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>()));
     }
+    let perms = match &f.permissions {
+        Some(p) => crate::permissions::validate(ctx, p).map_err(|e| format!("NOT created. {}", e))?,
+        None => json!({}),
+    };
+    lines.push(format!("permissions of each run: {}", crate::permissions::line(&perms)));
     lines.push("The timer is NOT armed by this yes. A second question asks for that.".to_string());
     Ok(lines)
 }
@@ -822,6 +850,14 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
             return Err(if e.starts_with("NOT") { e } else { format!("NOT created. {}", e) });
         }
     };
+    if let Some(p) = f.permissions.as_ref() {
+        if let Err(e) = crate::factories::set_permissions(ctx, &req.name, p) {
+            // A factory without the narrowing the person saw must not stay: it would run with the full settings.
+            let _ = crate::factories::remove(ctx, &req.name);
+            if let Some(path) = written { let _ = fs::remove_file(path); }
+            return Err(format!("NOT created. The permissions could not be stored: {}", e));
+        }
+    }
     // The yes above made the factory. Its timer runs a model while Penelope is closed, so it has its own question.
     let question = confirm("Arm the timer", &format!("Arm the timer of the factory {} now?\nIt starts a cluster run on this machine's scheduler without anyone present. \
 You can arm it later with penelope factory install {} --yes.", req.name, req.name), "arm the timer", "leave it unarmed");
@@ -1252,7 +1288,7 @@ mod tests {
         let (ctx, dir) = ctx();
         // register_factory without the inspection: a schedule that new_factory refuses after the base profile was written.
         let req = Req { kind: Kind::Factory, name: "broken".to_string(), description: "A factory whose schedule fails late".to_string(), files: Vec::new(),
-            factory: Some(FactoryReq { base: String::new(), every: Some("never".to_string()), at: None, goal: "x".to_string(),
+            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, goal: "x".to_string(),
                 profile: Some(json!({"workers": [{"name": "one", "role": "worker", "model": "main", "task": "Do one thing."}], "worktree": false})) }) };
         let said = register_factory(&ctx, &req, &|_| panic!("asked")).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);

@@ -1445,6 +1445,9 @@ impl Limits {
     }
 
     fn at(&self, ctx: &Ctx, pending: f64) -> Option<String> {
+        if let Some(stop) = crate::cost::monthly_stop(ctx, pending) {
+            return Some(stop);        // a detached workflow or a factory run has no session baseline of the chat: the month still counts
+        }
         let cluster_spent = (crate::cost::total_eur(ctx) - self.cluster_before).max(0.0) + pending;
         if self.cluster > 0.0 && cluster_spent >= self.cluster {
             return Some(format!("BUDGET: the cluster used {:.4} of {:.2} EUR in the call that crossed its limit", cluster_spent, self.cluster));
@@ -1712,6 +1715,9 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     // in the claude-cli path.
     env["PENELOPE_RUN_POLICY"] = json!(ctx.cfg["run_policy"].as_str().unwrap_or("safe"));
     env["PENELOPE_EDIT_POLICY"] = json!(ctx.cfg["edit_policy"].as_str().unwrap_or("ask"));
+    if let Some(p) = crate::permissions::env_value(ctx) {
+        env["PENELOPE_PERMISSIONS"] = json!(p);
+    }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
@@ -2496,7 +2502,11 @@ fn parse_eur(text: &str) -> Option<f64> {
 /// `run_cluster` with the euro baseline of the whole orchestration. Every cluster of one session therefore shares one
 /// `session_budget_eur`, beside its own `budget_eur`.
 fn run_cluster_inner(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<String, String> {
-    let mut c = load(ctx, id)?;
+    let first = load(ctx, id)?;
+    // The permissions of the profile narrow every tool call of this run, in its threads and its MCP children.
+    let scoped = crate::permissions::scoped(ctx, crate::permissions::of_profile(ctx, &first.profile).as_ref());
+    let ctx = &scoped;
+    let mut c = first;
     if c.state == "killed" { return Ok(format!("cluster {} was already killed", id)); }
     let mut profile = profile(ctx, &c.profile)?;
     apply_spec_limits(ctx, &c.id, &mut profile);
@@ -4314,6 +4324,22 @@ mod tests {
         let c = load(&ctx, &c.id).unwrap();
         assert!(c.error.starts_with("BUDGET: the session"), "{}", c.error);
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_monthly_budget_stops_a_detached_run_whose_session_baseline_was_reset() {
+        let (address, seen) = crate::llm::fake::serve_parallel(vec![
+            (200, tool_reply_usage("read", json!({"path": "hello.txt"}), 1_000_000, 1_000_000), 0),
+            (200, text_reply("never"), 0),
+        ]);
+        let (mut ctx, dir) = ctx();
+        priced_models(&mut ctx, &address);
+        ctx.cfg["monthly_budget_eur"] = json!(0.01);
+        let before = crate::cost::total_eur(&ctx);
+        let out = run_once_cancel(&ctx, "read one file", json!("main"), "", &AtomicBool::new(false), 0.0, before);
+        assert!(out.as_ref().unwrap_err().starts_with("BUDGET: the monthly budget"), "{:?}", out);
+        assert_eq!(seen.lock().unwrap().len(), 1, "the call that crossed the limit is the last one");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -572,16 +572,9 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
                     "rawInput": {"detail": detail}
                 }));
             }
-            backend::Event::ToolEnd { id, ok, summary } => {
+            backend::Event::ToolEnd { id, ok, summary, path, added, removed, diff } => {
                 let tool_id = if id.is_empty() { last_tool.clone().unwrap_or_else(|| "tool".to_string()) } else { id };
-                let summary: String = summary.chars().take(4000).collect();
-                protocol.update(session_id, json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": tool_id,
-                    "status": if ok { "completed" } else { "failed" },
-                    "content": [{"type": "content", "content": {"type": "text", "text": summary}}],
-                    "rawOutput": {"summary": summary}
-                }));
+                protocol.update(session_id, tool_end_update(&tool_id, ok, &summary, path.as_deref(), added, removed, diff.as_deref()));
             }
             backend::Event::Masked(n) => eprintln!("penelope acp: the privacy filter masked {} items in the request", n),
             backend::Event::MaskedAnswer(n) => eprintln!("penelope acp: the privacy filter masked {} items in the answer", n),
@@ -601,13 +594,38 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
     Ok(answer)
 }
 
+/// The `tool_call_update` of a finished tool call. A call that changed a file carries the path, the line counts and the
+/// changed lines. This file's ACP messages know text content only, and the harness has the changed lines, not the old
+/// and the new file text a `diff` content block needs; so the lines go out as a second text block, and the path and
+/// counts as `locations` and in `rawOutput`.
+fn tool_end_update(tool_id: &str, ok: bool, summary: &str, path: Option<&str>, added: Option<usize>, removed: Option<usize>, diff: Option<&str>) -> Value {
+    let summary: String = summary.chars().take(4000).collect();
+    let mut content = vec![json!({"type": "content", "content": {"type": "text", "text": summary}})];
+    let mut raw = json!({"summary": summary});
+    let mut update = json!({"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": if ok { "completed" } else { "failed" }});
+    if let Some(path) = path {
+        raw["path"] = json!(path);
+        update["locations"] = json!([{"path": path}]);
+        if let Some(n) = added { raw["added"] = json!(n); }
+        if let Some(n) = removed { raw["removed"] = json!(n); }
+        let head = format!("{}: +{} -{}", path, added.unwrap_or(0), removed.unwrap_or(0));
+        let lines: String = diff.unwrap_or("").chars().take(4000).collect();
+        let text = if lines.trim().is_empty() { head } else { format!("{}
+{}", head, lines) };
+        content.push(json!({"type": "content", "content": {"type": "text", "text": text}}));
+    }
+    update["content"] = json!(content);
+    update["rawOutput"] = raw;
+    update
+}
+
 /// The ACP tool kind of a Penelope tool, for the icon the editor draws.
 fn tool_kind(name: &str) -> &'static str {
     let head = name.split_whitespace().next().unwrap_or("");
     match head {
         "read" | "outline" => "read",
         "find" | "grep" | "tree" | "web_search" | "research" | "session_search" => "search",
-        "write" | "edit" | "undo" | "unzip" | "forge" | "tool_new" | "plugin_new" | "mod_new" | "factory_new" | "app_new" => "edit",
+        "write" | "edit" | "undo" | "unzip" | "forge" | "tool_new" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "workflow_new" | "mcp_install" => "edit",
         "run" | "job_start" | "job_stop" | "cursor" | "screen" => "execute",
         "fetch" => "fetch",
         "memory_go" | "memory_map" | "memory_note" | "plan" => "think",
@@ -762,5 +780,20 @@ mod tests {
         assert_eq!(initialize(&json!({"protocolVersion": 9}))["protocolVersion"], 1);
         assert_eq!(initialize(&json!({}))["protocolVersion"], 1);
         assert_eq!(initialize(&json!({"protocolVersion": 1}))["agentCapabilities"]["loadSession"], false);
+    }
+
+    #[test]
+    fn a_finished_edit_carries_its_path_counts_and_changed_lines() {
+        let u = tool_end_update("t1", true, "edited a.rs", Some("src/a.rs"), Some(3), Some(1), Some("-old\n+new"));
+        assert_eq!(u["sessionUpdate"], "tool_call_update");
+        assert_eq!(u["locations"][0]["path"], "src/a.rs");
+        assert_eq!((u["rawOutput"]["added"].as_u64(), u["rawOutput"]["removed"].as_u64()), (Some(3), Some(1)));
+        assert_eq!(u["content"][0]["content"]["text"], "edited a.rs");
+        let diff_text = u["content"][1]["content"]["text"].as_str().unwrap();
+        assert!(diff_text.starts_with("src/a.rs: +3 -1") && diff_text.contains("+new"), "{}", diff_text);
+        let plain = tool_end_update("t2", false, "boom", None, None, None, None);
+        assert_eq!(plain["status"], "failed");
+        assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+        assert!(plain.get("locations").is_none());
     }
 }

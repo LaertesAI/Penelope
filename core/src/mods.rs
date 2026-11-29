@@ -4,7 +4,9 @@
 //!
 //! A manifest is `.penelope-mod.json` or `mod.json`:
 //! `{"name": "paper", "version": "1.0.0", "description": "...", "theme": {"ink": "#15131C"},
-//!   "picture": "picture.png", "layout": "side|top|compact", "keys": {"sidebar": "ctrl+b"}, "startup": "..."}`
+//!   "picture": "picture.png", "layout": "side|top|compact", "keys": {"sidebar": "ctrl+b"}, "startup": "...",
+//!   "ui": {"hide": ["tabs"], "labels": {"home.logo": "Ithaka"}, "order": {"sidebar": ["panel.tokens"]}, "density": "compact",
+//!   "tokens": {"accent": "#E8825A"}, "css": "desktop.css", "panels": [{"id": "p1", "title": "Viewer", "app": "viewer", "place": "side"}]}}`
 //! The interface reads the settings through `Mod`; the picture is loaded by `tui::picture` when the mod goes on.
 
 use crate::config::Ctx;
@@ -114,6 +116,8 @@ pub struct Mod {
     pub layout: Layout,
     pub keys: Vec<(Action, String)>,
     pub startup: String,
+    /// The checked `ui` block: hidden components, labels, order, density, tokens, css and panels.
+    pub ui: Ui,
     pub warnings: Vec<String>,
 }
 
@@ -300,8 +304,10 @@ pub fn parse(folder: &str, dir: &Path, text: &str) -> Result<Mod, String> {
         Some(path)
     };
 
+    let ui = parse_ui(dir, object.get("ui").unwrap_or(&Value::Null), &mut warnings)?;
+
     Ok(Mod { folder: folder.to_string(), name, version, description, theme, picture, picture_label,
-             layout, keys, startup, warnings })
+             layout, keys, startup, ui, warnings })
 }
 
 fn action_names() -> String {
@@ -401,6 +407,9 @@ pub fn report(ctx: &Ctx) -> String {
                                       if m.theme.len() == 1 { "" } else { "s" },
                                       if m.picture_label.is_empty() { "default".to_string() } else { m.picture_label.clone() },
                                       m.keys.len(), if m.keys.len() == 1 { "" } else { "s" }));
+                if !m.ui.is_empty() {
+                    out.push_str(&format!("    ui: {}\n", m.ui.summary()));
+                }
                 for warning in &m.warnings {
                     out.push_str(&format!("    ! {}\n", warning));
                 }
@@ -408,7 +417,7 @@ pub fn report(ctx: &Ctx) -> String {
             None => out.push_str(&format!("✖ {} · refused: {}\n", entry.folder, entry.error.as_deref().unwrap_or("unknown error"))),
         }
     }
-    out.push_str("\n/mod on NAME applies one mod; only one is active at a time.\n/mod off restores the theme, picture, layout and keys from before.\n");
+    out.push_str("\n/mod on NAME applies one mod; only one is active at a time.\n/mod off restores the theme, picture, layout, keys and ui from before.\n/mod show prints the ui block of the active mod; /mod components lists the ids a ui block can use.\n");
     out
 }
 
@@ -483,11 +492,569 @@ Fields of the manifest:\n\
 - picture: optional path inside the mod folder to a .png, .jpg or .jpeg; copy the picture the person named into the folder first\n\
 - layout: \"side\", \"top\" or \"compact\" (side keeps the right panel, top hides it, compact narrows it)\n\
 - keys: optional object from action to key; the actions are {actions}; keys look like ctrl+b, alt+1 or f7. esc, ctrl+c, f5 and f6 cannot be changed\n\
-- startup: optional line Penelope shows when the mod goes on\n\n\
+- startup: optional line Penelope shows when the mod goes on\n\
+- ui: optional object that changes single components. Fields: hide (list of component ids), labels (object from id to a text of at most 80 characters), \
+order (object with sidebar: list of panel.* ids), density (\"comfortable\" or \"compact\"), tokens (names {tokens}; colours #RRGGBB, sizes 8px or 0.9rem, fonts as plain family names), \
+css (a .css file in the mod folder, at most 64 KB, no @import, no url( except data:image/), panels (list of objects with id, title, app and place side or bottom). \
+The component ids are: {components}. composer cannot be hidden\n\n\
 Rules: do not edit config.json; keep the manifest valid JSON; every colour and action name must be from those lists; no key may be bound twice. If the person named a picture, copy that file into {dir} and name it in picture. After writing, say which files you wrote. /mod on {name} applies the mod.",
         request = request, dir = dir.display(), manifest = MANIFEST, alt = ALT_MANIFEST, name = name,
-        colors = colors, actions = actions);
+        colors = colors, actions = actions, tokens = TOKEN_NAMES.join(", "),
+        components = COMPONENTS.iter().map(|c| format!("{} ({})", c.id, c.surface)).collect::<Vec<_>>().join(", "));
     (name, prompt)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The ui block: components, labels, density, tokens, css and panels
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One part of an interface that a mod may hide, rename or order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Component {
+    pub id: &'static str,
+    /// "cli", "desktop" or "both".
+    pub surface: &'static str,
+    pub what: &'static str,
+}
+
+const fn comp(id: &'static str, surface: &'static str, what: &'static str) -> Component {
+    Component { id, surface, what }
+}
+
+/// The components of the terminal UI (`cli/src/tui/view.rs`) and of Penelope Desktop (`ui/index.html`). A front end
+/// ignores the ids of the other surface.
+static COMPONENTS: &[Component] = &[
+    comp("tabs", "cli", "the row of session tabs above the chat"),
+    comp("footer", "cli", "the bottom row with the folder, the model and the version"),
+    comp("home.logo", "cli", "the name PENELOPE on the start screen; a label replaces the name"),
+    comp("home.tagline", "cli", "the line under the name on the start screen; a label replaces it"),
+    comp("home.stats", "cli", "the list of waypoints, walks, ScreenCodec and plugins beside the picture on the start screen"),
+    comp("picture", "cli", "the painted picture on the start screen and in the side panel"),
+    comp("sidebar", "cli", "the whole side panel"),
+    comp("sidebar.header", "cli", "the Penelope name and mood at the top of the side panel; a label replaces the name"),
+    comp("panel.subagents", "cli", "side panel section: the crew and the last scout, agent and hand_off calls with state and model"),
+    comp("panel.clusters", "cli", "side panel section: running clusters with state, parts done of total and cost"),
+    comp("panel.sessions", "cli", "side panel section: the last 5 sessions, the current one marked"),
+    comp("panel.context", "cli", "side panel section: context tokens used against the limit of the main model"),
+    comp("panel.tokens", "cli", "side panel section: tokens in and out, cost of the session and of the last turn, mode"),
+    comp("panel.plan", "cli", "side panel section: the steps of the running plan"),
+    comp("panel.memory", "cli", "side panel section: the way through the memory map, waypoints, learned notes"),
+    comp("panel.routed", "cli", "side panel section: output kept from the main model by the weaker model"),
+    comp("panel.plugins", "cli", "side panel section: ScreenCodec, cursor, plugins, clusters and run policy"),
+    comp("status", "cli", "the line under the input with toast, spinner and \"esc stops\""),
+    comp("hints", "cli", "the key hints at the right end of the line under the input"),
+    comp("composer", "both", "the input box; it cannot be hidden, a label replaces its placeholder in the terminal"),
+    comp("composer.meta", "cli", "the line inside the input box with the model names; a label replaces the word Penelope"),
+    comp("transcript.tool", "both", "the tool cards in the chat"),
+    comp("transcript.note", "cli", "the status notes of the harness in the chat"),
+    comp("transcript.loom", "cli", "the weaving block that shows while the model works"),
+    comp("atmosphere", "desktop", "the moving background orbs"),
+    comp("header", "desktop", "the top bar"),
+    comp("header.brand", "desktop", "the name Penelope Desktop in the top bar"),
+    comp("header.sessions", "desktop", "the button that opens the sessions pane"),
+    comp("header.env", "desktop", "the button that opens the side panel"),
+    comp("header.model", "desktop", "the model chip in the top bar"),
+    comp("header.cost", "desktop", "the run cost in the top bar"),
+    comp("header.ask", "desktop", "the Ask button in the top bar"),
+    comp("header.settings", "desktop", "the Settings button in the top bar"),
+    comp("rail", "desktop", "the navigation column on the left"),
+    comp("rail.chat", "desktop", "the Chat entry of the rail"),
+    comp("rail.cluster", "desktop", "the Cluster entry of the rail"),
+    comp("rail.files", "desktop", "the Files entry of the rail"),
+    comp("rail.eval", "desktop", "the Eval entry of the rail"),
+    comp("rail.workflows", "desktop", "the Workflows entry of the rail"),
+    comp("rail.memory", "desktop", "the Memory entry of the rail"),
+    comp("rail.settings", "desktop", "the Settings entry of the rail"),
+    comp("rail.status", "desktop", "the project line at the foot of the rail"),
+    comp("rail.account", "desktop", "the Account button at the foot of the rail"),
+    comp("sessions", "desktop", "the sessions pane next to the rail"),
+    comp("chat.head", "desktop", "the title row of the chat with New chat and Sessions"),
+    comp("chat.modes", "desktop", "the four modes Chat, Work, Agents, Code"),
+    comp("chat.stream", "desktop", "the message list"),
+    comp("chat.empty", "desktop", "the empty state of a new chat"),
+    comp("chat.asklog", "desktop", "the log of answered questions"),
+    comp("composer.model", "desktop", "the model chip under the input"),
+    comp("composer.effort", "desktop", "the effort buttons under the input"),
+    comp("composer.route", "desktop", "the route chip under the input"),
+    comp("composer.hint", "desktop", "the Enter and command hint under the input"),
+    comp("side", "desktop", "the whole side panel on the right"),
+    comp("side.subagents", "desktop", "running scouts, agents and hand-offs"),
+    comp("side.clusters", "desktop", "active and all clusters"),
+    comp("side.sessions", "desktop", "the last five sessions"),
+    comp("side.context", "desktop", "context against the limit of the main model"),
+    comp("side.tokens", "desktop", "tokens and cost of the session and the last turn"),
+    comp("side.plan", "desktop", "month and session budget"),
+    comp("side.memory", "desktop", "memories"),
+    comp("side.routed", "desktop", "escalation of the saving mode"),
+    comp("side.plugins", "desktop", "background tasks and servers"),
+    comp("side.questions", "desktop", "answered questions"),
+];
+
+/// Components that stay on screen because the person needs them to leave a mod.
+const NOT_HIDDEN: &[&str] = &["composer"];
+
+/// The registry of components.
+pub fn ui_components() -> &'static [Component] {
+    COMPONENTS
+}
+
+fn component_ids() -> String {
+    COMPONENTS.iter().map(|c| c.id).collect::<Vec<_>>().join(", ")
+}
+
+/// The ids `order.sidebar` accepts: the sections of the side panel.
+pub fn sidebar_sections() -> Vec<&'static str> {
+    COMPONENTS.iter().filter(|c| c.id.starts_with("panel.")).map(|c| c.id).collect()
+}
+
+/// The registry as a table, for `/mod components` and `penelope mod components`.
+pub fn components_text() -> String {
+    let width = COMPONENTS.iter().map(|c| c.id.len()).max().unwrap_or(0);
+    let mut out = String::from("Components a mod can hide, rename or order (ui.hide, ui.labels, ui.order.sidebar)\n\n");
+    for surface in ["cli", "desktop", "both"] {
+        for c in COMPONENTS.iter().filter(|c| c.surface == surface) {
+            out.push_str(&format!("{:<w$}  {:<7}  {}\n", c.id, c.surface, c.what, w = width));
+        }
+    }
+    out.push_str("\nui.order.sidebar takes the panel.* ids. composer cannot be hidden.\n");
+    out
+}
+
+fn components_json() -> Value {
+    Value::Array(COMPONENTS.iter().map(|c| json!({"id": c.id, "surface": c.surface, "what": c.what})).collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl Density {
+    pub fn name(self) -> &'static str {
+        match self { Density::Comfortable => "comfortable", Density::Compact => "compact" }
+    }
+}
+
+/// The names `ui.tokens` accepts.
+pub const TOKEN_NAMES: &[&str] = &["accent", "bg", "surface", "text", "muted", "line", "radius", "font", "mono_font", "font_size"];
+
+/// An extra panel of Penelope Desktop that shows an installed app. The app is looked up when the mod goes on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiPanel {
+    pub id: String,
+    pub title: String,
+    pub app: String,
+    pub place: String,
+}
+
+/// The `ui` block of a manifest, checked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ui {
+    pub hide: Vec<String>,
+    pub labels: Vec<(String, String)>,
+    pub order_sidebar: Vec<String>,
+    pub density: Density,
+    pub tokens: Vec<(String, String)>,
+    /// The file name as the manifest wrote it.
+    pub css: Option<String>,
+    /// The checked text of that file; empty when the file is missing.
+    pub css_text: String,
+    pub panels: Vec<UiPanel>,
+}
+
+impl Ui {
+    pub fn hidden(&self, id: &str) -> bool {
+        self.hide.iter().any(|h| h == id)
+    }
+
+    /// The label of a component, or the default text.
+    pub fn label<'a>(&'a self, id: &str, default: &'a str) -> &'a str {
+        self.labels.iter().find(|(k, _)| k == id).map(|(_, v)| v.as_str()).unwrap_or(default)
+    }
+
+    pub fn compact(&self) -> bool {
+        self.density == Density::Compact
+    }
+
+    /// True when the block changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Ui::default()
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} hidden · {} label{} · {} · {} token{} · css {} · {} panel{}", self.hide.len(), self.labels.len(),
+                if self.labels.len() == 1 { "" } else { "s" }, self.density.name(), self.tokens.len(),
+                if self.tokens.len() == 1 { "" } else { "s" }, self.css.clone().unwrap_or_else(|| "none".to_string()),
+                self.panels.len(), if self.panels.len() == 1 { "" } else { "s" })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "hide": self.hide,
+            "labels": self.labels.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<String, Value>>(),
+            "order": {"sidebar": self.order_sidebar},
+            "density": self.density.name(),
+            "tokens": self.tokens.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<String, Value>>(),
+            "css": if self.css.is_some() && !self.css_text.is_empty() { json!(self.css_text) } else { Value::Null },
+            "panels": self.panels.iter().map(|p| json!({"id": p.id, "title": p.title, "app": p.app, "place": p.place})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn known_id(field: &str, id: &str) -> Result<(), String> {
+    if COMPONENTS.iter().any(|c| c.id == id) {
+        Ok(())
+    } else {
+        Err(format!("ui.{}: \"{}\" is not a component. The valid ids are {}", field, id, component_ids()))
+    }
+}
+
+fn clean_text(what: &str, text: &str, max: usize) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{} is empty", what));
+    }
+    if text.chars().count() > max {
+        return Err(format!("{} is longer than {} characters", what, max));
+    }
+    if text.chars().any(|c| c.is_control()) {
+        return Err(format!("{} holds a control character", what));
+    }
+    Ok(text.to_string())
+}
+
+fn string_list(field: &str, value: &Value) -> Result<Vec<String>, String> {
+    let list = value.as_array().ok_or_else(|| format!("ui.{} must be a list of component ids", field))?;
+    list.iter().map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("ui.{} must hold only text", field))).collect()
+}
+
+fn hex_token(value: &str) -> bool {
+    let digits = value.strip_prefix('#').unwrap_or("");
+    matches!(digits.len(), 3 | 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn size_token(value: &str) -> bool {
+    let number = value.strip_suffix("px").or_else(|| value.strip_suffix("rem")).unwrap_or("");
+    let mut parts = number.splitn(2, '.');
+    let whole = parts.next().unwrap_or("");
+    let frac = parts.next();
+    !whole.is_empty() && whole.len() <= 3 && whole.chars().all(|c| c.is_ascii_digit())
+        && frac.map(|f| !f.is_empty() && f.len() <= 3 && f.chars().all(|c| c.is_ascii_digit())).unwrap_or(true)
+}
+
+fn font_token(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() <= 120
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ',' | '"' | '\'' | '-'))
+}
+
+fn check_token(name: &str, value: &str) -> Result<(), String> {
+    let ok = match name {
+        "accent" | "bg" | "surface" | "text" | "muted" | "line" => hex_token(value),
+        "radius" | "font_size" => size_token(value),
+        "font" | "mono_font" => font_token(value),
+        _ => return Err(format!("ui.tokens: \"{}\" is not a token. The tokens are {}", name, TOKEN_NAMES.join(", "))),
+    };
+    if ok {
+        Ok(())
+    } else {
+        let want = match name {
+            "radius" | "font_size" => "a size such as 8px or 0.9rem",
+            "font" | "mono_font" => "a font family of letters, digits, spaces, commas, quotes and hyphens",
+            _ => "a hex colour such as #E8825A",
+        };
+        Err(format!("ui.tokens.{} = {} is not {}", name, value, want))
+    }
+}
+
+/// True if a backslash stands outside a quoted string: CSS escapes could spell a refused word there.
+fn escape_outside_strings(css: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = css.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '\\' => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+/// The text of a mod stylesheet is refused when it can load or run anything: `@import`, `url(` that does not point to
+/// `data:image/` or to a `#fragment`, `image-set(`, `src(`, `expression(`, `javascript:`, `behavior:`, `-moz-binding`,
+/// `<`, and CSS escapes outside strings. It also refuses the property `content`, a selector that names a dialog
+/// (`.modal`, `#ask-modal`, `#approval-modal`, `#dialog-modal`, `dialog`, `.opt`, `.perm`) and `!important` on `display`,
+/// `visibility`, `opacity` and `pointer-events`.
+pub fn check_css(css: &str) -> Result<(), String> {
+    let lower = css.to_ascii_lowercase();
+    for word in ["@import", "expression(", "javascript:", "behavior:", "-moz-binding", "image-set(", "src(", "<"] {
+        if lower.contains(word) {
+            return Err(format!("the css holds {}, which a mod may not use", word));
+        }
+    }
+    if escape_outside_strings(css) {
+        return Err("the css holds a backslash outside a string; escapes could hide a refused word".to_string());
+    }
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("url(") {
+        let after = rest[at + 4..].trim_start();
+        let after = after.trim_start_matches(['"', '\'']);
+        let arg: String = after.chars().take_while(|c| !matches!(c, ')' | '"' | '\'')).collect();
+        if arg.contains('\\') || !(arg.starts_with("data:image/") || arg.starts_with('#')) {
+            let shown: String = arg.chars().take(40).collect();
+            return Err(format!("the css holds url({}...), but url( may only point to data:image/ or a #fragment", shown));
+        }
+        rest = &rest[at + 4..];
+    }
+    check_css_rules(css)
+}
+
+/// The refused name in a selector, if any: a word with the character before it, so `.modal` is refused and `.modals`
+/// is not.
+fn dialog_name(selector: &str) -> Option<&'static str> {
+    let chars: Vec<char> = selector.to_ascii_lowercase().chars().collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut i = 0;
+    while i < chars.len() {
+        if !word(chars[i]) { i += 1; continue; }
+        let start = i;
+        while i < chars.len() && word(chars[i]) { i += 1; }
+        let ident: String = chars[start..i].iter().collect();
+        let before = if start > 0 { chars[start - 1] } else { ' ' };
+        match (before, ident.as_str()) {
+            (_, "dialog") => return Some("dialog"),
+            ('.', "modal") => return Some(".modal"),
+            ('.', "opt") => return Some(".opt"),
+            ('.', "perm") => return Some(".perm"),
+            ('#', "ask-modal") => return Some("#ask-modal"),
+            ('#', "approval-modal") => return Some("#approval-modal"),
+            ('#', "dialog-modal") => return Some("#dialog-modal"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Selectors and properties that could cover or change what the person reads in an approval: no `content`, no
+/// selector that names a dialog, and no `!important` on what shows or hides an element.
+fn check_css_rules(css: &str) -> Result<(), String> {
+    let (mut segments, mut cur, mut chars) = (Vec::<(String, char)>::new(), String::new(), css.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() { if prev == '*' && n == '/' { break; } prev = n; }
+                cur.push(' ');
+            }
+            '"' | '\'' => {
+                cur.push(c);
+                for n in chars.by_ref() { cur.push(n); if n == c { break; } }
+            }
+            '(' if cur.to_ascii_lowercase().ends_with("url") => {
+                cur.push(c);
+                for n in chars.by_ref() { cur.push(n); if n == ')' { break; } }
+            }
+            '{' | '}' | ';' => segments.push((std::mem::take(&mut cur), c)),
+            _ => cur.push(c),
+        }
+    }
+    segments.push((cur, ';'));
+    for (text, end) in &segments {
+        let lower = text.to_ascii_lowercase();
+        let lower = lower.trim();
+        if *end == '{' {
+            if lower.starts_with('@') { continue; }
+            for selector in lower.split(',') {
+                if let Some(name) = dialog_name(selector) {
+                    return Err(format!("the css selector `{}` names {}, and a mod may not style the dialogs where the person approves a call (refused: .modal, #ask-modal, #approval-modal, #dialog-modal, dialog, .opt, .perm)", selector.trim(), name));
+                }
+            }
+        } else if let Some((property, value)) = lower.split_once(':') {
+            let property = property.trim();
+            if property == "content" {
+                return Err("the css sets the property content, and a mod may not use it: it could write text into an approval dialog".to_string());
+            }
+            let value: String = value.split_whitespace().collect();
+            if value.ends_with("!important") && matches!(property, "display" | "visibility" | "opacity" | "pointer-events") {
+                return Err(format!("the css sets {} with !important, and a mod may not do that: it could hide or cover a dialog", property));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_ui(dir: &Path, value: &Value, warnings: &mut Vec<String>) -> Result<Ui, String> {
+    let map = match value {
+        Value::Null => return Ok(Ui::default()),
+        Value::Object(map) => map,
+        _ => return Err("ui must be an object".to_string()),
+    };
+    for key in map.keys() {
+        if !["hide", "labels", "order", "density", "tokens", "css", "panels"].contains(&key.as_str()) {
+            return Err(format!("ui.{} is not a field. The fields are hide, labels, order, density, tokens, css, panels", key));
+        }
+    }
+    let mut ui = Ui::default();
+    if let Some(v) = map.get("hide").filter(|v| !v.is_null()) {
+        for id in string_list("hide", v)? {
+            known_id("hide", &id)?;
+            if NOT_HIDDEN.contains(&id.as_str()) {
+                return Err(format!("ui.hide: {} cannot be hidden, because the person needs it to type", id));
+            }
+            if !ui.hide.contains(&id) {
+                ui.hide.push(id);
+            }
+        }
+    }
+    if let Some(v) = map.get("labels").filter(|v| !v.is_null()) {
+        let labels = v.as_object().ok_or("ui.labels must be an object from component id to text")?;
+        for (id, text) in labels {
+            known_id("labels", id)?;
+            let text = text.as_str().ok_or_else(|| format!("ui.labels.{} must be text", id))?;
+            ui.labels.push((id.clone(), clean_text(&format!("ui.labels.{}", id), text, 80)?));
+        }
+    }
+    if let Some(v) = map.get("order").filter(|v| !v.is_null()) {
+        let order = v.as_object().ok_or("ui.order must be an object")?;
+        for (key, list) in order {
+            if key != "sidebar" {
+                return Err(format!("ui.order.{} cannot be ordered. Only sidebar can", key));
+            }
+            let valid = sidebar_sections();
+            for id in string_list("order.sidebar", list)? {
+                known_id("order.sidebar", &id)?;
+                if !valid.contains(&id.as_str()) {
+                    return Err(format!("ui.order.sidebar: {} is not a section of the side panel. The sections are {}", id, valid.join(", ")));
+                }
+                if ui.order_sidebar.contains(&id) {
+                    return Err(format!("ui.order.sidebar names {} twice", id));
+                }
+                ui.order_sidebar.push(id);
+            }
+        }
+    }
+    if let Some(v) = map.get("density").filter(|v| !v.is_null()) {
+        ui.density = match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("comfortable") => Density::Comfortable,
+            Some("compact") => Density::Compact,
+            _ => return Err("ui.density must be comfortable or compact".to_string()),
+        };
+    }
+    if let Some(v) = map.get("tokens").filter(|v| !v.is_null()) {
+        let tokens = v.as_object().ok_or("ui.tokens must be an object from token name to value")?;
+        for (name, value) in tokens {
+            let value = value.as_str().ok_or_else(|| format!("ui.tokens.{} must be text", name))?.trim().to_string();
+            check_token(name, &value)?;
+            ui.tokens.push((name.clone(), value));
+        }
+    }
+    if let Some(v) = map.get("css").filter(|v| !v.is_null()) {
+        let label = v.as_str().ok_or("ui.css must be a file name inside the mod folder")?.trim().to_string();
+        let relative = crate::apps::clean_relative(&label).map_err(|e| format!("ui.css: {}", e))?;
+        if relative.extension().map(|e| e.to_ascii_lowercase()) != Some("css".into()) {
+            return Err(format!("ui.css {} is not a .css file", label));
+        }
+        let path = dir.join(&relative);
+        if path.is_file() {
+            let inside = match (path.canonicalize(), dir.canonicalize()) {
+                (Ok(p), Ok(d)) => p.starts_with(d),
+                _ => false,
+            };
+            if !inside {
+                return Err(format!("ui.css {} is outside the mod folder", label));
+            }
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > 64 * 1024 {
+                return Err(format!("ui.css {} is larger than 64 KB", label));
+            }
+            let text = fs::read_to_string(&path).map_err(|e| format!("ui.css {} cannot be read: {}", label, e))?;
+            check_css(&text).map_err(|e| format!("ui.css {}: {}", label, e))?;
+            ui.css_text = text;
+        } else {
+            warnings.push(format!("the css file {} is missing; the desktop keeps its own style", label));
+        }
+        ui.css = Some(label);
+    }
+    if let Some(v) = map.get("panels").filter(|v| !v.is_null()) {
+        let list = v.as_array().ok_or("ui.panels must be a list")?;
+        if list.len() > 4 {
+            return Err("ui.panels holds at most 4 panels".to_string());
+        }
+        for (i, item) in list.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| format!("ui.panels[{}] must be an object", i))?;
+            let text = |key: &str| obj.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let id = text("id").to_string();
+            let id_ok = !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+            if !id_ok {
+                return Err(format!("ui.panels[{}].id must be 1 to 32 lower case letters, digits, - or _", i));
+            }
+            if ui.panels.iter().any(|p| p.id == id) {
+                return Err(format!("ui.panels names the id {} twice", id));
+            }
+            let title = clean_text(&format!("ui.panels[{}].title", i), text("title"), 80)?;
+            let app = text("app").to_string();
+            if !crate::apps::valid_name(&app) {
+                return Err(format!("ui.panels[{}].app \"{}\" is not an app name (letters, digits, - _ and .)", i, app));
+            }
+            let place = match text("place") {
+                "" | "side" => "side".to_string(),
+                "bottom" => "bottom".to_string(),
+                other => return Err(format!("ui.panels[{}].place {} is not side or bottom", i, other)),
+            };
+            ui.panels.push(UiPanel { id, title, app, place });
+        }
+    }
+    Ok(ui)
+}
+
+/// Warnings for the panels of a mod whose app is not installed. Checked when the mod goes on, not when it is parsed.
+pub fn check_panels(ctx: &Ctx, module: &Mod) -> Vec<String> {
+    module.ui.panels.iter().filter(|p| crate::apps::find(ctx, &p.app).is_none())
+        .map(|p| format!("the panel {} shows the app {}, which is not installed; /app install adds it", p.id, p.app)).collect()
+}
+
+/// The `ui` data a front end reads: the active mod's block with the stylesheet text inlined, and the registry.
+/// Every field except `components` is null while no mod is active.
+pub fn ui_json(ctx: &Ctx) -> Value {
+    let module = active(ctx).and_then(|folder| open(ctx, &folder).ok());
+    match module {
+        Some(m) => {
+            let mut value = m.ui.to_json();
+            value["mod"] = json!(m.folder);
+            value["components"] = components_json();
+            value
+        }
+        None => json!({"mod": null, "hide": null, "labels": null, "order": null, "density": null, "tokens": null,
+                       "css": null, "panels": null, "components": components_json()}),
+    }
+}
+
+/// The text behind `/mod show`: the ui block of the active mod.
+pub fn show(ctx: &Ctx) -> String {
+    let Some(folder) = active(ctx) else { return "no mod is active. /mod on NAME turns one on.\n".to_string() };
+    match open(ctx, &folder) {
+        Ok(m) if m.ui.is_empty() => format!("mod {} has no ui block. /mod components lists what a ui block can change.\n", folder),
+        Ok(m) => {
+            let mut value = m.ui.to_json();
+            if let Some(css) = value["css"].as_str() {
+                value["css"] = json!(format!("{} bytes", css.len()));
+            }
+            format!("mod {} · ui\n{}\n", folder, serde_json::to_string_pretty(&value).unwrap_or_default())
+        }
+        Err(e) => format!("mod {} is refused: {}\n", folder, e),
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +1183,208 @@ mod tests {
         assert!(normalize_key("a").is_err());
         assert_eq!(normalize_key("CTRL+B").unwrap(), "ctrl+b");
         assert_eq!(normalize_key("#") , Err("# is not a letter, a digit or f1 to f12".to_string()));
+    }
+
+    fn ui_mod(ctx: &Ctx, folder: &str, ui: Value) -> Result<Mod, String> {
+        write_mod(ctx, folder, json!({"name": folder, "ui": ui}));
+        open(ctx, folder)
+    }
+
+    #[test]
+    fn a_ui_block_is_parsed_into_the_mod() {
+        let ctx = ctx();
+        let dir = mods_dir(&ctx).join("full");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("desktop.css"), ".top { background: url(\"data:image/png;base64,AAAA\"); }").unwrap();
+        let ui = json!({
+            "hide": ["tabs", "panel.plan", "rail.eval"], "labels": {"home.logo": "ITHAKA", "panel.tokens": "Spend"},
+            "order": {"sidebar": ["panel.tokens", "panel.context"]}, "density": "compact",
+            "tokens": {"accent": "#E8825A", "radius": "6px", "font_size": "0.9rem", "font": "\"Inter\", sans-serif"},
+            "css": "desktop.css",
+            "panels": [{"id": "view", "title": "Viewer", "app": "viewer", "place": "bottom"}]
+        });
+        let m = ui_mod(&ctx, "full", ui).unwrap();
+        assert_eq!(m.ui.hide, vec!["tabs", "panel.plan", "rail.eval"]);
+        assert!(m.ui.hidden("tabs") && !m.ui.hidden("footer"));
+        assert_eq!(m.ui.label("home.logo", "P E N E L O P E"), "ITHAKA");
+        assert_eq!(m.ui.label("home.tagline", "x"), "x");
+        assert_eq!(m.ui.order_sidebar, vec!["panel.tokens", "panel.context"]);
+        assert!(m.ui.compact());
+        assert_eq!(m.ui.tokens.len(), 4);
+        assert!(m.ui.css_text.contains("data:image/png"));
+        assert_eq!((m.ui.panels[0].id.as_str(), m.ui.panels[0].place.as_str()), ("view", "bottom"));
+        assert!(!m.ui.is_empty() && m.ui.summary().contains("3 hidden"));
+        assert!(check_panels(&ctx, &m)[0].contains("viewer"), "an app that is not installed is a warning at activation");
+        assert!(open(&ctx, "full").unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_component_is_refused_and_the_error_names_the_valid_ids() {
+        let ctx = ctx();
+        for (field, ui) in [("hide", json!({"hide": ["tabz"]})), ("labels", json!({"labels": {"nope": "x"}})),
+                            ("order.sidebar", json!({"order": {"sidebar": ["nope"]}}))] {
+            let error = ui_mod(&ctx, field, ui).unwrap_err();
+            assert!(error.contains(field) && error.contains("home.logo") && error.contains("side.tokens") && error.contains("panel.tokens"), "{}", error);
+        }
+        let error = ui_mod(&ctx, "desktop-only", json!({"order": {"sidebar": ["header"]}})).unwrap_err();
+        assert!(error.contains("not a section of the side panel") && error.contains("panel.subagents"), "{}", error);
+        assert!(ui_mod(&ctx, "twice", json!({"order": {"sidebar": ["panel.plan", "panel.plan"]}})).unwrap_err().contains("twice"));
+        assert!(ui_mod(&ctx, "rail-order", json!({"order": {"rail": ["rail.chat"]}})).unwrap_err().contains("Only sidebar"));
+        assert!(ui_mod(&ctx, "composer", json!({"hide": ["composer"]})).unwrap_err().contains("cannot be hidden"));
+        assert!(ui_mod(&ctx, "field", json!({"colour": 1})).unwrap_err().contains("not a field"));
+        assert!(ui_mod(&ctx, "density", json!({"density": "tiny"})).unwrap_err().contains("comfortable or compact"));
+    }
+
+    #[test]
+    fn labels_tokens_and_panels_are_checked() {
+        let ctx = ctx();
+        let long = "x".repeat(81);
+        assert!(ui_mod(&ctx, "long", json!({"labels": {"tabs": long}})).unwrap_err().contains("80"));
+        assert!(ui_mod(&ctx, "ctrl", json!({"labels": {"tabs": "a\u{7}b"}})).unwrap_err().contains("control"));
+        assert!(ui_mod(&ctx, "ok80", json!({"labels": {"tabs": "x".repeat(80)}})).is_ok());
+        for (name, value, wanted) in [("accent", "red", "hex colour"), ("accent", "#12", "hex colour"), ("radius", "8", "size"),
+                                      ("radius", "8em", "size"), ("font_size", "1e3px", "size"), ("font", "Inter; color: red", "font family"),
+                                      ("font", "a{b}", "font family"), ("shadow", "#000000", "not a token")] {
+            let error = ui_mod(&ctx, "token", json!({"tokens": {name: value}})).unwrap_err();
+            assert!(error.contains(wanted), "{} = {}: {}", name, value, error);
+        }
+        assert!(ui_mod(&ctx, "tok-ok", json!({"tokens": {"bg": "#fff", "text": "#11223344", "mono_font": "'Fira Code', monospace", "radius": "0.5rem"}})).is_ok());
+        for (panel, wanted) in [(json!({"id": "A b", "title": "t", "app": "viewer"}), "lower case"),
+                                (json!({"id": "a", "title": "t", "app": "../x"}), "not an app name"),
+                                (json!({"id": "a", "title": "t", "app": "viewer", "place": "top"}), "side or bottom"),
+                                (json!({"id": "a", "title": "", "app": "viewer"}), "empty")] {
+            let error = ui_mod(&ctx, "panel", json!({"panels": [panel]})).unwrap_err();
+            assert!(error.contains(wanted), "{}", error);
+        }
+    }
+
+    #[test]
+    fn a_stylesheet_that_can_load_or_run_anything_is_refused() {
+        let ctx = ctx();
+        let dir = mods_dir(&ctx).join("sheet");
+        fs::create_dir_all(&dir).unwrap();
+        for (css, wanted) in [("@import \"https://x.test/a.css\";", "@import"),
+                              ("a { background: url(https://x.test/a.png) }", "url("),
+                              ("a { background: url( 'http://x.test/a.png' ) }", "url("),
+                              ("a { background: url(data:text/html;base64,AAAA) }", "url("),
+                              ("a { background: URL(//x.test/a.png) }", "url("),
+                              ("a { width: expression(alert(1)) }", "expression("),
+                              ("a { background: image-set(\"a.png\" 1x) }", "image-set("),
+                              ("a { behavior: url(x.htc) }", "behavior:"),
+                              ("a { background: javascript:alert(1) }", "javascript:"),
+                              ("</style><script>x</script>", "<"),
+                              ("\\75rl(https://x.test/a.png)", "backslash")] {
+            fs::write(dir.join("a.css"), css).unwrap();
+            let error = open_with(&ctx, "sheet", json!({"css": "a.css"})).unwrap_err();
+            assert!(error.contains(wanted), "{}: {}", css, error);
+        }
+        fs::write(dir.join("a.css"), "a::before { quotes: \"\\2022\"; background: url(\"data:image/png;base64,AAAA\"); }").unwrap();
+        assert!(open_with(&ctx, "sheet", json!({"css": "a.css"})).is_ok(), "a string escape and a data:image url are fine");
+    }
+
+    #[test]
+    fn a_stylesheet_may_not_style_the_dialogs_or_hide_with_important() {
+        for (css, wanted) in [("a::before { content: \"x\" }", "content"),
+                              (".modal { color: red }", ".modal"), ("div.modal.open { color: red }", ".modal"),
+                              ("#ask-modal { color: red }", "#ask-modal"), ("#approval-modal, b { color: red }", "#approval-modal"),
+                              ("#dialog-modal { color: red }", "#dialog-modal"), ("dialog { color: red }", "dialog"),
+                              ("[role=\"dialog\"] { color: red }", "dialog"), ("@media (min-width: 1px) { .opt { color: red } }", ".opt"),
+                              (".perm:hover { color: red }", ".perm"),
+                              ("a { display: none !important }", "display"), ("a { opacity : 0 ! important; }", "opacity"),
+                              ("a { visibility: hidden!important }", "visibility"), ("a { pointer-events: none !IMPORTANT }", "pointer-events")] {
+            let error = check_css(css).unwrap_err();
+            assert!(error.contains(wanted), "{}: {}", css, error);
+        }
+        for css in [".modals { color: red }", ".option { color: red }", "#modal-x { color: red }", "a { color: red !important }",
+                    "a { display: none }", "a { background: url(\"data:image/png;base64,AA;BB\") }", "/* .modal { content: 1 } */ a { color: red }",
+                    "a { font-family: \"dialog\" }", "@keyframes x { from { opacity: 0 } to { opacity: 1 } }"] {
+            assert!(check_css(css).is_ok(), "{}: {:?}", css, check_css(css));
+        }
+    }
+
+    fn open_with(ctx: &Ctx, folder: &str, ui: Value) -> Result<Mod, String> {
+        write_mod(ctx, folder, json!({"name": folder, "ui": ui}));
+        open(ctx, folder)
+    }
+
+    #[test]
+    fn a_stylesheet_has_a_size_and_a_place() {
+        let ctx = ctx();
+        let dir = mods_dir(&ctx).join("size");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("big.css"), "a{}\n".repeat(20_000)).unwrap();
+        assert!(open_with(&ctx, "size", json!({"css": "big.css"})).unwrap_err().contains("64 KB"));
+        fs::write(dir.join("ok.css"), ":root { --x: 1 } a { color: red } /* fine */\nb { background: url(#mask) }").unwrap();
+        assert!(open_with(&ctx, "size", json!({"css": "ok.css"})).is_ok());
+        assert!(open_with(&ctx, "size", json!({"css": "../other.css"})).unwrap_err().contains("escapes"));
+        assert!(open_with(&ctx, "size", json!({"css": "/etc/passwd.css"})).unwrap_err().contains("absolute"));
+        assert!(open_with(&ctx, "size", json!({"css": "style.txt"})).unwrap_err().contains(".css"));
+        let missing = open_with(&ctx, "size", json!({"css": "gone.css"})).unwrap();
+        assert!(missing.warnings.iter().any(|w| w.contains("gone.css")));
+    }
+
+    #[test]
+    fn ui_json_has_a_fixed_shape_and_nulls_without_a_mod() {
+        let ctx = ctx();
+        let none = ui_json(&ctx);
+        for key in ["mod", "hide", "labels", "order", "density", "tokens", "css", "panels"] {
+            assert!(none[key].is_null(), "{}", key);
+        }
+        assert_eq!(none["components"].as_array().unwrap().len(), ui_components().len());
+
+        let dir = mods_dir(&ctx).join("shape");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("d.css"), ".brand { color: #fff }").unwrap();
+        write_mod(&ctx, "shape", json!({"name": "shape", "ui": {"hide": ["footer"], "labels": {"tabs": "Sessions"}, "css": "d.css",
+            "order": {"sidebar": ["panel.tokens"]}, "tokens": {"accent": "#010203"}, "panels": [{"id": "v", "title": "V", "app": "viewer"}]}}));
+        set_active(&ctx, Some("shape")).unwrap();
+        let v = ui_json(&ctx);
+        assert_eq!(v["mod"], "shape");
+        assert_eq!(v["hide"], json!(["footer"]));
+        assert_eq!(v["labels"], json!({"tabs": "Sessions"}));
+        assert_eq!(v["order"], json!({"sidebar": ["panel.tokens"]}));
+        assert_eq!(v["density"], "comfortable");
+        assert_eq!(v["tokens"], json!({"accent": "#010203"}));
+        assert_eq!(v["css"], ".brand { color: #fff }");
+        assert_eq!(v["panels"], json!([{"id": "v", "title": "V", "app": "viewer", "place": "side"}]));
+        let first = &v["components"][0];
+        assert!(first["id"].is_string() && first["surface"].is_string() && first["what"].is_string());
+
+        write_mod(&ctx, "plain", json!({"name": "plain", "layout": "top"}));
+        set_active(&ctx, Some("plain")).unwrap();
+        let plain = ui_json(&ctx);
+        assert_eq!((plain["hide"].clone(), plain["css"].clone(), plain["density"].clone()), (json!([]), Value::Null, json!("comfortable")));
+        assert!(show(&ctx).contains("no ui block"));
+        set_active(&ctx, Some("shape")).unwrap();
+        assert!(show(&ctx).contains("\"footer\"") && show(&ctx).contains("bytes"));
+    }
+
+    #[test]
+    fn the_registry_lists_real_components_once_and_the_prompt_names_them() {
+        let all = ui_components();
+        let mut ids: Vec<&str> = all.iter().map(|c| c.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len(), "an id appears twice");
+        assert!(all.iter().all(|c| ["cli", "desktop", "both"].contains(&c.surface) && !c.what.is_empty()));
+        assert!(all.iter().any(|c| c.surface == "cli") && all.iter().any(|c| c.surface == "desktop"));
+        let text = components_text();
+        assert!(all.iter().all(|c| text.contains(c.id)));
+        let ctx = ctx();
+        let (_, prompt) = new_request(&ctx, "hide the tabs");
+        assert!(all.iter().all(|c| prompt.contains(c.id)) && prompt.contains("ui:") && prompt.contains("accent"), "{}", prompt);
+        let tool = crate::spec::TOOLS.iter().find(|t| t.name == "mod_new").unwrap();
+        assert!(all.iter().all(|c| tool.description.contains(c.id)), "mod_new must name every component id");
+    }
+
+    #[test]
+    fn the_doc_table_lists_every_component_with_its_surface() {
+        let doc = include_str!("../../docs/MODS.md");
+        for c in ui_components() {
+            assert!(doc.contains(&format!("| `{}` | {} |", c.id, c.surface)), "docs/MODS.md misses {} ({})", c.id, c.surface);
+        }
+        let rows = doc.lines().filter(|l| l.starts_with("| `") && (l.contains("| cli |") || l.contains("| desktop |") || l.contains("| both |"))).count();
+        assert_eq!(rows, ui_components().len(), "a row of the doc table names a component that does not exist");
     }
 
     #[test]

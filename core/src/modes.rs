@@ -49,7 +49,7 @@ const WORK_TOOLS: &[&str] = &[
     "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "attachment_read",
     "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
-    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off",
+    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "mcp_install",
     "board_write", "board_read", "board_pin", "board_resolve",
 ];
 
@@ -57,6 +57,7 @@ const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile",
     "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off",
+    "factory_new", "workflow_new", "workflow_run", "mcp_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve",
 ];
 
@@ -123,6 +124,9 @@ pub fn unknown_tools(ctx: &Ctx, name: &str) -> Vec<String> {
 
 /// True when the lead of this copy of the settings may see and call the tool. A copy without a mode allows every tool.
 pub fn allows(ctx: &Ctx, tool: &str) -> bool {
+    if crate::permissions::denied(ctx, tool) {
+        return false;
+    }
     let Some(mode) = current(ctx) else { return true };
     if crate::spec::get(tool).is_some() {
         return tool_list(ctx, &mode).contains(&tool);
@@ -180,7 +184,15 @@ pub fn effective(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
 
 /// The settings of a mode from the environment of an MCP server process that a `claude` turn started.
 pub fn from_env(ctx: &Ctx) -> Ctx {
-    let Ok(name) = std::env::var("PENELOPE_MODE") else { return ctx.clone() };
+    let mut base = ctx.clone();
+    if let Ok(session) = std::env::var("PENELOPE_SESSION") {
+        if !session.trim().is_empty() { base.cfg["_session"] = json!(session); }
+    }
+    if let Some(turn) = std::env::var("PENELOPE_TURN").ok().and_then(|t| t.parse::<u64>().ok()) {
+        base.cfg["_turn"] = json!(turn);
+    }
+    let ctx = &base;
+    let Ok(name) = std::env::var("PENELOPE_MODE") else { return base.clone() };
     let depth = std::env::var("PENELOPE_HANDOFF_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(0);
     let mut out = from_name(ctx, &name, depth);
     if let Ok(key) = std::env::var("PENELOPE_CALLER") {
@@ -199,8 +211,18 @@ pub fn from_name(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
 
 /// The variables a `claude` turn passes to its MCP server so the server applies the same mode.
 pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
-    let Some(mode) = current(ctx) else { return Vec::new() };
-    let mut out = vec![("PENELOPE_MODE", mode), ("PENELOPE_HANDOFF_DEPTH", depth(ctx).to_string())];
+    // The permissions travel with or without a mode: the MCP child reads config.json, but not a profile's narrowing.
+    let mut out: Vec<(&'static str, String)> = crate::permissions::env_value(ctx).map(|v| vec![("PENELOPE_PERMISSIONS", v)]).unwrap_or_default();
+    // The undo records and the session grants of the MCP child name the same session and turn as the caller.
+    if let Some(session) = ctx.cfg["_session"].as_str().filter(|s| !s.is_empty()) {
+        out.push(("PENELOPE_SESSION", session.to_string()));
+    }
+    if let Some(turn) = ctx.cfg["_turn"].as_u64() {
+        out.push(("PENELOPE_TURN", turn.to_string()));
+    }
+    let Some(mode) = current(ctx) else { return out };
+    out.push(("PENELOPE_MODE", mode));
+    out.push(("PENELOPE_HANDOFF_DEPTH", depth(ctx).to_string()));
     if let Some(key) = ctx.cfg["_caller"].as_str() {
         out.push(("PENELOPE_CALLER", key.to_string()));
     }
@@ -302,6 +324,11 @@ pub fn summarize(exchanges: &[(String, String)]) -> String {
 thread_local! {
     /// The stop flag of the turn on this thread. A hand-off watches it, so the person's stop reaches the sub-session.
     static CALLER_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The stop flag of the turn that runs on this thread, if `with_cancel` set one. The `run` tool watches it.
+pub fn current_cancel() -> Option<Arc<AtomicBool>> {
+    CALLER_CANCEL.with(|c| c.borrow().clone())
 }
 
 /// Runs a turn with the stop flag of its chat visible to `hand_off` on this thread.
@@ -427,7 +454,8 @@ fn add_link(ctx: &Ctx, entry: Value) {
 
 /// Tools that change things outside a read: a hand-off to a mode that has more of them than the caller needs a yes.
 const RIGHTS: &[&str] = &["git_commit", "pr_create", "computer", "screen", "cursor", "cluster_start", "cluster_spawn", "cluster_respawn",
-                          "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "write", "edit"];
+                          "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "write", "edit",
+                          "mcp_install", "workflow_new", "workflow_run"];
 
 /// The rights the target mode has and the calling mode lacks.
 pub fn extra_rights(ctx: &Ctx, from: &str, to: &str) -> Vec<&'static str> {
@@ -548,7 +576,7 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
     let items = vec![json!({"k": "note", "label": "mode", "t": format!("mode {} · hand-off from {}", req.to, req.from), "c": [120, 170, 180]}),
                      json!({"k": "user", "t": req.task.trim()}), json!({"k": "reply", "t": text})];
     crate::sessions::save_transcript(ctx, &session, &items);
-    crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
+    let _ = crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
     Ok(Outcome { text, summary, card, session, tainted })
 }
 
@@ -786,7 +814,8 @@ mod tests {
     fn a_hand_off_to_a_mode_with_more_rights_needs_the_person_unless_the_person_typed_it() {
         let c = ctx("rights");
         assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "computer", "screen", "cursor", "cluster_start", "cluster_spawn",
-                                                           "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new"]);
+                                                           "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new",
+                                                           "workflow_new", "workflow_run"]);
         assert!(extra_rights(&c, "code", "work").is_empty());
         assert!(extra_rights(&c, "work", "agents").contains(&"cluster_start"));
         let from = caller(&c, "work");

@@ -56,10 +56,12 @@ pub fn default_config() -> Value {
         "mitos": {"attach_over_bytes": 4096, "fetch_cap_bytes": 16384, "store_max_bytes": 524288000},
         "apps": {"allow_install": false, "rights": {"files": false, "network": false, "shell": false}},
         "update": {"url": "", "channel": "stable", "public_key": ""},
+        "panel": crate::panel::default_json(),
         "global_memory": null,
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900}
+        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "permissions": {}
     })
 }
 
@@ -160,6 +162,71 @@ pub fn load(root: &Path) -> Ctx {
     }
     apply_policy_env(&mut cfg);
     Ctx { root: root.to_path_buf(), cfg }
+}
+
+/// Writes the settings at `paths` (each a key path such as `["prices", "gpt-5"]`) from `ctx.cfg` into `config.json`
+/// and nothing else. The file is read again under the lock `config.lock`, so a setting that another process wrote
+/// since this one loaded stays. Keys that start with `_` (`_start_mode`, `_mode`, `_session`, `_scope_permissions`)
+/// exist only while the program runs: they are never written, and any such key already in the file is removed. A path
+/// that `ctx.cfg` does not hold removes that key from the file. The write is atomic. An error when the file exists
+/// but is no JSON object (it stays as it is) or cannot be written.
+pub fn save_paths(ctx: &Ctx, paths: &[&[&str]]) -> Result<(), String> {
+    let path = ctx.root.join("config.json");
+    let _ = fs::create_dir_all(&ctx.root);
+    let _lock = crate::fslock::Lock::take(&ctx.root, "config.lock")?;
+    let mut disk = match fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => v,
+            _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
+        },
+        Err(_) => json!({}),
+    };
+    for p in paths {
+        if p.is_empty() || p[0].starts_with('_') {
+            continue;
+        }
+        let mut from = &ctx.cfg;
+        let mut found = true;
+        for k in p.iter() {
+            match from.get(*k) {
+                Some(v) => from = v,
+                None => { found = false; break; }
+            }
+        }
+        let mut at = &mut disk;
+        let mut reachable = true;
+        for k in &p[..p.len() - 1] {
+            if !at.get(*k).map(Value::is_object).unwrap_or(false) {
+                if !found { reachable = false; break; }
+                at[*k] = json!({});
+            }
+            at = at.get_mut(*k).unwrap();
+        }
+        if !reachable { continue; }
+        let leaf = p[p.len() - 1];
+        if let Some(obj) = at.as_object_mut() {
+            if found { obj.insert(leaf.to_string(), from.clone()); } else { obj.remove(leaf); }
+        }
+    }
+    if let Some(obj) = disk.as_object_mut() {
+        obj.retain(|k, _| !k.starts_with('_'));
+    }
+    let text = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::fslock::write_atomic(&path, text.as_bytes()).map_err(|e| format!("NOT saved. {}", e))
+}
+
+/// `save_paths` for whole top-level keys.
+pub fn save_keys(ctx: &Ctx, keys: &[&str]) -> Result<(), String> {
+    let paths: Vec<[&str; 1]> = keys.iter().map(|k| [*k]).collect();
+    let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+    save_paths(ctx, &refs)
+}
+
+/// Writes every key of `ctx.cfg` that does not start with `_`, over the file. For a wizard that may change anything.
+pub fn save_persistent(ctx: &Ctx) -> Result<(), String> {
+    let keys: Vec<String> = ctx.cfg.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    save_keys(ctx, &refs)
 }
 
 /// A child process can be pinned to the policies of its parent. The claude-cli path starts a fresh
@@ -278,5 +345,61 @@ mod state_dir_tests {
         assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("safe"), Some("ask")));
         apply_policy(&mut cfg, Some("bogus"), Some("bogus"));
         assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("safe"), Some("ask")));
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("penelope-save-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_save_writes_only_the_changed_path_and_keeps_newer_disk_state() {
+        let d = dir("paths");
+        fs::write(d.join("config.json"), r#"{"budget_note": "newer", "prices": {"other": [1.0, 2.0]}, "_mode": "stale"}"#).unwrap();
+        let mut ctx = Ctx { root: d.clone(), cfg: default_config() };
+        ctx.cfg["_start_mode"] = json!("code");
+        ctx.cfg["_session"] = json!("s1");
+        ctx.cfg["prices"]["gpt-5"] = json!([1.5, 4.5]);
+        ctx.cfg["budget_note"] = json!("older");
+        save_paths(&ctx, &[&["prices", "gpt-5"]]).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(d.join("config.json")).unwrap()).unwrap();
+        assert_eq!(disk["prices"]["gpt-5"], json!([1.5, 4.5]));
+        assert_eq!(disk["prices"]["other"], json!([1.0, 2.0]), "another price on disk stays");
+        assert_eq!(disk["budget_note"], "newer", "a key that was not saved keeps the disk value");
+        assert!(disk.as_object().unwrap().keys().all(|k| !k.starts_with('_')), "no runtime key: {}", disk);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_runtime_key_is_never_saved_even_when_asked() {
+        let d = dir("runtime");
+        let mut ctx = Ctx { root: d.clone(), cfg: default_config() };
+        for k in ["_start_mode", "_mode", "_session", "_scope_permissions"] {
+            ctx.cfg[k] = json!("x");
+        }
+        save_persistent(&ctx).unwrap();
+        save_keys(&ctx, &["_session", "mode"]).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(d.join("config.json")).unwrap()).unwrap();
+        assert!(disk.as_object().unwrap().keys().all(|k| !k.starts_with('_')), "{}", disk);
+        assert_eq!(disk["mode"], "auto");
+        assert!(fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp-")), "no temporary file is left");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_broken_config_file_is_not_overwritten() {
+        let d = dir("broken");
+        fs::write(d.join("config.json"), "{not json").unwrap();
+        let ctx = Ctx { root: d.clone(), cfg: default_config() };
+        assert!(save_keys(&ctx, &["mode"]).is_err());
+        assert_eq!(fs::read_to_string(d.join("config.json")).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&d);
     }
 }

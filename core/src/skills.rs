@@ -95,14 +95,17 @@ fn slug(text: &str) -> String {
     out.chars().take(40).collect::<String>().trim_matches('-').to_string()
 }
 
-/// After a successful turn with at least 5 tool calls: one playbook skill with the calls that worked. No model, no
-/// output, nothing private. A skill of the same name is left alone and the turn adds nothing.
+/// After a turn with at least 5 calls that worked and fewer failed calls than worked: one playbook skill with the calls
+/// that worked. The failed calls are left out and the body says how many. No model, no output, nothing private. A
+/// skill of the same name is left alone and the turn adds nothing.
 pub fn from_trace(ctx: &Ctx, request: &str, trace: &[crate::tools::Call]) -> Option<String> {
     let request = crate::tools::guard(ctx, request);
-    if !ctx.cfg["auto_skills"].as_bool().unwrap_or(true) || trace.len() < 5 {
+    if !ctx.cfg["auto_skills"].as_bool().unwrap_or(true) {
         return None;
     }
-    if trace.iter().any(crate::tools::in_trouble) {
+    let worked: Vec<&crate::tools::Call> = trace.iter().filter(|c| !crate::tools::in_trouble(c)).collect();
+    let failed = trace.len() - worked.len();
+    if worked.len() < 5 || failed >= worked.len() {
         return None;
     }
     let name = slug(&request);
@@ -110,9 +113,10 @@ pub fn from_trace(ctx: &Ctx, request: &str, trace: &[crate::tools::Call]) -> Opt
         return None;
     }
     let description: String = format!("Learned playbook: {}", request.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(200).collect();
-    let mut body = format!("# {}\n\nThis playbook was written after a turn that succeeded with {} tool calls. Use it when a similar\nrequest comes. The arguments are the ones that worked; check them against the project before you reuse them.\n\n## Steps\n\n",
-                            request.split_whitespace().collect::<Vec<_>>().join(" "), trace.len());
-    for (i, (tool, detail, _, _)) in trace.iter().enumerate() {
+    let left_out = if failed > 0 { format!(" {} failed call{} left out.", failed, if failed == 1 { " was" } else { "s were" }) } else { String::new() };
+    let mut body = format!("# {}\n\nThis playbook was written after a turn that succeeded with {} tool calls.{} Use it when a similar\nrequest comes. The arguments are the ones that worked; check them against the project before you reuse them.\n\n## Steps\n\n",
+                            request.split_whitespace().collect::<Vec<_>>().join(" "), worked.len(), left_out);
+    for (i, (tool, detail, _, _)) in worked.iter().enumerate() {
         body.push_str(&format!("{}. `{}` — {}\n", i + 1, tool, detail.chars().take(200).collect::<String>()));
     }
     body.push_str("\n## After the steps\n\nHand the claim and the evidence to `check`. If a step failed, do not copy it; write a new lesson instead.\n");
@@ -136,8 +140,31 @@ mod tests {
         assert!(!text.contains("\\n") && text.lines().next() == Some("---"), "the Markdown holds literal backslash-n: {}", text);
         assert_eq!(from_trace(&ctx, "Run the six test files and report failures", &trace), None);
         assert_eq!(list(&ctx).len(), 1);
+        assert!(!text.contains("left out"), "{}", text);
         assert!(write(&ctx, "Bad Name", "A description that is long enough", "A body that is long enough for a skill.").unwrap_err().contains("lower case"));
         assert!(body(&ctx, "missing").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_calls_are_left_out_while_the_working_ones_win() {
+        let dir = std::env::temp_dir().join(format!("penelope-skills-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let good = |i: usize| ("run".to_string(), format!("cargo test --test {}", i), true, "ok".to_string());
+        let bad = |i: usize| ("edit".to_string(), format!("broken edit {}", i), true, "NOT changed. the text does not occur".to_string());
+        let mut trace: Vec<crate::tools::Call> = (1..=5).map(good).collect();
+        trace.extend((1..=5).map(bad));
+        assert_eq!(from_trace(&ctx, "Check the module before the release", &trace), None, "5 failed against 5 worked writes nothing");
+        trace.pop();
+        trace.insert(2, ("run".to_string(), "cargo build".to_string(), false, "boom".to_string()));
+        trace.pop();
+        let name = from_trace(&ctx, "Check the module before the release", &trace).expect("5 worked, 4 failed");
+        let text = body(&ctx, &name).unwrap();
+        assert!(text.contains("4 failed calls were left out") && text.contains("cargo test --test 5") && !text.contains("broken edit") && !text.contains("cargo build"), "{}", text);
+        assert!(text.contains("succeeded with 5 tool calls"), "{}", text);
+        let few: Vec<crate::tools::Call> = (1..=4).map(good).collect();
+        assert_eq!(from_trace(&ctx, "Another request about the release", &few), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

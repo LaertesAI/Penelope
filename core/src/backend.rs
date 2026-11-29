@@ -21,7 +21,21 @@ pub enum Event {
     /// A finished block of text the main model wrote, also between two tool calls. It replaces the deltas before it.
     Text(String),
     ToolStart { id: String, name: String, detail: String },
-    ToolEnd { id: String, ok: bool, summary: String },
+    /// `path`, `added`, `removed` and `diff` are set when the call changed a file (write, edit, undo): the real line
+    /// counts of the change and the changed lines. Old consumers ignore them.
+    ToolEnd {
+        id: String,
+        ok: bool,
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        added: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        removed: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+    },
     /// The privacy filter masked this many items in the request before the main model read it.
     Masked(usize),
     /// The privacy filter masked this many items in the text block that was reported just before.
@@ -98,6 +112,18 @@ You have no search tools of your own, only tree and outline for a first look.",
     }
 }
 
+/// How often the model asks back, from `ask.clarify`: `often` (default), `normal` or `rare`. Every level asks with
+/// guessed answers, the most logical one first and marked (Recommended), so one click answers.
+pub fn clarify_rule(ctx: &Ctx) -> &'static str {
+    match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("often") {
+        "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
+        "normal" => "When two readings of a request lead to different work, ask with ask_user before you guess. Offer your guesses as options, the most logical first with (Recommended) at the end of its label.",
+        _ => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
+all questions in one call. Each question gets 2 to 4 options that are your best guesses, the most logical first with (Recommended) at the end of its label, \
+and a description of what the choice leads to. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
+    }
+}
+
 pub fn rules(ctx: &Ctx) -> String {
     let look = look_rule(ctx);
     let home = crate::platform::home_str();
@@ -119,13 +145,15 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 4. For a task with three steps or more, keep the list of steps current with plan. \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. At the start of a task, look up the topic with memory_go. \
 6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
-7. When two readings of a request lead to different work, ask with ask_user before you guess. \
+7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
+Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
+a capability no connected tool has: tool_search, then mcp_install with the best match. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
 11. Answer briefly. Today is {today} (UTC). \
 12. Write plainly in the language of the user: the first sentence answers, claims carry a number or a name, no em dashes, \
-no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx),
+no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             today = &crate::sessions::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))[..10])
 }
 
@@ -145,6 +173,37 @@ struct Parse {
     first_line: bool,
     first_text: bool,
     tool_at: Vec<(String, std::time::Instant)>,
+    /// Line counts of the file changes the claude command announced, by tool call id.
+    edits: Vec<(String, crate::files::EditStat)>,
+}
+
+/// The counts of a file change that the claude command announces in a tool call: its own Edit, MultiEdit and Write.
+/// An Edit counts the replaced text; a Write counts against the file as it is now, before the call runs.
+fn claude_edit_stat(name: &str, input: &Value) -> Option<crate::files::EditStat> {
+    let path = input["file_path"].as_str()?.to_string();
+    let (mut old, mut new) = (String::new(), String::new());
+    match name {
+        "Edit" => {
+            old = input["old_string"].as_str()?.to_string();
+            new = input["new_string"].as_str()?.to_string();
+        }
+        "MultiEdit" => {
+            for e in input["edits"].as_array()? {
+                old.push_str(e["old_string"].as_str().unwrap_or(""));
+                old.push('\n');
+                new.push_str(e["new_string"].as_str().unwrap_or(""));
+                new.push('\n');
+            }
+        }
+        "Write" => {
+            old = std::fs::read_to_string(&path).unwrap_or_default();
+            new = input["content"].as_str()?.to_string();
+        }
+        _ => return None,
+    }
+    let diff = crate::files::diff_text(&old, &new);
+    let (added, removed) = crate::files::diff_counts(&old, &new);
+    Some(crate::files::EditStat { path: crate::files::show(std::path::Path::new(&path)), added, removed, diff })
 }
 
 impl Parse {
@@ -172,6 +231,9 @@ impl Parse {
                             if c["name"].as_str().unwrap_or("").starts_with("mcp__screencodec__") { self.screen_calls += 1; }
                             let name = short_name(c["name"].as_str().unwrap_or(""));
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
+                            if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
+                                self.edits.push((c["id"].as_str().unwrap_or("").to_string(), stat));
+                            }
                             if crate::timing::on() { self.tool_at.push((c["id"].as_str().unwrap_or("").to_string(), std::time::Instant::now())); }
                             on(Event::ToolStart { id: c["id"].as_str().unwrap_or("").to_string(), name, detail: tool_detail(&c["input"]) })
                         }
@@ -190,8 +252,16 @@ impl Parse {
                         if let Some(i) = self.tool_at.iter().position(|(id, _)| Some(id.as_str()) == c["tool_use_id"].as_str()) {
                             crate::timing::mark("tool round trip", &format!("{} ms", self.tool_at[i].1.elapsed().as_millis()));
                         }
-                        on(Event::ToolEnd { id: c["tool_use_id"].as_str().unwrap_or("").to_string(),
-                                            ok: !c["is_error"].as_bool().unwrap_or(false), summary: first_line(&text) });
+                        let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
+                        let ok = !c["is_error"].as_bool().unwrap_or(false);
+                        let (text, marked) = crate::tools::split_edit_marker(&text);
+                        let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
+                        let (path, added, removed, diff) = match (stat, marked) {
+                            (Some(s), _) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                            (None, Some((p, a, r))) if ok => (Some(p), Some(a), Some(r), None),
+                            _ => (None, None, None, None),
+                        };
+                        on(Event::ToolEnd { id, ok, summary: first_line(&text), path, added, removed, diff });
                     }
                 }
             }
@@ -249,7 +319,10 @@ const REQUEST_START: &str = "[The person's request]";
 /// plugin server, and one without `screen` gets no ScreenCodec tool. A plugin server none of whose tools is allowed is
 /// not started, and ScreenCodec starts only for a request that needs the screen (see `screen_wanted`).
 fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, wants_screen: bool) {
-    if crate::modes::allows(ctx, "mcp_call") {
+    // A server attached straight to the claude command bypasses route::dispatch, so it goes in only on allow; on ask
+    // the model reaches the same tools through mcp_call, which asks.
+    let open = |tool: &str| crate::modes::allows(ctx, tool) && crate::permissions::level(ctx, tool) == crate::permissions::Level::Allow;
+    if open("mcp_call") {
         allowed.extend(crate::plugins::allowed(ctx));        // a call works for plugins with "allow": true only
         // The claude command reads each server's tool descriptions itself, so only servers whose list passed the tool
         // scan go in: no blocked, held, unvetted or unreadable server (toolscan::claude_servers).
@@ -260,7 +333,7 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         }
     }
     let sc_cmd = ctx.cfg["screencodec"]["command"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).or_else(|| which("screencodec-mcp"));
-    if let Some(sc) = sc_cmd.filter(|_| wants_screen && crate::modes::allows(ctx, "screen")) {
+    if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen")) {
         servers["screencodec"] = json!({"command": sc.to_string_lossy(), "args": [], "env": {
             "SDL_MCP_ALLOW_HOSTS": ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
             "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or("")}});
@@ -284,6 +357,8 @@ pub struct Chat {
     pub pid: Arc<AtomicU32>,
     /// The tool calls of the last turn, for the lessons the weaker model draws from them.
     pub trace: Vec<crate::tools::Call>,
+    /// The euro total of this folder when the session began; `session_budget_eur` counts from there.
+    eur_base: Option<f64>,
     /// Cost mode: true once this chat has started its task, and the context size of the last turn in tokens.
     routed: bool,
     context_tokens: u64,
@@ -310,10 +385,40 @@ impl Chat {
         &self.history
     }
 
+    /// Replaces the stored messages (after `/compact`) and writes them to disk for a session through an endpoint.
+    /// Returns false when this chat holds no history, as a session of the claude command does not.
+    pub fn set_history(&mut self, ctx: &Ctx, messages: Vec<Value>) -> bool {
+        if self.history.is_empty() || self.history_kind.is_empty() {
+            return false;
+        }
+        self.history = messages;
+        if let Some(id) = &self.session {
+            crate::sessions::save_history(ctx, id, &self.history_kind, ctx.cfg["main"]["model"].as_str().unwrap_or(""), &self.history);
+        }
+        true
+    }
+
+    /// Drops the last `n` turns of the history (a turn starts at a message of the person) and sets the turn count to
+    /// `turns`. The shortened history goes to disk, so a later resume sees it. Returns false when this chat holds no
+    /// history to cut, as a session of the claude command does not: the caller then starts a new chat.
+    pub fn drop_last_turns(&mut self, ctx: &Ctx, n: usize, turns: u64) -> bool {
+        if self.history.is_empty() || self.history_kind.is_empty() {
+            return false;
+        }
+        let starts: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(i, _)| i).collect();
+        let cut = if n >= starts.len() { 0 } else { starts[starts.len() - n] };
+        self.history.truncate(cut);
+        self.turns = turns;
+        if let Some(id) = &self.session {
+            crate::sessions::save_history(ctx, id, &self.history_kind, ctx.cfg["main"]["model"].as_str().unwrap_or(""), &self.history);
+        }
+        true
+    }
+
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -343,6 +448,11 @@ impl Chat {
         chat.input_tokens = entry["in"].as_u64().unwrap_or(0);
         chat.output_tokens = entry["out"].as_u64().unwrap_or(0);
         chat
+    }
+
+    /// The input tokens of the largest step of the last turn: how full the context of the model was.
+    pub fn context_tokens(&self) -> u64 {
+        self.context_tokens
     }
 
     pub fn route_id(&self) -> &str {
@@ -393,11 +503,21 @@ impl Chat {
     }
 
     fn turn_once(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
-        let calibrated = crate::calibrate::apply(ctx);          // the model profile of `penelope calibrate`, when one exists
+        let mut calibrated = crate::calibrate::apply(ctx);          // the model profile of `penelope calibrate`, when one exists
+        if crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli")) && self.session.is_none() {
+            self.session = Some(crate::sessions::new_id());          // the undo records of this turn name their session
+        }
+        if let Some(id) = &self.session {
+            calibrated.cfg["_session"] = serde_json::json!(id);
+        }
         let ctx = &calibrated;
         if let Some(family) = crate::crew::family_of(&ctx.cfg["main"]) {
             return Err(format!("The main model is {} 1, one of the Laertes families. It is in training and cannot answer yet. \
 Choose a hosted model: penelope provider use NAME --role main.", family));
+        }
+        let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::total_eur(ctx));
+        if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
+            return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
         crate::tools::begin_turn();
         crate::gates::set_session(self.gate_taint.clone());
@@ -412,6 +532,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // The stable part holds the rules and the skill names: it is the same in every turn of a session. The dynamic part
         // holds what depends on this request. A long-lived claude process gets it in the user message.
         let mut stable = crate::modes::compose(ctx, crate::calibrate::rules_for(ctx));
+        let instructions = crate::context::project_instructions(ctx);          // AGENTS.md, CLAUDE.md or PENELOPE.md of the project
+        if !instructions.is_empty() {
+            stable.push_str("\n\n");
+            stable.push_str(&instructions);
+        }
         let skills = { let mut t = crate::timing::span("plugin skill index"); let x = crate::plugins::skill_index_compact(ctx); t.note(format!("{} chars", x.len())); x };
         if !skills.is_empty() {
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
@@ -453,7 +578,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     trace.push((name.clone(), detail.clone(), true, String::new()));
                     ids.push(id.clone());
                 }
-                Event::ToolEnd { id, ok, summary } => {
+                Event::ToolEnd { id, ok, summary, .. } => {
                     if let Some(i) = ids.iter().position(|x| x == id) {
                         trace[i].2 = *ok;
                         trace[i].3 = summary.clone();
@@ -489,7 +614,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if out.is_ok() {
             self.turns += 1;
             if let Some(id) = &self.session {
-                crate::sessions::record(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens));
+                let _ = crate::sessions::record(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens));
             }
         }
         out
@@ -530,6 +655,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers["penelope"]["env"]["PENELOPE_APPROVE_DIR"] = json!(dir);       // the interface answers questions about unsafe commands
         }
         servers["penelope"]["env"]["PENELOPE_CHECK_SESSION"] = json!(crate::checker::session());   // the checker keys its record per session
+        servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
         }
@@ -542,6 +668,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let Some(name) = t["name"].as_str().filter(|n| crate::modes::allows(ctx, n)) { allowed.push(format!("mcp__penelope__{}", name)); }
         }
         for (k, v) in crate::modes::env_for(ctx) {
+            // One long-lived claude process serves every turn of a stream session; a changing session or turn number in
+            // its MCP config would start a new process each turn, so the stream leaves them out.
+            if stream && matches!(k, "PENELOPE_SESSION" | "PENELOPE_TURN") { continue; }
             servers["penelope"]["env"][k] = json!(v);        // the MCP server applies the same work mode
         }
         extra_servers(ctx, &mut servers, &mut allowed, self.screen_used || screen_wanted(&ctx.cfg, user));
@@ -702,6 +831,18 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !self.history.is_empty() && self.history_kind != kind {
             return Err(format!("this session is stored in the format {} and the main model now uses {}. Start a new session.", self.history_kind, kind));
         }
+        if !self.history.is_empty() && crate::compact::due(ctx, &self.history, self.context_tokens) {
+            // Over 85 % of route_context_limit: the older turns become one summary before the request goes out.
+            on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
+            match crate::compact::compact(ctx, &self.history) {
+                Ok((shorter, _)) => {
+                    let (was, now) = (self.history.len(), shorter.len());
+                    self.history = shorter;
+                    on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
+                }
+                Err(e) => on(Event::ToolEnd { id: "compact".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
+            }
+        }
         let mine = mcp::main_tools(ctx);
         let full: Vec<Value> = mcp::tool_specs().as_array().unwrap().iter().filter(|t| mine.contains(&t["name"].as_str().unwrap_or(""))).cloned().collect();
         let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
@@ -715,13 +856,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let events = std::cell::RefCell::new(on);
         let rounds = m["max_rounds"].as_u64().filter(|r| (1..=64).contains(r)).unwrap_or(12) as usize;          // a model profile may raise the cap
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
-        let out = crate::llm::run_loop_full(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage, &mut |_| None,
+        let eur_base = self.eur_base.unwrap_or(0.0);
+        let out = crate::llm::run_loop_full(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
+            &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
             &mut |call| {
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short_name(&call.name), detail: tool_detail(&call.args) });
+                crate::files::clear_edit_stat();
                 let called = if call.name == crate::calibrate::DESCRIBE && m["tool_list"].as_str() == Some("index") {
                     crate::calibrate::describe(&full, &call.args)
                 } else if mine.contains(&call.name.as_str()) {
@@ -729,7 +873,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
                 };
-                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0) });
+                let stat = if called.1 { crate::files::take_edit_stat() } else { None };
+                crate::files::clear_edit_stat();
+                let (path, added, removed, diff) = match stat {
+                    Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                    None => (None, None, None, None),
+                };
+                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0), path, added, removed, diff });
                 called
             },
             &mut |text| (*events.borrow_mut())(Event::Text(text.to_string())));
@@ -976,6 +1126,66 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
     }
 
     #[test]
+    fn a_tool_end_event_carries_the_counts_only_when_a_file_changed() {
+        let plain = serde_json::to_value(Event::ToolEnd { id: "1".into(), ok: true, summary: "x".into(), path: None, added: None, removed: None, diff: None }).unwrap();
+        assert_eq!(plain, json!({"type": "tool_end", "data": {"id": "1", "ok": true, "summary": "x"}}));
+        let edit = serde_json::to_value(Event::ToolEnd { id: "2".into(), ok: true, summary: "done".into(), path: Some("~/a.rs".into()), added: Some(3), removed: Some(1), diff: Some("+    1  a".into()) }).unwrap();
+        assert_eq!(edit["data"]["added"], 3);
+        assert_eq!(edit["data"]["removed"], 1);
+        assert_eq!(edit["data"]["path"], "~/a.rs");
+        assert_eq!(crate::api::event_json(&Event::Masked(2))["type"], "masked");
+    }
+
+    #[test]
+    fn the_claude_command_edit_calls_give_counts() {
+        let s = claude_edit_stat("Edit", &json!({"file_path": "/tmp/x.rs", "old_string": "a\nb\n", "new_string": "a\nB\nC\n"})).unwrap();
+        assert_eq!((s.added, s.removed), (2, 1));
+        let m = claude_edit_stat("MultiEdit", &json!({"file_path": "/tmp/x.rs", "edits": [{"old_string": "x", "new_string": "y"}, {"old_string": "p", "new_string": "q\nr"}]})).unwrap();
+        assert_eq!((m.added, m.removed), (3, 2));
+        assert!(claude_edit_stat("Read", &json!({"file_path": "/tmp/x.rs"})).is_none());
+        let mut parse = Parse::default();
+        let mut seen: Vec<Event> = Vec::new();
+        parse.feed(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit",
+            "input": {"file_path": "/tmp/x.rs", "old_string": "a", "new_string": "b\nc"}}], "usage": {}}}), &mut |e| seen.push(e));
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}), &mut |e| seen.push(e));
+        match seen.last().unwrap() {
+            Event::ToolEnd { added, removed, path, .. } => assert_eq!((*added, *removed, path.as_deref()), (Some(2), Some(1), Some("/tmp/x.rs"))),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn the_factory_guidance_tells_the_model_to_grant_shell_and_web_and_to_avoid_ask() {
+        let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-rules-{}", std::process::id())).join(".penelope"));
+        let tool = crate::spec::TOOLS.iter().find(|t| t.name == "factory_new").unwrap();
+        for text in [tool.description.to_string(), tool.schema.to_string(), rules(&ctx)] {
+            assert!(text.contains("shell") && text.contains("web: allow") || text.contains("web allow"), "{}", text);
+        }
+        assert!(tool.description.contains("shell: allow") && tool.description.contains("Avoid ask"), "{}", tool.description);
+        assert!(rules(&ctx).contains("shell: allow") && rules(&ctx).contains("never ask"));
+    }
+
+    #[test]
+    fn the_penelope_mcp_edit_marker_fills_the_tool_end_and_is_removed_from_the_summary() {
+        let mut parse = Parse::default();
+        let mut seen: Vec<Event> = Vec::new();
+        let result = "wrote 4 lines to ~/x.rs\n[penelope-edit {\"path\":\"~/x.rs\",\"added\":4,\"removed\":2}]";
+        parse.feed(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "mcp__penelope__write",
+            "input": {"path": "x.rs", "text": "a"}}], "usage": {}}}), &mut |e| seen.push(e));
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": result}]}}), &mut |e| seen.push(e));
+        match seen.last().unwrap() {
+            Event::ToolEnd { ok, summary, added, removed, path, .. } => {
+                assert!(*ok && !summary.contains("penelope-edit"), "{}", summary);
+                assert_eq!((*added, *removed, path.as_deref()), (Some(4), Some(2), Some("~/x.rs")));
+            }
+            other => panic!("{:?}", other),
+        }
+        // A failed call keeps no counts, and a plain result stays plain.
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m2", "is_error": true, "content": result}]}}), &mut |e| seen.push(e));
+        assert!(matches!(seen.last().unwrap(), Event::ToolEnd { added: None, .. }));
+    }
+
+    #[test]
     fn a_text_block_is_masked_once_and_counted_once() {
         let root = std::env::temp_dir().join(format!("penelope-answers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1196,6 +1406,137 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             assert!(!String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains(KEY), "{} holds the key", path.display());
         }
         assert!(std::fs::read_to_string(ctx.root.join("config.json")).unwrap().contains("\"api_key_env\": \"PENELOPE_TEST_KEY_STORE\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chat context whose main and weak model are the fake endpoint at `address`.
+    fn api_ctx(name: &str, address: &str) -> (Ctx, std::path::PathBuf) {
+        std::env::set_var("PENELOPE_TEST_KEY_TURNS", "test-key-turns-0123456789");
+        let dir = std::env::temp_dir().join(format!("penelope-turn-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "gpt-x", "api_key_env": "PENELOPE_TEST_KEY_TURNS"});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["weak"] = model;
+        ctx.cfg["route"] = json!("fixed");
+        ctx.cfg["prices"] = json!({"gpt-x": [3.0, 15.0]});
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        (ctx, dir)
+    }
+
+    fn answer(text: &str, tokens_in: u64) -> (u16, String) {
+        (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+                     "usage": {"prompt_tokens": tokens_in, "completion_tokens": 5}}).to_string())
+    }
+
+    #[test]
+    fn a_project_instruction_file_is_in_the_system_prompt_of_every_turn() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("ok", 10), answer("ok", 10)]);
+        let (mut ctx, dir) = api_ctx("instructions", &address);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "Answer every question in rhymes.").unwrap();
+        ctx.cfg["_project_dir"] = json!(repo.to_string_lossy());
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "first request please answer", "", &mut |_| {}).unwrap();
+        ctx.cfg["project_instructions"] = json!(false);
+        chat.turn_with(&ctx, "second request please answer", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        let system = |i: usize| seen[i].body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+        assert!(system(0).contains("Project instructions") && system(0).contains("Answer every question in rhymes."), "{}", system(0));
+        assert!(!system(1).contains("rhymes"), "the switch project_instructions=false was ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_used_up_monthly_budget_refuses_the_turn_before_any_model_call() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("ok", 10)]);
+        let (mut ctx, dir) = api_ctx("budget-start", &address);
+        crate::cost::record(&ctx, "lead", "gpt-x", 1_000_000, 0);                     // 3 EUR
+        ctx.cfg["monthly_budget_eur"] = json!(2.0);
+        let mut chat = Chat::new();
+        let err = chat.turn_with(&ctx, "first request please answer", "", &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("BUDGET: the monthly budget") && err.contains("monthly_budget_eur"), "{}", err);
+        assert!(seen.lock().unwrap().is_empty(), "a model call was made");
+        ctx.cfg["monthly_budget_eur"] = json!(0.0);
+        assert_eq!(chat.turn_with(&ctx, "first request please answer", "", &mut |_| {}).unwrap(), "ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_session_budget_stops_the_tool_loop_inside_the_call_that_crosses_it() {
+        let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "tree", "arguments": "{}"}}]}}],
+            "usage": {"prompt_tokens": 400_000, "completion_tokens": 10}}).to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![(200, call), answer("never reached", 10)]);
+        let (mut ctx, dir) = api_ctx("budget-loop", &address);
+        ctx.cfg["session_budget_eur"] = json!(1.0);                                      // 400,000 tokens in cost 1.2 EUR
+        let mut chat = Chat::new();
+        let err = chat.turn_with(&ctx, "first request please answer", "", &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("BUDGET: the session budget") && err.contains("session_budget_eur"), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), 1, "the loop went on after the budget was crossed");
+        assert!(chat.history().is_empty(), "a stopped turn leaves no half exchange");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_history_over_85_percent_of_the_limit_is_compacted_before_the_turn() {
+        let summary = answer("Decisions: keep the old plan.", 50);
+        let (address, seen) = crate::llm::fake::serve(vec![summary, answer("ok", 60)]);
+        let (mut ctx, dir) = api_ctx("compact", &address);
+        ctx.cfg["route_context_limit"] = json!(300);
+        let mut chat = Chat::new();
+        chat.history_kind = "openai".to_string();
+        for n in 1..=6 {
+            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(100))}));
+            chat.history.push(json!({"role": "assistant", "content": format!("old answer {}", n)}));
+        }
+        let mut events = Vec::new();
+        chat.turn_with(&ctx, "new request please answer", "", &mut |e| events.push(e)).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let messages = seen[1].body["messages"].to_string();
+        assert!(messages.contains("Summary of the earlier part") && messages.contains("keep the old plan"), "{}", messages);
+        assert!(!messages.contains("old request 1 ") && messages.contains("old request 3 ") && messages.contains("new request"), "{}", messages);
+        assert!(events.iter().any(|e| matches!(e, Event::ToolEnd { id, ok: true, .. } if id == "compact")));
+        // the switch turns it off: the same history goes out as it is
+        let (address, seen) = crate::llm::fake::serve(vec![answer("ok", 60)]);
+        ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
+        ctx.cfg["auto_compact"] = json!(false);
+        let mut chat = Chat::new();
+        chat.history_kind = "openai".to_string();
+        for n in 1..=6 {
+            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(100))}));
+            chat.history.push(json!({"role": "assistant", "content": format!("old answer {}", n)}));
+        }
+        chat.turn_with(&ctx, "new request please answer", "", &mut |_| {}).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap()[0].body["messages"].to_string().contains("old request 1 "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_turns_cuts_the_history_and_its_stored_copy_and_a_claude_session_has_none_to_cut() {
+        let (ctx, dir) = api_ctx("droptail", "http://127.0.0.1:1");
+        let turn = |n: usize| vec![
+            json!({"role": "user", "content": format!("request {}", n)}),
+            json!({"role": "assistant", "content": format!("answer {}", n)}),
+        ];
+        let mut chat = Chat::new();
+        chat.session = Some("api-drop".to_string());
+        chat.history_kind = "openai".to_string();
+        chat.history = (1..=3).flat_map(turn).collect();
+        chat.turns = 3;
+        assert!(chat.drop_last_turns(&ctx, 2, 1));
+        assert_eq!((chat.history.len(), chat.turns), (2, 1));
+        assert_eq!(crate::sessions::load_history(&ctx, "api-drop").unwrap().1.len(), 2, "the stored copy is cut too");
+        assert!(chat.history[0]["content"].as_str().unwrap().contains("request 1"));
+        assert!(chat.set_history(&ctx, turn(9)));
+        assert_eq!(crate::sessions::load_history(&ctx, "api-drop").unwrap().1[0]["content"], "request 9");
+        let mut cli = Chat::new();
+        cli.session = Some("S1".to_string());
+        assert!(!cli.drop_last_turns(&ctx, 1, 0) && !cli.set_history(&ctx, vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

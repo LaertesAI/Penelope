@@ -164,3 +164,21 @@ fn three_manual_factory_runs_write_three_lines_with_a_fake_local_model() {
     assert_eq!(log.matches("exit=0").count(), 3, "{}", log);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn permissions_and_stop_end_with_a_newline_and_an_empty_workflow_list_says_how_to_start() {
+    let d = temp("newline");
+    let root = d.join(".penelope");
+    std::fs::create_dir_all(&root).unwrap();
+    base_profile(&root, "base");
+    let r = root.to_str().unwrap();
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "new", "tick", "--profile", "base", "--every", "3h"]);
+    assert!(ok, "{} {}", out, err);
+    for verb in [["factory", "permissions", "tick"], ["factory", "stop", "tick"]] {
+        let (ok, out, err) = run_bin(&["--root", r, verb[0], verb[1], verb[2]]);
+        assert!(ok && out.ends_with('\n'), "{:?}: {:?} {}", verb, out, err);
+    }
+    let (ok, out, _) = run_bin(&["--root", r, "workflow", "list"]);
+    assert!(ok && out.starts_with("no workflow yet") && out.contains("workflow_new") && out.ends_with('\n'), "{:?}", out);
+    let _ = std::fs::remove_dir_all(&d);
+}

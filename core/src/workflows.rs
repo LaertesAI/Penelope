@@ -5,6 +5,7 @@
 //! not repeat a finished call. The script can ask the user before and during the run.
 
 use crate::config::Ctx;
+use regex::Regex;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, ImmutableString, Map, NativeCallContext, Position, Scope};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -658,19 +659,105 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     Ok(result)
 }
 
-/// A short plan for the confirmation: what the script starts, at least. The exact number is only known while the
-/// script runs, so the number is a lower bound and the dialog says so.
+/// The script with comments blanked, and the inside of strings too unless `keep_strings`: a prompt that says "agent("
+/// counts no call.
+fn code_only(script: &str, keep_strings: bool) -> String {
+    let (mut out, mut chars) = (String::new(), script.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '`' | '\'' => {
+                out.push(c);
+                while let Some(n) = chars.next() {
+                    if n == '\\' {
+                        let e = chars.next().unwrap_or(' ');
+                        if keep_strings { out.push(n); out.push(e); } else { out.push(' '); out.push(' '); }
+                        continue;
+                    }
+                    if n == c { out.push(c); break; }
+                    out.push(if keep_strings || n == '\n' { n } else { ' ' });
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                out.push(' ');
+                while let Some(&n) = chars.peek() { if n == '\n' { break; } chars.next(); out.push(' '); }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                out.push_str("  ");
+                for n in chars.by_ref() { out.push(if n == '\n' { '\n' } else { ' ' }); if prev == '*' && n == '/' { break; } prev = n; }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A lower bound of the agents a script starts: every `agent(` call, every `prompt:` entry and every item of a
+/// `parallel([...])` list that is written out and holds neither. A loop or a list built at run time can start more.
+pub fn count_agents(script: &str) -> usize {
+    let code = code_only(script, false);
+    let calls = Regex::new(r"\bagent\s*\(").unwrap().find_iter(&code).count();
+    let prompts = Regex::new(r"\bprompt\s*:").unwrap().find_iter(&code).count();
+    let mut plain = 0;
+    let written = Regex::new(r"\bprompt\s*:|\bagent\s*\(").unwrap();
+    for m in Regex::new(r"\bparallel\s*\(\s*\[").unwrap().find_iter(&code) {
+        let (mut depth, mut item, mut has_item) = (1i32, String::new(), false);
+        let mut items: Vec<String> = Vec::new();
+        for c in code[m.end()..].chars() {
+            match c {
+                '[' | '(' | '{' => { depth += 1; item.push(c); has_item = true; }
+                ']' | ')' | '}' => {
+                    depth -= 1;
+                    if depth == 0 { if has_item { items.push(std::mem::take(&mut item)); } break; }
+                    item.push(c);
+                }
+                ',' if depth == 1 => { items.push(std::mem::take(&mut item)); has_item = false; }
+                c => { if !c.is_whitespace() { has_item = true; } item.push(c); }
+            }
+        }
+        plain += items.iter().filter(|i| !i.trim().is_empty() && !written.is_match(i)).count();
+    }
+    calls + prompts + plain
+}
+
+/// The text of every `agent("...")` call and every `prompt: "..."` entry, white space folded, 160 characters each. A
+/// prompt that the script builds at run time is listed by its expression.
+pub fn prompt_texts(script: &str) -> Vec<String> {
+    let literal = Regex::new(r#"(?:\bagent\s*\(|\bprompt\s*:)\s*(?:"((?:[^"\\]|\\.)*)"|`([^`]*)`)"#).unwrap();
+    let dynamic = Regex::new(r#"(?:\bagent\s*\(|\bprompt\s*:)\s*([^"`\s)}][^,)}]{0,80})"#).unwrap();
+    let script = code_only(script, true);
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for c in literal.captures_iter(&script) {
+        let m = c.get(1).or_else(|| c.get(2)).unwrap();
+        let text = m.as_str().replace("\\n", " ").replace("\\\"", "\"");
+        found.push((c.get(0).unwrap().start(), text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()));
+    }
+    for c in dynamic.captures_iter(&script) {
+        found.push((c.get(0).unwrap().start(), format!("(built when it runs: {})", c[1].trim())));
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The lines of the prompts of a script for a dialog, numbered.
+fn prompt_list(script: &str) -> String {
+    let texts = prompt_texts(script);
+    if texts.is_empty() { return "  (no prompt text written out in the script)".to_string(); }
+    texts.iter().enumerate().map(|(i, t)| format!("  {}. {}", i + 1, t)).collect::<Vec<_>>().join("\n")
+}
+
+/// A short plan for the confirmation: what the script starts, at least, and the text of every prompt. The exact
+/// number is only known while the script runs, so the number is a lower bound and the dialog says so.
 pub fn plan_text(path: &Path, budget_eur: f64) -> Result<String, String> {
     let script = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "workflow".to_string());
-    let direct = script.matches("agent(").count();
-    let parallel = script.matches("prompt:").count();
     let loops = script.matches("loop_until(").count();
     Ok(format!(
-        "Workflow {}\n  agent calls: at least {}\n  loop steps: {}\n  budget: {}\n  script: {}",
-        name, direct + parallel, loops,
+        "Workflow {}\n  agent calls: at least {}\n  loop steps: {}\n  budget: {}\n  script: {} ({} lines)\n  prompts:\n{}",
+        name, count_agents(&script), loops,
         if budget_eur > 0.0 { format!("{:.2} EUR", budget_eur) } else { "no euro limit".to_string() },
-        path.display()
+        path.display(), script.lines().count(), prompt_list(&script)
     ))
 }
 
@@ -696,6 +783,15 @@ pub fn run_named(ctx: &Ctx, name: &str, options: RunOptions) -> Result<RunResult
         return Err(format!("no workflow named {} at {}", name, path.display()));
     }
     run(ctx, &path, options)
+}
+
+/// The saved workflows as text, one per line, one line with the way to make the first when there is none.
+pub fn list_text(ctx: &Ctx) -> String {
+    let names = list(ctx);
+    if names.is_empty() {
+        return "no workflow yet. Ask Penelope in the chat to write one (the tool workflow_new), or save a Rhai script as .penelope/workflows/NAME.rhai and start it with penelope workflow run NAME.".to_string();
+    }
+    names.join("\n")
 }
 
 /// The saved workflows.
@@ -778,6 +874,134 @@ fn sanitize(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
 
+// ----- Model tools: a workflow written and started from the chat
+
+const MAX_SCRIPT: usize = 64 * 1024;
+
+pub const WF_NO: &str = "No";
+pub const WF_SAVE: &str = "Save it";
+pub const WF_SAVE_RUN: &str = "Save and run it";
+pub const WF_RUN: &str = "Run it";
+
+fn answer_label(reply: &crate::ask::Reply) -> String {
+    match reply {
+        crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn ask_here(ctx: &Ctx) -> impl Fn(&[crate::ask::Question]) -> crate::ask::Reply + '_ {
+    move |qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx))
+}
+
+/// The model tool `workflow_new`: a Rhai script that drives agents, saved under `.penelope/workflows/NAME.rhai` after
+/// a syntax check and the person's yes. "Save and run it" starts it right away with the same rules as `workflow_run`.
+pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
+    new_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+type Spawn<'a> = dyn Fn(&Ctx, &str, &Value, f64) -> Result<String, String> + 'a;
+
+pub fn new_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply, spawn: &Spawn<'_>) -> String {
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let path = match named_path(ctx, &name) { Ok(p) => p, Err(e) => return format!("NOT saved. {}", e) };
+    let description = args["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let script = args["script"].as_str().unwrap_or("");
+    if script.trim().is_empty() { return "NOT saved. script is empty. Send the Rhai script.".to_string(); }
+    if script.len() > MAX_SCRIPT { return format!("NOT saved. The script is larger than {} KB.", MAX_SCRIPT / 1024); }
+    if let Err(e) = Engine::new_raw().compile(script) {
+        return format!("NOT saved. The script does not parse: {}", e);
+    }
+    if !script.contains("agent(") && !script.contains("parallel(") && !script.contains("pipeline(") && !script.contains("workflow(") {
+        return "NOT saved. A workflow starts agents: the script calls agent, parallel, pipeline or workflow.".to_string();
+    }
+    if path.exists() && args["overwrite"].as_bool() != Some(true) {
+        return format!("NOT saved. A workflow named {} exists. Choose another name or send overwrite true.", name);
+    }
+    if !can_ask { return "NOT saved. Only the main turn with a dialog can save a workflow.".to_string(); }
+    let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
+    let agents = count_agents(script);
+    let q = crate::ask::Question {
+        question: format!("Penelope wrote the workflow {}{}.\nAgent calls: at least {} · loops: {} · budget of a run: {} · script: {} lines\nPrompts:\n{}\n\n\
+Which fits: \"{}\" if you want to read the file before it runs, \"{}\" if the prompts above are what you want now, \"{}\" if they are not.",
+                          name, if description.is_empty() { String::new() } else { format!(" ({})", description) }, agents,
+                          script.matches("loop_until(").count(), if budget > 0.0 { format!("{:.2} EUR", budget) } else { "no euro limit".to_string() },
+                          script.lines().count(), prompt_list(script), WF_SAVE, WF_SAVE_RUN, WF_NO),
+        header: "Workflow".to_string(),
+        options: vec![
+            crate::ask::Opt { label: WF_NO.to_string(), description: "nothing is saved".to_string() },
+            crate::ask::Opt { label: WF_SAVE.to_string(), description: format!("save .penelope/workflows/{}.rhai", name) },
+            crate::ask::Opt { label: WF_SAVE_RUN.to_string(), description: "save and start a run in the background".to_string() },
+        ],
+        multi_select: false, allow_text: false,
+    };
+    let choice = answer_label(&ask(std::slice::from_ref(&q)));
+    if choice != WF_SAVE && choice != WF_SAVE_RUN {
+        return format!("NOT saved. The person did not agree to the workflow {}.", name);
+    }
+    if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
+    if let Err(e) = fs::write(&path, script) { return format!("NOT saved. cannot write {}: {}", path.display(), e); }
+    let saved = format!("workflow {} saved: {}", name, path.display());
+    if choice == WF_SAVE_RUN {
+        return match spawn(ctx, &name, &args["args"], budget) {
+            Ok(started) => format!("{}\n{}", saved, started),
+            Err(e) => format!("{}\nThe run did not start: {}", saved, e),
+        };
+    }
+    format!("{}\nStart it with workflow_run or penelope workflow run {}.", saved, name)
+}
+
+/// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
+/// survives the end of the turn. The journal and `penelope workflow runs` show its state.
+pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
+    run_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply, spawn: &Spawn<'_>) -> String {
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let path = match named_path(ctx, &name) { Ok(p) => p, Err(e) => return format!("NOT started. {}", e) };
+    if !path.is_file() {
+        let known = list(ctx);
+        return format!("NOT started. No workflow named {}. Saved: {}.", name, if known.is_empty() { "none".to_string() } else { known.join(", ") });
+    }
+    if !args["args"].is_null() && !args["args"].is_object() { return "NOT started. args must be a JSON object.".to_string(); }
+    let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
+    if !can_ask { return format!("NOT started. Nobody can confirm here. The person starts it with penelope workflow run {}.", name); }
+    let plan = plan_text(&path, budget).unwrap_or_default();
+    let q = crate::ask::Question {
+        question: format!("Start this workflow in the background?\n{}{}\n\nWhich fits: \"{}\" if the prompts above are what you want, \"{}\" if not.", plan,
+                          if args["args"].is_object() { format!("\n  args: {}", args["args"]) } else { String::new() }, WF_RUN, WF_NO),
+        header: "Workflow run".to_string(),
+        options: vec![
+            crate::ask::Opt { label: WF_NO.to_string(), description: "nothing runs".to_string() },
+            crate::ask::Opt { label: WF_RUN.to_string(), description: "start it; it keeps running after this turn".to_string() },
+        ],
+        multi_select: false, allow_text: false,
+    };
+    if answer_label(&ask(std::slice::from_ref(&q))) != WF_RUN {
+        return format!("NOT started. The person did not agree to run {}.", name);
+    }
+    spawn(ctx, &name, &args["args"], budget).unwrap_or_else(|e| format!("NOT started. {}", e))
+}
+
+/// Starts `penelope workflow run NAME --yes` as its own process with the log next to the runs.
+fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = ctx.root.join("workflows");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let log_path = dir.join(format!("{}-last.log", name));
+    let log = fs::File::create(&log_path).map_err(|e| format!("cannot write {}: {}", log_path.display(), e))?;
+    let err = log.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["workflow", "run", name, "--yes", "--budget", &format!("{}", budget)]);
+    if args.is_object() { cmd.args(["--args", &args.to_string()]); }
+    // The project of this ctx: the child finds the same .penelope folder.
+    if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
+    cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
+    let child = cmd.spawn().map_err(|e| format!("cannot start the run: {}", e))?;
+    Ok(format!("workflow {} started as process {} · log {} · penelope workflow runs shows its state", name, child.id(), log_path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +1013,90 @@ mod tests {
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
         }))
+    }
+
+    #[test]
+    fn an_empty_workflow_list_says_how_to_make_one() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let said = list_text(&ctx);
+        assert!(said.starts_with("no workflow yet") && said.contains("workflow_new") && said.contains(".penelope/workflows/NAME.rhai"), "{}", said);
+        fs::create_dir_all(dir.join(".penelope/workflows")).unwrap();
+        fs::write(dir.join(".penelope/workflows/a.rhai"), "agent(\"x\", #{})").unwrap();
+        assert_eq!(list_text(&ctx), "a");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_plan_counts_agents_in_loops_and_lists_and_shows_every_prompt() {
+        let script = "// agent(\"in a comment\")\nlet notes = [];\nfor x in [1, 2] { notes.push(agent(\"first prompt\", #{})); }\n\
+                      let r = agent(`second\nprompt`, #{});\nlet z = agent(topic, #{});\n\
+                      parallel([#{prompt: \"third\", opts: #{}}, #{prompt: \"fourth, with comma\", opts: #{}}]);\n\
+                      parallel([spec(1), spec(2), spec(3)]);";
+        assert_eq!(count_agents(script), 3 + 2 + 3);
+        let texts = prompt_texts(script);
+        assert_eq!(texts.len(), 5, "{:?}", texts);
+        assert_eq!(texts[0], "first prompt");
+        assert_eq!(texts[1], "second prompt");
+        assert!(texts[2].starts_with("(built when it runs: topic"), "{:?}", texts);
+        assert_eq!(texts[4], "fourth, with comma");
+        assert_eq!(count_agents("let s = \"agent( x )\"; agent(\"a\", #{}); agent (\"b\", #{})"), 2);
+        let long = format!("agent(\"{}\", #{{}})", "w ".repeat(200));
+        assert_eq!(prompt_texts(&long)[0].chars().count(), 160);
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-plan-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.rhai");
+        fs::write(&path, script).unwrap();
+        let plan = plan_text(&path, 1.0).unwrap();
+        assert!(plan.contains("at least 8") && plan.contains("lines)") && plan.contains("1. first prompt") && plan.contains("5. fourth, with comma"), "{}", plan);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_save_dialog_lists_the_prompts_and_names_the_fitting_choice_but_keeps_no_first() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-dialog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let script = (1..=30).map(|i| format!("let r{} = agent(\"task number {}\", #{{}});", i, i)).collect::<Vec<_>>().join("\n");
+        let seen = std::cell::RefCell::new(String::new());
+        let ask = |qs: &[crate::ask::Question]| {
+            *seen.borrow_mut() = format!("{}|{}", qs[0].question, qs[0].options[0].label);
+            crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![WF_NO.to_string()], text: None, closed: false }])
+        };
+        let spawn = |_: &Ctx, _: &str, _: &Value, _: f64| -> Result<String, String> { Ok(String::new()) };
+        new_tool_with(&ctx, &json!({"name": "big", "script": script}), true, &ask, &spawn);
+        let shown = seen.borrow().clone();
+        assert!(shown.contains("30. task number 30") && shown.contains("at least 30") && shown.contains("30 lines") && shown.ends_with("|No"), "{}", shown);
+        assert!(shown.contains("Which fits"), "{}", shown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workflow_tools_check_the_script_and_follow_the_answer() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let pick = |label: &'static str| move |_: &[crate::ask::Question]| crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![label.to_string()], text: None, closed: false }]);
+        let started = std::cell::Cell::new(0);
+        let spawn = |_: &Ctx, _: &str, _: &Value, _: f64| -> Result<String, String> { started.set(started.get() + 1); Ok("started".to_string()) };
+        let good = "let r = agent(\"say hi\", #{});\nr";
+        assert!(new_tool_with(&ctx, &json!({"name": "../x", "script": good}), true, &pick(WF_SAVE), &spawn).contains("letters, digits"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": "let x = ;"}), true, &pick(WF_SAVE), &spawn).contains("does not parse"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": "let x = 1;"}), true, &pick(WF_SAVE), &spawn).contains("starts agents"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_NO), &spawn).contains("did not agree"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), false, &pick(WF_SAVE), &spawn).contains("main turn"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_SAVE), &spawn).contains("saved"));
+        assert_eq!(list(&ctx), vec!["hi".to_string()]);
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_SAVE), &spawn).contains("exists"));
+        assert_eq!(started.get(), 0);
+        assert!(run_tool_with(&ctx, &json!({"name": "nope"}), true, &pick(WF_RUN), &spawn).contains("Saved: hi"));
+        assert!(run_tool_with(&ctx, &json!({"name": "hi"}), true, &pick(WF_NO), &spawn).contains("did not agree"));
+        assert_eq!(run_tool_with(&ctx, &json!({"name": "hi", "args": {"x": 1}}), true, &pick(WF_RUN), &spawn), "started");
+        assert!(new_tool_with(&ctx, &json!({"name": "hi2", "script": good}), true, &pick(WF_SAVE_RUN), &spawn).contains("started"));
+        assert_eq!(started.get(), 2);
     }
 
     #[test]

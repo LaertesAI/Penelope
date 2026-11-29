@@ -211,10 +211,16 @@ pub fn dispatch_as(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Result<St
         return Err(format!("NOT called. A {} has no tool {}. Its tools: {}.", role, name,
                            if allowed.is_empty() { "none".to_string() } else { allowed.join(", ") }));
     }
+    // A switched-off tool is refused with its own text before the mode would refuse it.
+    if crate::permissions::denied(ctx, name) {
+        return Err(crate::permissions::gate(ctx, name, args).err().unwrap_or_default());
+    }
     if role == "lead" && !crate::modes::allows(ctx, name) {
         return Err(crate::modes::refusal(ctx, name));
     }
     validate(ctx, name, args)?;
+    // `ask` asks only for a call that would run: role, mode and schema have passed.
+    crate::permissions::gate(ctx, name, args)?;
     crate::mcp::call_raw(ctx, name, args)
 }
 
@@ -249,6 +255,28 @@ pub fn report(ctx: &Ctx) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_switched_off_tool_is_refused_and_hidden() {
+        let root = std::env::temp_dir().join(format!("penelope-route-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["permissions"] = json!({"web": "deny"});
+        let said = dispatch_as(&ctx, "lead", "web_search", &json!({"query": "x"})).unwrap_err();
+        assert!(said.contains("switched off") && said.contains("permissions.web"), "{}", said);
+        ctx.cfg["delegate"] = json!("offer");
+        assert!(!crate::mcp::main_tools(&ctx).contains(&"web_search"));
+        assert!(crate::mcp::main_tools(&ctx).contains(&"read"));
+    }
+
+    #[test]
+    fn a_model_cannot_change_the_permissions_of_a_profile() {
+        let root = std::env::temp_dir().join(format!("penelope-route-profile-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = crate::config::load(&root);
+        let said = dispatch_as(&ctx, "lead", "cluster_profile", &json!({"name": "x", "fields": {"permissions": {}}})).unwrap_err();
+        assert!(said.contains("permissions of a profile change only"), "{}", said);
+    }
 
     #[test]
     fn a_call_outside_the_role_never_reaches_the_tool() {

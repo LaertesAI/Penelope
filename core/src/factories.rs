@@ -327,6 +327,12 @@ fn sd_quote(text: &str) -> String {
     out
 }
 
+/// A path for `WorkingDirectory=`. systemd takes the rest of the line as the path and does not remove quotes there, so
+/// a quoted path is "not absolute" and the unit never starts. Spaces stay as they are; `%` is escaped as a specifier.
+fn sd_path(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").replace('%', "%%")
+}
+
 #[allow(dead_code)]          // the macOS renderer; its text is still tested on every host
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
@@ -346,7 +352,7 @@ fn systemd_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
     let mut service = format!(
         "[Unit]\nDescription=Penelope factory {}: {}\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nType=oneshot\nWorkingDirectory={}\n{}ExecStart={}\nTimeoutStartSec=infinity\nNice=10\n",
-        f.name, description, sd_quote(&project_dir(ctx).to_string_lossy()), path, runner_text(ctx, f));
+        f.name, description, sd_path(&project_dir(ctx).to_string_lossy()), path, runner_text(ctx, f));
     service.push_str("\n[Install]\nWantedBy=default.target\n");
     let timer = format!(
         "[Unit]\nDescription=Penelope factory {} · {}\n\n[Timer]\n{}\nUnit=penelope-factory-{}.service\n\n\
@@ -611,6 +617,10 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     if let Some(spec) = spec.filter(|s| s.confirmed) {
         value["spec"] = spec.to_value();
         if let Some(eur) = spec.budget_eur() { value["budget_eur"] = json!(eur); }
+        // The rights the person chose are what the unattended run may do; everything else is switched off.
+        if let Some(rights) = spec.get("rights").filter(|r| !r.trim().is_empty()) {
+            value["permissions"] = crate::permissions::from_rights(rights);
+        }
     }
     crate::clusters::profile_upsert(ctx, name, &value)?;
     let mut all = load(ctx)?;
@@ -625,6 +635,55 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
                                `penelope factory install {} --yes`.\n", name, name));
     }
     Ok(out)
+}
+
+/// Sets the permissions of a factory: they narrow every tool call of its runs (`permissions.rs`). An empty object
+/// removes the narrowing, so the runs follow the settings.
+pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, String> {
+    let f = find(ctx, name)?;
+    let clean = crate::permissions::validate(ctx, perms)?;
+    let path = ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile));
+    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read the profile of factory {}: {}", name, e))?;
+    let mut value: Value = serde_json::from_str(&text).map_err(|e| format!("the profile of factory {} is broken: {}", name, e))?;
+    if clean.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        if let Some(o) = value.as_object_mut() { o.remove("permissions"); }
+    } else {
+        value["permissions"] = clean.clone();
+    }
+    fs::write(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(format!("factory {} · permissions: {}", name, crate::permissions::line(&clean)))
+}
+
+/// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
+pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
+    let f = find(ctx, name)?;
+    if f.armed || !f.installed.is_empty() {
+        stop(ctx, name)?;
+    }
+    let all: Vec<Factory> = load(ctx)?.into_iter().filter(|x| x.name != name).collect();
+    save(ctx, &all)?;
+    let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    Ok(format!("factory {} removed", name))
+}
+
+/// The permissions of a factory's profile, or an empty object.
+pub fn permissions_of(ctx: &Ctx, f: &Factory) -> Value {
+    crate::permissions::of_profile(ctx, &f.profile).unwrap_or_else(|| json!({}))
+}
+
+/// The registry as JSON for a settings screen: every factory with schedule, state, runs and permissions.
+pub fn rows_json(ctx: &Ctx) -> Value {
+    let list = load(ctx).unwrap_or_default();
+    json!({
+        "factories": list.iter().map(|f| json!({
+            "name": f.name, "base": f.base, "goal": f.goal, "every": f.every, "at": f.at, "schedule": schedule_text(f),
+            "armed": f.armed, "installed": f.installed, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result,
+            "permissions": permissions_of(ctx, f),
+        })).collect::<Vec<_>>(),
+        "file": registry_path(ctx).display().to_string(),
+        "scheduler": platform_name(),
+        "groups": crate::permissions::GROUPS.iter().map(|g| json!({"key": g.key, "label": g.label})).collect::<Vec<_>>(),
+    })
 }
 
 /// Shows the units and, only with `yes`, writes them into the user scheduler and enables the timer.
@@ -652,7 +711,12 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
     fs::create_dir_all(log_dir(ctx, &f.name)).map_err(|e| format!("cannot make {}: {}", log_dir(ctx, &f.name).display(), e))?;
     let said = match scheduler_enable(ctx, &f) {
         Ok(text) => text,
-        Err(e) => return Err(format!("the unit files are written ({}), but the timer was not enabled: {}", written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), e)),
+        Err(e) => {
+            // A timer that did not start leaves no files behind; a later install starts clean.
+            let _ = scheduler_disable(ctx, &f);
+            for p in &written { let _ = fs::remove_file(p); }
+            return Err(format!("the timer was not enabled, and the unit files were removed again: {}", e));
+        }
     };
     f.armed = true;
     f.installed = platform_name().to_string();
@@ -667,7 +731,9 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
 pub fn stop(ctx: &Ctx, name: &str) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     let mut notes = Vec::new();
-    if f.armed || !f.installed.is_empty() {
+    // Unit files left by a failed install count too: they are removed with the timer.
+    let leftover = units(ctx, &f).iter().any(|u| unit_dir(ctx, &f).join(&u.name).exists());
+    if f.armed || !f.installed.is_empty() || leftover {
         match scheduler_disable(ctx, &f) {
             Ok(text) if !text.is_empty() => notes.push(text),
             Ok(_) => {}
@@ -759,6 +825,7 @@ pub fn list_text(ctx: &Ctx) -> String {
         if !f.base.is_empty() && f.base != f.profile {
             out.push_str(&format!("{:<14} copied from profile {}\n", "", f.base));
         }
+        out.push_str(&format!("{:<14} permissions: {}\n", "", crate::permissions::line(&permissions_of(ctx, f))));
     }
     out.push_str(&format!("\n{} factories, {} armed. /factory run NAME runs one now; /factory stop NAME stops its timer.\n", all.len(), armed));
     out.push_str(&format!("scheduler of this machine: {}. Units: {}\n", platform_name(), unit_dir(ctx, &all[0]).display()));
@@ -774,7 +841,8 @@ fn help_text() -> String {
      /factory list                                   the factories, schedules, runs and state\n\
      /factory install NAME [--dry] [--yes]           show the timer; --yes writes and enables it\n\
      /factory run NAME                               run one factory now, no timer and no interface\n\
-     /factory stop NAME                              stop the timer and remove its unit files\n\n\
+     /factory stop NAME                              stop the timer and remove its unit files\n\
+     /factory permissions NAME web=deny write=allow  what its runs may do (allow, ask, deny); --clear follows the settings\n\n\
      The timer starts `penelope cluster run --profile NAME GOAL` in the scheduler of this machine, so the factory\n\
      runs while Penelope is closed. Nothing is written into the user scheduler and no timer is enabled without --yes.\n"
         .to_string()
@@ -844,7 +912,25 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory stop NAME".to_string()); }
             stop(ctx, &name)
         }
-        other => Err(format!("unknown factory command {}. The commands are new, list, install, run and stop.", other)),
+        "permissions" | "rights" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]".to_string()); }
+            if args.iter().any(|a| a == "--clear") { return set_permissions(ctx, &name, &json!({})); }
+            if args.len() == 2 {
+                let f = find(ctx, &name)?;
+                return Ok(format!("factory {} · permissions: {}", name, crate::permissions::line(&permissions_of(ctx, &f))));
+            }
+            let mut merged = permissions_of(ctx, &find(ctx, &name)?);
+            let patch = crate::permissions::parse_pairs(ctx, &args[2..])?;
+            for (k, v) in patch.as_object().cloned().unwrap_or_default() {
+                if k == "tools" {
+                    if !merged["tools"].is_object() { merged["tools"] = json!({}); }
+                    for (t, l) in v.as_object().cloned().unwrap_or_default() { merged["tools"][t] = l; }
+                } else { merged[k] = v; }
+            }
+            set_permissions(ctx, &name, &merged)
+        }
+        other => Err(format!("unknown factory command {}. The commands are new, list, install, run, stop and permissions.", other)),
     }
 }
 
@@ -891,6 +977,22 @@ mod tests {
             "max_models": 2, "max_steps": 3, "retries": 0, "worktree": false
         }"#).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn a_factory_keeps_its_permissions_and_the_list_shows_them() {
+        let (ctx, _dir) = ctx();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, "check mail", false, false).unwrap();
+        assert!(cli(&ctx, &["permissions".into(), "mailer".into()]).unwrap().contains("as the settings"));
+        let said = cli(&ctx, &["permissions".into(), "mailer".into(), "web=allow".into(), "write=deny".into()]).unwrap();
+        assert!(said.contains("web allow") && said.contains("write deny"), "{}", said);
+        assert!(cli(&ctx, &["permissions".into(), "mailer".into(), "web=maybe".into()]).is_err());
+        assert!(list_text(&ctx).contains("permissions: web allow · write deny"));
+        assert_eq!(rows_json(&ctx)["factories"][0]["permissions"]["write"], json!("deny"));
+        let scoped = crate::permissions::scoped(&ctx, crate::permissions::of_profile(&ctx, "mailer").as_ref());
+        assert!(crate::permissions::denied(&scoped, "edit"));
+        cli(&ctx, &["permissions".into(), "mailer".into(), "--clear".into()]).unwrap();
+        assert!(crate::permissions::of_profile(&ctx, "mailer").is_none());
     }
 
     #[test]

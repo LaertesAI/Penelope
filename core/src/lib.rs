@@ -8,6 +8,9 @@
 //! The public surface is the modules below. Everything a frontend needs is a plain Rust function, a Serde type or a
 //! JSON value.
 
+// The default settings are one json! literal with more keys than the default macro recursion allows.
+#![recursion_limit = "256"]
+
 pub mod acp;
 pub mod advise;
 pub mod agents;
@@ -24,6 +27,7 @@ pub mod brief;
 pub mod calibrate;
 pub mod clarify;
 pub mod clusters;
+pub mod compact;
 pub mod checker;
 pub mod claudecli;
 pub mod config;
@@ -60,6 +64,8 @@ pub mod mods;
 pub mod net;
 pub mod notes;
 pub mod platform;
+pub mod panel;
+pub mod permissions;
 pub mod pii;
 pub mod plugins;
 pub mod privacy_bench;

@@ -41,7 +41,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     let hidden = if role == "lead" { hidden_for_lead(ctx) } else { Vec::new() };
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
-        (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && (role != "lead" || crate::modes::allows(ctx, name))
+        (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
     }).collect())
 }
 
@@ -164,6 +164,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "mcp_call" => Ok(tools::mcp_call(ctx, &s("server"), &s("tool"), &a["arguments"])),
         "attachment_read" => crate::attach::read_tool(ctx, a),
         "tool_search" => Ok(tools::guard(ctx, &crate::toolsearch::tool(ctx, a))),
+        "mcp_install" => Ok(crate::toolsearch::install_tool(ctx, a)),
+        "workflow_new" => Ok(crate::workflows::new_tool(ctx, a)),
+        "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
         "http_request" => Ok(tools::http_request(ctx, a)),
         "json_query" => Ok(tools::json_query(ctx, &s("path"), &s("pointer"))),
@@ -185,6 +188,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_kill" => Ok(crate::clusters::kill(ctx, &s("id"))),
         "cluster_dump" => Ok(crate::clusters::dump(ctx, &s("id"))),
         "cluster_respawn" => Ok(crate::clusters::respawn(ctx, &s("id"), &s("extra"))),
+        // The permissions of a profile narrow an unattended run; a model may neither set, widen nor remove them here.
+        "cluster_profile" if a["fields"].get("permissions").is_some() =>
+            Err("NOT changed. The permissions of a profile change only through penelope factory permissions or the settings screen, by the person.".to_string()),
         "cluster_profile" => crate::clusters::profile_upsert(ctx, &s("name"), &a["fields"]),
         "computer" => Ok(tools::computer(ctx, &s("task"), n("max_steps"))),
         "screen" => crate::screen::tool(ctx, a).map(|text| tools::guard(ctx, &text)),

@@ -136,7 +136,7 @@ fn safe(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect()
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
@@ -157,7 +157,8 @@ pub(crate) fn clean_relative(text: &str) -> Result<PathBuf, String> {
         return Err(format!("{} escapes into the home folder", text));
     }
     let path = Path::new(text);
-    if path.is_absolute() {
+    // `/etc/x` has a root but no drive on Windows; it is refused as absolute there too.
+    if path.is_absolute() || path.has_root() {
         return Err(format!("{} is an absolute path", text));
     }
     let mut out = PathBuf::new();

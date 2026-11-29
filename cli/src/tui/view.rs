@@ -11,6 +11,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
+/// Added lines. The palette of a mod has no green, so this one stays fixed.
+const GREEN: art::Rgb = (0x7F, 0xD1, 0x8B);
+
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn fg(c: art::Rgb) -> Style {
@@ -69,12 +72,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         put(f, area, 0, 0, "Penelope needs 30 columns and 8 rows.", fg(ASH));
         return;
     }
-    let bar = if !app.tabs.is_empty() && area.height >= 14 { 1 } else { 0 };
-    let body = Rect::new(area.x, area.y + bar, area.width, area.height - 1 - bar);
+    let bar = if !app.tabs.is_empty() && area.height >= 14 && !app.ui.hidden("tabs") { 1 } else { 0 };
+    let foot = if app.ui.hidden("footer") { 0 } else { 1 };
+    let body = Rect::new(area.x, area.y + bar, area.width, area.height - foot - bar);
     if bar == 1 {
         tabs(f, app, Rect::new(area.x, area.y, area.width, 1));
     }
-    footer(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    if foot == 1 {
+        footer(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    }
     if app.items.is_empty() && app.busy.is_none() {
         home(f, app, body);
     } else {
@@ -162,7 +168,7 @@ fn input_box(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit: u
         put(f, rect, x, y, "┃", on(CLAY, NIGHT));
     }
     if app.input.is_empty() {
-        put(f, rect, x + 2, top + 1, "Ask Penelope anything", on(DIM, NIGHT));
+        put(f, rect, x + 2, top + 1, app.ui.label("composer", "Ask Penelope anything"), on(DIM, NIGHT));
     }
     for (i, row) in rows.iter().skip(first).take(shown).enumerate() {
         put(f, rect, x + 2, top + 1 + i as u16, row, on(PAPER, NIGHT));
@@ -171,10 +177,12 @@ fn input_box(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit: u
     let (weak, _) = model_line(app, true);
     let meta = bottom - 1;
     let mut cx = x + 2;
-    for (text, style) in [("Penelope".to_string(), bold(CLAY).bg(col(NIGHT))), (format!("  {}", main), on(PAPER, NIGHT)),
-                          (format!(" {}", kind), on(DIM, NIGHT)), (format!("  ·  weaker {}", weak), on(DIM, NIGHT))] {
-        put(f, rect, cx, meta, &text, style);
-        cx += width(&text) as u16;
+    if !app.ui.hidden("composer.meta") {
+        for (text, style) in [(app.ui.label("composer.meta", "Penelope").to_string(), bold(CLAY).bg(col(NIGHT))), (format!("  {}", main), on(PAPER, NIGHT)),
+                              (format!(" {}", kind), on(DIM, NIGHT)), (format!("  ·  weaker {}", weak), on(DIM, NIGHT))] {
+            put(f, rect, cx, meta, &text, style);
+            cx += width(&text) as u16;
+        }
     }
     if face {
         let mood = app.mood();
@@ -186,7 +194,14 @@ fn input_box(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit: u
     if matches!(app.overlay, Overlay::None) && at.0 >= first && at.0 < first + shown {
         f.set_cursor_position(Position::new(x + 2 + at.1 as u16, top + 1 + (at.0 - first) as u16));
     }
-    top
+    // Requests that wait for the running turn: one dim line each above the box, the newest nearest to it.
+    let lines = app.waiting.len().min(3).min(top.saturating_sub(top_limit).saturating_sub(2) as usize);
+    for (i, text) in app.waiting.iter().rev().take(lines).enumerate() {
+        let y = top - 1 - i as u16;
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        put(f, Rect::new(x, y, w, 1), x + 2, y, &format!("↳ {}", clip(&one_line, (w as usize).saturating_sub(8))), fg(DIM));
+    }
+    top.saturating_sub(lines as u16)
 }
 
 fn mood_colour(mood: Mood) -> art::Rgb {
@@ -198,10 +213,20 @@ fn mood_colour(mood: Mood) -> art::Rgb {
     }
 }
 
+/// True while the row under the input shows something: the status line, the key hints, or both.
+fn hint_row(app: &App) -> bool {
+    !(app.ui.hidden("status") && app.ui.hidden("hints"))
+}
+
 fn hints(f: &mut Frame, app: &App, area: Rect) {
+    if !hint_row(app) {
+        return;
+    }
     let toast = app.toast.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 5).map(|(s, _)| s.as_str());
     let mut used = 0usize;
-    if let Some(text) = toast {
+    if app.ui.hidden("status") {
+        // no status line: the toast, the spinner and the learning line stay out
+    } else if let Some(text) = toast {
         let text = clip(text, (area.width as usize).saturating_sub(4));
         put(f, area, area.x + 2, area.y, &text, fg(ASH));
         used = width(&text) + 4;
@@ -215,6 +240,9 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
         let text = format!("{} the weaker model looks for rules to keep", spinner(app));
         put(f, area, area.x + 2, area.y, &text, fg(DIM));
         used = width(&text) + 4;
+    }
+    if app.ui.hidden("hints") {
+        return;
     }
     let parts = [("enter", "send"), ("alt+enter", "new line"), ("/", "commands"), ("ctrl+p", "palette"), ("f5", "new"), ("f6", "delete"), ("f1", "help")];
     let total: usize = parts.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() - 2;
@@ -259,16 +287,25 @@ fn home(f: &mut Frame, app: &App, area: Rect) {
     let show_side = area.height >= 22 && w >= 44;
     // The painted picture stands at the right where the terminal shows pictures: 24 columns and 12 rows,
     // or 32 columns and 16 rows on a tall screen. No terminal gets a picture made of large pixels.
-    let (pw, ph): (u16, u16) = if !(show_side && picture::on()) { (0, 0) } else if area.height >= 40 { (32, 16) } else { (24, 12) };
-    let block = if show_side { ph.max(5) } else { 1 };
-    let stack = 3 + block + 4 + 2;
+    let (pw, ph): (u16, u16) = if !(show_side && picture::on() && !app.ui.hidden("picture")) { (0, 0) } else if area.height >= 40 { (32, 16) } else { (24, 12) };
+    let (logo, tag, stats) = (!app.ui.hidden("home.logo"), !app.ui.hidden("home.tagline"), !app.ui.hidden("home.stats"));
+    let block = if show_side { ph.max(if stats { 5 } else { 1 }) } else { 1 };
+    let head = logo as u16 + tag as u16 + if (logo || tag) && !app.ui.compact() { 1 } else { 0 };
+    let stack = head + block + 4 + 2;
     let mut y = area.y + area.height.saturating_sub(stack) / 2;
-    let name = if w >= 44 { "P E N E L O P E" } else { "penelope" };
-    put(f, area, x + w.saturating_sub(width(name) as u16) / 2, y, name, bold(CLAY));
-    y += 1;
-    let tagline = "A command line harness that remembers the way.";
-    put(f, area, x + w.saturating_sub(width(tagline) as u16) / 2, y, tagline, fg(ASH));
-    y += 2;
+    let name = app.ui.label("home.logo", if w >= 44 { "P E N E L O P E" } else { "penelope" });
+    if logo {
+        put(f, area, x + w.saturating_sub(width(name) as u16) / 2, y, name, bold(CLAY));
+        y += 1;
+    }
+    let tagline = app.ui.label("home.tagline", "A command line harness that remembers the way.");
+    if tag {
+        put(f, area, x + w.saturating_sub(width(tagline) as u16) / 2, y, tagline, fg(ASH));
+        y += 1;
+    }
+    if (logo || tag) && !app.ui.compact() {
+        y += 1;
+    }
     if show_side {
         if ph > 0 {
             picture::want(Rect::new(x + w - pw - 4, y, pw, ph));
@@ -277,7 +314,7 @@ fn home(f: &mut Frame, app: &App, area: Rect) {
                     if app.side.screencodec { "ScreenCodec connected".to_string() } else { "ScreenCodec not installed".to_string() },
                     format!("{} plugins", app.side.plugins)];
         let lw = w.saturating_sub(pw + 6);
-        for (i, line) in side.iter().enumerate() {
+        for (i, line) in side.iter().enumerate().filter(|_| stats) {
             let ly = y + block - 5 + i as u16;
             put(f, Rect::new(x, ly, lw, 1), x + 2, ly, "◆", fg(SEA));
             put(f, Rect::new(x, ly, lw, 1), x + 4, ly, line, fg(DIM));
@@ -294,17 +331,29 @@ fn home(f: &mut Frame, app: &App, area: Rect) {
 
 fn chat(f: &mut Frame, app: &mut App, area: Rect) {
     // The layout of a mod: side keeps the 36 column panel, compact narrows it, top hides it.
-    let side_w = app.layout.sidebar_width();
-    let side = app.sidebar && app.layout.shows_sidebar() && side_w > 0 && area.width >= side_w + 64 && area.height >= 16;
-    let main = if side { Rect::new(area.x, area.y, area.width - side_w, area.height) } else { area };
+    // The width comes from the `panel` settings; the layout `compact` of a mod narrows it to 28 columns.
+    let side_w = match app.layout {
+        penelope_core::mods::Layout::Top => 0,
+        penelope_core::mods::Layout::Compact => app.panel.width.min(28),
+        penelope_core::mods::Layout::Side => app.panel.width,
+    };
+    let side = app.sidebar && app.layout.shows_sidebar() && !app.ui.hidden("sidebar") && side_w > 0 && area.width >= side_w + 64 && area.height >= 16;
+    let main = match (side, app.panel.left) {
+        (false, _) => area,
+        (true, false) => Rect::new(area.x, area.y, area.width - side_w, area.height),
+        (true, true) => Rect::new(area.x + side_w, area.y, area.width - side_w, area.height),
+    };
     if side {
-        sidebar(f, app, Rect::new(main.right(), area.y, side_w, area.height));
+        let at = if app.panel.left { area.x } else { main.right() };
+        sidebar(f, app, Rect::new(at, area.y, side_w, area.height));
+    } else {
+        app.panel_hits.borrow_mut().clear();
     }
     let pad = if main.width >= 60 { 2 } else { 1 };
     let (x, w) = (main.x + pad, main.width - 2 * pad);
-    let bottom = main.bottom() - 1;
+    let bottom = if hint_row(app) { main.bottom() - 1 } else { main.bottom() };
     let top = input_box(f, app, x, bottom, w, main.y + 2, !side);
-    hints(f, app, Rect::new(x, bottom, w, 1));
+    hints(f, app, Rect::new(x, bottom.min(main.bottom() - 1), w, 1));
     let view = Rect::new(x, main.y + 1, w, top.saturating_sub(main.y + 2));
     let lines = transcript(app, w as usize);
     let h = view.height as usize;
@@ -325,8 +374,13 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut last_small = false;
     for (idx, item) in app.items.iter().enumerate() {
+        match item {
+            Item::Tool { .. } if app.ui.hidden("transcript.tool") => continue,
+            Item::Note { .. } if app.ui.hidden("transcript.note") => continue,
+            _ => {}
+        }
         let small = matches!(item, Item::Tool { .. } | Item::Note { .. });
-        if !out.is_empty() && !(small && last_small) {
+        if !out.is_empty() && !(small && last_small) && !app.ui.compact() {
             out.push(Line::default());
         }
         last_small = small;
@@ -348,7 +402,7 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
                     out.push(line);
                 }
             }
-            Item::Tool { name, detail, state, summary, .. } => {
+            Item::Tool { name, detail, state, summary, edit, .. } => {
                 let (icon, colour) = match state {
                     ToolState::Running => (spinner(app), CLAY),
                     ToolState::Done => ("●", SEA),
@@ -357,7 +411,19 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
                 let room = w.saturating_sub(width(name) + 8);
                 out.push(Line::from(vec![Span::raw("  "), Span::styled(icon, fg(colour)), Span::raw(" "), Span::styled(name.clone(), bold(PAPER)),
                                          Span::raw("  "), Span::styled(clip(&tilde_all(detail), room), fg(ASH))]));
-                if !summary.is_empty() {
+                if let (Some(e), ToolState::Done) = (edit, state) {
+                    // A file change shows the file and the real counts of added and removed lines.
+                    let counts = format!(" +{} \u{2212}{}", e.added, e.removed);
+                    let path = clip(&tilde_all(&e.path), w.saturating_sub(8 + width(&counts)));
+                    out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(path, fg(ASH)),
+                                             Span::styled(format!(" +{}", e.added), bold(GREEN)), Span::styled(format!(" \u{2212}{}", e.removed), bold(RED))]));
+                    if e.open {
+                        for row in e.diff.iter().take(26) {
+                            let style = match row.chars().next() { Some('+') => fg(GREEN), Some('-') => fg(RED), _ => fg(DIM) };
+                            out.push(Line::from(vec![Span::raw("      "), Span::styled(clip(row, w.saturating_sub(8)), style)]));
+                        }
+                    }
+                } else if !summary.is_empty() {
                     out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(clip(&tilde_all(summary), w.saturating_sub(8)), fg(DIM))]));
                 }
             }
@@ -380,8 +446,8 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
             }
         }
     }
-    if let Some(since) = app.busy.filter(|_| !app.streaming) {
-        if !out.is_empty() {
+    if let Some(since) = app.busy.filter(|_| !app.streaming && !app.ui.hidden("transcript.loom")) {
+        if !out.is_empty() && !app.ui.compact() {
             out.push(Line::default());
         }
         out.extend(loom(app, w, since.elapsed().as_secs()));
@@ -475,53 +541,89 @@ pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
     out
 }
 
+/// One row of a panel section: a key, a value and the colour of the value.
+type Row = (String, String, art::Rgb);
+
+/// The side panel: sections with a title row each. A title shows `▾` open or `▸` collapsed, a click on it or F9 on the
+/// marked one (F8 moves the mark) collapses it, and the choice is kept in the config. The config `panel` sets the order
+/// and the visible sections; a mod's `ui.hide` and `ui.order.sidebar` apply on top.
 fn sidebar(f: &mut Frame, app: &App, area: Rect) {
     fill(f, area, NIGHT);
+    app.panel_hits.borrow_mut().clear();
+    let compact = app.ui.compact();
+    let gap: u16 = if compact { 0 } else { 1 };
     let (x, w) = (area.x + 2, area.width.saturating_sub(4));
     let inner = Rect::new(x, area.y, w, area.height);
     let mood = app.mood();
     let mut y = area.y + 1;
-    if area.height >= 34 && picture::on() {
+    if area.height >= 34 && picture::on() && !app.ui.hidden("picture") {
         // the painted picture, 22 columns wide, where the terminal shows pictures
         let (pw, ph) = (22u16, 11u16);
         picture::want(Rect::new(area.x + (area.width - pw) / 2, y, pw, ph));
-        y += ph + 1;
+        y += ph + gap;
     }
-    let state = if app.busy.is_some() { format!("{} {}", mood.name(), spinner(app)) } else { mood.name().to_string() };
-    let label = format!("Penelope {} {}", mood.face(), state);
-    put(f, inner, area.x + (area.width.saturating_sub(width(&label) as u16)) / 2, y, "Penelope", bold(PAPER).bg(col(NIGHT)));
-    put(f, inner, area.x + (area.width.saturating_sub(width(&label) as u16)) / 2 + 9, y, &format!("{} {}", mood.face(), state), on(mood_colour(mood), NIGHT));
-    y += 2;
+    if !app.ui.hidden("sidebar.header") {
+        let state = if app.busy.is_some() { format!("{} {}", mood.name(), spinner(app)) } else { mood.name().to_string() };
+        let name = app.ui.label("sidebar.header", "Penelope");
+        let rest = format!("{} {}", mood.face(), state);
+        let total = width(name) + 1 + width(&rest);
+        let left = area.x + (area.width.saturating_sub(total as u16)) / 2;
+        put(f, inner, left, y, name, bold(PAPER).bg(col(NIGHT)));
+        put(f, inner, left + width(name) as u16 + 1, y, &rest, on(mood_colour(mood), NIGHT));
+        y += if compact { 1 } else { 2 };
+    }
 
-    let section = |f: &mut Frame, y: &mut u16, title: &str, rows: Vec<(String, String, art::Rgb)>| {
-        if *y + 1 + rows.len() as u16 > area.bottom() {
-            return;
+    let sections = app.panel_sections();
+    for (n, id) in sections.iter().enumerate() {
+        let (title, rows) = match *id {
+            "subagents" => ("SUBAGENTS", subagent_rows(app)),
+            "clusters" => ("CLUSTERS", cluster_rows(app)),
+            "sessions" => ("SESSIONS", session_rows(app)),
+            "context" => ("CONTEXT", context_rows(app, w as usize)),
+            "tokens" => ("TOKENS", token_rows(app)),
+            "plan" => ("PLAN", plan_rows(app)),
+            "memory" => ("MEMORY", memory_rows(app, w as usize)),
+            "routed" => ("ROUTED TO THE WEAKER MODEL", routed_rows(app)),
+            "plugins" => ("EYES AND PLUGINS", plugin_rows(app)),
+            _ => continue,
+        };
+        if *id == "plan" && rows.is_empty() {
+            continue;
         }
-        put(f, inner, x, *y, title, bold(DIM).bg(col(NIGHT)));
-        *y += 1;
-        for (key, value, colour) in rows {
-            put(f, inner, x, *y, &key, on(ASH, NIGHT));
-            let vx = x + if key.is_empty() { 0 } else { 9 };
-            put(f, inner, vx, *y, &clip(&value, (inner.right().saturating_sub(vx)) as usize), on(colour, NIGHT));
-            *y += 1;
+        let collapsed = app.panel.is_collapsed(id);
+        let need = 1 + if collapsed { 0 } else { rows.len() as u16 };
+        if y + need > area.bottom() {
+            continue;
         }
-        *y += 1;
-    };
+        let focus = n == app.panel_focus;
+        let title = app.ui.label(&format!("panel.{}", id), title);
+        let mark = if collapsed { "▸" } else { "▾" };
+        let style = if focus { bold(CLAY).bg(col(NIGHT)) } else { bold(DIM).bg(col(NIGHT)) };
+        put(f, inner, x, y, &format!("{} {}", mark, title), style);
+        app.panel_hits.borrow_mut().push((Rect::new(area.x, y, area.width, 1), id.to_string()));
+        y += 1;
+        if !collapsed {
+            for (key, value, colour) in rows {
+                put(f, inner, x, y, &key, on(ASH, NIGHT));
+                let vx = x + if key.is_empty() { 0 } else { 9 };
+                put(f, inner, vx, y, &clip(&value, (inner.right().saturating_sub(vx)) as usize), on(colour, NIGHT));
+                y += 1;
+            }
+        }
+        y += gap;
+    }
+}
 
-    section(f, &mut y, "SESSION", vec![
-        ("tokens".into(), format!("{} in · {} out", num(app.tokens.0), num(app.tokens.1)), PAPER),
-        ("turns".into(), format!("{} · {} tool calls", app.turns, app.tool_calls), PAPER),
-        ("cost".into(), app.side.cost.clone(), SEA),
-        ("mode".into(), format!("{} · {}", app.mode, penelope_core::mode::current(&app.ctx)), SEA),
-    ]);
+fn subagent_rows(app: &App) -> Vec<Row> {
     let (main, _) = model_line(app, false);
+    let (weak, _) = model_line(app, true);
     let privacy = match app.ctx.cfg["privacy"].as_str().unwrap_or("rules") {
         "off" => "off".to_string(),
         level => format!("{} · {} masked", level, app.side.masked),
     };
     // The crew: the lead, then the subagents of the last run under the names the user or the orchestrator gave them.
     // A model of a Laertes family is gold and says "in training"; it cannot answer yet.
-    let role_row = |role: &str, key: &str, state: &str| -> (String, String, art::Rgb) {
+    let role_row = |role: &str, key: &str, state: &str| -> Row {
         match penelope_core::route::model_for(&app.ctx, role) {
             Some(m) => {
                 let (shown, family) = penelope_core::crew::describe(m);
@@ -534,9 +636,9 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
             None => (key.to_string(), "rules".to_string(), PAPER),
         }
     };
-    let mut crew = Vec::new();
+    let mut crew: Vec<Row> = Vec::new();
     let lead = match penelope_core::crew::family_of(&app.ctx.cfg["main"]) {
-        Some(f) => (format!("lead"), format!("{} · in training", f), GOLD),
+        Some(f) => ("lead".to_string(), format!("{} · in training", f), GOLD),
         None => {
             let mood = app.mood();
             ("lead".to_string(), format!("{} · {} · {}", main, app.ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"),
@@ -554,9 +656,8 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
             any_gold |= row.2 == GOLD;
             crew.push(row);
         }
-        if let Some((_, value, colour)) = crew.iter_mut().find(|(k, _, _)| k == "utis") {
+        if let Some((_, value, _)) = crew.iter_mut().find(|(k, _, _)| k == "utis") {
             *value = format!("{} · {}", value, privacy);
-            let _ = colour;
         }
     } else {
         // A subagent gets two rows: its name as the user or the orchestrator gave it, then the plugged model and
@@ -574,21 +675,91 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
     if any_gold {
         crew.push((String::new(), "gold · Laertes model, in training".to_string(), DIM));
     }
-    section(f, &mut y, "CREW", crew);
-    if !app.side.plan.is_empty() {
-        let rows = app.side.plan.iter().take(8).map(|(text, state)| {
-            let (mark, colour) = match state.as_str() {
-                "done" => ("●", DIM),
-                "doing" => ("◐", CLAY),
-                _ => ("○", ASH),
+    // The last scout, agent and hand_off calls of this chat with their state and the model that ran them.
+    let calls: Vec<&Item> = app.items.iter().filter(|i| matches!(i, Item::Tool { name, .. } if is_subagent_call(name))).collect();
+    for item in calls.iter().rev().take(3).rev() {
+        if let Item::Tool { name, state, .. } = item {
+            let (icon, word, colour) = match state {
+                ToolState::Running => (spinner(app), "running", CLAY),
+                ToolState::Done => ("●", "done", SEA),
+                ToolState::Failed => ("●", "failed", RED),
             };
-            (String::new(), format!("{} {}", mark, text), colour)
-        }).collect();
-        section(f, &mut y, "PLAN", rows);
+            let model = if name.starts_with("scout") { weak.clone() } else { main.clone() };
+            crew.push((String::new(), format!("{} {} · {} · {}", icon, name, word, model), colour));
+        }
     }
-    let mut memory = Vec::new();
+    crew
+}
+
+/// The tool names that start a scout, an agent or a hand-off.
+fn is_subagent_call(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("scout") || name.starts_with("agent") || name.starts_with("hand_off") || name.starts_with("handoff")
+        || name.starts_with("run-agent") || name.starts_with("orchestrate")
+}
+
+fn cluster_rows(app: &App) -> Vec<Row> {
+    if app.side.cluster_rows.is_empty() {
+        return vec![(String::new(), "none working".to_string(), DIM)];
+    }
+    app.side.cluster_rows.iter().map(|(name, state, done, total, eur)| {
+        (String::new(), format!("{} · {} {}/{} · {:.2} EUR", name, state, done, total, eur), if state == "working" { CLAY } else { PAPER })
+    }).collect()
+}
+
+fn session_rows(app: &App) -> Vec<Row> {
+    if app.side.session_rows.is_empty() {
+        return vec![(String::new(), "none stored yet".to_string(), DIM)];
+    }
+    app.side.session_rows.iter().map(|(id, title)| {
+        let current = app.session_id.as_deref() == Some(id.as_str());
+        (String::new(), format!("{} {}", if current { "●" } else { "○" }, if title.is_empty() { "untitled" } else { title.as_str() }), if current { CLAY } else { PAPER })
+    }).collect()
+}
+
+fn context_rows(app: &App, width: usize) -> Vec<Row> {
+    let limit = penelope_core::panel::context_limit(&app.ctx.cfg).max(1);
+    let used = app.chat.as_ref().map(|c| c.context_tokens()).unwrap_or(0);
+    let percent = (used * 100 / limit).min(999);
+    let cells = width.saturating_sub(8).clamp(8, 24);
+    let filled = ((used as usize * cells) / limit as usize).min(cells);
+    let colour = if percent >= 90 { RED } else if percent >= 70 { GOLD } else { SEA };
+    vec![(String::new(), format!("{}{} {} %", "█".repeat(filled), "░".repeat(cells - filled), percent), colour),
+         (String::new(), format!("{} of {} tokens", num(used), num(limit)), DIM)]
+}
+
+fn token_rows(app: &App) -> Vec<Row> {
+    let model = app.ctx.cfg["main"]["model"].as_str().unwrap_or("").to_string();
+    let euro = |tin: u64, tout: u64| match penelope_core::cost::euro_for(&app.ctx, &model, tin, tout) {
+        Some(e) => format!("{:.3} EUR", e),
+        None => "unpriced".to_string(),
+    };
+    let last = (app.tokens.0.saturating_sub(app.turn_base.0), app.tokens.1.saturating_sub(app.turn_base.1));
+    vec![
+        ("tokens".into(), format!("{} in · {} out", num(app.tokens.0), num(app.tokens.1)), PAPER),
+        ("turns".into(), format!("{} · {} tool calls", app.turns, app.tool_calls), PAPER),
+        ("session".into(), euro(app.tokens.0, app.tokens.1), SEA),
+        ("last turn".into(), format!("{} · {}", num(last.0 + last.1), euro(last.0, last.1)), SEA),
+        ("folder".into(), app.side.cost.clone(), SEA),
+        ("mode".into(), format!("{} · {}", app.mode, penelope_core::mode::current(&app.ctx)), SEA),
+    ]
+}
+
+fn plan_rows(app: &App) -> Vec<Row> {
+    app.side.plan.iter().take(8).map(|(text, state)| {
+        let (mark, colour) = match state.as_str() {
+            "done" => ("●", DIM),
+            "doing" => ("◐", CLAY),
+            _ => ("○", ASH),
+        };
+        (String::new(), format!("{} {}", mark, text), colour)
+    }).collect()
+}
+
+fn memory_rows(app: &App, w: usize) -> Vec<Row> {
+    let mut memory: Vec<Row> = Vec::new();
     let way = if app.trail.is_empty() { "start".to_string() } else { format!("start › {}", app.trail.last().unwrap().replace('/', " › ")) };
-    for row in wrap_plain(&way, w as usize) {
+    for row in wrap_plain(&way, w) {
         memory.push((String::new(), row, SEA));
     }
     memory.push((String::new(), format!("{} waypoints · {} stored walks", app.side.waypoints, app.side.walks), PAPER));
@@ -598,20 +769,26 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
     for id in app.learned.iter().rev().take(3) {
         memory.push(("learned".into(), id.clone(), CLAY));
     }
-    section(f, &mut y, "MEMORY", memory);
+    memory
+}
+
+fn routed_rows(app: &App) -> Vec<Row> {
     let routed = |i: usize| {
         let (calls, kept) = app.side.routed[i];
         if calls == 0 { "no long output yet".to_string() } else { format!("{} calls · {} % kept away", calls, kept) }
     };
     let scout = if app.side.scout.0 == 0 { "no task yet".to_string() } else { format!("{} tasks · {} tokens", app.side.scout.0, num(app.side.scout.1)) };
-    section(f, &mut y, "ROUTED TO THE WEAKER MODEL", vec![("run".into(), routed(0), PAPER), ("fetch".into(), routed(1), PAPER), ("scout".into(), scout, PAPER)]);
-    section(f, &mut y, "EYES AND PLUGINS", vec![
+    vec![("run".into(), routed(0), PAPER), ("fetch".into(), routed(1), PAPER), ("scout".into(), scout, PAPER)]
+}
+
+fn plugin_rows(app: &App) -> Vec<Row> {
+    vec![
         ("screen".into(), if app.side.screencodec { "● ScreenCodec".into() } else { "○ not installed".into() }, if app.side.screencodec { SEA } else { DIM }),
         ("cursor".into(), if app.side.cursor { "● own cursor".into() } else { "○ no cursor command".into() }, if app.side.cursor { SEA } else { DIM }),
         ("plugins".into(), format!("{}", app.side.plugins), PAPER),
         ("clusters".into(), if app.side.clusters > 0 { format!("{} working", app.side.clusters) } else { "none working".to_string() }, if app.side.clusters > 0 { CLAY } else { DIM }),
         ("policy".into(), app.ctx.cfg["run_policy"].as_str().unwrap_or("safe").to_string(), PAPER),
-    ]);
+    ]
 }
 
 /// A dialog in the middle of `area`. Returns the inner rectangle below the title row.
