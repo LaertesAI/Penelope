@@ -440,7 +440,91 @@ pub fn tool(ctx: &Ctx, args: &Value) -> String {
     }
     let limit = args["limit"].as_u64().unwrap_or(8) as usize;
     let report = search(ctx, query, limit);
-    format!("{}\nTo install, ask the user to run /tools search {} and choose a number.", render(&report), sanitize(&scrub(query), 120))
+    // The model's list lives in its own file, so a model never changes what the person's /tools install N picks.
+    write_atomic(&model_last_path(ctx), &serde_json::to_string(&report.candidates.iter().map(encode).collect::<Vec<_>>()).unwrap_or_default());
+    format!("{}\nTo add one, call mcp_install with its exact name; the person sees what runs and decides. The person can also type /tools search {}.",
+            render(&report), sanitize(&scrub(query), 120))
+}
+
+fn model_last_path(ctx: &Ctx) -> std::path::PathBuf { state_dir(ctx).join("tool-search-model.json") }
+
+fn model_last(ctx: &Ctx) -> Vec<Candidate> {
+    fs::read_to_string(model_last_path(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .map(|l| l.iter().map(decode).collect()).unwrap_or_default()
+}
+
+/// What an install of this candidate would do, or why it cannot be installed. The same checks as `/tools install N`:
+/// the tool scan of the registry entry, the shape of the package argv, the host of a repository.
+fn install_plan(c: &Candidate) -> Result<String, String> {
+    let entry = json!({"name": c.name, "description": c.line});
+    if let Some(f) = crate::vet::scan_tools("registry", std::slice::from_ref(&entry), &Default::default()).finding {
+        return Err(format!("NOT installable. The tool scan found {} in the registry entry of {}: {}", f.pattern, c.name, f.text));
+    }
+    match &c.install {
+        Install::Local => Err(format!("{} is already installed.", c.name)),
+        Install::Remote(_) => Err(format!("{} is a remote server. Penelope starts stdio servers only.", c.name)),
+        Install::Package { command, args } => {
+            if !safe_argv(command, args) { return Err(format!("NOT installable. The package arguments of {} do not match the allowed shape.", c.name)); }
+            Ok(format!("register the MCP server {} with this argv:\n{}\nThe package code is downloaded by the runner and not scanned.", server_name(&c.name), argv_lines(command, args)))
+        }
+        Install::Repo(url) => {
+            if !valid_repo(url) { return Err(format!("NOT installable. {} is no https link on github.com, gitlab.com or codeberg.org.", url)); }
+            Ok(format!("clone {:?} into the plugin folder, scan it with vet, delete it if the scan refuses it, register it with its tools denied.", url))
+        }
+    }
+}
+
+pub const INSTALL_NO: &str = "No";
+pub const INSTALL_START: &str = "Install and start it";
+pub const INSTALL_OFF: &str = "Install, keep it off";
+
+/// The model tool `mcp_install`: adds a server from the model's last `tool_search` after the person's yes in the
+/// question dialog (terminal and Desktop). "Install and start it" allows the server at once, which is the same yes as
+/// `/mcp allow NAME`; "Install, keep it off" registers it unvetted.
+pub fn install_tool(ctx: &Ctx, args: &Value) -> String {
+    install_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(),
+                      &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
+}
+
+pub fn install_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> String {
+    let name = args["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return "NOT installed. Give name: the exact name of a server from your last tool_search.".to_string();
+    }
+    let Some(c) = model_last(ctx).into_iter().find(|c| c.name == name) else {
+        return format!("NOT installed. {} is not in your last tool_search. Search first, then pass the exact name.", name);
+    };
+    let c = if args["repo"].as_bool() == Some(true) && !c.repo.is_empty() { Candidate { install: Install::Repo(c.repo.clone()), ..c } } else { c };
+    let plan = match install_plan(&c) { Ok(p) => p, Err(e) => return e };
+    if !can_ask {
+        return format!("NOT installed. Only the main turn with a dialog can install. Tell the person: /tools search, then /tools install for {}.", c.name);
+    }
+    let package = matches!(c.install, Install::Package { .. });
+    let mut options = vec![crate::ask::Opt { label: INSTALL_NO.to_string(), description: "nothing is installed".to_string() }];
+    if package {
+        options.push(crate::ask::Opt { label: INSTALL_START.to_string(), description: "register and allow it; its tools are usable in the next call".to_string() });
+    }
+    options.push(crate::ask::Opt { label: INSTALL_OFF.to_string(), description: if package { "register it; nothing starts it until /mcp allow".to_string() } else { "clone, scan, register with its tools denied".to_string() } });
+    let why = args["reason"].as_str().map(|r| format!("\nWhy: {}", r.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>())).unwrap_or_default();
+    let q = crate::ask::Question {
+        question: format!("Penelope wants to add the MCP server {} ({}).{}\nIt will {}", c.name, sanitize(&c.line, 160), why, plan),
+        header: "MCP server".to_string(), options, multi_select: false, allow_text: false,
+    };
+    let choice = match ask(std::slice::from_ref(&q)) {
+        crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default(),
+        _ => String::new(),
+    };
+    match (choice.as_str(), &c.install) {
+        (INSTALL_START, Install::Package { command, args }) => {
+            let n = server_name(&c.name);
+            let added = crate::plugins::mcp_add_unvetted(ctx, &n, command, args);
+            if added.starts_with("NOT") { return added; }
+            format!("{}\n{}", added, crate::plugins::mcp_set_allow(ctx, &n, true))
+        }
+        (INSTALL_OFF, Install::Package { command, args }) => crate::plugins::mcp_add_unvetted(ctx, &server_name(&c.name), command, args),
+        (INSTALL_OFF, Install::Repo(url)) => crate::plugins::install(ctx, url),
+        _ => format!("NOT installed. The person did not agree to add {}.", c.name),
+    }
 }
 
 // ----- TUI side: last list, pending install
@@ -581,6 +665,26 @@ mod tests {
         let mut c = crate::config::load(&root);
         c.cfg["tool_search_dir"] = json!(root.join("state").display().to_string());
         c
+    }
+
+    #[test]
+    fn mcp_install_takes_only_a_name_from_the_models_list_and_follows_the_answer() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx("auto-install");
+        let list = parse_registry(SAMPLE).unwrap();
+        let _ = fs::create_dir_all(state_dir(&c));
+        write_atomic(&model_last_path(&c), &serde_json::to_string(&list.iter().map(encode).collect::<Vec<_>>()).unwrap());
+        let pick = list.iter().find(|x| matches!(x.install, Install::Package { .. })).unwrap().name.clone();
+        let yes = |label: &'static str| move |_: &[crate::ask::Question]| crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![label.to_string()], text: None, closed: false }]);
+        assert!(install_tool_with(&c, &json!({"name": "not/there"}), true, &yes(INSTALL_START)).contains("not in your last tool_search"));
+        assert!(install_tool_with(&c, &json!({"name": pick}), false, &yes(INSTALL_START)).starts_with("NOT installed. Only the main turn"));
+        assert!(install_tool_with(&c, &json!({"name": pick}), true, &yes(INSTALL_NO)).contains("did not agree"));
+        let said = install_tool_with(&c, &json!({"name": pick}), true, &yes(INSTALL_START));
+        assert!(said.contains("added") && said.contains("allowed"), "{}", said);
+        let reg = crate::plugins::servers(&c);
+        let server = server_name(&pick);
+        assert_eq!(reg[server.as_str()]["allow"], json!(true), "{}", reg);
+        assert!(last(&c).is_empty(), "the person's list is untouched");
     }
 
     #[test]

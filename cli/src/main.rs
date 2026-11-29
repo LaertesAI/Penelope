@@ -263,7 +263,14 @@ fn main() {
                     }
                     None => serde_json::json!({}),
                 };
-                let options = workflows::RunOptions { confirm: !yes, ask, args: arg_json, resume_id: resume, ..Default::default() };
+                let budget_eur = match args.iter().position(|a| a == "--budget") {
+                    Some(i) => match args.get(i + 1).and_then(|b| b.replace(',', ".").parse::<f64>().ok()).filter(|b| b.is_finite() && *b >= 0.0) {
+                        Some(b) => b,
+                        None => { loom::warn("--budget needs a euro amount, 0 or more"); std::process::exit(2); }
+                    },
+                    None => 0.0,
+                };
+                let options = workflows::RunOptions { confirm: !yes, ask, args: arg_json, resume_id: resume, budget_eur, ..Default::default() };
                 let path = std::path::Path::new(&name);
                 let out = if path.is_file() { workflows::run(&ctx, path, options) } else { workflows::run_named(&ctx, &name, options) };
                 match out {
@@ -285,7 +292,7 @@ fn main() {
                 Ok(t) => println!("{}", t),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             },
-            _ => println!("penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] | list | runs | status ID | stop ID"),
+            _ => println!("penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EUR] | list | runs | status ID | stop ID"),
         },
         "route" => print!("{}", route_text(&ctx)),
         "mode" => {

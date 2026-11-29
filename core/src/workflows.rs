@@ -778,6 +778,134 @@ fn sanitize(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
 
+// ----- Model tools: a workflow written and started from the chat
+
+const MAX_SCRIPT: usize = 64 * 1024;
+
+pub const WF_NO: &str = "No";
+pub const WF_SAVE: &str = "Save it";
+pub const WF_SAVE_RUN: &str = "Save and run it";
+pub const WF_RUN: &str = "Run it";
+
+fn answer_label(reply: &crate::ask::Reply) -> String {
+    match reply {
+        crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn ask_here(ctx: &Ctx) -> impl Fn(&[crate::ask::Question]) -> crate::ask::Reply + '_ {
+    move |qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx))
+}
+
+/// The model tool `workflow_new`: a Rhai script that drives agents, saved under `.penelope/workflows/NAME.rhai` after
+/// a syntax check and the person's yes. "Save and run it" starts it right away with the same rules as `workflow_run`.
+pub fn new_tool(ctx: &Ctx, args: &Value) -> String {
+    new_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+type Spawn<'a> = dyn Fn(&Ctx, &str, &Value, f64) -> Result<String, String> + 'a;
+
+pub fn new_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply, spawn: &Spawn<'_>) -> String {
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let path = match named_path(ctx, &name) { Ok(p) => p, Err(e) => return format!("NOT saved. {}", e) };
+    let description = args["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let script = args["script"].as_str().unwrap_or("");
+    if script.trim().is_empty() { return "NOT saved. script is empty. Send the Rhai script.".to_string(); }
+    if script.len() > MAX_SCRIPT { return format!("NOT saved. The script is larger than {} KB.", MAX_SCRIPT / 1024); }
+    if let Err(e) = Engine::new_raw().compile(script) {
+        return format!("NOT saved. The script does not parse: {}", e);
+    }
+    if !script.contains("agent(") && !script.contains("parallel(") && !script.contains("pipeline(") && !script.contains("workflow(") {
+        return "NOT saved. A workflow starts agents: the script calls agent, parallel, pipeline or workflow.".to_string();
+    }
+    if path.exists() && args["overwrite"].as_bool() != Some(true) {
+        return format!("NOT saved. A workflow named {} exists. Choose another name or send overwrite true.", name);
+    }
+    if !can_ask { return "NOT saved. Only the main turn with a dialog can save a workflow.".to_string(); }
+    let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
+    let agents = script.matches("agent(").count() + script.matches("prompt:").count();
+    let preview: String = script.lines().take(24).collect::<Vec<_>>().join("\n");
+    let q = crate::ask::Question {
+        question: format!("Penelope wrote the workflow {}{}.\nAgent calls: at least {} · loops: {} · budget of a run: {}\n\n{}{}",
+                          name, if description.is_empty() { String::new() } else { format!(" ({})", description) }, agents,
+                          script.matches("loop_until(").count(), if budget > 0.0 { format!("{:.2} EUR", budget) } else { "no euro limit".to_string() },
+                          preview, if script.lines().count() > 24 { "\n..." } else { "" }),
+        header: "Workflow".to_string(),
+        options: vec![
+            crate::ask::Opt { label: WF_NO.to_string(), description: "nothing is saved".to_string() },
+            crate::ask::Opt { label: WF_SAVE.to_string(), description: format!("save .penelope/workflows/{}.rhai", name) },
+            crate::ask::Opt { label: WF_SAVE_RUN.to_string(), description: "save and start a run in the background".to_string() },
+        ],
+        multi_select: false, allow_text: false,
+    };
+    let choice = answer_label(&ask(std::slice::from_ref(&q)));
+    if choice != WF_SAVE && choice != WF_SAVE_RUN {
+        return format!("NOT saved. The person did not agree to the workflow {}.", name);
+    }
+    if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
+    if let Err(e) = fs::write(&path, script) { return format!("NOT saved. cannot write {}: {}", path.display(), e); }
+    let saved = format!("workflow {} saved: {}", name, path.display());
+    if choice == WF_SAVE_RUN {
+        return match spawn(ctx, &name, &args["args"], budget) {
+            Ok(started) => format!("{}\n{}", saved, started),
+            Err(e) => format!("{}\nThe run did not start: {}", saved, e),
+        };
+    }
+    format!("{}\nStart it with workflow_run or penelope workflow run {}.", saved, name)
+}
+
+/// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
+/// survives the end of the turn. The journal and `penelope workflow runs` show its state.
+pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
+    run_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
+}
+
+pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply, spawn: &Spawn<'_>) -> String {
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let path = match named_path(ctx, &name) { Ok(p) => p, Err(e) => return format!("NOT started. {}", e) };
+    if !path.is_file() {
+        let known = list(ctx);
+        return format!("NOT started. No workflow named {}. Saved: {}.", name, if known.is_empty() { "none".to_string() } else { known.join(", ") });
+    }
+    if !args["args"].is_null() && !args["args"].is_object() { return "NOT started. args must be a JSON object.".to_string(); }
+    let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
+    if !can_ask { return format!("NOT started. Nobody can confirm here. The person starts it with penelope workflow run {}.", name); }
+    let plan = plan_text(&path, budget).unwrap_or_default();
+    let q = crate::ask::Question {
+        question: format!("Start this workflow in the background?\n{}{}", plan,
+                          if args["args"].is_object() { format!("\n  args: {}", args["args"]) } else { String::new() }),
+        header: "Workflow run".to_string(),
+        options: vec![
+            crate::ask::Opt { label: WF_NO.to_string(), description: "nothing runs".to_string() },
+            crate::ask::Opt { label: WF_RUN.to_string(), description: "start it; it keeps running after this turn".to_string() },
+        ],
+        multi_select: false, allow_text: false,
+    };
+    if answer_label(&ask(std::slice::from_ref(&q))) != WF_RUN {
+        return format!("NOT started. The person did not agree to run {}.", name);
+    }
+    spawn(ctx, &name, &args["args"], budget).unwrap_or_else(|e| format!("NOT started. {}", e))
+}
+
+/// Starts `penelope workflow run NAME --yes` as its own process with the log next to the runs.
+fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = ctx.root.join("workflows");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let log_path = dir.join(format!("{}-last.log", name));
+    let log = fs::File::create(&log_path).map_err(|e| format!("cannot write {}: {}", log_path.display(), e))?;
+    let err = log.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["workflow", "run", name, "--yes", "--budget", &format!("{}", budget)]);
+    if args.is_object() { cmd.args(["--args", &args.to_string()]); }
+    // The project of this ctx: the child finds the same .penelope folder.
+    if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
+    cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
+    let child = cmd.spawn().map_err(|e| format!("cannot start the run: {}", e))?;
+    Ok(format!("workflow {} started as process {} · log {} · penelope workflow runs shows its state", name, child.id(), log_path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +917,32 @@ mod tests {
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
         }))
+    }
+
+    #[test]
+    fn workflow_tools_check_the_script_and_follow_the_answer() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let pick = |label: &'static str| move |_: &[crate::ask::Question]| crate::ask::Reply::Answers(vec![crate::ask::Answer { labels: vec![label.to_string()], text: None, closed: false }]);
+        let started = std::cell::Cell::new(0);
+        let spawn = |_: &Ctx, _: &str, _: &Value, _: f64| -> Result<String, String> { started.set(started.get() + 1); Ok("started".to_string()) };
+        let good = "let r = agent(\"say hi\", #{});\nr";
+        assert!(new_tool_with(&ctx, &json!({"name": "../x", "script": good}), true, &pick(WF_SAVE), &spawn).contains("letters, digits"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": "let x = ;"}), true, &pick(WF_SAVE), &spawn).contains("does not parse"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": "let x = 1;"}), true, &pick(WF_SAVE), &spawn).contains("starts agents"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_NO), &spawn).contains("did not agree"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), false, &pick(WF_SAVE), &spawn).contains("main turn"));
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_SAVE), &spawn).contains("saved"));
+        assert_eq!(list(&ctx), vec!["hi".to_string()]);
+        assert!(new_tool_with(&ctx, &json!({"name": "hi", "script": good}), true, &pick(WF_SAVE), &spawn).contains("exists"));
+        assert_eq!(started.get(), 0);
+        assert!(run_tool_with(&ctx, &json!({"name": "nope"}), true, &pick(WF_RUN), &spawn).contains("Saved: hi"));
+        assert!(run_tool_with(&ctx, &json!({"name": "hi"}), true, &pick(WF_NO), &spawn).contains("did not agree"));
+        assert_eq!(run_tool_with(&ctx, &json!({"name": "hi", "args": {"x": 1}}), true, &pick(WF_RUN), &spawn), "started");
+        assert!(new_tool_with(&ctx, &json!({"name": "hi2", "script": good}), true, &pick(WF_SAVE_RUN), &spawn).contains("started"));
+        assert_eq!(started.get(), 2);
     }
 
     #[test]

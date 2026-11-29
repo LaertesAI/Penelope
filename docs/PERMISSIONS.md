@@ -5,12 +5,12 @@ One field per group of tools, each `allow`, `ask` or `deny`. The groups are the 
 | Group | Tools |
 |---|---|
 | `web` | web_search, fetch, research, deep_research, http_request |
-| `subagents` | scout, scouts, agent, hand_off, cluster_start, cluster_spawn, cluster_respawn, cluster_ask |
+| `subagents` | scout, scouts, agent, hand_off, cluster_start, cluster_spawn, cluster_respawn, cluster_ask, workflow_run |
 | `shell` | run, job_start |
 | `write` | write, edit, unzip, undo, git_commit, pr_create |
 | `computer` | computer, screen, cursor, clipboard |
-| `create` | tool_new, skill_new, plugin_new, mod_new, factory_new, app_new, cluster_profile |
-| `mcp` | mcp_call |
+| `create` | tool_new, skill_new, plugin_new, mod_new, factory_new, app_new, cluster_profile, workflow_new |
+| `mcp` | mcp_call, mcp_install |
 | `memory` | memory_note, memory_forget |
 
 `config.json`:
@@ -63,3 +63,16 @@ A factory created through the clarify dialog turns the `rights` answer into perm
 ## Clarifying questions
 
 `ask.clarify` sets how often the model asks back: `often` (default), `normal`, `rare`. Each question carries the model's guesses as options, the most logical first with `(Recommended)` at the end of its label. Without an answer the model takes the recommended option and says so.
+
+## Built by the model
+
+Penelope builds these from the chat. Each one waits for one yes in the question dialog.
+
+| Need | Tool | The question offers |
+|---|---|---|
+| A job that repeats on a schedule | `factory_new` with `permissions` | create; a second question arms the timer |
+| A job of several agents in fixed steps | `workflow_new`, then `workflow_run` | save, save and run, no; run, no |
+| A capability no connected tool has | `tool_search`, then `mcp_install` | install and start it, install and keep it off, no |
+| A sequence of tool calls that worked | skills are written on their own after 5 or more calls (`auto_skills`) | none |
+
+`mcp_install` takes only a name from the model's own last `tool_search` list, so a page or tool result cannot slip in an argv. A run of `workflow_run` is its own process and outlives the turn; `penelope workflow runs` shows it. The `agents` mode now holds `factory_new`, `workflow_new`, `workflow_run`, `mcp_install`, `skill_new` and `skill`.
