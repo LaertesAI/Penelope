@@ -798,16 +798,20 @@ fn read_profile_file(path: &Path, fallback: &str) -> Result<Profile, String> {
 }
 
 pub fn profile(ctx: &Ctx, name: &str) -> Result<Profile, String> {
-    let mut p = profile_stored(ctx, name)?;
-    // An eval task works in its own scratch folder, and the check runs there. A git worktree of the project around
-    // `.penelope` would put the change somewhere the check never looks, so no profile writes in a worktree then.
-    if !crate::eval::task_cwd().is_empty() {
+    let mut p = profile_as_stored(ctx, name)?;
+    // A task of `penelope eval` works in its own scratch folder, and the check runs there. A git worktree of the
+    // project around `.penelope` would put the change somewhere the check never looks, so no profile writes in a
+    // worktree then. Only the eval sets this flag; a workflow or an ACP session keeps its worktree. Code that saves a
+    // profile calls `profile_as_stored`, so the override never reaches a file.
+    if crate::eval::in_eval_task() {
         p.worktree = false;
     }
     Ok(p)
 }
 
-fn profile_stored(ctx: &Ctx, name: &str) -> Result<Profile, String> {
+/// The profile as the file or the built-in table has it, without the eval override. Factories and `create` copy a
+/// profile into a file and use this one.
+pub fn profile_as_stored(ctx: &Ctx, name: &str) -> Result<Profile, String> {
     let name = name.trim();
     // `--profile ./dev.cluster` and `--profile /path/dev.json` work directly, without copying a file into the folder.
     let direct = Path::new(name);
@@ -1785,6 +1789,9 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     // in the claude-cli path.
     env["PENELOPE_RUN_POLICY"] = json!(ctx.cfg["run_policy"].as_str().unwrap_or("safe"));
     env["PENELOPE_EDIT_POLICY"] = json!(ctx.cfg["edit_policy"].as_str().unwrap_or("ask"));
+    if crate::eval::in_eval_task() {
+        env["PENELOPE_EVAL_TASK"] = json!("1");
+    }
     if let Some(p) = crate::permissions::env_value(ctx) {
         env["PENELOPE_PERMISSIONS"] = json!(p);
     }
@@ -1863,6 +1870,8 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
 /// The folder a part works in: the worktree of its cluster, or the project root above `.penelope`.
 fn part_root(ctx: &Ctx, c: &Cluster) -> String {
     if !c.cwd.trim().is_empty() { return c.cwd.clone(); }
+    // An eval task works in its scratch folder, not in the project around `.penelope`.
+    if crate::eval::in_eval_task() { return crate::eval::task_cwd(); }
     ctx.root.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ctx.root.to_string_lossy().to_string())
 }
 
@@ -5814,6 +5823,22 @@ mod tests {
         assert!(system.contains(&format!("Project root: {}", root)) && system.contains("never under .penelope/"), "{}", system);
         let wt = cluster_from(&json!({"id": "c2", "name": "wt", "task": "t", "cwd": "/some/worktree"}));
         assert_eq!(part_root(&ctx, &wt), "/some/worktree");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_in_an_eval_task_is_told_the_task_folder_as_its_root() {
+        let (ctx, dir) = ctx();
+        let c = cluster_from(&json!({"id": "c1", "name": "chain", "task": "t", "cwd": ""}));
+        let work = dir.join("scratch-task");
+        fs::create_dir_all(&work).unwrap();
+        let root = crate::eval::with_eval_task(&work, || part_root(&ctx, &c));
+        assert_eq!(root, work.to_string_lossy(), "the part must not be told the project around .penelope");
+        let part = part(&json!({"name": "final", "role": "work"}), "work");
+        assert!(worker_system(&c, &part, &json!({"model": "haiku"}), "", &root).contains(&format!("Project root: {}", work.display())));
+        // A workflow sets the task folder too, but it is no eval: the project root stays.
+        let normal = crate::eval::with_task_cwd(&work, || part_root(&ctx, &c));
+        assert_eq!(Path::new(&normal).canonicalize().unwrap(), dir.canonicalize().unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

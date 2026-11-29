@@ -51,6 +51,16 @@ command was shown.
 The example lives in [`cli/tests/data/eval/tasks.jsonl`](../cli/tests/data/eval/tasks.jsonl) with a one-file repo next
 to it.
 
+### Records and hidden checks
+
+A run record under `.penelope/eval/runs/` leaves out `check`, `check_output` and `tasks_path` for a task whose check is
+hidden. During an eval task the file tools refuse paths under `eval/runs` and `eval/tmp`.
+
+### Rounds
+
+The chat-path setups (`large`, `agent-subagents`, `orchestrator`) stop after `max_steps` rounds of the model, 12 by
+default. Before, they stopped after 12 whatever the task said.
+
 ### The setup folder is copied
 
 With `"copy": true` the runner copies the setup folder to `.penelope/eval/work/<run-id>/<task-id>/`, runs the model and
@@ -71,7 +81,7 @@ outside. The eval is a measurement, not a sandbox; use a disposable machine acco
 | `large-subagents` | `agents::run` with one worker and one judge | `main` for lead, worker and judge |
 | `cluster` | `clusters::orchestrate` with the profile `eval-small` (one worker, one validator) | `weak` |
 | `cluster-cascade` | the same cluster as profile `eval-small-cascade`: validator on, `escalate_model: "main"` | `weak`, then `main` for a part that failed |
-| `agent-subagents` | the normal chat path; the model may call `agent`, `scout` and `scouts` and decides itself | `main`; its subagents run on the role models (`weak` unless `roles` says otherwise) |
+| `agent-subagents` | the normal chat path; the model may call `agent`, `scout` and `scouts` and decides itself | `main`; the roles `worker`, `judge` and `router` and the scout model are pinned to `main`, so its subagents run on the same model |
 | `orchestrator` | the normal chat path on the weak model, with the cluster tools; it decides how many clusters it starts and whether a validator part is needed | `weak` for the session and for every part, `main` included |
 
 `--setup all` runs the first three in that order; the other three are named by hand. The task text of every setup
@@ -82,10 +92,10 @@ carry that sentence. For each task the runner records:
 - tokens in and out, as the delta of `.penelope/usage.json`;
 - euro, as the delta of `cost.rs` (unpriced models count as 0.0000, never a guess);
 - wall time, including the copy and the check;
-- for `agent-subagents`, `subagents`: the `agent` runs (new files in `.penelope/agents/runs/`) plus the scout tasks
-  (the difference of `scout.tasks` in `.penelope/stats.json`);
-- for `orchestrator`, `clusters` and `parts`: the clusters whose id is new after the task (spawned children and respawns
-  included) and the parts of those clusters that left the queue. The table shows `N (P parts)`.
+- for `agent-subagents` and `orchestrator`, `subagents`: the `agent` runs (new files in `.penelope/agents/runs/`) plus
+  the scout tasks, failed ones included (the difference of `scout.tasks` and `scout.failed` in `.penelope/stats.json`);
+- for the same two setups, `clusters` and `parts`: the clusters whose id is new after the task (spawned children and
+  respawns included) and the parts of those clusters that left the queue. The table shows `N (P parts)`.
 
 Both counts show `-` in every other setup. The token and euro delta already holds every subagent, scout and cluster
 part, because each of their model calls goes through `cost::record`; the counts say how much of it was delegation.
@@ -94,7 +104,11 @@ part, because each of their model calls goes through `cost::record`; the counts 
 
 `agent-subagents` sets `delegate` to `offer`, so the lead keeps every tool and gets the scout. The `agent` tool is
 visible to the lead in every `delegate` mode, so `delegate` does not gate it; what gates it is the permission group
-`subagents`, which the eval sets to `allow` in memory. The main model decides alone whether to call `agent`.
+`subagents`, which the eval sets to `allow`. It also sets `roles.worker`, `roles.judge`, `roles.router` and `scout` to the
+`main` model, as `large-subagents` does for worker and judge. The main model decides alone whether to call `agent`.
+
+These keys are written to the run context and to `.penelope/config.json` for the length of each setup, because the
+`claude` command reads the file again in its MCP child. The file is restored when the eval returns.
 
 `orchestrator` sets the session model (`main`) to the `weak` setting, so a built-in profile that names `main` runs on
 the weak model too, sets `permissions.subagents` and `permissions.create` to `allow`, and keeps the weak effort `low`

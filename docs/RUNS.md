@@ -197,6 +197,9 @@ What is already fixed before a real run:
   final FAIL or a worker error reruns the failing part once on the main model. `--setup all` still runs only the first
   three; name `cluster-cascade` to measure the cascade.
 - Passed means the task's check command exited 0 in the task folder.
+- From the eval of 2026-11-29 on, the chat-path setups (`large`, `agent-subagents`, `orchestrator`) stop after the task's
+  `max_steps` rounds. Before, `large` stopped after 12 rounds whatever the task said; runs above with another `max_steps`
+  are not comparable.
 - Tokens and euro are the delta of `.penelope/usage.json` and `cost.rs` during the task. An unpriced model shows 0.0000
   and is not guessed.
 - Replay offers only read-only tools and refuses `write`, `edit`, `run`, jobs, screen, MCP and clusters by name.

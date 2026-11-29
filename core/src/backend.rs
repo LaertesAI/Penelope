@@ -645,6 +645,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let task_cwd = crate::eval::task_cwd();
         if !task_cwd.is_empty() {
             servers["penelope"]["env"] = json!({"PENELOPE_TASK_CWD": task_cwd});   // an eval task: the MCP server uses this folder
+            if crate::eval::in_eval_task() {
+                servers["penelope"]["env"]["PENELOPE_EVAL_TASK"] = json!("1");
+            }
         }
         if crate::autoroute::active(ctx) {
             for (k, v) in self.route.env(ctx) {
@@ -854,7 +857,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let mut history = std::mem::take(&mut self.history);
         // Both closures report to the interface, so the events go through one shared cell.
         let events = std::cell::RefCell::new(on);
-        let rounds = m["max_rounds"].as_u64().filter(|r| (1..=64).contains(r)).unwrap_or(12) as usize;          // a model profile may raise the cap
+        // An eval task sets `_max_rounds` from its own `max_steps`; otherwise a model profile may raise the cap.
+        let rounds = ctx.cfg["_max_rounds"].as_u64().filter(|r| (1..=64).contains(r))
+            .or_else(|| m["max_rounds"].as_u64().filter(|r| (1..=64).contains(r))).unwrap_or(12) as usize;
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
         let eur_base = self.eur_base.unwrap_or(0.0);
         let out = crate::llm::run_loop_full(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
