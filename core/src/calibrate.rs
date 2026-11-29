@@ -114,7 +114,15 @@ pub fn extra_variants(provider: &str, model: &str) -> Vec<Variant> {
     if provider == "claude-cli" {
         return Vec::new();
     }
-    vec![Variant { name: "stop-green".into(), stop: "green".into(), ..Variant::default_for(crate::providers::default_effort(provider, model)) }]
+    let effort = crate::providers::default_effort(provider, model);
+    let base = Variant::default_for(effort);
+    let mut out = vec![Variant { name: "stop-green".into(), stop: "green".into(), ..base.clone() }];
+    // Two deliberate two-factor combinations (research loop 3, H6 and H7): the tool index or the text format with low effort.
+    if effort == "high" && crate::providers::efforts(provider, model).contains(&"low") {
+        out.push(Variant { name: "index-effort-low".into(), tool_list: "index".into(), effort: "low".into(), ..base.clone() });
+        out.push(Variant { name: "text-effort-low".into(), tool_format: "text".into(), effort: "low".into(), ..base });
+    }
+    out
 }
 
 fn safe(text: &str) -> String {
@@ -1528,7 +1536,11 @@ mod tests {
         let base = variants("opencode", "deepseek-v4.1-flash");
         assert!(!base.iter().any(|v| v.name == "stop-green"), "a plain calibration leaves it out");
         let extra = extra_variants("opencode", "deepseek-v4.1-flash");
-        assert_eq!(extra.len(), 1);
+        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-effort-low", "text-effort-low"]);
+        let combo = &extra[1];
+        assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
+        let combo = &extra[2];
+        assert_eq!((combo.tool_format.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("text", "low", ""));
         let x = &extra[0];
         assert_eq!(x.name, "stop-green");
         let d = &base[0];
