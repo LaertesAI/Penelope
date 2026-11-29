@@ -654,6 +654,18 @@ pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, S
     Ok(format!("factory {} · permissions: {}", name, crate::permissions::line(&clean)))
 }
 
+/// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
+pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
+    let f = find(ctx, name)?;
+    if f.armed || !f.installed.is_empty() {
+        stop(ctx, name)?;
+    }
+    let all: Vec<Factory> = load(ctx)?.into_iter().filter(|x| x.name != name).collect();
+    save(ctx, &all)?;
+    let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    Ok(format!("factory {} removed", name))
+}
+
 /// The permissions of a factory's profile, or an empty object.
 pub fn permissions_of(ctx: &Ctx, f: &Factory) -> Value {
     crate::permissions::of_profile(ctx, &f.profile).unwrap_or_else(|| json!({}))

@@ -6,7 +6,7 @@ One field per group of tools, each `allow`, `ask` or `deny`. The groups are the 
 |---|---|
 | `web` | web_search, fetch, research, deep_research, http_request |
 | `subagents` | scout, scouts, agent, hand_off, cluster_start, cluster_spawn, cluster_respawn, cluster_ask, workflow_run |
-| `shell` | run, job_start |
+| `shell` | run, job_start, verify_fix, and every tool Penelope wrote (`tool_new`) |
 | `write` | write, edit, unzip, undo, git_commit, pr_create |
 | `computer` | computer, screen, cursor, clipboard |
 | `create` | tool_new, skill_new, plugin_new, mod_new, factory_new, app_new, cluster_profile, workflow_new |
@@ -19,7 +19,7 @@ One field per group of tools, each `allow`, `ask` or `deny`. The groups are the 
 "permissions": {"web": "allow", "subagents": "ask", "tools": {"fetch": "deny"}}
 ```
 
-A tool name under `tools` wins over its group. A tool in no group (read, find, plan) has no switch.
+A tool name under `tools` wins over its group within one layer; `/permissions` shows such overrides next to the group. Across layers the strictest level wins. A tool in no group (read, find, plan) has no switch.
 
 ## Layers
 
@@ -37,10 +37,12 @@ The layer only narrows. A tool on `allow` still passes its old gates: the yes fo
 
 - `No`: the call does not run, the model reads a refusal.
 - `Yes, this time`: this call only.
-- `Yes, for this session`: every call of the group until the process ends.
+- `Yes, for this session`: every call of the group in this chat. The grant is kept in `permission-grants.json` under the session id, so the MCP child of the next `claude` turn knows it; entries older than a week are dropped.
 - `Yes, always`: writes `allow` into `config.json`.
 
-Where nobody can answer (a factory timer, `penelope ask` without a dialog), `ask` refuses. A denied tool is missing from the tool list the model sees.
+Only the interactive main turn asks. A scout, a cluster part, a factory run or a detached workflow gets a refusal for `ask`. Before a scout, agent, hand-off, cluster or workflow starts, the main turn asks once whether helpers may use the web, when `web` is on ask. A denied tool is missing from the tool list the model sees.
+
+With the `claude` backend, plugin MCP servers and ScreenCodec are attached straight to the claude command only when `mcp` or `computer` is `allow`. On `ask` the model reaches them through `mcp_call` and `screen`, which ask. `mcp_servers` with `probe` counts as `mcp`. A model cannot set, widen or remove the `permissions` of a profile through `cluster_profile`.
 
 ## Commands
 
@@ -48,6 +50,7 @@ Where nobody can answer (a factory timer, `penelope ask` without a dialog), `ask
 penelope permissions                       show the groups
 penelope permissions web deny              set a group
 penelope permissions tools.fetch ask       set one tool
+penelope permissions tools.fetch unset     the tool follows its group again
 penelope permissions reset                 forget the yes answers of this session
 penelope permissions json                  the rows for a settings screen
 penelope factory permissions NAME web=allow write=deny

@@ -182,7 +182,15 @@ pub fn effective(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
 
 /// The settings of a mode from the environment of an MCP server process that a `claude` turn started.
 pub fn from_env(ctx: &Ctx) -> Ctx {
-    let Ok(name) = std::env::var("PENELOPE_MODE") else { return ctx.clone() };
+    let mut base = ctx.clone();
+    if let Ok(session) = std::env::var("PENELOPE_SESSION") {
+        if !session.trim().is_empty() { base.cfg["_session"] = json!(session); }
+    }
+    if let Some(turn) = std::env::var("PENELOPE_TURN").ok().and_then(|t| t.parse::<u64>().ok()) {
+        base.cfg["_turn"] = json!(turn);
+    }
+    let ctx = &base;
+    let Ok(name) = std::env::var("PENELOPE_MODE") else { return base.clone() };
     let depth = std::env::var("PENELOPE_HANDOFF_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(0);
     let mut out = from_name(ctx, &name, depth);
     if let Ok(key) = std::env::var("PENELOPE_CALLER") {
@@ -203,6 +211,13 @@ pub fn from_name(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
 pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
     // The permissions travel with or without a mode: the MCP child reads config.json, but not a profile's narrowing.
     let mut out: Vec<(&'static str, String)> = crate::permissions::env_value(ctx).map(|v| vec![("PENELOPE_PERMISSIONS", v)]).unwrap_or_default();
+    // The undo records and the session grants of the MCP child name the same session and turn as the caller.
+    if let Some(session) = ctx.cfg["_session"].as_str().filter(|s| !s.is_empty()) {
+        out.push(("PENELOPE_SESSION", session.to_string()));
+    }
+    if let Some(turn) = ctx.cfg["_turn"].as_u64() {
+        out.push(("PENELOPE_TURN", turn.to_string()));
+    }
     let Some(mode) = current(ctx) else { return out };
     out.push(("PENELOPE_MODE", mode));
     out.push(("PENELOPE_HANDOFF_DEPTH", depth(ctx).to_string()));

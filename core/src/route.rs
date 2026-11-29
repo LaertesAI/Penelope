@@ -270,6 +270,15 @@ mod tests {
     }
 
     #[test]
+    fn a_model_cannot_change_the_permissions_of_a_profile() {
+        let root = std::env::temp_dir().join(format!("penelope-route-profile-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = crate::config::load(&root);
+        let said = dispatch_as(&ctx, "lead", "cluster_profile", &json!({"name": "x", "fields": {"permissions": {}}})).unwrap_err();
+        assert!(said.contains("permissions of a profile change only"), "{}", said);
+    }
+
+    #[test]
     fn a_call_outside_the_role_never_reaches_the_tool() {
         let root = std::env::temp_dir().join(format!("penelope-route-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

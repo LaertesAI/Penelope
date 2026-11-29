@@ -3652,8 +3652,12 @@ pub fn run(ctx: Ctx, resume: Option<serde_json::Value>) -> Result<(), String> {
                 painter.end(&mut std::io::stdout());
                 let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
                 ratatui::restore();
+                let before = app.ctx.cfg.clone();
                 app.ctx.cfg = penelope_core::setup::wizard(&mut std::io::stdin().lock(), &mut std::io::stdout(), app.ctx.cfg.clone());
-                let _ = penelope_core::config::save_persistent(&app.ctx);
+                // Only the keys the wizard changed are written; a newer change on disk to any other key stays.
+                let changed: Vec<String> = app.ctx.cfg.as_object().map(|o| o.iter().filter(|(k, v)| before.get(k.as_str()) != Some(*v)).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+                let keys: Vec<&str> = changed.iter().map(String::as_str).collect();
+                let _ = penelope_core::config::save_keys(&app.ctx, &keys);
                 terminal = init_terminal();
                 let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
                 app.toast("settings saved".to_string());

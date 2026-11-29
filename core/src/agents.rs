@@ -375,6 +375,9 @@ fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &st
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    for (k, v) in crate::modes::env_for(ctx) {
+        env[k] = json!(v);
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\

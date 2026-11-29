@@ -70,8 +70,8 @@ pub const GROUPS: &[Group] = &[
             tools: &["web_search", "fetch", "research", "deep_research", "http_request"] },
     Group { key: "subagents", label: "Subagents", what: "scouts, agents, hand-offs to another mode, clusters",
             tools: &["scout", "scouts", "agent", "hand_off", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "workflow_run"] },
-    Group { key: "shell", label: "Shell commands", what: "run commands and background jobs",
-            tools: &["run", "job_start"] },
+    Group { key: "shell", label: "Shell commands", what: "run commands, background jobs, fix checks and the tools Penelope wrote",
+            tools: &["run", "job_start", "verify_fix"] },
     Group { key: "write", label: "File changes", what: "write, edit, unzip, undo, commit and pull requests",
             tools: &["write", "edit", "unzip", "undo", "git_commit", "pr_create"] },
     Group { key: "computer", label: "Computer use", what: "screen, pointer, clicks and the clipboard",
@@ -93,19 +93,62 @@ pub fn group_of(tool: &str) -> Option<&'static Group> {
 }
 
 static SESSION: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-/// One question at a time: parallel scouts that hit the same `ask` wait for the first answer instead of opening
-/// several dialogs.
+/// One question at a time: two calls of the main turn that hit the same `ask` wait for the first answer.
 static ASKING: Mutex<()> = Mutex::new(());
 
-fn session_has(key: &str) -> bool {
-    SESSION.lock().map(|s| s.as_ref().map(|set| set.contains(key)).unwrap_or(false)).unwrap_or(false)
+/// The chat session of this copy of the settings: `_session`, or `PENELOPE_SESSION` in an MCP child of a `claude`
+/// turn. Empty before the first turn has an id.
+fn session_id(ctx: &Ctx) -> String {
+    ctx.cfg["_session"].as_str().map(str::to_string).filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default()
 }
 
-/// Marks a group or tool as granted until the process ends.
+/// "Yes, for this session" outlives one process: a `claude` turn runs its tools in a new MCP child every turn, so the
+/// grant is kept in `permission-grants.json` under the session id as well as in memory.
+fn grants_path(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.root.join("permission-grants.json")
+}
+
+fn read_grants(ctx: &Ctx) -> Value {
+    std::fs::read_to_string(grants_path(ctx)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+}
+
+fn session_has(ctx: &Ctx, key: &str) -> bool {
+    if SESSION.lock().map(|s| s.as_ref().map(|set| set.contains(key)).unwrap_or(false)).unwrap_or(false) {
+        return true;
+    }
+    let id = session_id(ctx);
+    !id.is_empty() && read_grants(ctx)[&id]["keys"].as_array().map(|a| a.iter().any(|k| k.as_str() == Some(key))).unwrap_or(false)
+}
+
+/// Marks a group or tool as granted until the process ends (tests and the in-process path).
 pub fn grant_session(key: &str) {
     if let Ok(mut s) = SESSION.lock() {
         s.get_or_insert_with(HashSet::new).insert(key.to_string());
     }
+}
+
+/// Marks a grant for this chat session: in memory and, with a session id, in the grants file. Entries older than a
+/// week are dropped on each write.
+pub fn grant_session_in(ctx: &Ctx, key: &str) {
+    grant_session(key);
+    let id = session_id(ctx);
+    if id.is_empty() {
+        return;
+    }
+    let Ok(_lock) = crate::fslock::Lock::take(&ctx.root, "permission-grants.lock") else { return };
+    let mut all = read_grants(ctx);
+    let now = crate::ask::now_secs();
+    if let Some(map) = all.as_object_mut() {
+        map.retain(|_, v| now.saturating_sub(v["at"].as_u64().unwrap_or(0)) < 7 * 24 * 3600);
+    }
+    let mut keys: Vec<Value> = all[&id]["keys"].as_array().cloned().unwrap_or_default();
+    if !keys.iter().any(|k| k.as_str() == Some(key)) {
+        keys.push(json!(key));
+    }
+    all[&id] = json!({"keys": keys, "at": now});
+    let _ = crate::fslock::write_atomic(&grants_path(ctx), all.to_string().as_bytes());
 }
 
 /// Forgets every grant of this session (`/permissions reset`).
@@ -113,6 +156,12 @@ pub fn reset_session() {
     if let Ok(mut s) = SESSION.lock() {
         *s = None;
     }
+}
+
+/// `reset_session` plus the grants file of this folder.
+pub fn reset_all(ctx: &Ctx) {
+    reset_session();
+    let _ = std::fs::remove_file(grants_path(ctx));
 }
 
 /// The level of one layer: the tool name under `tools`, else its group, else none.
@@ -139,9 +188,30 @@ pub fn level(ctx: &Ctx, tool: &str) -> Level {
         .unwrap_or(Level::Allow)
 }
 
+/// The grouped tool whose switch also covers this call: a tool Penelope wrote runs a shell command, so it counts as
+/// `run`; `mcp_servers` with `probe` starts every MCP server, so it counts as `mcp_call`.
+fn covered_by(ctx: &Ctx, tool: &str, args: &Value) -> Option<&'static str> {
+    if tool == "mcp_servers" && args["probe"].as_bool() == Some(true) {
+        return Some("mcp_call");
+    }
+    if group_of(tool).is_none() && crate::spec::get(tool).is_none() && crate::forge::schema(ctx, tool).is_some() {
+        return Some("run");
+    }
+    None
+}
+
+/// The level of one call: its own field and the field of the grouped tool that covers it; the stricter counts.
+pub fn level_for(ctx: &Ctx, tool: &str, args: &Value) -> Level {
+    let own = level(ctx, tool);
+    match covered_by(ctx, tool, args) {
+        Some(other) => own.max(level(ctx, other)),
+        None => own,
+    }
+}
+
 /// True when the tool is switched off. The tool lists of the models leave it out, so a model does not try it.
 pub fn denied(ctx: &Ctx, tool: &str) -> bool {
-    level(ctx, tool) == Level::Deny
+    level_for(ctx, tool, &Value::Null) == Level::Deny
 }
 
 fn args_line(args: &Value) -> String {
@@ -173,7 +243,7 @@ pub fn question(tool: &str, args: &Value) -> crate::ask::Question {
         options: vec![
             crate::ask::Opt { label: NO.to_string(), description: "the call does not run; the model is told so".to_string() },
             crate::ask::Opt { label: ONCE.to_string(), description: "only this call".to_string() },
-            crate::ask::Opt { label: SESSION_YES.to_string(), description: format!("every {} call until Penelope ends", label.to_lowercase()) },
+            crate::ask::Opt { label: SESSION_YES.to_string(), description: format!("every {} call in this chat", label.to_lowercase()) },
             crate::ask::Opt { label: ALWAYS.to_string(), description: "writes allow into the settings".to_string() },
         ],
         multi_select: false,
@@ -186,46 +256,109 @@ fn grant_key(tool: &str) -> String {
     group_of(tool).map(|g| g.key.to_string()).unwrap_or_else(|| format!("tool:{}", tool))
 }
 
+/// The field "Yes, always" writes: the tool's own field when that one says ask in the settings, else its group.
+fn always_target(ctx: &Ctx, tool: &str) -> String {
+    if Level::from_value(&ctx.cfg["permissions"]["tools"][tool]) == Some(Level::Ask) || group_of(tool).is_none() {
+        format!("tools.{}", tool)
+    } else {
+        group_of(tool).map(|g| g.key.to_string()).unwrap_or_else(|| format!("tools.{}", tool))
+    }
+}
+
 /// Checks one call before it runs. `Ok` lets it pass to the gates it had before; `Err` is the text the model reads.
+/// Only the interactive main turn asks: a scout, a cluster part, a factory run or a detached workflow gets a refusal
+/// for `ask`, so no dialog from the background holds the main chat.
 pub fn gate(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), String> {
-    gate_with(ctx, tool, args, crate::ask::available(), &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
+    gate_with(ctx, tool, args, crate::ask::main_turn_here() && crate::ask::available(),
+              &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
 }
 
 pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> Result<(), String> {
-    let where_set = || group_of(tool).map(|g| format!("permissions.{}", g.key)).unwrap_or_else(|| format!("permissions.tools.{}", tool));
-    match level(ctx, tool) {
-        Level::Allow => Ok(()),
+    // The call is judged by the stricter of its own field and the field of the tool that covers it.
+    let judged = match covered_by(ctx, tool, args) {
+        Some(other) if level(ctx, other) > level(ctx, tool) => other,
+        _ => tool,
+    };
+    let where_set = || group_of(judged).map(|g| format!("permissions.{}", g.key)).unwrap_or_else(|| format!("permissions.tools.{}", judged));
+    match level(ctx, judged) {
+        Level::Allow => {
+            pre_ask_web(ctx, tool, can_ask, ask);
+            Ok(())
+        }
         Level::Deny => Err(format!("NOT called. {} is switched off ({} is deny). Do the task without it or tell the person; /permissions changes it.", tool, where_set())),
         Level::Ask => {
-            let key = grant_key(tool);
-            if session_has(&key) {
+            let key = grant_key(judged);
+            if session_has(ctx, &key) {
+                pre_ask_web(ctx, tool, can_ask, ask);
                 return Ok(());
             }
             if !can_ask {
-                return Err(format!("NOT called. {} needs a yes ({} is ask), and nobody can answer here. Report that the task needs it.", tool, where_set()));
+                return Err(format!("NOT called. {} needs a yes ({} is ask), and only the main chat can ask. Report that the task needs it.", tool, where_set()));
             }
             let _one = ASKING.lock();
-            if session_has(&key) {
+            if session_has(ctx, &key) {
                 return Ok(());
             }
-            match ask(&[question(tool, args)]) {
+            let said = match ask(&[question(judged, args)]) {
                 crate::ask::Reply::Answers(a) => match a.first().and_then(|a| a.labels.first()).map(String::as_str) {
                     Some(ONCE) => Ok(()),
                     Some(SESSION_YES) => {
-                        grant_session(&key);
+                        grant_session_in(ctx, &key);
                         Ok(())
                     }
                     Some(ALWAYS) => {
-                        grant_session(&key);
-                        let target = group_of(tool).map(|g| g.key.to_string()).unwrap_or_else(|| format!("tools.{}", tool));
+                        grant_session_in(ctx, &key);
                         // A failed write still lets this call run; the person said yes.
-                        let _ = set(ctx, &target, Level::Allow);
+                        let _ = set(ctx, &always_target(ctx, judged), Level::Allow);
                         Ok(())
                     }
                     _ => Err(format!("NOT called. The person said no to {}. Do not try it again in this turn.", tool)),
                 },
                 _ => Err(format!("NOT called. {} needs a yes and the dialog closed without one.", tool)),
+            };
+            drop(_one);
+            if said.is_ok() {
+                pre_ask_web(ctx, tool, can_ask, ask);
             }
+            said
+        }
+    }
+}
+
+pub const WEB_FOR_HELPER: &str = "Yes, for this chat";
+
+/// A scout or agent searches the web on its own, where nobody can answer. When `web` is on ask, the main turn asks
+/// once before the helper starts; a no lets the helper run without the web, its web calls are refused.
+fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) {
+    if !can_ask || !matches!(tool, "scout" | "scouts" | "agent" | "hand_off" | "cluster_start" | "cluster_spawn" | "workflow_run") {
+        return;
+    }
+    if level(ctx, "web_search") != Level::Ask || session_has(ctx, "web") {
+        return;
+    }
+    let _one = ASKING.lock();
+    if session_has(ctx, "web") {
+        return;
+    }
+    let q = crate::ask::Question {
+        question: format!("The helper started by {} may search the web and read pages on its own. Allow web search for helpers in this chat?", tool),
+        header: "Web search".to_string(),
+        options: vec![
+            crate::ask::Opt { label: NO.to_string(), description: "the helper runs without the web".to_string() },
+            crate::ask::Opt { label: WEB_FOR_HELPER.to_string(), description: "every web call in this chat".to_string() },
+            crate::ask::Opt { label: ALWAYS.to_string(), description: "writes web allow into the settings".to_string() },
+        ],
+        multi_select: false,
+        allow_text: false,
+    };
+    if let crate::ask::Reply::Answers(a) = ask(&[q]) {
+        match a.first().and_then(|a| a.labels.first()).map(String::as_str) {
+            Some(WEB_FOR_HELPER) => grant_session_in(ctx, "web"),
+            Some(ALWAYS) => {
+                grant_session_in(ctx, "web");
+                let _ = set(ctx, "web", Level::Allow);
+            }
+            _ => {}
         }
     }
 }
@@ -263,6 +396,25 @@ pub fn set(ctx: &Ctx, target: &str, level: Level) -> Result<String, String> {
     copy.cfg["permissions"] = cfg["permissions"].clone();
     crate::config::save_paths(&copy, &[&["permissions"]])?;
     Ok(format!("{} is {} now.", target, level.word()))
+}
+
+/// Removes one field, so the tool follows its group again or the group is back to allow.
+pub fn unset(ctx: &Ctx, target: &str) -> Result<String, String> {
+    let target = target.trim();
+    let mut cfg = raw_config(ctx);
+    let gone = match target.strip_prefix("tools.") {
+        Some(tool) => cfg["permissions"]["tools"].as_object_mut().and_then(|m| m.remove(tool)).is_some(),
+        None if group(target).is_some() => cfg["permissions"].as_object_mut().and_then(|m| m.remove(target)).is_some(),
+        None if crate::spec::get(target).is_some() => return unset(ctx, &format!("tools.{}", target)),
+        None => return Err(format!("unknown permission {}", target)),
+    };
+    if !gone {
+        return Ok(format!("{} was not set.", target));
+    }
+    let mut copy = ctx.clone();
+    copy.cfg["permissions"] = cfg["permissions"].clone();
+    crate::config::save_paths(&copy, &[&["permissions"]])?;
+    Ok(format!("{} is unset; it follows {} now.", target, if target.starts_with("tools.") { "its group" } else { "allow" }))
 }
 
 /// Applies a whole patch from a settings screen: `{"web": "ask", "tools": {"fetch": "deny"}}`. Nothing is written when
@@ -339,7 +491,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
         let own = Level::from_value(&ctx.cfg["permissions"][g.key]).unwrap_or(Level::Allow);
         let effective = g.tools.iter().map(|t| level(ctx, t)).max().unwrap_or(own);
         json!({"key": g.key, "label": g.label, "what": g.what, "tools": g.tools, "level": own.word(),
-               "effective": effective.word(), "session": session_has(g.key)})
+               "effective": effective.word(), "session": session_has(ctx, g.key)})
     }).collect();
     let tools: Map<String, Value> = ctx.cfg["permissions"]["tools"].as_object().cloned().unwrap_or_default();
     json!({"groups": groups, "tools": tools, "levels": ["allow", "ask", "deny"],
@@ -351,8 +503,10 @@ pub fn report(ctx: &Ctx) -> String {
     let mut out = String::from("Permissions · allow runs, ask asks you first, deny switches the tools off\n\n");
     for g in GROUPS {
         let own = Level::from_value(&ctx.cfg["permissions"][g.key]).unwrap_or(Level::Allow);
-        let session = if own == Level::Ask && session_has(g.key) { " (yes for this session)" } else { "" };
-        out.push_str(&format!("{:<10} {:<6}{} {}\n", g.key, own.word(), session, g.what));
+        let session = if own == Level::Ask && session_has(ctx, g.key) { " (yes for this session)" } else { "" };
+        let overrides: Vec<String> = g.tools.iter().filter_map(|t| ctx.cfg["permissions"]["tools"][*t].as_str().map(|l| format!("{} {}", t, l))).collect();
+        let note = if overrides.is_empty() { String::new() } else { format!(" · overridden: {}", overrides.join(", ")) };
+        out.push_str(&format!("{:<10} {:<6}{} {}{}\n", g.key, own.word(), session, g.what, note));
     }
     if let Some(tools) = ctx.cfg["permissions"]["tools"].as_object().filter(|t| !t.is_empty()) {
         out.push_str("\nSingle tools\n");
@@ -363,7 +517,7 @@ pub fn report(ctx: &Ctx) -> String {
     if ctx.cfg["_scope_permissions"].is_object() || !env_layer().is_null() {
         out.push_str("\nA profile or the parent process narrows these for this run.\n");
     }
-    out.push_str("\n/permissions GROUP allow|ask|deny · /permissions tools.NAME allow|ask|deny · /permissions reset forgets the yes of this session\n");
+    out.push_str("\n/permissions GROUP allow|ask|deny · /permissions tools.NAME allow|ask|deny · /permissions tools.NAME unset · /permissions reset forgets the yes of this session\n");
     out
 }
 
@@ -373,12 +527,13 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         [] => Ok(report(ctx)),
         [one] if one == "list" || one == "show" => Ok(report(ctx)),
         [one] if one == "reset" => {
-            reset_session();
+            reset_all(ctx);
             Ok("The yes answers of this session are forgotten. The settings are unchanged.".to_string())
         }
         [one] if one == "json" => Ok(serde_json::to_string_pretty(&rows_json(ctx)).unwrap_or_default()),
+        [target, word] if word == "unset" || word == "clear" => unset(ctx, target),
         [target, word] => {
-            let l = Level::parse(word).ok_or_else(|| format!("{} is no level. Use allow, ask or deny.", word))?;
+            let l = Level::parse(word).ok_or_else(|| format!("{} is no level. Use allow, ask, deny or unset.", word))?;
             set(ctx, target, l)
         }
         _ => Err("usage: permissions [GROUP allow|ask|deny | tools.NAME allow|ask|deny | reset | json]".to_string()),
@@ -420,33 +575,39 @@ pub fn of_profile(ctx: &Ctx, profile: &str) -> Option<Value> {
     v.get("permissions").filter(|p| p.is_object()).cloned()
 }
 
-/// The value a child process gets as `PENELOPE_PERMISSIONS`: the strictest level per group and per named tool.
+/// The value a child process gets as `PENELOPE_PERMISSIONS`: the level of every grouped tool that is not allow,
+/// as a group key when all tools of the group share it, else per tool. Tools named under `tools` of a layer go in too.
 pub fn env_value(ctx: &Ctx) -> Option<String> {
     let mut out = json!({});
-    let mut any = false;
+    let mut tools = serde_json::Map::new();
     for g in GROUPS {
-        let l = g.tools.iter().map(|t| level(ctx, t)).min().unwrap_or(Level::Allow);
-        if l != Level::Allow {
-            out[g.key] = json!(l.word());
-            any = true;
+        let levels: Vec<Level> = g.tools.iter().map(|t| level(ctx, t)).collect();
+        if levels.iter().all(|l| *l == levels[0]) {
+            if levels[0] != Level::Allow {
+                out[g.key] = json!(levels[0].word());
+            }
+        } else {
+            for (t, l) in g.tools.iter().zip(levels) {
+                if l != Level::Allow {
+                    tools.insert(t.to_string(), json!(l.word()));
+                }
+            }
         }
     }
-    let mut tools = json!({});
     for layer in [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"]] {
         if let Some(map) = layer["tools"].as_object() {
             for name in map.keys() {
                 let l = level(ctx, name);
                 if l != Level::Allow {
-                    tools[name.as_str()] = json!(l.word());
-                    any = true;
+                    tools.insert(name.clone(), json!(l.word()));
                 }
             }
         }
     }
-    if tools.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-        out["tools"] = tools;
+    if !tools.is_empty() {
+        out["tools"] = Value::Object(tools);
     }
-    any.then(|| out.to_string())
+    out.as_object().filter(|o| !o.is_empty()).map(|_| out.to_string())
 }
 
 #[cfg(test)]
@@ -459,7 +620,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), json!({"permissions": perms}).to_string()).unwrap();
-        crate::config::load(&dir)
+        // Each test has its own chat session, so the grants file of one test never answers for another.
+        let mut c = crate::config::load(&dir);
+        c.cfg["_session"] = json!(name);
+        c
     }
 
     fn answer(label: &'static str) -> impl Fn(&[crate::ask::Question]) -> Reply {
@@ -497,10 +661,11 @@ mod tests {
     fn ask_refuses_without_a_dialog_and_follows_the_answer_with_one() {
         let c = ctx("ask", json!({"memory": "ask"}));
         reset_session();
-        assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(ONCE)).unwrap_err().contains("nobody can answer"));
+        assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(ONCE)).unwrap_err().contains("only the main chat can ask"));
         assert!(gate_with(&c, "memory_note", &json!({}), true, &answer(NO)).unwrap_err().contains("said no"));
         assert!(gate_with(&c, "memory_note", &json!({}), true, &|_| Reply::Closed).is_err());
         assert!(gate_with(&c, "memory_note", &json!({}), true, &answer(ONCE)).is_ok());
+        reset_all(&c);
         assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(NO)).is_err(), "once is not kept");
     }
 
@@ -526,6 +691,56 @@ mod tests {
         assert_eq!(c.cfg["permissions"]["subagents"], json!("ask"));
         assert_eq!(c.cfg["permissions"]["tools"]["web_search"], json!("deny"));
         assert_eq!(rows_json(&c)["groups"][1]["level"], json!("ask"));
+    }
+
+    #[test]
+    fn a_session_yes_is_kept_in_the_grants_file_for_the_next_process() {
+        let mut c = ctx("grants", json!({"memory": "ask"}));
+        c.cfg["_session"] = json!("sess-1");
+        reset_session();
+        assert!(gate_with(&c, "memory_note", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        reset_session();                       // a new MCP child starts with an empty memory
+        assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(NO)).is_ok(), "the file keeps the grant");
+        let mut other = c.clone();
+        other.cfg["_session"] = json!("sess-2");
+        assert!(gate_with(&other, "memory_note", &json!({}), false, &answer(NO)).is_err(), "another chat has no grant");
+        reset_all(&c);
+        assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn forged_tools_and_a_probe_are_covered_by_shell_and_mcp() {
+        let c = ctx("covered", json!({"shell": "deny", "mcp": "deny"}));
+        assert!(gate_with(&c, "verify_fix", &json!({}), true, &answer(ONCE)).unwrap_err().contains("permissions.shell"));
+        assert!(gate_with(&c, "mcp_servers", &json!({"probe": true}), true, &answer(ONCE)).unwrap_err().contains("permissions.mcp"));
+        assert!(gate_with(&c, "mcp_servers", &json!({}), true, &answer(ONCE)).is_ok(), "a plain listing starts nothing");
+        crate::forge::create(&c, "count_lines", "Count the lines of a file.", "wc -l {path}", &json!({"type": "object", "properties": {"path": {"type": "string"}}})).ok();
+        if crate::forge::schema(&c, "count_lines").is_some() {
+            assert!(denied(&c, "count_lines"));
+            assert!(gate_with(&c, "count_lines", &json!({"path": "x"}), true, &answer(ONCE)).is_err());
+        }
+    }
+
+    #[test]
+    fn always_writes_the_field_that_asked_and_unset_removes_an_override() {
+        let c = ctx("always-tool", json!({"tools": {"fetch": "ask"}}));
+        reset_session();
+        assert!(gate_with(&c, "fetch", &json!({}), true, &answer(ALWAYS)).is_ok());
+        let again = crate::config::load(&c.root);
+        assert_eq!(again.cfg["permissions"]["tools"]["fetch"], json!("allow"));
+        assert!(again.cfg["permissions"]["web"].is_null(), "the group stays untouched");
+        assert!(unset(&again, "tools.fetch").unwrap().contains("follows its group"));
+        assert!(crate::config::load(&c.root).cfg["permissions"]["tools"]["fetch"].is_null());
+        reset_session();
+    }
+
+    #[test]
+    fn a_mixed_group_goes_to_the_child_per_tool() {
+        let c = ctx("mixed", json!({}));
+        let s = scoped(&c, Some(&json!({"web": "deny", "tools": {"fetch": "allow"}})));
+        let v: Value = serde_json::from_str(&env_value(&s).unwrap()).unwrap();
+        assert_eq!(v["tools"]["web_search"], json!("deny"), "{}", v);
+        assert!(v["tools"].get("fetch").is_none() || v["tools"]["fetch"] != json!("allow"));
     }
 
     #[test]

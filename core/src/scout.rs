@@ -39,6 +39,10 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    // The permissions, mode and session of the caller travel to the MCP child, so a factory's narrowing holds there.
+    for (k, v) in crate::modes::env_for(ctx) {
+        env[k] = json!(v);
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = TOOLS.iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = SYSTEM.to_string();

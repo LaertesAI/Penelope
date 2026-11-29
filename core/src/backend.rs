@@ -317,7 +317,10 @@ const REQUEST_START: &str = "[The person's request]";
 /// plugin server, and one without `screen` gets no ScreenCodec tool. A plugin server none of whose tools is allowed is
 /// not started, and ScreenCodec starts only for a request that needs the screen (see `screen_wanted`).
 fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, wants_screen: bool) {
-    if crate::modes::allows(ctx, "mcp_call") {
+    // A server attached straight to the claude command bypasses route::dispatch, so it goes in only on allow; on ask
+    // the model reaches the same tools through mcp_call, which asks.
+    let open = |tool: &str| crate::modes::allows(ctx, tool) && crate::permissions::level(ctx, tool) == crate::permissions::Level::Allow;
+    if open("mcp_call") {
         allowed.extend(crate::plugins::allowed(ctx));        // a call works for plugins with "allow": true only
         // The claude command reads each server's tool descriptions itself, so only servers whose list passed the tool
         // scan go in: no blocked, held, unvetted or unreadable server (toolscan::claude_servers).
@@ -328,7 +331,7 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         }
     }
     let sc_cmd = ctx.cfg["screencodec"]["command"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).or_else(|| which("screencodec-mcp"));
-    if let Some(sc) = sc_cmd.filter(|_| wants_screen && crate::modes::allows(ctx, "screen")) {
+    if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen")) {
         servers["screencodec"] = json!({"command": sc.to_string_lossy(), "args": [], "env": {
             "SDL_MCP_ALLOW_HOSTS": ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
             "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or("")}});
@@ -662,6 +665,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let Some(name) = t["name"].as_str().filter(|n| crate::modes::allows(ctx, n)) { allowed.push(format!("mcp__penelope__{}", name)); }
         }
         for (k, v) in crate::modes::env_for(ctx) {
+            // One long-lived claude process serves every turn of a stream session; a changing session or turn number in
+            // its MCP config would start a new process each turn, so the stream leaves them out.
+            if stream && matches!(k, "PENELOPE_SESSION" | "PENELOPE_TURN") { continue; }
             servers["penelope"]["env"][k] = json!(v);        // the MCP server applies the same work mode
         }
         extra_servers(ctx, &mut servers, &mut allowed, self.screen_used || screen_wanted(&ctx.cfg, user));

@@ -184,6 +184,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_kill" => Ok(crate::clusters::kill(ctx, &s("id"))),
         "cluster_dump" => Ok(crate::clusters::dump(ctx, &s("id"))),
         "cluster_respawn" => Ok(crate::clusters::respawn(ctx, &s("id"), &s("extra"))),
+        // The permissions of a profile narrow an unattended run; a model may neither set, widen nor remove them here.
+        "cluster_profile" if a["fields"].get("permissions").is_some() =>
+            Err("NOT changed. The permissions of a profile change only through penelope factory permissions or the settings screen, by the person.".to_string()),
         "cluster_profile" => crate::clusters::profile_upsert(ctx, &s("name"), &a["fields"]),
         "computer" => Ok(tools::computer(ctx, &s("task"), n("max_steps"))),
         "screen" => crate::screen::tool(ctx, a).map(|text| tools::guard(ctx, &text)),

@@ -852,7 +852,10 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
     };
     if let Some(p) = f.permissions.as_ref() {
         if let Err(e) = crate::factories::set_permissions(ctx, &req.name, p) {
-            return Ok(format!("{}\nThe permissions were not stored: {}. Set them with penelope factory permissions {} GROUP=LEVEL.", said, e, req.name));
+            // A factory without the narrowing the person saw must not stay: it would run with the full settings.
+            let _ = crate::factories::remove(ctx, &req.name);
+            if let Some(path) = written { let _ = fs::remove_file(path); }
+            return Err(format!("NOT created. The permissions could not be stored: {}", e));
         }
     }
     // The yes above made the factory. Its timer runs a model while Penelope is closed, so it has its own question.

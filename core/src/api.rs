@@ -268,11 +268,11 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
             cfg["prices"][name.as_str()] = price.clone();
         }
     }
-    std::fs::write(
-        ctx.root.join("config.json"),
-        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("cannot write config.json: {}", e))?;
+    // Only the keys this screen may change are written, under the lock; every other key on disk stays as it is.
+    let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
+    crate::config::save_keys(&copy, &["sandbox", "run_policy", "edit_policy", "eurykleia", "delegate", "route", "test_command",
+                                      "monthly_budget_eur", "session_budget_eur", "eur_per_usd", "prices", "mode", "auto_learn",
+                                      "privacy", "agent_verify"])?;
     ctx.cfg = cfg;
     Ok(())
 }
@@ -464,11 +464,9 @@ pub fn panel_json(ctx: &Ctx) -> Value {
 pub fn panel_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     let mut cfg = ctx.cfg.clone();
     crate::panel::apply_patch(&mut cfg, patch)?;
-    std::fs::write(
-        ctx.root.join("config.json"),
-        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("cannot write config.json: {}", e))?;
+    // Only the panel key is written, under the lock; a newer permission or provider change on disk stays.
+    let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
+    crate::config::save_paths(&copy, &[&["panel"]])?;
     ctx.cfg = cfg;
     Ok(())
 }
