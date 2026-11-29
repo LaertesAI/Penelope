@@ -665,7 +665,7 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
 }
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
-const DEFAULT_RUN_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 
 /// What a watched command left behind. `stopped` holds the reason when the harness killed it.
 pub struct Ran {
@@ -714,7 +714,7 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         let why = if cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
             Some("the turn was stopped.".to_string())
         } else if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
-            Some(format!("the command ran longer than {} seconds (run_timeout_secs in .penelope/config.json, 0 turns the limit off).", timeout_secs))
+            Some(format!("the command ran longer than {} seconds. To allow more, set \"run_timeout_secs\" in .penelope/config.json to a higher number of seconds (0 turns the limit off).", timeout_secs))
         } else {
             None
         };
@@ -1776,12 +1776,19 @@ mod tests {
         let started = std::time::Instant::now();
         let said = run(&ctx, &command, "", &dir.to_string_lossy());
         assert!(started.elapsed().as_secs() < 10, "the command was not stopped: {:?}", started.elapsed());
-        assert!(said.starts_with("STOPPED:") && said.contains("longer than 1 seconds") && said.contains("before"), "{}", said);
+        assert!(said.starts_with("STOPPED:") && said.contains("longer than 1 seconds") && said.contains("run_timeout_secs") && said.contains("before"), "{}", said);
         std::thread::sleep(std::time::Duration::from_secs(4));
         assert!(!marker.exists(), "the child of the shell survived the kill");
         ctx.cfg["run_timeout_secs"] = serde_json::json!(0);
         assert!(run(&ctx, "echo fine", "", &dir.to_string_lossy()).starts_with("exit code 0"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_run_timeout_defaults_to_thirty_minutes() {
+        assert_eq!(DEFAULT_RUN_TIMEOUT_SECS, 1800);
+        let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-rt-default-{}", std::process::id())).join(".penelope"));
+        assert!(ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS) == 1800);
     }
 
     #[cfg(unix)]
