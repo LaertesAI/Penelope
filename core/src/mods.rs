@@ -545,12 +545,14 @@ static COMPONENTS: &[Component] = &[
     comp("hints", "cli", "the key hints at the right end of the line under the input"),
     comp("composer", "both", "the input box; it cannot be hidden, a label replaces its placeholder in the terminal"),
     comp("composer.meta", "cli", "the line inside the input box with the model names; a label replaces the word Penelope"),
-    comp("transcript.tool", "cli", "the tool cards in the chat"),
+    comp("transcript.tool", "both", "the tool cards in the chat"),
     comp("transcript.note", "cli", "the status notes of the harness in the chat"),
     comp("transcript.loom", "cli", "the weaving block that shows while the model works"),
     comp("atmosphere", "desktop", "the moving background orbs"),
     comp("header", "desktop", "the top bar"),
     comp("header.brand", "desktop", "the name Penelope Desktop in the top bar"),
+    comp("header.sessions", "desktop", "the button that opens the sessions pane"),
+    comp("header.env", "desktop", "the button that opens the side panel"),
     comp("header.model", "desktop", "the model chip in the top bar"),
     comp("header.cost", "desktop", "the run cost in the top bar"),
     comp("header.ask", "desktop", "the Ask button in the top bar"),
@@ -563,18 +565,29 @@ static COMPONENTS: &[Component] = &[
     comp("rail.workflows", "desktop", "the Workflows entry of the rail"),
     comp("rail.memory", "desktop", "the Memory entry of the rail"),
     comp("rail.settings", "desktop", "the Settings entry of the rail"),
-    comp("rail.status", "desktop", "the project, core version and ping lines at the foot of the rail"),
+    comp("rail.status", "desktop", "the project line at the foot of the rail"),
+    comp("rail.account", "desktop", "the Account button at the foot of the rail"),
+    comp("sessions", "desktop", "the sessions pane next to the rail"),
     comp("chat.head", "desktop", "the title row of the chat with New chat and Sessions"),
+    comp("chat.modes", "desktop", "the four modes Chat, Work, Agents, Code"),
     comp("chat.stream", "desktop", "the message list"),
     comp("chat.empty", "desktop", "the empty state of a new chat"),
+    comp("chat.asklog", "desktop", "the log of answered questions"),
+    comp("composer.model", "desktop", "the model chip under the input"),
     comp("composer.effort", "desktop", "the effort buttons under the input"),
     comp("composer.route", "desktop", "the route chip under the input"),
-    comp("composer.hint", "desktop", "the Enter and Shift+Enter hint under the input"),
-    comp("side", "desktop", "the whole Run column on the right"),
-    comp("side.run", "desktop", "the Run block: model, route, turns, tokens, total"),
-    comp("side.clusters", "desktop", "the Clusters block of the Run column"),
-    comp("side.limits", "desktop", "the Limits block: month, budget, escalation"),
-    comp("side.questions", "desktop", "the Questions block of the Run column"),
+    comp("composer.hint", "desktop", "the Enter and command hint under the input"),
+    comp("side", "desktop", "the whole side panel on the right"),
+    comp("side.subagents", "desktop", "running scouts, agents and hand-offs"),
+    comp("side.clusters", "desktop", "active and all clusters"),
+    comp("side.sessions", "desktop", "the last five sessions"),
+    comp("side.context", "desktop", "context against the limit of the main model"),
+    comp("side.tokens", "desktop", "tokens and cost of the session and the last turn"),
+    comp("side.plan", "desktop", "month and session budget"),
+    comp("side.memory", "desktop", "memories"),
+    comp("side.routed", "desktop", "escalation of the saving mode"),
+    comp("side.plugins", "desktop", "background tasks and servers"),
+    comp("side.questions", "desktop", "answered questions"),
 ];
 
 /// Components that stay on screen because the person needs them to leave a mod.
@@ -1134,7 +1147,7 @@ mod tests {
         for (field, ui) in [("hide", json!({"hide": ["tabz"]})), ("labels", json!({"labels": {"nope": "x"}})),
                             ("order.sidebar", json!({"order": {"sidebar": ["nope"]}}))] {
             let error = ui_mod(&ctx, field, ui).unwrap_err();
-            assert!(error.contains(field) && error.contains("home.logo") && error.contains("side.run") && error.contains("panel.tokens"), "{}", error);
+            assert!(error.contains(field) && error.contains("home.logo") && error.contains("side.tokens") && error.contains("panel.tokens"), "{}", error);
         }
         let error = ui_mod(&ctx, "desktop-only", json!({"order": {"sidebar": ["header"]}})).unwrap_err();
         assert!(error.contains("not a section of the side panel") && error.contains("panel.subagents"), "{}", error);

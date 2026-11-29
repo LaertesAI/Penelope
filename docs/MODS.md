@@ -78,36 +78,49 @@ The file must be a relative `.css` path inside the mod folder (no `..`, no absol
 | `hints` | cli | the key hints at the right end of the line under the input |
 | `composer` | both | the input box (cannot be hidden) |
 | `composer.meta` | cli | the line inside the input box with the model names |
-| `transcript.tool` | cli | the tool cards in the chat |
+| `transcript.tool` | both | the tool cards in the chat |
 | `transcript.note` | cli | the status notes of the harness in the chat |
 | `transcript.loom` | cli | the weaving block that shows while the model works |
 | `atmosphere` | desktop | the moving background orbs |
 | `header` | desktop | the top bar |
-| `header.brand` | desktop | the name Penelope Desktop |
-| `header.model` | desktop | the model chip |
-| `header.cost` | desktop | the run cost |
-| `header.ask` | desktop | the Ask button |
-| `header.settings` | desktop | the Settings button |
+| `header.brand` | desktop | the name Penelope Desktop in the top bar |
+| `header.sessions` | desktop | the button that opens the sessions pane |
+| `header.env` | desktop | the button that opens the side panel |
+| `header.model` | desktop | the model chip in the top bar |
+| `header.cost` | desktop | the run cost in the top bar |
+| `header.ask` | desktop | the Ask button in the top bar |
+| `header.settings` | desktop | the Settings button in the top bar |
 | `rail` | desktop | the navigation column on the left |
-| `rail.chat` | desktop | the Chat entry |
-| `rail.cluster` | desktop | the Cluster entry |
-| `rail.files` | desktop | the Files entry |
-| `rail.eval` | desktop | the Eval entry |
-| `rail.workflows` | desktop | the Workflows entry |
-| `rail.memory` | desktop | the Memory entry |
-| `rail.settings` | desktop | the Settings entry |
-| `rail.status` | desktop | the project, core version and ping lines at the foot of the rail |
+| `rail.chat` | desktop | the Chat entry of the rail |
+| `rail.cluster` | desktop | the Cluster entry of the rail |
+| `rail.files` | desktop | the Files entry of the rail |
+| `rail.eval` | desktop | the Eval entry of the rail |
+| `rail.workflows` | desktop | the Workflows entry of the rail |
+| `rail.memory` | desktop | the Memory entry of the rail |
+| `rail.settings` | desktop | the Settings entry of the rail |
+| `rail.status` | desktop | the project line at the foot of the rail |
+| `rail.account` | desktop | the Account button at the foot of the rail |
+| `sessions` | desktop | the sessions pane next to the rail |
 | `chat.head` | desktop | the title row of the chat with New chat and Sessions |
+| `chat.modes` | desktop | the four modes Chat, Work, Agents, Code |
 | `chat.stream` | desktop | the message list |
 | `chat.empty` | desktop | the empty state of a new chat |
+| `chat.asklog` | desktop | the log of answered questions |
+| `composer.model` | desktop | the model chip under the input |
 | `composer.effort` | desktop | the effort buttons under the input |
 | `composer.route` | desktop | the route chip under the input |
-| `composer.hint` | desktop | the Enter and Shift+Enter hint under the input |
-| `side` | desktop | the whole Run column on the right |
-| `side.run` | desktop | the Run block: model, route, turns, tokens, total |
-| `side.clusters` | desktop | the Clusters block |
-| `side.limits` | desktop | the Limits block: month, budget, escalation |
-| `side.questions` | desktop | the Questions block |
+| `composer.hint` | desktop | the Enter and command hint under the input |
+| `side` | desktop | the whole side panel on the right |
+| `side.subagents` | desktop | running scouts, agents and hand-offs |
+| `side.clusters` | desktop | active and all clusters |
+| `side.sessions` | desktop | the last five sessions |
+| `side.context` | desktop | context against the limit of the main model |
+| `side.tokens` | desktop | tokens and cost of the session and the last turn |
+| `side.plan` | desktop | month and session budget |
+| `side.memory` | desktop | memories |
+| `side.routed` | desktop | escalation of the saving mode |
+| `side.plugins` | desktop | background tasks and servers |
+| `side.questions` | desktop | answered questions |
 
 The desktop ids come from `ui/index.html` of Penelope Desktop. A test compares this table with the registry in `core/src/mods.rs` (`ui_components()`).
 

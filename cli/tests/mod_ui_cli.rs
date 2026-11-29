@@ -20,7 +20,7 @@ fn components_lists_both_surfaces_and_help_names_the_commands() {
     let dir = temp("components");
     let (ok, out, err) = run_in(&dir, &["mod", "components"]);
     assert!(ok, "{} {}", out, err);
-    for id in ["tabs", "home.logo", "panel.subagents", "panel.tokens", "composer", "rail.chat", "side.run"] {
+    for id in ["tabs", "home.logo", "panel.subagents", "panel.tokens", "composer", "rail.chat", "side.tokens"] {
         assert!(out.contains(id), "{} is missing: {}", id, out);
     }
     assert!(out.contains("cli") && out.contains("desktop") && out.contains("both"), "{}", out);
