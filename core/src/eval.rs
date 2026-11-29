@@ -571,9 +571,11 @@ fn delegation_config(cfg: &mut Value, fallback: &Value, setup: &str) {
         if !cfg["roles"].is_object() {
             cfg["roles"] = json!({});
         }
-        for role in ["worker", "judge", "router"] {
+        for role in ["worker", "judge"] {
             cfg["roles"][role] = main.clone();
         }
+        // Like large-subagents: no router call per subagent run.
+        cfg["roles"]["router"] = json!(null);
         cfg["scout"] = main;
     }
     if setup == "orchestrator" {
@@ -1678,8 +1680,9 @@ mod tests {
         let result = run_setup(&ctx, file.to_str().unwrap(), "agent-subagents", &parsed).unwrap();
         let t = &result.tasks[0];
         assert_eq!((t.passed, t.subagents, t.clusters, t.parts), (true, Some(1), Some(0), Some(0)), "{:?}", t);
-        // Every call is in the usage delta, the subagent steps included: 100 + 10 + 10 + 20 + 30 + 40 in, 10 + 1 + 1 + 2 + 3 + 4 out.
-        assert_eq!((t.tokens_in, t.tokens_out), (210, 21), "{:?}", t);
+        // Every call is in the usage delta, the subagent steps included; without a router call: 100 + 10 + 10 + 20 + 30 in,
+        // 10 + 1 + 1 + 2 + 3 out.
+        assert_eq!((t.tokens_in, t.tokens_out), (170, 17), "{:?}", t);
         assert!(t.eur > 0.0);
         assert_eq!(result.model, "main-model");
         let shown = seen_text(&seen);
@@ -1758,9 +1761,10 @@ mod tests {
         ctx.cfg["main"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "main-model"});
         ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "weak-model"});
         let run = eval_context(&ctx, "agent-subagents");
-        for role in ["worker", "judge", "router"] {
+        for role in ["worker", "judge"] {
             assert_eq!(crate::route::model_for(&run, role).unwrap()["model"], "main-model", "{}", role);
         }
+        assert!(run.cfg["roles"]["router"].is_null());
         assert_eq!(crate::scout::model(&run)["model"], "main-model");
         // The Haiku arm and the plain arm keep the weak role models.
         for setup in ["orchestrator", "large"] {

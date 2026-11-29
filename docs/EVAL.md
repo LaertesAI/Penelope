@@ -81,7 +81,7 @@ outside. The eval is a measurement, not a sandbox; use a disposable machine acco
 | `large-subagents` | `agents::run` with one worker and one judge | `main` for lead, worker and judge |
 | `cluster` | `clusters::orchestrate` with the profile `eval-small` (one worker, one validator) | `weak` |
 | `cluster-cascade` | the same cluster as profile `eval-small-cascade`: validator on, `escalate_model: "main"` | `weak`, then `main` for a part that failed |
-| `agent-subagents` | the normal chat path; the model may call `agent`, `scout` and `scouts` and decides itself | `main`; the roles `worker`, `judge` and `router` and the scout model are pinned to `main`, so its subagents run on the same model |
+| `agent-subagents` | the normal chat path; the model may call `agent`, `scout` and `scouts` and decides itself | `main`; the roles `worker` and `judge` and the scout model are pinned to `main`, so its subagents run on the same model; `router` is off as in `large-subagents` |
 | `orchestrator` | the normal chat path on the weak model, with the cluster tools; it decides how many clusters it starts and whether a validator part is needed | `weak` for the session and for every part, `main` included |
 
 `--setup all` runs the first three in that order; the other three are named by hand. The task text of every setup
@@ -104,7 +104,7 @@ part, because each of their model calls goes through `cost::record`; the counts 
 
 `agent-subagents` sets `delegate` to `offer`, so the lead keeps every tool and gets the scout. The `agent` tool is
 visible to the lead in every `delegate` mode, so `delegate` does not gate it; what gates it is the permission group
-`subagents`, which the eval sets to `allow`. It also sets `roles.worker`, `roles.judge`, `roles.router` and `scout` to the
+`subagents`, which the eval sets to `allow`. It also sets `roles.worker`, `roles.judge` and `scout` to the
 `main` model, as `large-subagents` does for worker and judge. The main model decides alone whether to call `agent`.
 
 These keys are written to the run context and to `.penelope/config.json` for the length of each setup, because the
