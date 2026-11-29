@@ -68,7 +68,7 @@ pub fn settings(ctx: &Ctx) -> Settings {
     let b = &ctx.cfg["board"];
     let ttl = b["ttl_hours"].as_i64().or_else(|| b["ttl_hours"].as_f64().map(|f| f as i64)).unwrap_or(DEFAULT_TTL_HOURS);
     Settings {
-        enabled: b["enabled"].as_bool().unwrap_or(true),
+        enabled: b["enabled"].as_bool().unwrap_or(false),
         ttl_hours: clamp_ttl(ttl),
         max_entries: b["max_entries"].as_u64().unwrap_or(DEFAULT_MAX_ENTRIES).clamp(1, 5000) as usize,
         prompt_lines: b["prompt_lines"].as_u64().unwrap_or(DEFAULT_PROMPT_LINES).min(50) as usize,
@@ -973,6 +973,8 @@ mod tests {
         let mut c = crate::config::load(&root);
         // The shared memory of the test lives in its own folder, never in the home of the person who runs the tests.
         c.cfg["global_memory"] = json!(root.join("shared").to_string_lossy());
+        // The board is off by default since the handoff measurement of 29.11.2026; these tests exercise it switched on.
+        c.cfg["board"]["enabled"] = json!(true);
         c
     }
 
@@ -1013,7 +1015,7 @@ mod tests {
     #[test]
     fn a_full_board_drops_the_oldest_unpinned_entry_nobody_read() {
         let mut c = ctx("evict");
-        c.cfg["board"] = json!({"max_entries": 4});
+        c.cfg["board"] = json!({"enabled": true, "max_entries": 4});
         let a = put(&c, "fact", "a first", "w1", 1, 1);
         let b = put(&c, "fact", "b second", "w1", 1, 2);
         let d = put(&c, "fact", "d third", "w1", 1, 3);
@@ -1113,7 +1115,7 @@ mod tests {
         assert!(tokens < 400, "{} tokens\n{}", tokens, section);
         assert!(section.contains("28 more"), "{}", section);
         let mut c2 = ctx("tokens2");
-        c2.cfg["board"] = json!({"prompt_lines": 3});
+        c2.cfg["board"] = json!({"enabled": true, "prompt_lines": 3});
         for i in 0..6 {
             put(&c2, "fact", &format!("fact {}", i), "w", 1, 10 + i);
         }
@@ -1127,6 +1129,9 @@ mod tests {
     fn the_settings_have_defaults_and_the_ttl_is_clamped() {
         let mut c = ctx("settings");
         assert_eq!(settings(&c), Settings { enabled: true, ttl_hours: 72, max_entries: 200, prompt_lines: 12 });
+        let mut off = c.clone();
+        off.cfg["board"] = json!({});
+        assert!(!settings(&off).enabled);
         c.cfg["board"]["ttl_hours"] = json!(1);
         assert_eq!(settings(&c).ttl_hours, 24);
         c.cfg["board"]["ttl_hours"] = json!(1000);
@@ -1397,7 +1402,7 @@ mod tests {
     #[test]
     fn a_resolved_entry_leaves_a_full_board_first() {
         let mut c = ctx("victim");
-        c.cfg["board"] = json!({"max_entries": 3});
+        c.cfg["board"] = json!({"enabled": true, "max_entries": 3});
         let a = put(&c, "fact", "a oldest unread", "w", 1, 1);
         let b = put(&c, "question", "b closed", "w", 1, 2);
         put(&c, "fact", "c newest", "w", 1, 3);
@@ -1410,7 +1415,7 @@ mod tests {
     #[test]
     fn eviction_removes_every_line_of_the_entry_from_the_file() {
         let mut c = ctx("lines");
-        c.cfg["board"] = json!({"max_entries": 2});
+        c.cfg["board"] = json!({"enabled": true, "max_entries": 2});
         let first = put(&c, "fact", "first entry text", "w", 1, 1);
         open_by(&c, &first.id, "r");
         let second = put(&c, "fact", "second entry text", "w", 1, 2);
