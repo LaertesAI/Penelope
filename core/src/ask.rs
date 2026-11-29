@@ -291,7 +291,7 @@ pub fn answer_lines(qs: &[Question], answers: &[Answer]) -> Vec<String> {
 
 /// What the model reads after the dialog ended.
 pub fn reply_text(qs: &[Question], reply: &Reply) -> String {
-    let careful = "Go on with the most careful choice and say which one you took.";
+    let careful = "Go on with the option marked (Recommended), or the most careful choice when none is marked, and say which one you took.";
     match reply {
         Reply::Answers(a) => format!("the user answered {} question{}:\n{}", qs.len(), if qs.len() == 1 { "" } else { "s" }, answer_lines(qs, a).join("\n")),
         Reply::Closed => format!("the user closed the dialog without an answer. {}", careful),

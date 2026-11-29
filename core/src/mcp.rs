@@ -41,7 +41,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     let hidden = if role == "lead" { hidden_for_lead(ctx) } else { Vec::new() };
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
-        (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && (role != "lead" || crate::modes::allows(ctx, name))
+        (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
     }).collect())
 }
 

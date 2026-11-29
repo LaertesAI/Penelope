@@ -268,6 +268,8 @@ After the call, say in two sentences what was created or why it was refused.",
 }
 
 struct FactoryReq {
+    /// What the runs may do; None follows the settings.
+    permissions: Option<Value>,
     base: String,
     profile: Option<Value>,
     every: Option<String>,
@@ -339,7 +341,11 @@ fn parse(kind: Kind, args: &Value) -> Result<Req, String> {
         if profile.is_some() && !base.is_empty() {
             return Err("NOT created. Give base or profile, not both.".to_string());
         }
-        Some(FactoryReq { base, profile, every: opt("every"), at: opt("at"), goal })
+        let permissions = match &args["permissions"] {
+            Value::Null => None,
+            v => Some(v.clone()),
+        };
+        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), goal })
     } else {
         if files.is_empty() {
             return Err(format!("NOT created. files is empty. Send the files of the {}.", kind.word()));
@@ -615,6 +621,11 @@ fn inspect_factory(ctx: &Ctx, req: &Req, f: &FactoryReq) -> Result<Vec<String>, 
         lines.push(format!("part {} ({}){} · task: {}", w.name, w.role, if w.mcp.is_empty() { String::new() } else { format!(" · MCP: {}", w.mcp.join(", ")) },
                            w.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>()));
     }
+    let perms = match &f.permissions {
+        Some(p) => crate::permissions::validate(ctx, p).map_err(|e| format!("NOT created. {}", e))?,
+        None => json!({}),
+    };
+    lines.push(format!("permissions of each run: {}", crate::permissions::line(&perms)));
     lines.push("The timer is NOT armed by this yes. A second question asks for that.".to_string());
     Ok(lines)
 }
@@ -822,6 +833,11 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
             return Err(if e.starts_with("NOT") { e } else { format!("NOT created. {}", e) });
         }
     };
+    if let Some(p) = f.permissions.as_ref() {
+        if let Err(e) = crate::factories::set_permissions(ctx, &req.name, p) {
+            return Ok(format!("{}\nThe permissions were not stored: {}. Set them with penelope factory permissions {} GROUP=LEVEL.", said, e, req.name));
+        }
+    }
     // The yes above made the factory. Its timer runs a model while Penelope is closed, so it has its own question.
     let question = confirm("Arm the timer", &format!("Arm the timer of the factory {} now?\nIt starts a cluster run on this machine's scheduler without anyone present. \
 You can arm it later with penelope factory install {} --yes.", req.name, req.name), "arm the timer", "leave it unarmed");
@@ -1252,7 +1268,7 @@ mod tests {
         let (ctx, dir) = ctx();
         // register_factory without the inspection: a schedule that new_factory refuses after the base profile was written.
         let req = Req { kind: Kind::Factory, name: "broken".to_string(), description: "A factory whose schedule fails late".to_string(), files: Vec::new(),
-            factory: Some(FactoryReq { base: String::new(), every: Some("never".to_string()), at: None, goal: "x".to_string(),
+            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, goal: "x".to_string(),
                 profile: Some(json!({"workers": [{"name": "one", "role": "worker", "model": "main", "task": "Do one thing."}], "worktree": false})) }) };
         let said = register_factory(&ctx, &req, &|_| panic!("asked")).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);

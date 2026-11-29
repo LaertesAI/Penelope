@@ -98,6 +98,18 @@ You have no search tools of your own, only tree and outline for a first look.",
     }
 }
 
+/// How often the model asks back, from `ask.clarify`: `often` (default), `normal` or `rare`. Every level asks with
+/// guessed answers, the most logical one first and marked (Recommended), so one click answers.
+pub fn clarify_rule(ctx: &Ctx) -> &'static str {
+    match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("often") {
+        "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
+        "normal" => "When two readings of a request lead to different work, ask with ask_user before you guess. Offer your guesses as options, the most logical first with (Recommended) at the end of its label.",
+        _ => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
+all questions in one call. Each question gets 2 to 4 options that are your best guesses, the most logical first with (Recommended) at the end of its label, \
+and a description of what the choice leads to. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
+    }
+}
+
 pub fn rules(ctx: &Ctx) -> String {
     let look = look_rule(ctx);
     let home = crate::platform::home_str();
@@ -119,13 +131,13 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 4. For a task with three steps or more, keep the list of steps current with plan. \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. At the start of a task, look up the topic with memory_go. \
 6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
-7. When two readings of a request lead to different work, ask with ask_user before you guess. \
+7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
 11. Answer briefly. Today is {today} (UTC). \
 12. Write plainly in the language of the user: the first sentence answers, claims carry a number or a name, no em dashes, \
-no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx),
+no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             today = &crate::sessions::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))[..10])
 }
 

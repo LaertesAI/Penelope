@@ -59,6 +59,7 @@ pub mod mods;
 pub mod net;
 pub mod notes;
 pub mod platform;
+pub mod permissions;
 pub mod pii;
 pub mod plugins;
 pub mod privacy_bench;

@@ -58,7 +58,8 @@ pub fn default_config() -> Value {
         "update": {"url": "", "channel": "stable", "public_key": ""},
         "global_memory": null,
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900}
+        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "permissions": {}
     })
 }
 

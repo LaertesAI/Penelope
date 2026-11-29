@@ -1694,6 +1694,9 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     // in the claude-cli path.
     env["PENELOPE_RUN_POLICY"] = json!(ctx.cfg["run_policy"].as_str().unwrap_or("safe"));
     env["PENELOPE_EDIT_POLICY"] = json!(ctx.cfg["edit_policy"].as_str().unwrap_or("ask"));
+    if let Some(p) = crate::permissions::env_value(ctx) {
+        env["PENELOPE_PERMISSIONS"] = json!(p);
+    }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
@@ -2460,7 +2463,11 @@ fn parse_eur(text: &str) -> Option<f64> {
 /// `run_cluster` with the euro baseline of the whole orchestration. Every cluster of one session therefore shares one
 /// `session_budget_eur`, beside its own `budget_eur`.
 fn run_cluster_inner(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<String, String> {
-    let mut c = load(ctx, id)?;
+    let first = load(ctx, id)?;
+    // The permissions of the profile narrow every tool call of this run, in its threads and its MCP children.
+    let scoped = crate::permissions::scoped(ctx, crate::permissions::of_profile(ctx, &first.profile).as_ref());
+    let ctx = &scoped;
+    let mut c = first;
     if c.state == "killed" { return Ok(format!("cluster {} was already killed", id)); }
     let mut profile = profile(ctx, &c.profile)?;
     apply_spec_limits(ctx, &c.id, &mut profile);

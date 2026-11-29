@@ -57,6 +57,10 @@ penelope factory install NAME [--dry] [--yes]
                               show the unit files; --yes writes them and enables the timer
 penelope factory run NAME    run one factory now, through `cluster run`, without the interface
 penelope factory stop NAME   stop the timer and remove its unit files; the profile stays
+penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
+                              what the runs of a factory may do; ask refuses in a timer run
+penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+                              switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
                               copy, clone or unpack an app, check the scripts, show the rights, install after a yes; --yes needs apps.allow_install
@@ -465,6 +469,10 @@ fn main() {
         }
         "privacy" => match privacy_bench::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "permissions" => match penelope_core::permissions::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "factory" => match factories::cli(&ctx, &args[1..]) {

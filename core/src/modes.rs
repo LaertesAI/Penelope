@@ -121,6 +121,9 @@ pub fn unknown_tools(ctx: &Ctx, name: &str) -> Vec<String> {
 
 /// True when the lead of this copy of the settings may see and call the tool. A copy without a mode allows every tool.
 pub fn allows(ctx: &Ctx, tool: &str) -> bool {
+    if crate::permissions::denied(ctx, tool) {
+        return false;
+    }
     let Some(mode) = current(ctx) else { return true };
     if crate::spec::get(tool).is_some() {
         return tool_list(ctx, &mode).contains(&tool);
@@ -197,8 +200,11 @@ pub fn from_name(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
 
 /// The variables a `claude` turn passes to its MCP server so the server applies the same mode.
 pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
-    let Some(mode) = current(ctx) else { return Vec::new() };
-    let mut out = vec![("PENELOPE_MODE", mode), ("PENELOPE_HANDOFF_DEPTH", depth(ctx).to_string())];
+    // The permissions travel with or without a mode: the MCP child reads config.json, but not a profile's narrowing.
+    let mut out: Vec<(&'static str, String)> = crate::permissions::env_value(ctx).map(|v| vec![("PENELOPE_PERMISSIONS", v)]).unwrap_or_default();
+    let Some(mode) = current(ctx) else { return out };
+    out.push(("PENELOPE_MODE", mode));
+    out.push(("PENELOPE_HANDOFF_DEPTH", depth(ctx).to_string()));
     if let Some(key) = ctx.cfg["_caller"].as_str() {
         out.push(("PENELOPE_CALLER", key.to_string()));
     }
