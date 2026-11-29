@@ -1,6 +1,6 @@
 [package]
 name = "penelope-core"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 description = "The shared core of Penelope: settings, sessions, models, tools, clusters, memory and cost. No user interface."
 license = "MIT"

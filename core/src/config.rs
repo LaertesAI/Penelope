@@ -123,6 +123,27 @@ fn adopt(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// A new project folder starts from the settings in `~/.penelope/config.json` when they exist, so `penelope init`
+/// keeps the main model, privacy level and budgets chosen in `penelope setup`. Before, the project got the built-in
+/// defaults (main model claude-cli sonnet) and the home settings were ignored in that folder. The file holds names of
+/// key variables, never keys. An existing project config is left alone.
+pub fn seed_from_home(root: &Path) -> bool {
+    seed_from(&crate::platform::penelope_home().join("config.json"), root)
+}
+
+fn seed_from(home_config: &Path, root: &Path) -> bool {
+    let target = state_dir(root).join("config.json");
+    if target.exists() || home_config == target.as_path() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(home_config) else { return false };
+    if !serde_json::from_str::<Value>(&text).map(|v| v.is_object()).unwrap_or(false) {
+        return false;
+    }
+    let _ = fs::create_dir_all(target.parent().unwrap_or(root));
+    fs::write(&target, text).is_ok()
+}
+
 pub fn load(root: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
@@ -215,6 +236,22 @@ pub fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    #[test]
+    fn a_new_project_starts_from_the_home_settings() {
+        let base = std::env::temp_dir().join(format!("penelope-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (home, project) = (base.join("home/.penelope"), base.join("proj/.penelope"));
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.json"), r#"{"main": {"kind": "openai", "model": "deepseek-v4.1-flash"}}"#).unwrap();
+        assert!(seed_from(&home.join("config.json"), &project));
+        assert!(!seed_from(&home.join("config.json"), &project), "an existing project config stays");
+        let ctx = load(&project);
+        assert_eq!(ctx.cfg["main"]["model"], "deepseek-v4.1-flash");
+        assert_eq!(ctx.cfg["weak"]["model"], "haiku", "defaults fill what the home file leaves out");
+        assert!(!seed_from(&base.join("missing.json"), &base.join("other/.penelope")));
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_project_folder_gets_its_penelope_folder_and_no_files_of_its_own() {
