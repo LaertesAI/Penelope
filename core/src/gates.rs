@@ -922,7 +922,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
                                                    || (tool.starts_with(v) && tool[v.len()..].starts_with(|c: char| c.is_ascii_uppercase())));
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
-        "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new" => Some(Risk { class: "install", what: format!("{} {}", name, arg(args, "name")) }),
+        "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new"
+            | "mcp_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, arg(args, "name")) }),
         "screen" => match args["action"].as_str().unwrap_or("") {
             "snapshot" | "tools" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
@@ -931,6 +932,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "cursor" => (args["click"].as_bool() == Some(true)).then(|| Risk { class: "desktop", what: "a click on the screen".to_string() }),
         "computer" => Some(Risk { class: "desktop", what: format!("computer task \"{}\"", arg(args, "task").chars().take(80).collect::<String>()) }),
         "cluster_start" | "cluster_spawn" | "cluster_respawn" | "cluster_ask" => Some(Risk { class: "delegate", what: format!("{} with text from this session", name) }),
+        "workflow_run" => Some(Risk { class: "delegate", what: format!("start the workflow {} in the background with text from this session", arg(args, "name")) }),
         "hand_off" => Some(Risk { class: "delegate", what: format!("hand a task to mode {} with text from this session: {}", arg(args, "to_mode"),
                                                                   arg(args, "task").chars().take(80).collect::<String>()) }),
         _ if is_forge(ctx, name) => shell(name, format!("run the forged tool {}", name)),
@@ -1206,6 +1208,25 @@ mod tests {
         assert!(check_with(&c, "pr_create", &json!({"title": "x", "body": "y"}), &mut nobody).is_some());
         assert!(check_with(&c, "http_request", &json!({"url": "https://x.example/a", "method": "POST", "body": "k"}), &mut nobody).is_some());
         begin_session();
+    }
+
+    #[test]
+    fn mcp_install_and_the_workflow_tools_are_risky_so_a_tainted_session_asks_again() {
+        let (c, _dir) = ctx("workflowrisk", "auto");
+        for (tool, class) in [("mcp_install", "install"), ("workflow_new", "install"), ("workflow_run", "delegate")] {
+            let args = json!({"name": "x"});
+            assert_eq!(risk(&c, tool, &args).map(|r| r.class), Some(class), "{}", tool);
+        }
+        begin_session();
+        taint("web_search rust news");
+        let mut asked = Vec::new();
+        for tool in ["mcp_install", "workflow_new", "workflow_run"] {
+            let said = check_with(&c, tool, &json!({"name": "x"}), &mut |r, _| { asked.push(r.class); Some(false) });
+            assert!(said.is_some(), "{} must not pass in a tainted session", tool);
+        }
+        assert_eq!(asked, vec!["install", "install", "delegate"]);
+        begin_session();
+        assert_eq!(check_with(&c, "workflow_new", &json!({"name": "x"}), &mut |_, _| panic!("no taint, no question")), None);
     }
 
     #[test]
