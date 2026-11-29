@@ -718,7 +718,16 @@ pub fn lock_out(out: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(out).map_err(|e| format!("cannot make {}: {}", out.display(), e))?;
     let path = out.join(".lock");
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
-    f.try_lock().map_err(|_| format!("another calibrate process works in {}; wait for it or choose another --out", out.display()))?;
+    // A child forked by another thread of this process holds a copy of the descriptor until its exec closes it, so a
+    // lock just released can look taken for some milliseconds. Two seconds of retries cover that; a real second
+    // process holds the lock for its whole run and is still refused.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while f.try_lock().is_err() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("another calibrate process works in {}; wait for it or choose another --out", out.display()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(f)
 }
 

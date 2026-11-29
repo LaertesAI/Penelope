@@ -195,7 +195,11 @@ fn main() {
     }
     if cmd == "init" {
         let root = std::env::current_dir().unwrap().join(".penelope");
+        let seeded = config::seed_from_home(&root);
         let ctx = config::load(&root);
+        if seeded {
+            loom::say("settings copied from ~/.penelope/config.json");
+        }
         memory::Memory::open(&ctx.root);
         loom::say(&format!("ready: {}", root.display()));
         return;
@@ -203,6 +207,7 @@ fn main() {
     if cmd == "setup" {
         // The settings go to the folder penelope would use here. `--here` makes a .penelope folder in this directory first.
         let root = if args.iter().any(|a| a == "--here") { std::env::current_dir().unwrap().join(".penelope") } else { config::find_root(root_arg.as_deref()) };
+        config::seed_from_home(&root);
         let mut ctx = config::load(&root);
         ctx.cfg = setup::wizard(&mut std::io::stdin().lock(), &mut std::io::stdout(), ctx.cfg.clone());
         let _ = std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap());
