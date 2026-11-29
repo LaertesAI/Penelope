@@ -911,7 +911,11 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "pr_create" => Some(Risk { class: "network_send", what: format!("open a pull request \"{}\" with its body", arg(args, "title")) }),
         "memory_note" | "memory_forget" => Some(Risk { class: "memory", what: format!("{} \"{}\"", name, arg(args, "text").chars().take(80).collect::<String>()) }),
         // A pin sends a whiteboard entry into the long-term memory at the next consolidation, as memory_note does.
-        "board_pin" => Some(Risk { class: "memory", what: format!("board_pin {}", arg(args, "id")) }),
+        // A pin of an entry of outside text (level 0) asks the person even in a clean session.
+        "board_pin" => {
+            let outside = crate::board::level_of_entry(ctx, &arg(args, "id")) == Some(0);
+            Some(Risk { class: if outside { "board_l0" } else { "memory" }, what: format!("board_pin {}{}", arg(args, "id"), if outside { " (outside text)" } else { "" }) })
+        }
         "mcp_call" => {
             let tool = arg(args, "tool");
             if tool == "memory_add" {
@@ -973,6 +977,8 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status"
         | "mcp_servers" => 0,
         "clipboard" => if args["action"].as_str() == Some("read") { 0 } else { 1 },
+        // Entries of the whiteboard that came from outside text keep level 0 for whoever opens them.
+        "board_read" => crate::board::read_level(ctx, args),
         _ if is_forge(ctx, name) => 0,
         _ => crate::mitos::origin_level(name),
     }
@@ -1039,6 +1045,7 @@ pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk
     let risk = risk(ctx, name, args)?;
     let source = match (risk.class, active()) {
         ("runner_after_l0", _) => "a file written after outside text".to_string(),
+        ("board_l0", _) => "a whiteboard entry of outside text".to_string(),
         (_, Some(t)) => t.source,
         (_, None) => return None,
     };
