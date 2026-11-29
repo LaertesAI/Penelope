@@ -122,6 +122,10 @@ Per tool at the default threshold with log-cap hits counted: read 63,057 to 45,7
 
 What the numbers do not say: the real saving depends on how often the model fetches the content. A result the model fetches in full costs the line plus the content, so more than inline. The log holds each result once; the history re-sends it every round, so a result that is not fetched saves its size times the rounds left. A model that reads the content after every `read` saves nothing and pays one more call. The effect has to be measured in a run with `mitos.attach_over_bytes` at 4,096 against 0.
 
+## Version 2: Mitos Bridge
+
+Version 2 adds `mitos/batch`, `mitos/job` and shared mode. Penelope's own servers do not speak it. `penelope mitos bridge -- COMMAND` puts all of Mitos in front of any existing MCP server without changing that server. See `MITOS-BRIDGE.md`.
+
 ## Not in versions 0 and 1
 
 - The attachments of a brief stay in the brief extension (`laertes/brief`), which Mitos does not change. Version 1 attachments are tool results.

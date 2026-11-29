@@ -58,6 +58,7 @@ pub mod mcpserv;
 pub mod mcpvet;
 pub mod memory;
 pub mod mitos;
+pub mod mitosbridge;
 pub mod mode;
 pub mod modes;
 pub mod mods;
