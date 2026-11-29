@@ -1045,16 +1045,18 @@ fn cache() -> &'static std::sync::Mutex<HashMap<PathBuf, Cached>> {
 /// large stores; a query that needs derived file/link nodes upgrades through `upgrade`.
 pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
     let lean = std::env::var("PENELOPE_GRAPH_LEAN").as_deref() == Ok("1");
-    cached_with(ctx, lean, true)
+    cached_with(ctx, lean, true, true)
 }
 
-fn cached_with(ctx: &Ctx, lean: bool, use_snapshot: bool) -> std::sync::Arc<Graph> {
+fn cached_with(ctx: &Ctx, lean: bool, use_snapshot: bool, write_snapshot: bool) -> std::sync::Arc<Graph> {
     use std::sync::Arc;
     let cache = cache();
     let signature = watched(ctx);
-    let snapshot_on = use_snapshot && std::env::var("PENELOPE_GRAPH_SNAPSHOT").as_deref() == Ok("1");
+    let snap_env = std::env::var("PENELOPE_GRAPH_SNAPSHOT").as_deref() == Ok("1");
+    let load_snapshot_on = use_snapshot && snap_env;
+    let snapshot_on = write_snapshot && snap_env;
     let hash = signature_hash(&signature);
-    if snapshot_on {
+    if load_snapshot_on {
         if let Ok(graph) = load_snapshot(&snapshot_path(ctx), hash) {
             if graph.lean == lean {
                 let graph = Arc::new(graph);
@@ -1102,7 +1104,8 @@ fn cached_with(ctx: &Ctx, lean: bool, use_snapshot: bool) -> std::sync::Arc<Grap
 /// bypassed here: a lean snapshot would otherwise be loaded again and the upgrade would never happen.
 pub fn upgrade(ctx: &Ctx) -> std::sync::Arc<Graph> {
     let _ = cache().lock().map(|mut map| map.remove(&ctx.root));
-    cached_with(ctx, false, false)
+    // Save the full graph as well, so a later cached() with LEAN=1 does not reload the old lean snapshot.
+    cached_with(ctx, false, false, true)
 }
 
 /// The text of the built-in `memory_find` tool.
