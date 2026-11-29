@@ -180,7 +180,7 @@ The research answer cited the docs.rs page, a tutorial and a blog, named the mis
 
 ## Eval runner (2026-11-25)
 
-`penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all` writes its measured table here. The schema, the
+`penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all` writes its measured table here. The schema, the
 three setups and the replay guarantee are in [`EVAL.md`](EVAL.md).
 
 **No real eval run is in this file yet.** The runner, the table and `penelope replay ID --model MODEL` were tested
@@ -193,6 +193,9 @@ What is already fixed before a real run:
 - A task file holds `id`, `prompt`, `setup.repo` (with optional `cwd` and `copy`) and `check`.
 - `large` is the main model through `backend::Chat`; `large-subagents` is `agents::run` with one worker and one judge;
   `cluster` is `clusters::orchestrate` with the weak model in the `eval-small` profile.
+  `cluster-cascade` is the same cluster as profile `eval-small-cascade`: the validator runs (no `single_model`), and a
+  final FAIL or a worker error reruns the failing part once on the main model. `--setup all` still runs only the first
+  three; name `cluster-cascade` to measure the cascade.
 - Passed means the task's check command exited 0 in the task folder.
 - Tokens and euro are the delta of `.penelope/usage.json` and `cost.rs` during the task. An unpriced model shows 0.0000
   and is not guessed.

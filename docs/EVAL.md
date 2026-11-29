@@ -58,8 +58,9 @@ outside. The eval is a measurement, not a sandbox; use a disposable machine acco
 | `large` | the normal chat path (`backend::Chat`) with the main model and its tools | `main` |
 | `large-subagents` | `agents::run` with one worker and one judge | `main` for lead, worker and judge |
 | `cluster` | `clusters::orchestrate` with the profile `eval-small` (one worker, one validator) | `weak` |
+| `cluster-cascade` | the same cluster as profile `eval-small-cascade`: validator on, `escalate_model: "main"` | `weak`, then `main` for a part that failed |
 
-`--setup all` runs all three in that order. For each task the runner records:
+`--setup all` runs the first three in that order; `cluster-cascade` is named by hand. For each task the runner records:
 
 - whether the check command exited 0;
 - tokens in and out, as the delta of `.penelope/usage.json`;

@@ -364,6 +364,7 @@ pub fn clusters_json(ctx: &Ctx) -> Value {
             "task": c.task, "error": c.error, "worktree": c.worktree, "branch": c.branch,
             "shadow": c.shadow, "shadow_of": c.shadow_of, "match_rate": c.match_rate,
             "quorum_agreed": c.quorum_agreed, "quorum_escalated": c.quorum_escalated,
+            "escalated": c.escalated, "escalated_parts": c.escalated_parts, "escalated_model": c.escalated_model,
             "parts": c.parts.iter().map(|p| json!({"name": p.name, "slot": p.slot, "role": p.role, "model": p.model,
                                                     "state": p.state, "error": p.error})).collect::<Vec<_>>(),
             "eur": eur, "calls": calls,
