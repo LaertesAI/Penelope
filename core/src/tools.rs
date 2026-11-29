@@ -405,14 +405,16 @@ pub fn clear_allowed(ctx: &Ctx) -> String {
 }
 
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
+    // A scout changes nothing: neither the policy "all" nor a command the person allowed earlier lifts the safe list for it.
+    if (crate::scout::inside() || crate::route::current_role() == "scout") && !is_safe(command) {
+        return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
+                     Report that this command is needed; the lead runs it.".to_string());
+    }
     if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || is_safe(command) {
         return None;
     }
     if is_allowed(ctx, command) {
         return None;
-    }
-    if crate::scout::inside() {
-        return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators.".to_string());
     }
     match ask_person(command, cwd, "command", "") {
         Some(true) => { allow_command(ctx, command); None }
@@ -1772,6 +1774,24 @@ mod tests {
         assert!(started.elapsed().as_secs() < 10);
         assert_eq!(out.stopped.as_deref(), Some("the turn was stopped."));
         assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+    }
+
+    #[test]
+    fn a_scout_runs_safe_commands_only_even_under_the_policy_all() {
+        let dir = std::env::temp_dir().join(format!("penelope-scout-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        assert!(permit_command(&ctx, "touch x.txt", "").is_none(), "the lead may run it under the policy all");
+        crate::route::with_role("scout", || {
+            let refused = permit_command(&ctx, "touch x.txt", "").expect("a scout must not run touch");
+            assert!(refused.starts_with("NOT run. A scout runs commands of the safe list only"), "{}", refused);
+            assert!(permit_command(&ctx, "git status", "").is_none());
+            assert!(permit_command(&ctx, "ls\nrm x", "").is_some());
+        });
+        allow_command(&ctx, "make clean");
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "make clean", "").is_some(), "an allowed command is not a safe one"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

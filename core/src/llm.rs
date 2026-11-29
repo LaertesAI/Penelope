@@ -518,7 +518,7 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
             return Err(format!("the model declined this request: {}. The request is not part of the stored history.", stop));
         }
         if stop == "model_context_window_exceeded" {
-            return Err("the conversation is longer than the context window of the model. Start a new session.".to_string());
+            return Err("the conversation is longer than the context window of the model. Compact it (auto_compact in config.json) or start a new session.".to_string());
         }
         if stop == "max_tokens" || stop == "length" {
             if !reply.text.is_empty() {

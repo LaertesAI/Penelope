@@ -125,6 +125,34 @@ pub fn session_budget(ctx: &Ctx) -> f64 {
     ctx.cfg["session_budget_eur"].as_f64().unwrap_or(0.0).max(0.0)
 }
 
+/// A text that stops a chat turn when the monthly or the session budget is used up, else `None`. `pending` is the cost
+/// in euro of the tool loop that still runs and is not in `usage.json` yet. `session_before` is the euro total of this
+/// folder when the session started. A model without a price adds nothing: the limit cannot stop what it cannot count.
+pub fn budget_stop(ctx: &Ctx, pending: f64, session_before: f64) -> Option<String> {
+    let monthly = ctx.cfg["monthly_budget_eur"].as_f64().unwrap_or(0.0);
+    if monthly > 0.0 {
+        let spent = month_eur(ctx) + pending;
+        if spent >= monthly {
+            return Some(format!("BUDGET: the monthly budget is used up: {:.4} of {:.2} EUR (monthly_budget_eur). The turn stops here. \
+Raise it with /budget EUR or set \"monthly_budget_eur\" in .penelope/config.json, or set it to 0 for no limit.", spent, monthly));
+        }
+    }
+    let session = session_budget(ctx);
+    if session > 0.0 {
+        let spent = (total_eur(ctx) - session_before).max(0.0) + pending;
+        if spent >= session {
+            return Some(format!("BUDGET: the session budget is used up: {:.4} of {:.2} EUR (session_budget_eur). \
+Raise it with \"session_budget_eur\" in .penelope/config.json, or set it to 0 for no limit, or start a new session.", spent, session));
+        }
+    }
+    None
+}
+
+/// `budget_stop` for the tool loop of a turn: the usage of the loop so far is priced with the model of the turn.
+pub fn turn_stop(ctx: &Ctx, model: &str, usage: &crate::llm::Usage, session_before: f64) -> Option<String> {
+    budget_stop(ctx, euro_for(ctx, model, usage.tokens_in, usage.tokens_out).unwrap_or(0.0), session_before)
+}
+
 /// All tokens in and out of this folder, from the usage file.
 pub fn total_tokens(ctx: &Ctx) -> u64 {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
@@ -226,6 +254,30 @@ mod tests {
         assert!(summary(&ctx).starts_with("2.250 EUR · 2 calls · 1 unpriced"), "{}", summary(&ctx));
         ctx.cfg["monthly_budget_eur"] = json!(10.0);
         assert!(budget_summary(&ctx).contains("left of 10.00"), "{}", budget_summary(&ctx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_used_up_budget_stops_a_turn_and_names_the_setting_to_raise() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"sonnet": [3.0, 15.0]});
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        assert!(budget_stop(&ctx, 0.0, 0.0).is_none(), "no limit set");
+        record(&ctx, "lead", "claude-sonnet-5", 1_000_000, 0);                        // 3 EUR
+        ctx.cfg["monthly_budget_eur"] = json!(3.5);
+        assert!(budget_stop(&ctx, 0.0, 0.0).is_none());
+        let stop = budget_stop(&ctx, 1.0, 0.0).expect("3 EUR spent and 1 EUR pending is over 3.5");
+        assert!(stop.starts_with("BUDGET: the monthly budget") && stop.contains("monthly_budget_eur") && stop.contains("/budget"), "{}", stop);
+        // The session limit counts from the total when the session started.
+        ctx.cfg["monthly_budget_eur"] = json!(0.0);
+        ctx.cfg["session_budget_eur"] = json!(1.0);
+        assert!(budget_stop(&ctx, 0.0, 3.0).is_none(), "nothing spent since the session began");
+        let usage = crate::llm::Usage { tokens_in: 0, tokens_out: 100_000, steps: 1, max_in: 0 };                // 1.5 EUR in the running loop
+        let stop = turn_stop(&ctx, "claude-sonnet-5", &usage, 3.0).expect("1.5 EUR in the loop is over 1 EUR");
+        assert!(stop.starts_with("BUDGET: the session budget") && stop.contains("session_budget_eur"), "{}", stop);
+        assert!(turn_stop(&ctx, "unpriced-model", &usage, 3.0).is_none(), "a model without a price adds nothing");
         let _ = fs::remove_dir_all(&dir);
     }
 
