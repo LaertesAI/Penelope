@@ -1,6 +1,6 @@
 # Penelope: features, bugs and open goals
 
-State: 2026-11-26, working tree after the 0.11.0 second pass and the first 0.12 work. Test suite: 327 tests (308 unit and 19 command tests).
+State: 2026-11-29, branch `fix/core-audit` after the core audit (see the table below). Test suite: 976 tests (815 core unit tests, 6 core API tests, 155 in the command line crate), 3 ignored.
 This is the honest list behind `README.md` and `PLAN-0.12.md`. A feature is only listed as working when a test or a
 live run on this PC backs it.
 
@@ -55,7 +55,7 @@ live run on this PC backs it.
 | B09 | medium | No OAuth device flow for API providers; keys are pasted. | `auth.rs` | Auth broker (0.13) |
 | B10 | medium | Server has no TLS, multi-user auth or audit log; one bearer token only. | `server.rs` | Reverse proxy + 0.13 |
 | B11 | medium | `max_parallel` is stored but steps run in order. | `agents.rs` | DAG scheduler (0.13) |
-| B12 | medium | No session budget hard stop, no model failover, no context budget. | `config.rs` | 0.13 |
+| B12 | medium | No model failover. The session and monthly budget stop a chat turn, and a long history is compacted at 85 % of `route_context_limit` (audit A7, A15). | `config.rs` | 0.13 |
 | B13 | low | `unzip` handles ZIP only, not `.tar.gz`, `.7z`, `.docx`. | `files.rs` | 1.0 |
 | B14 | low | Embeddings are feature hashes and rerank is BM25, not semantic. | `server.rs` | Local embedding model (1.0) |
 | B15 | low | Plugin `remove` leaves the folder; no `--delete`. | `plugins.rs` | 1.0 |
@@ -67,13 +67,36 @@ live run on this PC backs it.
 | B23 | medium | No tree-sitter repo index; grep and tree are the only overview. | no tree-sitter dependency | Index files and symbols at start |
 | B24 | medium | The eval runner and read-only replay exist; no real 20-task run with three models has been made yet. | `eval.rs`, `docs/EVAL.md` | First real table in `docs/RUNS.md` |
 | B26 | medium | The Laertes provider is a placeholder without a plan key or a model list. | `providers.rs` | Add the plan endpoint and models |
-| B27 | low | `/rewind` restores the transcript and files but starts a fresh chat history; the next HTTP turn does not see the rewound messages. | `rewind` in TUI | Rebuild the model history from the checkpoint |
+| B27 | low | `/rewind` restores the transcript and files but starts a fresh chat history; the next HTTP turn does not see the rewound messages. The file side is per session now (audit A3): the TUI has to call `files::rewind_session(ctx, session, turn)` or set `_session` in the config; checkpoints are still named by turn number only. | `rewind` in TUI | Rebuild the model history from the checkpoint; key the checkpoint files by session |
 | B28 | low | Research and web search share the scout role; they cannot have separate models yet. | `ROLE_MODELS` | Split the research tool onto its own role |
 | B29 | low | The model list comes from the provider, but the effort column is still inferred by model family when the endpoint does not report it. A custom model name can show `no effort` even when its API accepts the field. | `providers::supports_effort`, `fetch_models` | Add an explicit per-setting override in 0.13 |
 | B31 | low | Plugin commands expand `$ARGUMENTS`, `$@` and `$1` to `$9`; Claude command features such as `!` bash execution and `@file` in the body are not interpreted. | `plugins::expand_args` | Add the safe subset after a permission check |
 | B32 | low | Search "clustering" is dedupe, scoring and domain diversity, not semantic grouping; the agent steps share one `previous` text, not a message bus. | `search::rank`, `agents::run_with_cancel` | Embedding clusters and a real message log (0.13) |
 | B33 | medium | The first cluster layer runs workers inside one cluster in order, keeps coding clusters in the live tree, cannot spawn a subcluster while running, and does not enforce the zombie watch yet. | `clusters.rs`, CLUSTERS.md open points | Parallel workers, worktree isolation, dynamic subclusters, zombie watch |
 | B30 | low | `pr_create` needs `gh` and an already pushed branch; it never pushes. | `tools.rs` | Add a push step with its own question |
+
+## Core audit, 2026-11-29
+
+Each row was checked against the code first. All 16 claims held. Every fix has a regression test in the same file.
+
+| ID | State | What was wrong, what it does now |
+|---|---|---|
+| A1 | fixed | `is_safe` read `"ls\nrm x"` as safe. It now splits the command into words outside quotes and rejects control characters, `\n`, `\r`, `<`, `|`, `;`, `&`, a redirect into a file and command substitution outside quotes. `2>&1` and `>/dev/null` stay allowed. |
+| A2 | fixed | `run` had no timeout and no cancel. It spawns in its own process group, polls the stop flag of the turn and `run_timeout_secs` (default 120, 0 = none), kills the tree and returns `STOPPED:` with the output so far. |
+| A3 | fixed | Undo records were keyed by turn only. They carry `session` now; `files::rewind_session(ctx, session, turn)` skips other sessions, `rewind_to` uses `_session` of the config. The TUI still has to set `_session` and name checkpoints per session. |
+| A4 | fixed | A corrupt `sessions.json` was wiped by the next `record`. The file is copied to `sessions.json.bak`, left as it is, and written only atomically under `sessions.lock`. |
+| A5 | fixed | `edit` on a CRLF file: the old text is matched with LF and the file is written back with CRLF. A file with mixed line ends is edited as it is. |
+| A6 | fixed | A scout could `run` anything under `run_policy: all` or an allowed command. It runs `is_safe` commands only now, and the scout prompt says so. |
+| A7 | fixed | `monthly_budget_eur` and `session_budget_eur` were checked in clusters only. A chat turn is refused at its start and an HTTP tool loop stops inside the call that crosses the limit; the message names the setting. The claude command path checks at the start of a turn only. |
+| A8 | fixed | `strip_html` took offsets from a lower-cased copy. It uses `to_ascii_lowercase`. |
+| A9 | fixed | `read` refuses files over 20 MB with a hint, and marks a cut line with `(line cut at 400 characters)`. |
+| A10 | fixed | Undo ids raced between parallel workers. A lock file hands out the id and the meta file is written atomically. |
+| A11 | fixed | `penelope ask`, `tool call` and `memory export` exited 0 on an error. They exit 1; an unknown memory command exits 2. |
+| A12 | new | The nearest PENELOPE.md, AGENTS.md or CLAUDE.md from the working folder up to the git root, plus `~/.penelope/AGENTS.md`, go into the system prompt under "Project instructions", at most 20 KB. `project_instructions: false` turns it off. |
+| A13 | new | `find`, `grep` and `tree` honor `.gitignore` (plain patterns, `*`, `**`, `?`, trailing `/`, `!`; no character classes). `grep -r skill src` and `rg "->"` are safe commands now. |
+| A14 | new | `penelope ask` appends piped stdin as a fenced block, takes `--continue` and `--resume ID`, and `--json` carries `session`, `cost_eur` and `priced`. |
+| A15 | new | `compact::compact(ctx, history)` summarizes all but the last 4 turns with the weaker model, without tool results. A turn starts with it when the history is over 85 % of `route_context_limit`; `auto_compact: false` turns it off. `/compact` is not wired in the TUI yet. |
+| A16 | done | This table and the test count. |
 
 ## Goals for 0.12
 
@@ -91,7 +114,7 @@ live run on this PC backs it.
 
 ```bash
 cd cli
-cargo test                       # 349 tests
+cargo test --workspace           # 976 tests
 cargo build --release
 ./target/release/penelope doctor
 ./target/release/penelope work list

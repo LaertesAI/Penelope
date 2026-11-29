@@ -38,9 +38,20 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(4000)].contains(&0)
 }
 
+/// The largest file `read` loads, in bytes.
+const READ_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// Characters of a line `read` shows. A longer line is marked as cut.
+const LINE_CUT: usize = 400;
+
 /// Lines of a file with their numbers. `offset` is the first line, counted from 1. `limit` 0 means 300 lines.
 pub fn read(ctx: &Ctx, path: &str, offset: usize, limit: usize, cwd: &str) -> String {
     let p = resolve(path, cwd);
+    if let Ok(meta) = fs::metadata(&p) {
+        if meta.is_file() && meta.len() > READ_MAX_BYTES {
+            return format!("NOT read. {} has {} MB; read loads a file of at most {} MB. Read a part of it with offset and limit, or look for a line with grep.",
+                           show(&p), meta.len() / (1024 * 1024), READ_MAX_BYTES / (1024 * 1024));
+        }
+    }
     let bytes = match fs::read(&p) {
         Ok(b) => b,
         Err(e) => return format!("cannot read {}: {}", show(&p), e),
@@ -56,7 +67,10 @@ pub fn read(ctx: &Ctx, path: &str, offset: usize, limit: usize, cwd: &str) -> St
     let first = offset.max(1);
     let limit = if limit == 0 { 300 } else { limit.min(1500) };
     let body: Vec<String> = text.lines().enumerate().skip(first - 1).take(limit)
-        .map(|(i, l)| format!("{:>5}  {}", i + 1, l.chars().take(400).collect::<String>())).collect();
+        .map(|(i, l)| match l.char_indices().nth(LINE_CUT) {
+            Some((at, _)) => format!("{:>5}  {} (line cut at {} characters)", i + 1, &l[..at], LINE_CUT),
+            None => format!("{:>5}  {}", i + 1, l),
+        }).collect();
     if body.is_empty() {
         return format!("{} has {} lines, none from line {} on", show(&p), total, first);
     }
@@ -174,29 +188,48 @@ fn undo_entries(ctx: &Ctx) -> Vec<u64> {
     ids
 }
 
+/// The session a change belongs to: `_session` in the config of the turn, empty when the caller sets none.
+fn session_of(ctx: &Ctx) -> String {
+    ctx.cfg["_session"].as_str().unwrap_or("").to_string()
+}
+
 /// Copies a file as it is now to `.penelope/undo/N/`, before `write` or `edit` changes it. A file that does not exist
-/// yet is noted as missing, so undo removes it again.
+/// yet is noted as missing, so undo removes it again. The record holds the turn and the session. Parallel workers
+/// take the lock `undo/undo.lock` for the new id, so two records never share a folder; the meta file is written
+/// atomically, so a reader sees a whole record or none.
 fn keep_for_undo(ctx: &Ctx, p: &Path, what: &str) {
+    let root = ctx.root.join("undo");
+    if fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let Ok(_lock) = crate::fslock::Lock::take(&root, "undo.lock") else { return };
     let ids = undo_entries(ctx);
-    let dir = ctx.root.join("undo").join((ids.last().copied().unwrap_or(0) + 1).to_string());
+    let dir = root.join((ids.last().copied().unwrap_or(0) + 1).to_string());
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
     let existed = p.is_file() && fs::copy(p, dir.join("file")).is_ok();
     let turn = ctx.cfg["_turn"].as_u64().unwrap_or(0);
-    let _ = fs::write(dir.join("meta.json"), serde_json::json!({"path": p.to_string_lossy(), "existed": existed, "what": what, "turn": turn}).to_string());
+    let meta = serde_json::json!({"path": p.to_string_lossy(), "existed": existed, "what": what, "turn": turn, "session": session_of(ctx)});
+    let _ = crate::fslock::write_atomic(&dir.join("meta.json"), meta.to_string().as_bytes());
     for old in ids.iter().take((ids.len() + 1).saturating_sub(UNDO_KEEP)) {
-        let _ = fs::remove_dir_all(ctx.root.join("undo").join(old.to_string()));
+        let _ = fs::remove_dir_all(root.join(old.to_string()));
     }
 }
 
-/// Restores every change recorded after `target_turn` and removes those undo records. Returns their count.
-pub fn rewind_to(ctx: &Ctx, target_turn: u64) -> usize {
+/// Restores every change of this session recorded after `target_turn` and removes those undo records. Changes of
+/// other sessions stay, and so do records without a session when `session` names one. Returns the count restored.
+pub fn rewind_session(ctx: &Ctx, session: &str, target_turn: u64) -> usize {
+    let root = ctx.root.join("undo");
+    let _lock = crate::fslock::Lock::take(&root, "undo.lock").ok();
     let ids = undo_entries(ctx);
     let mut restored = 0;
     for id in ids.iter().rev() {
-        let dir = ctx.root.join("undo").join(id.to_string());
+        let dir = root.join(id.to_string());
         let meta: serde_json::Value = fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if meta["session"].as_str().unwrap_or("") != session {
+            continue;
+        }
         let turn = meta["turn"].as_u64().unwrap_or(0);
         if turn <= target_turn { break; }
         if let Some(path) = meta["path"].as_str().map(PathBuf::from) {
@@ -207,6 +240,12 @@ pub fn rewind_to(ctx: &Ctx, target_turn: u64) -> usize {
         let _ = fs::remove_dir_all(&dir);
     }
     restored
+}
+
+/// `rewind_session` for the session named by `_session` in the config of `ctx`. Without one it only touches records
+/// that have none, so a rewind never reverts the files of another session.
+pub fn rewind_to(ctx: &Ctx, target_turn: u64) -> usize {
+    rewind_session(ctx, &session_of(ctx), target_turn)
 }
 
 /// Takes back the last change of `write` or `edit`: the file gets its old content, a file that was new is removed.
@@ -615,13 +654,24 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
     }
-    let text = match fs::read_to_string(&p) {
+    let raw = match fs::read_to_string(&p) {
         Ok(t) => t,
         Err(e) => return format!("cannot read {}: {}", show(&p), e),
     };
     if replacements.is_empty() {
         return "nothing to do: give old and new, or a list edits with old and new per entry".to_string();
     }
+    // A file whose every line ends in CRLF is matched with LF line ends and written back with CRLF: the model sees
+    // `read` lines without the CR, so its old text has none. A file with mixed line ends is edited as it is.
+    let crlf = raw.contains("\r\n") && raw.matches('\n').count() == raw.matches("\r\n").count();
+    let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+    let normalized: Vec<Replacement>;
+    let replacements = if crlf {
+        normalized = replacements.iter().map(|(o, n, a)| (o.replace("\r\n", "\n"), n.replace("\r\n", "\n"), *a)).collect();
+        &normalized[..]
+    } else {
+        replacements
+    };
     let many = replacements.len() > 1;
     let (mut after, mut places, mut first_line, mut lines) = (text.clone(), 0usize, usize::MAX, (0usize, 0usize));
     let mut tolerant: Vec<String> = Vec::new();
@@ -671,7 +721,8 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     keep_for_undo(ctx, &p, &what);
     let level = crate::gates::edit_level(ctx, &p);
     let counted = after.clone();
-    match fs::write(&p, after) {
+    let out = if crlf { after.replace('\n', "\r\n") } else { after };
+    match fs::write(&p, out) {
         Ok(()) => {
             crate::gates::note(ctx, &p, level);
             record_edit(&p, &text, &counted);
@@ -702,19 +753,117 @@ pub fn glob(pattern: &str, text: &str) -> bool {
     go(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
 }
 
-/// Every file below `root`, as a path relative to it. Stops after 60,000 files.
+/// One line of a `.gitignore`.
+struct Rule {
+    pat: String,
+    /// The pattern holds a slash (not only at the end): it matches the path from the folder of the file, not a name at any depth.
+    anchored: bool,
+    dir_only: bool,
+    negate: bool,
+}
+
+/// The rules of one `.gitignore` and the folder they belong to.
+struct IgnoreSet {
+    base: PathBuf,
+    rules: Vec<Rule>,
+}
+
+type Ignores = Vec<std::rc::Rc<IgnoreSet>>;
+
+/// Reads the plain patterns of a `.gitignore`: `*`, `**`, `?`, a leading or inner `/`, a trailing `/` for folders, `!`
+/// to take a match back, `#` comments and `\#` or `\!` for a literal first character. Character classes are not read.
+fn parse_gitignore(text: &str) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for raw in text.lines() {
+        let mut line = raw.trim_end_matches(['\r', ' ']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let negate = line.starts_with('!');
+        if negate {
+            line = &line[1..];
+        }
+        if line.starts_with("\\#") || line.starts_with("\\!") {
+            line = &line[1..];
+        }
+        let dir_only = line.ends_with('/');
+        let line = line.trim_end_matches('/');
+        let anchored = line.contains('/');
+        let pat = line.trim_start_matches('/').to_string();
+        if !pat.is_empty() {
+            rules.push(Rule { pat, anchored, dir_only, negate });
+        }
+    }
+    rules
+}
+
+fn load_ignore(dir: &Path) -> Option<std::rc::Rc<IgnoreSet>> {
+    let text = fs::read_to_string(dir.join(".gitignore")).ok()?;
+    let rules = parse_gitignore(&text);
+    (!rules.is_empty()).then(|| std::rc::Rc::new(IgnoreSet { base: dir.to_path_buf(), rules }))
+}
+
+/// The `.gitignore` files that apply to `root`: those from the git root down to `root`, the outermost first.
+fn ignores_for(root: &Path) -> Ignores {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut chain: Vec<PathBuf> = vec![root.clone()];
+    for up in root.ancestors().skip(1).take_while(|_| !root.join(".git").exists()) {
+        chain.push(up.to_path_buf());
+        if up.join(".git").exists() {
+            break;
+        }
+    }
+    if !chain.last().map(|d| d.join(".git").exists()).unwrap_or(false) {
+        chain.truncate(1);          // no git folder above: only the file of the folder itself counts
+    }
+    chain.iter().rev().filter_map(|d| load_ignore(d)).collect()
+}
+
+/// True if the entry `path` is excluded by the rules. The last rule that matches wins, as in git.
+fn is_ignored(sets: &Ignores, path: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for set in sets {
+        let Ok(rel) = path.strip_prefix(&set.base) else { continue };
+        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        for r in &set.rules {
+            if r.dir_only && !is_dir {
+                continue;
+            }
+            let hit = if r.anchored { glob(&r.pat, &rel) } else { glob(&r.pat, name) };
+            if hit {
+                ignored = !r.negate;
+            }
+        }
+    }
+    ignored
+}
+
+/// `sets` plus the `.gitignore` of `dir`, for the entries below it.
+fn with_dir(sets: &Ignores, dir: &Path) -> Ignores {
+    let mut out = sets.clone();
+    if !sets.iter().any(|s| s.base == dir) {
+        out.extend(load_ignore(dir));
+    }
+    out
+}
+
+/// Every file below `root`, as a path relative to it. Folders in `SKIP` and what a `.gitignore` of the project excludes
+/// are left out. Stops after 60,000 files.
 fn walk(root: &Path) -> Vec<String> {
-    let (mut out, mut stack) = (Vec::new(), vec![root.to_path_buf()]);
-    while let Some(dir) = stack.pop() {
+    let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let (mut out, mut stack) = (Vec::new(), vec![(root.to_path_buf(), ignores_for(root))]);
+    while let Some((dir, sets)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let sets = with_dir(&sets, &dir);
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
-                if !SKIP.contains(&name.as_str()) {
-                    stack.push(e.path());
+                if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) {
+                    stack.push((e.path(), sets.clone()));
                 }
-            } else if kind.is_file() {
+            } else if kind.is_file() && !is_ignored(&sets, &e.path(), false) {
                 // The parts are joined with /, so a pattern such as src/**/*.rs and the output read the same on Windows.
                 if let Ok(rel) = e.path().strip_prefix(root) {
                     out.push(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"));
@@ -806,14 +955,16 @@ pub fn grep(ctx: &Ctx, text: &str, dir: &str, files: &str, regex: bool, cwd: &st
 
 /// Folders and files below a folder as an indented list. `depth` is the number of levels, 2 when 0. Deeper folders show their file count.
 pub fn tree(dir: &str, depth: usize, cwd: &str) -> String {
-    fn count(dir: &Path) -> usize {
+    fn count(dir: &Path, sets: &Ignores) -> usize {
+        let sets = with_dir(sets, dir);
         fs::read_dir(dir).map(|d| d.flatten().map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() && !SKIP.contains(&e.file_name().to_string_lossy().as_ref()) => count(&e.path()),
-            Ok(t) if t.is_file() => 1,
+            Ok(t) if t.is_dir() && !SKIP.contains(&e.file_name().to_string_lossy().as_ref()) && !is_ignored(&sets, &e.path(), true) => count(&e.path(), &sets),
+            Ok(t) if t.is_file() && !is_ignored(&sets, &e.path(), false) => 1,
             _ => 0,
         }).sum()).unwrap_or(0)
     }
-    fn go(dir: &Path, level: usize, depth: usize, out: &mut Vec<String>) {
+    fn go(dir: &Path, level: usize, depth: usize, out: &mut Vec<String>, sets: &Ignores) {
+        let sets = with_dir(sets, dir);
         let mut entries: Vec<(bool, String, PathBuf)> = fs::read_dir(dir).map(|d| d.flatten()
             .map(|e| (e.file_type().map(|t| t.is_dir()).unwrap_or(false), e.file_name().to_string_lossy().to_string(), e.path())).collect()).unwrap_or_default();
         entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -823,14 +974,16 @@ pub fn tree(dir: &str, depth: usize, cwd: &str) -> String {
             }
             let pad = "  ".repeat(level);
             if !is_dir {
-                out.push(format!("{}{}", pad, name));
-            } else if SKIP.contains(&name.as_str()) {
+                if !is_ignored(&sets, &path, false) {
+                    out.push(format!("{}{}", pad, name));
+                }
+            } else if SKIP.contains(&name.as_str()) || is_ignored(&sets, &path, true) {
                 out.push(format!("{}{}/ (not listed)", pad, name));
             } else if level + 1 >= depth {
-                out.push(format!("{}{}/ ({} files)", pad, name, count(&path)));
+                out.push(format!("{}{}/ ({} files)", pad, name, count(&path, &sets)));
             } else {
                 out.push(format!("{}{}/", pad, name));
-                go(&path, level + 1, depth, out);
+                go(&path, level + 1, depth, out, &sets);
             }
         }
     }
@@ -839,7 +992,8 @@ pub fn tree(dir: &str, depth: usize, cwd: &str) -> String {
         return format!("{} is no folder", show(&root));
     }
     let mut out = Vec::new();
-    go(&root, 0, if depth == 0 { 2 } else { depth.min(6) }, &mut out);
+    let real = root.canonicalize().unwrap_or_else(|_| root.clone());
+    go(&real, 0, if depth == 0 { 2 } else { depth.min(6) }, &mut out, &ignores_for(&real));
     format!("{}{}\n{}", show(&root), if out.len() >= 300 { ", the first 300 entries" } else { "" }, out.join("\n"))
 }
 
@@ -1249,6 +1403,123 @@ mod tests {
         assert_eq!(rewind_to(&ctx, 1), 2);
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one");
         assert!(!dir.join("b.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_of_a_crlf_file_matches_without_the_cr_and_keeps_every_line_end() {
+        let (ctx, dir) = ctx("crlf", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("w.txt"), "one\r\ntwo\r\n    three\r\n    four\r\n").unwrap();
+        // a multi-line old text with LF line ends
+        assert!(edit(&ctx, "w.txt", &one("one\ntwo\n", "uno\ndos\n"), &cwd).starts_with("done"));
+        assert_eq!(fs::read_to_string(dir.join("w.txt")).unwrap(), "uno\r\ndos\r\n    three\r\n    four\r\n");
+        // a single-line old text whose new text has two lines
+        assert!(edit(&ctx, "w.txt", &one("    four", "    four\nfive"), &cwd).starts_with("done"));
+        assert_eq!(fs::read_to_string(dir.join("w.txt")).unwrap(), "uno\r\ndos\r\n    three\r\n    four\r\nfive\r\n");
+        // the indentation-tolerant match works on the normalized text too
+        assert!(edit(&ctx, "w.txt", &one("three\nfour", "3\n4"), &cwd).starts_with("done"));
+        assert_eq!(fs::read_to_string(dir.join("w.txt")).unwrap(), "uno\r\ndos\r\n    3\r\n    4\r\nfive\r\n");
+        // a file with mixed line ends is left in its own style: the LF line stays LF
+        fs::write(dir.join("m.txt"), "a\r\nb\nc\r\n").unwrap();
+        assert!(edit(&ctx, "m.txt", &one("b", "B"), &cwd).starts_with("done"));
+        assert_eq!(fs::read_to_string(dir.join("m.txt")).unwrap(), "a\r\nB\nc\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_marks_a_cut_line_and_refuses_a_file_over_20_mb() {
+        let (ctx, dir) = ctx("read-limits", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("long.txt"), format!("short\n{}\nÄ{}\n", "x".repeat(450), "y".repeat(399))).unwrap();
+        let said = read(&ctx, "long.txt", 0, 0, &cwd);
+        assert!(said.contains("    2  ") && said.contains(&format!("{} (line cut at 400 characters)", "x".repeat(400))), "{}", said);
+        assert!(!said.contains(&"x".repeat(401)), "{}", said);
+        assert_eq!(said.matches("line cut at 400").count(), 1, "a line of exactly 400 characters is not cut: {}", said);
+        let big = fs::File::create(dir.join("big.log")).unwrap();
+        big.set_len(READ_MAX_BYTES + 1).unwrap();
+        let refused = read(&ctx, "big.log", 0, 0, &cwd);
+        assert!(refused.starts_with("NOT read.") && refused.contains("offset and limit") && refused.contains("grep"), "{}", refused);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_grep_and_tree_leave_out_what_the_gitignore_of_the_project_excludes() {
+        let (ctx, dir) = ctx("gitignore", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        for (path, text) in [(".gitignore", "# build\n*.log\nbuild/\n/secret.txt\ndocs/**/draft.md\n!keep.log\nout\n"),
+                             ("a.rs", "needle"), ("run.log", "needle"), ("keep.log", "needle"), ("secret.txt", "needle"),
+                             ("sub/secret.txt", "needle"), ("build/x.rs", "needle"), ("src/build/y.rs", "needle"),
+                             ("docs/a/draft.md", "needle"), ("docs/a/final.md", "needle"), ("out/z.rs", "needle"),
+                             ("sub/.gitignore", "local.txt\n"), ("sub/local.txt", "needle"), ("sub/shown.txt", "needle")] {
+            let p = dir.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        let found = find("", "", &cwd);
+        let files: Vec<&str> = found.lines().skip(1).collect();
+        assert_eq!(files, vec![".gitignore", "a.rs", "docs/a/final.md", "keep.log", "sub/.gitignore", "sub/secret.txt", "sub/shown.txt"], "{}", found);
+        let hits = grep(&ctx, "needle", "", "", false, &cwd);
+        assert!(hits.contains("a.rs:1") && hits.contains("keep.log:1") && hits.contains("sub/shown.txt:1"), "{}", hits);
+        for ignored in ["run.log", "build/", "src/build", "docs/a/draft.md", "out/", "local.txt"] {
+            assert!(!hits.contains(ignored), "{} was searched: {}", ignored, hits);
+        }
+        let shown = tree("", 3, &cwd);
+        assert!(shown.contains("a.rs") && shown.contains("out/ (not listed)") && !shown.contains("run.log") && !shown.contains("local.txt"), "{}", shown);
+        // a folder inside a git checkout takes the .gitignore of the checkout root too
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("sub/other.log"), "needle").unwrap();
+        let inner = find("", "sub", &cwd);
+        assert!(inner.contains("shown.txt") && !inner.contains("other.log"), "{}", inner);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewind_in_one_session_leaves_the_changes_of_another_session_alone() {
+        let (mut ctx, dir) = ctx("rewind-sessions", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        ctx.cfg["_session"] = serde_json::json!("session-a");
+        ctx.cfg["_turn"] = serde_json::json!(1);
+        assert!(write(&ctx, "a.txt", "a1", &cwd).starts_with("done"));
+        ctx.cfg["_turn"] = serde_json::json!(2);
+        assert!(write(&ctx, "a.txt", "a2", &cwd).starts_with("done"));
+        ctx.cfg["_session"] = serde_json::json!("session-b");
+        ctx.cfg["_turn"] = serde_json::json!(1);
+        assert!(write(&ctx, "b.txt", "b1", &cwd).starts_with("done"));
+        ctx.cfg["_turn"] = serde_json::json!(2);
+        assert!(write(&ctx, "b.txt", "b2", &cwd).starts_with("done"));
+        // Session B goes back to turn 1: only b.txt changes, a.txt keeps what session A wrote in turn 2.
+        assert_eq!(rewind_to(&ctx, 1), 1);
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b1");
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a2");
+        assert_eq!(rewind_session(&ctx, "session-a", 0), 2);
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_workers_get_distinct_undo_ids() {
+        let (ctx, dir) = ctx("undo-race", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        fs::create_dir_all(&dir).unwrap();
+        let handles: Vec<_> = (0..8).map(|i| {
+            let (ctx, cwd) = (ctx.clone(), cwd.clone());
+            std::thread::spawn(move || {
+                for j in 0..5 {
+                    assert!(write(&ctx, &format!("f{}-{}.txt", i, j), "x", &cwd).starts_with("done"));
+                }
+            })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        let ids = undo_entries(&ctx);
+        assert_eq!(ids.len(), 40, "a record was overwritten: {:?}", ids);
+        for id in ids {
+            let meta = fs::read_to_string(ctx.root.join("undo").join(id.to_string()).join("meta.json")).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&meta).is_ok(), "{}", meta);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

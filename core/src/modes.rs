@@ -309,6 +309,11 @@ thread_local! {
     static CALLER_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
+/// The stop flag of the turn that runs on this thread, if `with_cancel` set one. The `run` tool watches it.
+pub fn current_cancel() -> Option<Arc<AtomicBool>> {
+    CALLER_CANCEL.with(|c| c.borrow().clone())
+}
+
 /// Runs a turn with the stop flag of its chat visible to `hand_off` on this thread.
 pub fn with_cancel<T>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     let before = CALLER_CANCEL.with(|c| c.replace(Some(cancel.clone())));
@@ -554,7 +559,7 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
     let items = vec![json!({"k": "note", "label": "mode", "t": format!("mode {} · hand-off from {}", req.to, req.from), "c": [120, 170, 180]}),
                      json!({"k": "user", "t": req.task.trim()}), json!({"k": "reply", "t": text})];
     crate::sessions::save_transcript(ctx, &session, &items);
-    crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
+    let _ = crate::sessions::record(ctx, &session, &format!("[hand-off from {}] {}", req.from, req.task), 1, (0, 0));
     Ok(Outcome { text, summary, card, session, tainted })
 }
 
