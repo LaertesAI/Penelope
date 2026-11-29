@@ -72,6 +72,9 @@ penelope app on NAME         the app the launcher marks as chosen
 penelope app off             no app is the chosen one; the folders stay
 penelope app remove NAME     delete an installed app and its folder
 penelope app show NAME       the TUI view of a built-in app, or the path of its HTML entry
+penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EUR]
+                              run a workflow script; `workflow list` names them, `workflow runs` lists the runs,
+                              `workflow status ID` shows one run, `workflow stop ID` ends it
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json
@@ -560,7 +563,7 @@ fn main() {
                 std::process::exit(2);
             }
             ctx.cfg["prices"][parts[0]] = serde_json::json!([parts[1].parse::<f64>().unwrap(), parts[2].parse::<f64>().unwrap()]);
-            let _ = std::fs::write(ctx.root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap());
+            let _ = config::save_paths(&ctx, &[&["prices", parts[0]]]);
             println!("price for {}: {} / {} dollars per million tokens", parts[0], parts[1], parts[2]);
         }
         "consolidate" => {
@@ -596,7 +599,7 @@ fn main() {
             Some(word @ ("gate" | "report" | "off" | "on")) => {
                 let mut ctx = ctx.clone();
                 ctx.cfg["check"]["mode"] = serde_json::json!(if word == "on" { "gate" } else { word });
-                let _ = std::fs::write(ctx.root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap_or_default());
+                let _ = config::save_paths(&ctx, &[&["check", "mode"]]);
                 print!("{}", checker::status(&ctx));
             }
             _ => {
@@ -1345,5 +1348,6 @@ mod tests {
         assert!(HELP.contains("penelope factory new NAME --profile P (--every 3h | --at HH:MM)"), "{}", HELP);
         assert!(HELP.contains("penelope factory list") && HELP.contains("penelope factory run NAME") && HELP.contains("penelope factory stop NAME"), "{}", HELP);
         assert!(HELP.contains("penelope acp") && HELP.contains("Agent Client Protocol"), "{}", HELP);
+        assert!(HELP.contains("penelope workflow run NAME|FILE") && HELP.contains("penelope models [PROVIDER]"), "{}", HELP);
     }
 }
