@@ -1888,11 +1888,7 @@ pub fn run_passthrough<R: BufRead + Send + 'static, W: Write + Send + 'static>(o
     let (killer, over, grace, max_line) = (process.clone(), finished.clone(), opts.grace, opts.max_line);
     std::thread::spawn(move || {
         let mut line: Vec<u8> = Vec::new();
-        loop {
-            match read_line_capped(&mut client_in, &mut line, max_line) {
-                Ok(Line::Full) => {}
-                _ => break,
-            }
+        while let Ok(Line::Full) = read_line_capped(&mut client_in, &mut line, max_line) {
             if to_child.write_all(&line).and_then(|_| to_child.flush()).is_err() {
                 break;
             }
@@ -1909,11 +1905,7 @@ pub fn run_passthrough<R: BufRead + Send + 'static, W: Write + Send + 'static>(o
     });
     let mut reader = std::io::BufReader::new(from_child);
     let mut line: Vec<u8> = Vec::new();
-    loop {
-        match read_line_capped(&mut reader, &mut line, opts.max_line) {
-            Ok(Line::Full) => {}
-            _ => break,
-        }
+    while let Ok(Line::Full) = read_line_capped(&mut reader, &mut line, opts.max_line) {
         if client_out.write_all(&line).and_then(|_| client_out.flush()).is_err() {
             break;
         }
