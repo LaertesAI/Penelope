@@ -327,6 +327,12 @@ fn sd_quote(text: &str) -> String {
     out
 }
 
+/// A path for `WorkingDirectory=`. systemd takes the rest of the line as the path and does not remove quotes there, so
+/// a quoted path is "not absolute" and the unit never starts. Spaces stay as they are; `%` is escaped as a specifier.
+fn sd_path(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").replace('%', "%%")
+}
+
 #[allow(dead_code)]          // the macOS renderer; its text is still tested on every host
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
@@ -346,7 +352,7 @@ fn systemd_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
     let mut service = format!(
         "[Unit]\nDescription=Penelope factory {}: {}\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nType=oneshot\nWorkingDirectory={}\n{}ExecStart={}\nTimeoutStartSec=infinity\nNice=10\n",
-        f.name, description, sd_quote(&project_dir(ctx).to_string_lossy()), path, runner_text(ctx, f));
+        f.name, description, sd_path(&project_dir(ctx).to_string_lossy()), path, runner_text(ctx, f));
     service.push_str("\n[Install]\nWantedBy=default.target\n");
     let timer = format!(
         "[Unit]\nDescription=Penelope factory {} · {}\n\n[Timer]\n{}\nUnit=penelope-factory-{}.service\n\n\
@@ -693,7 +699,12 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
     fs::create_dir_all(log_dir(ctx, &f.name)).map_err(|e| format!("cannot make {}: {}", log_dir(ctx, &f.name).display(), e))?;
     let said = match scheduler_enable(ctx, &f) {
         Ok(text) => text,
-        Err(e) => return Err(format!("the unit files are written ({}), but the timer was not enabled: {}", written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), e)),
+        Err(e) => {
+            // A timer that did not start leaves no files behind; a later install starts clean.
+            let _ = scheduler_disable(ctx, &f);
+            for p in &written { let _ = fs::remove_file(p); }
+            return Err(format!("the timer was not enabled, and the unit files were removed again: {}", e));
+        }
     };
     f.armed = true;
     f.installed = platform_name().to_string();
@@ -708,7 +719,9 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
 pub fn stop(ctx: &Ctx, name: &str) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     let mut notes = Vec::new();
-    if f.armed || !f.installed.is_empty() {
+    // Unit files left by a failed install count too: they are removed with the timer.
+    let leftover = units(ctx, &f).iter().any(|u| unit_dir(ctx, &f).join(&u.name).exists());
+    if f.armed || !f.installed.is_empty() || leftover {
         match scheduler_disable(ctx, &f) {
             Ok(text) if !text.is_empty() => notes.push(text),
             Ok(_) => {}

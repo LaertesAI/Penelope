@@ -5226,6 +5226,22 @@ mod tests {
     }
 
     #[test]
+    fn permissions_without_an_argument_shows_the_table_and_a_pair_sets_a_group() {
+        let mut a = app();
+        a.command("/permissions");
+        match &a.overlay {
+            Overlay::Pager { title, lines, .. } => {
+                assert_eq!(title, "Permissions");
+                assert!(lines.join("\n").contains("subagents"), "{:?}", lines);
+            }
+            _ => panic!("/permissions must open the pager, items: {:?}", a.items.len()),
+        }
+        a.overlay = Overlay::None;
+        a.command("/permissions web ask");
+        assert_eq!(a.ctx.cfg["permissions"]["web"], serde_json::json!("ask"));
+    }
+
+    #[test]
     fn factory_list_and_help_show_the_factory_command() {
         let mut a = app();
         a.command("/factory list");
