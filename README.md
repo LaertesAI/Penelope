@@ -359,6 +359,7 @@ penelope mcp add NAME COMMAND [ARGS...] [--allow]
 penelope mcp remove NAME
 penelope mcp allow|deny NAME
 penelope mcp call SERVER TOOL JSON
+penelope mitos bridge [--shared NAME] [--pool N] -- COMMAND   # Mitos in front of any MCP server (docs/MITOS-BRIDGE.md)
 penelope doctor
 ```
 

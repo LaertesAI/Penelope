@@ -1420,6 +1420,81 @@ pub fn run_passthrough<R: BufRead + Send + 'static, W: Write + Send + 'static>(o
     Ok(())
 }
 
+// ---------- command line ----------
+
+pub const USAGE: &str = "usage: penelope mitos bridge [--shared NAME] [--pool N] [--jobs DIR] [--trust 0|1] [--timeout SECONDS] -- COMMAND [ARGS...] | penelope mitos status NAME | penelope mitos connect NAME";
+
+/// The options of `penelope mitos bridge`. `args` is everything after `bridge`; the child's command line follows `--`.
+pub fn parse_bridge(args: &[String]) -> Result<Options, String> {
+    let split = args.iter().position(|a| a == "--").ok_or_else(|| format!("NOT started. Put the command of the server after --. {}", USAGE))?;
+    let (flags, command) = (&args[..split], &args[split + 1..]);
+    let Some(program) = command.first() else { return Err(format!("NOT started. No command after --. {}", USAGE)) };
+    let mut opts = Options::new(program, &command[1..]);
+    let mut i = 0;
+    while i < flags.len() {
+        let value = |i: usize| flags.get(i + 1).cloned().ok_or_else(|| format!("NOT started. {} needs a value. {}", flags[i], USAGE));
+        match flags[i].as_str() {
+            "--shared" => opts.shared = Some(value(i)?),
+            "--pool" => {
+                let n: usize = value(i)?.parse().map_err(|_| "NOT started. --pool takes a number from 1 to 32.".to_string())?;
+                if !(1..=32).contains(&n) {
+                    return Err("NOT started. --pool takes a number from 1 to 32.".to_string());
+                }
+                opts.pool = n;
+            }
+            "--jobs" => opts.jobs = Some(PathBuf::from(value(i)?)),
+            "--trust" => {
+                opts.trust = match value(i)?.as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    _ => return Err("NOT started. --trust is 0 (outside code, the default) or 1 (a server of this project).".to_string()),
+                }
+            }
+            "--timeout" => {
+                let n: u64 = value(i)?.parse().map_err(|_| "NOT started. --timeout takes seconds from 1 to 3600.".to_string())?;
+                if !(1..=3600).contains(&n) {
+                    return Err("NOT started. --timeout takes seconds from 1 to 3600.".to_string());
+                }
+                opts.timeout = Duration::from_secs(n);
+            }
+            other => return Err(format!("NOT started. Unknown option {}. {}", other, USAGE)),
+        }
+        i += 2;
+    }
+    if let Some(name) = &opts.shared {
+        check_name(name)?;
+    }
+    Ok(opts)
+}
+
+/// `penelope mitos ...`. `args` is everything after `mitos`.
+pub fn cli(ctx: &Ctx, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("bridge") => {
+            let opts = parse_bridge(&args[1..])?;
+            match Bridge::start(ctx, opts.clone())? {
+                Started::PassThrough if opts.shared.is_some() => {
+                    Err("NOT started. The server already speaks Mitos 2 with batch and shared. Run it as it is: a bridge adds nothing.".to_string())
+                }
+                Started::PassThrough => run_passthrough(&opts, std::io::BufReader::new(std::io::stdin()), std::io::stdout()),
+                Started::Bridge(bridge) if opts.shared.is_some() => {
+                    eprintln!("penelope mitos bridge: serving {} (pool {}). Status: penelope mitos status {}", opts.shared.as_deref().unwrap_or(""), opts.pool, opts.shared.as_deref().unwrap_or(""));
+                    bridge.run_shared()
+                }
+                Started::Bridge(bridge) => {
+                    bridge.serve(std::io::stdin().lock(), std::io::stdout());
+                    bridge.wait_idle();
+                    bridge.shutdown();
+                    Ok(())
+                }
+            }
+        }
+        Some("status") if args.len() == 2 => status(ctx, &args[1]).map(|text| print!("{}", text)),
+        Some("connect") if args.len() == 2 => connect_stdio(ctx, &args[1]),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2410,5 +2485,21 @@ for line in sys.stdin:
         c.close();
         bridge.shutdown();
         runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_command_line_is_checked_and_the_child_keeps_its_own_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let opts = parse_bridge(&a(&["--shared", "files", "--pool", "3", "--jobs", "j", "--trust", "1", "--timeout", "9", "--", "srv", "--root", "x", "--pool", "7"])).unwrap();
+        assert_eq!((opts.shared.as_deref(), opts.pool, opts.trust, opts.timeout), (Some("files"), 3, 1, Duration::from_secs(9)));
+        assert_eq!(opts.jobs, Some(PathBuf::from("j")));
+        assert_eq!((opts.command.as_str(), opts.args), ("srv", a(&["--root", "x", "--pool", "7"])));
+        let plain = parse_bridge(&a(&["--", "srv"])).unwrap();
+        assert_eq!((plain.shared, plain.pool, plain.trust), (None, 1, 0));
+        for bad in [vec!["srv"], vec!["--"], vec!["--pool", "0", "--", "s"], vec!["--pool", "x", "--", "s"], vec!["--trust", "2", "--", "s"],
+                    vec!["--shared", "a b", "--", "s"], vec!["--shared", "--", "s"], vec!["--nope", "1", "--", "s"], vec!["--timeout", "0", "--", "s"]] {
+            let err = parse_bridge(&a(&bad)).unwrap_err();
+            assert!(err.starts_with("NOT started"), "{:?}: {}", bad, err);
+        }
     }
 }

@@ -173,6 +173,10 @@ penelope mcp deny-tool SERVER TOOL
                               deny one tool of an allowed server
 penelope mcp call SERVER TOOL JSON
                               call one tool of an MCP server
+penelope mitos bridge [--shared NAME] [--pool N] [--jobs DIR] [--trust 0|1] -- COMMAND [ARGS...]
+                              put Mitos (index, describe, attachments, jobs) in front of any MCP server
+penelope mitos status NAME    queue, revision and clients of a shared bridge
+penelope mitos connect NAME   copy stdin and stdout to a shared bridge, for a client that starts commands
 penelope serve [--bind HOST:PORT] [--allow-remote] [--print-config]
                               the local HTTP API: search, read, embed, rerank, redact
 penelope work new NAME        make a git worktree for one task under .penelope/worktrees
@@ -186,7 +190,9 @@ fn main() {
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;
-    if let Some(i) = args.iter().position(|a| a == "--root") {
+    // A `--root` after `--` belongs to the server that `penelope mitos bridge` starts.
+    let own_flags = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if let Some(i) = args[..own_flags].iter().position(|a| a == "--root") {
         if i + 1 < args.len() {
             root_arg = Some(args[i + 1].clone());
             args.drain(i..i + 2);
@@ -237,7 +243,7 @@ fn main() {
     claudecli::configure(&ctx.cfg);
     // A board older than board.ttl_hours is consolidated before the command runs. Stdout stays free: a protocol server
     // and a JSON stream read it.
-    if !matches!(cmd, "board" | "mcp" | "acp") {
+    if !matches!(cmd, "board" | "mcp" | "acp" | "mitos") {
         if let Some(report) = board::consolidate_if_due(&ctx) {
             eprintln!("penelope: the whiteboard was consolidated. {}", report.text().lines().next().unwrap_or(""));
         }
@@ -797,6 +803,13 @@ fn main() {
             // A turn in a work mode starts this server with PENELOPE_MODE: the tool list and the checks follow it.
             let ctx = modes::from_env(&ctx);
             mcp::serve(&ctx)
+        }
+        "mitos" => {
+            // Stdout belongs to the protocol, so a refusal goes to stderr.
+            if let Err(e) = mitosbridge::cli(&ctx, &args[1..]) {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
         }
         "acp" => {
             if let Err(e) = acp::run(&ctx) {

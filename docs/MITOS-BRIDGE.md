@@ -6,7 +6,9 @@ Mitos Bridge puts Mitos in front of any existing MCP server without changing tha
 
 ## Command
 
-`penelope mitos bridge [--shared NAME] [--pool N] [--jobs DIR] -- COMMAND ARGS...`
+`penelope mitos bridge [--shared NAME] [--pool N] [--jobs DIR] [--trust 0|1] [--timeout SECONDS] -- COMMAND ARGS...`
+
+`penelope mitos status NAME` prints the queue, the revision and the clients of a shared bridge. `penelope mitos connect NAME` copies stdin and stdout to a shared bridge, for a client that starts its servers as commands. A flag after `--` belongs to the server.
 
 The bridge starts COMMAND as a child MCP server over stdio and speaks MCP plus Mitos to its own clients.
 
@@ -34,3 +36,20 @@ The bridge announces `{"version": 2, "features": ["index", "describe", "listHash
 ## Measure before calling it better
 
 On the same 20 cluster tasks with one shared file-editing server: three parts with their own server copies against three parts on one shared bridge. Count lost or overwritten writes, conflicts reported, wall time and tokens. Then one part sending its 10 tool calls as one `mitos/batch` against 10 single calls: model rounds and input tokens.
+
+## How it is built
+
+Code: `core/src/mitosbridge.rs`. Tests: the same file and `cli/tests/mitos_bridge_cli.rs`.
+
+- Handshake: the bridge sends the child a manifest of version 0 without features. A Mitos child then sends full specs and keeps results inline. An index entry without a schema is described, so the hash always covers full specs. The bridge reads the list again after `notifications/tools/list_changed`.
+- Pass-through: a child with version 2, `batch` and `shared` is started again with its pipes copied unchanged. With `--shared` the bridge stops with a message, because many clients cannot share one pass-through pipe.
+- Features: `shared` is announced only by a bridge that serves a socket.
+- Attachments: a client that announced `attachments` gets a resource link for a text result over the threshold and for an image over it. The level of the link is the level of the results.
+- `ifRevision` goes next to `name` in `tools/call`, or into `_meta["laertes/mitos"]`. It never reaches the child. The check runs when the write leaves the queue, so writes ahead of it count. A refusal does not raise the revision. In shared mode the revision is kept in `.penelope/mitos/NAME/state.json`, so a restart does not reset it. Every `tools/call` result carries `_meta["laertes/mitos"].revision`.
+- Pool: the first child serves every write. A read takes the last free child, so it rarely waits for a write.
+- Jobs: `mitos/batch` answers `{id, state, calls}`. The progress token is `_meta.progressToken` of the request, and each finished call sends `notifications/progress`. `mitos/job` returns the document with level `_meta`.
+- Context reaches a call only through the properties its schema declares: `note` or `context` (text), `attachments` (uris), `images` or `image` (MCP image content), else `image_paths` or `image_path` (file paths). An argument the call sets itself stays. A base64 image is written to `DIR/<id>/`. An image by path is read only inside the project, the plugin folders or the job folder.
+- Restart: every job document names its bridge (the shared name, or a hash of the command line). A running job holds an exclusive lock on `<id>.lease`, which the system drops when the process dies. A new bridge takes over its own unfinished jobs whose lease is free. A call that was running becomes `failed` and is not run again. `stop_on_error` then applies as in a live job: with true the queued calls are skipped, with false they run.
+- Plain mode: when the client closes stdin, the bridge finishes running jobs before it exits.
+- Windows: shared mode listens on 127.0.0.1 with a random port and a token in `.penelope/mitos/NAME/token`. The first line of a client is `{"token": "..."}`. A named pipe needs Windows system calls that the standard library lacks. Unix uses a socket in `.penelope/mitos/NAME/sock` with mode 0600, or in the temporary folder when the path is over 90 bytes. `info.json` in the folder names the endpoint.
+
