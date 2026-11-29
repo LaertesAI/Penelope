@@ -14,6 +14,8 @@ penelope chat --resume N      go on with session N of the list
 penelope ask \"TEXT\"           one question, one answer
 penelope ask --json \"TEXT\"    the same turn as newline-delimited JSON events
 penelope ask --mode NAME \"TEXT\"
+penelope ask --continue \"TEXT\"   go on with the last session; --resume ID goes on with another
+(piped stdin is added to the question as a fenced block)
                               one question in a work mode: chat, work, agents or code
 penelope chat --mode NAME     start the chat in a work mode (shift+tab and /mode switch it)
 penelope init                 create a .penelope folder in this directory
@@ -231,7 +233,7 @@ fn main() {
                 let payload: serde_json::Value = args.get(3).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_else(|| serde_json::json!({}));
                 match route::dispatch(&ctx, &args[2], &payload) {
                     Ok(text) => println!("{}", text),
-                    Err(e) => println!("{}", e),
+                    Err(e) => { loom::warn(&e); std::process::exit(1); }
                 }
             }
             _ => print!("{}", forge::list(&ctx)),
@@ -787,27 +789,38 @@ fn main() {
             println!("{}", tools::run(&ctx, &rest.join(" "), &question, ""));
         }
         "ask" => {
-            let mut json = false;
+            let (mut json, mut cont) = (false, false);
             let mut words = Vec::new();
-            let mut work_mode = String::new();
+            let (mut work_mode, mut resume_key) = (String::new(), None::<String>);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 if arg == "--json" { json = true; }
+                else if arg == "--continue" { cont = true; }
+                else if arg == "--resume" { resume_key = Some(rest.next().cloned().unwrap_or_default()); }
                 else if arg == "--mode" { work_mode = rest.next().cloned().unwrap_or_default(); }
                 else { words.push(arg.clone()); }
             }
-            let text = words.join(" ");
-            if text.trim().is_empty() || (args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode)) {
-                loom::warn(&format!("usage: penelope ask [--json] [--mode {}] \"TEXT\"", modes::NAMES.join("|")));
+            let piped = read_piped_stdin();
+            let text = ask_prompt(&words.join(" "), piped.as_deref());
+            let bad_resume = resume_key.as_deref().map(|k| k.is_empty() || k.starts_with("--")).unwrap_or(false) || (cont && resume_key.is_some());
+            if text.trim().is_empty() || bad_resume || (args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode)) {
+                loom::warn(&format!("usage: penelope ask [--json] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
                 std::process::exit(2);
             }
-            let mut chat = backend::Chat::new();
+            let key = if cont { Some("1".to_string()) } else { resume_key };
+            let mut chat = match key {
+                Some(key) => match sessions::pick(&ctx, &key) {
+                    Some(entry) => backend::Chat::resume(&ctx, &entry),
+                    None => {
+                        loom::warn(&if cont { "no session to continue (penelope sessions)".to_string() } else { format!("no session {} in the list (penelope sessions)", key) });
+                        std::process::exit(2);
+                    }
+                },
+                None => backend::Chat::new(),
+            };
             chat.mode = work_mode;
-            if json {
-                if !answer_json(&ctx, &mut chat, &text) { std::process::exit(1); }
-            } else {
-                answer(&ctx, &mut chat, &text);
-            }
+            let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer(&ctx, &mut chat, &text) };
+            if !ok { std::process::exit(1); }
         }
         // Hidden: N turns in one chat the way the TUI runs them, one line with the wall time of each. For timing runs.
         "bench-turns" if args.len() >= 3 => {
@@ -1038,14 +1051,36 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
         Some("find") => println!("{}", graph::find_text(ctx, &args[1..].join(" "), 8)),
         Some("export") => match graph::export_cmd(ctx, &args[1..]) {
             Ok(report) => println!("{}", report),
-            Err(e) => loom::warn(&e),
+            Err(e) => { loom::warn(&e); std::process::exit(1); }
         },
-        Some(other) => loom::warn(&format!("unknown memory command: {}", other)),
+        Some(other) => { loom::warn(&format!("unknown memory command: {}", other)); std::process::exit(2); }
     }
+}
+
+/// What was piped into the process, or `None` for a terminal or an empty pipe. At most 1 MB; the rest is dropped.
+fn read_piped_stdin() -> Option<String> {
+    use std::io::Read;
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let _ = std::io::stdin().lock().take(1 << 20).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The prompt of `penelope ask`: the words, then the piped text in a fenced block. The fence is longer than any run of
+/// backticks in the text, so the text cannot close it.
+fn ask_prompt(words: &str, piped: Option<&str>) -> String {
+    let Some(piped) = piped else { return words.to_string() };
+    let longest = piped.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{}{}{}\n{}\n{}", words.trim_end(), if words.trim().is_empty() { "" } else { "\n\n" }, fence, piped, fence)
 }
 
 /// One turn as newline-delimited JSON events, for CI and editors. Only JSON goes to stdout.
 fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
+    let spent_before = cost::total_eur(ctx);
     let expanded = context::expand(ctx, text);
     let (notes, trail, _) = tools::recall_all(ctx, &expanded.text, 1600);
     let emit = |value: serde_json::Value| {
@@ -1066,7 +1101,9 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     match result {
         Ok(answer) => {
             emit(serde_json::json!({"event": "result", "text": answer, "tokens_in": chat.input_tokens, "tokens_out": chat.output_tokens,
-                                    "tool_calls": chat.trace.len(), "masked": masked}));
+                                    "tool_calls": chat.trace.len(), "masked": masked, "session": chat.session,
+                                    "cost_eur": (cost::total_eur(ctx) - spent_before).max(0.0),
+                                    "priced": cost::euro_for(ctx, ctx.cfg["main"]["model"].as_str().unwrap_or(""), 1, 1).is_some()}));
             true
         }
         Err(e) => {
@@ -1076,7 +1113,8 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     }
 }
 
-fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) {
+/// One turn in plain text. False when the model failed: `penelope ask` then exits 1.
+fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
     let expanded = context::expand(ctx, text);
     for note in &expanded.notes {
         loom::warn(note);
@@ -1107,6 +1145,9 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) {
                 loom::say(&format!("utis: {} items masked in the answer", masked));
             }
             loom::say(&format!("tokens so far: {} in, {} out", chat.input_tokens, chat.output_tokens));
+            if let Some(id) = &chat.session {
+                loom::say(&format!("session: {} (penelope ask --resume {} goes on with it)", id, id));
+            }
             loom::say(&format!("tool calls of this turn: {}, {} of them failed or refused", chat.trace.len(), chat.trace.iter().filter(|c| tools::in_trouble(c)).count()));
             if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) {
                 let _t = timing::span("post-turn: learn (weak model)");
@@ -1124,8 +1165,9 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) {
                     loom::say(&format!("learned skill: {}", name));
                 }
             }
+            true
         }
-        Err(e) => loom::warn(&e),
+        Err(e) => { loom::warn(&e); false }
     }
 }
 
@@ -1167,7 +1209,7 @@ fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
                         break;
                     }
                 }
-                context::Action::Turn(text) => answer(ctx, &mut chat, &text),
+                context::Action::Turn(text) => { answer(ctx, &mut chat, &text); }
                 context::Action::Agent(call) => match agents::parse(&call) {
                     Ok(spec) => {
                         let _ = agents::save(ctx, &spec);
