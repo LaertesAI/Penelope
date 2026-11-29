@@ -242,6 +242,25 @@ pub fn rewind_session(ctx: &Ctx, session: &str, target_turn: u64) -> usize {
     restored
 }
 
+/// Removes the undo records of one session without restoring any file: what a deleted session leaves behind. Records
+/// of other sessions and records without a session stay. Returns the count removed.
+pub fn drop_session_undo(ctx: &Ctx, session: &str) -> usize {
+    if session.is_empty() {
+        return 0;
+    }
+    let root = ctx.root.join("undo");
+    let _lock = crate::fslock::Lock::take(&root, "undo.lock").ok();
+    let mut removed = 0;
+    for id in undo_entries(ctx) {
+        let dir = root.join(id.to_string());
+        let meta: serde_json::Value = fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if meta["session"].as_str() == Some(session) && fs::remove_dir_all(&dir).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// `rewind_session` for the session named by `_session` in the config of `ctx`. Without one it only touches records
 /// that have none, so a rewind never reverts the files of another session.
 pub fn rewind_to(ctx: &Ctx, target_turn: u64) -> usize {

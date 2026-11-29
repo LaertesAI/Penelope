@@ -146,6 +146,8 @@ pub struct Profile {
     pub every: Option<String>,
     /// A factory schedule: `at` is a time of day, `HH:MM`, once a day.
     pub at: Option<String>,
+    /// A factory schedule: `cron` is `MIN HOUR DOM MON DOW` in its stored form (`cron.rs`).
+    pub cron: Option<String>,
     /// The one purpose of a factory profile. A factory uses it as the cluster goal when its registry entry has none.
     pub purpose: Option<String>,
     /// Independent answers for every worker part that does not set its own `quorum`. 1 (default) runs once, 2 runs
@@ -436,11 +438,20 @@ pub(crate) fn parse_profile(value: &Value, fallback_name: &str) -> Result<Profil
         Some(Value::Null) | None => None,
         Some(_) => return Err(format!("profile {}: at needs a time of day such as 09:30", name)),
     };
+    let cron = match value.get("cron") {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(crate::factories::normalize_cron(text)
+            .map_err(|e| format!("profile {}: {}", name, e))?),
+        Some(Value::String(_)) | Some(Value::Null) | None => None,
+        Some(_) => return Err(format!("profile {}: cron needs a schedule such as \"0 9 * * 1-5\"", name)),
+    };
     if every.is_some() && at.is_some() {
         return Err(format!("profile {}: use every or at, not both", name));
     }
+    if cron.is_some() && (every.is_some() || at.is_some()) {
+        return Err(format!("profile {}: use cron alone, not with every or at", name));
+    }
     let purpose = value["purpose"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(1000).collect::<String>());
-    Ok(Profile { name, workers: list, validator, max_models, max_depth, max_parallel, budget_eur, max_steps, retries, single_model, report_every, stuck_after, worktree, before, every, at, purpose, quorum, second_model, decider_model, shadow_of })
+    Ok(Profile { name, workers: list, validator, max_models, max_depth, max_parallel, budget_eur, max_steps, retries, single_model, report_every, stuck_after, worktree, before, every, at, cron, purpose, quorum, second_model, decider_model, shadow_of })
 }
 
 fn builtin(name: &str) -> Option<Profile> {
@@ -798,7 +809,8 @@ pub fn profiles_text(ctx: &Ctx) -> String {
                                       name, parts.join(", "), p.max_models, p.max_depth, p.max_parallel, p.retries,
                                       p.report_every, p.stuck_after, extra,
                                       p.every.as_deref().map(|e| format!("every {}", e))
-                                          .or_else(|| p.at.as_deref().map(|a| format!("daily at {}", a))).unwrap_or_default()));
+                                          .or_else(|| p.at.as_deref().map(|a| format!("daily at {}", a)))
+                                          .or_else(|| p.cron.as_deref().map(|c| format!("cron {}", c))).unwrap_or_default()));
             }
             Err(e) => out.push_str(&format!("{:<12} {}\n", name, e)),
         }
@@ -2501,7 +2513,32 @@ fn parse_eur(text: &str) -> Option<f64> {
 
 /// `run_cluster` with the euro baseline of the whole orchestration. Every cluster of one session therefore shares one
 /// `session_budget_eur`, beside its own `budget_eur`.
+/// Runs one cluster and, when it has ended, writes one line to the inbox (`cluster_done`, or the event of the factory
+/// the profile belongs to).
 fn run_cluster_inner(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<String, String> {
+    let before = crate::cost::total_eur(ctx);
+    let out = run_cluster_body(ctx, id, session_before);
+    if !matches!(&out, Ok(text) if text.contains("was already killed")) {
+        announce_end(ctx, id, before);
+    }
+    out
+}
+
+/// The inbox line of an ended cluster. A cluster that a parent started (a spawned part) is no line of its own.
+fn announce_end(ctx: &Ctx, id: &str, euro_before: f64) {
+    let Ok(c) = load(ctx, id) else { return };
+    if !matches!(c.state.as_str(), "done" | "failed" | "killed" | "blocked" | "stuck") || c.parent.is_some() {
+        return;
+    }
+    let result = format!("{} · {}/{} parts · {:.4} EUR{}", c.state, c.done, c.total, budget_spent(ctx, euro_before),
+                         if c.error.trim().is_empty() { String::new() } else { format!(" · {}", c.error.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()) });
+    if crate::factories::cluster_ended(ctx, &c.profile, c.state == "done", &result) {
+        return;
+    }
+    let _ = crate::inbox::push(ctx, "cluster_done", &format!("Cluster {} {}", c.name, c.state), &result, "", "cluster", &c.id);
+}
+
+fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<String, String> {
     let first = load(ctx, id)?;
     // The permissions of the profile narrow every tool call of this run, in its threads and its MCP children.
     let scoped = crate::permissions::scoped(ctx, crate::permissions::of_profile(ctx, &first.profile).as_ref());
@@ -3545,6 +3582,7 @@ pub fn profile_json(p: &Profile, name: &str) -> Value {
     if let Some(shadow_of) = &p.shadow_of { value["shadow_of"] = json!(shadow_of); }
     if let Some(every) = &p.every { value["every"] = json!(every); }
     if let Some(at) = &p.at { value["at"] = json!(at); }
+    if let Some(cron) = &p.cron { value["cron"] = json!(cron); }
     if let Some(purpose) = &p.purpose { value["purpose"] = json!(purpose); }
     value
 }
@@ -3949,6 +3987,13 @@ mod tests {
         assert!(c.output.contains("backend done") && c.output.contains("frontend done"));
         let memory = fs::read_to_string(memory_path(&ctx, &c.id)).unwrap();
         assert!(memory.contains("## backend") && memory.contains("## check") && memory.contains("PASS"), "{}", memory);
+        // The end of the run is one line in the inbox and a finished run card.
+        let events = crate::inbox::list(&ctx, false, None, 10);
+        assert!(events.iter().any(|e| e["kind"] == "cluster_done" && e["ref"].as_str() == Some(c.id.as_str())
+                                      && e["text"].as_str().unwrap_or("").starts_with("done · 3/3 parts")), "{:?}", events);
+        let cards = crate::api::run_cards(&ctx);
+        let card = cards["runs"].as_array().unwrap().iter().find(|r| r["id"].as_str() == Some(c.id.as_str())).expect("a card for the ended cluster");
+        assert_eq!((card["kind"].as_str(), card["state"].as_str(), card["done"].as_u64(), card["total"].as_u64()), (Some("cluster"), Some("done"), Some(3), Some(3)), "{}", card);
         let _ = fs::remove_dir_all(&dir);
     }
 

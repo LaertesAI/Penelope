@@ -30,6 +30,8 @@ pub struct Factory {
     pub goal: String,
     pub every: Option<String>,
     pub at: Option<String>,
+    /// A cron schedule `MIN HOUR DOM MON DOW` in its stored form (`cron.rs`). Exclusive with `every` and `at`.
+    pub cron: Option<String>,
     /// True when the unit is installed and enabled in the scheduler of this machine.
     pub armed: bool,
     /// `systemd`, `launchd`, `taskscheduler` or empty.
@@ -101,6 +103,13 @@ pub fn every_seconds(text: &str) -> Result<u64, String> {
     Ok(number * match &text[end..] { "m" => 60, "h" => 3600, "d" => 86_400, _ => 1 })
 }
 
+/// Normalizes a cron schedule `MIN HOUR DOM MON DOW` (`*`, numbers, lists `1,3`, ranges `1-5`, steps `*/15`, names
+/// `mon-fri` and `jan`) to its stored form with numbers: `0 9 * * mon-fri` becomes `0 9 * * 1-5`. The error names the
+/// field and the value.
+pub fn normalize_cron(text: &str) -> Result<String, String> {
+    crate::cron::parse(text).map(|c| c.canonical())
+}
+
 /// Normalizes a time of day to `HH:MM`.
 pub fn normalize_at(text: &str) -> Result<String, String> {
     let text = text.trim();
@@ -133,6 +142,7 @@ fn from_value(v: &Value) -> Option<Factory> {
         goal: v["goal"].as_str().unwrap_or("").to_string(),
         every: v["every"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         at: v["at"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        cron: v["cron"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         armed: v["armed"].as_bool().unwrap_or(false),
         installed: v["installed"].as_str().unwrap_or("").to_string(),
         created: v["created"].as_u64().unwrap_or(0),
@@ -145,7 +155,7 @@ fn from_value(v: &Value) -> Option<Factory> {
 fn to_value(f: &Factory) -> Value {
     json!({
         "name": f.name, "base": f.base, "profile": f.profile, "goal": f.goal,
-        "every": f.every, "at": f.at, "armed": f.armed, "installed": f.installed,
+        "every": f.every, "at": f.at, "cron": f.cron, "armed": f.armed, "installed": f.installed,
         "created": f.created, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result
     })
 }
@@ -200,9 +210,13 @@ fn one_line(text: &str) -> String {
 }
 
 fn schedule_text(f: &Factory) -> String {
-    match (&f.every, &f.at) {
-        (Some(every), _) => format!("every {}", every),
-        (_, Some(at)) => format!("daily at {}", at),
+    match (&f.every, &f.at, &f.cron) {
+        (Some(every), _, _) => format!("every {}", every),
+        (_, Some(at), _) => format!("daily at {}", at),
+        (_, _, Some(cron)) => match crate::cron::parse(cron) {
+            Ok(parsed) => format!("cron {} ({})", cron, parsed.describe()),
+            Err(_) => format!("cron {}", cron),
+        },
         _ => "no schedule".to_string(),
     }
 }
@@ -270,6 +284,11 @@ fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 
 fn runner_text(ctx: &Ctx, f: &Factory) -> String {
     runner_args(ctx, f).iter().map(|a| sd_quote(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// `linux`, `macos` or `windows`: the key `cron_fits` takes.
+fn platform_name_os() -> &'static str {
+    if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "linux" }
 }
 
 fn platform_name() -> &'static str {
@@ -340,9 +359,10 @@ fn xml_escape(text: &str) -> String {
 
 #[allow(dead_code)]          // the Linux unit; its text is checked by a test on every host
 fn systemd_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
-    let schedule = match (&f.every, &f.at) {
-        (Some(every), _) => format!("OnActiveSec={}\nOnUnitActiveSec={}\nAccuracySec=1min", every, every),
-        (_, Some(at)) => format!("OnCalendar=*-*-* {}:00\nPersistent=true\nAccuracySec=1min", at),
+    let schedule = match (&f.every, &f.at, f.cron.as_deref().and_then(|c| crate::cron::parse(c).ok())) {
+        (Some(every), _, _) => format!("OnActiveSec={}\nOnUnitActiveSec={}\nAccuracySec=1min", every, every),
+        (_, Some(at), _) => format!("OnCalendar=*-*-* {}:00\nPersistent=true\nAccuracySec=1min", at),
+        (_, _, Some(cron)) => format!("OnCalendar={}\nPersistent=true\nAccuracySec=1min", cron.systemd()),
         _ => String::new(),
     };
     let path = std::env::var("PATH").ok().filter(|p| !p.trim().is_empty())
@@ -368,12 +388,13 @@ fn systemd_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
 fn launchd_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
     let label = format!("ai.laertes.penelope.factory.{}", f.name);
     let args = runner_args(ctx, f).iter().map(|a| format!("    <string>{}</string>\n", xml_escape(a))).collect::<String>();
-    let trigger = match (&f.every, &f.at) {
-        (Some(every), _) => format!("  <key>StartInterval</key>\n  <integer>{}</integer>\n", every_seconds(every).unwrap_or(3600)),
-        (_, Some(at)) => {
+    let trigger = match (&f.every, &f.at, f.cron.as_deref().and_then(|c| crate::cron::parse(c).ok())) {
+        (Some(every), _, _) => format!("  <key>StartInterval</key>\n  <integer>{}</integer>\n", every_seconds(every).unwrap_or(3600)),
+        (_, Some(at), _) => {
             let (hour, minute) = at.split_once(':').unwrap_or(("0", "0"));
             format!("  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>{}</integer>\n    <key>Minute</key>\n    <integer>{}</integer>\n  </dict>\n", hour, minute)
         }
+        (_, _, Some(cron)) => cron.launchd().unwrap_or_else(|e| format!("  <!-- {} -->\n", xml_escape(&e.replace("--", "- -")))),
         _ => String::new(),
     };
     let log = log_dir(ctx, &f.name);
@@ -422,18 +443,19 @@ fn task_name(f: &Factory) -> String {
 fn windows_units(ctx: &Ctx, f: &Factory) -> Vec<Unit> {
     let stamp = crate::sessions::stamp(now());
     let (date, clock) = stamp.split_once(' ').unwrap_or((&stamp, "00:00"));
-    let trigger = match (&f.every, &f.at) {
-        (Some(every), _) => {
+    let trigger = match (&f.every, &f.at, f.cron.as_deref().and_then(|c| crate::cron::parse(c).ok())) {
+        (Some(every), _, _) => {
             let interval = every_seconds(every).unwrap_or(3600);
             format!("    <TimeTrigger>\n      <StartBoundary>{}T{}:00</StartBoundary>\n      \
                      <Enabled>true</Enabled>\n      <Repetition>\n        <Interval>PT{}S</Interval>\n        \
                      <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n    </TimeTrigger>\n",
                     date, clock, interval)
         }
-        (_, Some(at)) => format!(
+        (_, Some(at), _) => format!(
             "    <CalendarTrigger>\n      <StartBoundary>{}T{}:00</StartBoundary>\n      <Enabled>true</Enabled>\n      \
              <ScheduleByDay>\n        <DaysInterval>1</DaysInterval>\n      </ScheduleByDay>\n    </CalendarTrigger>\n",
             date, at),
+        (_, _, Some(cron)) => cron.windows(date).unwrap_or_else(|e| format!("    <!-- {} -->\n", xml_escape(&e.replace("--", "- -")))),
         _ => String::new(),
     };
     let xml = format!(
@@ -546,15 +568,27 @@ fn scheduler_disable(ctx: &Ctx, f: &Factory) -> Result<String, String> {
 
 /// Creates the factory profile and registry entry. Nothing is installed and no scheduler is touched unless `yes`.
 /// `dry` renders the units and writes neither the profile nor the registry.
-pub fn new_factory(ctx: &Ctx, name: &str, base_name: &str, every: Option<&str>, at: Option<&str>, goal: &str,
+#[allow(clippy::too_many_arguments)]
+pub fn new_factory(ctx: &Ctx, name: &str, base_name: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str,
                    dry: bool, yes: bool) -> Result<String, String> {
-    new_factory_spec(ctx, name, base_name, every, at, goal, dry, yes, None)
+    new_factory_spec(ctx, name, base_name, every, at, cron, goal, dry, yes, None)
+}
+
+/// True when the timer of `os` (`linux`, `macos` or `windows`) can follow this cron schedule. launchd and Task
+/// Scheduler cannot express every schedule; the error says what to change.
+pub fn cron_fits(os: &str, cron: &str) -> Result<(), String> {
+    let parsed = crate::cron::parse(cron).map_err(|e| format!("NOT created. {}", e))?;
+    match os {
+        "macos" => parsed.launchd().map(|_| ()),
+        "windows" => parsed.windows("2000-01-01").map(|_| ()),
+        _ => Ok(()),
+    }
 }
 
 /// `new_factory` with the spec the person confirmed. The profile of the factory carries it under `spec`, and a euro
 /// budget of the spec becomes the `budget_eur` of the profile.
 #[allow(clippy::too_many_arguments)]
-pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&str>, at: Option<&str>, goal: &str,
+pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str,
                         dry: bool, yes: bool, spec: Option<&crate::clarify::Spec>) -> Result<String, String> {
     let name = name.trim();
     let base_name = base_name.trim();
@@ -577,7 +611,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     if let Some(part) = base.workers.iter().find(|p| p.role == "human") {
         return Err(format!("NOT created. part {} waits for a person, and nobody can answer while Penelope is closed. Choose a profile without a human part.", part.name));
     }
-    let (every, at) = if every.is_some() || at.is_some() {
+    let (every, at, cron) = if every.is_some() || at.is_some() || cron.is_some() {
         let every = match every.map(str::trim).filter(|s| !s.is_empty()) {
             Some(text) => Some(normalize_every(text)?),
             None => None,
@@ -586,16 +620,23 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
             Some(text) => Some(normalize_at(text)?),
             None => None,
         };
-        (every, at)
+        let cron = match cron.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => Some(normalize_cron(text).map_err(|e| format!("NOT created. {}", e))?),
+            None => None,
+        };
+        (every, at, cron)
     } else {
         // A base profile may already carry the schedule of a factory. Without a flag the copy keeps it.
-        (base.every.clone(), base.at.clone())
+        (base.every.clone(), base.at.clone(), base.cron.clone())
     };
-    if every.is_some() && at.is_some() {
-        return Err("NOT created. give --every 3h or --at HH:MM, not both.".to_string());
+    if [every.is_some(), at.is_some(), cron.is_some()].iter().filter(|x| **x).count() > 1 {
+        return Err("NOT created. give one of --every 3h, --at HH:MM or --cron \"MIN HOUR DOM MON DOW\", not both.".to_string());
     }
-    if every.is_none() && at.is_none() {
-        return Err("NOT created. give --every 3h or --at HH:MM (the base profile has no schedule).".to_string());
+    if every.is_none() && at.is_none() && cron.is_none() {
+        return Err("NOT created. give --every 3h, --at HH:MM or --cron \"MIN HOUR DOM MON DOW\" (the base profile has no schedule).".to_string());
+    }
+    if let Some(c) = &cron {
+        cron_fits(platform_name_os(), c)?;
     }
     let goal = one_line(goal);
     let goal = if goal.is_empty() {
@@ -603,7 +644,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     } else { goal };
     let f = Factory {
         name: name.to_string(), base: base.name.clone(), profile: name.to_string(), goal: goal.clone(),
-        every: every.clone(), at: at.clone(), armed: false, installed: String::new(), created: now(),
+        every: every.clone(), at: at.clone(), cron: cron.clone(), armed: false, installed: String::new(), created: now(),
         runs: 0, last_run: 0, last_result: String::new(),
     };
     if dry {
@@ -613,6 +654,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     let mut value = crate::clusters::profile_json(&base, name);
     value["every"] = json!(every);
     value["at"] = json!(at);
+    value["cron"] = json!(cron);
     value["purpose"] = json!(goal);
     if let Some(spec) = spec.filter(|s| s.confirmed) {
         value["spec"] = spec.to_value();
@@ -676,7 +718,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
     let list = load(ctx).unwrap_or_default();
     json!({
         "factories": list.iter().map(|f| json!({
-            "name": f.name, "base": f.base, "goal": f.goal, "every": f.every, "at": f.at, "schedule": schedule_text(f),
+            "name": f.name, "base": f.base, "goal": f.goal, "every": f.every, "at": f.at, "cron": f.cron, "schedule": schedule_text(f),
             "armed": f.armed, "installed": f.installed, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result,
             "permissions": permissions_of(ctx, f),
         })).collect::<Vec<_>>(),
@@ -778,8 +820,16 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let args = cluster_args(ctx, &f);
     let dir = log_dir(ctx, &f.name);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
-    let out = Command::new(&args[0]).args(&args[1..]).current_dir(project_dir(ctx))
-        .stdin(Stdio::null()).output().map_err(|e| format!("cannot start the runner {}: {}", args[0], e))?;
+    let _running = RunningMark::start(&dir);
+    let out = match Command::new(&args[0]).args(&args[1..]).current_dir(project_dir(ctx)).env("PENELOPE_FACTORY_RUN", &f.name)
+        .stdin(Stdio::null()).output() {
+        Ok(out) => out,
+        Err(e) => {
+            let text = format!("cannot start the runner {}: {}", args[0], e);
+            notify_finished(ctx, &f.name, false, &text);
+            return Err(text);
+        }
+    };
     let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -794,6 +844,8 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let mut all = load(ctx)?;
     if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) { *slot = f.clone(); }
     save(ctx, &all)?;
+    let last_line = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    notify_finished(ctx, &f.name, out.status.success(), &format!("exit {}{}", code, if last_line.is_empty() { String::new() } else { format!(" · {}", last_line) }));
     let mut said = format!("factory {} ran · run {} · exit {} · profile {}\n", f.name, f.runs, code, f.profile);
     if !stdout.trim().is_empty() { said.push_str(&format!("\n{}", tail(stdout.trim_end()))); }
     if !stderr.trim().is_empty() { said.push_str(&format!("\nstderr:\n{}", tail(stderr.trim_end()))); }
@@ -801,6 +853,59 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
         return Err(format!("NOT successful. {}", said.trim_end()));
     }
     Ok(said)
+}
+
+/// A file in the log folder of a factory while one of its runs lives: `running.json` with the process id and the
+/// start. `run_cards` reads it; a run that died leaves a file whose process id is gone, and that is no run.
+struct RunningMark(PathBuf);
+
+impl RunningMark {
+    fn start(dir: &Path) -> RunningMark {
+        let path = dir.join("running.json");
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(&path, json!({"pid": std::process::id(), "started": now()}).to_string());
+        RunningMark(path)
+    }
+}
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The factories whose run lives now: name, start and goal.
+pub fn running(ctx: &Ctx) -> Vec<(String, u64, String)> {
+    load(ctx).unwrap_or_default().into_iter().filter_map(|f| {
+        let v: Value = serde_json::from_str(&fs::read_to_string(log_dir(ctx, &f.name).join("running.json")).ok()?).ok()?;
+        let pid = v["pid"].as_u64()? as u32;
+        crate::ask::pid_alive(pid).then(|| (f.name.clone(), v["started"].as_u64().unwrap_or(0), f.goal.clone()))
+    }).collect()
+}
+
+/// One line in the inbox for a finished run: `factory_done` or `factory_failed` with the result line.
+fn notify_finished(ctx: &Ctx, name: &str, ok: bool, result: &str) {
+    let (kind, title) = if ok { ("factory_done", format!("Factory {} done", name)) } else { ("factory_failed", format!("Factory {} failed", name)) };
+    let _ = crate::inbox::push(ctx, kind, &title, result, "", &format!("factory {}", name), name);
+}
+
+/// A cluster ended. When its profile belongs to a factory, the factory takes over the report: a run through
+/// `factory run` (the environment names it) reports on its own, and a run that a timer started directly through
+/// `cluster run` is counted here (runs, last run, last result) and goes to the inbox as a factory event. Returns true
+/// when the profile is a factory's, so the caller writes no `cluster_done` as well.
+pub(crate) fn cluster_ended(ctx: &Ctx, profile: &str, ok: bool, result: &str) -> bool {
+    let Ok(mut all) = load(ctx) else { return false };
+    let Some(slot) = all.iter_mut().find(|f| f.profile == profile) else { return false };
+    if std::env::var("PENELOPE_FACTORY_RUN").map(|n| n == slot.name).unwrap_or(false) {
+        return true;
+    }
+    slot.runs = slot.runs.saturating_add(1);
+    slot.last_run = now();
+    slot.last_result = one_line(result).chars().take(120).collect();
+    let name = slot.name.clone();
+    let _ = save(ctx, &all);
+    notify_finished(ctx, &name, ok, result);
+    true
 }
 
 pub fn list_text(ctx: &Ctx) -> String {
@@ -836,6 +941,8 @@ fn help_text() -> String {
     "Factories\n\n\
      /factory new NAME --profile P --every 3h        create a factory, repeat after a duration\n\
      /factory new NAME --profile P --at 09:30        create a factory, once a day\n\
+     /factory new NAME --profile P --cron \"0 9 * * 1-5\"\n\
+                                                     create a factory on a cron schedule: MIN HOUR DOM MON DOW\n\
      /factory new NAME --profile P --every 3h --goal TEXT --yes\n\
                                                      create and install its timer after the report\n\
      /factory list                                   the factories, schedules, runs and state\n\
@@ -854,9 +961,34 @@ fn next_value(args: &[String], i: &mut usize, inline: Option<String>, key: &str)
     args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", key))
 }
 
-fn parse_new_args(args: &[String]) -> Result<(String, String, Option<String>, Option<String>, String, bool, bool), String> {
+/// The value of `--cron`: one argument that holds the five fields (a shell passed `"0 9 * * 1-5"`), or up to five
+/// arguments (`/factory new` splits its line at spaces). Quotes around the text are dropped.
+fn cron_value(args: &[String], i: &mut usize, inline: Option<String>) -> Result<String, String> {
+    let quoted = |t: &str| t.trim_matches(|c| c == '"' || c == '\'').to_string();
+    let first = match inline {
+        Some(text) => text,
+        None => {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| "--cron needs a schedule such as \"0 9 * * 1-5\"".to_string())?
+        }
+    };
+    if first.split_whitespace().count() > 1 {
+        return Ok(quoted(&first));
+    }
+    let mut parts = vec![first];
+    while parts.len() < 5 && args.get(*i + 1).map(|a| !a.starts_with("--")).unwrap_or(false) {
+        *i += 1;
+        parts.push(args[*i].clone());
+    }
+    Ok(quoted(&parts.join(" ")))
+}
+
+/// The settings of `factory new`: name, base profile, every, at, cron, goal, dry, yes.
+type NewArgs = (String, String, Option<String>, Option<String>, Option<String>, String, bool, bool);
+
+fn parse_new_args(args: &[String]) -> Result<NewArgs, String> {
     let (mut name, mut profile) = (String::new(), String::new());
-    let (mut every, mut at, mut goal) = (None, None, String::new());
+    let (mut every, mut at, mut cron, mut goal) = (None, None, None, String::new());
     let (mut dry, mut yes) = (false, false);
     let mut goal_words = Vec::new();
     let mut i = 0;
@@ -870,6 +1002,7 @@ fn parse_new_args(args: &[String]) -> Result<(String, String, Option<String>, Op
             "--profile" => profile = next_value(args, &mut i, inline, "--profile")?,
             "--every" => every = Some(next_value(args, &mut i, inline, "--every")?),
             "--at" => at = Some(next_value(args, &mut i, inline, "--at")?),
+            "--cron" => cron = Some(cron_value(args, &mut i, inline)?),
             "--goal" | "--purpose" => goal = next_value(args, &mut i, inline, "--goal")?,
             "--dry" => dry = true,
             "--yes" => yes = true,
@@ -880,9 +1013,9 @@ fn parse_new_args(args: &[String]) -> Result<(String, String, Option<String>, Op
         i += 1;
     }
     if goal.trim().is_empty() && !goal_words.is_empty() { goal = goal_words.join(" "); }
-    if name.is_empty() { return Err("NOT created. usage: factory new NAME --profile P --every 3h|--at HH:MM".to_string()); }
+    if name.is_empty() { return Err("NOT created. usage: factory new NAME --profile P --every 3h|--at HH:MM|--cron \"MIN HOUR DOM MON DOW\"".to_string()); }
     if profile.is_empty() { return Err("NOT created. --profile names the cluster profile the factory is copied from.".to_string()); }
-    Ok((name, profile, every, at, goal, dry, yes))
+    Ok((name, profile, every, at, cron, goal, dry, yes))
 }
 
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -891,8 +1024,8 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "" | "list" => Ok(list_text(ctx)),
         "help" | "--help" | "-h" => Ok(help_text()),
         "new" => {
-            let (name, profile, every, at, goal, dry, yes) = parse_new_args(&args[1..])?;
-            new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), &goal, dry, yes)
+            let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
+            new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry, yes)
         }
         "install" => {
             let name = args.get(1).cloned().unwrap_or_default();
@@ -941,19 +1074,21 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
     if args.first().map(String::as_str) != Some("new") || args.iter().any(|a| a == "--dry") || !crate::clarify::can_ask() {
         return cli(ctx, &args);
     }
-    let (name, profile, every, at, goal, dry, yes) = parse_new_args(&args[1..])?;
+    let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
     let mut preset = serde_json::Map::new();
     if let Some(e) = &every { preset.insert("schedule".to_string(), json!(format!("every {}", normalize_every(e)?))); }
     if let Some(a) = &at { preset.insert("schedule".to_string(), json!(format!("at {}", normalize_at(a)?))); }
+    if let Some(c) = &cron { preset.insert("schedule".to_string(), json!(format!("cron {}", normalize_cron(c)?))); }
     preset.insert("models".to_string(), json!(format!("{} profile", profile)));
     let request = if goal.trim().is_empty() { crate::clusters::profile(ctx, &profile).ok().and_then(|p| p.purpose).unwrap_or_default() } else { goal.clone() };
     let done = crate::clarify::clarify(ctx, crate::clarify::Kind::Factory, &request, &preset)?;
     let schedule = done.spec.get("schedule").unwrap_or("").to_string();
-    let (every, at) = match (every, at) {
-        (None, None) => (schedule.strip_prefix("every ").map(str::to_string), schedule.strip_prefix("at ").map(str::to_string)),
+    let (every, at, cron) = match (every, at, cron) {
+        (None, None, None) => (schedule.strip_prefix("every ").map(str::to_string), schedule.strip_prefix("at ").map(str::to_string),
+                               schedule.strip_prefix("cron ").map(str::to_string)),
         other => other,
     };
-    new_factory_spec(ctx, &name, &profile, every.as_deref(), at.as_deref(), &goal, dry, yes, Some(&done.spec))
+    new_factory_spec(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry, yes, Some(&done.spec))
 }
 
 /// The slash form of the same parser: `/factory new NAME --profile P --every 3h`.
@@ -982,7 +1117,7 @@ mod tests {
     #[test]
     fn a_factory_keeps_its_permissions_and_the_list_shows_them() {
         let (ctx, _dir) = ctx();
-        new_factory(&ctx, "mailer", "base", Some("3h"), None, "check mail", false, false).unwrap();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
         assert!(cli(&ctx, &["permissions".into(), "mailer".into()]).unwrap().contains("as the settings"));
         let said = cli(&ctx, &["permissions".into(), "mailer".into(), "web=allow".into(), "write=deny".into()]).unwrap();
         assert!(said.contains("web allow") && said.contains("write deny"), "{}", said);
@@ -1038,21 +1173,21 @@ mod tests {
         let (unit_name, every_line, at_lines) = ("ai.laertes.penelope.factory.tick.plist", "<integer>60</integer>", vec!["<key>Hour</key>\n    <integer>09</integer>", "<integer>30</integer>"]);
         #[cfg(windows)]
         let (unit_name, every_line, at_lines) = ("PenelopeFactory-tick.xml", "<Interval>PT60S</Interval>", vec!["T09:30:00"]);
-        let said = new_factory(&ctx, "tick", "base", Some("1m"), None, "write one line", true, false).unwrap();
+        let said = new_factory(&ctx, "tick", "base", Some("1m"), None, None, "write one line", true, false).unwrap();
         assert!(said.starts_with("Dry run"), "{}", said);
         assert!(said.contains(unit_name), "{}", said);
         assert!(said.contains(every_line), "{}", said);
         assert!(said.contains("cluster run --profile tick"), "{}", said);
         assert!(!dir.join(".penelope/clusters/profiles/tick.json").exists(), "a dry run wrote a profile");
         assert!(!dir.join(".penelope/factories.json").exists(), "a dry run wrote the registry");
-        let at = new_factory(&ctx, "morning", "base", None, Some("09:30"), "", true, false).unwrap();
+        let at = new_factory(&ctx, "morning", "base", None, Some("09:30"), None, "", true, false).unwrap();
         assert!(at_lines.iter().all(|l| at.contains(l)), "{}", at);
         // Both forms at once and a missing schedule are refused before anything is written.
-        assert!(new_factory(&ctx, "both", "base", Some("1m"), Some("09:30"), "", true, false).unwrap_err().contains("not both"));
+        assert!(new_factory(&ctx, "both", "base", Some("1m"), Some("09:30"), None, "", true, false).unwrap_err().contains("not both"));
         fs::write(dir.join(".penelope/clusters/profiles/human.json"), r#"{
             "name": "human", "workers": [{"name": "yes", "role": "human", "task": "Say yes."}], "worktree": false
         }"#).unwrap();
-        assert!(new_factory(&ctx, "ask", "human", Some("1m"), None, "", true, false).unwrap_err().contains("waits for a person"));
+        assert!(new_factory(&ctx, "ask", "human", Some("1m"), None, None, "", true, false).unwrap_err().contains("waits for a person"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1060,7 +1195,7 @@ mod tests {
     fn the_unit_files_are_written_into_a_temporary_directory() {
         let (ctx, dir) = ctx();
         let f = Factory { name: "tick".into(), base: "base".into(), profile: "tick".into(), goal: "write one line".into(),
-                          every: Some("1m".into()), at: None, armed: false, installed: String::new(), created: 0,
+                          every: Some("1m".into()), at: None, cron: None, armed: false, installed: String::new(), created: 0,
                           runs: 0, last_run: 0, last_result: String::new() };
         // The systemd renderer is called by name, so the check of its text runs on every host.
         let units = systemd_units(&ctx, &f);
@@ -1094,7 +1229,7 @@ mod tests {
         let mut spec = crate::clarify::Spec::new(crate::clarify::Kind::Factory);
         for (k, v) in [("goal", "Check mail"), ("approve_each_run", "yes"), ("budget", "2 EUR"), ("rights", "read-only")] { spec.values.insert(k.to_string(), v.to_string()); }
         spec.confirmed = true;
-        new_factory_spec(&ctx, "mail", "base", Some("1h"), None, "Check mail", false, false, Some(&spec)).unwrap();
+        new_factory_spec(&ctx, "mail", "base", Some("1h"), None, None, "Check mail", false, false, Some(&spec)).unwrap();
         assert_eq!(stored_spec(&ctx, "mail").unwrap()["approve_each_run"], "yes");
         let list = list_text(&ctx);
         assert!(list.contains("spec: approval yes · budget 2 EUR · rights read-only"), "{}", list);
@@ -1121,7 +1256,7 @@ mod tests {
     #[test]
     fn a_factory_is_created_listed_and_stopped_without_touching_a_scheduler() {
         let (ctx, dir) = ctx();
-        let said = new_factory(&ctx, "tick", "base", Some("1m"), None, "write one line", false, false).unwrap();
+        let said = new_factory(&ctx, "tick", "base", Some("1m"), None, None, "write one line", false, false).unwrap();
         assert!(said.contains("factory tick created") && said.contains("Not installed yet"), "{}", said);
         assert!(dir.join(".penelope/clusters/profiles/tick.json").is_file());
         let registry = fs::read_to_string(dir.join(".penelope/factories.json")).unwrap();
@@ -1136,7 +1271,114 @@ mod tests {
         assert!(stopped.contains("factory tick stopped") && stopped.contains("profile tick stays"), "{}", stopped);
         assert!(list_text(&ctx).contains("stopped"));
         // A second factory with the same name is refused; the profile stays.
-        assert!(new_factory(&ctx, "tick", "base", Some("1m"), None, "", false, false).unwrap_err().contains("exists"));
+        assert!(new_factory(&ctx, "tick", "base", Some("1m"), None, None, "", false, false).unwrap_err().contains("exists"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cron_factory_keeps_its_schedule_in_the_registry_the_profile_the_list_and_the_units() {
+        let (ctx, dir) = ctx();
+        let said = new_factory(&ctx, "weekdays", "base", None, None, Some("0 9 * * mon-fri"), "check the board", false, false).unwrap();
+        assert!(said.contains("cron 0 9 * * 1-5 (Mon to Fri at 09:00)"), "{}", said);
+        let registry = fs::read_to_string(dir.join(".penelope/factories.json")).unwrap();
+        assert!(registry.contains("\"cron\": \"0 9 * * 1-5\"") && registry.contains("\"every\": null"), "{}", registry);
+        let profile = fs::read_to_string(dir.join(".penelope/clusters/profiles/weekdays.json")).unwrap();
+        assert!(profile.contains("\"cron\": \"0 9 * * 1-5\""), "{}", profile);
+        assert_eq!(crate::clusters::profile(&ctx, "weekdays").unwrap().cron.as_deref(), Some("0 9 * * 1-5"));
+        assert!(list_text(&ctx).contains("cron 0 9 * * 1-5 (Mon to Fri at 09:00)"));
+        let row = rows_json(&ctx)["factories"][0].clone();
+        assert_eq!((row["cron"].as_str(), row["every"].is_null(), row["at"].is_null()), (Some("0 9 * * 1-5"), true, true));
+        assert_eq!(row["schedule"], "cron 0 9 * * 1-5 (Mon to Fri at 09:00)");
+        // A copy of a profile that carries a cron keeps it when no flag is given.
+        new_factory(&ctx, "copy", "weekdays", None, None, None, "", true, false).unwrap();
+        // Exactly one of the three forms, and a bad schedule says which field is wrong.
+        assert!(new_factory(&ctx, "two", "base", Some("1h"), None, Some("0 9 * * *"), "", true, false).unwrap_err().contains("not both"));
+        assert!(new_factory(&ctx, "two", "base", None, Some("09:00"), Some("0 9 * * *"), "", true, false).unwrap_err().contains("not both"));
+        assert!(new_factory(&ctx, "bad", "base", None, None, Some("0 9 * *"), "", true, false).unwrap_err().contains("5 fields"));
+        assert!(new_factory(&ctx, "bad", "base", None, None, Some("0 25 * * *"), "", true, false).unwrap_err().contains("hour is 0 to 23"));
+        assert!(new_factory(&ctx, "bad", "base", None, None, Some("0 9 1 * mon"), "", true, false).unwrap_err().contains("either"));
+        fs::write(dir.join(".penelope/clusters/profiles/clash.json"), r#"{"name": "clash", "workers": [{"name": "one", "role": "worker", "model": "main"}],
+            "every": "3h", "cron": "0 9 * * *"}"#).unwrap();
+        assert!(crate::clusters::profile(&ctx, "clash").unwrap_err().contains("cron alone"));
+        // The command line takes the schedule as one argument, as five, or with an equals sign.
+        let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let one = vec!["n".to_string(), "--profile".to_string(), "base".to_string(), "--cron".to_string(), "0 9 * * 1-5".to_string(), "--yes".to_string()];
+        assert_eq!(parse_new_args(&one).unwrap().4.as_deref(), Some("0 9 * * 1-5"));
+        assert_eq!(parse_new_args(&words("n --profile base --cron 0 9 * * 1-5 --yes")).unwrap().4.as_deref(), Some("0 9 * * 1-5"));
+        assert_eq!(parse_new_args(&words("n --profile base --cron=*/15 * * * * check things")).unwrap().4.as_deref(), Some("*/15 * * * *"));
+        assert!(parse_new_args(&words("n --profile base --cron")).is_err());
+        let sched = cli(&ctx, &["new".to_string(), "viacli".to_string(), "--profile".to_string(), "base".to_string(), "--cron".to_string(), "30 6 * * *".to_string(), "--dry".to_string()]);
+        assert!(sched.is_ok() || sched.unwrap_err().contains("NOT"), "a dry run goes through the same parser");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cron_schedule_has_a_systemd_a_launchd_and_a_task_scheduler_form_and_the_two_that_cannot_refuse() {
+        let (ctx, dir) = ctx();
+        let f = Factory { name: "mon".into(), base: "base".into(), profile: "mon".into(), goal: "check".into(), every: None, at: None,
+                          cron: Some("30 7 * * 1-5".into()), armed: false, installed: String::new(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+        let timer = &systemd_units(&ctx, &f)[1].body;
+        assert!(timer.contains("OnCalendar=Mon..Fri *-*-* 07:30:00\nPersistent=true") && !timer.contains("OnUnitActiveSec"), "{}", timer);
+        assert!(timer.contains("cron 30 7 * * 1-5 (Mon to Fri at 07:30)"), "the timer description names the schedule: {}", timer);
+        let plist = &launchd_units(&ctx, &f)[0].body;
+        assert!(plist.contains("<key>StartCalendarInterval</key>\n  <array>") && plist.matches("<key>Weekday</key>").count() == 5 && plist.contains("<integer>30</integer>"), "{}", plist);
+        let xml = &windows_units(&ctx, &f)[0].body;
+        assert!(xml.contains("<ScheduleByWeek>") && xml.contains("<Friday/>") && xml.contains("T07:30:00") && !xml.contains("<TimeTrigger>"), "{}", xml);
+        // What a platform cannot express is refused when the factory is created, not when the timer never fires.
+        let fast = "*/15 * * * *";
+        assert!(cron_fits("linux", fast).is_ok());
+        assert!(cron_fits("macos", fast).unwrap_err().contains("more than once an hour"));
+        assert!(cron_fits("windows", fast).unwrap_err().contains("--every"));
+        assert!(cron_fits("macos", "0 9 * * 1-5").is_ok() && cron_fits("windows", "0 9 * * 1-5").is_ok());
+        assert!(cron_fits("linux", "nonsense").unwrap_err().contains("5 fields"));
+        // An unexpressible schedule on the file of a factory becomes a comment in the unit, never broken XML.
+        let broken = Factory { cron: Some(fast.into()), ..f.clone() };
+        let plist = &launchd_units(&ctx, &broken)[0].body;
+        assert!(plist.contains("<!--") && !plist.contains("StartCalendarInterval") && !plist.contains("--every"), "{}", plist);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_ends_goes_to_the_inbox_and_a_timer_run_is_counted_there() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "tick", "base", Some("1h"), None, None, "write one line", false, false).unwrap();
+        // The timer starts `cluster run` directly: the end of that cluster counts the run and writes the factory event.
+        assert!(cluster_ended(&ctx, "tick", true, "done · 1/1 parts · 0.0100 EUR"));
+        assert!(!cluster_ended(&ctx, "not-a-factory", true, "done"), "a cluster of another profile is no factory run");
+        let f = find(&ctx, "tick").unwrap();
+        assert_eq!((f.runs, f.last_result.as_str()), (1, "done · 1/1 parts · 0.0100 EUR"));
+        assert!(f.last_run > 0);
+        assert!(cluster_ended(&ctx, "tick", false, "failed · 0/1 parts · 0.0000 EUR · the validator did not pass"));
+        let events = crate::inbox::list(&ctx, false, None, 10);
+        assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["factory_failed", "factory_done"]);
+        assert_eq!((events[1]["title"].as_str(), events[1]["ref"].as_str(), events[1]["text"].as_str()), (Some("Factory tick done"), Some("tick"), Some("done · 1/1 parts · 0.0100 EUR")));
+        // `factory run` sets the environment: the cluster it starts leaves the report to the factory.
+        new_factory(&ctx, "viaenv", "base", Some("1h"), None, None, "x", false, false).unwrap();
+        std::env::set_var("PENELOPE_FACTORY_RUN", "viaenv");
+        let skipped = cluster_ended(&ctx, "viaenv", true, "done");
+        std::env::remove_var("PENELOPE_FACTORY_RUN");
+        assert!(skipped && find(&ctx, "viaenv").unwrap().runs == 0 && crate::inbox::list(&ctx, false, None, 10).len() == 2);
+        notify_finished(&ctx, "viaenv", true, "exit 0 · cluster ok");
+        assert_eq!(crate::inbox::list(&ctx, false, None, 1)[0]["text"], "exit 0 · cluster ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_marker_tells_which_factory_runs_now() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "live", "base", Some("1h"), None, None, "write one line", false, false).unwrap();
+        assert!(running(&ctx).is_empty());
+        {
+            let _mark = RunningMark::start(&log_dir(&ctx, "live"));
+            assert_eq!(running(&ctx).len(), 1);
+            assert_eq!(running(&ctx)[0].0, "live");
+        }
+        assert!(running(&ctx).is_empty(), "the marker goes with the run");
+        if !cfg!(windows) {
+            fs::create_dir_all(log_dir(&ctx, "live")).unwrap();
+            fs::write(log_dir(&ctx, "live").join("running.json"), r#"{"pid": 4000000000, "started": 1}"#).unwrap();
+            assert!(running(&ctx).is_empty(), "a marker of a dead process is no run");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

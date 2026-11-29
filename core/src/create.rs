@@ -279,6 +279,7 @@ struct FactoryReq {
     profile: Option<Value>,
     every: Option<String>,
     at: Option<String>,
+    cron: Option<String>,
     goal: String,
 }
 
@@ -350,7 +351,7 @@ fn parse(kind: Kind, args: &Value) -> Result<Req, String> {
             Value::Null => None,
             v => Some(v.clone()),
         };
-        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), goal })
+        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), cron: opt("cron"), goal })
     } else {
         if files.is_empty() {
             return Err(format!("NOT created. files is empty. Send the files of the {}.", kind.word()));
@@ -622,12 +623,17 @@ fn inspect_factory(ctx: &Ctx, req: &Req, f: &FactoryReq) -> Result<Vec<String>, 
     }
     let every = match &f.every { Some(e) => Some(crate::factories::normalize_every(e).map_err(|e| format!("NOT created. {}", e))?), None => None };
     let at = match &f.at { Some(a) => Some(crate::factories::normalize_at(a).map_err(|e| format!("NOT created. {}", e))?), None => None };
-    let (every, at) = if every.is_some() || at.is_some() { (every, at) } else { (profile.every.clone(), profile.at.clone()) };
-    let schedule = match (&every, &at) {
-        (Some(_), Some(_)) => return Err("NOT created. Give every or at, not both.".to_string()),
-        (Some(e), None) => format!("every {}", e),
-        (None, Some(a)) => format!("every day at {}", a),
-        (None, None) => return Err("NOT created. Give every (3h) or at (09:30); the base profile has no schedule.".to_string()),
+    let cron = match &f.cron { Some(c) => Some(crate::factories::normalize_cron(c).map_err(|e| format!("NOT created. {}", e))?), None => None };
+    let (every, at, cron) = if every.is_some() || at.is_some() || cron.is_some() { (every, at, cron) } else { (profile.every.clone(), profile.at.clone(), profile.cron.clone()) };
+    if let Some(c) = &cron {
+        crate::factories::cron_fits(if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "linux" }, c)?;
+    }
+    let schedule = match (&every, &at, &cron) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => return Err("NOT created. Give every, at or cron, only one.".to_string()),
+        (Some(e), None, None) => format!("every {}", e),
+        (None, Some(a), None) => format!("every day at {}", a),
+        (None, None, Some(c)) => format!("cron {}{}", c, crate::cron::parse(c).map(|p| format!(" ({})", p.describe())).unwrap_or_default()),
+        (None, None, None) => return Err("NOT created. Give every (3h) or at (09:30) or cron (0 9 * * 1-5); the base profile has no schedule.".to_string()),
     };
     let mut lines = vec![format!("goal: {}", f.goal), format!("schedule: {}", schedule),
                          format!("base profile: {}{}", base_name, if f.profile.is_some() { " (new, written with the factory)" } else { "" })];
@@ -765,7 +771,7 @@ fn guard_staging(ctx: &Ctx) -> Result<(), String> {
 
 fn create_in(ctx: &Ctx, req: &Req, stage: &Path, target: &Path, ask: &dyn Fn(&[Question]) -> Reply) -> Result<String, String> {
     let lines = if let Some(f) = &req.factory {
-        let mut record = json!({"name": req.name, "description": req.description, "goal": f.goal, "base": f.base, "every": f.every, "at": f.at});
+        let mut record = json!({"name": req.name, "description": req.description, "goal": f.goal, "base": f.base, "every": f.every, "at": f.at, "cron": f.cron});
         if let Some(p) = &f.profile {
             record["profile"] = p.clone();
         }
@@ -840,7 +846,7 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
         }
         None => f.base.clone(),
     };
-    let said = match crate::factories::new_factory(ctx, &req.name, &base, f.every.as_deref(), f.at.as_deref(), &f.goal, false, false) {
+    let said = match crate::factories::new_factory(ctx, &req.name, &base, f.every.as_deref(), f.at.as_deref(), f.cron.as_deref(), &f.goal, false, false) {
         Ok(said) => said,
         Err(e) => {
             // The new base profile was written for this factory only; a refused factory must not leave it behind.
@@ -1099,6 +1105,22 @@ mod tests {
         assert!(!ctx.root.join("clusters/profiles/ownbase-base.json").exists());
         run(&ctx, Kind::Factory, &own, true, &|qs| if qs[0].header == "Arm the timer" { no(qs) } else { yes(qs) }).unwrap();
         assert!(ctx.root.join("clusters/profiles/ownbase-base.json").is_file() && ctx.root.join("clusters/profiles/ownbase.json").is_file());
+        // A cron schedule is shown to the person in words and stored in the registry; two forms are refused before the question.
+        let cron = json!({"name": "weekly", "description": "Writes one line on weekdays", "base": "base", "cron": "0 9 * * mon-fri", "goal": "write one line"});
+        let shown = std::cell::RefCell::new(String::new());
+        run(&ctx, Kind::Factory, &cron, true, &|qs| {
+            if qs[0].header == "Arm the timer" {
+                return no(qs);
+            }
+            *shown.borrow_mut() = qs[0].question.clone();
+            yes(qs)
+        }).unwrap();
+        assert!(shown.borrow().contains("schedule: cron 0 9 * * 1-5 (Mon to Fri at 09:00)"), "{}", shown.borrow());
+        assert!(crate::factories::list_text(&ctx).contains("cron 0 9 * * 1-5"));
+        let both = json!({"name": "twice", "description": "A factory with two schedules", "base": "base", "cron": "0 9 * * *", "every": "3h", "goal": "x"});
+        assert!(run(&ctx, Kind::Factory, &both, true, &|_| panic!("asked")).unwrap_err().contains("only one"));
+        let bad = json!({"name": "wrongcron", "description": "A factory with a broken schedule", "base": "base", "cron": "0 9 * *", "goal": "x"});
+        assert!(run(&ctx, Kind::Factory, &bad, true, &|_| panic!("asked")).unwrap_err().contains("5 fields"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1288,7 +1310,7 @@ mod tests {
         let (ctx, dir) = ctx();
         // register_factory without the inspection: a schedule that new_factory refuses after the base profile was written.
         let req = Req { kind: Kind::Factory, name: "broken".to_string(), description: "A factory whose schedule fails late".to_string(), files: Vec::new(),
-            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, goal: "x".to_string(),
+            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, cron: None, goal: "x".to_string(),
                 profile: Some(json!({"workers": [{"name": "one", "role": "worker", "model": "main", "task": "Do one thing."}], "worktree": false})) }) };
         let said = register_factory(&ctx, &req, &|_| panic!("asked")).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);

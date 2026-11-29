@@ -576,6 +576,7 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
                 let tool_id = if id.is_empty() { last_tool.clone().unwrap_or_else(|| "tool".to_string()) } else { id };
                 protocol.update(session_id, tool_end_update(&tool_id, ok, &summary, path.as_deref(), added, removed, diff.as_deref()));
             }
+            backend::Event::Run { .. } => {}          // the run cards belong to the desktop; an editor sees the tool calls
             backend::Event::Masked(n) => eprintln!("penelope acp: the privacy filter masked {} items in the request", n),
             backend::Event::MaskedAnswer(n) => eprintln!("penelope acp: the privacy filter masked {} items in the answer", n),
             backend::Event::Delta(_) => {

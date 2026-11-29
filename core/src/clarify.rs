@@ -62,7 +62,7 @@ pub const FIELDS: &[Field] = &[
     Field { key: "max_iterations", header: "Max rounds", question: "How many iterations or runs at most?",
             opts: &[("3 iterations", "a short loop"), ("10 iterations", "a normal loop"), ("30 iterations", "a long loop"), ("no limit", "until done or aborted")],
             multi: false, kinds: &[C, F, W] },
-    Field { key: "schedule", header: "Schedule", question: "When does it run?",
+    Field { key: "schedule", header: "Schedule", question: "When does it run? Type a cron schedule such as cron 0 9 * * 1-5 (Mon to Fri at 09:00) for another time.",
             opts: &[("every 1h", "once an hour"), ("every 6h", "four times a day"), ("every 24h", "once a day"), ("at 08:00", "every day at 08:00")],
             multi: false, kinds: &[F] },
     Field { key: "rights", header: "Rights", question: "What may it do? Choose all that apply.",
@@ -195,7 +195,11 @@ impl Spec {
             format!("every {}", crate::factories::normalize_every(&short).unwrap_or(short))
         });
         let at = at.map(|a| format!("at {}", crate::factories::normalize_at(&a).unwrap_or(a)));
+        // `cron 0 9 * * 1-5` in the request: five fields after the word, checked by the same parser as the timer.
+        let cron = first(text, r"(?i)\bcron\s+((?:[a-z0-9*/,\-]+\s+){4}[a-z0-9*/,\-]+)")
+            .and_then(|c| crate::factories::normalize_cron(&c).ok()).map(|c| format!("cron {}", c));
         match (every, at) {
+            _ if cron.is_some() => spec.set("schedule", cron.unwrap_or_default()),
             (Some(e), Some(a)) => { spec.conflicts.insert("schedule".to_string(), vec![e, a]); }
             (Some(v), None) | (None, Some(v)) => spec.set("schedule", v),
             (None, None) => {
@@ -592,5 +596,19 @@ mod tests {
         preset.insert("approve_each_run".to_string(), json!(false));
         let spec = Spec::from_request(Kind::Workflow, text, &preset);
         assert_eq!((spec.get("budget"), spec.get("approve_each_run")), (Some("9 EUR"), Some("no")));
+    }
+
+    #[test]
+    fn a_cron_schedule_in_the_request_or_the_preset_fills_the_schedule_field() {
+        let spec = Spec::from_request(Kind::Factory, "Check the board with cron 0 9 * * mon-fri and report", &no_preset());
+        assert_eq!(spec.get("schedule"), Some("cron 0 9 * * 1-5"));
+        // a schedule that does not parse is not taken; the person is asked
+        let bad = Spec::from_request(Kind::Factory, "Check the board with cron 0 99 * * mon-fri", &no_preset());
+        assert_eq!(bad.get("schedule"), None);
+        assert!(bad.missing().iter().any(|m| m.key == "schedule"));
+        assert!(field("schedule").unwrap().question.contains("cron 0 9 * * 1-5"));
+        let mut preset = Map::new();
+        preset.insert("schedule".to_string(), json!("cron */15 * * * *"));
+        assert_eq!(Spec::from_request(Kind::Factory, "Watch the queue", &preset).get("schedule"), Some("cron */15 * * * *"));
     }
 }

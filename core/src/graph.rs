@@ -1019,8 +1019,14 @@ pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
     let taken = cache.lock().ok().and_then(|mut map| map.remove(&ctx.root));
     if let Some((old, at, mut graph)) = taken {
         if at.elapsed().as_secs() < 30 {
+            let before = graph.nodes.len();
             let fresh = old == signature || Arc::get_mut(&mut graph).map(|g| g.update(ctx, &old, &signature)).unwrap_or(false);
             if fresh {
+                let added = graph.nodes.len().saturating_sub(before);
+                if added > 0 {
+                    // The inbox counts the new nodes; it names no note.
+                    let _ = crate::inbox::push(ctx, "memory_updated", "Memory graph updated", &format!("{} new node{}", added, if added == 1 { "" } else { "s" }), "", "memory", "");
+                }
                 if let Ok(mut map) = cache.lock() {
                     map.insert(ctx.root.clone(), (signature, at, Arc::clone(&graph)));
                 }
@@ -1619,5 +1625,25 @@ pub mod tests {
         let found = file_paths(&p, "see src/tui/mod.rs, `Cargo.toml`, v1.2 and e.g. nothing. Also ./docs/A.md and https://x.org/a/b.html.");
         assert_eq!(found, vec!["src/tui/mod.rs", "Cargo.toml", "docs/A.md"]);
         assert_eq!(urls(&p, "go (https://x.org/a/b.html). Then http://y.io."), vec!["https://x.org/a/b.html", "http://y.io"]);
+    }
+
+    #[test]
+    fn new_nodes_in_a_warm_graph_go_to_the_inbox_as_a_count_and_never_as_text() {
+        let (dir, ctx) = filled("inbox-new");
+        let _ = cached(&ctx);
+        assert!(crate::inbox::list(&ctx, false, None, 10).is_empty(), "the first build is no update");
+        append_log(&ctx, &[
+            json!({"t": now(), "C": "c1-1", "L": 1, "text": "ENT: brandnewone\nATT: owner\nVAL: see docs/NEW.md"}),
+            json!({"t": now() + 1, "C": "c1-1", "L": 1, "text": "ENT: brandnewtwo\nVAL: more"}),
+        ]);
+        let _ = cached(&ctx);
+        let events = crate::inbox::list(&ctx, false, None, 10);
+        assert_eq!(events.len(), 1, "{:?}", events);
+        assert_eq!(events[0]["kind"], "memory_updated");
+        let text = events[0]["text"].as_str().unwrap();
+        assert!(text.ends_with("new nodes") && text.chars().next().unwrap().is_ascii_digit() && !text.contains("brandnew"), "{}", text);
+        let _ = cached(&ctx);
+        assert_eq!(crate::inbox::list(&ctx, false, None, 10).len(), 1, "no change, no second line");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -61,7 +61,8 @@ pub fn default_config() -> Value {
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
         "ask": {"timeout_secs": 900, "clarify": "often"},
-        "permissions": {}
+        "permissions": {},
+        "notify": {"desktop": false, "kinds": ["factory_done", "factory_failed", "cluster_done", "workflow_done", "message"]}
     })
 }
 

@@ -613,6 +613,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     };
     // A stop marker from an earlier run is stale. A new run of the same id starts clean.
     let _ = fs::remove_file(dir.join("stop"));
+    let _mark = RunMark::start(&dir);
     let resume = load_resume(&dir);
     let state = Rc::new(RefCell::new(State {
         ctx: ctx.clone(),
@@ -763,7 +764,82 @@ pub fn plan_text(path: &Path, budget_eur: f64) -> Result<String, String> {
 
 /// Run a saved workflow file.
 pub fn run(ctx: &Ctx, path: &Path, options: RunOptions) -> Result<RunResult, String> {
-    run_script(ctx, path, options, 0)
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "workflow".to_string());
+    let out = run_script(ctx, path, options, 0);
+    // A run that ends writes one line to the inbox. A run the person declined at the confirmation is no run.
+    match &out {
+        Ok(r) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} done", name), &format!("{:.4} EUR · {} tokens", r.eur, r.tokens), "", "workflow", &r.id); }
+        Err(e) if e.starts_with("workflow not started") || e.starts_with("workflow needs a confirmation") => {}
+        Err(e) => { let _ = crate::inbox::push(ctx, "workflow_done", &format!("Workflow {} failed", name), e, "", "workflow", &name); }
+    }
+    out
+}
+
+/// A file in the run folder while the run lives: `run.json` with the process id. `run_cards` reads it, and a file whose
+/// process is gone is a run that died.
+struct RunMark(PathBuf);
+
+impl RunMark {
+    fn start(dir: &Path) -> RunMark {
+        let path = dir.join("run.json");
+        let _ = fs::write(&path, json!({"pid": std::process::id()}).to_string());
+        RunMark(path)
+    }
+}
+
+impl Drop for RunMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// How long a finished run stays on the run cards, in seconds.
+const RECENT_SECS: u64 = 600;
+
+fn age_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).map(|d| d.as_secs())
+}
+
+/// The workflow runs for the run cards: the ones that live now (`running`), and the ones that finished
+/// (`done`) or were stopped (`stopped`) in the last 10 minutes. Each row: id, the saved script's name, the phase the
+/// journal names last, the agents that finished, the agents the script holds, the euro so far, the state and the
+/// start (the creation of the run folder).
+pub fn live_runs(ctx: &Ctx) -> Vec<Value> {
+    let dir = ctx.root.join("workflows");
+    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    let id_shape = regex::Regex::new(r"^(.*)-\d{4}-\d{2}-\d{2}-\d{6}-\d{3}(?:-\d+)?$").ok();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() { continue; }
+        let alive = fs::read_to_string(p.join("run.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["pid"].as_u64()).map(|pid| crate::ask::pid_alive(pid as u32)).unwrap_or(false);
+        let finished = p.join("result.json").is_file();
+        let recent = |f: &str| age_secs(&p.join(f)).map(|a| a <= RECENT_SECS).unwrap_or(false);
+        let state = if alive && !finished { "running" }
+            else if finished && recent("result.json") { "done" }
+            else if !finished && p.join("stop").is_file() && recent("journal.jsonl") { "stopped" }
+            else { continue };
+        let id = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let (mut phase, mut agents, mut eur) = (String::new(), 0u32, 0.0);
+        for line in fs::read_to_string(p.join("journal.jsonl")).unwrap_or_default().lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            if v.get("key").is_some() {
+                agents += 1;
+                eur += v["eur"].as_f64().unwrap_or(0.0);
+                if let Some(ph) = v["phase"].as_str().filter(|x| !x.is_empty()) { phase = ph.to_string(); }
+            } else if let Some(ph) = v["phase"].as_str().filter(|x| !x.is_empty() && !matches!(*x, "parallel" | "pipeline" | "loop" | "ask")) {
+                phase = ph.to_string();
+            }
+        }
+        // The saved script of the run: the id is NAME-DATE-TIME; the name is what stands before the date.
+        let name = id_shape.as_ref().and_then(|re| re.captures(&id).map(|c| c[1].to_string())).unwrap_or_default();
+        let total = fs::read_to_string(ctx.root.join("workflows").join(format!("{}.rhai", name))).map(|t| count_agents(&t) as u32).unwrap_or(0);
+        let started = fs::metadata(&p).and_then(|m| m.created().or_else(|_| m.modified())).ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        out.push(json!({"id": id, "name": name, "phase": phase, "done": agents, "total": total.max(agents), "eur": eur, "state": state, "started": started}));
+    }
+    out
 }
 
 /// The file of a saved workflow. A name is letters, digits, `-` and `_`, so `/tmp/x` or `../../x` cannot reach a
@@ -1460,6 +1536,32 @@ mod tests {
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["run_policy"] = json!("all");
         assert_eq!(workflow_ctx(&ctx).cfg["run_policy"], json!("safe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_ends_writes_a_line_to_the_inbox_and_a_declined_run_writes_none() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-inbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let path = dir.join("one.rhai");
+        fs::write(&path, "phase(\"one\");\n").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        let events = crate::inbox::list(&ctx, false, None, 10);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0]["kind"].as_str(), events[0]["title"].as_str(), events[0]["ref"].as_str()), (Some("workflow_done"), Some("Workflow one done"), Some(out.id.as_str())));
+        assert!(events[0]["text"].as_str().unwrap().contains("EUR"));
+        assert!(!dir.join(".penelope/workflows").join(&out.id).join("run.json").exists(), "the live marker is gone after the run");
+        // a script that fails is a line too, and a no at the question is none
+        fs::write(&path, "this is not a script (\n").unwrap();
+        assert!(run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).is_err());
+        assert_eq!(crate::inbox::list(&ctx, false, None, 10)[0]["title"], "Workflow one failed");
+        fs::write(&path, "phase(\"one\");\n").unwrap();
+        let before = crate::inbox::list(&ctx, false, None, 10).len();
+        let no = RunOptions { confirm: true, ask: Some(Box::new(|_q| Ok(vec![json!(false)]))), ..RunOptions::default() };
+        assert!(run(&ctx, &path, no).unwrap_err().contains("said no"));
+        assert_eq!(crate::inbox::list(&ctx, false, None, 10).len(), before);
         let _ = fs::remove_dir_all(&dir);
     }
 }

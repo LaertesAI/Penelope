@@ -40,6 +40,25 @@ pub enum Event {
     Masked(usize),
     /// The privacy filter masked this many items in the text block that was reported just before.
     MaskedAnswer(usize),
+    /// A run card: one helper or background job that the lead started in this turn. It comes when the call starts
+    /// (`state` is `running`) and again when the tool call returns (`done`, `failed` or `stopped`). `id` is the id of
+    /// the tool call; `kind` is `cluster`, `workflow`, `scout`, `agent`, `hand_off` or `factory`. `phase` is `running`
+    /// at the start and the first line of the result at the end; `done` and `total` count the calls of the card
+    /// (0 of 1, then 1 of 1); `eur` is the cost since the start. A cluster or workflow goes on in the background after
+    /// its tool call returned: `api::run_cards` has its progress.
+    Run { id: String, kind: String, title: String, phase: String, done: u32, total: u32, eur: f64, state: String },
+}
+
+/// The run-card kind of a tool, or None when the tool is no helper.
+fn run_kind(tool: &str) -> Option<&'static str> {
+    match tool {
+        "scout" | "scouts" => Some("scout"),
+        "agent" => Some("agent"),
+        "hand_off" => Some("hand_off"),
+        "cluster_start" | "cluster_spawn" => Some("cluster"),
+        "workflow_run" => Some("workflow"),
+        _ => None,
+    }
 }
 
 /// The text blocks of one turn after the privacy filter. The result of a turn repeats its last block. A block that
@@ -443,6 +462,9 @@ impl Chat {
         if let Some((kind, messages)) = chat.session.as_deref().and_then(|id| crate::sessions::load_history(ctx, id)) {
             chat.history = messages;
             chat.history_kind = kind;
+        } else if entry["fork_of"].is_string() {
+            // The fork of a claude-command session has a transcript but no claude session of its own: the next turn starts one.
+            chat.session = None;
         }
         chat.turns = entry["turns"].as_u64().unwrap_or(0);
         chat.input_tokens = entry["in"].as_u64().unwrap_or(0);
@@ -516,6 +538,7 @@ impl Chat {
 Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::total_eur(ctx));
+        let eur_turn_start = crate::cost::total_eur(ctx);
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
@@ -542,6 +565,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
         }
         let mut dynamic = String::new();
+        if let Some(id) = &self.session {
+            // Messages other sessions left for this one (`session_message`, `penelope message`): read once, then marked read.
+            let messages = crate::inbox::deliver(ctx, id);
+            if !messages.is_empty() {
+                dynamic.push_str(&format!("{}\n", messages));
+            }
+        }
         if !memory.is_empty() {
             dynamic.push_str(&format!("Notes from the memory map for this request:\n{}\n\n", memory));
         }
@@ -564,6 +594,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::timing::mark("system prompt size", &format!("{} chars, about {} tokens", system.len(), crate::timing::tokens(&system)));
         let (mut trace, mut ids): (Vec<crate::tools::Call>, Vec<String>) = (Vec::new(), Vec::new());
         let mut answers = Answers::default();
+        // The run cards of this turn: id, kind, title and the euro total when the call started.
+        let mut runs: Vec<(String, &'static str, String, f64)> = Vec::new();
+        let stop_flag = self.cancel.clone();
         let mut watch = |e: Event| {
             if let Event::Text(text) = &e {          // a finished block passes the privacy filter before anyone draws or stores it
                 let (shown, hits) = answers.block(ctx, text);
@@ -577,11 +610,21 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 Event::ToolStart { id, name, detail } => {
                     trace.push((name.clone(), detail.clone(), true, String::new()));
                     ids.push(id.clone());
+                    if let Some(kind) = run_kind(name) {
+                        runs.push((id.clone(), kind, detail.clone(), crate::cost::total_eur(ctx)));
+                        on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string() });
+                    }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {
                     if let Some(i) = ids.iter().position(|x| x == id) {
                         trace[i].2 = *ok;
                         trace[i].3 = summary.clone();
+                    }
+                    if let Some(i) = runs.iter().position(|r| r.0 == *id) {
+                        let (id, kind, title, before) = runs.remove(i);
+                        let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
+                        on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
+                                        eur: (crate::cost::total_eur(ctx) - before).max(0.0), state: state.to_string() });
                     }
                 }
                 _ => {}
@@ -614,7 +657,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if out.is_ok() {
             self.turns += 1;
             if let Some(id) = &self.session {
-                let _ = crate::sessions::record(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens));
+                let eur = (crate::cost::total_eur(ctx) - eur_turn_start).max(0.0);
+                let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
             }
         }
         out
@@ -1224,6 +1268,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             Event::Text(t) => format!("text {}", t),
             Event::ToolStart { name, detail, .. } => format!("start {} {}", name, detail),
             Event::ToolEnd { ok, summary, .. } => format!("end {} {}", ok, summary),
+            Event::Run { id, kind, state, .. } => format!("run {} {} {}", id, kind, state),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
     }
@@ -1537,6 +1582,49 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         let mut cli = Chat::new();
         cli.session = Some("S1".to_string());
         assert!(!cli.drop_last_turns(&ctx, 1, 0) && !cli.set_history(&ctx, vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_helper_call_makes_a_start_and_an_end_card_and_a_message_reaches_the_next_turn_once() {
+        let call = json!({"name": "nope"}).to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_w", "type": "function", "function": {"name": "workflow_run", "arguments": call}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("started nothing", 20),
+            answer("read the message", 30),
+            answer("no message left", 30),
+        ]);
+        let (ctx, dir) = api_ctx("runcard", &address);
+        let mut chat = Chat::new();
+        let mut cards: Vec<Event> = Vec::new();
+        chat.turn_with(&ctx, "start the workflow nope", "", &mut |e| if matches!(e, Event::Run { .. }) { cards.push(e) }).unwrap();
+        assert_eq!(cards.len(), 2, "{:?}", cards);
+        match (&cards[0], &cards[1]) {
+            (Event::Run { id: a, kind: ka, state: sa, done: da, total: ta, .. }, Event::Run { id: b, kind: kb, state: sb, done: db, .. }) => {
+                assert_eq!((a.as_str(), ka.as_str(), sa.as_str(), *da, *ta), ("call_w", "workflow", "running", 0, 1));
+                assert_eq!((b.as_str(), kb.as_str()), ("call_w", "workflow"));
+                assert!(matches!(sb.as_str(), "done" | "failed"), "{}", sb);
+                assert_eq!(*db, if sb == "done" { 1 } else { 0 });
+            }
+            other => panic!("{:?}", other),
+        }
+        let json = serde_json::to_value(&cards[0]).unwrap();
+        assert_eq!(json["type"], "run");
+        assert_eq!((json["data"]["id"].as_str(), json["data"]["kind"].as_str(), json["data"]["state"].as_str()), (Some("call_w"), Some("workflow"), Some("running")));
+        assert!(json["data"]["eur"].is_number() && json["data"]["phase"].is_string() && json["data"]["title"].is_string());
+        let id = chat.session.clone().unwrap();
+        crate::sessions::record(&ctx, "api-other", "another chat", 1, (1, 1)).unwrap();
+        crate::inbox::send_message(&ctx, &id, "the build is green", "api-other").unwrap();
+        assert_eq!(crate::inbox::unread_count(&ctx, Some(&id)), 1);
+        chat.turn_with(&ctx, "go on", "", &mut |_| {}).unwrap();
+        let system = seen.lock().unwrap()[2].body["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(system.contains("Messages from other sessions:\n- from api-other: the build is green"), "{}", system);
+        assert_eq!(crate::inbox::unread_count(&ctx, Some(&id)), 0, "read at the start of the turn");
+        chat.turn_with(&ctx, "once more", "", &mut |_| {}).unwrap();
+        assert!(!seen.lock().unwrap()[3].body["messages"][0]["content"].as_str().unwrap().contains("Messages from other sessions"));
+        // the turn also left its cost and mode in the session list
+        let rows = crate::sessions::list_json(&ctx, false);
+        assert_eq!(rows["sessions"].as_array().unwrap().iter().filter(|s| s["id"] == json!(id)).count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
