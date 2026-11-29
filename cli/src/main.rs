@@ -27,7 +27,7 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
-penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all [--runs PATH]
+penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store
@@ -181,6 +181,10 @@ penelope mcp deny-tool SERVER TOOL
                               deny one tool of an allowed server
 penelope mcp call SERVER TOOL JSON
                               call one tool of an MCP server
+penelope mitos bridge [--shared NAME] [--pool N] [--jobs DIR] [--trust 0|1] -- COMMAND [ARGS...]
+                              put Mitos (index, describe, attachments, jobs) in front of any MCP server
+penelope mitos status NAME    queue, revision and clients of a shared bridge
+penelope mitos connect NAME   copy stdin and stdout to a shared bridge, for a client that starts commands
 penelope serve [--bind HOST:PORT] [--allow-remote] [--print-config]
                               the local HTTP API: search, read, embed, rerank, redact
 penelope work new NAME        make a git worktree for one task under .penelope/worktrees
@@ -194,7 +198,9 @@ fn main() {
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;
-    if let Some(i) = args.iter().position(|a| a == "--root") {
+    // A `--root` after `--` belongs to the server that `penelope mitos bridge` starts.
+    let own_flags = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if let Some(i) = args[..own_flags].iter().position(|a| a == "--root") {
         if i + 1 < args.len() {
             root_arg = Some(args[i + 1].clone());
             args.drain(i..i + 2);
@@ -245,7 +251,7 @@ fn main() {
     claudecli::configure(&ctx.cfg);
     // A board older than board.ttl_hours is consolidated before the command runs. Stdout stays free: a protocol server
     // and a JSON stream read it.
-    if !matches!(cmd, "board" | "mcp" | "acp") {
+    if !matches!(cmd, "board" | "mcp" | "acp" | "mitos") {
         if let Some(report) = board::consolidate_if_due(&ctx) {
             eprintln!("penelope: the whiteboard was consolidated. {}", report.text().lines().next().unwrap_or(""));
         }
@@ -631,16 +637,18 @@ fn main() {
             let mut file = None;
             let mut setup = None;
             let mut runs = None;
+            let mut hide_check = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--setup" => { setup = args.get(i + 1).cloned(); i += 2; }
+                    "--hide-check" => { hide_check = true; i += 1; }
                     "--runs" => { runs = args.get(i + 1).cloned().or(runs); i += 2; }
                     other => { file = Some(other.to_string()); i += 1; }
                 }
             }
             let (Some(file), Some(setup)) = (file, setup) else {
-                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all [--runs PATH]");
+                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]");
                 std::process::exit(2);
             };
             // The project around .penelope keeps its runs in docs/RUNS.md even when the command is called from a subfolder.
@@ -652,7 +660,7 @@ fn main() {
                     "docs/RUNS.md".to_string()
                 }
             });
-            match eval::eval(&ctx, &file, &setup, Some(std::path::Path::new(&runs))) {
+            match eval::eval_with(&ctx, &file, &setup, Some(std::path::Path::new(&runs)), eval::Options { hide_check }) {
                 Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
@@ -805,6 +813,13 @@ fn main() {
             // A turn in a work mode starts this server with PENELOPE_MODE: the tool list and the checks follow it.
             let ctx = modes::from_env(&ctx);
             mcp::serve(&ctx)
+        }
+        "mitos" => {
+            // Stdout belongs to the protocol, so a refusal goes to stderr.
+            if let Err(e) = mitosbridge::cli(&ctx, &args[1..]) {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
         }
         "acp" => {
             if let Err(e) = acp::run(&ctx) {
@@ -1435,7 +1450,7 @@ mod tests {
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {
-        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all"), "{}", HELP);
+        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]"), "{}", HELP);
         assert!(HELP.contains("penelope replay ID --model MODEL"), "{}", HELP);
         assert!(HELP.contains("penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] [--sequential]"), "{}", HELP);
         assert!(HELP.contains("a shadow profile runs beside the first"), "{}", HELP);

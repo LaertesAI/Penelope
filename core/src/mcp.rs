@@ -86,6 +86,9 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    if let Some(refusal) = eval_record_refusal(ctx, name, a) {
+        return Ok(refusal);
+    }
     // An eval task sets its scratch folder as the default cwd; a model that names no cwd still works there.
     let task_cwd = crate::eval::task_cwd();
     let s = |k: &str| {
@@ -239,6 +242,24 @@ fn settle(path: &std::path::Path) -> std::path::PathBuf {
     let mut real = std::fs::canonicalize(&head).unwrap_or(head);
     for n in tail.iter().rev() { real.push(n); }
     real
+}
+
+/// During an eval task a file tool may not read the run records and check logs under `eval/runs` and `eval/tmp`: they
+/// belong to the measurement. (The task folder is `eval/work/...` and stays open.)
+fn eval_record_refusal(ctx: &Ctx, name: &str, a: &Value) -> Option<String> {
+    if !crate::eval::in_eval_task() || !PATH_TOOLS.contains(&name) {
+        return None;
+    }
+    let closed = [settle(&ctx.root.join("eval").join("runs")), settle(&ctx.root.join("eval").join("tmp"))];
+    let cwd = a["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_string).unwrap_or_else(crate::eval::task_cwd);
+    for field in ["path", "dir", "archive", "into"] {
+        let Some(text) = a[field].as_str().filter(|t| !t.is_empty()) else { continue };
+        let resolved = settle(&crate::files::resolve(text, &cwd));
+        if closed.iter().any(|c| resolved.starts_with(c)) {
+            return Some(format!("NOT called. {} belongs to the eval measurement and is closed during an eval task.", text));
+        }
+    }
+    None
 }
 
 /// With `--root`, a file tool may only touch the project folder, the folders in `brief.roots`, `plugin_dirs` and

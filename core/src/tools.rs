@@ -1435,7 +1435,7 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
         let cwd = cwd.to_string();
         let asked = task.clone();
         let taint = crate::gates::snapshot();
-        handles.push((i, task, std::thread::spawn(move || { crate::gates::adopt(taint); crate::scout::run(&ctx, &asked, &cwd) })));
+        handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run(&ctx, &asked, &cwd) })));
     }
     let mut out = format!("{} lookups side by side, each on the weaker model.\n", tasks.len());
     for (i, task, h) in handles {

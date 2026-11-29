@@ -613,7 +613,7 @@ fn inspect_factory(ctx: &Ctx, req: &Req, f: &FactoryReq) -> Result<Vec<String>, 
             value["name"] = json!(base_name);
             crate::clusters::parse_profile(&value, &base_name).map_err(|e| format!("NOT created. {}", e))?
         }
-        None => crate::clusters::profile(ctx, &f.base).map_err(|e| format!("NOT created. {}", e))?,
+        None => crate::clusters::profile_as_stored(ctx, &f.base).map_err(|e| format!("NOT created. {}", e))?,
     };
     if f.profile.is_some() && crate::clusters::profile_names(ctx).iter().any(|n| n == &base_name) {
         return Err(format!("NOT created. A cluster profile named {} exists. Choose another factory name.", base_name));
@@ -810,7 +810,12 @@ fn create_in(ctx: &Ctx, req: &Req, stage: &Path, target: &Path, ask: &dyn Fn(&[Q
     }
 }
 
+/// Held from the existence check to the rename. Two calls of this process with the same name would otherwise both pass
+/// the check; on Windows a rename onto a folder that the other call just made can succeed, so both would win.
+static MOVE_IN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn move_in(stage: &Path, target: &Path) -> Result<(), String> {
+    let _one = MOVE_IN.lock().unwrap_or_else(|e| e.into_inner());
     // The dialog can stay open for minutes; another call or the person may have made the folder meanwhile.
     if fs::symlink_metadata(target).is_ok() {
         return Err(format!("NOT created. {} exists now. Choose another name.", crate::files::show(target)));
@@ -1301,6 +1306,25 @@ mod tests {
         });
         assert_eq!(wins.load(Ordering::SeqCst), 1);
         assert!(crate::mods::open(&ctx, "twin").is_ok());
+        assert_eq!(fs::read_dir(ctx.root.join("staging")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_calls_with_one_name_have_one_winner() {
+        let (ctx, dir) = ctx();
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if run(&ctx, Kind::Mod, &json!({"name": "crowd", "description": "A mod made by eight calls at once", "files": [
+                        {"path": ".penelope-mod.json", "text": "{\"name\": \"Crowd\", \"layout\": \"top\"}"}]}), true, &yes).is_ok() {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read_dir(ctx.root.join("staging")).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }

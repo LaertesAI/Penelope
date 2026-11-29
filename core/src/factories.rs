@@ -607,7 +607,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     if crate::clusters::BUILTIN_PROFILES.contains(&name) || crate::clusters::profile_names(ctx).iter().any(|n| n == name) {
         return Err(format!("NOT created. a cluster profile named {} exists. Choose a name for the factory itself; --profile is its base.", name));
     }
-    let base = crate::clusters::profile(ctx, base_name)?;
+    let base = crate::clusters::profile_as_stored(ctx, base_name)?;
     if let Some(part) = base.workers.iter().find(|p| p.role == "human") {
         return Err(format!("NOT created. part {} waits for a person, and nobody can answer while Penelope is closed. Choose a profile without a human part.", part.name));
     }

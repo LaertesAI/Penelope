@@ -95,7 +95,7 @@ fn the_fifty_task_set_has_three_setups_and_fifty_checks() {
 fn help_lists_eval_and_replay() {
     let (ok, out, err) = run_bin(&["--help"]);
     assert!(ok, "{} {}", out, err);
-    assert!(out.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|all"), "{}", out);
+    assert!(out.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]"), "{}", out);
     assert!(out.contains("penelope replay ID --model MODEL"), "{}", out);
 }
 
@@ -145,6 +145,37 @@ fn eval_prints_a_table_writes_runs_and_replay_refuses_a_write() {
     assert_eq!(seen[0].path, "/v1/chat/completions");
     assert!(seen[1].body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool" &&
         m["content"].as_str().unwrap_or("").contains("replay is read-only")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_hide_check_flag_keeps_the_check_command_out_of_the_task_text() {
+    let d = temp("hide-check");
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# task repo\n").unwrap();
+    let tasks = d.join("tasks.jsonl");
+    std::fs::write(&tasks, format!("{}\n", json!({
+        "id": "write-answer",
+        "prompt": "Create answer.txt with the single word hello.",
+        "setup": {"repo": repo.to_string_lossy()},
+        "check": "grep -qx hello answer.txt # visible-check-marker"
+    }))).unwrap();
+    for (flag, shown) in [(true, false), (false, true)] {
+        let (address, seen) = fake(vec![
+            tool_call("write", json!({"path": "answer.txt", "text": "hello\n"}), 100, 10),
+            reply("created answer.txt", 120, 5),
+        ]);
+        let root = root_with_model(&d, &address);
+        let runs = d.join("RUNS.md");
+        let mut args = vec!["--root", root.to_str().unwrap(), "eval", tasks.to_str().unwrap(), "--setup", "large", "--runs", runs.to_str().unwrap()];
+        if flag { args.push("--hide-check"); }
+        let (ok, out, err) = run_bin(&args);
+        assert!(ok, "{} {}", out, err);
+        assert!(out.contains("write-answer: pass"), "{}", out);
+        let text = seen.lock().unwrap().iter().map(|s| s.body["messages"].to_string()).collect::<Vec<_>>().join("\n");
+        assert_eq!(text.contains("visible-check-marker"), shown, "flag {}: {}", flag, text);
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
