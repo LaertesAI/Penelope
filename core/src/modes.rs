@@ -308,6 +308,11 @@ thread_local! {
     static CALLER_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
+/// The stop flag of the turn that runs on this thread, if `with_cancel` set one. The `run` tool watches it.
+pub fn current_cancel() -> Option<Arc<AtomicBool>> {
+    CALLER_CANCEL.with(|c| c.borrow().clone())
+}
+
 /// Runs a turn with the stop flag of its chat visible to `hand_off` on this thread.
 pub fn with_cancel<T>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     let before = CALLER_CANCEL.with(|c| c.replace(Some(cancel.clone())));

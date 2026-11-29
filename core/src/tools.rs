@@ -19,16 +19,89 @@ const SAFE_SUB: &[(&str, &[&str])] = &[
     ("python3", &["--version"]),
     ("rustc", &["--version"]),
 ];
-/// A bare & counts too: `echo a&rm x` starts rm in sh and in cmd, with or without spaces around the &.
-const UNSAFE_PARTS: &[&str] = &[" rm ", "sudo", ">", "|", ";", "&", "`", "$(", " mv ", " dd ", "mkfs", "chmod", "chown", "kill", "shutdown", "reboot"];
+/// Programs that never appear in a safe command, matched as a whole word (`skill` is not `kill`).
+const UNSAFE_WORDS: &[&str] = &["rm", "sudo", "mv", "dd", "chmod", "chown", "kill", "shutdown", "reboot"];
+/// The only redirections a safe command may hold outside quotes: they join streams and write no file.
+const SAFE_REDIRECTS: &[&str] = &["2>&1", "1>&2", ">&2", "2>/dev/null", "1>/dev/null", ">/dev/null"];
 
-/// True if a command may run under the policy "safe": a read-only or build command without shell operators.
+/// Splits a command into words on blanks outside quotes. `None` when a quote stays open or the text holds a line
+/// break or another control character: a second line would start a second command that the first word does not cover.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    if command.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    let (mut words, mut cur, mut quote, mut open) = (Vec::new(), String::new(), None::<char>, false);
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, ' ' | '\t') => {
+                if open {
+                    words.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+            }
+            (None, '\'' | '"') => { quote = Some(c); cur.push(c); open = true; }
+            (Some(q), c) if c == q => { quote = None; cur.push(c); }
+            (None | Some('"'), '\\') if !cfg!(windows) => {
+                cur.push(c);
+                if let Some(n) = chars.next() { cur.push(n); }
+                open = true;
+            }
+            _ => { cur.push(c); open = true; }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if open { words.push(cur); }
+    Some(words)
+}
+
+/// True if a word holds a shell operator: `| ; & < >` outside any quote, command substitution (backtick, `$(`)
+/// outside single quotes. On Windows quotes do not protect: `cmd` reads the operators anyway.
+fn has_operator(word: &str) -> bool {
+    let (mut quote, mut chars) = (None::<char>, word.chars().peekable());
+    while let Some(c) = chars.next() {
+        if cfg!(windows) {
+            if matches!(c, '|' | ';' | '&' | '<' | '>' | '`') || (c == '$' && chars.peek() == Some(&'(')) { return true; }
+            continue;
+        }
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None | Some('"'), '\\') => { chars.next(); }
+            (Some('\''), _) => {}
+            (_, '`') => return true,
+            (_, '$') if chars.peek() == Some(&'(') => return true,
+            (None, '|' | ';' | '&' | '<' | '>') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True if a command may run under the policy "safe": a read-only or build command without shell operators. The
+/// command is split into words, so `grep -r skill src`, `rg "->"` and `cargo test 2>&1` are safe; a second line, `;`,
+/// `|`, `&`, `<`, a redirect into a file and command substitution outside quotes are not.
 pub fn is_safe(command: &str) -> bool {
-    let padded = format!(" {} ", command);
-    if UNSAFE_PARTS.iter().any(|p| padded.contains(p)) || crate::gates::hidden_effect(command) {
+    let Some(words) = shell_words(command) else { return false };
+    let mut args: Vec<&str> = Vec::new();
+    for w in &words {
+        if SAFE_REDIRECTS.contains(&w.as_str()) {
+            continue;
+        }
+        if has_operator(w) {
+            return false;
+        }
+        args.push(w);
+    }
+    if args.iter().any(|w| { let b = w.trim_matches(['"', '\'']); UNSAFE_WORDS.contains(&b) || b.starts_with("mkfs") }) {
         return false;
     }
-    let mut parts = command.split_whitespace();
+    if crate::gates::hidden_effect(command) {
+        return false;
+    }
+    let mut parts = args.into_iter();
     let first = parts.next().unwrap_or("");
     if !SAFE.contains(&first) && !(cfg!(windows) && WINDOWS_SAFE.contains(&first)) {
         return false;
@@ -565,6 +638,78 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
         .iter().map(|s| s.to_string()).collect()
 }
 
+/// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 120;
+
+/// What a watched command left behind. `stopped` holds the reason when the harness killed it.
+pub struct Ran {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stopped: Option<String>,
+}
+
+/// Runs a command to its end like `Command::output`, but watches it: a set cancel flag (the stop of the turn) or a
+/// run time above `timeout_secs` (0 means none) kills the command and every process it started. The output read until
+/// then comes back. The command starts in its own process group, so the kill reaches the children.
+pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<Ran, String> {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let pump = |pipe: Option<Box<dyn Read + Send>>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let handle = std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 { break; }
+                sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, handle)
+    };
+    let (out_buf, out_thread) = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let (err_buf, err_thread) = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = std::time::Instant::now();
+    let (mut code, mut stopped) = (None, None);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => { code = status.code(); break; }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let why = if cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            Some("the turn was stopped.".to_string())
+        } else if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
+            Some(format!("the command ran longer than {} seconds (run_timeout_secs in .penelope/config.json, 0 turns the limit off).", timeout_secs))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            crate::platform::kill_tree(child.id() as u64);
+            let _ = child.kill();
+            let _ = child.wait();
+            stopped = Some(why);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // A background child can keep a pipe open after the shell ended: wait a moment for the readers, then take what is there.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(out_thread.is_finished() && err_thread.is_finished()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let take = |b: &Arc<Mutex<Vec<u8>>>| b.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(Ran { code, stdout: take(&out_buf), stderr: take(&err_buf), stopped })
+}
+
 pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     if let Some(refusal) = permit_command(ctx, command, cwd) {
         return refusal;
@@ -584,7 +729,8 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     if !cwd.is_empty() && !sandbox {
         cmd.current_dir(cwd);
     }
-    let out = match cmd.output() {
+    let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
+    let out = match run_watched(cmd, limit, crate::modes::current_cancel()) {
         Ok(o) => o,
         Err(e) => return format!("the command could not start: {}", e),
     };
@@ -595,7 +741,17 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         text.push_str(&err);
     }
     let text = guard(ctx, &text);
-    let code = out.status.code().unwrap_or(-1);
+    if let Some(why) = &out.stopped {
+        let tail: Vec<&str> = text.lines().rev().take(60).collect();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let mut cut = tail.len().saturating_sub(6000);
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        return format!("STOPPED: {} The command and its child processes were killed. Output so far ({} lines, the last lines follow):\n{}",
+                       why, text.lines().count(), tail[cut..].trim_end());
+    }
+    let code = out.code.unwrap_or(-1);
     let lines = text.lines().count();
     if lines <= 40 && text.len() <= 3000 {
         return format!("exit code {}\n{}", code, text.trim_end());
@@ -665,7 +821,7 @@ numbers, names and dates word for word. Say so if the page does not answer it. T
 
 fn strip_html(html: &str) -> String {
     let mut out = String::new();
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1571,6 +1727,67 @@ mod tests {
     #[test]
     fn an_ampersand_without_spaces_is_no_safe_command() {
         assert!(is_safe("ls src") && !is_safe("echo one&rm x") && !is_safe("ls & rm x") && !is_safe("ls && rm x"));
+    }
+
+    #[test]
+    fn html_with_a_letter_that_changes_its_length_in_lower_case_is_stripped_at_the_right_offsets() {
+        // "İ" is 2 bytes and its lower case form is 3, so offsets taken from a lowered copy cut inside a character.
+        let page = "<p>İİİ <b>bold</b></p><script>var x = 1;</script><style>p { color: red }</style><P>after İ</P>";
+        assert_eq!(strip_html(page), "İİİ bold after İ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_over_its_time_is_killed_with_its_children_and_the_output_so_far_comes_back() {
+        let dir = std::env::temp_dir().join(format!("penelope-runtimeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["run_timeout_secs"] = serde_json::json!(1);
+        let marker = dir.join("child-alive");
+        fs::create_dir_all(&dir).unwrap();
+        let command = format!("echo before; (sleep 3; touch {}) & sleep 30", marker.display());
+        let started = std::time::Instant::now();
+        let said = run(&ctx, &command, "", &dir.to_string_lossy());
+        assert!(started.elapsed().as_secs() < 10, "the command was not stopped: {:?}", started.elapsed());
+        assert!(said.starts_with("STOPPED:") && said.contains("longer than 1 seconds") && said.contains("before"), "{}", said);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!marker.exists(), "the child of the shell survived the kill");
+        ctx.cfg["run_timeout_secs"] = serde_json::json!(0);
+        assert!(run(&ctx, "echo fine", "", &dir.to_string_lossy()).starts_with("exit code 0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_stop_of_a_turn_kills_a_running_command() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setter = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            setter.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let out = run_watched(crate::platform::shell("echo hello; sleep 30"), 0, Some(flag)).unwrap();
+        assert!(started.elapsed().as_secs() < 10);
+        assert_eq!(out.stopped.as_deref(), Some("the turn was stopped."));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+    }
+
+    #[test]
+    fn a_second_line_a_redirect_or_a_substitution_is_no_safe_command() {
+        for bad in ["ls\nrm -rf x", "ls\r\nrm x", "ls\rrm x", "cat a\u{0}b", "cat < /etc/passwd", "ls > out.txt", "ls >> out.txt", "echo a|sh",
+                    "echo $(id)", "echo `id`", "echo \"$(id)\"", "ls; rm x", "cat 'open", "git status > x", "rm -rf x", "grep a b rm"] {
+            assert!(!is_safe(bad), "{:?} must not be safe", bad);
+        }
+    }
+
+    #[test]
+    fn a_word_that_holds_a_dangerous_name_or_a_quoted_operator_is_still_safe() {
+        for good in ["grep -r skill src", "rg \"->\" src", "rg '->' src", "cargo test 2>&1", "cargo test 2>/dev/null", "grep \"a|b\" f.txt",
+                     "grep -n 'fn main;' src/main.rs", "echo 'a > b'", "git log --oneline -5", "rg 'x$(y)' src", "ls\tsrc", "grep -r dd_ src"] {
+            assert!(is_safe(good), "{:?} must be safe", good);
+        }
     }
 
     #[test]
