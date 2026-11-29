@@ -9,6 +9,8 @@ fn project(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("penelope-board-cli-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join(".penelope")).unwrap();
+    // The board is off by default since the handoff measurement of 29.11.2026; this project switches it on.
+    std::fs::write(d.join(".penelope/config.json"), r#"{"board": {"enabled": true}}"#).unwrap();
     d.canonicalize().unwrap()
 }
 

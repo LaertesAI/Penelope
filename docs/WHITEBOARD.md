@@ -63,7 +63,7 @@ At 200 entries a resolved unpinned entry leaves the board first, then the oldest
 
 ## Settings
 
-`board.ttl_hours` (72), `board.max_entries` (200), `board.prompt_lines` (12), `board.enabled` (true). Each setting lives in `config.json` and can be overridden per cluster profile.
+`board.ttl_hours` (72), `board.max_entries` (200), `board.prompt_lines` (12), `board.enabled` (false since the measurement below). Each setting lives in `config.json` and can be overridden per cluster profile.
 
 ## CLI
 
@@ -72,3 +72,19 @@ At 200 entries a resolved unpinned entry leaves the board first, then the oldest
 ## Measure before calling it better
 
 Hand the same 10 cluster tasks over once with the current neighbour notes and once with the board. Count facts the last part needs but lacks (from a fixed list per task), the input tokens per part and the pass rate. The board stays default-on only if lost facts drop by at least 30 % and tokens per part rise by under 2.000.
+
+## Result of 29.11.2026: off by default
+
+10 handoff tasks, 2 repetitions per arm, 40 runs, all parts on Haiku through claude-cli. Each cluster was a chain of three parts: A read the fixture folder, B drafted, C wrote the final file without opening the fixtures.
+
+| Measured | neighbour notes | board on |
+|---|---|---|
+| lost facts | 0 of 140 | 1 of 140 |
+| tasks with every fact | 20 of 20 | 19 of 20 |
+| input tokens per part (input plus cache creation) | 7,923 | 9,559 |
+| claude turns of part A | 9.2 | 16.9 |
+| wall time per run | 42.4 s | 52.2 s |
+
+The rule was not met. The neighbour notes already carry the full result of each part, so C saw every fact two links away and there was nothing to save. The board added 1,636 input tokens per part and 23 % wall time. `board.enabled` is therefore `false` by default. A harder handoff (more than two hops, long outputs, notes that truncate) decides whether it comes back on.
+
+The same runs showed a separate defect: in 23 of 40 runs part C wrote its file into `.penelope/clusters/<id>/` instead of the project root. A part without a worktree now starts in the project root, and its system prompt names that root.

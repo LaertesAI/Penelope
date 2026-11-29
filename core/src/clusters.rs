@@ -1727,7 +1727,9 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     if let Some(level) = crate::llm::effort(&model) { cmd.args(["--effort", level]); }
     // Every tool of the part runs inside the worktree of its cluster. The Claude command itself also starts there,
     // so a tool that writes without a cwd cannot reach the live tree.
-    if !c.cwd.trim().is_empty() { cmd.current_dir(&c.cwd); }
+    // Without a worktree the command starts in the project root, so a relative path never lands in the folder
+    // Penelope itself was started from.
+    cmd.current_dir(part_root(ctx, c));
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("cannot start the claude command: {}", e))?;
     let pid = child.id();
@@ -1782,12 +1784,18 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
     Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), checks })
 }
 
-fn worker_system(c: &Cluster, p: &Part, model: &Value, feedback: &str) -> String {
+/// The folder a part works in: the worktree of its cluster, or the project root above `.penelope`.
+fn part_root(ctx: &Ctx, c: &Cluster) -> String {
+    if !c.cwd.trim().is_empty() { return c.cwd.clone(); }
+    ctx.root.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ctx.root.to_string_lossy().to_string())
+}
+
+fn worker_system(c: &Cluster, p: &Part, model: &Value, feedback: &str, root: &str) -> String {
     format!("You are the {} part of the Penelope cluster {} (slot {}). This is not a subagent: you are one part of a cluster, \\
-and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nWork only on your part, report facts, file paths and command output. \\
+and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nProject root: {}. A file the task names without a folder belongs in the project root, never under .penelope/.\nWork only on your part, report facts, file paths and command output. \\
 Do not start separate agents. If a tool refuses, say so. The validator may send the result back.{}",
             p.name, c.name, p.slot, c.task, if p.task.is_empty() { "the whole task" } else { &p.task },
-            part_model_name(p, model),
+            part_model_name(p, model), root,
             if feedback.is_empty() { String::new() } else { format!("\nThe validator sent this back: {}", feedback) })
 }
 
@@ -2019,7 +2027,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, li
             };
             c.parts[*i].model = part_model_name(&part, &model);
             c.parts[*i].state = "working".to_string();
-            let system = worker_system(c, &part, &model, feedback);
+            let system = worker_system(c, &part, &model, feedback, &part_root(ctx, c));
             // The part's own task note starts the walk. Only notes at most two links away reach the prompt, and a stale
             // note is left out by `notes::context`.
             write_part_note(ctx, c, profile, &part, None, crate::notes::Status::Open);
@@ -5499,4 +5507,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_part_without_a_worktree_works_in_the_project_root_and_is_told_so() {
+        let (ctx, dir) = ctx();
+        let c = cluster_from(&json!({"id": "c1", "name": "chain", "task": "write FINAL.md", "cwd": ""}));
+        let root = part_root(&ctx, &c);
+        assert_eq!(Path::new(&root).canonicalize().unwrap(), dir.canonicalize().unwrap());
+        let part = part(&json!({"name": "final", "role": "work"}), "work");
+        let system = worker_system(&c, &part, &json!({"model": "haiku"}), "", &root);
+        assert!(system.contains(&format!("Project root: {}", root)) && system.contains("never under .penelope/"), "{}", system);
+        let wt = cluster_from(&json!({"id": "c2", "name": "wt", "task": "t", "cwd": "/some/worktree"}));
+        assert_eq!(part_root(&ctx, &wt), "/some/worktree");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_whiteboard_is_off_unless_the_config_turns_it_on() {
+        let (mut ctx, dir) = ctx();
+        ctx.cfg.as_object_mut().unwrap().remove("board");
+        assert!(!crate::board::settings(&ctx).enabled);
+        ctx.cfg["board"] = json!({"enabled": true});
+        assert!(crate::board::settings(&ctx).enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
