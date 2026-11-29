@@ -234,3 +234,24 @@ fn the_settings_snapshot_hides_keys_and_header_values() {
     assert_eq!(ctx.cfg["main"]["api_key"], "sk-pasted-key");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_panel_settings_read_with_defaults_and_save_to_the_config_a_desktop_shares() {
+    let dir = std::env::temp_dir().join(format!("penelope-core-panel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ctx = api::load(&dir);
+    let first = api::panel_json(&ctx);
+    assert_eq!((first["open"].clone(), first["side"].clone(), first["width"].clone()), (json!(true), json!("right"), json!(34)));
+    assert_eq!(first["order"].as_array().unwrap().len(), 9);
+    assert_eq!(first["sections"]["subagents"], true);
+    assert_eq!(first["collapsed"], json!([]));
+    api::panel_save(&mut ctx, &json!({"side": "left", "collapsed": ["plan", "memory"], "sections": {"routed": false}})).unwrap();
+    let saved = api::panel_json(&api::load(&dir));
+    assert_eq!((saved["side"].clone(), saved["collapsed"].clone(), saved["sections"]["routed"].clone()), (json!("left"), json!(["plan", "memory"]), json!(false)));
+    assert!(api::panel_save(&mut ctx, &json!({"width": 3})).is_err());
+    assert!(api::panel_save(&mut ctx, &json!({"collapsed": ["bogus"]})).is_err());
+    assert_eq!(api::panel_json(&api::load(&dir))["width"], 34, "a refused patch writes nothing");
+    assert!(api::mod_ui_json(&ctx)["components"].as_array().unwrap().len() > 20);
+    let _ = std::fs::remove_dir_all(&dir);
+}

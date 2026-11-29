@@ -56,6 +56,7 @@ pub fn default_config() -> Value {
         "mitos": {"attach_over_bytes": 4096, "fetch_cap_bytes": 16384, "store_max_bytes": 524288000},
         "apps": {"allow_install": false, "rights": {"files": false, "network": false, "shell": false}},
         "update": {"url": "", "channel": "stable", "public_key": ""},
+        "panel": crate::panel::default_json(),
         "global_memory": null,
         "clipboard": {"read": "", "write": ""},
         "ask": {"timeout_secs": 900}

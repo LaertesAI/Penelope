@@ -453,6 +453,31 @@ pub fn attachments_json(ctx: &Ctx) -> Value {
     Value::Array(out)
 }
 
+/// The settings of the side panel with every default filled in:
+/// `{"open", "side", "width", "sections": {id: bool}, "collapsed": [id], "order": [id], "ids": [id], "min_width", "max_width"}`.
+pub fn panel_json(ctx: &Ctx) -> Value {
+    crate::panel::read(&ctx.cfg).to_json()
+}
+
+/// Changes the panel settings and writes them to `config.json`. The patch holds any of `open`, `side`, `width`,
+/// `sections` (merged), `collapsed` and `order`. Nothing is written when one field is wrong.
+pub fn panel_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
+    let mut cfg = ctx.cfg.clone();
+    crate::panel::apply_patch(&mut cfg, patch)?;
+    std::fs::write(
+        ctx.root.join("config.json"),
+        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("cannot write config.json: {}", e))?;
+    ctx.cfg = cfg;
+    Ok(())
+}
+
+/// The ui block of the active mod with its stylesheet and the component registry; see `mods::ui_json`.
+pub fn mod_ui_json(ctx: &Ctx) -> Value {
+    crate::mods::ui_json(ctx)
+}
+
 /// The cost mode and the last logged escalation.
 pub fn route_state(ctx: &Ctx) -> Value {
     let v: Value = std::fs::read_to_string(ctx.root.join("usage.json"))

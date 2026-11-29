@@ -72,6 +72,44 @@ const DIFF_LINES: usize = 12;
 /// also between two changed places. Removed lines start with `-`, added lines with `+`, each with its line number.
 /// Each side shows 12 lines over all places, a line without a sign counts the rest. Two equal texts give an empty text.
 pub fn diff_text(old: &str, new: &str) -> String {
+    diff_parts(old, new).0
+}
+
+/// The lines added and removed between two texts, counted over the whole change (not cut at 12 lines).
+pub fn diff_counts(old: &str, new: &str) -> (usize, usize) {
+    let (_, added, removed) = diff_parts(old, new);
+    (added, removed)
+}
+
+/// What a successful `write`, `edit` or `undo` changed: the file, the real line counts and the shown diff lines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditStat {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: String,
+}
+
+thread_local! {
+    static LAST_EDIT: std::cell::RefCell<Option<EditStat>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_edit(p: &Path, old: &str, new: &str) {
+    let (text, added, removed) = diff_parts(old, new);
+    LAST_EDIT.with(|c| *c.borrow_mut() = Some(EditStat { path: show(p), added, removed, diff: text }));
+}
+
+/// The stat of the last successful file change on this thread, once. A call that was refused leaves none.
+pub fn take_edit_stat() -> Option<EditStat> {
+    LAST_EDIT.with(|c| c.borrow_mut().take())
+}
+
+/// Forgets a stat that nobody read, before the next tool call.
+pub fn clear_edit_stat() {
+    LAST_EDIT.with(|c| *c.borrow_mut() = None);
+}
+
+fn diff_parts(old: &str, new: &str) -> (String, usize, usize) {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let head = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
@@ -124,7 +162,7 @@ pub fn diff_text(old: &str, new: &str) -> String {
             out.push(format!("        {} more {} lines", count - DIFF_LINES, word));
         }
     }
-    out.join("\n")
+    (out.join("\n"), added, removed)
 }
 
 /// Changes the undo folder keeps at most. The oldest entry goes first.
@@ -184,6 +222,8 @@ pub fn undo(ctx: &Ctx) -> String {
         return format!("cannot undo change {}: its record is unreadable and was removed", id);
     };
     let what = meta["what"].as_str().unwrap_or("the last change");
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    let restored = if meta["existed"].as_bool().unwrap_or(false) { fs::read_to_string(dir.join("file")).unwrap_or_default() } else { String::new() };
     let result = if meta["existed"].as_bool().unwrap_or(false) {
         fs::copy(dir.join("file"), &path).map(|_| format!("undone: {}. The file has its old content again", what))
     } else {
@@ -192,6 +232,7 @@ pub fn undo(ctx: &Ctx) -> String {
     match result {
         Ok(text) => {
             let _ = fs::remove_dir_all(&dir);
+            record_edit(&path, &current, &restored);
             format!("{}. {} earlier changes can still be undone.", text, undo_entries(ctx).len())
         }
         Err(e) => format!("cannot undo the change to {}: {}", show(&path), e),
@@ -450,7 +491,11 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
         let _ = fs::create_dir_all(dir);
     }
     match fs::write(&p, text) {
-        Ok(()) => { crate::gates::note(ctx, &p, crate::gates::writer_level()); format!("done: {}", what) }
+        Ok(()) => {
+            crate::gates::note(ctx, &p, crate::gates::writer_level());
+            record_edit(&p, before.as_deref().unwrap_or(""), text);
+            format!("done: {}", what)
+        }
         Err(e) => { crate::gates::diff_cancel(); format!("cannot write {}: {}", show(&p), e) }
     }
 }
@@ -625,9 +670,11 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     keep_for_undo(ctx, &p, &what);
     let level = crate::gates::edit_level(ctx, &p);
+    let counted = after.clone();
     match fs::write(&p, after) {
         Ok(()) => {
             crate::gates::note(ctx, &p, level);
+            record_edit(&p, &text, &counted);
             if tolerant.is_empty() {
                 format!("done: {}", what)
             } else {
@@ -1106,6 +1153,46 @@ mod tests {
         let rows: Vec<&str> = cut.lines().collect();
         assert_eq!(rows.len(), 13, "{}", cut);
         assert!(rows[0] == "-    2  line 2" && rows[11] == "-   13  line 13" && rows[12] == "        16 more removed lines", "{}", cut);
+    }
+
+    #[test]
+    fn diff_counts_cover_the_whole_change_and_not_only_the_shown_lines() {
+        assert_eq!(diff_counts("a\nb\nc\nd\n", "a\nB\nC\nc2\nd\n"), (3, 2));
+        assert_eq!(diff_counts("", "x\ny\n"), (2, 0));
+        assert_eq!(diff_counts("same\n", "same\n"), (0, 0));
+        let old: String = (1..=30).map(|i| format!("line {}\n", i)).collect();
+        assert_eq!(diff_counts(&old, "line 1\nline 30\n"), (0, 28));
+    }
+
+    #[test]
+    fn write_edit_and_undo_leave_the_real_counts_and_a_refusal_leaves_none() {
+        let (ctx, dir) = ctx("stat", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        fs::create_dir_all(&dir).unwrap();
+        clear_edit_stat();
+        write(&ctx, "a.txt", "one\ntwo\nthree\n", &cwd);
+        let s = take_edit_stat().unwrap();
+        assert_eq!((s.added, s.removed), (3, 0));
+        assert!(s.path.ends_with("a.txt") && s.diff.contains("+    1  one"), "{:?}", s);
+        assert!(take_edit_stat().is_none(), "a stat is read once");
+        edit(&ctx, "a.txt", &one("two", "2\n2b"), &cwd);
+        let s = take_edit_stat().unwrap();
+        assert_eq!((s.added, s.removed), (2, 1));
+        assert!(edit(&ctx, "a.txt", &one("missing", "x"), &cwd).contains("does not occur"));
+        assert!(take_edit_stat().is_none(), "a refused edit leaves no stat");
+        undo(&ctx);
+        let s = take_edit_stat().unwrap();
+        assert_eq!((s.added, s.removed), (1, 2), "undo brings back one line and drops two");
+        let (never, dir2) = ctx_never();
+        write(&never, "b.txt", "x\n", &dir2);
+        assert!(take_edit_stat().is_none(), "a change the mode refuses leaves no stat");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ctx_never() -> (Ctx, String) {
+        let (ctx, dir) = ctx("stat-never", "never");
+        fs::create_dir_all(&dir).unwrap();
+        (ctx, dir.to_string_lossy().to_string())
     }
 
     #[test]
