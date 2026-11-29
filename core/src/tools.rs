@@ -429,6 +429,11 @@ pub fn clear_allowed(ctx: &Ctx) -> String {
 }
 
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
+    // A role that has no `run` tool (a tool or filter part of a cluster) gets that reason, not the safe list.
+    let role = crate::route::current_role();
+    if !crate::route::may_call(&role, "run") {
+        return Some(format!("NOT run. Role {} has no run tool. Give the command to a worker or a scout part, or run it as the lead.", role));
+    }
     // A scout changes nothing: neither the policy "all" nor a command the person allowed earlier lifts the safe list for it.
     if (crate::scout::inside() || crate::route::current_role() == "scout") && !is_safe(command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
@@ -1860,6 +1865,11 @@ mod tests {
         });
         allow_command(&ctx, "make clean");
         crate::route::with_role("scout", || assert!(permit_command(&ctx, "make clean", "").is_some(), "an allowed command is not a safe one"));
+        for role in ["tool", "filter"] {
+            let said = crate::route::with_role(role, || permit_command(&ctx, "git status", "")).expect("a role without run is refused even for a safe command");
+            assert_eq!(said.split('.').nth(1).map(str::trim), Some(format!("Role {} has no run tool", role).as_str()), "{}", said);
+            assert!(!said.contains("safe list"), "{}", said);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
