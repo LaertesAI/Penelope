@@ -798,6 +798,16 @@ fn read_profile_file(path: &Path, fallback: &str) -> Result<Profile, String> {
 }
 
 pub fn profile(ctx: &Ctx, name: &str) -> Result<Profile, String> {
+    let mut p = profile_stored(ctx, name)?;
+    // An eval task works in its own scratch folder, and the check runs there. A git worktree of the project around
+    // `.penelope` would put the change somewhere the check never looks, so no profile writes in a worktree then.
+    if !crate::eval::task_cwd().is_empty() {
+        p.worktree = false;
+    }
+    Ok(p)
+}
+
+fn profile_stored(ctx: &Ctx, name: &str) -> Result<Profile, String> {
     let name = name.trim();
     // `--profile ./dev.cluster` and `--profile /path/dev.json` work directly, without copying a file into the folder.
     let direct = Path::new(name);
@@ -2133,7 +2143,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             let cancel = cancel.clone();
             let watch = watch.clone();
             let steps = profile.max_steps;
-            handles.push(std::thread::spawn(move || {
+            handles.push(crate::eval::spawn_in_task(move || {
                 let out = run_model(&ctx, &snapshot, &part, &system, &task, steps, &cancel, limits, &watch);
                 let (out, vote) = match out {
                     Ok(done) if quorum >= 2 => {
@@ -3289,7 +3299,7 @@ fn orchestrate_with_spec(
             let mut handles = Vec::new();
             for (id, _) in &ready {
                 let ctx = ctx.clone(); let id = id.clone();
-                handles.push(std::thread::spawn(move || { let _ = run_cluster_inner(&ctx, &id, Some(session_before)); }));
+                handles.push(crate::eval::spawn_in_task(move || { let _ = run_cluster_inner(&ctx, &id, Some(session_before)); }));
             }
             for h in handles { let _ = h.join(); }
         } else {

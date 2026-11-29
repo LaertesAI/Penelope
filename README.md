@@ -331,6 +331,8 @@ penelope scout "Where does this project parse its settings?"
 penelope run --ask "which test fails?" cargo test
 penelope eval tasks.jsonl --setup all   # large, large with subagents, cluster; writes docs/RUNS.md
 penelope eval tasks.jsonl --setup cluster-cascade   # small cluster, failing parts rerun once on the main model
+penelope eval tasks.jsonl --setup agent-subagents --hide-check   # the main model may start subagents; hide the check command
+penelope eval tasks.jsonl --setup orchestrator --hide-check      # the weak model may start clusters; hide the check command
 penelope replay <run-id> --model MODEL  # re-run stored eval prompts read-only
 penelope undo                     # take back the last change of write or edit
 penelope jobs                     # background jobs of this folder

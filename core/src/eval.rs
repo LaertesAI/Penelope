@@ -9,8 +9,13 @@
 //! - `cluster`: `clusters::orchestrate` with the small profile `eval-small` (worker and validator on the weak model).
 //! - `cluster-cascade`: the same cluster as profile `eval-small-cascade`. Its validator runs, and a final FAIL or a
 //!   worker error reruns the failing part once on the main model with the validator's feedback.
+//! - `agent-subagents`: the main model through the normal chat path. It may call `agent` and the scouts and decides
+//!   itself whether to. The task text does not forbid it.
+//! - `orchestrator`: the weak model as the session model. It may call the cluster tools and decides itself how many
+//!   clusters to start and whether a validator part is needed. The task text does not forbid it.
 //!
-//! Every setup records passed checks, tokens in and out, euro from `cost.rs`, and wall time. `penelope eval` prints the
+//! Every setup records passed checks, tokens in and out, euro from `cost.rs`, and wall time. The two last setups also
+//! record how many subagents (`agent` runs and scout tasks) or clusters and parts the model started. `penelope eval` prints the
 //! table and appends it to `docs/RUNS.md`. `penelope replay ID --model MODEL` runs the stored prompts again through a
 //! read-only tool gate: no write, edit, run, job, screen or MCP call can happen, and no task folder or check is touched.
 
@@ -24,10 +29,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The setups the runner knows.
-pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade"];
+pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "agent-subagents", "orchestrator"];
 
-/// The setups `--setup all` runs. The cascade is not part of it, so `all` keeps its cost and its three comparable arms;
-/// name `cluster-cascade` to measure it.
+/// The setups `--setup all` runs. The cascade and the two setups where the model decides about delegation are not part
+/// of it, so `all` keeps its cost and its three comparable arms; name them to measure them.
 pub const ALL_SETUPS: &[&str] = &["large", "large-subagents", "cluster"];
 
 /// The profile the cluster setup writes. It is small on purpose: one worker, one validator, the weak model.
@@ -41,6 +46,17 @@ const CASCADE_PROFILE: &str = "eval-small-cascade";
 fn is_cluster_setup(setup: &str) -> bool {
     setup == "cluster" || setup == "cluster-cascade"
 }
+
+/// True for the two setups whose model may start subagents or clusters on its own. Their task text does not carry the
+/// sentence that forbids it; every other setup keeps it.
+fn may_delegate(setup: &str) -> bool {
+    setup == "agent-subagents" || setup == "orchestrator"
+}
+
+/// The profiles of the orchestrator setup: one weak worker without a validator, and the same worker with one. The
+/// model picks one, or a built-in profile, or writes its own with `cluster_profile`. Both stay in the task folder
+/// (`worktree` false) and have the limits of `eval-small`.
+const ORCHESTRATOR_PROFILES: &[&str] = &["eval-worker", "eval-checked"];
 
 /// Tools replay may call. Everything else is refused before it reaches a handler, so replay cannot run a command or
 /// change a file. `run_detail` is left out because it reads logs of earlier commands, not the project.
@@ -73,6 +89,13 @@ pub(crate) fn with_task_cwd<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `std::thread::spawn` that keeps the eval task folder. The folder lives in a thread-local, so a plain spawn loses it
+/// and a tool call of a parallel cluster would fall back to the wrong working directory.
+pub(crate) fn spawn_in_task<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    let dir = task_cwd();
+    std::thread::spawn(move || if dir.is_empty() { f() } else { with_task_cwd(Path::new(&dir), f) })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     pub id: String,
@@ -88,6 +111,9 @@ pub struct Task {
     pub max_steps: usize,
     /// A commit for a shared repo. A task with this field gets a git worktree at that commit instead of a copy.
     pub base_commit: String,
+    /// True when the model must not see the check command. A task without this field shows it, so runs made before the
+    /// field existed stay comparable; that default leaks the check to the model. `--hide-check` sets it for every task.
+    pub hide_check: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,6 +129,12 @@ pub struct TaskResult {
     pub error: String,
     /// True when a cluster of this task ran its failing parts again on the escalation model (cascade setup).
     pub escalated: bool,
+    /// Subagents the model started: `agent` runs plus scout tasks. `None` for a setup that does not count them.
+    pub subagents: Option<u64>,
+    /// Clusters the model started, spawned children and respawns included. `None` for a setup that does not count them.
+    pub clusters: Option<u64>,
+    /// Parts of those clusters that ran (a part that never left the queue is not counted).
+    pub parts: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -111,6 +143,8 @@ pub struct SetupResult {
     pub run_id: String,
     pub model: String,
     pub tasks: Vec<TaskResult>,
+    /// Tasks whose check command the model could read in its task text.
+    pub check_shown: usize,
 }
 
 impl SetupResult {
@@ -134,6 +168,28 @@ impl SetupResult {
     pub fn wall_ms(&self) -> u128 {
         self.tasks.iter().map(|t| t.wall_ms).sum()
     }
+    /// The subagents of all tasks, `-` for a setup that does not count them.
+    pub fn subagents_text(&self) -> String {
+        sum_text(self.tasks.iter().map(|t| t.subagents))
+    }
+    /// The clusters of all tasks with their parts, `-` for a setup that does not count them.
+    pub fn clusters_text(&self) -> String {
+        match (sum_text(self.tasks.iter().map(|t| t.clusters)), sum_text(self.tasks.iter().map(|t| t.parts))) {
+            (c, p) if c == "-" || p == "-" => "-".to_string(),
+            (c, p) => format!("{} ({} parts)", c, p),
+        }
+    }
+}
+
+/// The sum of the counts, or `-` when no task has one.
+fn sum_text(counts: impl Iterator<Item = Option<u64>>) -> String {
+    let all: Vec<u64> = counts.flatten().collect();
+    if all.is_empty() { "-".to_string() } else { all.iter().sum::<u64>().to_string() }
+}
+
+/// One count for one task, or `-`.
+fn count_text(count: Option<u64>) -> String {
+    count.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
 }
 
 fn now() -> u64 {
@@ -216,7 +272,8 @@ pub fn parse_tasks(path: &Path) -> Result<Vec<Task>, String> {
         if !base_commit.is_empty() && !base_commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("task line {} ({}): base_commit is not a hex commit", line_no, id));
         }
-        tasks.push(Task { id, prompt, repo, cwd, copy, check, check_timeout_seconds: timeout, max_steps, base_commit });
+        let hide_check = v["hide_check"].as_bool().unwrap_or(false);
+        tasks.push(Task { id, prompt, repo, cwd, copy, check, check_timeout_seconds: timeout, max_steps, base_commit, hide_check });
     }
     if tasks.is_empty() {
         return Err(format!("the task file {} holds no task", path.display()));
@@ -308,18 +365,37 @@ fn safe_name(text: &str) -> String {
     text.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect()
 }
 
-fn task_text(task: &Task, workdir: &Path) -> String {
+/// True when the model reads no check command in its task text: a SWE-bench task, a task with `hide_check`, or any
+/// task under `--hide-check`.
+fn check_hidden(task: &Task) -> bool {
+    task.hide_check || !task.base_commit.is_empty()
+}
+
+/// The prompt of one task under one setup. The check sentence depends on the task: a SWE-bench task and a task with
+/// `hide_check` name no command; every other task names it, which leaks the check to the model. The last sentence
+/// forbids clusters and subagents in every setup except the two where the model decides about delegation.
+fn task_text(task: &Task, workdir: &Path, setup: &str) -> String {
     // A SWE-bench task must not show the check: the check applies the test patch, and the model may not read the tests.
-    let check = if task.base_commit.is_empty() {
-        format!("The check command that judges the result is `{}`.", task.check)
-    } else {
+    let check = if !task.base_commit.is_empty() {
         "The check runs the project's tests after you stop. Do not run the check yourself; the tests are not part of the working tree.".to_string()
+    } else if task.hide_check {
+        "A hidden check runs after you stop. You are not told what it is; make the result satisfy the task as written.".to_string()
+    } else {
+        format!("The check command that judges the result is `{}`.", task.check)
+    };
+    let tail = if !may_delegate(setup) {
+        "Do not start a cluster or a subagent of your own; do the task here and then stop."
+    } else if setup == "orchestrator" {
+        "Cluster profiles for this task: eval-worker (one worker part), eval-checked (one worker part and one validator part) \
+and the built-in ones; you may also write a profile with cluster_profile. Decide yourself how many clusters you need. \
+When the task is done, stop."
+    } else {
+        "Decide yourself whether a subagent helps. When the task is done, stop."
     };
     format!("This is an automated evaluation task. The project is at {}. Ignore any other working directory named in \
 your system prompt; for this task it is {}. Work only inside that folder. The file and run tools use it as their \
-working directory; if you set cwd, use that path. {} Do not start a cluster or a subagent of your own; do the task \
-here and then stop.\n\nTask: {}",
-            workdir.display(), workdir.display(), check, task.prompt)
+working directory; if you set cwd, use that path. {} {}\n\nTask: {}",
+            workdir.display(), workdir.display(), check, tail, task.prompt)
 }
 
 /// The source folder a task check reaches as `$PENELOPE_ROOT`. The caller's environment wins. Without it, the build
@@ -450,9 +526,25 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     run.cfg["sandbox"] = json!("bwrap");
     run.cfg["auto_learn"] = json!(false);
     run.cfg["auto_skills"] = json!(false);
-    // Every search belongs to the model under test; no hidden scout on the weak model.
-    run.cfg["delegate"] = json!("off");
-    if is_cluster_setup(setup) {
+    // Every search belongs to the model under test; no hidden scout on the weak model. The setup where the model may
+    // use subagents is the exception: `offer` keeps every tool and adds the scout. `delegate` does not gate the
+    // `agent` tool, which the lead sees in every mode, and it does not gate the cluster tools.
+    run.cfg["delegate"] = json!(if setup == "agent-subagents" { "offer" } else { "off" });
+    if may_delegate(setup) {
+        // The subagent and create groups must be open, or a call to `agent`, `cluster_start` or `cluster_profile` would
+        // be refused for a person's setting such as `ask`. Nobody can answer in an unattended eval.
+        if !run.cfg["permissions"].is_object() {
+            run.cfg["permissions"] = json!({});
+        }
+        run.cfg["permissions"]["subagents"] = json!("allow");
+        run.cfg["permissions"]["create"] = json!("allow");
+    }
+    if setup == "orchestrator" {
+        // The weak model is the session model. Every part that names `main` runs on it too, so the whole arm stays on
+        // one model and one price.
+        run.cfg["main"] = run.cfg["weak"].clone();
+    }
+    if is_cluster_setup(setup) || setup == "orchestrator" {
         // The small model gets a low thinking budget. The baseline spent 94.8 % of its output on text that was not
         // stored; this is the lever.
         if run.cfg["weak"].is_object() {
@@ -475,7 +567,7 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
 
 fn setup_model(ctx: &Ctx, setup: &str) -> String {
     let model = match setup {
-        "cluster" | "cluster-cascade" => &ctx.cfg["weak"],
+        "cluster" | "cluster-cascade" | "orchestrator" => &ctx.cfg["weak"],
         _ => &ctx.cfg["main"],
     };
     model["model"].as_str().unwrap_or("?").to_string()
@@ -512,10 +604,67 @@ fn ensure_cluster_profile(ctx: &Ctx, cascade: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot write the eval cluster profile: {}", e))
 }
 
+/// Writes `eval-worker` and `eval-checked`, the two profiles the orchestrator setup names in its task text. Both work
+/// in the task folder on the weak model; the second adds a validator part.
+fn ensure_orchestrator_profiles(ctx: &Ctx) -> Result<(), String> {
+    let dir = ctx.root.join("clusters").join("profiles");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    for name in ORCHESTRATOR_PROFILES {
+        let mut profile = json!({
+            "name": name,
+            "workers": [{"name": "coder", "role": "worker", "slot": "small", "model": "weak",
+                         "task": "Do the task in the project. Read the project first, change only what the task needs, and report the evidence."}],
+            "max_models": 2, "max_depth": 1, "max_steps": 8, "retries": 0, "worktree": false
+        });
+        if *name == "eval-checked" {
+            profile["validator"] = json!({"name": "check", "role": "judge", "slot": "small-check", "model": "weak",
+                                          "task": "Check the coder's evidence against the task. Answer PASS or FAIL with one reason."});
+        }
+        fs::write(dir.join(format!("{}.json", name)), serde_json::to_string_pretty(&profile).unwrap())
+            .map_err(|e| format!("cannot write the eval cluster profile {}: {}", name, e))?;
+    }
+    Ok(())
+}
+
+/// The names of the files in the agent run folder. Every `agents::run` writes one file there when it ends.
+fn agent_run_files(ctx: &Ctx) -> std::collections::HashSet<String> {
+    fs::read_dir(ctx.root.join("agents").join("runs")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Scout tasks finished so far, from `stats.json`. A scout writes its count there after every task.
+fn scout_tasks(ctx: &Ctx) -> u64 {
+    fs::read_to_string(ctx.root.join("stats.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["scout"]["tasks"].as_u64()).unwrap_or(0)
+}
+
+/// What the model of a delegating setup started, read from the files the run left behind. The folders are shared with
+/// an MCP child of the claude command, so a call made in another process is counted too.
+struct Delegation {
+    agent_files: std::collections::HashSet<String>,
+    scouts: u64,
+    clusters: std::collections::HashSet<String>,
+}
+
+fn delegation_snapshot(ctx: &Ctx) -> Delegation {
+    Delegation { agent_files: agent_run_files(ctx), scouts: scout_tasks(ctx),
+                 clusters: crate::clusters::list(ctx).into_iter().map(|c| c.id).collect() }
+}
+
+/// (subagents, clusters, parts) started since `before`. The clusters are those whose id is new; a part counts when it
+/// left the queue.
+fn delegation_counts(ctx: &Ctx, before: &Delegation) -> (u64, u64, u64) {
+    let agents = agent_run_files(ctx).difference(&before.agent_files).count() as u64;
+    let subagents = agents + scout_tasks(ctx).saturating_sub(before.scouts);
+    let fresh: Vec<crate::clusters::Cluster> = crate::clusters::list(ctx).into_iter().filter(|c| !before.clusters.contains(&c.id)).collect();
+    let parts = fresh.iter().flat_map(|c| c.parts.iter()).filter(|p| p.state != "queued").count() as u64;
+    (subagents, fresh.len() as u64, parts)
+}
+
 fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String, String> {
-    let prompt = task_text(task, workdir);
+    let prompt = task_text(task, workdir, setup);
     match setup {
-        "large" => {
+        "large" | "agent-subagents" | "orchestrator" => {
             let mut chat = crate::backend::Chat::new();
             chat.turn_with(ctx, &prompt, "", &mut |_| {})
         }
@@ -556,24 +705,30 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
     if is_cluster_setup(setup) {
         ensure_cluster_profile(ctx, setup == "cluster-cascade")?;
     }
+    if setup == "orchestrator" {
+        ensure_orchestrator_profiles(ctx)?;
+    }
     // The cluster arm runs the eval-small profile: one weak worker at low effort (K9). A routing rule by the number of
     // parts (K7) needs the part count of a plan; a fixed one-worker profile would send every task to the large model.
     let route = setup;
     let run_id = next_run_id(ctx, setup);
     let run_ctx = eval_context(ctx, route);
     let model = setup_model(&run_ctx, route);
-    let mut out = SetupResult { setup: setup.to_string(), run_id: run_id.clone(), model: model.clone(), tasks: Vec::new() };
+    let mut out = SetupResult { setup: setup.to_string(), run_id: run_id.clone(), model: model.clone(), tasks: Vec::new(),
+                                check_shown: tasks.iter().filter(|t| !check_hidden(t)).count() };
     let mut stored: Vec<Value> = Vec::new();
     for task in tasks {
         let start = Instant::now();
         let (usage_before, eur_before) = (usage_totals(&run_ctx), crate::cost::total_eur(&run_ctx));
-        let clusters_before: std::collections::HashSet<String> = crate::clusters::list(&run_ctx).into_iter().map(|c| c.id).collect();
+        let delegation_before = delegation_snapshot(&run_ctx);
+        let clusters_before = &delegation_before.clusters;
         let workspace = match prepare_workspace(&run_ctx, &run_id, task) {
             Ok(w) => w,
             Err(e) => {
                 out.tasks.push(TaskResult { id: task.id.clone(), error: e.clone(), wall_ms: start.elapsed().as_millis(), ..Default::default() });
                 stored.push(json!({"id": task.id, "passed": false, "tokens_in": 0, "tokens_out": 0, "eur": 0.0,
-                                   "wall_ms": start.elapsed().as_millis() as u64, "check_output": "", "answer": "", "error": e}));
+                                   "wall_ms": start.elapsed().as_millis() as u64, "check_output": "", "answer": "", "error": e,
+                                   "subagents": null, "clusters": null, "parts": null}));
                 continue;
             }
         };
@@ -599,7 +754,18 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             error: String::new(),
             // The cluster file says whether the cascade ran. Only clusters this task created count.
             escalated: crate::clusters::list(&run_ctx).iter().any(|c| c.escalated && !clusters_before.contains(&c.id)),
+            subagents: None, clusters: None, parts: None,
         };
+        // Tokens and euro above are the usage.json delta, and every subagent, scout and cluster part records its calls
+        // there (`cost::record`), so the delegation is already inside them. The counts come from the files it left.
+        if setup == "agent-subagents" {
+            result.subagents = Some(delegation_counts(&run_ctx, &delegation_before).0);
+        }
+        if setup == "orchestrator" {
+            let (_, clusters, parts) = delegation_counts(&run_ctx, &delegation_before);
+            result.clusters = Some(clusters);
+            result.parts = Some(parts);
+        }
         match answer {
             Ok(text) => result.answer = text.chars().take(4000).collect(),
             Err(e) => result.error = e,
@@ -614,7 +780,10 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             "check_output": result.check_output,
             "answer": result.answer,
             "error": result.error,
-            "escalated": result.escalated
+            "escalated": result.escalated,
+            "subagents": result.subagents,
+            "clusters": result.clusters,
+            "parts": result.parts
         }));
         out.tasks.push(result);
     }
@@ -627,7 +796,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
         "tasks_path": tasks_path,
         "model": model,
         "dry": false,
-        "prompts": tasks.iter().map(|t| json!({"id": t.id, "prompt": t.prompt, "check": t.check})).collect::<Vec<_>>(),
+        "prompts": tasks.iter().map(|t| json!({"id": t.id, "prompt": t.prompt, "check": t.check, "check_hidden": check_hidden(t)})).collect::<Vec<_>>(),
         "results": stored
     });
     save_run(ctx, &run_id, &record)?;
@@ -653,19 +822,20 @@ pub fn load_run(ctx: &Ctx, id: &str) -> Result<Value, String> {
 }
 
 fn table(results: &[SetupResult]) -> String {
-    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8} {:>10}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall", "escalated");
+    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8} {:>10} {:>9} {:>16}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall", "escalated", "subagents", "clusters");
     for r in results {
         let (tin, tout) = r.tokens();
-        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10}\n",
-                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text()));
+        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10} {:>9} {:>16}\n",
+                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
+                              r.subagents_text(), r.clusters_text()));
     }
     out.push('\n');
     for r in results {
         for t in &r.tasks {
             let state = if t.passed { "pass" } else { "FAIL" };
-            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s · escalated {}\n",
+            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s · escalated {} · subagents {} · clusters {} · parts {}\n",
                                   r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0,
-                                  if t.escalated { "yes" } else { "no" }));
+                                  if t.escalated { "yes" } else { "no" }, count_text(t.subagents), count_text(t.clusters), count_text(t.parts)));
             if !t.error.is_empty() {
                 out.push_str(&format!("    error: {}\n", t.error.chars().take(240).collect::<String>()));
             }
@@ -695,30 +865,54 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
     text.push_str(&format!("`penelope eval {} --setup {}`\n\n", tasks_path, if setups == ALL_SETUPS { "all".to_string() } else { setups.join(",") }));
     text.push_str(&format!("Tasks: `{}`. Models: {}.\n\n", tasks_path,
                            results.iter().map(|r| format!("{} = {}", r.setup, r.model)).collect::<Vec<_>>().join(", ")));
-    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | run id |\n|---|---|---|---|---|---|---|---|---|\n");
+    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | subagents | clusters | run id |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let (tin, tout) = r.tokens();
-        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | `{}` |\n",
-                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(), r.run_id));
+        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | {} | {} | `{}` |\n",
+                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
+                               r.subagents_text(), r.clusters_text(), r.run_id));
+    }
+    for r in results {
+        let hidden = r.tasks.len().saturating_sub(r.check_shown);
+        text.push_str(&format!("\nCheck command in the task text ({}): shown in {} of {} tasks, hidden in {}. A task without `hide_check` shows it, which leaks the check to the model.\n",
+                               r.setup, r.check_shown, r.tasks.len(), hidden));
     }
     for r in results.iter().filter(|r| r.setup == "cluster-cascade") {
         text.push_str(&format!("\nCascade: escalated {} of {} tasks ({}); the other tasks stayed at the small-model price.\n",
                                r.escalated(), r.tasks.len(), r.setup));
     }
     text.push_str("\nPassed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`\n");
-    text.push_str("during the task; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
+    text.push_str("during the task, so every subagent, scout and cluster part the model started is inside them; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
+    text.push_str("`subagents` counts `agent` runs and scout tasks (setup agent-subagents), `clusters` the clusters started and the parts that ran (setup orchestrator); `-` is a setup that does not count them.\n");
     fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?
         .write_all(text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     Ok(())
 }
 
-/// Runs the named setup (or all of them), prints a table and appends the measured table to `runs_path`.
+/// Options of one eval call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// `--hide-check`: no task shows its check command to the model.
+    pub hide_check: bool,
+}
+
+/// Runs the named setup (or all of them) with the default options: a task without `hide_check` shows its check command.
 pub fn eval(ctx: &Ctx, tasks_path: &str, setup: &str, runs_path: Option<&Path>) -> Result<String, String> {
+    eval_with(ctx, tasks_path, setup, runs_path, Options::default())
+}
+
+/// Runs the named setup (or all of them), prints a table and appends the measured table to `runs_path`.
+pub fn eval_with(ctx: &Ctx, tasks_path: &str, setup: &str, runs_path: Option<&Path>, options: Options) -> Result<String, String> {
     // A Claude CLI part reads the config file again in its MCP server. The in-memory change of eval_context is not
     // enough for that process, so the unattended policies are written to the scratch root for the run and restored
     // when eval returns, also on an error. The root must be a scratch root; the sandbox keeps the machine read-only.
     let _config = widen_eval_config(ctx)?;
-    let tasks = parse_tasks(Path::new(tasks_path))?;
+    let mut tasks = parse_tasks(Path::new(tasks_path))?;
+    if options.hide_check {
+        for t in tasks.iter_mut() {
+            t.hide_check = true;
+        }
+    }
     let list: Vec<&str> = if setup == "all" { ALL_SETUPS.to_vec() } else { vec![setup] };
     for name in &list {
         if !SETUPS.contains(name) {
@@ -925,7 +1119,7 @@ mod tests {
         let repo = repo(&d);
         let task = Task { id: "tree".into(), prompt: "Do it".into(), repo: repo.clone(),
                           cwd: String::new(), copy: false, check: "sleep 30 & echo $! > child.pid; wait".into(),
-                          check_timeout_seconds: 1, max_steps: 1, base_commit: String::new() };
+                          check_timeout_seconds: 1, max_steps: 1, base_commit: String::new(), hide_check: false };
         let run = run_check(&ctx, "tree-run", &task, &repo);
         assert!(run.output.contains("timed out"), "{}", run.output);
         let pid = fs::read_to_string(repo.join("child.pid")).unwrap().trim().to_string();
@@ -943,12 +1137,12 @@ mod tests {
     #[test]
     fn a_swebench_task_does_not_show_the_check_command() {        let base = Task { id: "x".into(), prompt: "Do it".into(), repo: std::path::PathBuf::from("."),
                           cwd: String::new(), copy: false, check: "python3 secret_check.py".into(),
-                          check_timeout_seconds: 5, max_steps: 1, base_commit: "a".repeat(40) };
-        let text = task_text(&base, Path::new("/tmp/x"));
+                          check_timeout_seconds: 5, max_steps: 1, base_commit: "a".repeat(40), hide_check: false };
+        let text = task_text(&base, Path::new("/tmp/x"), "large");
         assert!(!text.contains("secret_check.py"), "{}", text);
         assert!(text.contains("Do not run the check"), "{}", text);
         let file = Task { base_commit: String::new(), ..base };
-        assert!(task_text(&file, Path::new("/tmp/x")).contains("secret_check.py"));
+        assert!(task_text(&file, Path::new("/tmp/x"), "large").contains("secret_check.py"));
     }
 
     #[test]
@@ -973,7 +1167,7 @@ mod tests {
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "two"]);
         let task = Task { id: "wt".into(), prompt: "do it".into(), repo: repo.clone(), cwd: String::new(),
                           copy: false, check: "true".into(), check_timeout_seconds: 5, max_steps: 1,
-                          base_commit: first };
+                          base_commit: first, hide_check: false };
         let w = prepare_workspace(&ctx, "run", &task).unwrap();
         assert_eq!(fs::read_to_string(w.dir.join("a.txt")).unwrap(), "one\n");
         assert!(w.worktree.is_some());
@@ -1214,6 +1408,269 @@ mod tests {
         let tool_result = seen[1].body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
         assert!(tool_result["content"].as_str().unwrap().contains("replay is read-only"), "{}", tool_result);
         assert!(replay(&ctx, "no-such-run", "test-model").unwrap_err().contains("no eval run"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The text of every message a fake endpoint received, joined, to look for a word in what the model was shown.
+    fn seen_text(seen: &std::sync::Mutex<Vec<crate::llm::fake::Seen>>) -> String {
+        seen.lock().unwrap().iter().map(|s| s.body["messages"].to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn bare_task(check: &str) -> Task {
+        Task { id: "x".into(), prompt: "Do it".into(), repo: PathBuf::from("."), cwd: String::new(), copy: false, check: check.into(),
+               check_timeout_seconds: 5, max_steps: 1, base_commit: String::new(), hide_check: false }
+    }
+
+    #[test]
+    fn a_hidden_check_names_no_command_and_the_default_still_shows_it() {
+        let shown = bare_task("python3 secret_check.py");
+        for setup in SETUPS {
+            let text = task_text(&shown, Path::new("/work/x"), setup);
+            assert!(text.contains("secret_check.py") && text.contains("The check command that judges the result"), "{}: {}", setup, text);
+            assert!(!text.contains("hidden check"), "{}", text);
+        }
+        let hidden = Task { hide_check: true, ..shown };
+        for setup in SETUPS {
+            let text = task_text(&hidden, Path::new("/work/x"), setup);
+            assert!(!text.contains("secret_check.py") && !text.contains("check command"), "{}: {}", setup, text);
+            assert!(text.contains("A hidden check runs after you stop"), "{}", text);
+        }
+        // The field comes from the task line; a line without it keeps today's default.
+        let d = dir("hide-field");
+        let repo = repo(&d);
+        let file = d.join("two.jsonl");
+        let line = |id: &str, extra: Value| {
+            let mut v = json!({"id": id, "prompt": "Read it.", "setup": {"repo": repo.to_string_lossy()}, "check": "true"});
+            if !extra.is_null() { v["hide_check"] = extra; }
+            v.to_string()
+        };
+        fs::write(&file, format!("{}\n{}\n{}\n", line("a", json!(true)), line("b", Value::Null), line("c", json!(false)))).unwrap();
+        let parsed = parse_tasks(&file).unwrap();
+        assert_eq!(parsed.iter().map(|t| t.hide_check).collect::<Vec<_>>(), vec![true, false, false]);
+        assert!(check_hidden(&parsed[0]) && !check_hidden(&parsed[1]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_hide_check_flag_hides_the_command_for_every_task_and_runs_md_says_so() {
+        let (mut ctx, d) = ctx("hide-flag");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "grep -qx hello answer.txt # marker-of-the-check", "Create answer.txt with the single word hello.");
+        let replies = || vec![tool_call("write", json!({"path": "answer.txt", "text": "hello\n"}), 10, 1), reply("created answer.txt", 10, 1)];
+        let (address, seen) = crate::llm::fake::serve(replies());
+        endpoint(&mut ctx, &address, "main");
+        let runs = d.join("RUNS.md");
+        let text = eval_with(&ctx, file.to_str().unwrap(), "large", Some(&runs), Options { hide_check: true }).unwrap();
+        assert!(text.contains("one: pass"), "{}", text);
+        let shown = seen_text(&seen);
+        assert!(!shown.contains("marker-of-the-check") && shown.contains("A hidden check runs after you stop"), "{}", shown);
+        let doc = fs::read_to_string(&runs).unwrap();
+        assert!(doc.contains("shown in 0 of 1 tasks, hidden in 1"), "{}", doc);
+        let run = load_run(&ctx, text.lines().find(|l| l.contains("large-")).unwrap().split_whitespace().last().unwrap()).unwrap();
+        assert_eq!(run["prompts"][0]["check_hidden"], true);
+        // Without the flag the same task file shows the command, as before.
+        let (address, seen) = crate::llm::fake::serve(replies());
+        endpoint(&mut ctx, &address, "main");
+        let text = eval(&ctx, file.to_str().unwrap(), "large", Some(&runs)).unwrap();
+        assert!(text.contains("one: pass"), "{}", text);
+        assert!(seen_text(&seen).contains("marker-of-the-check"));
+        let doc = fs::read_to_string(&runs).unwrap();
+        assert!(doc.contains("shown in 1 of 1 tasks, hidden in 0") && doc.contains("leaks the check"), "{}", doc);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_no_cluster_sentence_stays_in_every_setup_except_the_two_that_may_delegate() {
+        let task = bare_task("true");
+        let sentence = "Do not start a cluster or a subagent of your own";
+        for setup in SETUPS {
+            let text = task_text(&task, Path::new("/work/x"), setup);
+            let delegating = *setup == "agent-subagents" || *setup == "orchestrator";
+            assert_eq!(text.contains(sentence), !delegating, "{}: {}", setup, text);
+            assert!(may_delegate(setup) == delegating);
+        }
+        assert!(task_text(&task, Path::new("/work/x"), "orchestrator").contains("eval-checked"));
+        assert!(!task_text(&task, Path::new("/work/x"), "agent-subagents").contains("cluster"));
+        // The sentence of the old setups is byte for byte what it was.
+        let old = task_text(&task, Path::new("/work/x"), "large");
+        assert!(old.ends_with("The check command that judges the result is `true`. Do not start a cluster or a subagent of your own; do the task here and then stop.\n\nTask: Do it"), "{}", old);
+    }
+
+    #[test]
+    fn the_two_new_setups_are_known_and_all_keeps_its_members() {
+        assert!(SETUPS.contains(&"agent-subagents") && SETUPS.contains(&"orchestrator"));
+        assert_eq!(ALL_SETUPS, &["large", "large-subagents", "cluster"]);
+        assert!(!ALL_SETUPS.contains(&"agent-subagents") && !ALL_SETUPS.contains(&"orchestrator"));
+        assert!(!is_cluster_setup("orchestrator") && !is_cluster_setup("agent-subagents"));
+        assert_eq!(setup_model(&json_ctx(), "orchestrator"), "weak-model");
+        assert_eq!(setup_model(&json_ctx(), "agent-subagents"), "main-model");
+        let (ctx, d) = ctx("unknown-setup");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "true", "Read it.");
+        let err = eval(&ctx, file.to_str().unwrap(), "nonsense", None).unwrap_err();
+        assert!(err.contains("agent-subagents") && err.contains("orchestrator"), "{}", err);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn json_ctx() -> Ctx {
+        Ctx { root: PathBuf::from("."), cfg: json!({"main": {"model": "main-model"}, "weak": {"model": "weak-model"}}) }
+    }
+
+    #[test]
+    fn the_two_new_setups_open_the_subagent_and_cluster_tools() {
+        let (mut ctx, d) = ctx("delegating-context");
+        ctx.cfg["main"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "main-model"});
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "weak-model"});
+        ctx.cfg["permissions"] = json!({"subagents": "ask", "create": "deny"});
+        let agents = eval_context(&ctx, "agent-subagents");
+        assert_eq!(agents.cfg["delegate"], "offer");
+        assert_eq!((agents.cfg["permissions"]["subagents"].as_str(), agents.cfg["permissions"]["create"].as_str()), (Some("allow"), Some("allow")));
+        assert_eq!(agents.cfg["main"]["model"], "main-model");
+        let tools = crate::mcp::main_tools(&agents);
+        assert!(tools.contains(&"agent") && tools.contains(&"scout") && tools.contains(&"scouts"), "{:?}", tools);
+        let orch = eval_context(&ctx, "orchestrator");
+        assert_eq!(orch.cfg["delegate"], "off");
+        assert_eq!(orch.cfg["main"]["model"], "weak-model", "the session model is the weak model");
+        assert_eq!(orch.cfg["weak"]["effort"].as_str(), Some("low"));
+        assert_eq!(orch.cfg["permissions"]["subagents"].as_str(), Some("allow"));
+        let tools = crate::mcp::main_tools(&orch);
+        for name in ["cluster_start", "cluster_status", "cluster_kill", "cluster_profile", "cluster_spawn", "cluster_respawn"] {
+            assert!(tools.contains(&name), "{} is missing: {:?}", name, tools);
+        }
+        // Every other setup keeps the person's permissions and its own model.
+        let large = eval_context(&ctx, "large");
+        assert_eq!((large.cfg["delegate"].as_str(), large.cfg["permissions"]["subagents"].as_str(), large.cfg["main"]["model"].as_str()),
+                   (Some("off"), Some("ask"), Some("main-model")));
+        assert_eq!(ctx.cfg["permissions"]["subagents"], "ask", "the caller keeps its settings");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn table_and_runs_md_have_subagent_and_cluster_columns_and_a_dash_elsewhere() {
+        let task = |id: &str, subagents: Option<u64>, clusters: Option<u64>, parts: Option<u64>| TaskResult {
+            id: id.into(), passed: true, tokens_in: 10, tokens_out: 2, eur: 0.01, wall_ms: 1000, subagents, clusters, parts, ..Default::default() };
+        let agents = SetupResult { setup: "agent-subagents".into(), run_id: "agent-subagents-1".into(), model: "m".into(),
+                                   tasks: vec![task("a", Some(2), None, None), task("b", Some(0), None, None)], check_shown: 2 };
+        let orch = SetupResult { setup: "orchestrator".into(), run_id: "orchestrator-1".into(), model: "w".into(),
+                                 tasks: vec![task("a", None, Some(3), Some(5)), task("b", None, Some(1), Some(2))], check_shown: 0 };
+        let large = SetupResult { setup: "large".into(), run_id: "large-1".into(), model: "m".into(), tasks: vec![task("a", None, None, None)], check_shown: 1 };
+        assert_eq!((agents.subagents_text(), agents.clusters_text()), ("2".to_string(), "-".to_string()));
+        assert_eq!((orch.subagents_text(), orch.clusters_text()), ("-".to_string(), "4 (7 parts)".to_string()));
+        assert_eq!((large.subagents_text(), large.clusters_text()), ("-".to_string(), "-".to_string()));
+        let all = [large.clone(), agents.clone(), orch.clone()];
+        let text = table(&all);
+        let header = text.lines().next().unwrap();
+        assert!(header.contains("subagents") && header.contains("clusters"), "{}", header);
+        let row = |name: &str| text.lines().find(|l| l.starts_with(name)).unwrap().to_string();
+        let cells = |name: &str| row(name).split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(cells("large ")[8..], ["-", "-"], "{}", text);
+        assert_eq!(cells("agent-subagents")[8..], ["2", "-"], "{}", text);
+        assert_eq!(cells("orchestrator")[8..], ["-", "4", "(7", "parts)"], "{}", text);
+        assert!(text.contains("a: pass") && text.contains("· subagents 2 · clusters - · parts -") && text.contains("· subagents - · clusters 3 · parts 5"), "{}", text);
+        let d = dir("columns");
+        let runs = d.join("RUNS.md");
+        append_runs_doc(&runs, "tasks.jsonl", &all).unwrap();
+        let doc = fs::read_to_string(&runs).unwrap();
+        assert!(doc.contains("| escalated | subagents | clusters | run id |"), "{}", doc);
+        assert!(doc.contains("| agent-subagents | 2 | 2 | 20 | 4 | 0.0200 | 2.0s | - | 2 | - | `agent-subagents-1` |"), "{}", doc);
+        assert!(doc.contains("| orchestrator | 2 | 2 | 20 | 4 | 0.0200 | 2.0s | - | - | 4 (7 parts) | `orchestrator-1` |"), "{}", doc);
+        assert!(doc.contains("| large | 1 | 1 | 10 | 2 | 0.0100 | 1.0s | - | - | - | `large-1` |"), "{}", doc);
+        assert!(doc.contains("(orchestrator): shown in 0 of 2 tasks, hidden in 2"), "{}", doc);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn subagents_are_counted_from_the_agent_run_files_and_the_scout_stats() {
+        let (ctx, d) = ctx("count-subagents");
+        fs::create_dir_all(ctx.root.join("agents/runs")).unwrap();
+        fs::write(ctx.root.join("agents/runs/100.json"), "{}").unwrap();
+        fs::write(ctx.root.join("stats.json"), r#"{"scout": {"tasks": 4}}"#).unwrap();
+        let before = delegation_snapshot(&ctx);
+        assert_eq!(delegation_counts(&ctx, &before), (0, 0, 0));
+        fs::write(ctx.root.join("agents/runs/200.json"), "{}").unwrap();
+        fs::write(ctx.root.join("agents/runs/200-1.json"), "{}").unwrap();
+        fs::write(ctx.root.join("stats.json"), r#"{"scout": {"tasks": 7}}"#).unwrap();
+        assert_eq!(delegation_counts(&ctx, &before), (5, 0, 0), "two agent runs and three scout tasks");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_agent_subagents_setup_lets_the_main_model_call_agent_and_counts_the_run() {
+        let (mut ctx, d) = ctx("agent-subagents");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let (address, seen) = crate::llm::fake::serve(vec![
+            tool_call("agent", json!({"name": "helper", "goal": "Read README.md and report what it says.", "verify": false, "max_steps": 3}), 100, 10),
+            reply("plan: read the README", 10, 1),
+            reply("worker read the README", 20, 2),
+            reply("report: the README names the task repo", 30, 3),
+            reply("the project is the task repo", 40, 4),
+        ]);
+        endpoint(&mut ctx, &address, "main");
+        endpoint(&mut ctx, &address, "weak");
+        ctx.cfg["main"]["model"] = json!("main-model");
+        ctx.cfg["weak"]["model"] = json!("weak-model");
+        ctx.cfg["prices"] = json!({"main-model": [1.0, 2.0], "weak-model": [0.5, 1.0]});
+        let parsed = parse_tasks(&file).unwrap();
+        let result = run_setup(&ctx, file.to_str().unwrap(), "agent-subagents", &parsed).unwrap();
+        let t = &result.tasks[0];
+        assert_eq!((t.passed, t.subagents, t.clusters, t.parts), (true, Some(1), None, None), "{:?}", t);
+        // Every call is in the usage delta, the subagent steps included: 100 + 10 + 20 + 30 + 40 in, 10 + 1 + 2 + 3 + 4 out.
+        assert_eq!((t.tokens_in, t.tokens_out), (200, 20), "{:?}", t);
+        assert!(t.eur > 0.0);
+        assert_eq!(result.model, "main-model");
+        let shown = seen_text(&seen);
+        assert!(!shown.contains("Do not start a cluster or a subagent"), "{}", shown);
+        let run: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("eval/runs").join(format!("{}.json", result.run_id))).unwrap()).unwrap();
+        assert_eq!((run["results"][0]["subagents"].as_u64(), run["results"][0]["clusters"].is_null()), (Some(1), true));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_orchestrator_setup_lets_the_weak_model_start_a_cluster_and_counts_it() {
+        let (mut ctx, d) = ctx("orchestrator");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let (address, seen) = crate::llm::fake::serve(vec![
+            tool_call("cluster_start", json!({"goal": "Read README.md and say what the project is.", "profile": "eval-checked"}), 100, 10),
+            reply("the coder read the README", 20, 2),
+            reply("PASS: the README was read", 30, 3),
+            reply("the cluster finished", 40, 4),
+        ]);
+        endpoint(&mut ctx, &address, "main");
+        endpoint(&mut ctx, &address, "weak");
+        ctx.cfg["main"]["model"] = json!("main-model");
+        ctx.cfg["weak"]["model"] = json!("weak-model");
+        let parsed = parse_tasks(&file).unwrap();
+        let result = run_setup(&ctx, file.to_str().unwrap(), "orchestrator", &parsed).unwrap();
+        let t = &result.tasks[0];
+        assert_eq!((t.passed, t.subagents, t.clusters, t.parts), (true, None, Some(1), Some(2)), "{:?} {:?}", t, seen_text(&seen));
+        assert_eq!((t.tokens_in, t.tokens_out), (190, 19), "the cluster parts are inside the usage delta: {:?}", t);
+        assert_eq!(result.model, "weak-model");
+        assert_eq!(result.clusters_text(), "1 (2 parts)");
+        let models: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body["model"].as_str().unwrap_or("").to_string()).collect();
+        assert!(models.iter().all(|m| m == "weak-model"), "the whole arm stays on the weak model: {:?}", models);
+        let shown = seen_text(&seen);
+        assert!(!shown.contains("Do not start a cluster or a subagent") && shown.contains("eval-worker"), "{}", shown);
+        for name in ORCHESTRATOR_PROFILES {
+            let p: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("clusters/profiles").join(format!("{}.json", name))).unwrap()).unwrap();
+            assert_eq!(p["worktree"], false);
+            assert_eq!(p["validator"].is_object(), *name == "eval-checked");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_thread_and_a_profile_inside_an_eval_task_use_the_task_folder() {
+        let (ctx, d) = ctx("task-thread");
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let inside = with_task_cwd(&work, || {
+            let seen = spawn_in_task(task_cwd).join().unwrap();
+            (seen, crate::clusters::profile(&ctx, "coding").unwrap().worktree)
+        });
+        assert_eq!((inside.0.as_str(), inside.1), (work.to_str().unwrap(), false), "a parallel cluster keeps the folder and writes no worktree");
+        assert!(crate::clusters::profile(&ctx, "coding").unwrap().worktree, "outside an eval the coding profile still uses a worktree");
         let _ = fs::remove_dir_all(&d);
     }
 }

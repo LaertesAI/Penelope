@@ -1138,7 +1138,7 @@ mod tests {
 
     fn task(dir: &Path, id: &str, check: &str, timeout: u64) -> crate::eval::Task {
         crate::eval::Task { id: id.into(), prompt: format!("write {}", id), repo: dir.to_path_buf(), cwd: String::new(), copy: true,
-                            check: check.into(), check_timeout_seconds: timeout, max_steps: 6, base_commit: String::new() }
+                            check: check.into(), check_timeout_seconds: timeout, max_steps: 6, base_commit: String::new(), hide_check: false }
     }
 
     #[test]
