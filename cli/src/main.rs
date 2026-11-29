@@ -27,7 +27,7 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
-penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all [--runs PATH]
+penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store
@@ -623,16 +623,18 @@ fn main() {
             let mut file = None;
             let mut setup = None;
             let mut runs = None;
+            let mut hide_check = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--setup" => { setup = args.get(i + 1).cloned(); i += 2; }
+                    "--hide-check" => { hide_check = true; i += 1; }
                     "--runs" => { runs = args.get(i + 1).cloned().or(runs); i += 2; }
                     other => { file = Some(other.to_string()); i += 1; }
                 }
             }
             let (Some(file), Some(setup)) = (file, setup) else {
-                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all [--runs PATH]");
+                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]");
                 std::process::exit(2);
             };
             // The project around .penelope keeps its runs in docs/RUNS.md even when the command is called from a subfolder.
@@ -644,7 +646,7 @@ fn main() {
                     "docs/RUNS.md".to_string()
                 }
             });
-            match eval::eval(&ctx, &file, &setup, Some(std::path::Path::new(&runs))) {
+            match eval::eval_with(&ctx, &file, &setup, Some(std::path::Path::new(&runs)), eval::Options { hide_check }) {
                 Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
@@ -1400,7 +1402,7 @@ mod tests {
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {
-        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|all"), "{}", HELP);
+        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]"), "{}", HELP);
         assert!(HELP.contains("penelope replay ID --model MODEL"), "{}", HELP);
         assert!(HELP.contains("penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] [--sequential]"), "{}", HELP);
         assert!(HELP.contains("a shadow profile runs beside the first"), "{}", HELP);

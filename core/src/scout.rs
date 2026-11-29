@@ -107,16 +107,57 @@ pub fn run(ctx: &Ctx, task: &str, cwd: &str) -> String {
     match result {
         Ok(r) => {
             crate::cost::record(ctx, "scout", model(ctx)["model"].as_str().unwrap_or(""), r.tokens_in, r.tokens_out);
-            let path = ctx.root.join("stats.json");
-            let mut v: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-            let e = &mut v["scout"];
-            *e = json!({"tasks": e["tasks"].as_u64().unwrap_or(0) + 1, "steps": e["steps"].as_u64().unwrap_or(0) + r.steps,
-                        "tokens_in": e["tokens_in"].as_u64().unwrap_or(0) + r.tokens_in, "tokens_out": e["tokens_out"].as_u64().unwrap_or(0) + r.tokens_out});
-            let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
+            bump_stats(ctx, |e| {
+                *e = json!({"tasks": e["tasks"].as_u64().unwrap_or(0) + 1, "failed": e["failed"].as_u64().unwrap_or(0),
+                            "steps": e["steps"].as_u64().unwrap_or(0) + r.steps,
+                            "tokens_in": e["tokens_in"].as_u64().unwrap_or(0) + r.tokens_in, "tokens_out": e["tokens_out"].as_u64().unwrap_or(0) + r.tokens_out});
+            });
             format!("report of the scout on {}: {} steps, {} tokens in, {} out, {} s. None of these tokens reached the main model.\n{}",
                     model(ctx)["model"].as_str().unwrap_or("?"), r.steps, r.tokens_in, r.tokens_out, start.elapsed().as_secs(),
                     crate::tools::guard(ctx, &r.text))
         }
-        Err(e) => format!("the scout failed: {}", e),
+        Err(e) => {
+            bump_stats(ctx, |s| s["failed"] = json!(s["failed"].as_u64().unwrap_or(0) + 1));
+            format!("the scout failed: {}", e)
+        }
+    }
+}
+
+/// Changes the `scout` entry of `stats.json` under a lock. Two scouts that end together (`scouts` runs up to four)
+/// would otherwise read the same file and one count would be lost. A failed scout counts in `failed`, so a run that
+/// only failed still shows that it started a subagent.
+fn bump_stats(ctx: &Ctx, f: impl FnOnce(&mut Value)) {
+    let _lock = crate::fslock::Lock::take(&ctx.root, "stats.lock");
+    let path = ctx.root.join("stats.json");
+    let mut v: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    f(&mut v["scout"]);
+    let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scouts_that_end_together_lose_no_count_and_a_failure_is_counted() {
+        let dir = std::env::temp_dir().join(format!("penelope-scout-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx { root: dir.clone(), cfg: json!({}) };
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let ctx = &ctx;
+                s.spawn(move || {
+                    if i % 4 == 0 {
+                        bump_stats(ctx, |e| e["failed"] = json!(e["failed"].as_u64().unwrap_or(0) + 1));
+                    } else {
+                        bump_stats(ctx, |e| e["tasks"] = json!(e["tasks"].as_u64().unwrap_or(0) + 1));
+                    }
+                });
+            }
+        });
+        let v: Value = serde_json::from_str(&fs::read_to_string(dir.join("stats.json")).unwrap()).unwrap();
+        assert_eq!((v["scout"]["tasks"].as_u64(), v["scout"]["failed"].as_u64()), (Some(6), Some(2)), "{}", v);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

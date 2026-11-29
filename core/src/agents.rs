@@ -371,6 +371,9 @@ fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &st
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
+        if crate::eval::in_eval_task() {
+            env["PENELOPE_EVAL_TASK"] = json!("1");
+        }
     }
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
@@ -517,7 +520,14 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
     out.push_str(&format!("\n{} steps ran, {} tokens in and {} out, {:.4} EUR this run.\n", ran, spent_tokens.0, spent_tokens.1, spent));
     let dir = ctx.root.join("agents").join("runs");
     let _ = fs::create_dir_all(&dir);
-    let id = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    // Two runs that end in the same millisecond must not overwrite each other: the eval counts these files.
+    let mut id = format!("{}", stamp);
+    let mut n = 1;
+    while dir.join(format!("{}.json", id)).exists() {
+        id = format!("{}-{}", stamp, n);
+        n += 1;
+    }
     let _ = fs::write(dir.join(format!("{}.json", id)), serde_json::to_string_pretty(&json!({"agent": spec.name, "goal": spec.goal, "steps": log})).unwrap());
     Ok(out)
 }
