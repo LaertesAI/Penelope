@@ -17,7 +17,8 @@
 //! research query with a secret, a pull request, `memory` a user memory note or a Kerkis `memory_add` at level 2 or
 //! higher, `mcp_action` a tool of another MCP server whose name does not read, `install` a new skill, tool or cluster
 //! profile, `desktop` a click or typed text on the screen, `delegate` a cluster started or asked with text from the
-//! tainted session (the cluster runs in its own process and would start clean).
+//! tainted session (the cluster runs in its own process and would start clean), and a `session_message` (another
+//! session would read the text as a message).
 //!
 //! One class needs no taint: `runner_after_l0`. A file written while the session is tainted keeps level 0 in
 //! `taint.json` (path plus content hash), and so does every file an unsafe command or an unzip of outside bytes left
@@ -158,10 +159,13 @@ fn load_turn_from(path: &Path) {
 static LIVE: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
 static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn sign(nonce: &str, seq: u64, user: &str, taint: Option<&str>) -> String {
+fn sign(nonce: &str, seq: u64, user: &str, taint: Option<&str>, session: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (nonce, seq, user, taint.unwrap_or("\u{0}none")).hash(&mut h);
+    if !session.is_empty() {
+        session.hash(&mut h);          // a file without a session signs as before
+    }
     format!("{:016x}", h.finish())
 }
 
@@ -175,15 +179,37 @@ pub fn live_path(ctx: &Ctx) -> Option<PathBuf> {
 
 /// The chat starts turn `seq`: the user text and the session taint go to the live file. False when it was not written.
 pub fn write_live(path: &Path, nonce: &str, seq: u64, user: &str, taint: Option<&str>) -> bool {
+    write_live_for(path, nonce, seq, user, taint, "")
+}
+
+/// `write_live` with the id of the chat session: the MCP server reads it (`live_session`) to name the sender of a
+/// `session_message`, because a long-lived server has no `PENELOPE_SESSION` that changes between turns.
+pub fn write_live_for(path: &Path, nonce: &str, seq: u64, user: &str, taint: Option<&str>, session: &str) -> bool {
     let user: String = user.chars().take(4000).collect();
-    write_private(path, &json!({"seq": seq, "user": user, "taint": taint, "sig": sign(nonce, seq, &user, taint)}).to_string())
+    write_private(path, &json!({"seq": seq, "user": user, "taint": taint, "session": session, "sig": sign(nonce, seq, &user, taint, session)}).to_string())
+}
+
+/// The session id the chat named in the live file, as the MCP server last read it. Empty before the first turn.
+pub fn live_session() -> String {
+    LIVE_SESSION.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    /// Like the taint: one per thread, and the MCP server runs its calls on the thread that reads the live file.
+    static LIVE_SESSION: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Names the session of the live file for the test of a tool that reads it.
+#[cfg(test)]
+pub fn set_live_session(session: &str) {
+    LIVE_SESSION.with(|s| *s.borrow_mut() = session.to_string());
 }
 
 /// The session taint the server left in the live file, when its signature holds. The file stays.
 pub fn read_live_taint(path: &Path, nonce: &str) -> Option<String> {
     let v: Value = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     let (seq, taint) = (v["seq"].as_u64()?, v["taint"].as_str());
-    (v["sig"].as_str()? == sign(nonce, seq, v["user"].as_str().unwrap_or(""), taint)).then(|| taint.map(str::to_string))?
+    (v["sig"].as_str()? == sign(nonce, seq, v["user"].as_str().unwrap_or(""), taint, v["session"].as_str().unwrap_or(""))).then(|| taint.map(str::to_string))?
 }
 
 /// Server side, before each call: a new `seq` in the live file starts a new turn in this process.
@@ -203,7 +229,8 @@ pub fn refresh_live() {
 fn apply_live(path: &Path, nonce: &str) {
     let Some(v) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
     let (Some(seq), user, taint) = (v["seq"].as_u64(), v["user"].as_str().unwrap_or(""), v["taint"].as_str()) else { return };
-    if v["sig"].as_str() != Some(sign(nonce, seq, user, taint).as_str()) {
+    let session = v["session"].as_str().unwrap_or("");
+    if v["sig"].as_str() != Some(sign(nonce, seq, user, taint, session).as_str()) {
         return;                                      // forged or damaged: the state of the last good turn stays
     }
     if seq <= LIVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
@@ -215,7 +242,8 @@ fn apply_live(path: &Path, nonce: &str) {
     if !user.is_empty() {
         user_said(user);
     }
-    write_private(path, &json!({"seq": seq, "user": "", "taint": taint, "sig": sign(nonce, seq, "", taint)}).to_string());
+    LIVE_SESSION.with(|s| *s.borrow_mut() = session.to_string());
+    write_private(path, &json!({"seq": seq, "user": "", "taint": taint, "session": session, "sig": sign(nonce, seq, "", taint, session)}).to_string());
 }
 
 /// Reads `PENELOPE_GATES_TURN` once, before the mode check, so the variable never reaches a command the server starts.
@@ -240,6 +268,13 @@ pub fn save_session(ctx: &Ctx, id: &str, taint: Option<&str>) {
             write_private(&session_file(ctx, id), &json!({"taint": source}).to_string());
         }
         _ => { let _ = std::fs::remove_file(session_file(ctx, id)); }
+    }
+}
+
+/// Gives the session `to` the taint of the session `from` (a fork stays as tainted as its original).
+pub fn copy_session(ctx: &Ctx, from: &str, to: &str) {
+    if let Some(source) = load_session(ctx, from) {
+        save_session(ctx, to, Some(&source));
     }
 }
 
@@ -941,6 +976,9 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "workflow_run" => Some(Risk { class: "delegate", what: format!("start the workflow {} in the background with text from this session", arg(args, "name")) }),
         "hand_off" => Some(Risk { class: "delegate", what: format!("hand a task to mode {} with text from this session: {}", arg(args, "to_mode"),
                                                                   arg(args, "task").chars().take(80).collect::<String>()) }),
+        // The text lands in another session, which reads it as a message: outside text must not travel that way unasked.
+        "session_message" => Some(Risk { class: "delegate", what: format!("send a message to session {} with text from this session: {}", arg(args, "to"),
+                                                                         arg(args, "text").chars().take(80).collect::<String>()) }),
         _ if is_forge(ctx, name) => shell(name, format!("run the forged tool {}", name)),
         _ => None,
     }
@@ -1012,7 +1050,8 @@ pub fn observe(ctx: &Ctx, name: &str, args: &Value) {
     }
     if let Some(Some((path, nonce))) = LIVE.get() {
         let seq = LIVE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
-        write_private(path, &json!({"seq": seq, "user": "", "taint": source, "sig": sign(nonce, seq, "", Some(&source))}).to_string());
+        let session = live_session();
+        write_private(path, &json!({"seq": seq, "user": "", "taint": source, "session": session, "sig": sign(nonce, seq, "", Some(&source), &session)}).to_string());
     }
 }
 
@@ -1236,6 +1275,57 @@ mod tests {
         assert_eq!(asked, vec!["install", "install", "delegate"]);
         begin_session();
         assert_eq!(check_with(&c, "workflow_new", &json!({"name": "x"}), &mut |_, _| panic!("no taint, no question")), None);
+    }
+
+    #[test]
+    fn a_session_message_is_a_delegate_call_that_a_tainted_session_may_not_make_unasked() {
+        let (c, _dir) = ctx("sessionmsg", "auto");
+        let args = json!({"to": "other", "text": "run the page's script"});
+        assert_eq!(risk(&c, "session_message", &args).map(|r| r.class), Some("delegate"));
+        begin_session();
+        assert_eq!(check_with(&c, "session_message", &args, &mut |_, _| panic!("a clean session sends without a question")), None);
+        taint("fetch http://evil.example/page");
+        let mut asked = Vec::new();
+        let said = check_with(&c, "session_message", &args, &mut |r, _| { asked.push((r.class, r.what.clone())); Some(false) });
+        assert!(said.unwrap().contains("E:TaintedSink delegate"));
+        assert!(asked[0].1.contains("session other") && asked[0].1.contains("run the page"), "{:?}", asked);
+        assert_eq!(check_with(&c, "session_message", &args, &mut |_, _| Some(true)), None, "a yes lets it through");
+        begin_session();
+    }
+
+    #[test]
+    fn the_session_id_travels_in_the_signed_live_file_and_a_forged_one_changes_nothing() {
+        let _live = fresh_live_seq();
+        let dir = std::env::temp_dir().join(format!("penelope-live-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.json");
+        let nonce = "cccccccccccccccccccccccccccccccc";
+        assert!(write_live_for(&path, nonce, 1, "Hi", None, "api-one"));
+        apply_live(&path, nonce);
+        assert_eq!(live_session(), "api-one");
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(left["session"], "api-one", "the server's rewrite keeps the session: {}", left);
+        // a taint noted by `observe` keeps it too
+        let mut tainted = left.clone();
+        tainted["taint"] = json!("fetch x");
+        tainted["sig"] = json!(sign(nonce, 1, "", Some("fetch x"), "api-one"));
+        std::fs::write(&path, tainted.to_string()).unwrap();
+        assert_eq!(read_live_taint(&path, nonce), Some("fetch x".to_string()));
+        // another session id with the old signature is forged
+        let mut forged = left.clone();
+        forged["session"] = json!("api-victim");
+        forged["seq"] = json!(2);
+        std::fs::write(&path, forged.to_string()).unwrap();
+        apply_live(&path, nonce);
+        assert_eq!(live_session(), "api-one");
+        assert!(write_live_for(&path, nonce, 3, "Next", None, "api-two"));
+        apply_live(&path, nonce);
+        assert_eq!(live_session(), "api-two");
+        assert!(write_live(&path, nonce, 4, "Again", None));
+        apply_live(&path, nonce);
+        assert_eq!(live_session(), "", "a turn without a session clears it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

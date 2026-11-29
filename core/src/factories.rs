@@ -863,7 +863,7 @@ impl RunningMark {
     fn start(dir: &Path) -> RunningMark {
         let path = dir.join("running.json");
         let _ = fs::create_dir_all(dir);
-        let _ = fs::write(&path, json!({"pid": std::process::id(), "started": now()}).to_string());
+        let _ = fs::write(&path, json!({"pid": std::process::id(), "pid_start": crate::ask::pid_start(std::process::id()), "started": now()}).to_string());
         RunningMark(path)
     }
 }
@@ -879,7 +879,7 @@ pub fn running(ctx: &Ctx) -> Vec<(String, u64, String)> {
     load(ctx).unwrap_or_default().into_iter().filter_map(|f| {
         let v: Value = serde_json::from_str(&fs::read_to_string(log_dir(ctx, &f.name).join("running.json")).ok()?).ok()?;
         let pid = v["pid"].as_u64()? as u32;
-        crate::ask::pid_alive(pid).then(|| (f.name.clone(), v["started"].as_u64().unwrap_or(0), f.goal.clone()))
+        crate::ask::same_process(pid, v["pid_start"].as_u64()).then(|| (f.name.clone(), v["started"].as_u64().unwrap_or(0), f.goal.clone()))
     }).collect()
 }
 
@@ -1374,10 +1374,18 @@ mod tests {
             assert_eq!(running(&ctx)[0].0, "live");
         }
         assert!(running(&ctx).is_empty(), "the marker goes with the run");
-        if !cfg!(windows) {
-            fs::create_dir_all(log_dir(&ctx, "live")).unwrap();
-            fs::write(log_dir(&ctx, "live").join("running.json"), r#"{"pid": 4000000000, "started": 1}"#).unwrap();
-            assert!(running(&ctx).is_empty(), "a marker of a dead process is no run");
+        fs::create_dir_all(log_dir(&ctx, "live")).unwrap();
+        fs::write(log_dir(&ctx, "live").join("running.json"), r#"{"pid": 4000000000, "started": 1}"#).unwrap();
+        assert!(running(&ctx).is_empty(), "a marker of a dead process is no run");
+        // The id of a live process with the start of another: the run died and a new process got its id.
+        if let Some(start) = crate::ask::pid_start(std::process::id()) {
+            let marker = log_dir(&ctx, "live").join("running.json");
+            fs::write(&marker, json!({"pid": std::process::id(), "pid_start": start + 1, "started": 1}).to_string()).unwrap();
+            assert!(running(&ctx).is_empty(), "a reused process id is no run");
+            fs::write(&marker, json!({"pid": std::process::id(), "pid_start": start, "started": 1}).to_string()).unwrap();
+            assert_eq!(running(&ctx).len(), 1, "the same process is");
+            let _mark = RunningMark::start(&log_dir(&ctx, "live"));
+            assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&marker).unwrap()).unwrap()["pid_start"].as_u64(), Some(start), "the marker stores the start");
         }
         let _ = fs::remove_dir_all(&dir);
     }

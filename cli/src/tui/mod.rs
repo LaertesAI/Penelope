@@ -362,6 +362,8 @@ pub struct App {
     inbox_seen: HashSet<String>,
     inbox_stamp: Vec<(u64, std::time::SystemTime)>,
     inbox_poll: Instant,
+    /// The rows of the session list, read again when `sessions.json` changes (`sessions_ui.rs`).
+    sessions_rows: std::cell::RefCell<sessions_ui::RowCache>,
     /// The rows of the inbox list, newest first.
     inbox_rows: Vec<serde_json::Value>,
     /// The request `/edit` took back: the next send replaces it.
@@ -512,7 +514,7 @@ impl App {
             app_rows: Vec::new(), app_armed: None,
             mode: String::new(), mode_back: Vec::new(), carry: None, queue: std::collections::VecDeque::new(), queue_wait: false,
             cluster_start: start_cluster_default, turn_fn: turn_default, waiting: Vec::new(),
-            run_poll: Instant::now(), run_sel: None, inbox_unread: 0, inbox_seen: HashSet::new(), inbox_stamp: Vec::new(), inbox_poll: Instant::now(),
+            run_poll: Instant::now(), run_sel: None, inbox_unread: 0, inbox_seen: HashSet::new(), inbox_stamp: Vec::new(), inbox_poll: Instant::now(), sessions_rows: Default::default(),
             inbox_rows: Vec::new(), edit_of: None,
         };
         app.mode = ctx_mode(&app.ctx);
@@ -5516,7 +5518,8 @@ mod tests {
         penelope_core::inbox::send_message(&a.ctx, "aaa", "thanks, merged", "bbb").unwrap();
         a.note_messages();
         assert!(a.items.iter().any(|i| matches!(i, Item::Note { label: "message", text, .. } if text == "from bbb: thanks, merged")));
-        assert_eq!(penelope_core::inbox::unread_count(&a.ctx, Some("aaa")), 1, "the core marks it read when the turn starts");
+        assert_eq!(penelope_core::inbox::unread_count(&a.ctx, Some("aaa")), 1, "the core marks it read when the turn went through");
+        assert_eq!(penelope_core::inbox::pending(&a.ctx, "aaa").ids.len(), 1, "and the model has not received it yet");
         a.poll_inbox_now();
         a.command("/inbox");
         assert!(screen(&mut a, 120, 30).contains("thanks, merged"), "the reply shows in the inbox");
@@ -5529,6 +5532,9 @@ mod tests {
             {"id": "one", "title": "first", "started": 1, "last": 2, "turns": 1},
             {"id": "two", "title": "second", "started": 3, "last": 4, "turns": 2},
             {"id": "old", "title": "shelved", "started": 0, "last": 1, "turns": 1, "archived": true}]));
+        for id in ["one", "two", "old"] {          // a fork copies the history of an endpoint session; one of the claude command has none to copy
+            penelope_core::sessions::save_history(&a.ctx, id, "openai", "m", &[serde_json::json!({"role": "user", "content": "hi"})]);
+        }
         a.command("/sessions");
         let text = screen(&mut a, 120, 30);
         assert!(text.contains("second") && text.contains("first") && !text.contains("shelved"), "archived ones are hidden: {}", text);
@@ -5577,6 +5583,59 @@ mod tests {
     }
 
     #[test]
+    fn the_inbox_draws_no_control_sequence_from_an_event_or_a_message() {
+        let mut a = chat_app();
+        write_sessions(&mut a, serde_json::json!([
+            {"id": "aaa", "title": "api work", "started": 1, "last": 2, "turns": 1},
+            {"id": "bbb", "title": "docs", "started": 3, "last": 4, "turns": 1}]));
+        a.session_id = Some("aaa".into());
+        penelope_core::inbox::push(&a.ctx, "message", "Hi \u{1b}]0;owned\u{7}there", "\u{1b}[2Jclear \u{1b}[31mred\u{7} text", "aaa", "bb\u{1b}[Hb", "").unwrap();
+        a.note_messages();
+        let note = a.items.iter().find_map(|i| if let Item::Note { label: "message", text, .. } = i { Some(text.clone()) } else { None }).unwrap();
+        assert_eq!(note, "from bbb: clear red text", "{:?}", note);
+        a.poll_inbox_now();
+        a.command("/inbox");
+        let shown = screen(&mut a, 120, 30);
+        assert!(shown.contains("Hi there") && shown.contains("clear red text") && !shown.contains('\u{1b}') && !shown.contains('\u{7}'), "{}", shown);
+        press(&mut a, KeyCode::Enter);
+        let pager = match &a.overlay { Overlay::Pager { title, lines, .. } => format!("{}\n{}", title, lines.join("\n")), _ => panic!("enter opens the event") };
+        assert!(!pager.contains('\u{1b}') && !pager.contains('\u{7}') && pager.contains("clear red text"), "{:?}", pager);
+    }
+
+    #[test]
+    fn the_session_list_reads_sessions_json_again_only_when_it_changed_or_after_a_key() {
+        let mut a = chat_app();
+        write_sessions(&mut a, serde_json::json!([{"id": "one", "title": "first", "started": 1, "last": 2, "turns": 1}]));
+        let first = sessions_ui::rows(&a, false);
+        assert!(std::rc::Rc::ptr_eq(&first, &sessions_ui::rows(&a, false)), "a frame without a change reads nothing");
+        assert!(!std::rc::Rc::ptr_eq(&first, &sessions_ui::rows(&a, true)), "the other view is its own read");
+        let archived = sessions_ui::rows(&a, true);
+        assert!(std::rc::Rc::ptr_eq(&archived, &sessions_ui::rows(&a, true)));
+        // another process writes the file: the length changes
+        write_sessions(&mut a, serde_json::json!([{"id": "one", "title": "first", "started": 1, "last": 2, "turns": 1},
+                                                    {"id": "two", "title": "second", "started": 3, "last": 4, "turns": 2}]));
+        assert_eq!(sessions_ui::rows(&a, true).len(), 2, "a change of the file shows");
+        a.command("/sessions");
+        let drawn = sessions_ui::rows(&a, false);
+        for _ in 0..3 { screen(&mut a, 120, 30); }
+        assert!(std::rc::Rc::ptr_eq(&drawn, &sessions_ui::rows(&a, false)), "drawing does not read the file");
+        // a key may be an action: the rows are read again, and an action shows at once
+        press(&mut a, KeyCode::Char('p'));
+        assert!(!std::rc::Rc::ptr_eq(&drawn, &sessions_ui::rows(&a, false)));
+        assert!(sessions_ui::rows(&a, false).iter().any(|r| r["pinned"] == true));
+    }
+
+    #[test]
+    fn a_fork_of_a_claude_command_session_is_refused_in_the_list_with_the_reason() {
+        let mut a = chat_app();
+        write_sessions(&mut a, serde_json::json!([{"id": "c1", "title": "cli", "started": 1, "last": 2, "turns": 1}]));
+        a.command("/sessions");
+        press(&mut a, KeyCode::Char('f'));
+        assert_eq!(penelope_core::sessions::all(&a.ctx).len(), 1, "no orphan entry");
+        assert!(a.toast.as_ref().map(|t| t.0.contains("NOT forked") && t.0.contains("claude command")).unwrap_or(false), "{:?}", a.toast);
+    }
+
+    #[test]
     fn rename_names_the_open_session_and_needs_a_stored_one() {
         let mut a = chat_app();
         a.command("/rename new name");
@@ -5597,6 +5656,7 @@ mod tests {
         a.session_id = Some("s1".into());
         a.items.push(Item::User("first try".into()));
         a.items.push(Item::Reply("answer".into()));
+        a.save_session();          // the transcript on disk says which message the history may be cut at
         a.turn_fn = fine;
         a.command("/edit");
         assert_eq!(a.input_text(), "first try");

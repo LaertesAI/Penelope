@@ -748,7 +748,16 @@ mod tests {
                    (Some("workflow"), Some("report"), Some("running"), Some("write"), Some(2), Some(3)), "{}", w);
         assert!((w["eur"].as_f64().unwrap() - 0.05).abs() < 1e-9);
         assert_eq!(runs.iter().find(|r| r["id"] == "fin-2026-11-29-164007-125").unwrap()["state"], "done");
-        assert!(!runs.iter().any(|r| r["id"] == "dead-2026-11-29-164007-124") || cfg!(windows), "a journal of a dead process is no card");
+        assert!(!runs.iter().any(|r| r["id"] == "dead-2026-11-29-164007-124"), "a journal of a dead process is no card");
+        // a live process id with another start is a run that died: no running card
+        if let Some(start) = crate::ask::pid_start(std::process::id()) {
+            std::fs::create_dir_all(wf.join("reuse-2026-11-29-164007-126")).unwrap();
+            std::fs::write(wf.join("reuse-2026-11-29-164007-126").join("journal.jsonl"), "{\"phase\": \"x\"}\n").unwrap();
+            std::fs::write(wf.join("reuse-2026-11-29-164007-126").join("run.json"), json!({"pid": std::process::id(), "pid_start": start + 1}).to_string()).unwrap();
+            let runs = run_cards(&ctx)["runs"].as_array().unwrap().clone();
+            assert!(!runs.iter().any(|r| r["id"] == "reuse-2026-11-29-164007-126"), "a reused process id is no card");
+            assert!(runs.iter().any(|r| r["id"] == id && r["state"] == "running"), "the live run stays");
+        }
         // a running factory is a card, and its own cluster is not a second one
         crate::factories::new_factory(&ctx, "mail", "solo", Some("1h"), None, None, "check the mail", false, false).unwrap();
         write("mail-run", "working", now - 5, None);

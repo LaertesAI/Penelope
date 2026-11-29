@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::Frame;
 use serde_json::Value;
+use std::rc::Rc;
 
 /// What the list waits for besides a movement.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,21 +24,59 @@ pub enum Ask {
     Delete(String),
 }
 
-/// The rows of the list: pinned first, then the newest. Archived ones only when `archived` is set.
-pub fn rows(app: &App, archived: bool) -> Vec<Value> {
-    sessions::list_json(&app.ctx, archived)["sessions"].as_array().cloned().unwrap_or_default()
+/// The rows of the list as the last read left them, with the length and time of `sessions.json` they came from.
+#[derive(Default)]
+pub struct RowCache {
+    stamp: (u64, u128),
+    archived: bool,
+    rows: Option<Rc<Vec<Value>>>,
+}
+
+impl RowCache {
+    /// Forgets the rows: the next `rows` reads the file again. Every key in the list does this first, because a key
+    /// can be an action that changed the file within the same clock tick.
+    pub fn clear(&mut self) {
+        self.rows = None;
+    }
+}
+
+fn stamp_of(app: &App) -> (u64, u128) {
+    std::fs::metadata(app.ctx.root.join("sessions.json")).map(|m| (m.len(), m.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0))).unwrap_or((0, 0))
+}
+
+/// The rows of the list: pinned first, then the newest. Archived ones only when `archived` is set. The drawing loop asks
+/// every frame, so the file is read again only when its length or time changed, or after a key of the list.
+pub fn rows(app: &App, archived: bool) -> Rc<Vec<Value>> {
+    let stamp = stamp_of(app);
+    let mut cache = app.sessions_rows.borrow_mut();
+    if let Some(rows) = &cache.rows {
+        if cache.stamp == stamp && cache.archived == archived {
+            return rows.clone();
+        }
+    }
+    let rows = Rc::new(sessions::list_json(&app.ctx, archived)["sessions"].as_array().cloned().unwrap_or_default());
+    *cache = RowCache { stamp, archived, rows: Some(rows.clone()) };
+    rows
+}
+
+/// `rows` after an action: the cache is dropped first, so the rows show the change.
+fn fresh(app: &App, archived: bool) -> Rc<Vec<Value>> {
+    app.sessions_rows.borrow_mut().clear();
+    rows(app, archived)
 }
 
 impl App {
     pub(super) fn open_sessions(&mut self) {
         self.refresh_tabs();
-        let rows = rows(self, false);
+        let rows = fresh(self, false);
         let at = self.session_id.as_ref().and_then(|id| rows.iter().position(|r| r["id"].as_str() == Some(id.as_str()))).unwrap_or(0);
         self.overlay = Overlay::Sessions { sel: at, archived: false, ask: Ask::None };
     }
 
     /// Deletes a stored session. When it is the open one, the transcript and the counters start again.
     pub(super) fn forget_session(&mut self, id: &str) {
+        self.sessions_rows.borrow_mut().clear();
         if sessions::delete(&self.ctx, id) {
             if self.session_id.as_deref() == Some(id) {
                 self.items.clear();
@@ -61,6 +100,7 @@ impl App {
     pub(super) fn sessions_key(&mut self, key: KeyEvent) {
         let Overlay::Sessions { sel, archived, ask } = &self.overlay else { return };
         let (sel, archived, ask) = (*sel, *archived, ask.clone());
+        self.sessions_rows.borrow_mut().clear();
         let list = rows(self, archived);
         let row = list.get(sel).cloned();
         let id = row.as_ref().and_then(|r| r["id"].as_str()).unwrap_or("").to_string();
@@ -90,7 +130,7 @@ impl App {
             Ask::Delete(target) => {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.forget_session(&target);
-                    let left = rows(self, archived).len();
+                    let left = fresh(self, archived).len();
                     set(self, sel.min(left.saturating_sub(1)), archived, Ask::None);
                 } else {
                     set(self, sel, archived, Ask::None);
@@ -120,7 +160,7 @@ impl App {
                         Err(e) => self.toast(e),
                     }
                     self.refresh_tabs();
-                    let left = rows(self, archived).len();
+                    let left = fresh(self, archived).len();
                     set(self, sel.min(left.saturating_sub(1)), archived, Ask::None);
                 }
                 KeyCode::Char('p') => {
@@ -129,13 +169,13 @@ impl App {
                         Ok(()) => self.toast(if on { "pinned" } else { "unpinned" }.to_string()),
                         Err(e) => self.toast(e),
                     }
-                    let at = rows(self, archived).iter().position(|r| r["id"].as_str() == Some(id.as_str())).unwrap_or(sel);
+                    let at = fresh(self, archived).iter().position(|r| r["id"].as_str() == Some(id.as_str())).unwrap_or(sel);
                     set(self, at, archived, Ask::None);
                 }
                 KeyCode::Char('f') => match sessions::fork(&self.ctx, &id) {
                     Ok(new) => {
                         self.refresh_tabs();
-                        let at = rows(self, archived).iter().position(|r| r["id"].as_str() == Some(new.as_str())).unwrap_or(sel);
+                        let at = fresh(self, archived).iter().position(|r| r["id"].as_str() == Some(new.as_str())).unwrap_or(sel);
                         set(self, at, archived, Ask::None);
                         self.toast(format!("forked as {}", new));
                     }
@@ -154,6 +194,7 @@ impl App {
             self.toast("this session is stored after its first answer; rename it then".to_string());
             return;
         };
+        self.sessions_rows.borrow_mut().clear();
         match sessions::rename(&self.ctx, &id, title) {
             Ok(()) => {
                 self.refresh_tabs();
@@ -190,6 +231,7 @@ impl App {
             self.toast("no stored session to edit".to_string());
             return false;
         };
+        self.sessions_rows.borrow_mut().clear();
         if let Err(e) = sessions::edit_last_user(&self.ctx, &id, text) {
             self.toast(e);
             return false;

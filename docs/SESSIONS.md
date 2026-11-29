@@ -35,15 +35,18 @@ both are seconds since 1970. `archived` counts the archived sessions whether or 
 - `archive` hides a session from `list_json(false)` and from `penelope sessions`; nothing is deleted.
 - `pin` keeps a session at the top of the list, and the last one the list of 200 drops.
 - `fork` copies the entry, the transcript and the history of an endpoint session. The title becomes `OLD (fork)`; the
-  copy is neither archived nor pinned and its cost starts at 0. A session of the claude command has no history that
-  Penelope can copy: its fork holds the transcript, and its next turn starts a new claude session.
+  copy is neither archived nor pinned and its cost starts at 0. A fork of a tainted session stays tainted (the taint
+  file is copied). A session of the claude command has no history that Penelope can copy: its fork would be a blank
+  chat, so it is refused.
 - `delete` removes the entry, the transcript, the history, the undo records of the session (the checkpoints of its file
   changes; the files stay as they are) and its taint file. An id that is no stored session returns false and removes
   nothing.
-- `edit_last_user` prepares the edit of the last message of the person. The history of an endpoint session is cut
-  before that message, because the next turn adds the new text itself. The transcript is cut after that message, which
-  now shows the new text. The turn count falls by one. The front end then runs the turn with the new text. A session
-  of the claude command has no history to cut and is refused; fork it instead.
+- `edit_last_user` prepares the edit of the last message of the person. The transcript is cut after that message, which
+  now shows the new text. The history of an endpoint session is cut before that message, because the next turn adds
+  the new text itself, but only when its last message of the person is the one the transcript ends with: a failed turn
+  is in the transcript and not in the history, and the cut would remove the turn before it. The turn count falls by one
+  when the history was cut. The front end then runs the turn with the new text. A session of the claude command has no
+  history to cut and is refused; fork it instead.
 
 ## Command line
 
@@ -57,7 +60,8 @@ penelope sessions fork ID
 penelope sessions delete ID --yes        without --yes nothing is deleted
 ```
 
-`ID` is the number in the list or the start of an id. The numbers do not change when archived sessions are hidden.
-`penelope chat --resume N` uses the same numbers.
+`ID` is a full id, the start of an id that only one session has, or `#N` for line N of the list (`#3`). Two sessions with
+the same start are an error that lists them; a bare number is the start of an id. The numbers do not change when
+archived sessions are hidden. `penelope chat --resume N` takes the plain number and opens the newest match.
 
 Messages between sessions are in [`INBOX.md`](INBOX.md).

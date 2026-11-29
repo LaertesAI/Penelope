@@ -3,7 +3,7 @@
 
 use super::view::{dialog, fill, on, put};
 use super::art::{ASH, CLAY, DIM, INK, PAPER, RAISED, SEA};
-use super::text::{clip, width};
+use super::text::{clean, clip, width};
 use super::{App, Overlay};
 use penelope_core::inbox;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -33,6 +33,11 @@ pub fn icon(kind: &str) -> &'static str {
 
 fn str_of<'a>(e: &'a Value, key: &str) -> &'a str {
     e[key].as_str().unwrap_or("")
+}
+
+/// A field of an event as one drawable line: no terminal control, whitespace as single spaces.
+fn line_of(e: &Value, key: &str) -> String {
+    clean(str_of(e, key)).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl App {
@@ -87,13 +92,13 @@ impl App {
         }
         for e in &fresh {
             if str_of(e, "kind") == "memory_updated" {
-                let text = if str_of(e, "text").is_empty() { str_of(e, "title") } else { str_of(e, "text") };
-                self.note("◆", "memory", format!("Knowledge tree updated: {}", text.split_whitespace().collect::<Vec<_>>().join(" ")), DIM);
+                let text = if str_of(e, "text").is_empty() { line_of(e, "title") } else { line_of(e, "text") };
+                self.note("◆", "memory", format!("Knowledge tree updated: {}", text), DIM);
             }
         }
         match fresh.len() {
             0 => {}
-            1 => self.toast(format!("{} {} · /inbox", icon(str_of(&fresh[0], "kind")), clip(str_of(&fresh[0], "title"), 70))),
+            1 => self.toast(format!("{} {} · /inbox", icon(str_of(&fresh[0], "kind")), clip(&line_of(&fresh[0], "title"), 70))),
             n => self.toast(format!("✉ {} new events · /inbox", n)),
         }
     }
@@ -118,16 +123,12 @@ impl App {
         self.poll_inbox_now();
     }
 
-    /// Before a turn: the unread messages for this session show as one note each. The core hands the same messages to
-    /// the model and marks them read when the turn starts.
+    /// Before a turn: the messages this session has not received show as one note each. The core hands the same
+    /// messages to the model with the turn and records them as received when the turn succeeded.
     pub(super) fn note_messages(&mut self) {
         let Some(id) = self.session_id.clone() else { return };
-        let mut mine: Vec<Value> = inbox::list(&self.ctx, true, Some(&id), usize::MAX).into_iter()
-            .filter(|e| str_of(e, "kind") == "message" && str_of(e, "session") == id).collect();
-        mine.reverse();
-        for e in mine {
-            let text = str_of(&e, "text").split_whitespace().collect::<Vec<_>>().join(" ");
-            self.note("✉", "message", format!("from {}: {}", str_of(&e, "from"), text), SEA);
+        for e in inbox::pending_events(&self.ctx, &id) {
+            self.note("✉", "message", format!("from {}: {}", line_of(&e, "from"), line_of(&e, "text")), SEA);
         }
     }
 
@@ -135,11 +136,11 @@ impl App {
     fn inbox_target(&self, e: &Value) -> (String, String) {
         let (kind, r) = (str_of(e, "kind"), str_of(e, "ref"));
         let plain = || {
-            let mut body = format!("{}\n{}\n\n{}", penelope_core::sessions::stamp(e["at"].as_u64().unwrap_or(0)), str_of(e, "from"), str_of(e, "text"));
+            let mut body = format!("{}\n{}\n\n{}", penelope_core::sessions::stamp(e["at"].as_u64().unwrap_or(0)), clean(str_of(e, "from")), clean(str_of(e, "text")));
             if !str_of(e, "session").is_empty() {
-                body.push_str(&format!("\n\nfor session {}", str_of(e, "session")));
+                body.push_str(&format!("\n\nfor session {}", clean(str_of(e, "session"))));
             }
-            (str_of(e, "title").to_string(), body)
+            (clean(str_of(e, "title")), body)
         };
         match kind {
             "factory_done" | "factory_failed" => ("Factories".to_string(), penelope_core::factories::list_text(&self.ctx)),
@@ -257,12 +258,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, sel: usize, armed: bool) {
         let when = penelope_core::sessions::stamp(e["at"].as_u64().unwrap_or(0));
         let head = format!("{} {} ", if unread { "●" } else { "○" }, icon(str_of(e, "kind")));
         put(f, row, inner.x, y, &head, on(side, bg));
-        let title = clip(str_of(e, "title"), 34);
+        let title = clip(&line_of(e, "title"), 34);
         let mut x = inner.x + width(&head) as u16;
         let weight = if unread { Modifier::BOLD } else { Modifier::empty() };
         put(f, row, x, y, &title, on(main, bg).add_modifier(weight));
         x += width(&title) as u16 + 2;
-        let text = str_of(e, "text").split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = line_of(e, "text");
         let space = (inner.right().saturating_sub(x) as usize).saturating_sub(width(&when) + 2);
         put(f, row, x, y, &clip(&text, space), on(side, bg));
         put(f, row, inner.right().saturating_sub(width(&when) as u16), y, &when, on(side, bg));
