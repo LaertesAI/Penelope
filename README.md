@@ -122,7 +122,7 @@ The two screens are separate. `/providers` connects a provider: arrows choose, `
 | Routed tool output | `run` executes a shell command. Output over 40 lines goes to the weaker model and comes back as at most 12 lines. The raw output stays on disk under a run id. | 0.1 | yes |
 | Web pages | `fetch` loads a page and the weaker model answers one question from it. The page text never enters the main model. | 0.1 | 1 page |
 | Memory map | Notes live at waypoints under `.penelope/memory/`. A lookup follows signposts one level at a time and never searches all notes. A finished walk is stored, so the same request jumps to its waypoint. | 0.1 | 3 runs |
-| MCP server | `penelope mcp` offers all 54 tools to any MCP client. | 0.1 | every turn |
+| MCP server | `penelope mcp` offers all 68 tools to any MCP client. | 0.1 | every turn |
 | MCP management | `penelope mcp add/remove/allow/deny/list/call` manages standalone servers next to the plugin servers. | 0.11 | 1 test, live echo server |
 | Local HTTP API | `penelope serve` answers `/search`, `/read`, `/embed`, `/rerank`, `/redact` and `/whoami` on loopback, with a bearer token for a remote bind and 120 requests per minute. | 0.11 | 6 tests, live curl |
 | Worktrees | `penelope work new/list/diff/apply/remove` keeps a task on its own branch; the live tree changes only on `apply`. | 0.12 | 1 test, live git worktree |
@@ -191,7 +191,7 @@ The two screens are separate. `/providers` connects a provider: arrows choose, `
 | Messages API | The kind `anthropic` talks to the Messages API with tool use. | 0.10 | test only |
 | Sessions for HTTP endpoints | The messages of a conversation lie in `.penelope/sessions/ID.history.json`, so `penelope chat --resume N` goes on with it. | 0.10 | 1 resumed session against a stand-in script, no real provider |
 
-The 54 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
+The 68 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
 `fetch`, `web_search`, `research`, `read`, `write`,
 `edit`, `unzip`, `pr_create`, `undo`, `find`,
 `grep`, `tree`, `outline`, `lsp`, `ask_user`,
@@ -201,7 +201,7 @@ The 54 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
 `session_search`, `http_request`, `json_query`, `git_diff`, `clipboard`,
 `agent`, `cluster_start`, `cluster_spawn`, `cluster_ask`, `cluster_status`,
 `cluster_kill`, `cluster_dump`, `cluster_respawn`, `cluster_profile`, `computer`,
-`screen`, `cursor`, `brief_check`, `brief_put`.
+`screen`, `cursor`, `brief_check`, `brief_put`, `deep_research`, `memory_find`, `board_write`, `board_read`, `board_pin`, `board_resolve`, `attachment_read`, `tool_search`, `verify_fix`, `hand_off`.
 
 ## The full screen interface
 
@@ -286,6 +286,10 @@ and shows the face as text in the input box. A terminal without 24 bit colour ge
 
 <p align="center"><img src="docs/screens/approve-file.png" alt="Question before a change to a file: one removed line in red, two added lines in clay" width="80%"></p>
 
+## Whiteboard
+
+The whiteboard is short-term memory that every part, cluster and session of one project shares. An entry is a decision, a fact, a question, a ref or a warning of at most 400 characters, kept in `.penelope/board/board.jsonl`. Every part of a cluster gets a header and 12 index lines in its prompt (pinned first, then the newest, about 350 tokens) and opens entries with `board_read`, five at most. The tools are `board_write`, `board_read`, `board_pin` and `board_resolve`. After 72 hours (`board.ttl_hours`, 24 to 168) the board is consolidated without a model: pinned entries, decisions and facts that two parts read, and open questions become notes in the project memory, the rest is dropped, and the file is archived as `board-DATE.jsonl.gz` for 7 days. `penelope board`, `board show ID`, `board consolidate [--dry-run]` and `board wipe` manage it. The design and the measurement that decides whether it stays on by default are in [docs/WHITEBOARD.md](docs/WHITEBOARD.md). Settings: `board.enabled`, `board.ttl_hours`, `board.max_entries` (200), `board.prompt_lines` (12).
+
 ## Commands
 
 ```bash
@@ -303,6 +307,7 @@ penelope memory map               # the whole memory map
 penelope memory go "how do we name api endpoints in java"
 penelope memory note --path java/microservices/api "REST endpoints use plural nouns"
 penelope memory unravel 2         # take back the last two notes
+penelope board                    # the whiteboard index; show ID, consolidate [--dry-run], wipe [--yes]
 penelope search "ratatui terminal library"    # ranked results
 penelope search --engine bing --fresh "ratatui"
 penelope search health --probe                # one small query per engine, then the counters
@@ -349,7 +354,7 @@ penelope screen demo URL       # real ScreenCodec: open and read in one process
 penelope screen tools          # the tools ScreenCodec really offers
 penelope cursor X Y [--click]  # Penelope's own pointer
 penelope stats
-penelope mcp [--root DIR]         # serve the 54 tools to another MCP client
+penelope mcp [--root DIR]         # serve the 68 tools to another MCP client
 penelope mcp add NAME COMMAND [ARGS...] [--allow]
 penelope mcp remove NAME
 penelope mcp allow|deny NAME

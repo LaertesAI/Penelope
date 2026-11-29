@@ -140,6 +140,10 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "memory_forget" => Ok(tools::guard(ctx, &tools::memory_forget(ctx, &s("text"), &s("scope")))),
         "memory_map" => Ok(tools::guard(ctx, &tools::memory_map(ctx))),
         "memory_find" => Ok(tools::guard(ctx, &crate::graph::find_text(ctx, &s("query"), a["limit"].as_u64().unwrap_or(8) as usize))),
+        "board_write" => crate::board::tool_write(ctx, a),
+        "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
+        "board_pin" => crate::board::tool_pin(ctx, a),
+        "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
         "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
@@ -284,6 +288,11 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    // Fabrik-H8.2: optional warm-up. The first `memory_find` otherwise builds the graph in the request path.
+    if std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
+        let _ = crate::graph::cached(ctx);
+        crate::timing::mark("graph prefetch done", "");
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     // True after a client announced Mitos in `initialize`; then `tools/list` answers with the index.

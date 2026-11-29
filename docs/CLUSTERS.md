@@ -50,6 +50,10 @@ The orchestrator sees a cluster that hangs, asks it for a compressed state, kill
 with a prompt that names where the old one got stuck. The models of Laertes are built for roles inside clusters:
 Nostos calls tools, Tiresias routes, Argos judges, Aiolos compresses.
 
+## Whiteboard
+
+Parts of one project do not hand each other only a summary. Every part prompt carries the index of the whiteboard (a header and 12 lines, pinned first, then the newest) next to the notes of its neighbours, and a part opens the entries it needs with `board_read`. Decisions with their reasons, rejected options and open questions go there with `board_write`. After 72 hours the board is consolidated into the project memory. The entry format, the token budget, the life cycle and the measurement are in [WHITEBOARD.md](WHITEBOARD.md).
+
 ## Parts
 
 | Part | What it does |

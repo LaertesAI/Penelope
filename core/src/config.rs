@@ -58,6 +58,7 @@ pub fn default_config() -> Value {
         "update": {"url": "", "channel": "stable", "public_key": ""},
         "panel": crate::panel::default_json(),
         "global_memory": null,
+        "board": {"enabled": true, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
         "ask": {"timeout_secs": 900, "clarify": "often"},
         "permissions": {}
