@@ -194,7 +194,14 @@ fn input_box(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit: u
     if matches!(app.overlay, Overlay::None) && at.0 >= first && at.0 < first + shown {
         f.set_cursor_position(Position::new(x + 2 + at.1 as u16, top + 1 + (at.0 - first) as u16));
     }
-    top
+    // Requests that wait for the running turn: one dim line each above the box, the newest nearest to it.
+    let lines = app.waiting.len().min(3).min(top.saturating_sub(top_limit).saturating_sub(2) as usize);
+    for (i, text) in app.waiting.iter().rev().take(lines).enumerate() {
+        let y = top - 1 - i as u16;
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        put(f, Rect::new(x, y, w, 1), x + 2, y, &format!("↳ {}", clip(&one_line, (w as usize).saturating_sub(8))), fg(DIM));
+    }
+    top.saturating_sub(lines as u16)
 }
 
 fn mood_colour(mood: Mood) -> art::Rgb {
