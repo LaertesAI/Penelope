@@ -57,6 +57,30 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// The word as the shell passes it on: quotes and the backslash of an escape are gone, so `'-exec'` reads `-exec`.
+pub(crate) fn unquote(word: &str) -> String {
+    let (mut out, mut quote, mut chars) = (String::new(), None::<char>, word.chars());
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None | Some('"'), '\\') if !cfg!(windows) => {
+                if let Some(n) = chars.next() { out.push(n); }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The unquoted words of a command; an open quote falls back to a split on blanks.
+pub(crate) fn plain_words(command: &str) -> Vec<String> {
+    match shell_words(command) {
+        Some(w) => w.iter().map(|w| unquote(w)).collect(),
+        None => command.split_whitespace().map(unquote).collect(),
+    }
+}
+
 /// True if a word holds a shell operator: `| ; & < >` outside any quote, command substitution (backtick, `$(`)
 /// outside single quotes. On Windows quotes do not protect: `cmd` reads the operators anyway.
 fn has_operator(word: &str) -> bool {
@@ -95,7 +119,7 @@ pub fn is_safe(command: &str) -> bool {
         }
         args.push(w);
     }
-    if args.iter().any(|w| { let b = w.trim_matches(['"', '\'']); UNSAFE_WORDS.contains(&b) || b.starts_with("mkfs") }) {
+    if args.iter().any(|w| { let u = unquote(w); let b = u.as_str(); UNSAFE_WORDS.contains(&b) || b.starts_with("mkfs") }) {
         return false;
     }
     if crate::gates::hidden_effect(command) {
@@ -405,6 +429,11 @@ pub fn clear_allowed(ctx: &Ctx) -> String {
 }
 
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
+    // A role that has no `run` tool (a tool or filter part of a cluster) gets that reason, not the safe list.
+    let role = crate::route::current_role();
+    if !crate::route::may_call(&role, "run") {
+        return Some(format!("NOT run. Role {} has no run tool. Give the command to a worker or a scout part, or run it as the lead.", role));
+    }
     // A scout changes nothing: neither the policy "all" nor a command the person allowed earlier lifts the safe list for it.
     if (crate::scout::inside() || crate::route::current_role() == "scout") && !is_safe(command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
@@ -628,7 +657,35 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
     crate::gates::observe(ctx, name, args);
-    after_edit(ctx, role, name, args, text, ok)
+    let (text, ok) = after_edit(ctx, role, name, args, text, ok);
+    let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
+    (marked, ok)
+}
+
+/// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
+/// parser reads it and removes it again.
+pub const EDIT_MARK: &str = "[penelope-edit ";
+
+/// The machine-readable last line of a file change, only in the MCP child of a claude-cli turn (`PENELOPE_EDIT_MARK`
+/// is set in its environment): the line counts live in this process, and the parent sees only the tool result.
+fn edit_marker(name: &str, ok: bool) -> Option<String> {
+    if !ok || !matches!(name, "write" | "edit" | "undo") || std::env::var_os("PENELOPE_EDIT_MARK").is_none() {
+        return None;
+    }
+    let stat = crate::files::take_edit_stat()?;
+    Some(format!("{}{}]", EDIT_MARK, serde_json::json!({"path": stat.path, "added": stat.added, "removed": stat.removed})))
+}
+
+/// Splits the marker line off a tool result: the text without it and the counts it held.
+pub fn split_edit_marker(text: &str) -> (String, Option<(String, usize, usize)>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| l.starts_with(EDIT_MARK) && l.trim_end().ends_with(']')) else { return (text.to_string(), None) };
+    let json = lines[at].trim_end().trim_start_matches(EDIT_MARK).trim_end_matches(']');
+    let stat = serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| {
+        Some((v["path"].as_str()?.to_string(), v["added"].as_u64()? as usize, v["removed"].as_u64()? as usize))
+    });
+    let rest: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| *l).collect();
+    (rest.join("\n"), stat)
 }
 
 /// Runs a shell command. Short output comes back as it is. Long output is stored and condensed by the weaker model.
@@ -641,7 +698,7 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
 }
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
-const DEFAULT_RUN_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 
 /// What a watched command left behind. `stopped` holds the reason when the harness killed it.
 pub struct Ran {
@@ -690,7 +747,7 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         let why = if cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
             Some("the turn was stopped.".to_string())
         } else if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
-            Some(format!("the command ran longer than {} seconds (run_timeout_secs in .penelope/config.json, 0 turns the limit off).", timeout_secs))
+            Some(format!("the command ran longer than {} seconds. To allow more, set \"run_timeout_secs\" in .penelope/config.json to a higher number of seconds (0 turns the limit off).", timeout_secs))
         } else {
             None
         };
@@ -1752,12 +1809,29 @@ mod tests {
         let started = std::time::Instant::now();
         let said = run(&ctx, &command, "", &dir.to_string_lossy());
         assert!(started.elapsed().as_secs() < 10, "the command was not stopped: {:?}", started.elapsed());
-        assert!(said.starts_with("STOPPED:") && said.contains("longer than 1 seconds") && said.contains("before"), "{}", said);
+        assert!(said.starts_with("STOPPED:") && said.contains("longer than 1 seconds") && said.contains("run_timeout_secs") && said.contains("before"), "{}", said);
         std::thread::sleep(std::time::Duration::from_secs(4));
         assert!(!marker.exists(), "the child of the shell survived the kill");
         ctx.cfg["run_timeout_secs"] = serde_json::json!(0);
         assert!(run(&ctx, "echo fine", "", &dir.to_string_lossy()).starts_with("exit code 0"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_edit_marker_line_round_trips_and_leaves_the_text() {
+        let line = format!("{}{}]", EDIT_MARK, serde_json::json!({"path": "~/a b.rs", "added": 3, "removed": 1}));
+        let (text, stat) = split_edit_marker(&format!("edited ~/a b.rs\n{}", line));
+        assert_eq!(text, "edited ~/a b.rs");
+        assert_eq!(stat, Some(("~/a b.rs".to_string(), 3, 1)));
+        assert_eq!(split_edit_marker("plain\nresult"), ("plain\nresult".to_string(), None));
+        assert_eq!(split_edit_marker("x\n[penelope-edit {broken]").1, None);
+    }
+
+    #[test]
+    fn the_run_timeout_defaults_to_thirty_minutes() {
+        assert_eq!(DEFAULT_RUN_TIMEOUT_SECS, 1800);
+        let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-rt-default-{}", std::process::id())).join(".penelope"));
+        assert!(ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS) == 1800);
     }
 
     #[cfg(unix)]
@@ -1791,6 +1865,11 @@ mod tests {
         });
         allow_command(&ctx, "make clean");
         crate::route::with_role("scout", || assert!(permit_command(&ctx, "make clean", "").is_some(), "an allowed command is not a safe one"));
+        for role in ["tool", "filter"] {
+            let said = crate::route::with_role(role, || permit_command(&ctx, "git status", "")).expect("a role without run is refused even for a safe command");
+            assert_eq!(said.split('.').nth(1).map(str::trim), Some(format!("Role {} has no run tool", role).as_str()), "{}", said);
+            assert!(!said.contains("safe list"), "{}", said);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

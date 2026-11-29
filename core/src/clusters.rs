@@ -1427,6 +1427,9 @@ impl Limits {
     }
 
     fn at(&self, ctx: &Ctx, pending: f64) -> Option<String> {
+        if let Some(stop) = crate::cost::monthly_stop(ctx, pending) {
+            return Some(stop);        // a detached workflow or a factory run has no session baseline of the chat: the month still counts
+        }
         let cluster_spent = (crate::cost::total_eur(ctx) - self.cluster_before).max(0.0) + pending;
         if self.cluster > 0.0 && cluster_spent >= self.cluster {
             return Some(format!("BUDGET: the cluster used {:.4} of {:.2} EUR in the call that crossed its limit", cluster_spent, self.cluster));
@@ -4285,6 +4288,22 @@ mod tests {
         let c = load(&ctx, &c.id).unwrap();
         assert!(c.error.starts_with("BUDGET: the session"), "{}", c.error);
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_monthly_budget_stops_a_detached_run_whose_session_baseline_was_reset() {
+        let (address, seen) = crate::llm::fake::serve_parallel(vec![
+            (200, tool_reply_usage("read", json!({"path": "hello.txt"}), 1_000_000, 1_000_000), 0),
+            (200, text_reply("never"), 0),
+        ]);
+        let (mut ctx, dir) = ctx();
+        priced_models(&mut ctx, &address);
+        ctx.cfg["monthly_budget_eur"] = json!(0.01);
+        let before = crate::cost::total_eur(&ctx);
+        let out = run_once_cancel(&ctx, "read one file", json!("main"), "", &AtomicBool::new(false), 0.0, before);
+        assert!(out.as_ref().unwrap_err().starts_with("BUDGET: the monthly budget"), "{:?}", out);
+        assert_eq!(seen.lock().unwrap().len(), 1, "the call that crossed the limit is the last one");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -82,7 +82,7 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | ID | State | What was wrong, what it does now |
 |---|---|---|
 | A1 | fixed | `is_safe` read `"ls\nrm x"` as safe. It now splits the command into words outside quotes and rejects control characters, `\n`, `\r`, `<`, `|`, `;`, `&`, a redirect into a file and command substitution outside quotes. `2>&1` and `>/dev/null` stay allowed. |
-| A2 | fixed | `run` had no timeout and no cancel. It spawns in its own process group, polls the stop flag of the turn and `run_timeout_secs` (default 120, 0 = none), kills the tree and returns `STOPPED:` with the output so far. |
+| A2 | fixed | `run` had no timeout and no cancel. It spawns in its own process group, polls the stop flag of the turn and `run_timeout_secs` (default 1800, 0 = none), kills the tree and returns `STOPPED:` with the output so far. |
 | A3 | fixed | Undo records were keyed by turn only. They carry `session` now; `files::rewind_session(ctx, session, turn)` skips other sessions, `rewind_to` uses `_session` of the config. The TUI still has to set `_session` and name checkpoints per session. |
 | A4 | fixed | A corrupt `sessions.json` was wiped by the next `record`. The file is copied to `sessions.json.bak`, left as it is, and written only atomically under `sessions.lock`. |
 | A5 | fixed | `edit` on a CRLF file: the old text is matched with LF and the file is written back with CRLF. A file with mixed line ends is edited as it is. |

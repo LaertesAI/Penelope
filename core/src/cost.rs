@@ -125,17 +125,26 @@ pub fn session_budget(ctx: &Ctx) -> f64 {
     ctx.cfg["session_budget_eur"].as_f64().unwrap_or(0.0).max(0.0)
 }
 
+/// The text of a used-up monthly budget, else `None`. `pending` is the euro of a loop that is not in `usage.json` yet.
+pub fn monthly_stop(ctx: &Ctx, pending: f64) -> Option<String> {
+    let monthly = ctx.cfg["monthly_budget_eur"].as_f64().unwrap_or(0.0);
+    if monthly <= 0.0 {
+        return None;
+    }
+    let spent = month_eur(ctx) + pending;
+    if spent < monthly {
+        return None;
+    }
+    Some(format!("BUDGET: the monthly budget is used up: {:.4} of {:.2} EUR (monthly_budget_eur). The turn stops here. \
+Raise it with /budget EUR or set \"monthly_budget_eur\" in .penelope/config.json, or set it to 0 for no limit.", spent, monthly))
+}
+
 /// A text that stops a chat turn when the monthly or the session budget is used up, else `None`. `pending` is the cost
 /// in euro of the tool loop that still runs and is not in `usage.json` yet. `session_before` is the euro total of this
 /// folder when the session started. A model without a price adds nothing: the limit cannot stop what it cannot count.
 pub fn budget_stop(ctx: &Ctx, pending: f64, session_before: f64) -> Option<String> {
-    let monthly = ctx.cfg["monthly_budget_eur"].as_f64().unwrap_or(0.0);
-    if monthly > 0.0 {
-        let spent = month_eur(ctx) + pending;
-        if spent >= monthly {
-            return Some(format!("BUDGET: the monthly budget is used up: {:.4} of {:.2} EUR (monthly_budget_eur). The turn stops here. \
-Raise it with /budget EUR or set \"monthly_budget_eur\" in .penelope/config.json, or set it to 0 for no limit.", spent, monthly));
-        }
+    if let Some(stop) = monthly_stop(ctx, pending) {
+        return Some(stop);
     }
     let session = session_budget(ctx);
     if session > 0.0 {

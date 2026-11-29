@@ -148,7 +148,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
-Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
+Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
 a capability no connected tool has: tool_search, then mcp_install with the best match. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
 11. Answer briefly. Today is {today} (UTC). \
@@ -254,10 +254,12 @@ impl Parse {
                         }
                         let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
                         let ok = !c["is_error"].as_bool().unwrap_or(false);
+                        let (text, marked) = crate::tools::split_edit_marker(&text);
                         let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
-                        let (path, added, removed, diff) = match stat {
-                            Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
-                            None => (None, None, None, None),
+                        let (path, added, removed, diff) = match (stat, marked) {
+                            (Some(s), _) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
+                            (None, Some((p, a, r))) if ok => (Some(p), Some(a), Some(r), None),
+                            _ => (None, None, None, None),
                         };
                         on(Event::ToolEnd { id, ok, summary: first_line(&text), path, added, removed, diff });
                     }
@@ -653,6 +655,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers["penelope"]["env"]["PENELOPE_APPROVE_DIR"] = json!(dir);       // the interface answers questions about unsafe commands
         }
         servers["penelope"]["env"]["PENELOPE_CHECK_SESSION"] = json!(crate::checker::session());   // the checker keys its record per session
+        servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
         }
@@ -1149,6 +1152,37 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             Event::ToolEnd { added, removed, path, .. } => assert_eq!((*added, *removed, path.as_deref()), (Some(2), Some(1), Some("/tmp/x.rs"))),
             other => panic!("{:?}", other),
         }
+    }
+
+    #[test]
+    fn the_factory_guidance_tells_the_model_to_grant_shell_and_web_and_to_avoid_ask() {
+        let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-rules-{}", std::process::id())).join(".penelope"));
+        let tool = crate::spec::TOOLS.iter().find(|t| t.name == "factory_new").unwrap();
+        for text in [tool.description.to_string(), tool.schema.to_string(), rules(&ctx)] {
+            assert!(text.contains("shell") && text.contains("web: allow") || text.contains("web allow"), "{}", text);
+        }
+        assert!(tool.description.contains("shell: allow") && tool.description.contains("Avoid ask"), "{}", tool.description);
+        assert!(rules(&ctx).contains("shell: allow") && rules(&ctx).contains("never ask"));
+    }
+
+    #[test]
+    fn the_penelope_mcp_edit_marker_fills_the_tool_end_and_is_removed_from_the_summary() {
+        let mut parse = Parse::default();
+        let mut seen: Vec<Event> = Vec::new();
+        let result = "wrote 4 lines to ~/x.rs\n[penelope-edit {\"path\":\"~/x.rs\",\"added\":4,\"removed\":2}]";
+        parse.feed(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "mcp__penelope__write",
+            "input": {"path": "x.rs", "text": "a"}}], "usage": {}}}), &mut |e| seen.push(e));
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": result}]}}), &mut |e| seen.push(e));
+        match seen.last().unwrap() {
+            Event::ToolEnd { ok, summary, added, removed, path, .. } => {
+                assert!(*ok && !summary.contains("penelope-edit"), "{}", summary);
+                assert_eq!((*added, *removed, path.as_deref()), (Some(4), Some(2), Some("~/x.rs")));
+            }
+            other => panic!("{:?}", other),
+        }
+        // A failed call keeps no counts, and a plain result stays plain.
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m2", "is_error": true, "content": result}]}}), &mut |e| seen.push(e));
+        assert!(matches!(seen.last().unwrap(), Event::ToolEnd { added: None, .. }));
     }
 
     #[test]
