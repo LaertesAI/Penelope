@@ -380,6 +380,36 @@ impl Chat {
         &self.history
     }
 
+    /// Replaces the stored messages (after `/compact`) and writes them to disk for a session through an endpoint.
+    /// Returns false when this chat holds no history, as a session of the claude command does not.
+    pub fn set_history(&mut self, ctx: &Ctx, messages: Vec<Value>) -> bool {
+        if self.history.is_empty() || self.history_kind.is_empty() {
+            return false;
+        }
+        self.history = messages;
+        if let Some(id) = &self.session {
+            crate::sessions::save_history(ctx, id, &self.history_kind, ctx.cfg["main"]["model"].as_str().unwrap_or(""), &self.history);
+        }
+        true
+    }
+
+    /// Drops the last `n` turns of the history (a turn starts at a message of the person) and sets the turn count to
+    /// `turns`. The shortened history goes to disk, so a later resume sees it. Returns false when this chat holds no
+    /// history to cut, as a session of the claude command does not: the caller then starts a new chat.
+    pub fn drop_last_turns(&mut self, ctx: &Ctx, n: usize, turns: u64) -> bool {
+        if self.history.is_empty() || self.history_kind.is_empty() {
+            return false;
+        }
+        let starts: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(i, _)| i).collect();
+        let cut = if n >= starts.len() { 0 } else { starts[starts.len() - n] };
+        self.history.truncate(cut);
+        self.turns = turns;
+        if let Some(id) = &self.session {
+            crate::sessions::save_history(ctx, id, &self.history_kind, ctx.cfg["main"]["model"].as_str().unwrap_or(""), &self.history);
+        }
+        true
+    }
+
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
@@ -1443,6 +1473,30 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         chat.turn_with(&ctx, "new request please answer", "", &mut |_| {}).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert!(seen.lock().unwrap()[0].body["messages"].to_string().contains("old request 1 "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_turns_cuts_the_history_and_its_stored_copy_and_a_claude_session_has_none_to_cut() {
+        let (ctx, dir) = api_ctx("droptail", "http://127.0.0.1:1");
+        let turn = |n: usize| vec![
+            json!({"role": "user", "content": format!("request {}", n)}),
+            json!({"role": "assistant", "content": format!("answer {}", n)}),
+        ];
+        let mut chat = Chat::new();
+        chat.session = Some("api-drop".to_string());
+        chat.history_kind = "openai".to_string();
+        chat.history = (1..=3).flat_map(turn).collect();
+        chat.turns = 3;
+        assert!(chat.drop_last_turns(&ctx, 2, 1));
+        assert_eq!((chat.history.len(), chat.turns), (2, 1));
+        assert_eq!(crate::sessions::load_history(&ctx, "api-drop").unwrap().1.len(), 2, "the stored copy is cut too");
+        assert!(chat.history[0]["content"].as_str().unwrap().contains("request 1"));
+        assert!(chat.set_history(&ctx, turn(9)));
+        assert_eq!(crate::sessions::load_history(&ctx, "api-drop").unwrap().1[0]["content"], "request 9");
+        let mut cli = Chat::new();
+        cli.session = Some("S1".to_string());
+        assert!(!cli.drop_last_turns(&ctx, 1, 0) && !cli.set_history(&ctx, vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

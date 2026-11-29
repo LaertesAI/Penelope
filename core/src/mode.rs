@@ -60,8 +60,9 @@ pub fn preset(cfg: &mut serde_json::Value, name: &str) -> Result<String, String>
 pub fn apply(ctx: &mut Ctx, name: &str) -> Result<String, String> {
     let name = preset(&mut ctx.cfg, name)?;
     let (delegate, run, edit, _, _, _) = fields(&name);
-    if let Err(e) = std::fs::write(ctx.root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap()) {
-        return Err(format!("NOT saved. {}", e));
+    // Only the fields of the mode: the rest of the file stays as another process or the person left it.
+    if let Err(e) = crate::config::save_keys(ctx, &["mode", "delegate", "run_policy", "edit_policy", "auto_learn", "privacy", "privacy_answers", "agent_verify"]) {
+        return Err(if e.starts_with("NOT saved") { e } else { format!("NOT saved. {}", e) });
     }
     Ok(format!("mode {}: {}. delegate {}, commands {}, file changes {}{}.", name, MODES.iter().find(|(n, _)| *n == name).map(|(_, d)| *d).unwrap_or(""),
                delegate, run, if edit == "never" { "refused" } else { edit },
