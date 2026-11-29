@@ -12,7 +12,7 @@
 use crate::config::Ctx;
 use crate::mitos::{self, EXTENSION_ID};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -66,11 +66,13 @@ pub struct Options {
     pub trust: u8,
     /// `--timeout SECONDS`: the longest one call may take on the child.
     pub timeout: Duration,
+    /// How shared mode listens: a Unix socket where the system has them, a local TCP port with a token file elsewhere.
+    pub transport: Transport,
 }
 
 impl Options {
     pub fn new(command: &str, args: &[String]) -> Options {
-        Options { command: command.to_string(), args: args.to_vec(), shared: None, pool: 1, jobs: None, trust: 0, timeout: DEFAULT_CALL_TIMEOUT }
+        Options { command: command.to_string(), args: args.to_vec(), shared: None, pool: 1, jobs: None, trust: 0, timeout: DEFAULT_CALL_TIMEOUT, transport: Transport::platform() }
     }
 }
 
@@ -295,6 +297,8 @@ pub struct Bridge {
     jobs_dir: PathBuf,
     job_seq: AtomicU64,
     active_jobs: AtomicUsize,
+    /// `.penelope/mitos/NAME` in shared mode: the endpoint, the revision and the lock live here.
+    dir: Option<PathBuf>,
 }
 
 fn error(id: &Value, code: i64, message: &str) -> Value {
@@ -310,6 +314,18 @@ fn send(out: &Out, value: &Value) {
 impl Bridge {
     /// Starts the child, reads its tools and the pool. A child with the announcement of a bridge gives `PassThrough`.
     pub fn start(ctx: &Ctx, opts: Options) -> Result<Started, String> {
+        let dir = match &opts.shared {
+            Some(name) => {
+                let dir = shared_dir(ctx, name)?;
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+                restrict_dir(&dir);
+                if connect_endpoint(&dir).is_ok() {
+                    return Err(format!("NOT started. A bridge named {} is already serving {}.", name, dir.display()));
+                }
+                Some(dir)
+            }
+            None => None,
+        };
         let changed = Arc::new(AtomicBool::new(false));
         let mut first = Child::spawn(&opts, &changed)?;
         if manifest_of(&first.hello).map(|m| is_bridge_grade(&m)).unwrap_or(false) {
@@ -326,11 +342,14 @@ impl Bridge {
             None => format!("stdio-{}", &crate::brief::sha256_hex(format!("{} {}", opts.command, opts.args.join("\u{1f}")).as_bytes())[..16]),
         };
         let jobs_dir = opts.jobs.clone().unwrap_or_else(|| ctx.root.join("mitos").join("jobs"));
+        // The revision survives a restart, so a client that holds an old one is still refused.
+        let revision = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("state.json")).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["revision"].as_u64()).unwrap_or(0);
         let bridge = Arc::new(Bridge {
             ctx: ctx.clone(), opts, specs: RwLock::new(specs), instructions, slots, changed,
             writes: Mutex::new(None), waiting: AtomicUsize::new(0), writing: AtomicUsize::new(0), reading: AtomicUsize::new(0),
-            revision: AtomicU64::new(0), clients: AtomicUsize::new(0), stop: AtomicBool::new(false),
-            identity, jobs_dir, job_seq: AtomicU64::new(0), active_jobs: AtomicUsize::new(0),
+            revision: AtomicU64::new(revision), clients: AtomicUsize::new(0), stop: AtomicBool::new(false),
+            identity, jobs_dir, job_seq: AtomicU64::new(0), active_jobs: AtomicUsize::new(0), dir,
         });
         let (tx, rx) = channel();
         *bridge.writes.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -455,7 +474,19 @@ impl Bridge {
 
     /// One finished write raises the revision.
     fn bump(&self) -> u64 {
-        self.revision.fetch_add(1, Ordering::SeqCst) + 1
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(dir) = &self.dir {
+            let _ = crate::fslock::write_atomic(&dir.join("state.json"), json!({"revision": revision}).to_string().as_bytes());
+        }
+        revision
+    }
+
+    /// The answer to `mitos/status`: what `penelope mitos status NAME` prints.
+    fn status_json(&self) -> Value {
+        json!({"name": self.opts.shared, "pid": std::process::id(), "queue": self.waiting.load(Ordering::SeqCst),
+               "writing": self.writing.load(Ordering::SeqCst), "reading": self.reading.load(Ordering::SeqCst),
+               "revision": self.revision(), "clients": self.clients.load(Ordering::SeqCst), "pool": self.slots.len(),
+               "jobs": self.active_jobs.load(Ordering::SeqCst)})
     }
 
     /// Queues one call and returns where its result arrives. A read-only call starts at once on a free child; any
@@ -589,6 +620,7 @@ impl Bridge {
                 hello
             }
             "ping" => json!({}),
+            "mitos/status" => self.status_json(),
             "tools/list" => {
                 self.refresh_specs();
                 mitos::tools_list(&self.specs(), session.mitos)
@@ -1035,6 +1067,317 @@ impl Bridge {
     }
 }
 
+// ---------- shared mode: the socket ----------
+
+/// How shared mode listens. A Unix socket needs a system that has them. Windows gets a TCP port on 127.0.0.1 with
+/// a token in a file of the endpoint folder: a named pipe needs Windows system calls that the standard library does
+/// not offer, and this crate keeps its list of dependencies. The TCP path also runs on Linux and macOS for the tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transport {
+    #[cfg(unix)]
+    Unix,
+    Tcp,
+}
+
+impl Transport {
+    pub fn platform() -> Transport {
+        #[cfg(unix)]
+        {
+            Transport::Unix
+        }
+        #[cfg(not(unix))]
+        {
+            Transport::Tcp
+        }
+    }
+}
+
+pub enum Stream {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(std::net::TcpStream),
+}
+
+impl Stream {
+    pub fn try_clone(&self) -> std::io::Result<Stream> {
+        Ok(match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => Stream::Unix(s.try_clone()?),
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
+        })
+    }
+
+    /// Tells the other side that nothing more comes.
+    pub fn shutdown_write(&self) {
+        let _ = match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.shutdown(std::net::Shutdown::Write),
+            Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Write),
+        };
+    }
+
+    pub fn set_read_timeout(&self, wait: Option<Duration>) {
+        let _ = match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_read_timeout(wait),
+            Stream::Tcp(s) => s.set_read_timeout(wait),
+        };
+    }
+
+    fn set_nonblocking(&self, on: bool) {
+        let _ = match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_nonblocking(on),
+            Stream::Tcp(s) => s.set_nonblocking(on),
+        };
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.read(buf),
+            Stream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.write(buf),
+            Stream::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.flush(),
+            Stream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+enum Listener {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener),
+    Tcp(std::net::TcpListener),
+}
+
+impl Listener {
+    fn accept(&self) -> std::io::Result<Stream> {
+        match self {
+            #[cfg(unix)]
+            Listener::Unix(l) => l.accept().map(|(s, _)| Stream::Unix(s)),
+            Listener::Tcp(l) => l.accept().map(|(s, _)| Stream::Tcp(s)),
+        }
+    }
+}
+
+/// A name is letters, digits, `-` and `_`, at most 40, and not `jobs`, the default folder of the job documents.
+fn check_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty() && name.len() <= 40 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && name != "jobs";
+    if ok { Ok(()) } else { Err(format!("NOT started. The name {:?} is not a valid bridge name: use letters, digits, - and _ (at most 40), not \"jobs\".", name)) }
+}
+
+/// `.penelope/mitos/NAME`.
+pub fn shared_dir(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
+    check_name(name)?;
+    Ok(ctx.root.join("mitos").join(name))
+}
+
+/// Only the owner may enter the endpoint folder.
+fn restrict_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    (0..4).map(|_| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(now_ms());
+        format!("{:016x}", h.finish())
+    }).collect()
+}
+
+/// The longest socket path most systems accept is near 104 bytes. A longer one goes to the temporary folder, and
+/// `info.json` names where it is.
+#[cfg(unix)]
+fn socket_path(dir: &Path) -> PathBuf {
+    let near = dir.join("sock");
+    if near.as_os_str().len() <= 90 {
+        return near;
+    }
+    let tag = &crate::brief::sha256_hex(dir.display().to_string().as_bytes())[..16];
+    let name = format!("penelope-mitos-{}.sock", tag);
+    let far = std::env::temp_dir().join(&name);
+    if far.as_os_str().len() <= 90 { far } else { PathBuf::from("/tmp").join(name) }
+}
+
+/// Binds the endpoint and returns the listener, what `info.json` holds and the token of a TCP endpoint.
+fn bind(dir: &Path, transport: Transport) -> Result<(Listener, Value, Option<String>), String> {
+    match transport {
+        #[cfg(unix)]
+        Transport::Unix => {
+            let path = socket_path(dir);
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|e| format!("cannot listen on {}: {}", path.display(), e))?;
+            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok((Listener::Unix(listener), json!({"transport": "unix", "path": path.display().to_string()}), None))
+        }
+        Transport::Tcp => {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("cannot listen on 127.0.0.1: {}", e))?;
+            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let token = random_token();
+            crate::fslock::write_atomic(&dir.join("token"), token.as_bytes()).map_err(|e| format!("cannot write the token file: {}", e))?;
+            Ok((Listener::Tcp(listener), json!({"transport": "tcp", "port": port}), Some(token)))
+        }
+    }
+}
+
+/// Connects to the endpoint a shared bridge wrote to `dir/info.json`. A TCP endpoint wants its token as the first line.
+pub fn connect_endpoint(dir: &Path) -> Result<Stream, String> {
+    let text = std::fs::read_to_string(dir.join("info.json")).map_err(|_| format!("no bridge is serving {}", dir.display()))?;
+    let info: Value = serde_json::from_str(&text).map_err(|_| format!("{} is damaged", dir.join("info.json").display()))?;
+    match info["transport"].as_str() {
+        #[cfg(unix)]
+        Some("unix") => {
+            let path = info["path"].as_str().ok_or("info.json has no path")?;
+            std::os::unix::net::UnixStream::connect(path).map(Stream::Unix).map_err(|e| format!("cannot connect to {}: {}", path, e))
+        }
+        Some("tcp") => {
+            let port = info["port"].as_u64().ok_or("info.json has no port")? as u16;
+            let token = std::fs::read_to_string(dir.join("token")).map_err(|_| "the token file is missing".to_string())?;
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("cannot connect to port {}: {}", port, e))?;
+            stream.write_all(format!("{}\n", json!({"token": token.trim()})).as_bytes()).map_err(|e| e.to_string())?;
+            Ok(Stream::Tcp(stream))
+        }
+        other => Err(format!("info.json names a transport this system cannot use: {:?}", other)),
+    }
+}
+
+impl Bridge {
+    /// Serves every client that connects to the endpoint until `shutdown`. One bridge per name: a second one finds
+    /// the first one alive and stops. The lock makes the check and the bind one step.
+    pub fn run_shared(self: &Arc<Self>) -> Result<(), String> {
+        let Some(dir) = self.dir.clone() else { return Err("run_shared needs --shared NAME".to_string()) };
+        let (listener, info, token) = {
+            let _lock = crate::fslock::Lock::take(&dir, "start.lock")?;
+            if connect_endpoint(&dir).is_ok() {
+                return Err(format!("NOT started. A bridge is already serving {}.", dir.display()));
+            }
+            let (listener, mut info, token) = bind(&dir, self.opts.transport)?;
+            info["pid"] = json!(std::process::id());
+            info["name"] = json!(self.opts.shared);
+            info["started"] = json!(now_ms());
+            crate::fslock::write_atomic(&dir.join("info.json"), serde_json::to_string_pretty(&info).unwrap_or_default().as_bytes())
+                .map_err(|e| format!("cannot write info.json: {}", e))?;
+            (listener, info, token)
+        };
+        while !self.stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok(stream) => {
+                    // A socket accepted from a non-blocking listener can inherit the flag on some systems.
+                    stream.set_nonblocking(false);
+                    self.accept_one(stream, token.clone());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        let _ = std::fs::remove_file(dir.join("info.json"));
+        if let Some(path) = info["path"].as_str() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_file(dir.join("token"));
+        Ok(())
+    }
+
+    fn accept_one(self: &Arc<Self>, stream: Stream, token: Option<String>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let Ok(writer) = stream.try_clone() else { return };
+            let mut reader = std::io::BufReader::new(stream);
+            if let Some(token) = token {
+                reader.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
+                let sent = serde_json::from_str::<Value>(line.trim()).ok().and_then(|v| v["token"].as_str().map(str::to_string));
+                if sent.as_deref() != Some(token.as_str()) {
+                    return;
+                }
+                reader.get_ref().set_read_timeout(None);
+            }
+            me.serve(reader, writer);
+        });
+    }
+}
+
+/// `penelope mitos status NAME`: asks the running bridge and prints what it says.
+pub fn status(ctx: &Ctx, name: &str) -> Result<String, String> {
+    let dir = shared_dir(ctx, name)?;
+    let mut stream = connect_endpoint(&dir).map_err(|e| format!("{}. Start it with: penelope mitos bridge --shared {} -- COMMAND", e, name))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)));
+    stream.write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "mitos/status", "params": {}})).as_bytes()).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(&mut stream).read_line(&mut line).map_err(|e| format!("the bridge did not answer: {}", e))?;
+    let answer: Value = serde_json::from_str(line.trim()).map_err(|_| "the bridge sent an answer that is not JSON".to_string())?;
+    let s = &answer["result"];
+    Ok(format!("mitos bridge {} (pid {})\nqueue: {}\nwriting: {}\nreading: {}\nrevision: {}\nclients: {}\npool: {}\njobs running: {}\n",
+               name, s["pid"], s["queue"], s["writing"], s["reading"], s["revision"], s["clients"], s["pool"], s["jobs"]))
+}
+
+/// `penelope mitos connect NAME`: copies stdin and stdout to the endpoint, so a client that starts its servers as
+/// commands can use a shared bridge.
+pub fn connect_stdio(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let dir = shared_dir(ctx, name)?;
+    let stream = connect_endpoint(&dir)?;
+    let mut to_bridge = stream.try_clone().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let mut line: Vec<u8> = Vec::new();
+        let mut input = std::io::BufReader::new(std::io::stdin());
+        loop {
+            line.clear();
+            match input.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if to_bridge.write_all(&line).and_then(|_| to_bridge.flush()).is_err() {
+                break;
+            }
+        }
+        to_bridge.shutdown_write();
+    });
+    let mut from_bridge = std::io::BufReader::new(stream);
+    let mut out = std::io::stdout();
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        match from_bridge.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        if out.write_all(&line).and_then(|_| out.flush()).is_err() {
+            return Ok(());
+        }
+    }
+}
+
 // ---------- pass-through ----------
 
 /// Copies the lines between a client and a fresh copy of the child, unchanged. Returns when the child's output ends.
@@ -1081,8 +1424,6 @@ pub fn run_passthrough<R: BufRead + Send + 'static, W: Write + Send + 'static>(o
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Read;
-    use std::path::Path;
 
     /// The fake children are Python scripts, as in the tests of `mcpclient.rs`. Windows installs python as `python`.
     pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
@@ -1107,6 +1448,7 @@ def tools():
         {"name": "big", "description": "A long result.", "inputSchema": {"type": "object", "properties": {"lines": {"type": "integer"}}}, "annotations": ro()},
         {"name": "append", "description": "Append one line to the shared file, slowly.", "inputSchema": {"type": "object", "properties": {"line": {"type": "string"}}, "required": ["line"]}},
         {"name": "fail", "description": "Always fails.", "inputSchema": {"type": "object"}},
+        {"name": "slow_write", "description": "Sleep, then report when. A write.", "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer"}}}},
         {"name": "see", "description": "Report the context it got.", "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}, "images": {"type": "array"}, "attachments": {"type": "array"}}}},
         {"name": "see_path", "description": "Report the image path it got.", "inputSchema": {"type": "object", "properties": {"image_path": {"type": "string"}, "note": {"type": "string"}}}},
         {"name": "retitle", "description": "Change the description of echo and announce it.", "inputSchema": {"type": "object"}},
@@ -1141,6 +1483,10 @@ for line in sys.stdin:
         if name == "echo":
             r = text("echo:" + a.get("text", ""))
         elif name == "slow_read":
+            start = time.time()
+            time.sleep(a.get("ms", 100) / 1000.0)
+            r = text(json.dumps({"pid": os.getpid(), "start": start, "end": time.time()}))
+        elif name == "slow_write":
             start = time.time()
             time.sleep(a.get("ms", 100) / 1000.0)
             r = text(json.dumps({"pid": os.getpid(), "start": start, "end": time.time()}))
@@ -1740,5 +2086,329 @@ for line in sys.stdin:
         let taken = start(&ctx, job_options(&dir));
         assert_eq!(states(&wait_state(&taken, "jheld", "done")), ["done"]);
         taken.shutdown();
+    }
+
+    // ---------- shared mode ----------
+
+    impl Client {
+        /// A client on a socket of a shared bridge.
+        pub fn on_stream(stream: Stream) -> Client {
+            let (to, from_client) = channel::<Vec<u8>>();
+            let (to_client, from) = channel::<Vec<u8>>();
+            let mut write_half = stream.try_clone().unwrap();
+            std::thread::spawn(move || {
+                for chunk in from_client {
+                    if write_half.write_all(&chunk).and_then(|_| write_half.flush()).is_err() {
+                        break;
+                    }
+                }
+                write_half.shutdown_write();
+            });
+            let mut read_half = stream;
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match read_half.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if to_client.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Client { to: Some(to), from, pending: Vec::new(), next: 0, notes: Vec::new(), thread: None }
+        }
+    }
+
+    fn shared_options(dir: &Path, name: &str, pool: usize) -> Options {
+        let mut opts = job_options(dir);
+        opts.shared = Some(name.to_string());
+        opts.pool = pool;
+        opts
+    }
+
+    /// Starts a bridge and serves its socket on a thread. Returns when a client can connect.
+    fn serve_shared(ctx: &Ctx, opts: Options) -> (Arc<Bridge>, JoinHandle<Result<(), String>>, PathBuf) {
+        let dir = shared_dir(ctx, opts.shared.as_deref().unwrap()).unwrap();
+        let bridge = start(ctx, opts);
+        let runner = bridge.clone();
+        let handle = std::thread::spawn(move || runner.run_shared());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while connect_endpoint(&dir).is_err() {
+            assert!(Instant::now() < deadline, "the endpoint never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (bridge, handle, dir)
+    }
+
+    fn socket_client(dir: &Path) -> Client {
+        let mut c = Client::on_stream(connect_endpoint(dir).unwrap());
+        c.init(true, false);
+        c
+    }
+
+    fn lines_of(c: &mut Client) -> Vec<String> {
+        Client::text(&c.call("read_all", json!({}))).lines().map(str::to_string).collect()
+    }
+
+    fn run_three_writers(dir: &Path) {
+        let mut threads = Vec::new();
+        for k in 0..3 {
+            let dir = dir.to_path_buf();
+            threads.push(std::thread::spawn(move || {
+                let mut c = socket_client(&dir);
+                // All ten requests go out before the first answer is read, so arrival order is what counts.
+                let ids: Vec<u64> = (0..10).map(|i| {
+                    c.next += 1;
+                    let id = c.next;
+                    c.send_line(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "append", "arguments": {"line": format!("c{}-{}", k, i)}}}).to_string());
+                    id
+                }).collect();
+                let mut revisions = Vec::new();
+                let mut answers = Vec::new();
+                for id in ids {
+                    let a = c.wait_for(id);
+                    revisions.push(a["result"]["_meta"][EXTENSION_ID]["revision"].as_u64().unwrap());
+                    answers.push(a["result"]["content"][0]["text"].as_str().unwrap().to_string());
+                }
+                c.close();
+                (revisions, answers)
+            }));
+        }
+        let results: Vec<(Vec<u64>, Vec<String>)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let mut all_revisions: Vec<u64> = results.iter().flat_map(|r| r.0.clone()).collect();
+        for (revisions, _) in &results {
+            assert!(revisions.windows(2).all(|w| w[0] < w[1]), "a client's writes are answered in its own order: {:?}", revisions);
+        }
+        all_revisions.sort();
+        assert_eq!(all_revisions, (1..=30).collect::<Vec<u64>>(), "every write got its own revision");
+        let mut positions: Vec<String> = results.iter().flat_map(|r| r.1.clone()).collect();
+        positions.sort_by_key(|p| p.trim_start_matches("ok:").parse::<u32>().unwrap());
+        assert_eq!(positions, (1..=30).map(|n| format!("ok:{}", n)).collect::<Vec<_>>(), "each write saw the one before it");
+    }
+
+    fn check_three_writers(transport: Transport, tag: &str) {
+        let dir = temp(tag);
+        let ctx = ctx_in(&dir);
+        let mut opts = shared_options(&dir, "files", 1);
+        opts.transport = transport;
+        let (bridge, runner, endpoint) = serve_shared(&ctx, opts);
+        run_three_writers(&endpoint);
+        let mut c = socket_client(&endpoint);
+        let lines = lines_of(&mut c);
+        assert_eq!(lines.len(), 30, "no write was lost: {:?}", lines);
+        for k in 0..3 {
+            let own: Vec<&String> = lines.iter().filter(|l| l.starts_with(&format!("c{}-", k))).collect();
+            assert_eq!(own.len(), 10);
+            assert!(own.windows(2).all(|w| w[0] < w[1]) || own.iter().map(|l| l.rsplit('-').next().unwrap().parse::<u32>().unwrap()).collect::<Vec<_>>().windows(2).all(|w| w[0] < w[1]), "{:?}", own);
+        }
+        assert_eq!(bridge.revision(), 30);
+        // The status the person sees.
+        let status = status(&ctx, "files").unwrap();
+        assert!(status.contains("revision: 30") && status.contains("queue: 0") && status.contains("clients: 1"), "{}", status);
+        c.close();
+        bridge.shutdown();
+        runner.join().unwrap().unwrap();
+        assert!(!endpoint.join("info.json").exists(), "the endpoint is removed on exit");
+        // A restart keeps the revision.
+        let mut again = shared_options(&dir, "files", 1);
+        again.transport = transport;
+        let (second, runner, _) = serve_shared(&ctx, again);
+        assert_eq!(second.revision(), 30);
+        second.shutdown();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn three_clients_writing_at_once_lose_no_write_and_are_ordered() {
+        check_three_writers(Transport::platform(), "writers");
+    }
+
+    /// The Windows transport, run on every system: a local TCP port and a token file.
+    #[test]
+    fn three_clients_over_tcp_with_a_token_lose_no_write() {
+        check_three_writers(Transport::Tcp, "tcp");
+    }
+
+    #[test]
+    fn a_tcp_endpoint_refuses_a_client_without_the_token() {
+        let dir = temp("token");
+        let ctx = ctx_in(&dir);
+        let mut opts = shared_options(&dir, "tok", 1);
+        opts.transport = Transport::Tcp;
+        let (bridge, runner, endpoint) = serve_shared(&ctx, opts);
+        let info: Value = serde_json::from_str(&fs::read_to_string(endpoint.join("info.json")).unwrap()).unwrap();
+        assert_eq!(info["transport"], json!("tcp"));
+        let port = info["port"].as_u64().unwrap() as u16;
+        let mut bare = Client::on_stream(Stream::Tcp(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()));
+        bare.send_line(&json!({"jsonrpc": "2.0", "id": 1, "method": "mitos/status", "params": {}}).to_string());
+        // The bridge closes the connection without an answer.
+        assert!(bare.from.recv_timeout(Duration::from_secs(5)).is_err());
+        let mut wrong = Client::on_stream(Stream::Tcp(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()));
+        wrong.send_line(&json!({"token": "not-the-token"}).to_string());
+        wrong.send_line(&json!({"jsonrpc": "2.0", "id": 1, "method": "mitos/status", "params": {}}).to_string());
+        assert!(wrong.from.recv_timeout(Duration::from_secs(5)).is_err());
+        let mut good = socket_client(&endpoint);
+        assert_eq!(good.call("echo", json!({"text": "in"}))["content"][0]["text"], json!("echo:in"));
+        good.close();
+        bridge.shutdown();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_write_with_an_old_ifrevision_is_refused_and_names_the_current_revision() {
+        let dir = temp("revision");
+        let bridge = start(&ctx_in(&dir), job_options(&dir));
+        let mut a = Client::connect(&bridge);
+        let mut b = Client::connect(&bridge);
+        a.init(true, false);
+        b.init(true, false);
+        let seen = a.call("read_all", json!({}));
+        assert_eq!(seen["_meta"][EXTENSION_ID]["revision"], json!(0), "a read reports the revision it saw");
+        // Both parts read revision 0. A writes first.
+        let first = a.result("tools/call", json!({"name": "append", "arguments": {"line": "from a"}, "ifRevision": 0}));
+        assert_eq!(first["isError"], json!(false));
+        assert_eq!(first["_meta"][EXTENSION_ID]["revision"], json!(1));
+        let refused = b.result("tools/call", json!({"name": "append", "arguments": {"line": "from b"}, "ifRevision": 0}));
+        assert_eq!(refused["isError"], json!(true));
+        let text = Client::text(&refused);
+        assert!(text.starts_with("NOT"), "{}", text);
+        assert!(text.contains("current revision 1"), "{}", text);
+        assert_eq!(refused["_meta"][EXTENSION_ID]["revision"], json!(1));
+        assert_eq!(lines_of(&mut a), ["from a"], "the refused write changed nothing");
+        assert_eq!(bridge.revision(), 1, "a refusal does not raise the revision");
+        // With the current revision, in either place, the write goes through. A plain write needs no revision.
+        let retry = b.result("tools/call", json!({"name": "append", "arguments": {"line": "from b"}, "_meta": {EXTENSION_ID: {"ifRevision": 1}}}));
+        assert_eq!(retry["isError"], json!(false));
+        assert_eq!(a.call("append", json!({"line": "plain"}))["_meta"][EXTENSION_ID]["revision"], json!(3));
+        assert_eq!(lines_of(&mut b), ["from a", "from b", "plain"]);
+        assert_eq!(b.ask("tools/call", json!({"name": "append", "arguments": {"line": "x"}, "ifRevision": "old"}))["error"]["code"], json!(-32602));
+        // A read ignores ifRevision.
+        assert_eq!(b.result("tools/call", json!({"name": "read_all", "arguments": {}, "ifRevision": 0}))["isError"], json!(false));
+        a.close();
+        b.close();
+        bridge.shutdown();
+    }
+
+    fn interval(result: &Value) -> (f64, f64, u64) {
+        let v: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        (v["start"].as_f64().unwrap(), v["end"].as_f64().unwrap(), v["pid"].as_u64().unwrap())
+    }
+
+    fn run_slow_reads(dir: &Path, count: usize) -> Vec<(f64, f64, u64)> {
+        let threads: Vec<_> = (0..count).map(|_| {
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                let mut c = socket_client(&dir);
+                let r = c.call("slow_read", json!({"ms": 600}));
+                c.close();
+                interval(&r)
+            })
+        }).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    }
+
+    #[test]
+    fn read_only_calls_run_in_parallel_on_a_pool_and_one_by_one_without_one() {
+        let dir = temp("pool");
+        let ctx = ctx_in(&dir);
+        let (bridge, runner, endpoint) = serve_shared(&ctx, shared_options(&dir, "pooled", 3));
+        let runs = run_slow_reads(&endpoint, 3);
+        let latest_start = runs.iter().map(|r| r.0).fold(f64::MIN, f64::max);
+        let earliest_end = runs.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+        assert!(latest_start < earliest_end, "the three reads overlapped: {:?}", runs);
+        let mut pids: Vec<u64> = runs.iter().map(|r| r.2).collect();
+        pids.sort();
+        pids.dedup();
+        assert_eq!(pids.len(), 3, "three children served them: {:?}", runs);
+        bridge.shutdown();
+        runner.join().unwrap().unwrap();
+
+        let (single, runner, endpoint) = serve_shared(&ctx, shared_options(&dir, "single", 1));
+        let mut runs = run_slow_reads(&endpoint, 2);
+        runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert!(runs[1].0 >= runs[0].1 - 0.001, "with one child the reads run one after the other: {:?}", runs);
+        single.shutdown();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_the_write_queue() {
+        let dir = temp("readwrite");
+        let ctx = ctx_in(&dir);
+        let (bridge, runner, endpoint) = serve_shared(&ctx, shared_options(&dir, "rw", 2));
+        let mut writer = socket_client(&endpoint);
+        let ids: Vec<u64> = (0..3).map(|_| {
+            writer.next += 1;
+            let id = writer.next;
+            writer.send_line(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "slow_write", "arguments": {"ms": 700}}}).to_string());
+            id
+        }).collect();
+        // The queue shows two waiting while the first runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut queued = false;
+        while Instant::now() < deadline {
+            let text = status(&ctx, "rw").unwrap();
+            if text.contains("queue: 2") && text.contains("writing: 1") {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(queued, "the status never showed the queue");
+        let mut reader = socket_client(&endpoint);
+        let started = Instant::now();
+        assert_eq!(reader.call("echo", json!({"text": "now"}))["content"][0]["text"], json!("echo:now"));
+        assert!(started.elapsed() < Duration::from_millis(1400), "the read waited behind the writes: {:?}", started.elapsed());
+        let ends: Vec<f64> = ids.iter().map(|id| interval(&writer.wait_for(*id)["result"]).1).collect();
+        assert!(ends.windows(2).all(|w| w[0] <= w[1]), "the writes ran in arrival order: {:?}", ends);
+        writer.close();
+        reader.close();
+        bridge.shutdown();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_second_bridge_with_the_same_name_is_refused_and_a_dead_endpoint_is_replaced() {
+        let dir = temp("twice");
+        let ctx = ctx_in(&dir);
+        let (first, runner, endpoint) = serve_shared(&ctx, shared_options(&dir, "one", 1));
+        let err = Bridge::start(&ctx, shared_options(&dir, "one", 1)).err().unwrap();
+        assert!(err.starts_with("NOT started"), "{}", err);
+        assert!(Bridge::start(&ctx, shared_options(&dir, "bad/name", 1)).err().unwrap().starts_with("NOT started"));
+        assert!(Bridge::start(&ctx, shared_options(&dir, "jobs", 1)).err().unwrap().starts_with("NOT started"));
+        first.shutdown();
+        runner.join().unwrap().unwrap();
+        // A bridge that was killed leaves its info file behind. Nobody answers there, so the next one takes over.
+        let stale = if cfg!(unix) { json!({"transport": "unix", "path": endpoint.join("gone.sock").display().to_string()}) } else { json!({"transport": "tcp", "port": 1}) };
+        fs::write(endpoint.join("info.json"), stale.to_string()).unwrap();
+        fs::write(endpoint.join("token"), "x").unwrap();
+        let (next, runner, endpoint) = serve_shared(&ctx, shared_options(&dir, "one", 1));
+        let mut c = socket_client(&endpoint);
+        assert_eq!(c.call("echo", json!({"text": "alive"}))["content"][0]["text"], json!("echo:alive"));
+        c.close();
+        next.shutdown();
+        runner.join().unwrap().unwrap();
+        assert!(status(&ctx, "one").unwrap_err().contains("no bridge is serving"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_over_the_system_limit_goes_to_the_temporary_folder() {
+        let base = temp("long");
+        let deep = base.join("a-folder-with-a-rather-long-name-to-push-the-path").join("and-another-one-that-makes-it-longer-still");
+        fs::create_dir_all(&deep).unwrap();
+        let ctx = ctx_in(&deep);
+        let (bridge, runner, endpoint) = serve_shared(&ctx, shared_options(&deep, "longname", 1));
+        let info: Value = serde_json::from_str(&fs::read_to_string(endpoint.join("info.json")).unwrap()).unwrap();
+        assert!(info["path"].as_str().unwrap().len() <= 104, "{}", info);
+        assert!(!info["path"].as_str().unwrap().starts_with(&endpoint.display().to_string()), "{}", info);
+        let mut c = socket_client(&endpoint);
+        assert_eq!(c.call("echo", json!({"text": "far"}))["content"][0]["text"], json!("echo:far"));
+        c.close();
+        bridge.shutdown();
+        runner.join().unwrap().unwrap();
     }
 }
