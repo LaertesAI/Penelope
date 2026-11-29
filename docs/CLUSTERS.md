@@ -122,7 +122,10 @@ What happens:
 
 - The parts the feedback names run again on `escalate_model`, each with the validator's feedback in its task. A
   feedback that names no worker part escalates every worker part. A part that errored runs again with its error text.
-  Parts that already hold a good result keep it and do not run again.
+  Parts that already hold a good result keep it and do not run again, except a part that needs a rerun part (directly
+  or through others): it holds a result built on the old one and runs again on its own model. The feedback is the
+  validator's whole answer (2,000 characters at most), wrapped in a block marked as data, not instructions. With a
+  worktree the task says the first attempt's edits are already in the files, so an append is not applied twice.
 - A part that already runs on the escalation model is not run a second time on it; if no part qualifies, nothing is
   escalated and the first result stands.
 - The part runs without a quorum, and the validator answers once more on its own model.
@@ -135,8 +138,9 @@ What happens:
 Where it shows: the cluster JSON holds `escalation: {"escalated": true, "parts": [...], "model": "..."}`;
 `penelope cluster status ID` prints `Escalated: yes · parts ... · model ...`; the closing report line carries
 `F:end escalated N`, and the run summary ends with `escalated PARTS to MODEL`. `reports.jsonl` gets an `ESCALATE` line.
-`scores.json` counts the first FAIL against the small model and the second verdict against the escalated model, so
-`penelope cluster advise` sees both.
+`scores.json` counts each round once, for the parts that ran in it: the first FAIL (or a worker error) against the small
+model and the second verdict against the escalated model, so `penelope cluster advise` sees both. `penelope eval` adds
+an `escalated` column and `escalated N of M tasks` to its output and to `docs/RUNS.md`.
 
 Cost model: a task that passes costs the small price. A task that fails costs the small price plus one attempt of the
 large model on the failing parts and one more validator call. With a small-model pass rate `p`, the cost per task is

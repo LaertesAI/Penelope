@@ -101,6 +101,8 @@ pub struct TaskResult {
     pub check_output: String,
     pub answer: String,
     pub error: String,
+    /// True when a cluster of this task ran its failing parts again on the escalation model (cascade setup).
+    pub escalated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +122,14 @@ impl SetupResult {
     }
     pub fn eur(&self) -> f64 {
         self.tasks.iter().map(|t| t.eur).sum()
+    }
+    /// The tasks whose cluster escalated.
+    pub fn escalated(&self) -> usize {
+        self.tasks.iter().filter(|t| t.escalated).count()
+    }
+    /// `N of M` for the cascade setup, `-` for a setup that cannot escalate.
+    pub fn escalated_text(&self) -> String {
+        if self.setup == "cluster-cascade" { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
     }
     pub fn wall_ms(&self) -> u128 {
         self.tasks.iter().map(|t| t.wall_ms).sum()
@@ -557,6 +567,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
     for task in tasks {
         let start = Instant::now();
         let (usage_before, eur_before) = (usage_totals(&run_ctx), crate::cost::total_eur(&run_ctx));
+        let clusters_before: std::collections::HashSet<String> = crate::clusters::list(&run_ctx).into_iter().map(|c| c.id).collect();
         let workspace = match prepare_workspace(&run_ctx, &run_id, task) {
             Ok(w) => w,
             Err(e) => {
@@ -586,6 +597,8 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             check_output: check.output,
             answer: String::new(),
             error: String::new(),
+            // The cluster file says whether the cascade ran. Only clusters this task created count.
+            escalated: crate::clusters::list(&run_ctx).iter().any(|c| c.escalated && !clusters_before.contains(&c.id)),
         };
         match answer {
             Ok(text) => result.answer = text.chars().take(4000).collect(),
@@ -600,7 +613,8 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             "wall_ms": result.wall_ms as u64,
             "check_output": result.check_output,
             "answer": result.answer,
-            "error": result.error
+            "error": result.error,
+            "escalated": result.escalated
         }));
         out.tasks.push(result);
     }
@@ -639,18 +653,19 @@ pub fn load_run(ctx: &Ctx, id: &str) -> Result<Value, String> {
 }
 
 fn table(results: &[SetupResult]) -> String {
-    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall");
+    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8} {:>10}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall", "escalated");
     for r in results {
         let (tin, tout) = r.tokens();
-        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s\n",
-                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0));
+        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10}\n",
+                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text()));
     }
     out.push('\n');
     for r in results {
         for t in &r.tasks {
             let state = if t.passed { "pass" } else { "FAIL" };
-            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s\n",
-                                  r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0));
+            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s · escalated {}\n",
+                                  r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0,
+                                  if t.escalated { "yes" } else { "no" }));
             if !t.error.is_empty() {
                 out.push_str(&format!("    error: {}\n", t.error.chars().take(240).collect::<String>()));
             }
@@ -680,11 +695,15 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
     text.push_str(&format!("`penelope eval {} --setup {}`\n\n", tasks_path, if setups == ALL_SETUPS { "all".to_string() } else { setups.join(",") }));
     text.push_str(&format!("Tasks: `{}`. Models: {}.\n\n", tasks_path,
                            results.iter().map(|r| format!("{} = {}", r.setup, r.model)).collect::<Vec<_>>().join(", ")));
-    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | run id |\n|---|---|---|---|---|---|---|---|\n");
+    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | run id |\n|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let (tin, tout) = r.tokens();
-        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | `{}` |\n",
-                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.run_id));
+        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | `{}` |\n",
+                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(), r.run_id));
+    }
+    for r in results.iter().filter(|r| r.setup == "cluster-cascade") {
+        text.push_str(&format!("\nCascade: escalated {} of {} tasks ({}); the other tasks stayed at the small-model price.\n",
+                               r.escalated(), r.tasks.len(), r.setup));
     }
     text.push_str("\nPassed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`\n");
     text.push_str("during the task; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
@@ -1114,6 +1133,40 @@ mod tests {
         assert!(plain.get("escalate_model").is_none());
         let models: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body["model"].as_str().unwrap_or("").to_string()).collect();
         assert_eq!(models, vec!["weak-model", "weak-model", "main-model", "weak-model", "weak-model"], "{:?}", models);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_eval_reports_escalation_per_task_in_the_table_and_in_runs_md() {
+        let (mut ctx, d) = ctx("cascade-report");
+        let repo = repo(&d);
+        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let (address, _seen) = crate::llm::fake::serve(vec![
+            reply("a first try", 30, 3),
+            reply("FAIL: coder named no file", 10, 1),
+            reply("a second try with the file", 30, 3),
+            tool_call("read", json!({"path": "README.md"}), 10, 1),
+            reply("PASS: README.md was read", 10, 1),
+        ]);
+        endpoint(&mut ctx, &address, "main");
+        endpoint(&mut ctx, &address, "weak");
+        ctx.cfg["main"]["model"] = json!("main-model");
+        ctx.cfg["weak"]["model"] = json!("weak-model");
+        let parsed = parse_tasks(&file).unwrap();
+        let result = run_setup(&ctx, file.to_str().unwrap(), "cluster-cascade", &parsed).unwrap();
+        assert!(result.tasks[0].escalated, "the cluster file says it escalated");
+        assert_eq!((result.escalated(), result.escalated_text()), (1, "1 of 1".to_string()));
+        let text = table(std::slice::from_ref(&result));
+        assert!(text.lines().next().unwrap().contains("escalated"), "{}", text);
+        assert!(text.contains("1 of 1") && text.contains("· escalated yes"), "{}", text);
+        let runs = d.join("RUNS.md");
+        append_runs_doc(&runs, file.to_str().unwrap(), std::slice::from_ref(&result)).unwrap();
+        let doc = fs::read_to_string(&runs).unwrap();
+        assert!(doc.contains("| escalated |") && doc.contains("escalated 1 of 1 tasks"), "{}", doc);
+        let run: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("eval/runs").join(format!("{}.json", result.run_id))).unwrap()).unwrap();
+        assert_eq!(run["results"][0]["escalated"], true);
+        let plain = SetupResult { setup: "cluster".into(), tasks: vec![TaskResult::default()], ..Default::default() };
+        assert_eq!(plain.escalated_text(), "-");
         let _ = fs::remove_dir_all(&d);
     }
 
