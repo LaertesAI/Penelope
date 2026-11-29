@@ -278,6 +278,11 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    // Fabrik-H8.2: optional warm-up. The first `memory_find` otherwise builds the graph in the request path.
+    if std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
+        let _ = crate::graph::cached(ctx);
+        crate::timing::mark("graph prefetch done", "");
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     // True after a client announced Mitos in `initialize`; then `tools/list` answers with the index.
