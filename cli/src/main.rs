@@ -142,6 +142,8 @@ penelope plugin command NAME [ARGS]
                               print the expanded prompt of one plugin command
 penelope stats                how much tool output the weaker model kept away from the main model
 penelope cost                 tokens and euro per role and model
+penelope hooks                list the hooks of config.json
+penelope diff                 what changed since the last commit
 penelope price MODEL IN OUT   set a price in dollars per million tokens
 penelope tools                every tool with its arguments and the roles that may call it
 penelope screen tools         the tools ScreenCodec really offers
@@ -586,6 +588,8 @@ fn main() {
             }
         }
         "cost" => print!("{}", cost::report(&ctx)),
+        "hooks" => print!("{}", penelope_core::hooks::report(&ctx)),
+        "diff" => println!("{}", files::git_diff(&ctx)),
         "price" => {
             let parts: Vec<&str> = args[1..].iter().map(String::as_str).collect();
             let price_ok = |t: &str| t.parse::<f64>().map(|v| v.is_finite() && v >= 0.0).unwrap_or(false);
@@ -1252,6 +1256,87 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     }
 }
 
+/// What the plain chat has written to the terminal during one turn. The pieces of an answer go out as they arrive.
+/// Every block (the text before a tool, the text of a reminder round, the answer) ends its line when it is finished,
+/// and the answer at the end adds only what is not on the screen yet.
+struct PlainStream {
+    /// The pieces of the block that is being written.
+    drawn: String,
+    /// The block that was finished last with no tool after it: what the screen shows as the end of the turn.
+    closed: Option<(String, String)>,
+    first: bool,
+    began: std::time::Instant,
+}
+
+impl PlainStream {
+    fn new() -> PlainStream {
+        PlainStream { drawn: String::new(), closed: None, first: true, began: std::time::Instant::now() }
+    }
+
+    fn event(&mut self, e: backend::Event, out: &mut dyn Write) {
+        match e {
+            backend::Event::Delta(piece) => {
+                if self.first {
+                    timing::mark("ask: first piece of the answer", &format!("{} ms", self.began.elapsed().as_millis()));
+                    self.first = false;
+                }
+                let _ = write!(out, "{}", piece);
+                let _ = out.flush();
+                self.drawn.push_str(&piece);
+            }
+            backend::Event::Text(text) => {
+                if !self.drawn.is_empty() {
+                    let _ = writeln!(out);
+                    self.closed = Some((std::mem::take(&mut self.drawn), text));
+                }
+            }
+            backend::Event::ToolStart { .. } => {
+                if !self.drawn.is_empty() {
+                    let _ = writeln!(out);
+                    self.drawn.clear();
+                }
+                self.closed = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The turn failed: the open line ends.
+    fn abort(&mut self, out: &mut dyn Write) {
+        if !self.drawn.is_empty() {
+            let _ = writeln!(out);
+            self.drawn.clear();
+        }
+    }
+
+    /// The turn ended with `answer`. Prints what the screen does not show of it.
+    fn finish(&mut self, answer: &str, out: &mut dyn Write) {
+        if !self.drawn.is_empty() {
+            let _ = writeln!(out);
+            self.closed = Some((std::mem::take(&mut self.drawn).clone(), String::new()));
+        }
+        let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        match &self.closed {
+            Some((raw, finished)) => {
+                let shown = if finished.is_empty() { raw.as_str() } else { finished.as_str() };
+                if let Some(extra) = answer.trim_start().strip_prefix(shown.trim()) {
+                    // the note of the checker, or nothing
+                    if !extra.trim().is_empty() {
+                        let _ = writeln!(out, "{}", extra.trim());
+                    }
+                } else if norm(raw).contains(&norm(answer)) {
+                    // the answer is the written text without markup the program cut out of it: it is on the screen
+                } else {
+                    let _ = writeln!(out, "{}", answer);
+                }
+            }
+            None => {
+                let _ = writeln!(out, "{}", answer);
+            }
+        }
+    }
+}
+
 /// One turn in plain text. False when the model failed: `penelope ask` then exits 1.
 fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
     let expanded = context::expand(ctx, text);
@@ -1266,11 +1351,14 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
         loom::say(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
     }
     let mut masked = 0;
+    // Pieces of the answer go to the terminal while the model writes; `PlainStream` keeps track of what is there.
+    let mut screen = PlainStream::new();
     timing::mark("ask: request prepared", "");
     let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| {
-        if let backend::Event::MaskedAnswer(n) = e {
+        if let backend::Event::MaskedAnswer(n) = &e {
             masked += n;
         }
+        screen.event(e, &mut std::io::stdout());
     });
     timing::mark("ask: turn done", "");
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
@@ -1279,7 +1367,7 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
             if !trail.is_empty() {
                 memory::Memory::open(&ctx.root).mark_used(&trail);
             }
-            println!("{}", a);
+            screen.finish(&a, &mut std::io::stdout());
             if let Some(hint) = chat.take_hint() {
                 loom::say(&hint);
             }
@@ -1309,7 +1397,7 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
             }
             true
         }
-        Err(e) => { loom::warn(&e); false }
+        Err(e) => { screen.abort(&mut std::io::stdout()); loom::warn(&e); false }
     }
 }
 
@@ -1491,5 +1579,52 @@ mod tests {
         assert_eq!(api::run_cards(&ctx), serde_json::json!({"runs": []}));
         assert!(api::runs_text(&ctx).contains("no run is going"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plain_stream_tests {
+    use super::*;
+    use backend::Event;
+
+    fn play(events: Vec<Event>, answer: &str) -> String {
+        let mut out = Vec::new();
+        let mut screen = PlainStream::new();
+        for e in events {
+            screen.event(e, &mut out);
+        }
+        screen.finish(answer, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn tool() -> Event {
+        Event::ToolStart { id: "1".into(), name: "tree".into(), detail: String::new() }
+    }
+
+    #[test]
+    fn the_plain_chat_prints_each_block_once_and_only_the_part_of_the_answer_that_is_missing() {
+        // text before a tool call, then the answer
+        let out = play(vec![Event::Delta("Looking.".into()), Event::Text("Looking.".into()), tool(), Event::Delta("Two ".into()), Event::Delta("files.".into()), Event::Text("Two files.".into())], "Two files.");
+        assert_eq!(out, "Looking.\nTwo files.\n");
+        // a reminder round: the draft is a block of its own, the answer is the text after the reminder
+        let out = play(vec![Event::Delta("Draft".into()), Event::Text("Draft".into()), Event::Delta("Final".into()), Event::Text("Final".into())], "Final");
+        assert_eq!(out, "Draft\nFinal\n");
+        // the note of the checker follows the answer
+        let out = play(vec![Event::Delta("Final".into()), Event::Text("Final".into())], "Final\n\nchecked: tests pass");
+        assert_eq!(out, "Final\nchecked: tests pass\n");
+        // markup the program cut out of the text is not printed a second time
+        let out = play(vec![Event::Delta("<tool_call>{}</tool_call> Hi there".into()), Event::Text("Hi there".into())], "Hi there");
+        assert_eq!(out, "<tool_call>{}</tool_call> Hi there\n");
+        // a different answer than the one on the screen is printed, on its own line
+        let out = play(vec![Event::Delta("Some thought".into()), Event::Text("Some thought".into())], "Completely different");
+        assert_eq!(out, "Some thought\nCompletely different\n");
+        // no pieces (the endpoint did not stream): the answer as before
+        assert_eq!(play(vec![], "Plain answer"), "Plain answer\n");
+        // an error ends the open line
+        let mut out = Vec::new();
+        let mut screen = PlainStream::new();
+        screen.event(Event::Delta("Half".into()), &mut out);
+        screen.abort(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "Half\n");
     }
 }

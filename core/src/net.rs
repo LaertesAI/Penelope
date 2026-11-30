@@ -9,6 +9,13 @@ pub fn agent(seconds: u64) -> ureq::Agent {
     ureq::AgentBuilder::new().redirects(0).timeout(std::time::Duration::from_secs(seconds)).build()
 }
 
+/// An agent for a streamed answer: no redirects, no limit on the whole request, but `seconds` of silence on the
+/// socket end it. The caller keeps its own deadline for the whole stream.
+pub fn agent_stream(seconds: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).timeout_connect(std::time::Duration::from_secs(seconds.min(30)))
+        .timeout_read(std::time::Duration::from_secs(seconds)).build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::agent;

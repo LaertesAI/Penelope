@@ -12,6 +12,7 @@ pub const MODES: &[(&str, &str)] = &[
     ("manual", "the lead does every step itself; no scout"),
     ("safe", "read-only: no file change, no command outside the read-only list"),
     ("review", "like auto, and an agent always adds the judge step"),
+    ("plan", "read-only like safe, and the model ends with a plan to approve; /plan approve lets it act"),
     ("privacy", "the fixed rules and the PII level on every text, no scout, no auto-learning"),
     ("power", "every command and every change runs without a question; use a throw-away folder"),
 ];
@@ -29,7 +30,7 @@ pub fn current(ctx: &Ctx) -> String {
 fn fields(name: &str) -> (&'static str, &'static str, &'static str, bool, &'static str, bool) {
     match name {
         "manual" => ("off", "safe", "ask", true, "rules", true),
-        "safe" => ("off", "safe", "never", false, "rules", true),
+        "safe" | "plan" => ("off", "safe", "never", false, "rules", true),
         "review" => ("auto", "safe", "ask", true, "rules", true),
         "privacy" => ("off", "safe", "ask", false, "pii", true),
         "power" => ("auto", "all", "all", true, "rules", false),
@@ -95,6 +96,26 @@ mod tests {
         assert_eq!((ctx.cfg["edit_policy"].as_str(), ctx.cfg["run_policy"].as_str()), (Some("all"), Some("all")));
         assert!(apply(&mut ctx, "nope").unwrap_err().contains("no mode"));
         assert!(report(&ctx).contains("● power"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_refuses_changes_and_tells_the_model_to_end_with_a_plan() {
+        let dir = std::env::temp_dir().join(format!("penelope-mode-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(!crate::backend::rules(&ctx).contains("PLAN MODE"));
+        assert!(apply(&mut ctx, "plan").unwrap().contains("file changes refused"));
+        assert_eq!(current(&ctx), "plan");
+        let rules = crate::backend::rules(&ctx);
+        assert!(rules.contains("PLAN MODE is on") && rules.contains("numbered plan"), "{}", rules);
+        let (said, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "write", &serde_json::json!({"path": "a.txt", "text": "x", "cwd": dir.to_string_lossy()}));
+        assert!(said.starts_with("NOT changed") && said.contains("file changes are refused") && !dir.join("a.txt").exists(), "{} {}", ok, said);
+        let (_, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "tree", &serde_json::json!({"cwd": dir.to_string_lossy()}));
+        assert!(ok, "reading stays possible");
+        assert!(apply(&mut ctx, "auto").is_ok());
+        assert!(!crate::backend::rules(&ctx).contains("PLAN MODE"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,6 +13,15 @@ pub const THRESHOLD_PERCENT: u64 = 85;
 const TRANSCRIPT_MAX: usize = 120_000;
 /// Characters one message adds to the transcript at most.
 const MESSAGE_MAX: usize = 2_000;
+/// Characters an earlier summary adds at most. A summary is about 350 words, so a cut at `MESSAGE_MAX` would drop its
+/// last headings (Open tasks, Files touched) the second time the chat is compacted.
+const SUMMARY_MAX: usize = 6_000;
+/// The first words of the message `compact` writes. The next compaction recognizes its own summary by them.
+const SUMMARY_START: &str = "Summary of the earlier part of this conversation";
+/// Characters of an old tool result that stay when the history is still too big after the summary.
+pub const CLIPPED_KEEP: usize = 1_000;
+/// A tool result at or below this many characters is never clipped.
+const CLIP_ABOVE: usize = 1_500;
 
 const SYSTEM: &str = "You compact the older part of a conversation between a person and a coding agent. Write the summary the agent \
 continues from, in at most 350 words, with these headings: Decisions (what was agreed or chosen, with the reason in a few words), \
@@ -67,16 +76,26 @@ fn calls_of(m: &Value) -> Vec<String> {
     out
 }
 
+/// The answer of the agent that follows the summary message.
+const SUMMARY_ACK: &str = "Understood. I go on from this summary.";
+
 /// The older messages as plain text for the weaker model: the words of the person and of the agent, and one line per
 /// tool call. Tool results are left out.
-fn transcript(old: &[Value]) -> String {
+pub(crate) fn transcript(old: &[Value]) -> String {
     let mut lines = Vec::new();
     for m in old {
         match m["role"].as_str().unwrap_or("") {
-            "user" if starts_turn(m) => lines.push(format!("PERSON: {}", cut(&text_of(&m["content"]), MESSAGE_MAX))),
+            "user" if starts_turn(m) => {
+                let said = text_of(&m["content"]);
+                if said.starts_with(SUMMARY_START) {
+                    lines.push(format!("EARLIER SUMMARY (keep every fact in it): {}", cut(&said, SUMMARY_MAX)));
+                } else {
+                    lines.push(format!("PERSON: {}", cut(&said, MESSAGE_MAX)));
+                }
+            }
             "assistant" => {
                 let said = text_of(&m["content"]);
-                if !said.trim().is_empty() {
+                if !said.trim().is_empty() && said != SUMMARY_ACK {
                     lines.push(format!("AGENT: {}", cut(&said, MESSAGE_MAX)));
                 }
                 for call in calls_of(m) {
@@ -110,6 +129,56 @@ pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {
     used * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
 }
 
+/// What a summary adds to the history in tokens: about 350 words.
+const SUMMARY_TOKENS: u64 = 500;
+
+/// What a turn does before its request goes out.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Plan {
+    /// The history fits.
+    Nothing,
+    /// The older turns become a summary, then old tool results are clipped if the rest is still too big.
+    Compact,
+    /// A summary cannot help or was just written: old tool results are clipped and nothing is summarized.
+    ClipOnly,
+}
+
+/// The size right after a compaction and the average size of one turn then. A new compaction needs the history to have
+/// grown by one such turn, so a chat does not summarize on every short turn.
+pub type Mark = (u64, u64);
+
+/// The mark for a history that was just compacted.
+pub fn mark(history: &[Value]) -> Mark {
+    let turns = history.iter().filter(|m| starts_turn(m)).count().max(1) as u64;
+    let tokens = estimate_tokens(history);
+    (tokens, tokens / turns)
+}
+
+/// Decides what to do before a request. A summary replaces the turns before the last 4 and keeps those 4 as they are, so
+/// when those 4 (with their old tool results clipped) and the summary alone are over the threshold, summarizing again
+/// frees nothing and would repeat on every turn: the answer is `ClipOnly`. The same holds when the last compaction is
+/// less than one turn of growth behind.
+pub fn plan(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>) -> Plan {
+    if !due(ctx, history, last_context) {
+        return Plan::Nothing;
+    }
+    let starts: Vec<usize> = history.iter().enumerate().filter(|(_, m)| starts_turn(m)).map(|(i, _)| i).collect();
+    if starts.len() <= KEEP_TURNS {
+        return Plan::ClipOnly;          // nothing older to summarize
+    }
+    let mut kept = history[starts[starts.len() - KEEP_TURNS]..].to_vec();
+    clip_old_results(&mut kept, true);
+    if (estimate_tokens(&kept) + SUMMARY_TOKENS) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT {
+        return Plan::ClipOnly;
+    }
+    if let Some((tokens, turn)) = last {
+        if estimate_tokens(history) < tokens + turn {
+            return Plan::ClipOnly;
+        }
+    }
+    Plan::Compact
+}
+
 /// Summarizes all turns but the last 4 into one message. Returns the new history and the summary text. The new history
 /// is the summary as a user message, a short answer of the agent, and the last 4 turns unchanged, so the roles still
 /// alternate. Tool results of the old turns are not in it. An error when the history holds 4 turns or fewer, or when
@@ -134,11 +203,63 @@ pub fn compact(ctx: &Ctx, history: &[Value]) -> Result<(Vec<Value>, String), Str
         return Err("the weaker model wrote no summary.".to_string());
     }
     let mut out = vec![
-        crate::llm::user_message(&format!("Summary of the earlier part of this conversation ({} turns, compacted by Penelope):\n{}", turns, summary)),
-        json!({"role": "assistant", "content": "Understood. I go on from this summary."}),
+        crate::llm::user_message(&format!("{} ({} turns, compacted by Penelope):\n{}", SUMMARY_START, turns, summary)),
+        json!({"role": "assistant", "content": SUMMARY_ACK}),
     ];
     out.extend(recent.iter().cloned());
     Ok((out, summary))
+}
+
+/// Cuts the text of one tool result to its first `CLIPPED_KEEP` characters. None when it is short already.
+fn clipped(text: &str) -> Option<String> {
+    let total = text.chars().count();
+    if total <= CLIP_ABOVE {
+        return None;
+    }
+    let head: String = text.chars().take(CLIPPED_KEEP).collect();
+    Some(format!("{}\n[... {} characters of this tool result were left out to keep the conversation inside the context window ...]", head, total - CLIPPED_KEEP))
+}
+
+/// Shortens tool results in the three wire formats. A few huge tool results keep the history over the limit after
+/// `compact` (the last 4 turns stay word for word); this makes room. With `all` every result is a candidate, which is
+/// right before a new request goes out. Without it the turn of the last request stays whole, which is right while that
+/// turn runs. Returns the number of results cut.
+pub fn clip_old_results(history: &mut [Value], all: bool) -> usize {
+    let end = if all { history.len() } else { history.iter().rposition(starts_turn).unwrap_or(0) };
+    let mut n = 0;
+    for m in history[..end].iter_mut() {
+        if m["role"] == "tool" {
+            if let Some(c) = m["content"].as_str().and_then(clipped) {
+                m["content"] = json!(c);
+                n += 1;
+            }
+        } else if m["role"] == "user" {
+            if let Some(blocks) = m["content"].as_array_mut() {
+                for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                    if let Some(c) = b["content"].as_str().and_then(clipped) {
+                        b["content"] = json!(c);
+                        n += 1;
+                    } else if let Some(parts) = b["content"].as_array_mut() {
+                        for p in parts.iter_mut().filter(|p| p["type"] == "text") {
+                            if let Some(c) = p["text"].as_str().and_then(clipped) {
+                                p["text"] = json!(c);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(c) = m["content"].as_str().filter(|s| s.trim_start().starts_with("<tool_response")).and_then(clipped) {
+                m["content"] = json!(c);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// True when the history alone, by the 4-characters-a-token estimate, is above the threshold.
+pub fn over_threshold(ctx: &Ctx, history: &[Value]) -> bool {
+    estimate_tokens(history) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
 }
 
 #[cfg(test)]
@@ -184,6 +305,54 @@ mod tests {
     }
 
     #[test]
+    fn the_second_compaction_keeps_the_whole_first_summary() {
+        std::env::set_var("PENELOPE_TEST_KEY_COMPACT2", "test-key-compact-0123456789");
+        // a summary of about 350 words: longer than the 2000 characters one message may add to a transcript
+        let long = format!("Decisions: {} Open tasks: ENDMARK-FIRST finish src/lib.rs.", "use the plan of the first request. ".repeat(80));
+        assert!(long.chars().count() > MESSAGE_MAX);
+        let reply = |text: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![reply(&long), reply("second summary")]);
+        let dir = std::env::temp_dir().join(format!("penelope-compact-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "weak-1", "api_key_env": "PENELOPE_TEST_KEY_COMPACT2"});
+        let history: Vec<Value> = (1..=7).flat_map(turn).collect();
+        let (mut new, _) = compact(&ctx, &history).unwrap();
+        new.extend((8..=10).flat_map(turn));
+        let (again, summary) = compact(&ctx, &new).unwrap();
+        assert_eq!(summary, "second summary");
+        let sent = seen.lock().unwrap()[1].body.to_string();
+        assert!(sent.contains("ENDMARK-FIRST"), "the end of the first summary was cut: {}", sent);
+        assert!(!sent.contains("Understood. I go on"), "the acknowledgement is noise: {}", sent);
+        assert_eq!(again[0]["role"], "user");
+        assert_eq!(again[1]["role"], "assistant");
+        assert_eq!(again[2]["content"], "request 7");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_tool_results_are_clipped_in_every_wire_format_and_the_last_turn_stays_whole() {
+        let big = "y".repeat(5000);
+        let mut history = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "tool", "tool_call_id": "a", "content": big}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "short"}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": big}, {"type": "tool_result", "tool_use_id": "d", "content": [{"type": "text", "text": big}]}]}),
+            json!({"role": "user", "content": format!("<tool_response id=\"e\">\n{}\n</tool_response>", big)}),
+            json!({"role": "user", "content": "second"}),
+            json!({"role": "tool", "tool_call_id": "f", "content": big}),
+        ];
+        assert_eq!(clip_old_results(&mut history, false), 4);
+        assert!(history[1]["content"].as_str().unwrap().chars().count() < 1300);
+        assert_eq!(history[2]["content"], "short");
+        assert!(history[3]["content"][0]["content"].as_str().unwrap().contains("left out"));
+        assert!(history[3]["content"][1]["content"][0]["text"].as_str().unwrap().contains("left out"));
+        assert!(history[4]["content"].as_str().unwrap().contains("left out"));
+        assert_eq!(history[6]["content"].as_str().unwrap().len(), 5000, "the result of the running turn stays whole");
+        assert_eq!(clip_old_results(&mut history, false), 0, "a clipped result is not clipped again");
+    }
+
+    #[test]
     fn a_tool_result_message_of_either_format_starts_no_turn() {
         assert!(starts_turn(&json!({"role": "user", "content": "hello"})));
         assert!(starts_turn(&json!({"role": "user", "content": [{"type": "text", "text": "hello"}]})));
@@ -204,5 +373,55 @@ mod tests {
         assert!(due(&ctx, &small, 900), "the context size of the last turn counts too");
         ctx.cfg["auto_compact"] = json!(false);
         assert!(!due(&ctx, &big, 0));
+    }
+
+    fn ctx_with_limit(limit: u64) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-plan-{}-{}", std::process::id(), limit));
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["route_context_limit"] = json!(limit);
+        ctx
+    }
+
+    /// A turn whose weight sits in the words of the agent, which no clipping touches, or in a tool result, which it does.
+    fn heavy_turn(n: usize, words: usize, result: usize) -> Vec<Value> {
+        let mut t = turn(n);
+        t[2]["content"] = json!(format!("RESULT-{} {}", n, "r".repeat(result)));
+        t[3]["content"] = json!(format!("answer {} {}", n, "w".repeat(words)));
+        t
+    }
+
+    #[test]
+    fn a_summary_is_planned_only_when_it_can_get_the_history_under_the_threshold() {
+        let ctx = ctx_with_limit(3000);                         // 85 percent: 2550 tokens
+        // Four kept turns of 2400 characters of words each already sit near the threshold: a summary frees nothing.
+        let heavy: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 2400, 100)).collect();
+        assert!(due(&ctx, &heavy, 0));
+        assert_eq!(plan(&ctx, &heavy, 0, None), Plan::ClipOnly);
+        // The weight sits in old tool results: clipping them leaves room, so the older turns can be summarized.
+        let results: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 100, 3000)).collect();
+        assert!(due(&ctx, &results, 0));
+        assert_eq!(plan(&ctx, &results, 0, None), Plan::Compact);
+        // A history that fits needs nothing; four turns or fewer have nothing to summarize.
+        assert_eq!(plan(&ctx, &(1..=2).flat_map(|n| heavy_turn(n, 10, 10)).collect::<Vec<_>>(), 0, None), Plan::Nothing);
+        let few: Vec<Value> = (1..=3).flat_map(|n| heavy_turn(n, 4000, 10)).collect();
+        assert_eq!(plan(&ctx, &few, 0, None), Plan::ClipOnly);
+    }
+
+    #[test]
+    fn a_second_compaction_waits_for_a_turn_of_growth() {
+        let ctx = ctx_with_limit(3000);
+        let mut history: Vec<Value> = vec![user_summary(), json!({"role": "assistant", "content": SUMMARY_ACK})];
+        history.extend((5..=8).flat_map(|n| heavy_turn(n, 100, 3000)));
+        let last = mark(&history);
+        // the provider reports a bigger size than the estimate, so the history counts as due right after the summary
+        assert_eq!(plan(&ctx, &history, 2900, None), Plan::Compact);
+        assert_eq!(plan(&ctx, &history, 2900, Some(last)), Plan::ClipOnly, "no growth since the last compaction");
+        // one more turn of the size of the others: the guard lets the next summary go ahead
+        history.extend(heavy_turn(9, 100, 3000));
+        assert_eq!(plan(&ctx, &history, 2900, Some(last)), Plan::Compact);
+    }
+
+    fn user_summary() -> Value {
+        json!({"role": "user", "content": format!("{} (4 turns, compacted by Penelope):\nDecisions: x", SUMMARY_START)})
     }
 }

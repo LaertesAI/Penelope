@@ -28,6 +28,8 @@ pub struct Reply {
     pub tokens_out: u64,
     /// `stop_reason` or `finish_reason` of the provider.
     pub stop: String,
+    /// True when the provider sent no token count and the numbers are estimates (four characters a token).
+    pub estimated: bool,
 }
 
 /// What a tool loop used.
@@ -38,6 +40,8 @@ pub struct Usage {
     pub steps: u64,
     /// The largest input of one request in the loop: the context at its fullest.
     pub max_in: u64,
+    /// True when some token count of the loop is an estimate, because a stream carried no usage or broke off.
+    pub estimated: bool,
 }
 
 pub fn is_api(kind: &str) -> bool {
@@ -75,7 +79,7 @@ pub fn result_messages(kind: &str, results: &[(String, String, bool)]) -> Vec<Va
 }
 
 /// A text from a provider with the key taken out. A provider can repeat a key in an error message.
-fn scrub(text: &str, key: &str) -> String {
+pub(crate) fn scrub(text: &str, key: &str) -> String {
     if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") }
 }
 
@@ -129,7 +133,7 @@ fn send_cancel(url: &str, headers: &[(String, String)], body: &Value, seconds: u
 }
 
 /// Sleeps in short pieces so a kill does not wait for the retry pause. False means cancelled.
-fn sleep_cancel(seconds: u64, cancel: Option<&AtomicBool>) -> bool {
+pub(crate) fn sleep_cancel(seconds: u64, cancel: Option<&AtomicBool>) -> bool {
     let until = std::time::Instant::now() + Duration::from_secs(seconds);
     while std::time::Instant::now() < until {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -170,17 +174,59 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
             wait *= 3;
             continue;
         }
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
-            .unwrap_or_else(|| text.split_whitespace().collect::<Vec<_>>().join(" "));
-        let hint = match code {
-            401 | 403 => ". Check the environment variable with the key (penelope providers shows whether it is set)",
-            404 => ". Check the address and the model name in config.json",
-            _ => "",
-        };
-        return Err(format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint));
+        return Err(status_error(url, code, &text));
     }
     Err(format!("{} gave no answer in 3 tries", url))
+}
+
+pub use crate::llmstream::Piece;
+
+/// Endpoints that refused a streamed request in this process, by address and model. They get the plain request at once.
+static NO_STREAM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// One request. With a piece callback it streams and returns the answer in the shape of a plain answer; a refusal of
+/// the streamed request falls back to the plain one.
+#[allow(clippy::too_many_arguments)]
+fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>,
+        anthropic: bool, on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Value, String> {
+    let name = format!("{}|{}", url, body["model"].as_str().unwrap_or(""));
+    let wanted = model["stream"].as_bool().unwrap_or(true) && !NO_STREAM.lock().map(|l| l.contains(&name)).unwrap_or(false);
+    let Some(on_piece) = on_piece.filter(|_| wanted) else {
+        return post(url, headers, &body, key, seconds, cancel);
+    };
+    let plain = body.clone();
+    body["stream"] = json!(true);
+    if !anthropic {
+        body["stream_options"] = json!({"include_usage": true});          // without it an OpenAI-style stream carries no token count
+    }
+    let owned: Vec<(String, String)> = headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+    match crate::llmstream::run(url, &owned, &body, key, seconds, cancel, anthropic, on_piece)? {
+        crate::llmstream::Outcome::Answer(v) => Ok(v),
+        crate::llmstream::Outcome::Refused(said) => {
+            // A client error can mean the endpoint cannot stream or that the request is wrong. The plain request
+            // tells: when it works, streaming is what the endpoint refuses; when it fails too, its error is the real
+            // one. The endpoint is marked only for a refusal that names the stream or a plain request that works.
+            let named = said.to_lowercase().contains("stream");
+            let mark = |name: String| if let Ok(mut list) = NO_STREAM.lock() { list.push(name) };
+            match post(url, headers, &plain, key, seconds, cancel) {
+                Ok(v) => { mark(name); Ok(v) }
+                Err(e) => { if named { mark(name); } Err(e) }
+            }
+        }
+    }
+}
+
+/// The error text for an answer with a status outside 2xx. `text` is the body with the key already scrubbed out.
+pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
+        .unwrap_or_else(|| text.split_whitespace().collect::<Vec<_>>().join(" "));
+    let hint = match code {
+        401 | 403 => ". Check the environment variable with the key (penelope providers shows whether it is set)",
+        404 => ". Check the address and the model name in config.json",
+        _ => "",
+    };
+    format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint)
 }
 
 /// One request to the model of a setting. `history` holds messages in the format of the setting's kind. `tools` are
@@ -211,6 +257,14 @@ pub fn chat(model: &Value, system: &str, history: &[Value], tools: &[Value]) -> 
 
 /// `chat` with a cancel flag. The flag ends an HTTP request that is still waiting for its answer.
 pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>) -> Result<Reply, String> {
+    chat_stream(model, system, history, tools, cancel, None)
+}
+
+/// `chat_cancel` with a callback for the pieces of the answer as they arrive (`stream: true`, server-sent events).
+/// The answer is the same `Reply` either way. Without a callback, or when the setting says `"stream": false`, or when
+/// the endpoint does not take a streamed request, the call is the plain one.
+pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
+                   on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
     let key = crate::providers::key(model);
     let name = model["model"].as_str().unwrap_or("");
     let seconds = model["timeout"].as_u64().unwrap_or(300);
@@ -243,7 +297,7 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
             body["fallbacks"] = model["fallbacks"].clone();
             headers.push(("anthropic-beta", "server-side-fallback-2026-07-01".to_string()));
         }
-        let v = post(&format!("{}/v1/messages", base), &headers, &body, &key, seconds, cancel)?;
+        let v = send(model, &format!("{}/v1/messages", base), &headers, body, &key, seconds, cancel, true, on_piece)?;
         let stop = v["stop_reason"].as_str().unwrap_or("").to_string();
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         if blocks.is_empty() && stop.is_empty() {
@@ -252,6 +306,8 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
         let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string();
         let mut calls: Vec<ToolCall> = blocks.iter().filter(|b| b["type"] == "tool_use").map(|b| ToolCall {
             id: b["id"].as_str().unwrap_or("").to_string(), name: b["name"].as_str().unwrap_or("").to_string(), args: b["input"].clone() }).collect();
+        // A streamed input that did not parse is Null for the loop (which tells the model), but the history must keep an object.
+        let blocks: Vec<Value> = blocks.into_iter().map(|mut b| { if b["type"] == "tool_use" && b["input"].is_null() { b["input"] = json!({}); } b }).collect();
         let mut text = text;
         if calls.is_empty() && model["tool_format"].as_str() == Some("text") && (text.contains("<tool_call>") || text.contains(DSML)) {
             let (found, rest) = text_tool_calls(&text);
@@ -262,7 +318,7 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
         let tokens_in = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
         return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
-                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }) });
+                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
     let mut messages = Vec::new();
@@ -296,7 +352,7 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
     }
-    let v = post(&format!("{}/chat/completions", base), &headers, &body, &key, seconds, cancel)?;
+    let v = send(model, &format!("{}/chat/completions", base), &headers, body, &key, seconds, cancel, false, on_piece)?;
     let choice = &v["choices"][0];
     if !choice["message"].is_object() {
         return Err(format!("the answer holds no message: {}", v.to_string().chars().take(200).collect::<String>()));
@@ -323,7 +379,7 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
     }
     Ok(Reply { text, calls, message,
                tokens_in: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-               stop: choice["finish_reason"].as_str().unwrap_or("").to_string() })
+               stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
 }
 
 /// Tool calls written as text in the Qwen and Hermes format: one JSON object with `name` and `arguments` between
@@ -508,7 +564,24 @@ pub fn run_loop_with(model: &Value, system: &str, history: &mut Vec<Value>, tool
 pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
                      tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
                      exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str)) -> Result<String, String> {
+    run_loop_stream(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, None)
+}
+
+/// `run_loop_full` with a callback for the pieces of every answer while it is written. The callback gets text and
+/// thinking as they arrive; `on_text` still gets the finished text next to tool calls.
+#[allow(clippy::too_many_arguments)]
+pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
+                       tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
+                       exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
+                       mut on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { kind_of(model).to_string() };
+    // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
+    let has_pieces = on_piece.is_some();
+    let spent = std::cell::Cell::new((0u64, 0u64, false));
+    let mut wrapped = |piece: Piece| match piece {
+        Piece::Usage { tokens_in, tokens_out, estimated } => spent.set((tokens_in, tokens_out, estimated)),
+        other => if let Some(f) = on_piece.as_mut() { f(other) },
+    };
     for round in 0..rounds {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("stopped".to_string());
@@ -516,7 +589,18 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
         if let Some(stop) = tick(usage) {
             return Err(stop);
         }
-        let reply = chat_cancel(model, system, history, tools, cancel)?;
+        spent.set((0, 0, false));
+        let reply = match chat_stream(model, system, history, tools, cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
+            Ok(reply) => reply,
+            Err(e) => {
+                let (tokens_in, tokens_out, estimated) = spent.get();
+                usage.tokens_in += tokens_in;
+                usage.tokens_out += tokens_out;
+                usage.estimated |= estimated;
+                return Err(e);
+            }
+        };
+        usage.estimated |= reply.estimated;
         usage.tokens_in += reply.tokens_in;
         usage.max_in = usage.max_in.max(reply.tokens_in);
         usage.tokens_out += reply.tokens_out;
@@ -538,12 +622,18 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
         }
         history.push(reply.message);
         if stop == "pause_turn" {          // the provider paused a long turn: the same history goes back and the turn goes on
+            if !reply.text.is_empty() {
+                on_text(&reply.text);          // the pieces on the screen are a block of their own
+            }
             continue;
         }
         if reply.calls.is_empty() {
             // A code edit without a check gets one reminder, but only while a round is left for the answer to it.
             if round + 1 < rounds {
                 if let Some(reminder) = crate::checker::before_final() {
+                    if !reply.text.is_empty() {
+                        on_text(&reply.text);          // this text is no answer; the one after the reminder is
+                    }
                     history.push(user_message(&reminder));
                     continue;
                 }
@@ -575,13 +665,14 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
         }
         history.extend(result_messages(&kind, &results));
         if let Some(stop) = stop_text {
-            let final_reply = match chat_cancel(model, system, history, &[], cancel) {
+            let final_reply = match chat_stream(model, system, history, &[], cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
                 Ok(reply) => reply,
                 Err(e) if e == "stopped" => return Err(e),
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
             usage.tokens_in += final_reply.tokens_in;
             usage.tokens_out += final_reply.tokens_out;
+            usage.estimated |= final_reply.estimated;
             history.push(final_reply.message);
             if !final_reply.text.trim().is_empty() {
                 return Ok(final_reply.text);
@@ -825,6 +916,51 @@ pub mod fake {
                 let mut stream = reader.into_inner();
                 let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reply.len(), reply);
                 let _ = stream.flush();
+            }
+        });
+        (address, seen)
+    }
+
+    /// Like `serve`, but every answer is a server-sent event stream: a list of (delay in milliseconds before the chunk,
+    /// chunk text). The response has no length and ends when the list does, so a list that stops early plays a cut
+    /// connection. A reply with the status 200 and the type `application/json` is a server that ignores `stream`.
+    pub fn serve_stream(replies: Vec<(u16, &'static str, Vec<(u64, String)>)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, content_type, chunks) in replies {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(stream);
+                let (mut first, mut headers, mut length) = (String::new(), Vec::new(), 0usize);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let line = line.trim().to_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                    headers.push(line);
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                log.lock().unwrap().push(Seen { path: first.split_whitespace().nth(1).unwrap_or("").to_string(), headers,
+                                                body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null) });
+                let mut stream = reader.into_inner();
+                let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: {}\r\nConnection: close\r\n\r\n", status, content_type);
+                let _ = stream.flush();
+                for (delay, chunk) in chunks {
+                    if delay > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    if write!(stream, "{}", chunk).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
             }
         });
         (address, seen)

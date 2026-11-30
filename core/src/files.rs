@@ -297,6 +297,73 @@ pub fn undo(ctx: &Ctx) -> String {
     }
 }
 
+/// Characters of a diff `git_diff` returns at most.
+const DIFF_MAX: usize = 120_000;
+/// New files `git_diff` writes out as diffs. More are named in the status only.
+const UNTRACKED_SHOWN: usize = 20;
+
+/// What changed in the project since the last commit, for `/diff`: the status, the counts and the diff. Reads only; the
+/// text goes to the person, never to a model. A folder outside a git repository gets one line saying so.
+pub fn git_diff(ctx: &Ctx) -> String {
+    let dir = ctx.cfg["_project_dir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let git = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null()).output()
+            .map_err(|e| format!("git could not start: {}", e))?;
+        if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).to_string()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    };
+    let status = match git(&["status", "--short", "--", ".", ":(exclude).penelope"]) {
+        Ok(s) => s,
+        Err(e) if e.contains("not a git repository") => return format!("{} is not inside a git repository, so there is no diff to show.", show(&dir)),
+        Err(e) => return format!("NOT shown. {}", e),
+    };
+    if status.trim().is_empty() {
+        return "no change since the last commit".to_string();
+    }
+    // Tracked files: against the last commit, or against nothing at all in a repository without a first commit.
+    let has_head = git(&["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let tracked = |extra: &[&str]| -> String {
+        let mut parts = Vec::new();
+        for base in if has_head { vec![vec!["HEAD"]] } else { vec![vec!["--cached"], vec![]] } {
+            let mut args = vec!["diff", "--no-color"];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&base);
+            args.extend_from_slice(&["--", ".", ":(exclude).penelope"]);
+            let text = git(&args).unwrap_or_default();
+            if !text.trim().is_empty() {
+                parts.push(text.trim_end().to_string());
+            }
+        }
+        parts.join("\n")
+    };
+    let stat = tracked(&["--stat"]);
+    let mut body = tracked(&[]);
+    // Files git does not track yet appear in the status as `??` and in no diff. They are shown as new files.
+    let untracked: Vec<String> = git(&["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).penelope"]).unwrap_or_default()
+        .lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+    for file in untracked.iter().take(UNTRACKED_SHOWN) {
+        // `--no-index` exits with 1 when the files differ, which is the case for every file against nothing.
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["diff", "--no-color", "--no-index", "--", "/dev/null", file]).env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null()).output();
+        if let Ok(out) = out {
+            let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+            if !text.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&text);
+            }
+        }
+    }
+    if untracked.len() > UNTRACKED_SHOWN {
+        body.push_str(&format!("\n[... {} more new files are not shown, see the status above]", untracked.len() - UNTRACKED_SHOWN));
+    }
+    if body.chars().count() > DIFF_MAX {
+        body = format!("{}\n[... diff cut at {} characters]", body.chars().take(DIFF_MAX).collect::<String>(), DIFF_MAX);
+    }
+    // Only the parts that hold something, one empty line between them.
+    [status.trim_end().to_string(), stat, body].into_iter().filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
 /// None if the change may happen, else the text of the refusal. `diff` holds the changed lines for the question.
 fn permit(ctx: &Ctx, what: &str, cwd: &str, diff: &str) -> Option<String> {
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
@@ -1552,6 +1619,58 @@ mod tests {
         assert!(write(&safe_ctx, "a.txt", "x", &safe_dir.to_string_lossy()).contains("mode is safe"));
         assert!(!safe_dir.join("a.txt").exists());
         assert!(!dir.join("a.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_diff_shows_status_counts_and_the_changed_lines_and_says_when_there_is_no_repository() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitdiff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_project_dir"] = serde_json::json!(dir.to_string_lossy());
+        let run = |args: &[&str]| { let _ = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output(); };
+        assert!(git_diff(&ctx).contains("not inside a git repository") || git_diff(&ctx).contains("no change"), "{}", git_diff(&ctx));
+        run(&["init", "-q"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
+        assert_eq!(git_diff(&ctx), "no change since the last commit");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let text = git_diff(&ctx);
+        assert!(text.contains(" M a.txt") && text.contains("+two") && text.contains("1 file changed"), "{}", text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_diff_shows_untracked_files_as_new_files_and_leaves_no_empty_blocks() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitdiff-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_project_dir"] = serde_json::json!(dir.to_string_lossy());
+        let run = |args: &[&str]| { let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap(); assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr)); };
+        run(&["init", "-q"]);
+        // a project with only untracked files and no commit yet: the status line alone used to be followed by empty lines
+        fs::write(dir.join("notes.txt"), "first line\nsecond line\n").unwrap();
+        fs::write(dir.join(".penelope").join("state.json"), "{}").unwrap();
+        let text = git_diff(&ctx);
+        assert!(text.starts_with("?? notes.txt"), "{}", text);
+        assert!(text.contains("new file mode") && text.contains("+++ b/notes.txt") && text.contains("+first line") && text.contains("+second line"), "{}", text);
+        assert!(!text.contains(".penelope") && !text.contains("\n\n\n") && !text.ends_with('\n'), "{:?}", text);
+        // a tracked, modified file next to a new one
+        run(&["add", "notes.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
+        fs::write(dir.join("notes.txt"), "first line\nsecond line\nthird line\n").unwrap();
+        fs::write(dir.join("fresh.txt"), "brand new\n").unwrap();
+        let text = git_diff(&ctx);
+        assert!(text.contains(" M notes.txt") && text.contains("?? fresh.txt") && text.contains("1 file changed") && text.contains("+third line"), "{}", text);
+        assert!(text.contains("new file mode") && text.contains("+++ b/fresh.txt") && text.contains("+brand new"), "{}", text);
+        assert!(!text.contains("\n\n\n"), "{:?}", text);
+        // only untracked files after a commit
+        run(&["checkout", "-q", "--", "notes.txt"]);
+        let text = git_diff(&ctx);
+        assert!(text.starts_with("?? fresh.txt") && text.contains("+brand new") && !text.contains("notes.txt"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
     }
 }
