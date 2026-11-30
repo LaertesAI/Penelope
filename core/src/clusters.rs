@@ -3923,6 +3923,25 @@ pub fn kill(ctx: &Ctx, id: &str) -> String {
     format!("cluster {} will stop before its next part{}", id, if note.is_empty() { String::new() } else { format!(" · {}", note) })
 }
 
+/// The orchestrator sends a task card to one part of a cluster. The part reads it at its next tool call. The card is
+/// written at the level of a person (3): the orchestrator is the caller that is no part.
+pub fn send_card(ctx: &Ctx, cluster: &str, part: &str, text: &str, blocked_by: &[String]) -> Result<String, String> {
+    let c = find_target(ctx, cluster)?;
+    let part = part.trim();
+    if !c.parts.iter().any(|p| p.name == part) {
+        let names: Vec<&str> = c.parts.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!("NOT sent. Cluster {} has no part {}. Its parts: {}.", c.id, part, names.join(", ")));
+    }
+    let e = crate::board::send_as(ctx, &format!("{}/{}", c.id, part), text, blocked_by, &[], "session", 3, now())?;
+    Ok(format!("card {} sent to {}/{}: it reads it at its next tool call", e.id, c.id, part))
+}
+
+/// The orchestrator vetoes a card: it closes for every part and leaves the index.
+pub fn veto_card(ctx: &Ctx, card: &str) -> Result<String, String> {
+    let e = crate::board::set_state_as(ctx, card, "vetoed", "session", true, now())?;
+    Ok(format!("card {} vetoed", e.id))
+}
+
 /// The tool and CLI entry: run an orchestration and return its summary.
 pub fn start(ctx: &Ctx, goal: &str, profile: Option<&str>, parallel: bool) -> String {
     match orchestrate(ctx, goal, profile, parallel) {

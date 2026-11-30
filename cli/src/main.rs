@@ -411,6 +411,24 @@ fn main() {
                     print!("{}", clusters::dump(&ctx, &id));
                 }
                 "profiles" => print!("{}", clusters::profiles_text(&ctx)),
+                "cards" => print!("{}", penelope_core::board::cards_text(&ctx)),
+                "send" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    let text = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+                    if id.is_empty() || part.is_empty() || text.trim().is_empty() { loom::warn("usage: penelope cluster send ID PART TEXT"); std::process::exit(2); }
+                    match clusters::send_card(&ctx, &id, &part, &text, &[]) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "veto" => {
+                    let card = args.get(2).cloned().unwrap_or_default();
+                    if card.is_empty() { loom::warn("usage: penelope cluster veto CARD"); std::process::exit(2); }
+                    match clusters::veto_card(&ctx, &card) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
                 "kill" => {
                     let id = args.get(2).cloned().unwrap_or_default();
                     if id.is_empty() { loom::warn("usage: penelope cluster kill ID"); std::process::exit(2); }
@@ -506,7 +524,7 @@ fn main() {
                     // A bare word after cluster is the goal, not a verb.
                     let goal = args[1..].join(" ");
                     if other.starts_with('-') || goal.trim().is_empty() {
-                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
+                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
                         std::process::exit(2);
                     }
                     match clusters::orchestrate(&ctx, &goal, None, true) {

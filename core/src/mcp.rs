@@ -85,7 +85,15 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
             }
         }
     }
-    result
+    // A part of a cluster reads its mailbox and its steer note here, at the boundary between two calls. The tool log
+    // above keeps the result as the tool wrote it.
+    match result {
+        Ok(text) => {
+            let notes = crate::orch::current_notes(ctx);
+            Ok(if notes.is_empty() { text } else { format!("{}\n\n{}", text, notes) })
+        }
+        err => err,
+    }
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
@@ -162,6 +170,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
         "board_pin" => crate::board::tool_pin(ctx, a),
+        "board_send" => crate::board::tool_send(ctx, a),
+        "board_claim" => crate::board::tool_claim(ctx, a),
         "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),

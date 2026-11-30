@@ -972,6 +972,10 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         },
         "cursor" => (args["click"].as_bool() == Some(true)).then(|| Risk { class: "desktop", what: "a click on the screen".to_string() }),
         "computer" => Some(Risk { class: "desktop", what: format!("computer task \"{}\"", arg(args, "task").chars().take(80).collect::<String>()) }),
+        // A card or a steer text lands in the context of another part as a message. A tainted session must not send it unasked.
+        "board_send" => Some(Risk { class: "delegate", what: format!("send a task card to {} with text from this session: {}",
+                                                                   { let t = arg(args, "to"); if t.is_empty() { "any part".to_string() } else { t } },
+                                                                   arg(args, "text").chars().take(80).collect::<String>()) }),
         "cluster_start" | "cluster_spawn" | "cluster_respawn" | "cluster_ask" => Some(Risk { class: "delegate", what: format!("{} with text from this session", name) }),
         "workflow_run" => Some(Risk { class: "delegate", what: format!("start the workflow {} in the background with text from this session", arg(args, "name")) }),
         "hand_off" => Some(Risk { class: "delegate", what: format!("hand a task to mode {} with text from this session: {}", arg(args, "to_mode"),
