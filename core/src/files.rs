@@ -297,6 +297,34 @@ pub fn undo(ctx: &Ctx) -> String {
     }
 }
 
+/// Characters of a diff `git_diff` returns at most.
+const DIFF_MAX: usize = 120_000;
+
+/// What changed in the project since the last commit, for `/diff`: the status, the counts and the diff. Reads only; the
+/// text goes to the person, never to a model. A folder outside a git repository gets one line saying so.
+pub fn git_diff(ctx: &Ctx) -> String {
+    let dir = ctx.cfg["_project_dir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let git = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).env("LC_ALL", "C").stdin(std::process::Stdio::null()).output()
+            .map_err(|e| format!("git could not start: {}", e))?;
+        if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).to_string()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    };
+    let status = match git(&["status", "--short", "--", ".", ":(exclude).penelope"]) {
+        Ok(s) => s,
+        Err(e) if e.contains("not a git repository") => return format!("{} is not inside a git repository, so there is no diff to show.", show(&dir)),
+        Err(e) => return format!("NOT shown. {}", e),
+    };
+    if status.trim().is_empty() {
+        return "no change since the last commit".to_string();
+    }
+    let stat = git(&["diff", "--no-color", "--stat", "HEAD"]).unwrap_or_default();
+    let mut body = git(&["diff", "--no-color", "HEAD"]).unwrap_or_else(|_| git(&["diff", "--no-color"]).unwrap_or_default());
+    if body.chars().count() > DIFF_MAX {
+        body = format!("{}\n[... diff cut at {} characters]", body.chars().take(DIFF_MAX).collect::<String>(), DIFF_MAX);
+    }
+    format!("{}\n{}\n{}", status.trim_end(), stat.trim_end(), body)
+}
+
 /// None if the change may happen, else the text of the refusal. `diff` holds the changed lines for the question.
 fn permit(ctx: &Ctx, what: &str, cwd: &str, diff: &str) -> Option<String> {
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
@@ -1552,6 +1580,26 @@ mod tests {
         assert!(write(&safe_ctx, "a.txt", "x", &safe_dir.to_string_lossy()).contains("mode is safe"));
         assert!(!safe_dir.join("a.txt").exists());
         assert!(!dir.join("a.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_diff_shows_status_counts_and_the_changed_lines_and_says_when_there_is_no_repository() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitdiff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_project_dir"] = serde_json::json!(dir.to_string_lossy());
+        let run = |args: &[&str]| { let _ = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output(); };
+        assert!(git_diff(&ctx).contains("not inside a git repository") || git_diff(&ctx).contains("no change"), "{}", git_diff(&ctx));
+        run(&["init", "-q"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
+        assert_eq!(git_diff(&ctx), "no change since the last commit");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let text = git_diff(&ctx);
+        assert!(text.contains(" M a.txt") && text.contains("+two") && text.contains("1 file changed"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
     }
 }

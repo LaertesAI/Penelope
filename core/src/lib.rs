@@ -29,6 +29,7 @@ pub mod clarify;
 pub mod clusters;
 pub mod compact;
 pub mod histconv;
+pub mod hooks;
 pub mod checker;
 pub mod claudecli;
 pub mod config;

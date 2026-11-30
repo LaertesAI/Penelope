@@ -62,6 +62,8 @@ pub fn default_config() -> Value {
         "clipboard": {"read": "", "write": ""},
         "ask": {"timeout_secs": 900, "clarify": "often"},
         "permissions": {},
+        "hooks": {},
+        "hooks_enabled": true,
         "notify": {"desktop": false, "kinds": ["factory_done", "factory_failed", "cluster_done", "workflow_done", "message"]}
     })
 }

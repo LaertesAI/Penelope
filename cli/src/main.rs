@@ -138,6 +138,8 @@ penelope plugin command NAME [ARGS]
                               print the expanded prompt of one plugin command
 penelope stats                how much tool output the weaker model kept away from the main model
 penelope cost                 tokens and euro per role and model
+penelope hooks                list the hooks of config.json
+penelope diff                 what changed since the last commit
 penelope price MODEL IN OUT   set a price in dollars per million tokens
 penelope tools                every tool with its arguments and the roles that may call it
 penelope screen tools         the tools ScreenCodec really offers
@@ -582,6 +584,8 @@ fn main() {
             }
         }
         "cost" => print!("{}", cost::report(&ctx)),
+        "hooks" => print!("{}", penelope_core::hooks::report(&ctx)),
+        "diff" => println!("{}", files::git_diff(&ctx)),
         "price" => {
             let parts: Vec<&str> = args[1..].iter().map(String::as_str).collect();
             let price_ok = |t: &str| t.parse::<f64>().map(|v| v.is_finite() && v >= 0.0).unwrap_or(false);
