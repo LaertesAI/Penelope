@@ -125,6 +125,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
+        "task_add" => crate::tasks::tool_add(ctx, a),
+        "task_list" => crate::tasks::tool_list(ctx, a),
+        "task_done" => crate::tasks::tool_done(ctx, a),
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
         "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),
         "edit" => {

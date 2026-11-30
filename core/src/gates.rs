@@ -979,6 +979,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // The text lands in another session, which reads it as a message: outside text must not travel that way unasked.
         "session_message" => Some(Risk { class: "delegate", what: format!("send a message to session {} with text from this session: {}", arg(args, "to"),
                                                                          arg(args, "text").chars().take(80).collect::<String>()) }),
+        // A card runs later as a turn of its own with this text; outside text must not travel that way unasked.
+        "task_add" => Some(Risk { class: "delegate", what: format!("add the task card \"{}\" that runs later with text from this session", arg(args, "title").chars().take(80).collect::<String>()) }),
         _ if is_forge(ctx, name) => shell(name, format!("run the forged tool {}", name)),
         _ => None,
     }

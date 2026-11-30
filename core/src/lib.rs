@@ -95,6 +95,7 @@ pub mod setup;
 pub mod skills;
 pub mod spec;
 pub mod startup;
+pub mod tasks;
 pub mod theme;
 pub mod timing;
 pub mod tools;

@@ -90,6 +90,9 @@ penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin I
                               delete also removes its checkpoints
 penelope inbox [list|unread|read ID|read-all|clear|json]
                               the events of factories, clusters, workflows, the memory and other sessions (.penelope/inbox.jsonl)
+penelope task add TITLE [--body TEXT] [--after t1,t2] [--cluster PROFILE]
+penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID
+                              the durable task board in .penelope/tasks; `task timer --yes` installs the timer that runs `task tick`
 penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
 penelope runs [--json]        the clusters, workflows and factories that run now, with their phase, parts and cost
 penelope crew                 the eight model families and what does each job today
@@ -538,6 +541,10 @@ fn main() {
             _ => print!("{}", penelope_core::mods::report(&ctx)),
         },
         "app" => match apps::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "task" | "tasks" => match penelope_core::tasks::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },

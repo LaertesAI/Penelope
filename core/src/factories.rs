@@ -329,6 +329,10 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    // The timer of the task board has no profile: it runs one pass of the dispatcher.
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(), "task".to_string(), "tick".to_string()];
+    }
     vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
          "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), f.goal.clone()]
 }
@@ -730,6 +734,24 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     Ok(out)
 }
 
+/// The timer of the task board: a factory entry without a profile whose runner is `penelope task tick`. It is created
+/// once; with `yes` the unit is installed into the scheduler of this machine, without it the unit files are only shown.
+pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, String> {
+    let every = normalize_every(every)?;
+    let mut all = load(ctx)?;
+    if all.iter().any(|f| f.name == crate::tasks::TICK_FACTORY) {
+        let existing = find(ctx, crate::tasks::TICK_FACTORY)?;
+        return if yes { install(ctx, &existing.name, false, true) } else { install(ctx, &existing.name, true, false) };
+    }
+    all.push(Factory {
+        name: crate::tasks::TICK_FACTORY.to_string(), base: String::new(), profile: crate::tasks::TICK_PROFILE.to_string(),
+        goal: "Run one pass of the task board dispatcher.".to_string(), every: Some(every), at: None, cron: None, armed: false,
+        installed: String::new(), created: now(), runs: 0, last_run: 0, last_result: String::new(),
+    });
+    save(ctx, &all)?;
+    install(ctx, crate::tasks::TICK_FACTORY, !yes, yes)
+}
+
 /// Sets the permissions of a factory: they narrow every tool call of its runs (`permissions.rs`). An empty object
 /// removes the narrowing, so the runs follow the settings.
 pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, String> {
@@ -795,7 +817,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
 pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     // A factory profile that disappeared is reported before a timer would start a broken command.
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if dry && yes {
         return Err("choose --dry (show the units, change nothing) or --yes (install), not both.".to_string());
     }
@@ -873,7 +895,7 @@ pub fn run_with_approval(ctx: &Ctx, name: &str, require: bool) -> Result<String,
 
 fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64) -> Result<String, String> {
     let mut f = find(ctx, name)?;
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if require || needs_approval_each_run(ctx, &f.profile) {
         match approval_with(ctx, &f, timeout) {
             Approval::Yes => {}
