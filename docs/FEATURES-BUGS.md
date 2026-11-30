@@ -95,8 +95,15 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | A12 | new | The nearest PENELOPE.md, AGENTS.md or CLAUDE.md from the working folder up to the git root, plus `~/.penelope/AGENTS.md`, go into the system prompt under "Project instructions", at most 20 KB. `project_instructions: false` turns it off. |
 | A13 | new | `find`, `grep` and `tree` honor `.gitignore` (plain patterns, `*`, `**`, `?`, trailing `/`, `!`; no character classes). `grep -r skill src` and `rg "->"` are safe commands now. |
 | A14 | new | `penelope ask` appends piped stdin as a fenced block, takes `--continue` and `--resume ID`, and `--json` carries `session`, `cost_eur` and `priced`. |
-| A15 | new | `compact::compact(ctx, history)` summarizes all but the last 4 turns with the weaker model, without tool results. A turn starts with it when the history is over 85 % of `route_context_limit`; `auto_compact: false` turns it off. `/compact` is not wired in the TUI yet. |
+| A15 | new | `compact::compact(ctx, history)` summarizes all but the last 4 turns with the weaker model, without tool results. A turn starts with it when the history is over 85 % of `route_context_limit`; `auto_compact: false` turns it off. `/compact` is wired in the TUI. |
 | A16 | done | This table and the test count. |
+| A17 | fix | The second compaction cut the first summary at 2000 characters and lost its last headings (open tasks, files). A summary now goes into the transcript up to 6000 characters, and the acknowledgement line is left out. Test: `the_second_compaction_keeps_the_whole_first_summary`. |
+| A18 | fix | After `/compact` or `/rewind` the stored size of the last request stayed, so the next turn compacted the new summary again. `set_history` and `drop_last_turns` reset it. Test: `a_manual_compaction_resets_the_size_so_the_next_turn_does_not_compact_again`. |
+| A19 | new | When the last 4 turns alone are over the limit, old tool results are cut to 1000 characters (`compact::clip_old_results`). "Nothing to compact" is no red error any more. Test: `a_few_huge_tool_results_in_the_last_turns_are_clipped_when_no_summary_can_help`. |
+| A20 | new | A chat goes on after the main model changes between the chat-completions and the Messages format (`histconv.rs`), and between an endpoint model and the claude command (the words go along as text, tool results stay out). Tests in `histconv.rs` and `backend.rs`. |
+| A21 | fix | A turn stopped with esc keeps the request, the finished tool rounds and a closing line, so "continue" works. Before, the whole turn left the history while its file changes stayed. Test: `a_stopped_turn_keeps_the_request_and_the_finished_tool_rounds_for_the_next_one`. |
+| A22 | new | Hooks in `config.json` (`hooks.pre_tool`, `hooks.post_tool`, `hooks.user_prompt`, `hooks_enabled`): shell commands around tool calls and prompts; exit 2 blocks, output reaches the model. `/hooks`, `penelope hooks`. 5 tests in `hooks.rs`. |
+| A23 | new | Plan mode (`/plan`, `/plan approve`, `/plan off`, `penelope mode plan`): read-only policy plus a rule that ends the answer with a numbered plan. `/diff` and `penelope diff` show the git changes, `/clear` starts a new session. |
 
 ## Goals for 0.12
 
