@@ -167,6 +167,99 @@ pub fn available() -> bool {
     dir().is_some()
 }
 
+/// Set by the plain front ends (`penelope ask`, `chat --plain`) when stdin and stderr are a terminal and no dialog
+/// folder exists. The MCP child of the claude command inherits it through the server environment and asks on
+/// /dev/tty, because its own stdin is the protocol pipe.
+pub const TERMINAL_ENV: &str = "PENELOPE_TERMINAL";
+
+/// True when a person sits at a terminal: stdin and stderr are terminals, or a parent that had one said so.
+pub fn terminal_here() -> bool {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        return true;
+    }
+    std::env::var(TERMINAL_ENV).map(|v| v == "1").unwrap_or(false) && tty_open().is_some()
+}
+
+/// Marks this process as one with a terminal for the MCP child it starts. Does nothing without a terminal or when a
+/// dialog folder exists.
+pub fn mark_terminal() {
+    use std::io::IsTerminal;
+    if dir().is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        std::env::set_var(TERMINAL_ENV, "1");
+    }
+}
+
+#[cfg(unix)]
+fn tty_open() -> Option<(std::fs::File, std::fs::File)> {
+    let read = std::fs::OpenOptions::new().read(true).open("/dev/tty").ok()?;
+    let write = std::fs::OpenOptions::new().write(true).open("/dev/tty").ok()?;
+    Some((read, write))
+}
+
+#[cfg(not(unix))]
+fn tty_open() -> Option<(std::fs::File, std::fs::File)> {
+    None
+}
+
+/// The plain y/N question on the real terminal: stdin and stderr when this process has them, else /dev/tty.
+pub fn ask_terminal(qs: &[Question]) -> Reply {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        let stdin = std::io::stdin();
+        return ask_terminal_in(&mut stdin.lock(), &mut std::io::stderr(), qs);
+    }
+    match tty_open() {
+        Some((read, mut write)) => ask_terminal_in(&mut std::io::BufReader::new(read), &mut write, qs),
+        None => Reply::Nobody,
+    }
+}
+
+/// One y/N question on a terminal, default No. It shows the text of the dialog, then asks for the first option after
+/// "No" (`[y/N]`). `y` or `yes` picks that option; anything else, an empty line and end of input pick the first option.
+/// Only the first question is asked: a confirm dialog has one.
+pub fn ask_terminal_in(input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write, qs: &[Question]) -> Reply {
+    let Some(q) = qs.first().filter(|q| q.options.len() >= 2) else { return Reply::Nobody };
+    let _ = writeln!(out, "\n{}", q.question);
+    let _ = write!(out, "{}? [y/N] ", q.options[1].label);
+    let _ = out.flush();
+    let mut line = String::new();
+    let yes = input.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    let label = if yes { q.options[1].label.clone() } else { q.options[0].label.clone() };
+    Reply::Answers(vec![Answer { labels: vec![label], text: None, closed: false }])
+}
+
+/// Where a confirm question of the main turn goes.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Where {
+    Dialog,
+    Terminal,
+    Nowhere,
+}
+
+/// The dialog folder first, then a terminal, else nowhere. A turn that is not the main one never asks.
+pub fn where_to_ask(main_turn: bool, dialog: bool, terminal: bool) -> Where {
+    match (main_turn, dialog, terminal) {
+        (false, _, _) => Where::Nowhere,
+        (true, true, _) => Where::Dialog,
+        (true, false, true) => Where::Terminal,
+        _ => Where::Nowhere,
+    }
+}
+
+/// The confirm question of this process: the answer function, or None when nobody can answer.
+pub fn confirm_here(ctx: &Ctx) -> Option<Box<dyn Fn(&[Question]) -> Reply>> {
+    match where_to_ask(main_turn_here(), available(), terminal_here()) {
+        Where::Dialog => {
+            let timeout = timeout_secs(ctx);
+            Some(Box::new(move |qs| ask_confirm(qs, timeout)))
+        }
+        Where::Terminal => Some(Box::new(ask_terminal)),
+        Where::Nowhere => None,
+    }
+}
+
 /// Puts the questions of the model to the person and waits at most `timeout` seconds.
 pub fn ask_questions(qs: &[Question], timeout: u64) -> Reply {
     match dir() {
@@ -842,5 +935,19 @@ mod tests {
         assert!(reply_text(&qs, &Reply::TimedOut(900)).contains("within 900 seconds"));
         assert_eq!(parse_reply("", 2), Reply::Closed);
         assert_eq!(parse_reply("{\"answers\":[{\"labels\":[\"a\"],\"closed\":false}]}", 2), Reply::Answers(vec![Answer::chosen("a"), Answer::closed()]));
+    }
+
+    #[test]
+    fn the_terminal_question_defaults_to_no() {
+        let q = Question { question: "Install x?".to_string(), header: "Plugin".to_string(), multi_select: false, allow_text: false,
+            options: vec![Opt { label: "No".to_string(), description: String::new() }, Opt { label: "Install, tools denied".to_string(), description: String::new() }] };
+        for (typed, label) in [("y\n", "Install, tools denied"), ("YES\n", "Install, tools denied"), ("\n", "No"), ("n\n", "No"), ("", "No"), ("yeah\n", "No")] {
+            let mut out: Vec<u8> = Vec::new();
+            let reply = ask_terminal_in(&mut std::io::Cursor::new(typed.as_bytes().to_vec()), &mut out, std::slice::from_ref(&q));
+            assert_eq!(reply, Reply::Answers(vec![Answer::chosen(label)]), "{:?}", typed);
+            let shown = String::from_utf8(out).unwrap();
+            assert!(shown.contains("Install x?") && shown.ends_with("Install, tools denied? [y/N] "), "{:?}", shown);
+        }
+        assert_eq!(ask_terminal_in(&mut std::io::Cursor::new(Vec::new()), &mut Vec::new(), &[]), Reply::Nobody);
     }
 }

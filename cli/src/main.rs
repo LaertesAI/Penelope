@@ -169,8 +169,10 @@ penelope run-agent NAME --goal TEXT
 penelope orchestrate TEXT      run an agent from a $name(...) call or from a plain goal
 penelope brain [--write]       the memory map as a graph; --write makes an Obsidian vault
 penelope consolidate          take the lasting rules of the last session into the shared memory
-penelope plugin install LINK  clone a plugin from git, check its scripts and register it
-penelope plugin import        take over the plugins of other harnesses on this PC
+penelope plugin install LINK|NAME  clone a plugin from git, or take NAME / NAME@MARKETPLACE / owner/repo from the marketplaces of Claude Code; check it and register it
+penelope plugin import        take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
+penelope plugin status [--probe]
+                              what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
 penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_get, memory_add, memory_status)
@@ -775,6 +777,9 @@ fn main() {
             if said.ends_with("removed") { toolscan::forget(&ctx, &args[2]); }
             print_checked(said);
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("allow") && args.get(2).map(String::as_str) == Some("--callable") => {
+            print!("{}", plugins::allow_callable(&ctx));
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("allow") && args.len() >= 3 => {
             print_checked(toolscan::after_allow(&ctx, &args[2], &plugins::mcp_set_allow(&ctx, &args[2], true)));
         }
@@ -802,6 +807,9 @@ fn main() {
                 Ok(text) => println!("{}", text),
                 Err(e) => { println!("{}", e); std::process::exit(2); }
             }
+        }
+        "mcp" if args.get(1).map(String::as_str) == Some("status") => {
+            print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe")));
         }
         "mcp" if args.get(1).map(String::as_str) == Some("list") => {
             print!("{}", mcpclient::list(&ctx, args.iter().any(|a| a == "--probe")));
@@ -861,12 +869,15 @@ fn main() {
             }
             let piped = read_piped_stdin();
             let text = ask_prompt(&words.join(" "), piped.as_deref());
+            // A plugin command typed as the text, `/PLUGIN:COMMAND ARGS`, runs as its prompt.
+            let text = plugins::expand_slash(&ctx, &text).unwrap_or(text);
             let bad_resume = resume_key.as_deref().map(|k| k.is_empty() || k.starts_with("--")).unwrap_or(false) || (cont && resume_key.is_some());
             if text.trim().is_empty() || bad_resume || (args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode)) {
                 loom::warn(&format!("usage: penelope ask [--json] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
+            ask::mark_terminal();   // a plugin install asks y/N here; the tools run in a child that has no terminal of its own
             let mut chat = match key {
                 Some(key) => match sessions::pick(&ctx, &key) {
                     Some(entry) => backend::Chat::resume(&ctx, &entry),
@@ -1000,7 +1011,10 @@ fn main() {
             }
         }
         "stats" => print!("{}", tools::stats(&ctx)),
-        "plugin" => match args.get(1).map(String::as_str) {
+        "plugin" => {
+            // A killed install leaves its staging folder; the ones older than an hour go now.
+            for name in marketplace::clean_stale(&ctx) { eprintln!("removed the stale staging folder {}", name); }
+            match args.get(1).map(String::as_str) {
             Some("new") => match penelope_core::create::new_cli(&ctx, penelope_core::create::Kind::Plugin, &args[2..]) {
                 Ok(text) => print!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -1013,13 +1027,31 @@ fn main() {
             Some("add") => print_checked(plugins::add(&ctx, &args[2])),
             Some("install") => print_checked(plugins::install(&ctx, &args[2])),
             Some("import") => {
-                let lines = plugins::import_known(&ctx);
+                let lines = plugins::import_all(&ctx);
                 if lines.is_empty() { println!("no new plugin found in the folders of other harnesses"); }
                 for line in lines { println!("{}", line); }
+            }
+            Some("allow") if args.get(2).map(String::as_str) == Some("--all") => {
+                let yes = args.iter().any(|a| a == "--yes");
+                let said = plugins::allow_all_with(&ctx, &|listing| {
+                    println!("{}", listing);
+                    if yes { return true; }
+                    if !std::io::stdin().is_terminal() {
+                        loom::warn("a pipe cannot answer yes. Add --yes to allow them.");
+                        return false;
+                    }
+                    print!("Allow all of them? [y/N] ");
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok();
+                    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                });
+                print_checked(said);
             }
             Some(verb @ ("allow" | "deny")) => print_checked(plugins::set_allow(&ctx, &args[2], verb == "allow")),
             Some("update") => print_checked(plugins::update(&ctx, &args[2])),
             Some("remove") => print_checked(plugins::remove(&ctx, &args[2])),
+            Some("status") => print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe"))),
             Some("commands") => print!("{}", plugins::command_index(&ctx, args.get(2).map(String::as_str))),
             Some("command") => match plugins::expand_command(&ctx, &args[2], &args[3..].join(" ")) {
                 Some(text) => println!("{}", text),
@@ -1029,7 +1061,8 @@ fn main() {
                 }
             },
             _ => print!("{}", plugins::list(&ctx)),
-        },
+            }
+        }
         "chat" => {
             let mut resume = None;
             if let Some(i) = args.iter().position(|a| a == "--resume") {
@@ -1056,6 +1089,7 @@ fn main() {
             }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
             if plain {
+                ask::mark_terminal();
                 repl(&ctx, resume.map(|entry| backend::Chat::resume(&ctx, &entry)));
             } else if let Err(e) = tui::run(ctx, resume) {
                 loom::warn(&e);
@@ -1501,7 +1535,7 @@ fn repl_command(ctx: &config::Ctx, line: &str) -> bool {
 
 /// Every tool with the roles that may call it.
 fn tools_table(ctx: &config::Ctx) -> String {
-    route::table(ctx)
+    format!("{}{}", route::table(ctx), plugins::mcp_tools_report(ctx))
 }
 
 fn route_text(ctx: &config::Ctx) -> String {

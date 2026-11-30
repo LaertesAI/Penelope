@@ -79,7 +79,7 @@ pub const GROUPS: &[Group] = &[
     Group { key: "create", label: "New extensions", what: "new tools, skills, plugins, mods, factories, apps, workflows and cluster profiles",
             tools: &["tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "cluster_profile", "workflow_new"] },
     Group { key: "mcp", label: "External MCP tools", what: "call tools of connected MCP servers and add new servers",
-            tools: &["mcp_call", "mcp_install"] },
+            tools: &["mcp_call", "mcp_install", "plugin_install"] },
     Group { key: "memory", label: "Memory writes", what: "store and forget notes in the memory",
             tools: &["memory_note", "memory_forget"] },
 ];

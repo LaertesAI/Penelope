@@ -17,7 +17,7 @@
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,9 +54,12 @@ struct Server {
     name: String,
     /// Command, arguments, env and cwd. A change starts a new process.
     signature: String,
-    child: Child,
+    /// The process of a stdio server. None for an HTTP server.
+    child: Option<Child>,
     input: Option<ChildStdin>,
     rx: Receiver<(u64, Value)>,
+    /// The connection of a streamable HTTP server. None for a stdio server.
+    http: Option<Http>,
     next: u64,
     alive: bool,
     /// The brief extension from `initialize`, if this server announced it.
@@ -98,6 +101,8 @@ fn signature_of(server: &Value) -> String {
         "args": server["args"],
         "env": server["env"],
         "cwd": server["cwd"],
+        "url": server["url"],
+        "headers": server["headers"],
     })).unwrap_or_default()
 }
 
@@ -106,18 +111,22 @@ fn timeout_of(server: &Value, default: Duration) -> Duration {
 }
 
 fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String> {
+    if server["command"].as_str().map(str::trim).unwrap_or("").is_empty() && server["url"].as_str().map(str::trim).unwrap_or("").len() > 0 {
+        return spawn_http(name, server, signature);
+    }
     let Some(command) = server["command"].as_str().filter(|c| !c.trim().is_empty()) else {
-        return Err(format!("MCP server {} has no command (only stdio servers are supported)", name));
+        return Err(format!("MCP server {} has no command and no url", name));
     };
-    let mut cmd = Command::new(command);
+    let command = expand_vars(command).0;
+    let mut cmd = Command::new(&command);
     if let Some(args) = server["args"].as_array() {
-        cmd.args(args.iter().filter_map(|a| a.as_str()));
+        cmd.args(args.iter().filter_map(|a| a.as_str()).map(|a| expand_vars(a).0));
     }
     // Both forms are accepted: an object {"NAME": "VALUE"} and a list ["NAME=VALUE"].
     if let Some(env) = server["env"].as_object() {
         for (k, v) in env {
             match v {
-                Value::String(s) => { cmd.env(k, s); }
+                Value::String(s) => { cmd.env(k, expand_vars(s).0); }
                 Value::Null => {}
                 other => { cmd.env(k, other.to_string()); }
             }
@@ -125,12 +134,12 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
     } else if let Some(list) = server["env"].as_array() {
         for item in list.iter().filter_map(|v| v.as_str()) {
             if let Some((k, v)) = item.split_once('=') {
-                cmd.env(k.trim(), v);
+                cmd.env(k.trim(), expand_vars(v).0);
             }
         }
     }
     if let Some(cwd) = server["cwd"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
-        let dir = PathBuf::from(cwd);
+        let dir = PathBuf::from(expand_vars(cwd).0);
         if !dir.is_dir() {
             return Err(format!("MCP server {}: cwd {} is no folder", name, dir.display()));
         }
@@ -165,8 +174,14 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
             }
         }
     });
-    let mut live = Server { name: name.to_string(), signature, child, input: Some(input), rx, next: 0, alive: true,
-                             extension: None, tools: None, full: HashMap::new(), list_changed, mitos: false, attach: false };
+    let live = Server { name: name.to_string(), signature, child: Some(child), input: Some(input), rx, http: None, next: 0, alive: true,
+                         extension: None, tools: None, full: HashMap::new(), list_changed, mitos: false, attach: false };
+    handshake(live, server)
+}
+
+/// The initialize round trip and the `initialized` notice, the same for both transports.
+fn handshake(mut live: Server, server: &Value) -> Result<Server, String> {
+    let name = live.name.clone();
     let hello = live.request("initialize", json!({
         "protocolVersion": "2025-06-18", "capabilities": {"experimental": {crate::mitos::EXTENSION_ID: crate::mitos::manifest()}},
         "clientInfo": {"name": "penelope", "version": env!("CARGO_PKG_VERSION")}
@@ -183,6 +198,161 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
     Ok(live)
 }
 
+/// The connection of a streamable HTTP server (MCP 2025-06-18): one POST per message, the answer is a JSON body or an
+/// event stream, and the session id of `initialize` rides on every later request. Redirects are never followed, so a
+/// header with a key cannot reach another host.
+struct Http {
+    url: String,
+    headers: Vec<(String, String)>,
+    session: Option<String>,
+    agent: ureq::Agent,
+}
+
+/// Replaces `${NAME}` and `${NAME:-default}` with the environment variable, and `${user_config.KEY}` with
+/// `CLAUDE_PLUGIN_OPTION_KEY`, the variable Claude Code exports for a plugin option. Returns the text and the names
+/// that stayed empty. A secret is read here, at the moment of use, and never written into a registry file.
+fn expand_vars(text: &str) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut missing = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let Some(end) = after.find('}') else { out.push_str(&rest[at..]); rest = ""; break };
+        let spec = &after[..end];
+        let (name, default) = match spec.split_once(":-") { Some((n, d)) => (n, Some(d)), None => (spec, None) };
+        let var = match name.strip_prefix("user_config.") {
+            Some(key) => format!("CLAUDE_PLUGIN_OPTION_{}", key.to_uppercase().replace(['-', '.'], "_")),
+            None => name.to_string(),
+        };
+        match std::env::var(&var).ok().filter(|v| !v.is_empty()).or_else(|| default.map(str::to_string)) {
+            Some(value) => out.push_str(&value),
+            None => missing.push(var),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (out, missing)
+}
+
+fn spawn_http(name: &str, server: &Value, signature: String) -> Result<Server, String> {
+    let (url, mut missing) = expand_vars(server["url"].as_str().unwrap_or("").trim());
+    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")) {
+        return Err(format!("MCP server {}: the url must start with https:// (http:// is allowed for localhost only)", name));
+    }
+    let mut headers = Vec::new();
+    if let Some(map) = server["headers"].as_object() {
+        for (k, v) in map {
+            let Some(v) = v.as_str() else { continue };
+            let (value, m) = expand_vars(v);
+            missing.extend(m);
+            headers.push((k.clone(), value));
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Err(format!("needs config: MCP server {} uses {} in its url or headers. Export {} and try again.", name,
+                           missing.iter().map(|m| format!("${{{}}}", m)).collect::<Vec<_>>().join(", "), missing.join(", ")));
+    }
+    let (_tx, rx) = channel();
+    let live = Server { name: name.to_string(), signature, child: None, input: None, rx, next: 0, alive: true, extension: None, tools: None,
+                         full: HashMap::new(), list_changed: Arc::new(AtomicBool::new(false)), mitos: false, attach: false,
+                         http: Some(Http { url, headers, session: None, agent: ureq::AgentBuilder::new().redirects(0).build() }) };
+    handshake(live, server)
+}
+
+/// One JSON-RPC message of an event stream or a body: the answer to `id`, or a notice that changes the tool list.
+fn take_message(value: &Value, id: Option<u64>, changed: &AtomicBool) -> Option<Value> {
+    let items: Vec<&Value> = if let Some(list) = value.as_array() { list.iter().collect() } else { vec![value] };
+    let mut found = None;
+    for v in items {
+        if v["method"].as_str() == Some("notifications/tools/list_changed") {
+            changed.store(true, Ordering::SeqCst);
+        } else if id.is_some() && v["id"].as_u64() == id && (v.get("result").is_some() || v.get("error").is_some()) {
+            found = Some(v.clone());
+        }
+    }
+    found
+}
+
+impl Server {
+    /// Sends one message over HTTP. With an id it returns the JSON-RPC answer to that id; without one it returns None.
+    fn http_send(&mut self, message: &Value, id: Option<u64>, wait: Duration) -> Result<Option<Value>, String> {
+        let Some(http) = self.http.as_mut() else { return Err(format!("MCP server {} has no HTTP connection", self.name)) };
+        let mut req = http.agent.post(&http.url).timeout(wait)
+            .set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream")
+            .set("MCP-Protocol-Version", "2025-06-18");
+        if let Some(session) = &http.session {
+            req = req.set("Mcp-Session-Id", session);
+        }
+        for (k, v) in &http.headers {
+            req = req.set(k, v);
+        }
+        let response = match req.send_string(&message.to_string()) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                self.alive = code != 404 && self.alive;
+                let challenge = r.header("www-authenticate").map(|h| h.chars().take(160).collect::<String>()).unwrap_or_default();
+                let body: String = r.into_string().unwrap_or_default().chars().take(200).collect();
+                return Err(if code == 401 || code == 403 {
+                    self.alive = false;
+                    format!("needs sign-in: MCP server {} answered {}{}. It asks for OAuth or a key, and Penelope has no OAuth flow for it yet. If it takes an API key, put \"headers\": {{\"Authorization\": \"Bearer ${{ENV_NAME}}\"}} in its entry and export ENV_NAME.",
+                             self.name, code, if challenge.is_empty() { String::new() } else { format!(" ({})", challenge) })
+                } else {
+                    format!("MCP server {} answered HTTP {}: {}", self.name, code, body.replace('\n', " "))
+                });
+            }
+            Err(e) => {
+                self.alive = false;
+                return Err(format!("MCP server {} did not answer over HTTP: {}", self.name, e));
+            }
+        };
+        if let Some(session) = response.header("mcp-session-id") {
+            if let Some(http) = self.http.as_mut() { http.session = Some(session.to_string()); }
+        }
+        let status = response.status();
+        let kind = response.content_type().to_lowercase();
+        if !(200..300).contains(&status) {
+            self.alive = false;
+            return Err(format!("MCP server {} answered HTTP {}", self.name, status));
+        }
+        let Some(id) = id else { return Ok(None) };
+        let changed = self.list_changed.clone();
+        if kind.contains("text/event-stream") {
+            let mut data = String::new();
+            for line in BufReader::new(response.into_reader().take(32 * 1024 * 1024)).lines() {
+                let Ok(line) = line else { break };
+                if let Some(rest) = line.strip_prefix("data:") {
+                    if !data.is_empty() { data.push('\n'); }
+                    data.push_str(rest.trim_start());
+                } else if line.trim().is_empty() && !data.is_empty() {
+                    let event = std::mem::take(&mut data);
+                    if let Some(v) = serde_json::from_str::<Value>(&event).ok().and_then(|v| take_message(&v, Some(id), &changed)) {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+            if !data.is_empty() {
+                if let Some(v) = serde_json::from_str::<Value>(&data).ok().and_then(|v| take_message(&v, Some(id), &changed)) {
+                    return Ok(Some(v));
+                }
+            }
+            self.alive = false;
+            return Err(format!("MCP server {} ended its event stream without an answer", self.name));
+        }
+        let mut text = String::new();
+        if response.into_reader().take(32 * 1024 * 1024).read_to_string(&mut text).is_err() {
+            self.alive = false;
+            return Err(format!("MCP server {} sent a body that cannot be read", self.name));
+        }
+        match serde_json::from_str::<Value>(text.trim()).ok().and_then(|v| take_message(&v, Some(id), &changed)) {
+            Some(v) => Ok(Some(v)),
+            None => { self.alive = false; Err(format!("MCP server {} sent no answer to {}", self.name, id)) }
+        }
+    }
+}
+
 impl Server {
     fn write(&mut self, value: &Value) -> Result<(), String> {
         let Some(input) = self.input.as_mut() else {
@@ -197,6 +367,9 @@ impl Server {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        if self.http.is_some() {
+            return self.http_send(&json!({"jsonrpc": "2.0", "method": method, "params": params}), None, Duration::from_secs(20)).map(|_| ());
+        }
         self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
@@ -206,6 +379,15 @@ impl Server {
         }
         self.next += 1;
         let id = self.next;
+        if self.http.is_some() {
+            let value = self.http_send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}), Some(id), wait)?
+                .ok_or_else(|| format!("MCP server {} sent no answer to {}", self.name, method))?;
+            if let Some(e) = value.get("error") {
+                let message = e["message"].as_str().map(str::to_string).unwrap_or_else(|| e.to_string());
+                return Ok(Reply::Server(message));
+            }
+            return Ok(Reply::Ok(value["result"].clone()));
+        }
         self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = Instant::now() + wait;
         loop {
@@ -289,12 +471,16 @@ impl Server {
     /// Closes stdin, gives a well-behaved server a moment to leave, then kills it.
     fn stop(&mut self) {
         self.alive = false;
+        if self.http.is_some() {
+            return;
+        }
         if let Some(mut input) = self.input.take() {
             let _ = input.flush();
         }
         let deadline = Instant::now() + STOP_WAIT;
         loop {
-            match self.child.try_wait() {
+            let Some(child) = self.child.as_mut() else { return };
+            match child.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => {}
                 Err(_) => break,
@@ -304,8 +490,10 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1348,5 +1536,127 @@ for line in sys.stdin:
             assert!(!list(&ctx, true).contains("echo one text"));
         });
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A streamable HTTP MCP server on a free port. It answers `initialize` with a JSON body and a session id,
+    /// `tools/list` as an event stream, `tools/call` as JSON, and returns 401 when the bearer key is wrong. It records
+    /// every request line and the headers it saw.
+    fn http_server(key: &'static str) -> (String, Arc<Mutex<Vec<(String, Vec<String>)>>>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let (mut first, mut headers, mut length) = (String::new(), Vec::new(), 0usize);
+                    let _ = reader.read_line(&mut first);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() { break; }
+                        let line = line.trim().to_lowercase();
+                        if let Some(n) = line.strip_prefix("content-length:") { length = n.trim().parse().unwrap_or(0); }
+                        headers.push(line);
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    log.lock().unwrap().push((message["method"].as_str().unwrap_or("").to_string(), headers.clone()));
+                    let authorized = headers.iter().any(|h| *h == format!("authorization: bearer {}", key));
+                    let write = |stream: &mut std::net::TcpStream, status: &str, extra: &str, kind: &str, body: &str| {
+                        let _ = write!(stream, "HTTP/1.1 {}\r\n{}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, extra, kind, body.len(), body);
+                    };
+                    if !authorized {
+                        write(&mut stream, "401 Unauthorized", "WWW-Authenticate: Bearer realm=\"mcp\"\r\n", "application/json", "{}");
+                        return;
+                    }
+                    let id = message["id"].clone();
+                    match message["method"].as_str().unwrap_or("") {
+                        "initialize" => write(&mut stream, "200 OK", "Mcp-Session-Id: sess-1\r\n", "application/json",
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "web"}}}).to_string()),
+                        "notifications/initialized" => write(&mut stream, "202 Accepted", "", "text/plain", ""),
+                        "tools/list" => {
+                            let event = json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "shout", "description": "Upper-case a text", "inputSchema": {"type": "object"}}]}});
+                            write(&mut stream, "200 OK", "", "text/event-stream", &format!("event: message\ndata: {}\n\n", event));
+                        }
+                        "tools/call" => {
+                            let text = message["params"]["arguments"]["text"].as_str().unwrap_or("").to_uppercase();
+                            write(&mut stream, "200 OK", "", "application/json",
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": false}}).to_string());
+                        }
+                        _ => write(&mut stream, "200 OK", "", "application/json", &json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()),
+                    }
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    #[test]
+    fn an_http_server_is_listed_and_called_with_a_key_from_the_environment() {
+        std::env::set_var("PENELOPE_TEST_MCP_HTTP_KEY", "k-http-0123456789");
+        let dir = temp("http");
+        let (address, seen) = http_server("k-http-0123456789");
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let said = crate::plugins::mcp_add(&ctx, "web", "unused", &[], false);
+        assert!(said.contains("added"), "{}", said);
+        // The entry is an HTTP server: no command, a url, and a header that names the variable and holds no key.
+        let mut reg = crate::plugins::mcp_load(&ctx);
+        reg["servers"]["web"] = json!({"type": "http", "url": format!("{}/mcp", address), "allow": true,
+                                        "headers": {"Authorization": "Bearer ${PENELOPE_TEST_MCP_HTTP_KEY}"}});
+        std::fs::write(ctx.root.join("mcp.json"), reg.to_string()).unwrap();
+        let tools = probe(&ctx, "web").unwrap();
+        assert_eq!((tools.len(), tools[0].name.as_str()), (1, "shout"));
+        assert_eq!(call(&ctx, "web", "shout", &json!({"text": "hello"})).unwrap(), "HELLO");
+        let seen = seen.lock().unwrap();
+        let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, vec!["initialize", "notifications/initialized", "tools/list", "tools/call"], "one handshake, one list, one call");
+        assert!(seen[3].1.iter().any(|h| h == "mcp-session-id: sess-1"), "the session id of initialize rides on later requests");
+        assert!(seen[3].1.iter().any(|h| h.starts_with("accept:") && h.contains("text/event-stream")));
+        drop(seen);
+        assert!(!std::fs::read_to_string(ctx.root.join("mcp.json")).unwrap().contains("k-http-0123456789"), "the key is never written to the registry");
+        shutdown_one(&ctx, "web");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_key_says_needs_sign_in_and_a_missing_variable_says_needs_config() {
+        std::env::remove_var("PENELOPE_TEST_MCP_UNSET_KEY");
+        std::env::set_var("PENELOPE_TEST_MCP_WRONG_KEY", "wrong");
+        let dir = temp("http-auth");
+        let (address, _seen) = http_server("the-right-key");
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let reg = json!({"servers": {
+            "signin": {"type": "http", "url": format!("{}/mcp", address), "allow": true, "headers": {"Authorization": "Bearer ${PENELOPE_TEST_MCP_WRONG_KEY}"}},
+            "config": {"type": "http", "url": format!("{}/mcp", address), "allow": true, "headers": {"Authorization": "Bearer ${user_config.penelope_test_unset_key}"}},
+            "empty": {"type": "http", "url": "", "allow": true},
+            "remote": {"type": "http", "url": "http://example.com/mcp", "allow": true}}});
+        std::fs::write(ctx.root.join("mcp.json"), reg.to_string()).unwrap();
+        let signin = probe(&ctx, "signin").unwrap_err();
+        assert!(signin.starts_with("needs sign-in:") && signin.contains("401") && signin.contains("Bearer realm"), "{}", signin);
+        let config = probe(&ctx, "config").unwrap_err();
+        assert!(config.starts_with("needs config:") && config.contains("CLAUDE_PLUGIN_OPTION_PENELOPE_TEST_UNSET_KEY"), "{}", config);
+        assert!(probe(&ctx, "empty").unwrap_err().contains("no command and no url"));
+        assert!(probe(&ctx, "remote").unwrap_err().contains("must start with https://"));
+        let rows = crate::plugins::server_rows(&ctx, true);
+        let reason = |n: &str| rows.iter().find(|r| r.name == n).map(|r| r.reason.clone()).unwrap();
+        assert!(reason("signin").starts_with("needs sign-in") && reason("config").starts_with("needs config: export CLAUDE_PLUGIN_OPTION_") && reason("empty").contains("placeholder"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variables_expand_from_the_environment_with_defaults() {
+        std::env::set_var("PENELOPE_TEST_VAR_A", "alpha");
+        std::env::remove_var("PENELOPE_TEST_VAR_B");
+        assert_eq!(expand_vars("x-${PENELOPE_TEST_VAR_A}-y"), ("x-alpha-y".to_string(), vec![]));
+        assert_eq!(expand_vars("${PENELOPE_TEST_VAR_B:-fallback}").0, "fallback");
+        assert_eq!(expand_vars("${PENELOPE_TEST_VAR_B}").1, vec!["PENELOPE_TEST_VAR_B".to_string()]);
+        assert_eq!(expand_vars("${user_config.api-key}").1, vec!["CLAUDE_PLUGIN_OPTION_API_KEY".to_string()]);
+        assert_eq!(expand_vars("no variable $here {}").0, "no variable $here {}");
     }
 }

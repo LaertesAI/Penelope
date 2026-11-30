@@ -189,7 +189,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
 Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
-a capability no connected tool has: tool_search, then mcp_install with the best match. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
+a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person sees what runs and decides. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
 11. Answer briefly. Today is {today} (UTC). \
 12. Write plainly in the language of the user: the first sentence answers, claims carry a number or a name, no em dashes, \
@@ -838,6 +838,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
+        }
+        if std::env::var(crate::ask::TERMINAL_ENV).map(|v| v == "1").unwrap_or(false) {
+            servers["penelope"]["env"][crate::ask::TERMINAL_ENV] = json!("1");     // the plain front ends: a plugin install asks y/N on /dev/tty
         }
         let acp_session = crate::ask::current_session();
         if !acp_session.is_empty() {

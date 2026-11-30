@@ -353,8 +353,10 @@ penelope plugin install LINK   # clone a git plugin, or unpack a .zip, and regis
 penelope plugin import         # take over the plugins of other harnesses once
 penelope plugin list
 penelope plugin allow NAME
+penelope plugin allow --all [--yes]   # list every plugin with denied MCP tools, ask once, allow them all
+penelope mcp allow --callable   # allow every imported MCP server whose probe answered; prints what changed
 penelope plugin deny NAME
-penelope tools                 # every tool, its arguments and the roles that may call it
+penelope tools                 # every tool, its arguments and the roles that may call it; then the MCP tools per allowed server and one line per denied server
 penelope tool call NAME JSON   # one call through the same gate a model uses
 penelope route                 # roles, tools and models
 penelope agents                # the agents written with $name(...)
@@ -437,7 +439,7 @@ penelope doctor
 | `eur_per_usd` | number | The rate for the cost report, default 0.92. |
 | `global_memory` | path | The shared memory. Empty means `~/.penelope/global-memory`. |
 | `plugin_dirs` | list | Folders that `plugin import` scans. Empty means the folders of Claude, Codex, Cursor, OpenCode and `~/.penelope/plugins`. |
-| `plugin_home` | path | Where `plugin install` clones a plugin, default `~/.penelope/plugins`. |
+| `plugin_home` | path | Where `plugin install` clones a plugin, default `~/.penelope/plugins`. The model tool `plugin_install` (an install from a chat; in `penelope ask` and `chat --plain` on a terminal it asks y/N, default No; without a terminal it refuses and names `penelope plugin install TARGET`) and `/plugins install` use the same folder: a plugin folder is global, whatever project the chat runs in. Only the entry in `plugins.json` follows the root of the running chat. `.incoming-*` staging folders in it that a killed install left are removed after one hour, at the next install and at the start of every `penelope plugin` command. |
 | `clipboard` | `read`, `write` | Shell commands for the clipboard when no wl-clipboard, xclip or pbcopy is installed. Text goes in through stdin. |
 | `mode` | `auto`, `manual`, `safe`, `review`, `privacy`, `power` | The preset shown in the side panel. `penelope mode NAME` writes the fields. |
 | `modes` | `default`, and per mode `chat`, `work`, `agents`, `code`: `model`, `effort`, `tools`, `route` | The work modes. Each mode sets the tools, the model, the effort and the cost route of a chat. `/mode NAME` and Shift+Tab switch, `hand_off` and `/send` give a task to another mode. See [`docs/MODES.md`](docs/MODES.md). |

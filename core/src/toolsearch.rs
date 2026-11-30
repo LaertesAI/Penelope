@@ -350,7 +350,7 @@ fn cache_put(ctx: &Ctx, keyword: &str, body: &str, at: u64) {
     write_atomic(&cache_path(ctx), &serde_json::to_string(&v).unwrap_or_default());
 }
 
-fn http_get(keyword: &str) -> Result<String, String> {
+pub(crate) fn http_get(keyword: &str) -> Result<String, String> {
     crate::net::agent(10).get(REGISTRY).query("search", keyword).query("limit", "30").query("version", "latest").call()
         .map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())
 }
@@ -444,6 +444,11 @@ pub fn tool(ctx: &Ctx, args: &Value) -> String {
     write_atomic(&model_last_path(ctx), &serde_json::to_string(&report.candidates.iter().map(encode).collect::<Vec<_>>()).unwrap_or_default());
     format!("{}\nTo add one, call mcp_install with its exact name; the person sees what runs and decides. The person can also type /tools search {}.",
             render(&report), sanitize(&scrub(query), 120))
+}
+
+/// Stores a list as the model's last `tool_search`, so `mcp_install` can take a name from it.
+pub fn remember_for_model(ctx: &Ctx, list: &[Candidate]) {
+    write_atomic(&model_last_path(ctx), &serde_json::to_string(&list.iter().map(encode).collect::<Vec<_>>()).unwrap_or_default());
 }
 
 fn model_last_path(ctx: &Ctx) -> std::path::PathBuf { state_dir(ctx).join("tool-search-model.json") }

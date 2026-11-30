@@ -964,7 +964,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
         "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new"
-            | "mcp_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, arg(args, "name")) }),
+            | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
         "screen" => match args["action"].as_str().unwrap_or("") {
             "snapshot" | "tools" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),

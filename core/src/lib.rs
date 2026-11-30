@@ -75,6 +75,7 @@ pub mod platform;
 pub mod panel;
 pub mod permissions;
 pub mod pii;
+pub mod marketplace;
 pub mod plugins;
 pub mod privacy_bench;
 pub mod privacy;

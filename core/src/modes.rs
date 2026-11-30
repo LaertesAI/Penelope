@@ -49,7 +49,7 @@ const WORK_TOOLS: &[&str] = &[
     "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "attachment_read",
     "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
-    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install",
+    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve",
 ];
 
@@ -57,7 +57,7 @@ const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile",
     "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message",
-    "factory_new", "workflow_new", "workflow_run", "mcp_install", "skill_new", "skill",
+    "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve",
 ];
 
@@ -455,7 +455,7 @@ fn add_link(ctx: &Ctx, entry: Value) {
 /// Tools that change things outside a read: a hand-off to a mode that has more of them than the caller needs a yes.
 const RIGHTS: &[&str] = &["git_commit", "pr_create", "computer", "screen", "cursor", "cluster_start", "cluster_spawn", "cluster_respawn",
                           "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "write", "edit",
-                          "mcp_install", "workflow_new", "workflow_run"];
+                          "mcp_install", "plugin_install", "workflow_new", "workflow_run"];
 
 /// The rights the target mode has and the calling mode lacks.
 pub fn extra_rights(ctx: &Ctx, from: &str, to: &str) -> Vec<&'static str> {
