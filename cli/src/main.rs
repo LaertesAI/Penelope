@@ -8,6 +8,12 @@ use penelope_core::*;
 
 use std::io::{BufRead, IsTerminal, Write};
 
+/// `penelope tool call` must observe the same gates as a tool call made by an agent. Calling `route::dispatch`
+/// directly skipped `gates::observe`, so a level-0 board read left the session untainted.
+fn cli_tool_call(ctx: &config::Ctx, name: &str, args: &serde_json::Value) -> (String, bool) {
+    tools::dispatch_retry_plain(ctx, &route::current_role(), name, args)
+}
+
 const HELP: &str = "penelope                      chat with Penelope in the full screen interface
 penelope chat --plain         chat line by line, without the full screen interface
 penelope chat --resume N      go on with session N of the list
@@ -271,9 +277,12 @@ fn main() {
             Some("list") | None => print!("{}", forge::list(&ctx)),
             Some("call") if args.len() >= 3 => {
                 let payload: serde_json::Value = args.get(3).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_else(|| serde_json::json!({}));
-                match route::dispatch(&ctx, &args[2], &payload) {
-                    Ok(text) => println!("{}", text),
-                    Err(e) => { loom::warn(&e); std::process::exit(1); }
+                let (text, ok) = cli_tool_call(&ctx, &args[2], &payload);
+                if ok {
+                    println!("{}", text);
+                } else {
+                    loom::warn(&text);
+                    std::process::exit(1);
                 }
             }
             _ => print!("{}", forge::list(&ctx)),
@@ -1585,6 +1594,22 @@ fn doctor(ctx: &config::Ctx) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cli_tool_call_taints_the_session_after_a_level0_board_read() {
+        let dir = std::env::temp_dir().join(format!("penelope-cli-taint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = config::load(&dir.join(".penelope"));
+        ctx.cfg["board"]["enabled"] = serde_json::json!(true);
+        board::write_as(&ctx, "fact", "outside data", &[], "probe", 0, 1).unwrap();
+        gates::set_session(None);
+        assert!(gates::snapshot().is_none(), "a fresh session starts untainted");
+        let (text, ok) = cli_tool_call(&ctx, "board_read", &serde_json::json!({"query": "outside data"}));
+        assert!(ok, "the board read succeeded: {}", text);
+        assert!(text.contains("outside data"), "the level-0 entry was returned: {}", text);
+        assert!(gates::snapshot().is_some(), "level-0 board data must taint the session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_refusal_text_is_told_from_an_answer() {
         for t in ["NOT called. x", "no plugin named a", "no MCP server named a", "no standalone MCP server named a", "no worktree named a", "no folder /x", "no job 3. none"] {
