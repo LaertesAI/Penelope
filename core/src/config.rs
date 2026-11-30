@@ -60,7 +60,7 @@ pub fn default_config() -> Value {
         "global_memory": null,
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "ask": {"timeout_secs": 900, "clarify": "often", "refine": "auto"},
         "permissions": {},
         "hooks": {},
         "hooks_enabled": true,

@@ -376,6 +376,14 @@ pub struct App {
     edit_of: Option<String>,
 }
 
+/// A chat the person types into: a vague first request gets clarifying questions in the question dialog (core
+/// `refine.rs`). Tests run without them, so a fake model never waits for an answer.
+fn person_chat() -> Chat {
+    let mut chat = Chat::new();
+    chat.refine = !cfg!(test);
+    chat
+}
+
 type TurnFn = fn(&mut Chat, &Ctx, &str, &str, &mut dyn FnMut(TurnEvent)) -> Result<String, String>;
 
 fn turn_default(chat: &mut Chat, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(TurnEvent)) -> Result<String, String> {
@@ -512,7 +520,7 @@ impl App {
             busy: None, learning: false, streaming: false, thinking: String::new(), scroll: 0, page: 10, sidebar: true, tick: 0, last_key: Instant::now(), flash: None, toast: None,
             palette: art::Palette::DEFAULT, layout: mods::Layout::Side, keys: mods::Keys::default(), mod_name: None, mod_restore: None, mod_startup: None, ui: mods::Ui::default(), panel: panel::Panel::default(), panel_focus: 0,
             panel_hits: std::cell::RefCell::new(Vec::new()), turn_base: (0, 0),
-            chat: Some(Chat::new()), cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), tx, rx,
+            chat: Some(person_chat()), cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), tx, rx,
             tokens: (0, 0), turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(),
             approve_dir, allow_all: false, seen: HashSet::new(), shot: false, quit: false, session_id: None, tabs: Vec::new(), setup: false,
             intro: Instant::now(), context_refs: Vec::new(), login: None, delete_armed: None, tip: 0,
@@ -1357,7 +1365,7 @@ impl App {
         self.hist_at = None;
         self.items.clear();
         self.session_id = None;
-        self.chat = Some(Chat::new());
+        self.chat = Some(person_chat());
         self.tokens = (0, 0);
         self.turns = 0;
         self.tool_calls = 0;
@@ -1451,7 +1459,7 @@ impl App {
                 let id = self.session_id.clone().unwrap_or_default();
                 if penelope_core::sessions::delete(&self.ctx, &id) {
                     self.items.clear();
-                    self.chat = Some(Chat::new());
+                    self.chat = Some(person_chat());
                     self.session_id = None;
                     self.tokens = (0, 0);
                     self.turns = 0;
@@ -1630,7 +1638,7 @@ impl App {
         let cut = chat.drop_last_turns(&self.ctx, dropped, self.turns);
         let mut tail = String::new();
         if !cut {
-            chat = Chat::new();
+            chat = person_chat();
             self.session_id = None;
             if before > 0 {
                 tail = " · the claude command keeps its own history, so the model starts a new session without the earlier turns".to_string();
@@ -1721,7 +1729,7 @@ impl App {
                     // every finished turn, so the chat goes on from that.
                     let mut again = match chat.session.clone() {
                         Some(id) => Chat::resume(&ctx, &serde_json::json!({"id": id, "turns": chat.turns, "in": chat.input_tokens, "out": chat.output_tokens})),
-                        None => Chat::new(),
+                        None => person_chat(),
                     };
                     again.input_tokens = chat.input_tokens;
                     again.output_tokens = chat.output_tokens;
