@@ -1829,6 +1829,16 @@ impl App {
                 Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state, targets }) => {
                     self.upsert_run(runs::RunCard { id, kind, title, phase, done, total, eur, state, background: false, targets }, true);
                 }
+                Msg::Turn(TurnEvent::Tools { state, failed }) => {
+                    match state.as_str() {
+                        "connected" | "pending" => {}
+                        "restarting" => self.note("↺", "tools", "Penelope's tools did not start: a new claude process tries once more".to_string(), art::GOLD),
+                        other => self.note("◆", "tools", format!("Penelope's tools: {}", other), art::RED),
+                    }
+                    if !failed.is_empty() {
+                        self.note("◆", "tools", format!("not started: {}", failed.join(", ")), art::GOLD);
+                    }
+                }
                 Msg::Turn(TurnEvent::Masked(n)) => {
                     self.note("◆", "utis", format!("{} masked in the request before the model read it", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
                     self.refresh_side();
