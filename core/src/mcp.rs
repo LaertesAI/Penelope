@@ -217,6 +217,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_status" => Ok(crate::clusters::status_text(ctx, a["id"].as_str())),
         "cluster_kill" => Ok(crate::clusters::kill(ctx, &s("id"))),
         "cluster_dump" => Ok(crate::clusters::dump(ctx, &s("id"))),
+        "cluster_steer" => crate::clusters::steer(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_resume" => crate::clusters::resume(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_tail" => crate::clusters::part_tail(ctx, &s("id"), &s("part"), a["lines"].as_u64().unwrap_or(20) as usize),
         "cluster_respawn" => Ok(crate::clusters::respawn(ctx, &s("id"), &s("extra"))),
         // The permissions of a profile narrow an unattended run; a model may neither set, widen nor remove them here.
         "cluster_profile" if a["fields"].get("permissions").is_some() =>

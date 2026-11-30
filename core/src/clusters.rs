@@ -253,7 +253,7 @@ fn stamp() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-fn safe(name: &str) -> String {
+pub(crate) fn safe(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect()
 }
 
@@ -265,7 +265,7 @@ fn profile_dir(ctx: &Ctx) -> PathBuf {
     base(ctx).join("profiles")
 }
 
-fn cluster_dir(ctx: &Ctx, id: &str) -> PathBuf {
+pub(crate) fn cluster_dir(ctx: &Ctx, id: &str) -> PathBuf {
     base(ctx).join(safe(id))
 }
 
@@ -1741,6 +1741,15 @@ fn args_with_cwd(name: &str, args: &Value, cwd: &str) -> Value {
 
 fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_steps: usize,
              cancel: &AtomicBool, limits: Limits, watch: &Arc<Mutex<Watch>>) -> Result<Done, String> {
+    run_model_with(ctx, c, part, system, task, max_steps, cancel, limits, watch, None)
+}
+
+/// `run_model` that may start from the stored history of an earlier run of the same part (`seed`). The task then
+/// arrives as a new message after that history. A part that runs through the Claude command keeps no history here;
+/// its caller puts the earlier result into the task text instead.
+#[allow(clippy::too_many_arguments)]
+fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_steps: usize,
+                  cancel: &AtomicBool, limits: Limits, watch: &Arc<Mutex<Watch>>, seed: Option<Vec<Value>>) -> Result<Done, String> {
     let model = model_for_part(ctx, part)?;
     if let Some(family) = crate::crew::family_of(&model) {
         return Err(format!("{} slot is in training and cannot answer yet", family));
@@ -1750,7 +1759,8 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
         let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, &part.role).as_array().cloned().unwrap_or_default();
         // A stable order keeps the prompt prefix byte-identical for the provider cache.
         tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
-        let mut history = vec![crate::llm::user_message(task)];
+        let mut history = seed.unwrap_or_default();
+        history.push(crate::llm::user_message(task));
         let mut usage = crate::llm::Usage::default();
         let role = part.role.clone();
         let cluster_cwd = c.cwd.clone();
@@ -1782,6 +1792,8 @@ fn run_model(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str, max_
                 }, &mut |_| {})
         }))));
         crate::cost::record(ctx, &format!("cluster:{}", c.name), &model_name, usage.tokens_in, usage.tokens_out);
+        // The history stays on disk under the part id, so `cluster resume` can go on from it.
+        crate::orch::save_history(ctx, &c.id, &part.name, &model_name, &history);
         if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {
             return Err(format!("STUCK: {}", cause));
         }
@@ -3940,6 +3952,113 @@ pub fn send_card(ctx: &Ctx, cluster: &str, part: &str, text: &str, blocked_by: &
 pub fn veto_card(ctx: &Ctx, card: &str) -> Result<String, String> {
     let e = crate::board::set_state_as(ctx, card, "vetoed", "session", true, now())?;
     Ok(format!("card {} vetoed", e.id))
+}
+
+/// A part that can be steered or resumed: a worker part or the validator of the cluster's profile.
+fn find_part<'a>(profile: &'a Profile, name: &str) -> Option<&'a Part> {
+    profile.workers.iter().chain(profile.validator.iter()).find(|p| p.name == name)
+}
+
+/// The orchestrator sends a steer text to a running part. The part reads it at its next tool call, as the first lines
+/// after that call's result, marked as an order of the orchestrator. A cluster that is not running is refused: its
+/// parts have no next call, `resume` is the way back in.
+pub fn steer(ctx: &Ctx, id: &str, part: &str, text: &str) -> Result<String, String> {
+    let c = find_target(ctx, id)?;
+    let part = part.trim();
+    if !matches!(c.state.as_str(), "working" | "validating") {
+        return Err(format!("NOT steered. Cluster {} is {}. Only a running part reads a steer text; penelope cluster resume {} {} goes on with a finished one.", c.id, c.state, c.id, part));
+    }
+    if !c.parts.iter().any(|p| p.name == part) {
+        let names: Vec<&str> = c.parts.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!("NOT steered. Cluster {} has no part {}. Its parts: {}.", c.id, part, names.join(", ")));
+    }
+    let masked = crate::tools::guard(ctx, text.trim());
+    crate::orch::push_steer(ctx, &c.id, part, &masked)?;
+    stream_note(ctx, &c.id, &format!("STEER {} · {}", part, masked.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>()));
+    Ok(format!("steer sent to {}/{}: it reads it at its next tool call", c.id, part))
+}
+
+/// The last `n` lines of what a part did: one line per tool call from its tool log, newest last. A part without a
+/// log yet shows its state and output. For the interfaces that follow a running part.
+pub fn part_tail(ctx: &Ctx, id: &str, part: &str, n: usize) -> Result<String, String> {
+    let c = find_target(ctx, id)?;
+    let part = part.trim();
+    let run = c.parts.iter().find(|p| p.name == part).ok_or_else(|| {
+        format!("Cluster {} has no part {}. Its parts: {}.", c.id, part, c.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))
+    })?;
+    let log = cluster_dir(ctx, &c.id).join(format!("tools-{}.jsonl", safe(part)));
+    let body = fs::read_to_string(&log).unwrap_or_default();
+    let lines = crate::orch::tail_lines(&body, n.clamp(1, 200));
+    let head = format!("{}/{} · {} · {}", c.id, part, run.state, run.model);
+    if lines.is_empty() {
+        let out = if run.output.trim().is_empty() { run.error.clone() } else { run.output.clone() };
+        return Ok(format!("{}\n(no tool call yet){}", head, if out.trim().is_empty() { String::new() } else { format!("\n{}", tail(out.trim(), 600)) }));
+    }
+    Ok(format!("{}\n{}", head, lines.join("\n")))
+}
+
+/// Starts a finished, failed, stuck or killed part again with the history it stored under its part id, plus a new
+/// message (`extra`, or "continue"). The cluster itself is not run again: the new result replaces the part's output,
+/// goes into the memory and the report stream, and the validator does not run. A part whose model call kept no history
+/// (the Claude command) starts from its task and its earlier result as text. A cluster whose worktree is gone is refused.
+pub fn resume(ctx: &Ctx, id: &str, part_name: &str, extra: &str) -> Result<String, String> {
+    let mut c = find_target(ctx, id)?;
+    let part_name = part_name.trim();
+    if matches!(c.state.as_str(), "working" | "validating" | "queued" | "waiting" | "killing") {
+        return Err(format!("NOT resumed. Cluster {} is {}. Wait for it to end, or steer the part: penelope cluster steer {} {} TEXT.", c.id, c.state, c.id, part_name));
+    }
+    let profile = profile(ctx, &c.profile)?;
+    let part = find_part(&profile, part_name).cloned()
+        .ok_or_else(|| format!("NOT resumed. Profile {} has no part {}.", profile.name, part_name))?;
+    if part.role == "human" {
+        return Err("NOT resumed. A human part has no model history; ask the person again with respawn.".to_string());
+    }
+    let index = c.parts.iter().position(|p| p.name == part_name).ok_or_else(|| format!("NOT resumed. Cluster {} has no part {}.", c.id, part_name))?;
+    if !c.worktree.is_empty() && !Path::new(&c.cwd).is_dir() {
+        return Err(format!("NOT resumed. The worktree of cluster {} is gone, so the part would write into the live tree. Use cluster_respawn.", c.id));
+    }
+    let model = model_for_part(ctx, &part)?;
+    let model_name = model["model"].as_str().unwrap_or("").to_string();
+    let seed = crate::orch::load_history(ctx, &c.id, part_name, &model_name);
+    let instruction = if extra.trim().is_empty() { "Continue where you stopped and finish your part. Report the evidence.".to_string() } else { extra.trim().to_string() };
+    let earlier = c.parts[index].output.clone();
+    let (task, seeded) = match seed {
+        Some(_) => (format!("[resume from the orchestrator]\n{}", instruction), true),
+        None => (format!("Cluster task: {}\n\nYour part: {}\n\nYou ran before. Your earlier result:\n{}\n\n[resume from the orchestrator]\n{}",
+                         c.task, if part.task.is_empty() { &c.task } else { &part.task }, if earlier.trim().is_empty() { "(none)" } else { earlier.trim() }, instruction), false),
+    };
+    let system = if part.role == "judge" && profile.validator.as_ref().map(|v| v.name == part.name).unwrap_or(false) {
+        validator_system(&c, &part, &model)
+    } else {
+        worker_system(&c, &part, &model, "", &part_root(ctx, &c))
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    register_cancel(&c.id, &cancel);
+    let _guard = CancelGuard(c.id.clone());
+    let before = crate::cost::total_eur(ctx);
+    let limits = Limits { cluster: profile.budget_eur, cluster_before: before, session: crate::cost::session_budget(ctx), session_before: before };
+    let watch = Arc::new(Mutex::new(Watch::new(profile.stuck_after)));
+    stream_note(ctx, &c.id, &format!("RESUME {} · {} history", part_name, if seeded { "stored" } else { "no stored" }));
+    let out = with_cluster(&c.id, || with_part(&part.name, || run_model_with(ctx, &c, &part, &system, &task, profile.max_steps, &cancel, limits, &watch, seed)));
+    match out {
+        Ok(done) => {
+            c.parts[index].state = "done".to_string();
+            c.parts[index].output = done.text.clone();
+            c.parts[index].error.clear();
+            c.output.push_str(&format!("\n--- {} ({}, resumed) ---\n{}\n", part.name, part.slot, done.text));
+            memory_line(ctx, &c, &part, &model, &format!("resumed: {}\n\n{}", instruction, done.text), "resumed");
+            write_part_note(ctx, &c, &profile, &part, Some(&done.text), crate::notes::Status::Open);
+            c.updated = now();
+            save(ctx, &c)?;
+            stream_note(ctx, &c.id, &format!("RESUME {} · done", part_name));
+            Ok(format!("part {}/{} resumed ({} history), {:.4} EUR. The validator did not run again.\n{}", c.id, part_name,
+                       if seeded { "stored" } else { "no stored" }, budget_spent(ctx, before), tail(done.text.trim(), 1500)))
+        }
+        Err(e) => {
+            stream_note(ctx, &c.id, &format!("RESUME {} · failed: {}", part_name, e.chars().take(160).collect::<String>()));
+            Err(format!("NOT resumed. {}", e))
+        }
+    }
 }
 
 /// The tool and CLI entry: run an orchestration and return its summary.
@@ -6466,6 +6585,104 @@ mod tests {
         let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
         assert!(bodies[2].contains("edits are already in the files") && bodies[2].contains("twice"), "{}", bodies[2]);
         assert!(!bodies[0].contains("edits are already in the files"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- steer, resume, tail ----------
+
+    #[test]
+    fn a_steer_reaches_a_running_part_at_its_next_call_and_a_finished_cluster_refuses_it() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, tool_reply("tree", json!({}))),
+            (200, text_reply("done")),
+        ]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let p = profile(&ctx, "solo").unwrap();
+        let mut c = new_cluster(&ctx, &p, "steer", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        let said = steer(&ctx, &c.id, "coder", "use tabs").unwrap_err();
+        assert!(said.contains("is queued") && said.contains("resume"), "{}", said);
+        c.state = "working".to_string();
+        save(&ctx, &c).unwrap();
+        assert!(steer(&ctx, &c.id, "nobody", "x").unwrap_err().contains("no part nobody"));
+        assert!(steer(&ctx, &c.id, "coder", "  ").unwrap_err().contains("empty"));
+        assert!(steer(&ctx, &c.id, "coder", "only touch hello.txt").unwrap().contains("next tool call"));
+        let part = p.workers[0].clone();
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let watch = Arc::new(Mutex::new(Watch::new(3)));
+        let out = run_model(&ctx, &c, &part, "you are the coder", "do the task", 4, &AtomicBool::new(false), limits, &watch).unwrap();
+        assert_eq!(out.text, "done");
+        let seen = seen.lock().unwrap();
+        let second = seen[1].body.to_string();
+        assert!(second.contains("steer from the orchestrator") && second.contains("only touch hello.txt"), "{}", second);
+        assert!(!seen[0].body.to_string().contains("only touch hello.txt"), "the first request has no steer yet");
+        assert!(crate::orch::take_steer(&ctx, &c.id, "coder").is_none(), "the text was taken");
+        assert!(fs::read_to_string(cluster_dir(&ctx, &c.id).join("reports.jsonl")).unwrap().contains("STEER coder"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_part_resumes_from_its_stored_history_and_a_running_cluster_refuses() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, text_reply("first result")),
+            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, text_reply("PASS: ok")),
+            (200, text_reply("second result with the comment")),
+        ]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "resume", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        assert!(run_cluster(&ctx, &c.id).unwrap().contains("done"));
+        let history = fs::read_to_string(cluster_dir(&ctx, &c.id).join("history-coder.json")).unwrap();
+        assert!(history.contains("first result"));
+        let said = resume(&ctx, &c.id, "coder", "also add a comment").unwrap();
+        assert!(said.contains("resumed (stored history)") && said.contains("second result"), "{}", said);
+        let after = load(&ctx, &c.id).unwrap();
+        assert_eq!(after.parts[0].output, "second result with the comment");
+        assert_eq!(after.state, "done", "the cluster state does not change");
+        let seen = seen.lock().unwrap();
+        let body = seen[3].body.to_string();
+        assert!(body.contains("first result") && body.contains("also add a comment") && body.contains("resume from the orchestrator"), "{}", body);
+        drop(seen);
+        assert!(resume(&ctx, &c.id, "nobody", "").unwrap_err().contains("no part nobody"));
+        let mut running = load(&ctx, &c.id).unwrap();
+        running.state = "working".to_string();
+        save(&ctx, &running).unwrap();
+        assert!(resume(&ctx, &c.id, "coder", "").unwrap_err().contains("is working"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resume_without_stored_history_starts_from_the_task_and_the_earlier_result_and_a_gone_worktree_is_refused() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("again"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let p = profile(&ctx, "solo").unwrap();
+        let mut c = new_cluster(&ctx, &p, "text-resume", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        c.state = "failed".to_string();
+        c.parts[0].output = "half a result".to_string();
+        save(&ctx, &c).unwrap();
+        let said = resume(&ctx, &c.id, "coder", "finish it").unwrap();
+        assert!(said.contains("no stored history") && said.contains("again"), "{}", said);
+        let body = seen.lock().unwrap()[0].body.to_string();
+        assert!(body.contains("half a result") && body.contains("finish it"), "{}", body);
+        fs::remove_dir_all(&c.worktree).unwrap();
+        assert!(resume(&ctx, &c.id, "coder", "").unwrap_err().contains("worktree"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tail_of_a_part_shows_its_last_tool_calls_or_its_state() {
+        let (ctx, dir) = ctx();
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "tail", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        assert!(part_tail(&ctx, &c.id, "coder", 5).unwrap().contains("no tool call yet"));
+        assert!(part_tail(&ctx, &c.id, "nobody", 5).unwrap_err().contains("no part nobody"));
+        let log = tool_log_path(&ctx, &c, &p.workers[0]);
+        for i in 0..4 { append_tool_log(&log, "run", &json!({"command": format!("step{}", i)}), &format!("out{}", i), true); }
+        let text = part_tail(&ctx, &c.id, "coder", 2).unwrap();
+        assert!(text.contains("step2") && text.contains("step3") && !text.contains("step1"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
     }
 }

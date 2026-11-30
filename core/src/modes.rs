@@ -54,7 +54,7 @@ const WORK_TOOLS: &[&str] = &[
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
-    "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile",
+    "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile", "cluster_steer", "cluster_resume", "cluster_tail",
     "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",

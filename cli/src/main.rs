@@ -411,6 +411,32 @@ fn main() {
                     print!("{}", clusters::dump(&ctx, &id));
                 }
                 "profiles" => print!("{}", clusters::profiles_text(&ctx)),
+                "steer" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    let text = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+                    if id.is_empty() || part.is_empty() || text.trim().is_empty() { loom::warn("usage: penelope cluster steer ID PART TEXT"); std::process::exit(2); }
+                    match clusters::steer(&ctx, &id, &part, &text) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "resume" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    if id.is_empty() || part.is_empty() { loom::warn("usage: penelope cluster resume ID PART [TEXT]"); std::process::exit(2); }
+                    match clusters::resume(&ctx, &id, &part, &args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ")) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "tail" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    if id.is_empty() || part.is_empty() { loom::warn("usage: penelope cluster tail ID PART [LINES]"); std::process::exit(2); }
+                    let lines = args.get(4).and_then(|n| n.parse().ok()).unwrap_or(20);
+                    match clusters::part_tail(&ctx, &id, &part, lines) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
                 "cards" => print!("{}", penelope_core::board::cards_text(&ctx)),
                 "send" => {
                     let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
@@ -524,7 +550,7 @@ fn main() {
                     // A bare word after cluster is the goal, not a verb.
                     let goal = args[1..].join(" ");
                     if other.starts_with('-') || goal.trim().is_empty() {
-                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
+                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
                         std::process::exit(2);
                     }
                     match clusters::orchestrate(&ctx, &goal, None, true) {
