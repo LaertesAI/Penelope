@@ -214,6 +214,9 @@ fn ask_on_terminal(w: &World, prompt: &str, typed: &str) -> (i32, String) {
     (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
+// The test drives a real pseudo-terminal with util-linux `script -qfc`. BSD `script` on macOS takes other flags and
+// Windows has none; the y/N logic itself is covered by the unit tests in ask.rs and marketplace.rs on every platform.
+#[cfg(target_os = "linux")]
 #[test]
 fn on_a_terminal_penelope_ask_asks_y_n_and_installs_after_a_y() {
     if Command::new("script").arg("--version").output().is_err() { return; }
