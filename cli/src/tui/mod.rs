@@ -1834,6 +1834,11 @@ impl App {
                     self.note("◆", "utis", format!("{} masked in the request before the model read it", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
                     self.refresh_side();
                 }
+                Msg::Turn(TurnEvent::Compact { path, before, after, .. }) => {
+                    let kept = if path.is_empty() { "not stored in the memory".to_string() } else { format!("kept in {}", path) };
+                    self.note("◆", "memory", format!("history summarized, about {} to {} tokens, {}", before, after, kept), art::SEA);
+                    self.refresh_side();
+                }
                 Msg::Turn(TurnEvent::MaskedAnswer(n)) => {
                     self.note("◆", "utis", format!("{} masked in the answer before it was drawn and stored", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
                     self.refresh_side();
