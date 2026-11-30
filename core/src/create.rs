@@ -281,6 +281,8 @@ struct FactoryReq {
     at: Option<String>,
     cron: Option<String>,
     goal: String,
+    /// The person wants a yes before each run.
+    approve_each_run: bool,
 }
 
 struct Req {
@@ -351,7 +353,8 @@ fn parse(kind: Kind, args: &Value) -> Result<Req, String> {
             Value::Null => None,
             v => Some(v.clone()),
         };
-        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), cron: opt("cron"), goal })
+        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), cron: opt("cron"), goal,
+                          approve_each_run: args["approve_each_run"].as_bool().unwrap_or(false) })
     } else {
         if files.is_empty() {
             return Err(format!("NOT created. files is empty. Send the files of the {}.", kind.word()));
@@ -861,6 +864,15 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
             return Err(if e.starts_with("NOT") { e } else { format!("NOT created. {}", e) });
         }
     };
+    let mut said = said;
+    if f.approve_each_run {
+        if let Err(e) = crate::factories::set_approve_each_run(ctx, &req.name) {
+            let _ = crate::factories::remove(ctx, &req.name);
+            if let Some(path) = written { let _ = fs::remove_file(path); }
+            return Err(format!("NOT created. The approval of each run could not be stored: {}", e));
+        }
+        said.push_str("\nEach run waits for your yes in the interface (penelope factory approve yes answers it without one); without a yes the run is skipped.");
+    }
     if let Some(p) = f.permissions.as_ref() {
         if let Err(e) = crate::factories::set_permissions(ctx, &req.name, p) {
             // A factory without the narrowing the person saw must not stay: it would run with the full settings.
@@ -1077,6 +1089,20 @@ mod tests {
         let said = crate::route::dispatch_as(&ctx, "lead", "plugin_new", &plugin_args()).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);
         assert!(!ctx.root.join("plugins").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_factory_that_asks_before_each_run_stores_it_and_its_unit_carries_the_flag() {
+        let (ctx, dir) = ctx();
+        let args = json!({"name": "careful", "description": "Runs a check only after a yes", "base": "base", "every": "3h",
+                          "goal": "check the repo", "approve_each_run": true});
+        let said = run(&ctx, Kind::Factory, &args, true, &|qs| if qs[0].header == "Arm the timer" { no(qs) } else { yes(qs) }).unwrap();
+        assert!(said.contains("waits for your yes"), "{}", said);
+        assert_eq!(crate::factories::stored_spec(&ctx, "careful").unwrap()["approve_each_run"], "yes");
+        let dry = crate::factories::install(&ctx, "careful", true, false).unwrap();
+        assert!(dry.contains("--require-approval"), "{}", dry);
+        assert!(crate::factories::list_text(&ctx).contains("approval yes"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1334,7 +1360,7 @@ mod tests {
         let (ctx, dir) = ctx();
         // register_factory without the inspection: a schedule that new_factory refuses after the base profile was written.
         let req = Req { kind: Kind::Factory, name: "broken".to_string(), description: "A factory whose schedule fails late".to_string(), files: Vec::new(),
-            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, cron: None, goal: "x".to_string(),
+            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, cron: None, goal: "x".to_string(), approve_each_run: false,
                 profile: Some(json!({"workers": [{"name": "one", "role": "worker", "model": "main", "task": "Do one thing."}], "worktree": false})) }) };
         let said = register_factory(&ctx, &req, &|_| panic!("asked")).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);

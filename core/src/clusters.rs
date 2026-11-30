@@ -2630,6 +2630,9 @@ fn announce_end(ctx: &Ctx, id: &str, euro_before: f64) {
     }
     let result = format!("{} · {}/{} parts · {:.4} EUR{}", c.state, c.done, c.total, budget_spent(ctx, euro_before),
                          if c.error.trim().is_empty() { String::new() } else { format!(" · {}", c.error.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()) });
+    // A factory run is judged by what it reports, so the inbox line carries the report and not only the counts.
+    let report = crate::factories::report_line(&c.output);
+    let result = if report.is_empty() { result } else { format!("{} · {}", result, report) };
     if crate::factories::cluster_ended(ctx, &c.profile, c.state == "done", &result) {
         return;
     }

@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::fs;
 use std::sync::Mutex;
 
+/// How many days of per-day rows `usage.json` keeps.
+const DAYS_KEPT: usize = 62;
+
 /// Parallel clusters add their rows at the same time; one writer at a time keeps usage.json readable.
 static USAGE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -42,6 +45,22 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "in": me["in"].as_u64().unwrap_or(0) + tokens_in,
         "out": me["out"].as_u64().unwrap_or(0) + tokens_out
     });
+    // One row per day, so an app can show today. Rows older than DAYS_KEPT days are dropped.
+    let day = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
+    if !v["days"].is_object() { v["days"] = json!({}); }
+    let de = &mut v["days"][&day]["models"][key(role, model)];
+    *de = json!({
+        "role": role, "model": model,
+        "calls": de["calls"].as_u64().unwrap_or(0) + 1,
+        "in": de["in"].as_u64().unwrap_or(0) + tokens_in,
+        "out": de["out"].as_u64().unwrap_or(0) + tokens_out
+    });
+    if let Some(days) = v["days"].as_object_mut() {
+        while days.len() > DAYS_KEPT {
+            let Some(oldest) = days.keys().min().cloned() else { break };
+            days.remove(&oldest);
+        }
+    }
     let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
 }
 
@@ -245,6 +264,23 @@ pub fn summary(ctx: &Ctx) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_adds_a_row_for_today_and_old_days_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-days-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let old: serde_json::Map<String, Value> = (0..DAYS_KEPT).map(|n| (format!("2000-01-{:02}-{}", n % 28 + 1, n), json!({"models": {}}))).collect();
+        fs::write(ctx.root.join("usage.json"), json!({"models": {}, "days": old}).to_string()).unwrap();
+        record(&ctx, "lead", "m-1", 10, 5);
+        record(&ctx, "lead", "m-1", 1, 1);
+        let v: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+        let today = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
+        let row = &v["days"][&today]["models"]["lead|m-1"];
+        assert_eq!((row["calls"].as_u64(), row["in"].as_u64(), row["out"].as_u64()), (Some(2), Some(11), Some(6)), "{}", v);
+        assert_eq!(v["days"].as_object().unwrap().len(), DAYS_KEPT, "the oldest day must make room for today");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tokens_become_euro_and_an_unknown_model_is_marked_not_guessed() {

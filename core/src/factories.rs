@@ -188,6 +188,11 @@ fn save(ctx: &Ctx, list: &[Factory]) -> Result<(), String> {
 }
 
 /// True when a factory of this name is registered.
+/// The goal line of every factory, for the check that a repeated request is not covered already.
+pub fn goals(ctx: &Ctx) -> Vec<String> {
+    load(ctx).unwrap_or_default().into_iter().map(|f| f.goal).collect()
+}
+
 pub fn exists(ctx: &Ctx, name: &str) -> bool {
     load(ctx).map(|all| all.iter().any(|f| f.name == name)).unwrap_or(false)
 }
@@ -255,6 +260,40 @@ fn approve_run_with(ctx: &Ctx, f: &Factory, timeout: u64) -> bool {
             .map(|a| a.labels.iter().any(|l| l.eq_ignore_ascii_case("yes"))).unwrap_or(false),
         _ => false,
     }
+}
+
+/// The factory questions that wait for a yes: the `.req` files in `.penelope/approvals` whose header is `Factory`.
+/// Returns the request file and the question text.
+pub fn pending_approvals(ctx: &Ctx) -> Vec<(PathBuf, String)> {
+    let dir = ctx.root.join("approvals");
+    let mut out: Vec<(PathBuf, String)> = fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("req") { return None; }
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+        let q = v["questions"].as_array()?.first()?;
+        (q["header"].as_str() == Some("Factory")).then(|| (path, q["question"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string()))
+    }).collect();
+    out.sort();
+    out
+}
+
+/// `penelope factory approve [NAME] yes|no`: answers the waiting factory questions without the interface, for a
+/// machine that runs headless. `NAME` limits it to one factory; without it every waiting factory question is answered.
+pub fn approve(ctx: &Ctx, name: Option<&str>, yes: bool) -> Result<String, String> {
+    let label = if yes { "yes" } else { "no" };
+    let mut answered = Vec::new();
+    for (req, line) in pending_approvals(ctx) {
+        if name.map(|n| !line.starts_with(&format!("Factory {} is due", n))).unwrap_or(false) { continue; }
+        let ans = req.with_extension("ans");
+        let tmp = req.with_extension("anstmp");
+        let body = json!({"answers": [{"labels": [label], "text": null, "closed": false}]}).to_string();
+        fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &ans)).map_err(|e| format!("cannot write {}: {}", ans.display(), e))?;
+        answered.push(line);
+    }
+    if answered.is_empty() {
+        return Ok(format!("no factory waits for a yes{}.", name.map(|n| format!(" ({})", n)).unwrap_or_default()));
+    }
+    Ok(format!("answered {} for {} waiting run{}:\n{}", label, answered.len(), if answered.len() == 1 { "" } else { "s" }, answered.join("\n")))
 }
 
 /// The stored spec as one line for the list: approval, budget, rights, abort rule, rounds, results.
@@ -696,6 +735,18 @@ pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, S
     Ok(format!("factory {} · permissions: {}", name, crate::permissions::line(&clean)))
 }
 
+/// Stores `approve_each_run: yes` in the spec of the factory's profile. The unit written by `install` then carries
+/// `--require-approval`, and `factory run` waits for a yes before it starts a model.
+pub fn set_approve_each_run(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let f = find(ctx, name)?;
+    let path = ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile));
+    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read the profile of factory {}: {}", name, e))?;
+    let mut value: Value = serde_json::from_str(&text).map_err(|e| format!("the profile of factory {} is broken: {}", name, e))?;
+    if !value["spec"].is_object() { value["spec"] = json!({}); }
+    value["spec"]["approve_each_run"] = json!("yes");
+    fs::write(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
 /// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     let f = find(ctx, name)?;
@@ -818,6 +869,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
         }
     }
     let args = cluster_args(ctx, &f);
+    let started_at = now();
     let dir = log_dir(ctx, &f.name);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     let _running = RunningMark::start(&dir);
@@ -838,18 +890,28 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
                        crate::sessions::stamp(now()), code, f.profile, f.goal, stdout.trim_end(), stderr.trim_end());
     let _ = fs::OpenOptions::new().create(true).append(true).open(dir.join("runs.log"))
         .and_then(|mut file| std::io::Write::write_all(&mut file, body.as_bytes()));
+    // The command exits 0 when the cluster ended blocked or stuck, so the state of the cluster decides: a run that
+    // could not merge or finish is a failed run in the inbox, not a done one.
+    let cluster = latest_cluster(ctx, &f.profile, started_at);
+    let state = cluster.as_ref().map(|c| c.state.clone()).unwrap_or_default();
+    let cluster_ok = state.is_empty() || state == "done";
+    let report = cluster.as_ref().map(|c| report_line(&c.output)).unwrap_or_default();
+    let last_line = if report.is_empty() { stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { report };
+    let why = if cluster_ok { String::new() } else {
+        format!(" · cluster {}{}", state, cluster.as_ref().map(|c| one_line(&c.error)).filter(|e| !e.is_empty()).map(|e| format!(": {}", e.chars().take(200).collect::<String>())).unwrap_or_default())
+    };
     f.runs = f.runs.saturating_add(1);
     f.last_run = now();
-    f.last_result = format!("exit {}", code);
+    f.last_result = format!("exit {}{}", code, if cluster_ok { String::new() } else { format!(" · cluster {}", state) });
     let mut all = load(ctx)?;
     if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) { *slot = f.clone(); }
     save(ctx, &all)?;
-    let last_line = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-    notify_finished(ctx, &f.name, out.status.success(), &format!("exit {}{}", code, if last_line.is_empty() { String::new() } else { format!(" · {}", last_line) }));
+    let ok = out.status.success() && cluster_ok;
+    notify_finished(ctx, &f.name, ok, &format!("exit {}{}{}", code, why, if last_line.is_empty() { String::new() } else { format!(" · {}", last_line) }));
     let mut said = format!("factory {} ran · run {} · exit {} · profile {}\n", f.name, f.runs, code, f.profile);
     if !stdout.trim().is_empty() { said.push_str(&format!("\n{}", tail(stdout.trim_end()))); }
     if !stderr.trim().is_empty() { said.push_str(&format!("\nstderr:\n{}", tail(stderr.trim_end()))); }
-    if !out.status.success() {
+    if !ok {
         return Err(format!("NOT successful. {}", said.trim_end()));
     }
     Ok(said)
@@ -887,6 +949,19 @@ pub fn running(ctx: &Ctx) -> Vec<(String, u64, String)> {
 fn notify_finished(ctx: &Ctx, name: &str, ok: bool, result: &str) {
     let (kind, title) = if ok { ("factory_done", format!("Factory {} done", name)) } else { ("factory_failed", format!("Factory {} failed", name)) };
     let _ = crate::inbox::push(ctx, kind, &title, result, "", &format!("factory {}", name), name);
+}
+
+/// The worker report of a cluster as one line for the inbox: the part headers (`--- coder (Name) ---`) are dropped, the
+/// lines are joined with ` / ` and the text is cut at 300 characters.
+pub fn report_line(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !(l.starts_with("---") && l.ends_with("---"))).collect();
+    let text = lines.join(" / ");
+    if text.chars().count() > 300 { format!("{}...", text.chars().take(300).collect::<String>()) } else { text }
+}
+
+/// The newest cluster of `profile` that started at `since` or later.
+fn latest_cluster(ctx: &Ctx, profile: &str, since: u64) -> Option<crate::clusters::Cluster> {
+    crate::clusters::list(ctx).into_iter().filter(|c| c.profile == profile && c.started >= since && c.parent.is_none()).max_by_key(|c| c.started)
 }
 
 /// A cluster ended. When its profile belongs to a factory, the factory takes over the report: a run through
@@ -949,6 +1024,7 @@ fn help_text() -> String {
      /factory install NAME [--dry] [--yes]           show the timer; --yes writes and enables it\n\
      /factory run NAME                               run one factory now, no timer and no interface\n\
      /factory stop NAME                              stop the timer and remove its unit files\n\
+     /factory approve [NAME] yes|no                  answer the runs that wait for a yes, without the interface\n\
      /factory permissions NAME web=deny write=allow  what its runs may do (allow, ask, deny); --clear follows the settings\n\n\
      The timer starts `penelope cluster run --profile NAME GOAL` in the scheduler of this machine, so the factory\n\
      runs while Penelope is closed. Nothing is written into the user scheduler and no timer is enabled without --yes.\n"
@@ -1045,6 +1121,22 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory stop NAME".to_string()); }
             stop(ctx, &name)
         }
+        "suggest" => {
+            let found = crate::repeats::candidates(ctx);
+            if found.is_empty() {
+                return Ok(format!("no request came {} times yet. Penelope counts the words of each request you make and offers a factory on the third time; nothing is created without you.", crate::repeats::THRESHOLD));
+            }
+            let mut out = String::from("Requests you made three times or more (the words Penelope counted, not your text):\n");
+            for (count, words) in found { out.push_str(&format!("  {} times · {}\n", count, words)); }
+            out.push_str("Make one a factory with: penelope factory new NAME --profile solo --every 1d --goal \"WHAT EACH RUN DOES\"");
+            Ok(out)
+        }
+        "approve" => {
+            let answer = args.iter().skip(1).find(|a| matches!(a.as_str(), "yes" | "no")).cloned()
+                .ok_or_else(|| "usage: penelope factory approve [NAME] yes|no".to_string())?;
+            let name = args.iter().skip(1).find(|a| !matches!(a.as_str(), "yes" | "no")).cloned();
+            approve(ctx, name.as_deref(), answer == "yes")
+        }
         "permissions" | "rights" => {
             let name = args.get(1).cloned().unwrap_or_default();
             if name.is_empty() { return Err("usage: penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]".to_string()); }
@@ -1063,7 +1155,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             set_permissions(ctx, &name, &merged)
         }
-        other => Err(format!("unknown factory command {}. The commands are new, list, install, run, stop and permissions.", other)),
+        other => Err(format!("unknown factory command {}. The commands are new, list, install, run, stop, approve, suggest and permissions.", other)),
     }
 }
 
@@ -1250,6 +1342,55 @@ mod tests {
         let said = run_with_approval_timeout(&ctx, "mail", true, 0).unwrap();
         assert!(said.contains("did not run"), "{}", said);
         assert!(crate::clusters::list(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_inbox_line_of_a_run_carries_the_report_without_the_part_headers() {
+        let out = "\n--- coder (Telemach) ---\nClippy: clean.\nTests: 1 passed.\nVerdict: PASS.\n";
+        assert_eq!(report_line(out), "Clippy: clean. / Tests: 1 passed. / Verdict: PASS.");
+        assert_eq!(report_line(""), "");
+        assert!(report_line(&"x".repeat(500)).ends_with("..."));
+    }
+
+    #[test]
+    fn the_newest_cluster_of_the_profile_since_the_start_decides_the_state_of_a_run() {
+        let (ctx, dir) = ctx();
+        let base = ctx.root.join("clusters");
+        fs::create_dir_all(&base).unwrap();
+        for (id, profile, state, started) in [("a-1", "mail", "done", 100u64), ("a-2", "mail", "blocked", 200), ("b-1", "other", "done", 300)] {
+            fs::write(base.join(format!("{}.json", id)), json!({"id": id, "profile": profile, "state": state, "started": started, "output": "--- coder (T) ---\nAll good."}).to_string()).unwrap();
+        }
+        assert_eq!(latest_cluster(&ctx, "mail", 150).map(|c| c.state), Some("blocked".to_string()));
+        assert!(latest_cluster(&ctx, "mail", 250).is_none(), "an older cluster is not the run that just ended");
+        assert_eq!(latest_cluster(&ctx, "other", 0).map(|c| report_line(&c.output)), Some("All good.".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_run_is_answered_from_the_command_line() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "ask", "base", Some("1h"), None, None, "Check mail", false, false).unwrap();
+        let f = find(&ctx, "ask").unwrap();
+        assert_eq!(approve(&ctx, None, true).unwrap(), "no factory waits for a yes.");
+        for (answer, expected) in [(true, true), (false, false)] {
+            let got = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| approve_run_with(&ctx, &f, 20));
+                let mut seen = Vec::new();
+                for _ in 0..100 {
+                    seen = pending_approvals(&ctx);
+                    if !seen.is_empty() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert_eq!(seen.len(), 1, "the run must wait for an answer");
+                assert!(seen[0].1.starts_with("Factory ask is due"), "{:?}", seen);
+                assert!(approve(&ctx, Some("other"), answer).unwrap().starts_with("no factory waits"), "another name answers nothing");
+                let said = approve(&ctx, Some("ask"), answer).unwrap();
+                assert!(said.contains(if answer { "answered yes" } else { "answered no" }), "{}", said);
+                waiting.join().unwrap()
+            });
+            assert_eq!(got, expected);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

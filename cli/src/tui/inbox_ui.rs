@@ -27,6 +27,7 @@ pub fn icon(kind: &str) -> &'static str {
         "skill_learned" => "✦",
         "question_waiting" => "?",
         "message" => "✉",
+        "factory_suggestion" => "◇",
         _ => "·",
     }
 }
