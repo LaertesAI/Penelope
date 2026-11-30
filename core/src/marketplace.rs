@@ -253,6 +253,33 @@ impl Drop for Staged {
 /// Staging folders older than this are the rest of a process that was killed (Drop cannot run then).
 pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// `remove_dir_all`, and when that fails (a read-only file of a clone on Windows) the read-only flags go and it runs again.
+fn remove_dir_forced(dir: &Path) -> std::io::Result<()> {
+    fn writable(at: &Path, depth: usize) {
+        if depth > 16 { return; }
+        let Ok(entries) = fs::read_dir(at) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                let mut perm = meta.permissions();
+                if perm.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    let _ = fs::set_permissions(&path, perm);
+                }
+                if meta.is_dir() { writable(&path, depth + 1); }
+            }
+        }
+    }
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            writable(dir, 0);
+            fs::remove_dir_all(dir)
+        }
+    }
+}
+
 /// Removes `.incoming-*` folders in the plugin home that were last changed more than `older_than` ago. A folder that
 /// another install is filling right now is young and stays. Returns the names removed.
 pub fn clean_stale_older(home: &Path, older_than: std::time::Duration) -> Vec<String> {
@@ -264,7 +291,7 @@ pub fn clean_stale_older(home: &Path, older_than: std::time::Duration) -> Vec<St
         let Ok(meta) = e.metadata() else { continue };
         if !meta.is_dir() { continue; }
         let age = meta.modified().ok().and_then(|m| std::time::SystemTime::now().duration_since(m).ok()).unwrap_or_default();
-        if age > older_than && fs::remove_dir_all(e.path()).is_ok() {
+        if age > older_than && remove_dir_forced(&e.path()).is_ok() {
             removed.push(name);
         }
     }
@@ -695,6 +722,21 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Sets the modification time of a folder. Windows opens a folder for writing only with the backup flag.
+    fn age_folder(dir: &Path, when: std::time::SystemTime) {
+        let mut open = fs::OpenOptions::new();
+        open.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            open.custom_flags(0x0200_0000);   // FILE_FLAG_BACKUP_SEMANTICS
+        }
+        #[cfg(not(windows))]
+        open.read(true).write(false);
+        let file = open.open(dir).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
     #[test]
     fn stale_staging_folders_go_and_young_ones_stay() {
         let (ctx, base) = setup("stale");
@@ -704,14 +746,14 @@ mod tests {
         let plugin = home.join("real-plugin");
         for d in [&old, &young, &plugin] { fs::create_dir_all(d.join("fetched")).unwrap(); }
         let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        fs::File::open(&old).unwrap().set_modified(two_hours_ago).unwrap();
-        fs::File::open(&plugin).unwrap().set_modified(two_hours_ago).unwrap();
+        age_folder(&old, two_hours_ago);
+        age_folder(&plugin, two_hours_ago);
         // The next install clears the stale one: stage() runs the cleaning before it makes its own folder.
         let removed = clean_stale(&ctx);
         assert_eq!(removed, vec![".incoming-111-1".to_string()]);
         assert!(!old.exists() && young.exists() && plugin.exists(), "only an old .incoming-* folder goes");
         // A stage() of a bad folder also cleans first.
-        fs::File::open(&young).unwrap().set_modified(two_hours_ago).unwrap();
+        age_folder(&young, two_hours_ago);
         let plan = Plan { label: "x".to_string(), from: "x".to_string(), origin: Origin::Dir(base.join("no-such-dir")), from_model: false };
         assert!(stage(&ctx, &plan).is_err());
         assert!(!young.exists(), "the install removed the stale folder");
