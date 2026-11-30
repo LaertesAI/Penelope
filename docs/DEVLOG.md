@@ -2045,3 +2045,11 @@ with a systemd user timer, a factory created from a chat request, the approval o
   failure, `penelope ask --json` prints a `tools` line, ACP logs it.
 - **Checked.** The claude command starts a stdio server again by itself when it dies during a session (a server that
   exits after its first call answered the next turn), so only a server that cannot start needs the guard.
+- **A server that dies.** The MCP server writes its process id into `PENELOPE_MCP_PIDFILE` (set when the chat starts
+  the long-lived claude process). Before a turn reuses that process, a server whose process is gone ends it; the event
+  `tools` says `restarting` and a new process with a new server resumes the session. `Chat::reconnect` does the same
+  on request: the "Neu verbinden" of the desktop. Test: the server is killed between two turns, the second turn runs on
+  a new process and reports `connected`.
+- **Every path keeps its tools.** The auto route runs its weak phase as a normal claude turn with the full MCP config.
+  `weak.rs` stays without tools on purpose: it condenses command output, pages and summaries, text from outside that
+  must not reach a tool.
