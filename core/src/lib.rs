@@ -90,6 +90,7 @@ pub mod scrape;
 pub mod screen;
 pub mod search;
 pub mod server;
+pub mod sessindex;
 pub mod sessions;
 pub mod setup;
 pub mod skills;

@@ -91,8 +91,10 @@ penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin I
 penelope inbox [list|unread|read ID|read-all|clear|json]
                               the events of factories, clusters, workflows, the memory and other sessions (.penelope/inbox.jsonl)
 penelope task add TITLE [--body TEXT] [--after t1,t2] [--cluster PROFILE]
-penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID
+penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID|graph [--json]
                               the durable task board in .penelope/tasks; `task timer --yes` installs the timer that runs `task tick`
+penelope task resume [--list] continue the cards and clusters that were running when the process ended
+penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
 penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
 penelope runs [--json]        the clusters, workflows and factories that run now, with their phase, parts and cost
 penelope crew                 the eight model families and what does each job today
