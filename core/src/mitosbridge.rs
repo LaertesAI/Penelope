@@ -188,12 +188,16 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-/// Compares two byte strings in time that does not depend on where they differ.
+/// Compares two byte strings in time that depends on the longer input only. The loop runs over every position of the
+/// longer string, a missing byte counts as 0, and the length difference goes into the accumulator.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let mut acc = (a.len() ^ b.len()) as u64;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        acc |= (x ^ y) as u64;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    acc == 0
 }
 
 /// A variable that probably holds a secret: `*_API_KEY` and `PENELOPE_*_TOKEN`.
@@ -3068,6 +3072,17 @@ if mode.endswith("stubborn"):
             Ok(_) => false,
             Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
         }
+    }
+
+    #[test]
+    fn ct_eq_compares_equal_different_and_unequal_length() {
+        assert!(ct_eq(b"token", b"token"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"token", b"tokeN"), "same length, one byte differs");
+        assert!(!ct_eq(b"token", b"toke"), "shorter");
+        assert!(!ct_eq(b"toke", b"token"), "longer");
+        assert!(!ct_eq(b"token", b"token\0"), "a trailing zero byte is not padding");
+        assert!(!ct_eq(b"", b"x"));
     }
 
     #[test]

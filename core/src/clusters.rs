@@ -3513,12 +3513,20 @@ fn record_shadow(ctx: &Ctx, run: &ShadowRun) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
+/// The profile a shadow runs with. A shadow that may write gets a worktree, so it never touches the live tree. Inside a
+/// task of `penelope eval` it gets none: the task works in its scratch folder and the check looks only there, the same
+/// rule `profile` applies to every other path.
+fn shadow_profile(ctx: &Ctx, name: &str) -> Result<Profile, String> {
+    let mut p = profile(ctx, name)?;
+    if writes_files(&p) && !crate::eval::in_eval_task() { p.worktree = true; }
+    Ok(p)
+}
+
 /// Runs one shadow profile beside a finished main cluster, compares the two and records the match rate. The shadow is
 /// a top-level sibling, not a child: it does not change the main tree's max_models and it never merges a patch.
 fn run_shadow(ctx: &Ctx, main_id: &str, shadow_name: &str, session_before: Option<f64>) -> Result<(ShadowRun, Cluster), String> {
     let main = load(ctx, main_id)?;
-    let mut p = profile(ctx, shadow_name)?;
-    if writes_files(&p) { p.worktree = true; }
+    let p = shadow_profile(ctx, shadow_name)?;
     let label = format!("{}-shadow-{}", main.name, shadow_name);
     let mut s = new_cluster(ctx, &p, &label, &main.task, None, Vec::new(), 0)?;
     s.shadow = true;
@@ -5188,6 +5196,22 @@ mod tests {
         assert!(!shadow.worktree.is_empty(), "a writing shadow always gets its own worktree");
         assert_eq!(fs::read_to_string(Path::new(&shadow.worktree).join("hello.txt")).unwrap(), "shadow\n");
         assert!(shadow.match_rate.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shadow_gets_a_worktree_except_inside_an_eval_task() {
+        let (ctx, dir) = ctx();
+        write_profile(&ctx, "writer", json!({
+            "name": "writer",
+            "workers": [{"name": "one", "role": "worker", "model": "main", "task": "Change the file."}],
+            "max_models": 2, "max_depth": 1, "retries": 0, "worktree": false
+        }));
+        assert!(shadow_profile(&ctx, "writer").unwrap().worktree, "a normal shadow that writes gets a worktree");
+        let work = dir.join("scratch-task");
+        fs::create_dir_all(&work).unwrap();
+        let in_eval = crate::eval::with_eval_task(&work, || shadow_profile(&ctx, "writer").unwrap());
+        assert!(!in_eval.worktree, "a shadow inside an eval task creates no worktree");
         let _ = fs::remove_dir_all(&dir);
     }
 

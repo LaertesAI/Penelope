@@ -660,7 +660,6 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let tree = crate::gates::before_call(ctx, name, args);
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
-    crate::gates::observe(ctx, name, args);
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
     let text = if hooked.is_empty() { text } else { format!("{}\n{}", text.trim_end(), hooked) };
