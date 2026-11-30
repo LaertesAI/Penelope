@@ -272,7 +272,7 @@ fn find(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
             _ => return Err(Fail::Params("limit must be an integer from 1 to 20".into())),
         },
     };
-    let pointers = crate::graph::cached(ctx).find(query, limit, allow_person);
+    let pointers = crate::graph::cached_for_query(ctx, query).find(query, limit, allow_person);
     if pointers.is_empty() {
         return Ok(Reply { text: format!("unknown: nothing stored about \"{}\"; note it after the session with memory_add", one_line(query).chars().take(80).collect::<String>()), level: 1 });
     }
