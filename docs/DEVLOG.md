@@ -2003,3 +2003,27 @@ Second review round, same branch:
   50 s for a server that hangs). The gate refreshes `seen` for trusted records too, and a probe that reads no list is
   not repeated for an hour.
 - Tests: 6 new in `toolscan.rs`, 1 in `vet.rs`.
+
+## Apps and factories end to end (branch `feat/apps-factories-e2e`, 2026-11-30)
+
+Checked by hand in a sandbox folder: `app new/install/on/show/open/update/remove` with a real app, `factory new/install/run/stop`
+with a systemd user timer, a factory created from a chat request, the approval of each run, and the repeated request.
+
+- **App data.** An HTML app opens from a `file://` page and could not read anything. The manifest now takes
+  `"data": ["usage.json"]` (at most 8 paths below `.penelope`, needs the `files` right). `penelope app open NAME` (and
+  `show`, F7, `/app`) writes `.penelope-data.js` (`window.PENELOPE_DATA = {...}`) through the read gate of the app and
+  then opens the page. The file is not part of an update copy. `apps/token-budget/` is the sample: tokens per model for
+  today, this month and all time from `usage.json`.
+- **Per-day usage.** `usage.json` gets `days` (62 days kept), written next to `months` by `cost::record`.
+- **Folder update.** `penelope app update NAME` copies the source folder again when the app was installed from a folder
+  that still exists; before, only git apps could update.
+- **Approval from the model.** The tool `factory_new` takes `approve_each_run`; the stored spec makes the unit carry
+  `--require-approval`. `penelope factory approve [NAME] yes|no` answers the waiting question without the interface.
+- **Factory result.** The inbox line of a run carries the worker report (before: the footer of `cluster run`). A run
+  whose cluster ended blocked or stuck is `factory_failed` with the cluster state (before: `factory_done`, exit 0).
+- **Repeated requests.** `repeats.rs` counts the words of each main-turn request in `.penelope/requests.json` (no
+  message text). The third occurrence, two minutes or more after the one before, puts one line in the inbox
+  (`factory_suggestion`) and prints it after the answer of `penelope ask` and `chat --plain`. Nothing is created.
+  `penelope factory suggest` lists the counted requests; `"suggest_factories": false` switches it off.
+- **Not done.** The desktop app does not print the line itself; it appears in its inbox. A factory with a worktree
+  profile merges untracked build files such as a new `Cargo.lock` and can end blocked; the run now says so.

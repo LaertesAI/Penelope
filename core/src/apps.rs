@@ -24,6 +24,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MANIFEST: &str = ".penelope-app.json";
 pub const ALT_MANIFEST: &str = "app.json";
+/// The data snapshot Penelope writes next to an HTML app when it opens it. The page loads it with a script tag.
+pub const DATA_FILE: &str = ".penelope-data.js";
+const MAX_DATA_ENTRIES: usize = 8;
 const MAX_MANIFEST: u64 = 512 * 1024;
 const MAX_DATA: u64 = 2 * 1024 * 1024;
 const MAX_COPY_FILES: usize = 4_000;
@@ -122,6 +125,8 @@ pub struct App {
     pub view: View,
     pub rights: Rights,
     pub source: String,
+    /// Files below `.penelope` that the opener copies into the data snapshot. Needs the `files` right.
+    pub data: Vec<String>,
 }
 
 fn now_secs() -> u64 {
@@ -245,6 +250,17 @@ fn parse_app(dir: &Path, folder: &str, manifest: &Value) -> Result<App, String> 
         (None, Some(name)) => return Err(format!("unknown built-in view {}. Use clusters or an entry HTML path.", name)),
         (None, None) => return Err(format!("the manifest has no entry HTML and no built-in view (clusters)")),
     };
+    let mut data = Vec::new();
+    for item in manifest["data"].as_array().cloned().unwrap_or_default() {
+        let text = item.as_str().ok_or_else(|| "every entry of \"data\" is a path below .penelope".to_string())?;
+        data.push(clean_relative(text)?.to_string_lossy().replace('\\', "/"));
+    }
+    if data.len() > MAX_DATA_ENTRIES {
+        return Err(format!("\"data\" lists {} files, at most {} are allowed", data.len(), MAX_DATA_ENTRIES));
+    }
+    if !data.is_empty() && !rights.files && !matches!(view, View::Clusters) {
+        return Err("\"data\" reads files below .penelope, so the app needs the files right: \"rights\": {\"files\": true}".to_string());
+    }
     Ok(App {
         name,
         folder: folder.to_string(),
@@ -254,6 +270,7 @@ fn parse_app(dir: &Path, folder: &str, manifest: &Value) -> Result<App, String> 
         view,
         rights,
         source,
+        data,
     })
 }
 
@@ -578,8 +595,40 @@ pub fn cluster_view(ctx: &Ctx, app: &App) -> Result<String, String> {
     Ok(out)
 }
 
+/// Writes `.penelope-data.js` into the app folder: `window.PENELOPE_DATA = {"usage.json": ..., "_generated": SECONDS}`.
+/// Every file goes through the read gate of the app (the `files` right, a path inside `.penelope`, 2 MB at most), so a
+/// page in the browser sees only what the manifest listed. A missing file is `null`, not an error: the page shows an
+/// empty state. Returns the number of files that were read.
+pub fn refresh_data(ctx: &Ctx, app: &App) -> Result<usize, String> {
+    if app.data.is_empty() {
+        return Ok(0);
+    }
+    let mut map = serde_json::Map::new();
+    let mut read = 0usize;
+    for rel in &app.data {
+        let value = match app.file_text(ctx, rel) {
+            Ok(text) => {
+                read += 1;
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+            }
+            Err(e) if e.starts_with("no file or folder") => Value::Null,
+            Err(e) => return Err(e),
+        };
+        map.insert(rel.clone(), value);
+    }
+    map.insert("_generated".to_string(), json!(now_secs()));
+    let body = serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?;
+    // `</` cannot end a script block inside a .js file, but a page may inline the file; keep it inert anyway.
+    let text = format!("window.PENELOPE_DATA = {};\n", body.replace("</", "<\\/"));
+    let dir = fs::canonicalize(&app.dir).map_err(|e| format!("cannot read the app folder: {}", e))?;
+    fs::write(dir.join(DATA_FILE), text).map_err(|e| format!("cannot write {}: {}", DATA_FILE, e))?;
+    Ok(read)
+}
+
 /// Opens the HTML entry of an app in the browser. The launcher does this, not the app, so no shell right is needed.
-pub fn open_in_browser(app: &App) -> Result<String, String> {
+/// The data snapshot is refreshed first, so the page shows the numbers of this minute.
+pub fn open_in_browser(ctx: &Ctx, app: &App) -> Result<String, String> {
+    refresh_data(ctx, app)?;
     let path = app.entry_path()?;
     let shown = crate::files::show(&path);
     #[cfg(windows)]
@@ -667,7 +716,7 @@ fn copy_tree_with(from: &Path, to: &Path, keep_git: bool) -> Result<usize, Strin
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             let meta = fs::symlink_metadata(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || name == DATA_FILE {
                 continue;
             }
             if meta.is_dir() {
@@ -704,19 +753,23 @@ fn git_clone(target: &str, staging: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The refusal of an unattended install or update. It names the two config keys, the rights this app asks for as
+/// the value of `apps.rights`, and the interactive command that needs no config.
 fn config_grants(ctx: &Ctx, app: &App, verb: &str) -> Result<(), String> {
     let section = &ctx.cfg["apps"];
     let config = crate::files::show(&ctx.root.join("config.json"));
+    let command = if verb == "updated" { format!("penelope app update {}", app.name) } else { format!("penelope app install {}", app.source) };
+    let rights_json = format!("{{{}}}", app.rights.names().iter().map(|n| format!("\"{}\": true", n)).collect::<Vec<_>>().join(", "));
     if !section["allow_install"].as_bool().unwrap_or(false) {
-        return Err(format!("NOT {}. No person can answer yes here. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
-                           verb, config));
+        return Err(format!("NOT {}. No person can answer yes here. Set apps.allow_install=true and apps.rights={} in {} and use --yes, or run `{}` in a terminal and answer y.",
+                           verb, rights_json, config, command));
     }
     let allowed = Rights::parse(&section["rights"]);
     let missing = app.rights.missing_from(allowed);
     if !missing.is_empty() {
-        return Err(format!("NOT {}. app {} asks for the right{} {} and no person can grant {} here. Add {} under \"apps\": {{\"rights\": ...}} in {}.",
+        return Err(format!("NOT {}. app {} asks for the right{} {} and no person can grant {} here. Set apps.rights={} (now {}) in {}, or run `{}` in a terminal and answer y.",
                            verb, app.name, if missing.len() == 1 { "" } else { "s" }, missing.join(", "),
-                           if missing.len() == 1 { "it" } else { "them" }, missing.join(", "), config));
+                           if missing.len() == 1 { "it" } else { "them" }, rights_json, allowed.summary(), config, command));
     }
     Ok(())
 }
@@ -860,34 +913,42 @@ pub fn prepare(ctx: &Ctx, target: &str, unattended: bool) -> Result<Prepared, St
     Ok(Prepared { app, source, staging, target: final_dir, check: checked.summary(), update: false, version_before: None })
 }
 
-/// Stages an update of a git-installed app: copy the installed folder with `.git`, `git pull --ff-only` there, check
-/// the result. The live folder is not touched before `commit`; a refused pull or check removes the copy.
+/// Stages an update of a git-installed app (copy the installed folder with `.git`, `git pull --ff-only` there) or of a
+/// folder app (copy its source folder again), then checks the result. The live folder is not touched before `commit`; a refused pull or check removes the copy.
 pub fn prepare_update(ctx: &Ctx, name: &str, unattended: bool) -> Result<Prepared, String> {
     let app = find(ctx, name).ok_or_else(|| format!("no app named {}. /app list shows the names.", name.trim()))?;
     let base = fs::canonicalize(apps_dir(ctx)).unwrap_or_else(|_| apps_dir(ctx));
     if !app.dir.starts_with(&base) {
         return Err(format!("NOT updated. {} is not below {}", app.dir.display(), base.display()));
     }
-    if !app.dir.join(".git").exists() {
-        return Err(format!("NOT updated. app {} was not installed from git, so it has no source to pull. \
-                            A ZIP or folder app is replaced with /app remove and /app install.", app.name));
-    }
     let staging = base.join(format!(".{}-update-{}", safe(&app.folder), stamp()));
-    if let Err(e) = copy_tree_with(&app.dir, &staging, true) {
-        cleanup(&staging);
-        return Err(format!("NOT updated. {}", e));
-    }
-    let out = match Command::new("git").args(["-C", &staging.to_string_lossy(), "pull", "--ff-only"]).output() {
-        Ok(o) => o,
-        Err(e) => {
+    let local_source = Path::new(&app.source).is_dir();
+    if app.dir.join(".git").exists() {
+        if let Err(e) = copy_tree_with(&app.dir, &staging, true) {
             cleanup(&staging);
-            return Err(format!("NOT updated. git could not start: {}", e));
+            return Err(format!("NOT updated. {}", e));
         }
-    };
-    if !out.status.success() {
-        cleanup(&staging);
-        return Err(format!("NOT updated. git pull said: {}. The installed app {} stays untouched.",
-                           String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>(), app.name));
+        let out = match Command::new("git").args(["-C", &staging.to_string_lossy(), "pull", "--ff-only"]).output() {
+            Ok(o) => o,
+            Err(e) => {
+                cleanup(&staging);
+                return Err(format!("NOT updated. git could not start: {}", e));
+            }
+        };
+        if !out.status.success() {
+            cleanup(&staging);
+            return Err(format!("NOT updated. git pull said: {}. The installed app {} stays untouched.",
+                               String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>(), app.name));
+        }
+    } else if local_source {
+        // A folder install: the update copies the source folder again, so the edit-install loop of a new app is one command.
+        if let Err(e) = copy_tree(Path::new(&app.source), &staging) {
+            cleanup(&staging);
+            return Err(format!("NOT updated. {}", e));
+        }
+    } else {
+        return Err(format!("NOT updated. app {} was not installed from git or from a folder that still exists, so it has no source to pull. \
+                            A ZIP app is replaced with /app remove and /app install.", app.name));
     }
     let checked = crate::plugins::check(&staging);
     if let Some(refusal) = checked.refusal("updated") {
@@ -1058,7 +1119,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 return install(ctx, &target, true);
             }
             if !std::io::stdin().is_terminal() {
-                return Err(format!("NOT installed. A pipe cannot answer yes. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
+                return Err(format!("NOT installed. A pipe cannot answer yes. Run the command in a terminal and answer y, or set apps.allow_install=true and apps.rights (the rights the app asks for, such as {{\"files\": true}}) in {} and add --yes.",
                                    crate::files::show(&ctx.root.join("config.json"))));
             }
             let prepared = prepare(ctx, &target, false)?;
@@ -1093,7 +1154,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 return update(ctx, &name, true);
             }
             if !std::io::stdin().is_terminal() {
-                return Err(format!("NOT updated. A pipe cannot answer yes. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
+                return Err(format!("NOT updated. A pipe cannot answer yes. Run the command in a terminal and answer y, or set apps.allow_install=true and apps.rights (the rights the app asks for, such as {{\"files\": true}}) in {} and add --yes.",
                                    crate::files::show(&ctx.root.join("config.json"))));
             }
             let prepared = prepare_update(ctx, &name, false)?;
@@ -1131,11 +1192,27 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             let app = find(ctx, name).ok_or_else(|| format!("no app named {}. /app list shows the names.", name.trim()))?;
             match &app.view {
                 View::Clusters => cluster_view(ctx, &app),
-                View::Html(_) => Ok(format!("app {} is an HTML app · {}\n/app opens it in the browser.",
-                                            app.name, crate::files::show(&app.entry_path()?))),
+                View::Html(_) => {
+                    let files = refresh_data(ctx, &app)?;
+                    Ok(format!("app {} is an HTML app · {}{}\npenelope app open {} opens it in the browser.",
+                               app.name, crate::files::show(&app.entry_path()?),
+                               if app.data.is_empty() { String::new() } else { format!(" · data snapshot: {} of {} files read", files, app.data.len()) },
+                               app.name))
+                }
             }
         }
-        other => Err(format!("app {} is none of list, install LINK|DIR|ZIP [--yes], update NAME [--yes], on NAME, off, remove NAME, show NAME", other)),
+        "open" => {
+            let name = args.get(1).map(String::as_str).unwrap_or("");
+            if name.trim().is_empty() {
+                return Err("usage: penelope app open NAME".to_string());
+            }
+            let app = find(ctx, name).ok_or_else(|| format!("no app named {}. penelope app list shows the names.", name.trim()))?;
+            match &app.view {
+                View::Clusters => cluster_view(ctx, &app),
+                View::Html(_) => open_in_browser(ctx, &app),
+            }
+        }
+        other => Err(format!("app {} is none of list, install LINK|DIR|ZIP [--yes], update NAME [--yes], on NAME, off, remove NAME, show NAME, open NAME", other)),
     }
 }
 
@@ -1369,6 +1446,45 @@ mod tests {
     }
 
     #[test]
+    fn an_html_app_gets_a_data_snapshot_and_a_folder_app_updates_from_its_source() {
+        let (root, mut ctx) = temp("data-snapshot");
+        let source = app_folder(&root, "budget", json!({"name": "budget", "version": "1.0.0", "entry": "index.html",
+                                                        "data": ["usage.json", "missing.json"], "rights": {"files": true}}));
+        fs::write(source.join("index.html"), "<script src=\".penelope-data.js\"></script>\n").unwrap();
+        fs::write(ctx.root.join("usage.json"), "{\"models\": {\"a|m\": {\"in\": 5}}}").unwrap();
+        ctx.cfg["apps"] = json!({"allow_install": true, "rights": {"files": true}});
+        install(&ctx, &source.to_string_lossy(), true).unwrap();
+        let app = find(&ctx, "budget").unwrap();
+        assert_eq!(app.data, vec!["usage.json".to_string(), "missing.json".to_string()]);
+        assert!(!app.dir.join(DATA_FILE).exists(), "the snapshot is written when the app opens, not at the install");
+        assert_eq!(refresh_data(&ctx, &app).unwrap(), 1, "one of two files exists");
+        let text = fs::read_to_string(app.dir.join(DATA_FILE)).unwrap();
+        assert!(text.starts_with("window.PENELOPE_DATA = {") && text.contains("\"in\":5") && text.contains("\"missing.json\":null"), "{}", text);
+
+        // The update copies the source folder again; the snapshot is not part of the copy.
+        fs::write(source.join(MANIFEST), json!({"name": "budget", "version": "1.1.0", "entry": "index.html",
+                                                "data": ["usage.json"], "rights": {"files": true}}).to_string()).unwrap();
+        let report = update(&ctx, "budget", true).unwrap();
+        assert!(report.contains("app budget 1.0.0 -> 1.1.0 updated"), "{}", report);
+        assert!(!find(&ctx, "budget").unwrap().dir.join(DATA_FILE).exists());
+        assert_eq!(fs::read_dir(ctx.root.join("apps")).unwrap().count(), 1, "a staging or backup folder stayed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_data_entry_needs_the_files_right_and_stays_inside_penelope() {
+        let (root, _ctx) = temp("data-rights");
+        let no_right = app_folder(&root, "norights", json!({"name": "norights", "entry": "index.html", "data": ["usage.json"], "rights": []}));
+        fs::write(no_right.join("index.html"), "<p>x</p>").unwrap();
+        let error = load_dir(&no_right).unwrap_err();
+        assert!(error.contains("files right"), "{}", error);
+        let escape = app_folder(&root, "escape", json!({"name": "escape", "entry": "index.html", "data": ["../secret.txt"], "rights": {"files": true}}));
+        fs::write(escape.join("index.html"), "<p>x</p>").unwrap();
+        assert!(load_dir(&escape).is_err(), "a data path may not leave .penelope");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_dangerous_update_is_refused_and_leaves_the_old_app_untouched() {
         let (root, ctx) = temp("update-danger");
         let manifest = json!({"name": "watched", "version": "1.0.0", "view": "clusters"});
@@ -1446,9 +1562,13 @@ mod tests {
         let source = clean_app(&root, "quiet");
         let error = prepare(&ctx, &source.to_string_lossy(), true).unwrap_err();
         assert!(error.contains("allow_install"), "{}", error);
+        // The refusal names both keys, the rights the app asks for and the interactive command.
+        assert!(error.contains("apps.allow_install=true") && error.contains("apps.rights={\"files\": true}")
+                && error.contains("`penelope app install ") && error.contains("quiet`"), "{}", error);
         ctx.cfg["apps"] = json!({"allow_install": true, "rights": {"files": false}});
         let error = prepare(&ctx, &source.to_string_lossy(), true).unwrap_err();
         assert!(error.contains("files") && error.contains("no person can grant"), "{}", error);
+        assert!(error.contains("apps.rights={\"files\": true}") && error.contains("penelope app install"), "{}", error);
         ctx.cfg["apps"]["rights"]["files"] = json!(true);
         let report = install(&ctx, &source.to_string_lossy(), true).unwrap();
         assert!(report.contains("app quiet 1.0.0 installed"), "{}", report);

@@ -20,6 +20,7 @@ use crate::config::Ctx;
 use crate::plugins::Finding;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 40;
@@ -281,6 +282,8 @@ struct FactoryReq {
     at: Option<String>,
     cron: Option<String>,
     goal: String,
+    /// The person wants a yes before each run.
+    approve_each_run: bool,
 }
 
 struct Req {
@@ -351,7 +354,8 @@ fn parse(kind: Kind, args: &Value) -> Result<Req, String> {
             Value::Null => None,
             v => Some(v.clone()),
         };
-        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), cron: opt("cron"), goal })
+        Some(FactoryReq { permissions, base, profile, every: opt("every"), at: opt("at"), cron: opt("cron"), goal,
+                          approve_each_run: args["approve_each_run"].as_bool().unwrap_or(false) })
     } else {
         if files.is_empty() {
             return Err(format!("NOT created. files is empty. Send the files of the {}.", kind.word()));
@@ -723,8 +727,46 @@ fn summary_text(req: &Req, lines: &[String], target: &Path) -> Result<String, St
 pub fn tool(ctx: &Ctx, kind: Kind, args: &Value) -> Result<String, String> {
     let timeout = crate::ask::timeout_secs(ctx);
     run(ctx, kind, args, crate::ask::main_turn_here(), &|qs| {
-        if crate::clarify::can_ask() { crate::ask::ask_confirm(qs, timeout) } else { Reply::Nobody }
+        if crate::clarify::can_ask() {
+            crate::ask::ask_confirm(qs, timeout)
+        } else if crate::ask::main_turn_here() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            // `penelope ask` in a terminal has no dialog: a plain y/N question stands in for it.
+            plain_reply(qs, &mut std::io::stdin().lock(), &mut std::io::stderr())
+        } else {
+            Reply::Nobody
+        }
     })
+}
+
+/// The question of the dialog as plain text: the question, then `[y/N]`. Only `y` or `yes` is a yes; an empty line,
+/// anything else and a closed input are a no (the default), so a stray Enter creates nothing.
+pub fn plain_reply(qs: &[Question], input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write) -> Reply {
+    let Some(q) = qs.first() else { return Reply::Closed };
+    let _ = write!(out, "\n{}\n[y/N] ", q.question);
+    let _ = out.flush();
+    let mut line = String::new();
+    if input.read_line(&mut line).unwrap_or(0) == 0 {
+        return Reply::Closed;
+    }
+    let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    let label = q.options.iter().map(|o| o.label.clone()).find(|l| l.starts_with(if yes { "Yes" } else { "No" })).unwrap_or_default();
+    Reply::Answers(vec![crate::ask::Answer { labels: vec![label], text: None, closed: false }])
+}
+
+/// POSIX single quotes around a text, so the command can be pasted into a shell as it stands.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The `penelope factory new` command for the factory the request describes, with the parsed arguments.
+fn factory_command(req: &Req, f: &FactoryReq) -> String {
+    let base = if f.base.is_empty() { "base" } else { f.base.as_str() };
+    let mut cmd = format!("penelope factory new {} --profile {}", req.name, base);
+    if let Some(v) = &f.every { cmd.push_str(&format!(" --every {}", shell_quote(v))); }
+    if let Some(v) = &f.at { cmd.push_str(&format!(" --at {}", shell_quote(v))); }
+    if let Some(v) = &f.cron { cmd.push_str(&format!(" --cron {}", shell_quote(v))); }
+    cmd.push_str(&format!(" --goal {} --yes", shell_quote(&f.goal)));
+    cmd
 }
 
 /// One creation. `Ok` means it was created; every `Err` starts with `NOT created.` and left nothing but a removed
@@ -785,6 +827,9 @@ fn create_in(ctx: &Ctx, req: &Req, stage: &Path, target: &Path, ask: &dyn Fn(&[Q
     let question = confirm(&format!("New {}", word), &summary_text(req, &lines, target)?, &format!("create the {}", word), "discard it");
     let reply = ask(std::slice::from_ref(&question));
     if !said_yes(&reply) {
+        if let (Reply::Nobody, Some(f)) = (&reply, &req.factory) {
+            return Err(format!("NOT created. Nobody can answer here: no dialog and no terminal. Nothing was registered. Create it yourself with: {}", factory_command(req, f)));
+        }
         return Err(format!("NOT created. {} Nothing was registered and the staging copy was removed.", why_not(&reply)));
     }
     match req.kind {
@@ -861,6 +906,15 @@ fn register_factory(ctx: &Ctx, req: &Req, ask: &dyn Fn(&[Question]) -> Reply) ->
             return Err(if e.starts_with("NOT") { e } else { format!("NOT created. {}", e) });
         }
     };
+    let mut said = said;
+    if f.approve_each_run {
+        if let Err(e) = crate::factories::set_approve_each_run(ctx, &req.name) {
+            let _ = crate::factories::remove(ctx, &req.name);
+            if let Some(path) = written { let _ = fs::remove_file(path); }
+            return Err(format!("NOT created. The approval of each run could not be stored: {}", e));
+        }
+        said.push_str("\nEach run waits for your yes in the interface (penelope factory approve yes answers it without one); without a yes the run is skipped.");
+    }
     if let Some(p) = f.permissions.as_ref() {
         if let Err(e) = crate::factories::set_permissions(ctx, &req.name, p) {
             // A factory without the narrowing the person saw must not stay: it would run with the full settings.
@@ -1077,6 +1131,44 @@ mod tests {
         let said = crate::route::dispatch_as(&ctx, "lead", "plugin_new", &plugin_args()).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);
         assert!(!ctx.root.join("plugins").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_factory_that_asks_before_each_run_stores_it_and_its_unit_carries_the_flag() {
+        let (ctx, dir) = ctx();
+        let args = json!({"name": "careful", "description": "Runs a check only after a yes", "base": "base", "every": "3h",
+                          "goal": "check the repo", "approve_each_run": true});
+        let said = run(&ctx, Kind::Factory, &args, true, &|qs| if qs[0].header == "Arm the timer" { no(qs) } else { yes(qs) }).unwrap();
+        assert!(said.contains("waits for your yes"), "{}", said);
+        assert_eq!(crate::factories::stored_spec(&ctx, "careful").unwrap()["approve_each_run"], "yes");
+        let dry = crate::factories::install(&ctx, "careful", true, false).unwrap();
+        assert!(dry.contains("--require-approval"), "{}", dry);
+        assert!(crate::factories::list_text(&ctx).contains("approval yes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_dialog_a_factory_names_its_command_and_a_terminal_gets_a_plain_y_n() {
+        let (ctx, dir) = ctx();
+        let args = json!({"name": "morning", "description": "Writes one line every morning", "base": "base", "at": "09:30", "goal": "write one line"});
+        // No terminal and no dialog: the refusal carries the command with the parsed arguments.
+        let said = run(&ctx, Kind::Factory, &args, true, &|_| Reply::Nobody).unwrap_err();
+        assert!(said.starts_with("NOT created.") && said.contains("penelope factory new morning --profile base --at '09:30' --goal 'write one line' --yes"), "{}", said);
+        assert!(!ctx.root.join("clusters/profiles/morning.json").exists());
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        // A terminal: y and yes create it; Enter, n, anything else and a closed input do not (default No).
+        let ask_text = |line: &'static str| {
+            let mut out = Vec::new();
+            let reply = plain_reply(&[confirm("New factory", "Create the factory morning?", "create the factory", "discard it")], &mut std::io::Cursor::new(line), &mut out);
+            assert!(String::from_utf8(out).unwrap().ends_with("[y/N] "));
+            reply
+        };
+        assert!(said_yes(&ask_text("y\n")) && said_yes(&ask_text("YES\n")));
+        for refused in ["\n", "n\n", "maybe\n"] {
+            assert!(matches!(ask_text(refused), Reply::Answers(_)) && !said_yes(&ask_text(refused)), "{:?}", refused);
+        }
+        assert!(matches!(ask_text(""), Reply::Closed));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1334,7 +1426,7 @@ mod tests {
         let (ctx, dir) = ctx();
         // register_factory without the inspection: a schedule that new_factory refuses after the base profile was written.
         let req = Req { kind: Kind::Factory, name: "broken".to_string(), description: "A factory whose schedule fails late".to_string(), files: Vec::new(),
-            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, cron: None, goal: "x".to_string(),
+            factory: Some(FactoryReq { permissions: None, base: String::new(), every: Some("never".to_string()), at: None, cron: None, goal: "x".to_string(), approve_each_run: false,
                 profile: Some(json!({"workers": [{"name": "one", "role": "worker", "model": "main", "task": "Do one thing."}], "worktree": false})) }) };
         let said = register_factory(&ctx, &req, &|_| panic!("asked")).unwrap_err();
         assert!(said.starts_with("NOT created."), "{}", said);

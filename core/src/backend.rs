@@ -422,6 +422,9 @@ pub struct Chat {
     screen_used: bool,
     /// The work mode of this chat (`modes.rs`): chat, work, agents or code. Empty runs without a mode.
     pub mode: String,
+    /// The one line of the last turn that offers a factory for a request the person made three times. Set by
+    /// `turn_with`; the front end that prints it clears it with `take_hint`.
+    pub hint: Option<String>,
     /// The messages of the last turn that failed (a round cap, a provider error). The history drops them; the
     /// calibration runner stores them, so a cap hit can be read afterwards.
     pub failed_turn: Vec<Value>,
@@ -468,7 +471,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false, inbox_block: String::new() }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -508,6 +511,11 @@ impl Chat {
         self.context_tokens
     }
 
+    /// The line that offers a factory after the third identical request, once.
+    pub fn take_hint(&mut self) -> Option<String> {
+        self.hint.take()
+    }
+
     pub fn route_id(&self) -> &str {
         &self.route.id
     }
@@ -516,6 +524,9 @@ impl Chat {
     /// turn runs on the weak or the main model (see `autoroute.rs`); a trigger during a weak turn adds one follow-up
     /// turn on the main model.
     pub fn turn_with(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        // The third identical request of a person gets one line that offers a factory (`repeats.rs`). A turn of a
+        // scout, a cluster part or a subagent is no request of the person.
+        self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
         // A chat in a work mode runs on the settings of that mode: its model, effort, route and tool set.
         let moded;
         let ctx = if crate::modes::valid(&self.mode) {

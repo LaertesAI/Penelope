@@ -1,0 +1,12 @@
+{
+  "name": "token-budget",
+  "version": "1.0.1",
+  "description": "Tokens and calls per model for today, this month and all time, read from usage.json.",
+  "entry": "index.html",
+  "data": ["usage.json"],
+  "rights": {
+    "files": true,
+    "network": false,
+    "shell": false
+  }
+}
