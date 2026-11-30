@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token budget</title>
+<style>
+  :root { color-scheme: dark light; --bg:#14161c; --panel:#1b1e26; --ink:#e6e8ee; --dim:#8b91a1; --line:#2a2e39; --bar:#5fa8d3; --warn:#d9a441; --over:#d96a5f; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f6f7f9; --panel:#fff; --ink:#1b1e26; --dim:#6a7080; --line:#dde0e7; --bar:#2f7fb0; --warn:#a9741a; --over:#b8402f; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 28px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--dim); margin: 0 0 20px; font-size: 13px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  .big { font-size: 28px; font-variant-numeric: tabular-nums; }
+  .meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 10px 0 6px; }
+  .meter > i { display:block; height:100%; background: var(--bar); width:0; }
+  .meter.warn > i { background: var(--warn); } .meter.over > i { background: var(--over); }
+  label { color: var(--dim); font-size: 13px; }
+  input { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; width: 9em; font: inherit; }
+  table { width:100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align:right; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { text-align:left; white-space: normal; word-break: break-all; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .empty { color: var(--dim); padding: 12px 0; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Token budget</h1>
+  <p class="sub" id="stamp">No data yet.</p>
+
+  <section class="card">
+    <div class="head">
+      <div><div class="big" id="todayTotal">0</div><label>tokens today (UTC day, input plus output)</label></div>
+      <div><label for="budget">daily budget in tokens</label> <input id="budget" type="number" min="0" step="10000" value="1000000"></div>
+    </div>
+    <div class="meter" id="meter"><i id="fill"></i></div>
+    <label id="meterText"></label>
+  </section>
+
+  <section class="card">
+    <h2 style="font-size:15px;margin:0 0 8px">Per model</h2>
+    <div class="scroll"><table id="table"></table></div>
+    <div class="empty" id="empty" hidden>No model call is counted yet. The first chat turn writes the first row.</div>
+  </section>
+</main>
+<script src=".penelope-data.js"></script>
+<script>
+(function () {
+  var data = (window.PENELOPE_DATA && window.PENELOPE_DATA["usage.json"]) || null;
+  var nf = new Intl.NumberFormat("en");
+  var key = "penelope-token-budget-daily";
+  var budgetInput = document.getElementById("budget");
+  try { var saved = localStorage.getItem(key); if (saved) budgetInput.value = saved; } catch (e) {}
+
+  // Rows of one bucket (models, days[d].models or months[m].models) merged by model name across roles.
+  function byModel(bucket) {
+    var out = {};
+    Object.keys(bucket || {}).forEach(function (k) {
+      var e = bucket[k], m = e.model || k;
+      var r = out[m] || (out[m] = { calls: 0, tin: 0, tout: 0 });
+      r.calls += e.calls || 0; r.tin += e["in"] || 0; r.tout += e.out || 0;
+    });
+    return out;
+  }
+  function total(rows) { var t = 0; Object.keys(rows).forEach(function (m) { t += rows[m].tin + rows[m].tout; }); return t; }
+
+  function render() {
+    var now = new Date(), day = now.toISOString().slice(0, 10), month = day.slice(0, 7);
+    var d = data || {};
+    var today = byModel(((d.days || {})[day] || {}).models);
+    var mon = byModel(((d.months || {})[month] || {}).models);
+    var all = byModel(d.models);
+    var names = {};
+    [today, mon, all].forEach(function (g) { Object.keys(g).forEach(function (m) { names[m] = 1; }); });
+    var list = Object.keys(names).sort(function (a, b) {
+      var ta = ((today[a] || {}).tin || 0) + ((today[a] || {}).tout || 0), tb = ((today[b] || {}).tin || 0) + ((today[b] || {}).tout || 0);
+      return tb - ta || a.localeCompare(b);
+    });
+
+    var spent = total(today), budget = Math.max(0, Number(budgetInput.value) || 0);
+    document.getElementById("todayTotal").textContent = nf.format(spent);
+    var pct = budget > 0 ? spent / budget * 100 : 0;
+    var meter = document.getElementById("meter");
+    meter.className = "meter" + (pct >= 100 ? " over" : pct >= 80 ? " warn" : "");
+    document.getElementById("fill").style.width = Math.min(100, pct) + "%";
+    document.getElementById("meterText").textContent = budget > 0
+      ? nf.format(spent) + " of " + nf.format(budget) + " tokens (" + pct.toFixed(1) + "%), " + nf.format(Math.max(0, budget - spent)) + " left"
+      : "No daily budget set.";
+
+    var stamp = document.getElementById("stamp");
+    stamp.textContent = data
+      ? "Snapshot of usage.json taken " + new Date(((window.PENELOPE_DATA || {})._generated || 0) * 1000).toLocaleString() + ". Run penelope app open token-budget to refresh."
+      : "No usage.json yet. The first chat turn writes it, then penelope app open token-budget shows it.";
+
+    var table = document.getElementById("table");
+    table.textContent = "";
+    var head = table.createTHead().insertRow();
+    ["model", "today in", "today out", "today calls", "month tokens", "all-time tokens"].forEach(function (h) {
+      var th = document.createElement("th"); th.textContent = h; head.appendChild(th);
+    });
+    var body = table.createTBody();
+    list.forEach(function (m) {
+      var t = today[m] || { tin: 0, tout: 0, calls: 0 }, mo = mon[m] || { tin: 0, tout: 0 }, a = all[m] || { tin: 0, tout: 0 };
+      var tr = body.insertRow();
+      [m, nf.format(t.tin), nf.format(t.tout), nf.format(t.calls), nf.format(mo.tin + mo.tout), nf.format(a.tin + a.tout)].forEach(function (v) {
+        tr.insertCell().textContent = v;
+      });
+    });
+    document.getElementById("empty").hidden = list.length > 0;
+    table.hidden = list.length === 0;
+  }
+  budgetInput.addEventListener("input", function () {
+    try { localStorage.setItem(key, budgetInput.value); } catch (e) {}
+    render();
+  });
+  render();
+})();
+</script>
+</body>
+</html>

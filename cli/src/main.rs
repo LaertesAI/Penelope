@@ -60,6 +60,9 @@ penelope factory install NAME [--dry] [--yes]
                               show the unit files; --yes writes them and enables the timer
 penelope factory run NAME    run one factory now, through `cluster run`, without the interface
 penelope factory stop NAME   stop the timer and remove its unit files; the profile stays
+penelope factory suggest    the requests you made three times or more; Penelope offers a factory on the third time, never creates one
+penelope factory approve [NAME] yes|no
+                              answer the runs that wait for a yes (the spec asks for approval of each run) without the interface
 penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
                               what the runs of a factory may do; ask refuses in a timer run
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
@@ -73,6 +76,7 @@ penelope app on NAME         the app the launcher marks as chosen
 penelope app off             no app is the chosen one; the folders stay
 penelope app remove NAME     delete an installed app and its folder
 penelope app show NAME       the TUI view of a built-in app, or the path of its HTML entry
+penelope app open NAME       open an HTML app in the browser after refreshing its data snapshot (manifest data)
 penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EUR]
                               run a workflow script; `workflow list` names them, `workflow runs` lists the runs,
                               `workflow status ID` shows one run, `workflow stop ID` ends it
@@ -530,7 +534,7 @@ fn main() {
             _ => print!("{}", penelope_core::mods::report(&ctx)),
         },
         "app" => match apps::cli(&ctx, &args[1..]) {
-            Ok(text) => print!("{}", text),
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "agents" => print!("{}", agents::list(&ctx)),
@@ -1236,6 +1240,9 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
                                     "tool_calls": chat.trace.len(), "masked": masked, "session": chat.session,
                                     "cost_eur": (cost::total_eur(ctx) - spent_before).max(0.0),
                                     "priced": cost::euro_for(ctx, ctx.cfg["main"]["model"].as_str().unwrap_or(""), 1, 1).is_some()}));
+            if let Some(hint) = chat.take_hint() {
+                emit(serde_json::json!({"event": "factory_suggestion", "text": hint}));
+            }
             true
         }
         Err(e) => {
@@ -1273,6 +1280,9 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
                 memory::Memory::open(&ctx.root).mark_used(&trail);
             }
             println!("{}", a);
+            if let Some(hint) = chat.take_hint() {
+                loom::say(&hint);
+            }
             if masked > 0 {
                 loom::say(&format!("utis: {} items masked in the answer", masked));
             }

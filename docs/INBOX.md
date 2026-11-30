@@ -25,6 +25,7 @@ and the sessions write to it when something happened that a person wants to see 
 | Kind | Written when | `ref` |
 |---|---|---|
 | `factory_done`, `factory_failed` | a factory run ended; `text` is `exit N` and the last line of the output | factory name |
+| `factory_refused` | a person answered no to the question before a run; `text` is `factory NAME: run refused` | factory name |
 | `cluster_done` | a cluster ended, in any state: `text` is `STATE · done/total parts · EUR` and the error | cluster id |
 | `workflow_done` | a workflow run ended or failed; a run the person declined writes nothing | run id, or the script name after a failure |
 | `memory_updated` ("Wissensbaum" in the interface) | a note was written or taken back, or a graph update brought new nodes | waypoint; empty for a count of new nodes |
