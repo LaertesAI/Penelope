@@ -55,7 +55,7 @@ live run on this PC backs it.
 | B09 | medium | No OAuth device flow for API providers; keys are pasted. | `auth.rs` | Auth broker (0.13) |
 | B10 | medium | Server has no TLS, multi-user auth or audit log; one bearer token only. | `server.rs` | Reverse proxy + 0.13 |
 | B11 | medium | `max_parallel` is stored but steps run in order. | `agents.rs` | DAG scheduler (0.13) |
-| B12 | medium | No model failover. The session and monthly budget stop a chat turn, and a long history is compacted at 85 % of `route_context_limit` (audit A7, A15). | `config.rs` | 0.13 |
+| B12 | medium | No model failover. The session and monthly budget stop a chat turn, and a long history is compacted at `compact_at` percent of `route_context_limit`, default 80 (audit A7, A15). | `config.rs` | 0.13 |
 | B13 | low | `unzip` handles ZIP only, not `.tar.gz`, `.7z`, `.docx`. | `files.rs` | 1.0 |
 | B14 | low | Embeddings are feature hashes and rerank is BM25, not semantic. | `server.rs` | Local embedding model (1.0) |
 | B15 | low | Plugin `remove` leaves the folder; no `--delete`. | `plugins.rs` | 1.0 |
@@ -95,7 +95,7 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | A12 | new | The nearest PENELOPE.md, AGENTS.md or CLAUDE.md from the working folder up to the git root, plus `~/.penelope/AGENTS.md`, go into the system prompt under "Project instructions", at most 20 KB. `project_instructions: false` turns it off. |
 | A13 | new | `find`, `grep` and `tree` honor `.gitignore` (plain patterns, `*`, `**`, `?`, trailing `/`, `!`; no character classes). `grep -r skill src` and `rg "->"` are safe commands now. |
 | A14 | new | `penelope ask` appends piped stdin as a fenced block, takes `--continue` and `--resume ID`, and `--json` carries `session`, `cost_eur` and `priced`. |
-| A15 | new | `compact::compact(ctx, history)` summarizes all but the last 4 turns with the weaker model, without tool results. A turn starts with it when the history is over 85 % of `route_context_limit`; `auto_compact: false` turns it off. `/compact` is wired in the TUI. |
+| A15 | new | `compact::compact(ctx, history)` summarizes all but the last 4 turns with the weaker model, without tool results. A turn starts with it when the history is over `compact_at` percent of `route_context_limit` (default 80); `auto_compact: false` turns it off. `compact::remember` keeps each summary as a note in `.penelope/summaries/` linked to its session and as a waypoint `zusammenfassungen/...` of the memory map; the event `compact` names both. A claude-command session over the threshold is summarized from its stored transcript and goes on in a new claude session. `/compact` is wired in the TUI. |
 | A16 | done | This table and the test count. |
 | A17 | fix | The second compaction cut the first summary at 2000 characters and lost its last headings (open tasks, files). A summary now goes into the transcript up to 6000 characters, and the acknowledgement line is left out. Test: `the_second_compaction_keeps_the_whole_first_summary`. |
 | A18 | fix | After `/compact` or `/rewind` the stored size of the last request stayed, so the next turn compacted the new summary again. `set_history` and `drop_last_turns` reset it. Test: `a_manual_compaction_resets_the_size_so_the_next_turn_does_not_compact_again`. |

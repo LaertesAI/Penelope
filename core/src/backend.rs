@@ -54,6 +54,10 @@ pub enum Event {
     /// server: `connected`, `failed`, `pending`, or `restarting` while a new claude process starts it once more.
     /// `failed` names the other servers that did not start (ScreenCodec, a plugin server).
     Tools { state: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] failed: Vec<String> },
+    /// The history was summarized before this turn (`compact.rs`). `note` is the node id of the summary in the
+    /// Wissenskarte and `path` its note file under `.penelope`; both are empty when it could not be stored. `before`
+    /// and `after` are the estimated tokens of the history.
+    Compact { note: String, path: String, before: u64, after: u64 },
 }
 
 /// The background runs a finished tool call started, read from its first result line: `N clusters started: a, b` for
@@ -67,6 +71,14 @@ pub fn run_targets(tool: &str, detail: &str, summary: &str) -> Vec<String> {
         "workflow_run" => detail.split_whitespace().next().map(|n| vec![n.to_string()]).unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// Keeps a summary in the memory (`compact::remember`) and reports it. A chat without a session id, or a store that
+/// fails, still reports the compaction, with an empty note.
+fn compact_event(ctx: &Ctx, session: Option<&str>, summary: &str, before: u64, after: u64) -> Event {
+    let stored = session.ok_or_else(|| "no session".to_string()).and_then(|id| crate::compact::remember(ctx, id, summary));
+    let (note, path) = stored.map(|s| (s.node, s.path)).unwrap_or_default();
+    Event::Compact { note, path, before, after }
 }
 
 /// The run-card kind of a tool, or None when the tool is no helper.
@@ -830,6 +842,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
 
     fn turn_claude(&mut self, ctx: &Ctx, user: &str, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         crate::claudecli::configure(&ctx.cfg);
+        self.compact_claude(ctx, on);
         self.screen_missing = false;
         let first = self.claude_attempt(ctx, user, stable, dynamic, on, "");
         if self.screen_missing && !self.cancel.load(Ordering::SeqCst) {
@@ -840,6 +853,35 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             return self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
         }
         first
+    }
+
+    /// The claude command keeps the history of its session itself and compacts it only near the end of its window. Above
+    /// `compact_at` Penelope summarizes the stored transcript of the session (what the front end showed) and keeps the
+    /// summary like an endpoint session does. The summary and the last 4 turns become the history of this chat, so
+    /// `claude_attempt` carries them as text into a new claude session. A session whose front end saved no transcript
+    /// keeps going as it is, and the claude command compacts it on its own.
+    fn compact_claude(&mut self, ctx: &Ctx, on: &mut dyn FnMut(Event)) {
+        let Some(id) = self.session.clone().filter(|_| self.history.is_empty()) else { return };
+        if !crate::compact::due(ctx, &[], self.context_tokens) {
+            return;
+        }
+        let seeded = crate::histconv::from_transcript(&crate::sessions::load_transcript(ctx, &id));
+        if seeded.iter().filter(|m| crate::compact::starts_turn(m)).count() <= crate::compact::KEEP_TURNS {
+            return;
+        }
+        on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns of the claude session into a summary".to_string() });
+        match crate::compact::compact(ctx, &seeded) {
+            Ok((shorter, summary)) => {
+                let (before, after) = (self.context_tokens, crate::compact::estimate_tokens(&shorter));
+                on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}; a new claude session goes on from the summary", seeded.len(), shorter.len()), path: None, added: None, removed: None, diff: None });
+                on(compact_event(ctx, Some(&id), &summary, before, after));
+                self.history = shorter;
+                self.history_kind = "openai".to_string();
+                self.stream = None;                  // the long-lived process holds the old session
+                self.context_tokens = after;
+            }
+            Err(e) => on(Event::ToolEnd { id: "compact".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
+        }
     }
 
     fn claude_attempt(&mut self, ctx: &Ctx, user: &str, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event), note: &str) -> Result<String, String> {
@@ -1118,13 +1160,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) };
         if plan == crate::compact::Plan::Compact {
-            // Over 85 % of route_context_limit: the older turns become one summary before the request goes out.
+            // Over `compact_at` percent of route_context_limit: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
             match crate::compact::compact(ctx, &self.history) {
-                Ok((shorter, _)) => {
+                Ok((shorter, summary)) => {
                     let (was, now) = (self.history.len(), shorter.len());
+                    let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
                     self.history = shorter;
                     on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
+                    on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
                 }
                 // Four turns or fewer cannot be summarized; that is no failure, the clipping below makes the room.
                 Err(e) if e.starts_with("nothing to compact") => on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: "the last 4 turns stay as they are".to_string(), path: None, added: None, removed: None, diff: None }),
@@ -1302,6 +1346,40 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         let args = spawns(&dir);
         assert_eq!(args.len(), 2);
         assert!(args[1].contains("--model sonnet") && args[1].contains("--resume S1"), "{}", args[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_session_over_compact_at_is_summarized_by_penelope_and_goes_on_in_a_new_session() {
+        std::env::set_var("PENELOPE_TEST_KEY_CLCOMPACT", "test-key-clcompact-0123456789");
+        let (mut ctx, dir) = fake_claude("compact-claude");
+        let (address, seen) = crate::llm::fake::serve(vec![answer("Decisions: CLAUDE-SUMMARY keep the parser.", 40)]);
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "weak-1", "api_key_env": "PENELOPE_TEST_KEY_CLCOMPACT"});
+        ctx.cfg["route_context_limit"] = json!(10_000);
+        ctx.cfg["compact_at"] = json!(50);
+        // the transcript the window saved for the claude session: 6 turns
+        let items: Vec<Value> = (1..=6).flat_map(|n| vec![json!({"k": "user", "t": format!("request {}", n)}), json!({"k": "reply", "t": format!("reply {}", n)})]).collect();
+        crate::sessions::save_transcript(&ctx, "S0", &items);
+        let mut chat = Chat::new();
+        chat.session = Some("S0".to_string());
+        chat.turns = 6;
+        chat.context_tokens = 4_000;                                   // 40 percent: under compact_at
+        chat.turn_with(&ctx, "seventh request please answer", "", &mut |_| {}).unwrap();
+        assert!(seen.lock().unwrap().is_empty(), "no summary under compact_at");
+        assert_eq!(chat.session.as_deref(), Some("S1"));
+        // the next turn starts above 50 percent: Penelope summarizes the transcript of S1 and starts a new claude session
+        crate::sessions::save_transcript(&ctx, "S1", &items);
+        chat.context_tokens = 6_000;
+        let mut events = Vec::new();
+        chat.turn_with(&ctx, "eighth request please answer", "", &mut |e| events.push(e)).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "one summary call");
+        let sent = lines(&dir, "in.log").join("\n");
+        assert!(sent.contains("CLAUDE-SUMMARY") && sent.contains("eighth request"), "{}", sent);
+        let path = events.iter().find_map(|e| match e { Event::Compact { path, before, .. } if *before == 6_000 => Some(path.clone()), _ => None }).expect("no compact event");
+        assert_eq!(path, "summaries/zusammenfassung-S1.md");
+        assert!(std::fs::read_to_string(ctx.root.join(&path)).unwrap().contains("CLAUDE-SUMMARY"));
+        assert!(chat.history.is_empty(), "the summary went along as text to the new claude session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1738,6 +1816,7 @@ done
             Event::ToolEnd { ok, summary, .. } => format!("end {} {}", ok, summary),
             Event::Run { id, kind, state, .. } => format!("run {} {} {}", id, kind, state),
             Event::Tools { state, .. } => format!("tools {}", state),
+            Event::Compact { note, before, after, .. } => format!("compact {} {} {}", note, before, after),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
     }
@@ -2035,7 +2114,7 @@ done
     }
 
     #[test]
-    fn a_history_over_85_percent_of_the_limit_is_compacted_before_the_turn() {
+    fn a_history_over_compact_at_is_compacted_before_the_turn_and_kept_in_the_memory() {
         let summary = answer("Decisions: keep the old plan.", 50);
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("ok", 60)]);
         let (mut ctx, dir) = api_ctx("compact", &address);
@@ -2055,6 +2134,15 @@ done
         assert!(messages.contains("Summary of the earlier part") && messages.contains("keep the old plan"), "{}", messages);
         assert!(!messages.contains("old request 1 ") && messages.contains("old request 3 ") && messages.contains("new request"), "{}", messages);
         assert!(events.iter().any(|e| matches!(e, Event::ToolEnd { id, ok: true, .. } if id == "compact")));
+        // the summary is kept in the memory, linked to the session, and the event names its node and file
+        let id = chat.session.clone().unwrap();
+        let (note, path, before, after) = events.iter().find_map(|e| match e { Event::Compact { note, path, before, after } => Some((note.clone(), path.clone(), *before, *after)), _ => None }).expect("no compact event");
+        assert_eq!(path, format!("summaries/zusammenfassung-{}.md", id));
+        assert!(note.starts_with("p:zusammenfassungen/"), "{}", note);
+        assert!(before > after && after > 0, "{} to {}", before, after);
+        let stored = std::fs::read_to_string(ctx.root.join(&path)).unwrap();
+        assert!(stored.contains(&format!("source: session:{}", id)) && stored.contains("keep the old plan"), "{}", stored);
+        assert_eq!(crate::api::event_json(&events.iter().find(|e| matches!(e, Event::Compact { .. })).unwrap().clone())["type"], "compact");
         // the switch turns it off: the same history goes out as it is
         let (address, seen) = crate::llm::fake::serve(vec![answer("ok", 60)]);
         ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
@@ -2078,6 +2166,7 @@ done
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("continued from the summary", 60), answer("second turn after compaction", 40)]);
         let (mut ctx, dir) = api_ctx("compact-long", &address);
         ctx.cfg["route_context_limit"] = json!(2000);
+        ctx.cfg["compact_at"] = json!(85);                             // the 4 kept turns of this fixture plus a summary fit under 85 percent
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
         for n in 1..=9 {
