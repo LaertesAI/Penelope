@@ -542,6 +542,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "agents" => print!("{}", agents::list(&ctx)),
+        "skills" if args.len() > 1 => match penelope_core::skillcare::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "skills" => print!("{}", skills_list(&ctx)),
         "run-agent" => {
             let name = args.get(1).cloned().unwrap_or_default();
@@ -1443,8 +1447,8 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
                 for id in tools::consolidate(ctx, &[text.to_string()]) {
                     loom::say(&format!("kept for every project: {}", id));
                 }
-                if let Some(name) = skills::from_trace(ctx, text, &chat.trace) {
-                    loom::say(&format!("learned skill: {}", name));
+                if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace) {
+                    loom::say(&format!("skill: {}", line));
                 }
             }
             true
@@ -1561,17 +1565,16 @@ fn route_text(ctx: &config::Ctx) -> String {
 }
 
 fn skills_list(ctx: &config::Ctx) -> String {
-    let local = penelope_core::skills::list(ctx);
-    let mut out = String::new();
-    for (name, description) in &local {
-        out.push_str(&format!("{} — {} (learned here)\n", name, description));
+    let mut out = penelope_core::skillcare::list_text(ctx);
+    if out.starts_with("no skill yet") {
+        out.clear();
     }
     for p in plugins::load(ctx)["plugins"].as_array().cloned().unwrap_or_default() {
         for s in p["skills"].as_array().cloned().unwrap_or_default() {
             out.push_str(&format!("{} — {} (plugin {})\n", s["name"].as_str().unwrap_or("?"), s["description"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("?")));
         }
     }
-    if out.is_empty() { "no skill yet. A turn with 5 or more tool calls writes one, or the model writes one with skill_new.".to_string() } else { out }
+    if out.is_empty() { "no skill yet. Penelope writes one only when it pays off: a new language in the project, a long iteration you accepted, or the same procedure three times. penelope skills list|show|why|pin|unpin|lock|archive|restore|care [--dry-run].".to_string() } else { out }
 }
 
 fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
