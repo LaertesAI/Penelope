@@ -1263,11 +1263,42 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
         loom::say(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
     }
     let mut masked = 0;
+    // Pieces of the answer go to the terminal while the model writes. `drawn` holds the pieces of the block on the
+    // screen. `closed` is the finished text of the last block when no tool followed it: the answer, already printed.
+    let mut drawn = String::new();
+    let mut closed: Option<String> = None;
+    let mut first_piece = true;
+    let began = std::time::Instant::now();
     timing::mark("ask: request prepared", "");
-    let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| {
-        if let backend::Event::MaskedAnswer(n) = e {
-            masked += n;
+    let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| match e {
+        backend::Event::Delta(piece) => {
+            if first_piece {
+                timing::mark("ask: first piece of the answer", &format!("{} ms", began.elapsed().as_millis()));
+                first_piece = false;
+            }
+            print!("{}", piece);
+            let _ = std::io::stdout().flush();
+            drawn.push_str(&piece);
         }
+        backend::Event::Text(text) => {
+            if !drawn.is_empty() {
+                println!();
+                if drawn.trim() != text.trim() {
+                    println!("{}", text);          // the privacy filter changed the block: the masked text follows the pieces
+                }
+                drawn.clear();
+                closed = Some(text);
+            }
+        }
+        backend::Event::ToolStart { .. } => {
+            if !drawn.is_empty() {
+                println!();
+                drawn.clear();
+            }
+            closed = None;
+        }
+        backend::Event::MaskedAnswer(n) => masked += n,
+        _ => {}
     });
     timing::mark("ask: turn done", "");
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
@@ -1276,7 +1307,16 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
             if !trail.is_empty() {
                 memory::Memory::open(&ctx.root).mark_used(&trail);
             }
-            println!("{}", a);
+            match closed.as_deref() {
+                // The answer was written to the screen in pieces. Only what follows it (the note of the checker) is new.
+                Some(shown) if a.trim_start().starts_with(shown.trim()) => {
+                    let extra = a.trim_start()[shown.trim().len()..].trim();
+                    if !extra.is_empty() {
+                        println!("{}", extra);
+                    }
+                }
+                _ => println!("{}", a),
+            }
             if masked > 0 {
                 loom::say(&format!("utis: {} items masked in the answer", masked));
             }

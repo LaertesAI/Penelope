@@ -433,6 +433,8 @@ pub struct Chat {
     pub failed_turn: Vec<Value>,
     /// The messages other sessions left for this one, framed as data, for the user side of the turn that runs now.
     inbox_block: String,
+    /// The size of the history after the last compaction, see `compact::Mark`.
+    compacted: Option<crate::compact::Mark>,
 }
 
 /// The messages of a turn that the person stopped, cut so that no tool call is left without its result, plus a
@@ -471,6 +473,7 @@ impl Chat {
         self.history = messages;
         // The size of the last request is stale now; without this the next turn compacts the fresh summary again.
         self.context_tokens = crate::compact::estimate_tokens(&self.history);
+        self.compacted = Some(crate::compact::mark(&self.history));
         if let Some(id) = &self.session {
             crate::sessions::save_history(ctx, id, &self.history_kind, ctx.cfg["main"]["model"].as_str().unwrap_or(""), &self.history);
         }
@@ -487,6 +490,7 @@ impl Chat {
         let starts: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(i, _)| i).collect();
         let cut = if n >= starts.len() { 0 } else { starts[starts.len() - n] };
         self.history.truncate(cut);
+        self.compacted = None;
         self.context_tokens = crate::compact::estimate_tokens(&self.history);
         self.turns = turns;
         if let Some(id) = &self.session {
@@ -498,7 +502,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false, inbox_block: String::new() }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false, inbox_block: String::new(), compacted: None }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -993,27 +997,34 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 Err(e) => return Err(format!("this session is stored in the format {} and the main model now uses {} ({}). Start a new session.", self.history_kind, kind, e)),
             }
         }
-        if !self.history.is_empty() && crate::compact::due(ctx, &self.history, self.context_tokens) {
+        let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) };
+        if plan == crate::compact::Plan::Compact {
             // Over 85 % of route_context_limit: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
             match crate::compact::compact(ctx, &self.history) {
                 Ok((shorter, _)) => {
                     let (was, now) = (self.history.len(), shorter.len());
                     self.history = shorter;
-                    self.context_tokens = crate::compact::estimate_tokens(&self.history);
                     on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
                 }
                 // Four turns or fewer cannot be summarized; that is no failure, the clipping below makes the room.
                 Err(e) if e.starts_with("nothing to compact") => on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: "the last 4 turns stay as they are".to_string(), path: None, added: None, removed: None, diff: None }),
                 Err(e) => on(Event::ToolEnd { id: "compact".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
             }
-            // The last 4 turns stay word for word, so a few huge tool results can keep the history over the limit.
+        }
+        if plan != crate::compact::Plan::Nothing {
+            // The last 4 turns stay word for word, so a few huge tool results can keep the history over the limit. They
+            // are clipped here, and when a summary cannot help (or was just written) this is all a turn does about it.
             if crate::compact::over_threshold(ctx, &self.history) {
                 let cut = crate::compact::clip_old_results(&mut self.history, true);
                 if cut > 0 {
                     on(Event::ToolStart { id: "clip".to_string(), name: "compact".to_string(), detail: "old tool results".to_string() });
                     on(Event::ToolEnd { id: "clip".to_string(), ok: true, summary: format!("{} old tool results cut to {} characters", cut, crate::compact::CLIPPED_KEEP), path: None, added: None, removed: None, diff: None });
                 }
+            }
+            self.context_tokens = crate::compact::estimate_tokens(&self.history);
+            if plan == crate::compact::Plan::Compact {
+                self.compacted = Some(crate::compact::mark(&self.history));
             }
         }
         let mine = mcp::main_tools(ctx);
@@ -1033,13 +1044,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             .or_else(|| m["max_rounds"].as_u64().filter(|r| (1..=64).contains(r))).unwrap_or(12) as usize;
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
         let eur_base = self.eur_base.unwrap_or(0.0);
-        let out = crate::llm::run_loop_full(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
+        // True while pieces of an answer are on the screen that no finished block has replaced yet.
+        let drawn = std::cell::Cell::new(false);
+        let out = crate::llm::run_loop_stream(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
             &mut |call| {
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
+                drawn.set(false);
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short_name(&call.name), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
                 let called = if call.name == crate::calibrate::DESCRIBE && m["tool_list"].as_str() == Some("index") {
@@ -1058,7 +1072,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0), path, added, removed, diff });
                 called
             },
-            &mut |text| (*events.borrow_mut())(Event::Text(text.to_string())));
+            &mut |text| { drawn.set(false); (*events.borrow_mut())(Event::Text(text.to_string())) },
+            Some(&mut |piece| match piece {
+                crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
+                crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
+            }));
+        // The last answer came in pieces: the finished text replaces them, after the privacy filter, so the screen and the transcript agree.
+        if let (Ok(answer), true) = (&out, drawn.get()) {
+            (*events.borrow_mut())(Event::Text(answer.clone()));
+        }
         self.history = history;
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
         self.input_tokens += usage.tokens_in;
@@ -1790,11 +1812,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         let summary = answer("Decisions: keep the old plan.", 50);
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("ok", 60)]);
         let (mut ctx, dir) = api_ctx("compact", &address);
-        ctx.cfg["route_context_limit"] = json!(300);
+        ctx.cfg["route_context_limit"] = json!(1000);
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
         for n in 1..=6 {
-            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(100))}));
+            // the first two turns carry the weight; the 4 kept turns are short, so a summary can bring the history under the limit
+            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(if n <= 2 { 900 } else { 5 }))}));
             chat.history.push(json!({"role": "assistant", "content": format!("old answer {}", n)}));
         }
         let mut events = Vec::new();
@@ -1812,7 +1835,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
         for n in 1..=6 {
-            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(100))}));
+            // the first two turns carry the weight; the 4 kept turns are short, so a summary can bring the history under the limit
+            chat.history.push(json!({"role": "user", "content": format!("old request {} {}", n, "pad ".repeat(if n <= 2 { 900 } else { 5 }))}));
             chat.history.push(json!({"role": "assistant", "content": format!("old answer {}", n)}));
         }
         chat.turn_with(&ctx, "new request please answer", "", &mut |_| {}).unwrap();
@@ -1884,6 +1908,67 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         assert!(chat.context_tokens() < 200, "stale size: {}", chat.context_tokens());
         chat.turn_with(&ctx, "next request please answer", "", &mut |_| {}).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1, "a second compaction ran on the fresh summary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_turns_that_stay_over_the_limit_are_clipped_and_never_summarized_again_turn_after_turn() {
+        // 4 kept turns of about 1200 characters of words and one clipped result each already fill a limit of 3000 tokens.
+        let (address, seen) = crate::llm::fake::serve(vec![answer(&format!("first {}", "w".repeat(2200)), 2600), answer(&format!("second {}", "w".repeat(2200)), 2600), answer(&format!("third {}", "w".repeat(2200)), 2600)]);
+        let (mut ctx, dir) = api_ctx("compact-repeat", &address);
+        ctx.cfg["route_context_limit"] = json!(3000);
+        let mut chat = Chat::new();
+        chat.history_kind = "openai".to_string();
+        for n in 1..=6 {
+            chat.history.push(json!({"role": "user", "content": format!("request {}", n)}));
+            chat.history.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{}", n), "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"big.txt\"}"}}]}));
+            chat.history.push(json!({"role": "tool", "tool_call_id": format!("c{}", n), "content": format!("HEAD-{} {}", n, "z".repeat(6000))}));
+            chat.history.push(json!({"role": "assistant", "content": format!("answer {} {}", n, "w".repeat(2200))}));
+        }
+        let mut events = Vec::new();
+        for text in ["seventh request please", "eighth request please", "ninth request please"] {
+            chat.turn_with(&ctx, text, "", &mut |e| events.push(e)).unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one request per turn, no summary request on top: {}", seen.len());
+        let first = seen[0].body["messages"].to_string();
+        assert!(first.contains("HEAD-1 ") && first.contains("left out") && !first.contains(&"z".repeat(2000)), "old results went out whole");
+        assert!(!first.contains("Summary of the earlier part"), "a summary was written although the kept turns alone are over the limit");
+        let compacts = events.iter().filter(|e| matches!(e, Event::ToolStart { id, .. } if id == "compact")).count();
+        assert_eq!(compacts, 0, "a compaction ran");
+        let clips = events.iter().filter(|e| matches!(e, Event::ToolEnd { id, ok: true, .. } if id == "clip")).count();
+        assert_eq!(clips, 1, "the old results are cut once; the next turns have nothing left to cut");
+        assert!(crate::compact::over_threshold(&ctx, &chat.history), "the fixture must stay over the limit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_endpoint_turn_sends_deltas_while_the_answer_is_written_then_the_finished_text() {
+        let sse = |v: Value| format!("data: {}\n\n", v);
+        let delta = |t: &str| sse(json!({"choices": [{"delta": {"content": t}}]}));
+        let (address, seen) = crate::llm::fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, delta("Two ")), (120, delta("files ")), (120, delta("here.")),
+            (0, sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))),
+            (0, sse(json!({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 3}}))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let (ctx, dir) = api_ctx("stream-turn", &address);
+        let mut chat = Chat::new();
+        let mut events: Vec<(Event, std::time::Instant)> = Vec::new();
+        let said = chat.turn_with(&ctx, "list the files please", "", &mut |e| events.push((e, std::time::Instant::now()))).unwrap();
+        assert_eq!(said, "Two files here.");
+        let pieces: Vec<&str> = events.iter().filter_map(|(e, _)| if let Event::Delta(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(pieces, vec!["Two ", "files ", "here."]);
+        let first = events.iter().find(|(e, _)| matches!(e, Event::Delta(_))).unwrap().1;
+        let last = events.iter().rev().find(|(e, _)| matches!(e, Event::Delta(_))).unwrap().1;
+        assert!(last.duration_since(first) >= std::time::Duration::from_millis(200), "the deltas came as one lump");
+        // the finished text follows the last delta, so a screen replaces its pieces by it
+        let at = events.iter().rposition(|(e, _)| matches!(e, Event::Delta(_))).unwrap();
+        assert!(matches!(&events[at + 1].0, Event::Text(t) if t == "Two files here."), "{:?}", events.get(at + 1).map(|e| &e.0));
+        assert_eq!((chat.input_tokens, chat.output_tokens), (21, 3));
+        assert_eq!(seen.lock().unwrap()[0].body["stream"], json!(true));
+        // the stored history holds the finished answer
+        assert_eq!(chat.history().last().unwrap()["content"], "Two files here.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

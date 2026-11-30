@@ -129,6 +129,56 @@ pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {
     used * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
 }
 
+/// What a summary adds to the history in tokens: about 350 words.
+const SUMMARY_TOKENS: u64 = 500;
+
+/// What a turn does before its request goes out.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Plan {
+    /// The history fits.
+    Nothing,
+    /// The older turns become a summary, then old tool results are clipped if the rest is still too big.
+    Compact,
+    /// A summary cannot help or was just written: old tool results are clipped and nothing is summarized.
+    ClipOnly,
+}
+
+/// The size right after a compaction and the average size of one turn then. A new compaction needs the history to have
+/// grown by one such turn, so a chat does not summarize on every short turn.
+pub type Mark = (u64, u64);
+
+/// The mark for a history that was just compacted.
+pub fn mark(history: &[Value]) -> Mark {
+    let turns = history.iter().filter(|m| starts_turn(m)).count().max(1) as u64;
+    let tokens = estimate_tokens(history);
+    (tokens, tokens / turns)
+}
+
+/// Decides what to do before a request. A summary replaces the turns before the last 4 and keeps those 4 as they are, so
+/// when those 4 (with their old tool results clipped) and the summary alone are over the threshold, summarizing again
+/// frees nothing and would repeat on every turn: the answer is `ClipOnly`. The same holds when the last compaction is
+/// less than one turn of growth behind.
+pub fn plan(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>) -> Plan {
+    if !due(ctx, history, last_context) {
+        return Plan::Nothing;
+    }
+    let starts: Vec<usize> = history.iter().enumerate().filter(|(_, m)| starts_turn(m)).map(|(i, _)| i).collect();
+    if starts.len() <= KEEP_TURNS {
+        return Plan::ClipOnly;          // nothing older to summarize
+    }
+    let mut kept = history[starts[starts.len() - KEEP_TURNS]..].to_vec();
+    clip_old_results(&mut kept, true);
+    if (estimate_tokens(&kept) + SUMMARY_TOKENS) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT {
+        return Plan::ClipOnly;
+    }
+    if let Some((tokens, turn)) = last {
+        if estimate_tokens(history) < tokens + turn {
+            return Plan::ClipOnly;
+        }
+    }
+    Plan::Compact
+}
+
 /// Summarizes all turns but the last 4 into one message. Returns the new history and the summary text. The new history
 /// is the summary as a user message, a short answer of the agent, and the last 4 turns unchanged, so the roles still
 /// alternate. Tool results of the old turns are not in it. An error when the history holds 4 turns or fewer, or when
@@ -323,5 +373,55 @@ mod tests {
         assert!(due(&ctx, &small, 900), "the context size of the last turn counts too");
         ctx.cfg["auto_compact"] = json!(false);
         assert!(!due(&ctx, &big, 0));
+    }
+
+    fn ctx_with_limit(limit: u64) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-plan-{}-{}", std::process::id(), limit));
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["route_context_limit"] = json!(limit);
+        ctx
+    }
+
+    /// A turn whose weight sits in the words of the agent, which no clipping touches, or in a tool result, which it does.
+    fn heavy_turn(n: usize, words: usize, result: usize) -> Vec<Value> {
+        let mut t = turn(n);
+        t[2]["content"] = json!(format!("RESULT-{} {}", n, "r".repeat(result)));
+        t[3]["content"] = json!(format!("answer {} {}", n, "w".repeat(words)));
+        t
+    }
+
+    #[test]
+    fn a_summary_is_planned_only_when_it_can_get_the_history_under_the_threshold() {
+        let ctx = ctx_with_limit(3000);                         // 85 percent: 2550 tokens
+        // Four kept turns of 2400 characters of words each already sit near the threshold: a summary frees nothing.
+        let heavy: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 2400, 100)).collect();
+        assert!(due(&ctx, &heavy, 0));
+        assert_eq!(plan(&ctx, &heavy, 0, None), Plan::ClipOnly);
+        // The weight sits in old tool results: clipping them leaves room, so the older turns can be summarized.
+        let results: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 100, 3000)).collect();
+        assert!(due(&ctx, &results, 0));
+        assert_eq!(plan(&ctx, &results, 0, None), Plan::Compact);
+        // A history that fits needs nothing; four turns or fewer have nothing to summarize.
+        assert_eq!(plan(&ctx, &(1..=2).flat_map(|n| heavy_turn(n, 10, 10)).collect::<Vec<_>>(), 0, None), Plan::Nothing);
+        let few: Vec<Value> = (1..=3).flat_map(|n| heavy_turn(n, 4000, 10)).collect();
+        assert_eq!(plan(&ctx, &few, 0, None), Plan::ClipOnly);
+    }
+
+    #[test]
+    fn a_second_compaction_waits_for_a_turn_of_growth() {
+        let ctx = ctx_with_limit(3000);
+        let mut history: Vec<Value> = vec![user_summary(), json!({"role": "assistant", "content": SUMMARY_ACK})];
+        history.extend((5..=8).flat_map(|n| heavy_turn(n, 100, 3000)));
+        let last = mark(&history);
+        // the provider reports a bigger size than the estimate, so the history counts as due right after the summary
+        assert_eq!(plan(&ctx, &history, 2900, None), Plan::Compact);
+        assert_eq!(plan(&ctx, &history, 2900, Some(last)), Plan::ClipOnly, "no growth since the last compaction");
+        // one more turn of the size of the others: the guard lets the next summary go ahead
+        history.extend(heavy_turn(9, 100, 3000));
+        assert_eq!(plan(&ctx, &history, 2900, Some(last)), Plan::Compact);
+    }
+
+    fn user_summary() -> Value {
+        json!({"role": "user", "content": format!("{} (4 turns, compacted by Penelope):\nDecisions: x", SUMMARY_START)})
     }
 }
