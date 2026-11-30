@@ -16,7 +16,7 @@
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -617,6 +617,77 @@ pub fn run_card(ctx: &Ctx, card: &Card) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The plan graph
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The cards that lie on a dependency cycle. A cycle is only possible by editing a file by hand; such cards never start.
+fn cycle_members(cards: &[Card]) -> HashSet<String> {
+    let by_id: HashMap<&str, &Card> = cards.iter().map(|c| (c.id.as_str(), c)).collect();
+    let reaches = |from: &str, target: &str| -> bool {
+        let (mut seen, mut stack) = (HashSet::new(), vec![from.to_string()]);
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) { continue; }
+            if let Some(c) = by_id.get(id.as_str()) {
+                for d in &c.depends_on {
+                    if d == target { return true; }
+                    stack.push(d.clone());
+                }
+            }
+        }
+        false
+    };
+    cards.iter().filter(|c| reaches(&c.id, &c.id)).map(|c| c.id.clone()).collect()
+}
+
+/// The board as a graph for a desktop view: `{"nodes": [...], "edges": [{"from": dependency, "to": card}], "counts": ...}`.
+/// A node has the id, title, state, run kind, attempts, heartbeat, the last error, `depends_on`, `blocked_by` (the
+/// dependencies that are not done) and `level` (0 for a card without dependencies).
+pub fn graph_json(ctx: &Ctx) -> Value {
+    let cards = load_all(ctx);
+    let cyclic = cycle_members(&cards);
+    let state_of: HashMap<&str, &str> = cards.iter().map(|c| (c.id.as_str(), c.state.as_str())).collect();
+    let mut level: HashMap<String, usize> = HashMap::new();
+    for _ in 0..cards.len() {
+        for c in &cards {
+            if cyclic.contains(&c.id) { continue; }
+            let l = c.depends_on.iter().filter_map(|d| level.get(d).map(|l| l + 1)).max().unwrap_or(0);
+            level.insert(c.id.clone(), l);
+        }
+    }
+    let nodes: Vec<Value> = cards.iter().map(|c| json!({
+        "id": c.id, "title": c.title, "state": c.state, "run": c.run, "profile": c.profile, "attempts": c.attempts, "heartbeat": c.heartbeat,
+        "last_error": c.last_error, "depends_on": c.depends_on,
+        "blocked_by": c.depends_on.iter().filter(|d| state_of.get(d.as_str()) != Some(&"done")).collect::<Vec<_>>(),
+        "level": level.get(&c.id).copied().unwrap_or(0), "cycle": cyclic.contains(&c.id),
+    })).collect();
+    let edges: Vec<Value> = cards.iter().flat_map(|c| c.depends_on.iter().map(move |d| json!({"from": d, "to": c.id}))).collect();
+    let mut counts = serde_json::Map::new();
+    for s in STATES { counts.insert(s.to_string(), json!(cards.iter().filter(|c| c.state == *s).count())); }
+    json!({"nodes": nodes, "edges": edges, "counts": counts})
+}
+
+/// The graph as text: one line per card, ordered by level, with the cards it waits for.
+pub fn graph_text(ctx: &Ctx) -> String {
+    let g = graph_json(ctx);
+    let mut nodes: Vec<&Value> = g["nodes"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    if nodes.is_empty() {
+        return "no cards. penelope task add TITLE makes one.\n".to_string();
+    }
+    nodes.sort_by_key(|n| (n["level"].as_u64().unwrap_or(0), n["id"].as_str().and_then(|i| i[1..].parse::<u64>().ok()).unwrap_or(0)));
+    let mut out = String::new();
+    for n in nodes {
+        let deps: Vec<&str> = n["depends_on"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()).collect()).unwrap_or_default();
+        out.push_str(&format!("{}{} [{}] {}{}{}\n", "  ".repeat(n["level"].as_u64().unwrap_or(0) as usize), n["id"].as_str().unwrap_or(""),
+                              n["state"].as_str().unwrap_or(""), n["title"].as_str().unwrap_or(""),
+                              if deps.is_empty() { String::new() } else { format!("  <- {}", deps.join(", ")) },
+                              if n["cycle"] == json!(true) { "  (cycle)" } else { "" }));
+    }
+    let c = &g["counts"];
+    out.push_str(&format!("\n{}\n", STATES.iter().map(|s| format!("{} {}", c[*s].as_u64().unwrap_or(0), s)).collect::<Vec<_>>().join(" · ")));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Tools for the model
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -676,6 +747,7 @@ fn help() -> String {
      penelope task block ID [REASON]\n\
      penelope task retry ID            a blocked or failed card gets a fresh start\n\
      penelope task done ID [RESULT]\n\
+     penelope task graph [--json]\n\
      penelope task timer [--every 1m] [--yes]   a timer of the system that runs tick\n".to_string()
 }
 
@@ -702,6 +774,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             Ok(format!("card {} added: {}\n", c.id, c.title))
         }
         "list" | "" => {
+            if args.iter().any(|a| a == "--json") { return Ok(format!("{}\n", graph_json(ctx))); }
             let rows: Vec<String> = load_all(ctx).iter().map(row).collect();
             Ok(if rows.is_empty() { "no cards. penelope task add TITLE makes one.\n".to_string() } else { format!("{}\n", rows.join("\n")) })
         }
@@ -714,6 +787,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         "retry" => Ok(format!("card {} is ready again\n", retry(ctx, &id_arg()?)?.id)),
         "done" => Ok(format!("card {} done\n", mark_done(ctx, &id_arg()?, &args[2.min(args.len())..].join(" "))?.id)),
+        "graph" => Ok(if args.iter().any(|a| a == "--json") { format!("{}\n", graph_json(ctx)) } else { graph_text(ctx) }),
         "timer" => {
             let every = args.iter().position(|a| a == "--every").and_then(|i| args.get(i + 1)).map(String::as_str).unwrap_or("1m");
             crate::factories::new_task_timer(ctx, every, args.iter().any(|a| a == "--yes"))
@@ -933,6 +1007,38 @@ mod tests {
         assert_eq!(last_step("{\"event\":\"text\",\"text\":\"I am done\"}\n"), "said: I am done");
         assert_eq!(last_step("part coder working\n\n"), "part coder working");
         assert_eq!(result_of("{\"event\":\"result\",\"text\":\"ok\",\"session\":\"s1\"}\n"), ("ok".to_string(), "s1".to_string()));
+    }
+
+    #[test]
+    fn the_graph_has_cards_as_nodes_dependencies_as_edges_and_levels() {
+        let c = ctx("graph");
+        add(&c, "A", "", &[], "").unwrap();
+        add(&c, "B", "", &["t1".to_string()], "").unwrap();
+        add(&c, "C", "", &["t1".to_string(), "t2".to_string()], "").unwrap();
+        mark_done(&c, "t1", "").unwrap();
+        let g = graph_json(&c);
+        assert_eq!(g["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(g["edges"], json!([{"from": "t1", "to": "t2"}, {"from": "t1", "to": "t3"}, {"from": "t2", "to": "t3"}]));
+        let levels: Vec<u64> = g["nodes"].as_array().unwrap().iter().map(|n| n["level"].as_u64().unwrap()).collect();
+        assert_eq!(levels, vec![0, 1, 2]);
+        assert_eq!(g["nodes"][2]["blocked_by"], json!(["t2"]));
+        assert_eq!((g["counts"]["done"].as_u64(), g["counts"]["ready"].as_u64()), (Some(1), Some(2)));
+        let text = graph_text(&c);
+        assert!(text.contains("t1 [done] A") && text.contains("    t3 [ready] C  <- t1, t2"), "{}", text);
+        assert_eq!(cli(&c, &["graph".into(), "--json".into()]).unwrap().trim(), g.to_string());
+    }
+
+    #[test]
+    fn a_hand_made_cycle_is_marked_and_never_started() {
+        let c = ctx("cycle");
+        add(&c, "A", "", &[], "").unwrap();
+        add(&c, "B", "", &["t1".to_string()], "").unwrap();
+        let mut a = get(&c, "t1").unwrap();
+        a.depends_on = vec!["t2".to_string()];
+        save(&c, &a).unwrap();
+        let g = graph_json(&c);
+        assert!(g["nodes"].as_array().unwrap().iter().all(|n| n["cycle"] == json!(true)));
+        assert!(tick_with(&c, &ok_runner).unwrap().started.is_empty());
     }
 
     #[test]
