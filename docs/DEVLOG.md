@@ -2027,3 +2027,13 @@ with a systemd user timer, a factory created from a chat request, the approval o
   `penelope factory suggest` lists the counted requests; `"suggest_factories": false` switches it off.
 - **Not done.** The desktop app does not print the line itself; it appears in its inbox. A factory with a worktree
   profile merges untracked build files such as a new `Cargo.lock` and can end blocked; the run now says so.
+
+## 2026-11-30: Import per harness (branch `feat/plugin-import`)
+
+- **Claude Desktop.** The plugin folders of the Claude desktop app (`local-agent-mode-sessions/ACCOUNT/ORG/rpm`,
+  `~/.config/Claude` on Linux, `~/Library/Application Support/Claude` on macOS, `%APPDATA%\Claude` on Windows) are
+  plugin roots now: the owner's 27 plugins there were not found before.
+- **Per harness.** `plugins::harness_of` names the harness of a root (claude-code, claude-desktop, opencode, codex,
+  cursor, skills for the shared folder of `npx skills`), `plugins::sources_json` lists what each one installed (and
+  the MCP servers of `~/.claude.json`), `plugins::import_from` registers the chosen ones, tools denied.
+- **CLI.** `penelope plugin import --list`, `penelope plugin import --from claude-desktop,skills`.

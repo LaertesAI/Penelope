@@ -170,7 +170,8 @@ penelope orchestrate TEXT      run an agent from a $name(...) call or from a pla
 penelope brain [--write]       the memory map as a graph; --write makes an Obsidian vault
 penelope consolidate          take the lasting rules of the last session into the shared memory
 penelope plugin install LINK|NAME  clone a plugin from git, or take NAME / NAME@MARKETPLACE / owner/repo from the marketplaces of Claude Code; check it and register it
-penelope plugin import        take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
+penelope plugin import [--list] [--from claude-code,claude-desktop,opencode,codex,cursor,skills]
+                              take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
 penelope plugin status [--probe]
                               what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
@@ -1042,6 +1043,17 @@ fn main() {
             }
             Some("add") => print_checked(plugins::add(&ctx, &args[2])),
             Some("install") => print_checked(plugins::install(&ctx, &args[2])),
+            Some("import") if args.iter().any(|a| a == "--list") => {
+                println!("{}", serde_json::to_string_pretty(&plugins::sources_json(&ctx)).unwrap_or_default());
+            }
+            Some("import") if args.iter().any(|a| a.starts_with("--from")) => {
+                let from = args.iter().position(|a| a == "--from").and_then(|i| args.get(i + 1)).cloned()
+                    .or_else(|| args.iter().find_map(|a| a.strip_prefix("--from=").map(String::from))).unwrap_or_default();
+                let wanted: Vec<String> = from.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                let lines = plugins::import_from(&ctx, &wanted);
+                if lines.is_empty() { println!("nothing to import from {}", from); }
+                for line in lines { println!("{}", line); }
+            }
             Some("import") => {
                 let lines = plugins::import_all(&ctx);
                 if lines.is_empty() { println!("no new plugin found in the folders of other harnesses"); }
