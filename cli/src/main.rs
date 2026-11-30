@@ -95,6 +95,8 @@ penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID|graph [--
                               the durable task board in .penelope/tasks; `task timer --yes` installs the timer that runs `task tick`
 penelope task resume [--list] continue the cards and clusters that were running when the process ended
 penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
+penelope agents import --list | --from claude,codex,gemini
+                              agent files of other harnesses (.claude/agents, .codex/agents, .gemini/agents) as cluster profiles
 penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
 penelope runs [--json]        the clusters, workflows and factories that run now, with their phase, parts and cost
 penelope crew                 the eight model families and what does each job today
@@ -547,6 +549,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "task" | "tasks" => match penelope_core::tasks::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "agents" if args.get(1).map(String::as_str) == Some("import") => match penelope_core::agentfiles::cli(&ctx, &args[2..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
