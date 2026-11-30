@@ -11,9 +11,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// A lock file older than this was left by a process that died.
 const STALE_SECS: u64 = 30;
-/// How long a call waits for a lock before it gives up with an error. Longer than `STALE_SECS`, so a lock left by a
-/// killed process is taken over instead of failing the call.
+/// How long one holder may keep the lock before a waiter gives up with an error. Longer than `STALE_SECS`, so a lock
+/// left by a killed process is taken over instead of failing the call. The time restarts whenever the lock changes
+/// hands: a writer that loses the race many times behind busy writers keeps waiting while they make progress.
 const WAIT: Duration = Duration::from_secs(STALE_SECS + 5);
+/// The longest wait in total, also while the lock changes hands all the time.
+const BUSY_WAIT: Duration = Duration::from_secs(300);
 /// A folder that refuses the lock file for this many tries is read-only. A Windows file that another thread deletes
 /// answers `PermissionDenied` for a moment, so a few tries are normal. The pause between them is fixed and short, so
 /// the error comes in about 10 ms on every system.
@@ -51,11 +54,13 @@ fn is_stale(path: &Path) -> bool {
 }
 
 impl Lock {
-    /// Takes the lock `dir/name`. Waits up to 35 seconds, with a short growing pause. An error names the file and the reason.
+    /// Takes the lock `dir/name`. Waits while the same holder keeps it up to 35 seconds, and 300 seconds in total,
+    /// with a short growing pause. An error names the file and the reason.
     pub fn take(dir: &Path, name: &str) -> Result<Lock, String> {
         let path = dir.join(name);
         let token = new_token();
-        let deadline = Instant::now() + WAIT;
+        let busy_deadline = Instant::now() + BUSY_WAIT;
+        let (mut holder, mut held_since) = (None::<String>, Instant::now());
         let (mut pause, mut denied) = (1u64, 0u32);
         loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -73,6 +78,12 @@ impl Lock {
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
+                    }
+                    // The token in the file names the holder. A new token means the lock changed hands.
+                    let now_held = fs::read_to_string(&path).ok();
+                    if now_held != holder {
+                        holder = now_held;
+                        held_since = Instant::now();
                     }
                     if is_stale(&path) {
                         // Rename first: of two waiters that saw the same stale file only one rename succeeds, so the
@@ -94,8 +105,11 @@ impl Lock {
                 }
                 Err(e) => return Err(format!("cannot lock {}: {}", path.display(), e)),
             }
-            if Instant::now() >= deadline {
+            if held_since.elapsed() >= WAIT {
                 return Err(format!("{} stayed locked for {} seconds", path.display(), WAIT.as_secs()));
+            }
+            if Instant::now() >= busy_deadline {
+                return Err(format!("{} was busy with other writers for {} seconds", path.display(), BUSY_WAIT.as_secs()));
             }
         }
     }
