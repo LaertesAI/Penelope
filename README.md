@@ -3,9 +3,9 @@
 <p align="center">
   <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.12.0-C4623E?style=flat-square&labelColor=1C1A17" alt="version 0.12.0"></a>
   <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/Rust_edition-2021-C4623E?style=flat-square&labelColor=1C1A17" alt="Rust edition 2021"></a>
-  <a href="#build"><img src="https://img.shields.io/badge/tests-349_passing-C4623E?style=flat-square&labelColor=1C1A17" alt="349 tests passing"></a>
+  <a href="#build"><img src="https://img.shields.io/badge/tests-1345_functions-C4623E?style=flat-square&labelColor=1C1A17" alt="1,345 test functions"></a>
   <a href="#status"><img src="https://img.shields.io/badge/platform-Linux-C4623E?style=flat-square&labelColor=1C1A17" alt="platform Linux"></a>
-  <a href="#parts"><img src="https://img.shields.io/badge/MCP_tools-54-C4623E?style=flat-square&labelColor=1C1A17" alt="54 MCP tools"></a>
+  <a href="#parts"><img src="https://img.shields.io/badge/MCP_tools-73-C4623E?style=flat-square&labelColor=1C1A17" alt="73 MCP tools"></a>
   <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-C4623E?style=flat-square&labelColor=1C1A17" alt="35 providers"></a>
   <a href="#status"><img src="https://img.shields.io/badge/status-alpha-C4623E?style=flat-square&labelColor=1C1A17" alt="status alpha"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-C4623E?style=flat-square&labelColor=1C1A17" alt="licence MIT"></a>
@@ -23,27 +23,29 @@ model, keeps notes in a memory map, and asks before every change to a file.
 | | |
 |---|---|
 | Version | 0.12.0, set in [`cli/Cargo.toml`](cli/Cargo.toml) and [`core/Cargo.toml`](core/Cargo.toml) |
-| Date | 2026-11-25 |
-| Stage | alpha: one developer, one PC, no packaged release |
+| Date | 2026-11-30 (README checked against `main`) |
+| Stage | alpha: one developer, one PC, no packaged release. `main` holds work after the 0.12.0 tag, listed in [`DEVLOG.md`](docs/DEVLOG.md). |
 | Repository | https://github.com/LaertesAI/Penelope, branch `main` |
 | Source | [`core/`](core) and [`cli/`](cli), one library and one binary |
 | Binary | `target/release/penelope`, built from source |
 | Build | `cargo build --release -p penelope-cli`, profile `release` with `opt-level = 2` and `strip = true` |
 | Toolchain | rustc 1.99.1, edition 2021 |
-| Tests | `cargo test --workspace`, no test needs a key. Live runs are listed in the devlog. |
-| Real runs | 29 with the `claude` command up to 0.10.0, live OpenCode Go runs on 2026-11-24, and three live cluster runs with Claude + haiku on 2026-11-25. See [`DEVLOG.md`](docs/DEVLOG.md). |
-| Platform | Linux. Background jobs read `/proc`. Windows and macOS are untried. |
+| Tests | `cargo test --workspace`, no test needs a key. The badge counts `#[test]` functions in the source (1,345 on 2026-11-30), not a pass count. CI runs tests and clippy on Linux, Windows and macOS. |
+| Real runs | 29 with the `claude` command up to 0.10.0, live OpenCode Go runs on 2026-11-24, eval runs on 2026-11-26 and 2026-11-30 (see [Measured](#measured)). Every run is in [`RUNS.md`](docs/RUNS.md) and [`DEVLOG.md`](docs/DEVLOG.md). |
+| Platform | Linux. Background jobs read `/proc`. CI compiles and tests on Windows and macOS; no run by hand on either. |
 | Settings folder | `.penelope/` in the project, else `~/.penelope/` |
 | Licence | MIT, see [`LICENSE`](LICENSE). `cli/Cargo.toml` carries the same field. |
 
 The badges above are static. Version and edition come from `cli/Cargo.toml` and `core/Cargo.toml`.
-The tool count comes from `spec::TOOLS`, the provider count from `core/src/providers.rs`.
+The tool count comes from `spec::TOOLS` (73), the provider count from `core/src/providers.rs` (35).
 
 ## What sets Penelope apart
 
 - Cost mode (`route: "auto"`): a task starts on Haiku with effort low and moves to Sonnet with effort high when the
-  tests fail twice, the watcher reports 3 strikes, you type `/escalate`, or the context passes 100,000 tokens. Measured
-  on 28 tasks at 9.6 % of the cost; the hold-out is still running. See [`docs/ROUTING.md`](docs/ROUTING.md).
+  tests fail twice, the watcher reports 3 strikes, you type `/escalate`, or the context passes 100,000 tokens. On a
+  28-task SWE-bench tuning set the tuned cost mode (K9) solved 8 of 28, the same as Sonnet alone, at 9.6 % of the
+  computed list-price cost. On the 20-task hold-out it is not measured. See [`docs/ROUTING.md`](docs/ROUTING.md) and
+  [Measured](#measured).
 - Searches run on a cheaper model. In one request 12,218 tokens of searching stayed on Claude Haiku, the main model
   used 8,669.
 - Long command output is shortened before the main model reads it. In one run 6,947 characters became 168.
@@ -60,7 +62,8 @@ The tool count comes from `spec::TOOLS`, the provider count from `core/src/provi
   them with `after`, and gives every cluster one memory file. A part can be a Laertes family, an OpenCode model or the
   Claude command. The validator can send a result back before the cluster closes. A profile with `escalate_model` is a
   cascade: the small model works first, and only a final FAIL reruns the failing parts once on the stronger model
-  ([`docs/CLUSTERS.md`](docs/CLUSTERS.md#cascade)).
+  ([`docs/CLUSTERS.md`](docs/CLUSTERS.md#cascade)). Measured so far: a first test with 50 tasks, no proven lead
+  (see [Measured](#measured)), and on SWE-bench 50 the cascade solved 2 tasks fewer than Sonnet alone at 2.2 times the cost.
 
 ## Build
 
@@ -124,7 +127,7 @@ The two screens are separate. `/providers` connects a provider: arrows choose, `
 | Routed tool output | `run` executes a shell command. Output over 40 lines goes to the weaker model and comes back as at most 12 lines. The raw output stays on disk under a run id. | 0.1 | yes |
 | Web pages | `fetch` loads a page and the weaker model answers one question from it. The page text never enters the main model. | 0.1 | 1 page |
 | Memory map | Notes live at waypoints under `.penelope/memory/`. A lookup follows signposts one level at a time and never searches all notes. A finished walk is stored, so the same request jumps to its waypoint. | 0.1 | 3 runs |
-| MCP server | `penelope mcp` offers all 68 tools to any MCP client. | 0.1 | every turn |
+| MCP server | `penelope mcp` offers all 73 tools to any MCP client. | 0.1 | every turn |
 | MCP management | `penelope mcp add/remove/allow/deny/list/call` manages standalone servers next to the plugin servers. | 0.11 | 1 test, live echo server |
 | Local HTTP API | `penelope serve` answers `/search`, `/read`, `/embed`, `/rerank`, `/redact` and `/whoami` on loopback, with a bearer token for a remote bind and 120 requests per minute. | 0.11 | 6 tests, live curl |
 | Worktrees | `penelope work new/list/diff/apply/remove` keeps a task on its own branch; the live tree changes only on `apply`. | 0.12 | 1 test, live git worktree |
@@ -189,11 +192,17 @@ The two screens are separate. `/providers` connects a provider: arrows choose, `
 | Edit with several places | One `edit` call replaces several pieces of one file. All happen or none, with one question and one diff. | 0.10 | 1 turn with 3 places |
 | Grep with patterns | `grep` takes a regular expression with `regex: true`. Plain text stays the default. | 0.10 | 1 turn, 3 matching lines |
 | Background jobs | `job_start`, `job_read` and `job_stop` run servers, watchers and long builds next to the conversation. At most 8 run at once. A command outside the safe list asks first. | 0.10 | 1 turn with 3 tool calls |
-| Provider table | 23 entries, `penelope providers` and `penelope provider use`. | 0.10 | test only |
+| Provider table | 23 entries at 0.10, 35 today. `penelope providers` and `penelope provider use`. | 0.10 | test only |
 | Messages API | The kind `anthropic` talks to the Messages API with tool use. | 0.10 | test only |
+| Eurykleia | `eurykleia.rs` checks every tool call against its schema before it runs, without a model. The third failed call of one tool in a turn closes that tool. Config `eurykleia`, default `on`. | after 0.12 | 309 calls of one SWE-bench run: 0 reports, while 20 of 28 patches failed ([`CHECKER.md`](docs/CHECKER.md)) |
+| Executable checker | The checker runs the task's check command before the final answer, because the shape check does not see a wrong patch. | after 0.12 | SWE-bench runs ([`CHECKER.md`](docs/CHECKER.md)) |
+| Mitos | An MCP extension: a short tool index instead of the full tool list, full spec on demand. Every Mitos server stays a valid MCP server. `penelope mitos bridge` puts it in front of any MCP server. | after 0.12 | 1 live run, input tokens -51.9 % (see [Measured](#measured)) |
+| Factories, apps, mods | A factory runs a cluster profile on a cron schedule with an approval per run; an app is a small HTML page with data from `.penelope/`; a mod changes the interface and runs no code. | after 0.12 | checked by hand in a sandbox folder, 2026-11-30 |
+| Workflows | A small script steers several agents; it runs in a sandbox without network or file access. | after 0.12 | tools `workflow_new`, `workflow_run` ([`WORKFLOWS.md`](docs/WORKFLOWS.md)) |
+| Eval and replay | `penelope eval` runs one task file under up to six setups and appends a table to `docs/RUNS.md`. `penelope replay` re-runs stored prompts. | 0.12 | the runs under [Measured](#measured) |
 | Sessions for HTTP endpoints | The messages of a conversation lie in `.penelope/sessions/ID.history.json`, so `penelope chat --resume N` goes on with it. | 0.10 | 1 resumed session against a stand-in script, no real provider |
 
-The 68 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
+The 73 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
 `fetch`, `web_search`, `research`, `read`, `write`,
 `edit`, `unzip`, `pr_create`, `undo`, `find`,
 `grep`, `tree`, `outline`, `lsp`, `ask_user`,
@@ -203,7 +212,7 @@ The 68 tools: `run`, `run_detail`, `job_start`, `job_read`, `job_stop`,
 `session_search`, `http_request`, `json_query`, `git_diff`, `clipboard`,
 `agent`, `cluster_start`, `cluster_spawn`, `cluster_ask`, `cluster_status`,
 `cluster_kill`, `cluster_dump`, `cluster_respawn`, `cluster_profile`, `computer`,
-`screen`, `cursor`, `brief_check`, `brief_put`, `deep_research`, `memory_find`, `board_write`, `board_read`, `board_pin`, `board_resolve`, `attachment_read`, `tool_search`, `verify_fix`, `hand_off`.
+`screen`, `cursor`, `brief_check`, `brief_put`, `deep_research`, `memory_find`, `board_write`, `board_read`, `board_pin`, `board_resolve`, `attachment_read`, `tool_search`, `verify_fix`, `hand_off`, `mcp_install`, `plugin_install`, `session_message`, `workflow_new`, `workflow_run`.
 
 ## The full screen interface
 
@@ -290,7 +299,7 @@ and shows the face as text in the input box. A terminal without 24 bit colour ge
 
 ## Whiteboard
 
-The whiteboard is short-term memory that every part, cluster and session of one project shares. An entry is a decision, a fact, a question, a ref or a warning of at most 400 characters, kept in `.penelope/board/board.jsonl`. Every part of a cluster gets a header and 12 index lines in its prompt (pinned first, then the newest, about 350 tokens) and opens entries with `board_read`, five at most. The tools are `board_write`, `board_read`, `board_pin` and `board_resolve`. After 72 hours (`board.ttl_hours`, 24 to 168) the board is consolidated without a model: pinned entries, decisions and facts that two parts read, and open questions become notes in the project memory, the rest is dropped, and the file is archived as `board-DATE.jsonl.gz` for 7 days. `penelope board`, `board show ID`, `board consolidate [--dry-run]` and `board wipe` manage it. The board is off by default: in the handoff measurement of 29.11.2026 the neighbour notes lost 0 of 140 facts and the board 1, at 1,636 more input tokens per part ([docs/WHITEBOARD.md](docs/WHITEBOARD.md)). Settings: `board.enabled` (false), `board.ttl_hours`, `board.max_entries` (200), `board.prompt_lines` (12).
+The whiteboard is short-term memory that every part, cluster and session of one project shares. An entry is a decision, a fact, a question, a ref or a warning of at most 400 characters, kept in `.penelope/board/board.jsonl`. Every part of a cluster gets a header and 12 index lines in its prompt (pinned first, then the newest, about 350 tokens) and opens entries with `board_read`, five at most. The tools are `board_write`, `board_read`, `board_pin` and `board_resolve`. After 72 hours (`board.ttl_hours`, 24 to 168) the board is consolidated without a model: pinned entries, decisions and facts that two parts read, and open questions become notes in the project memory, the rest is dropped, and the file is archived as `board-DATE.jsonl.gz` for 7 days. `penelope board`, `board show ID`, `board consolidate [--dry-run]` and `board wipe` manage it. The board is off by default: in the handoff measurement of 29.11.2026 the neighbour notes lost 0 of 140 facts and the board 1 (a regex miss; a semantic check found 0 of 140 for both), at 1,636 more input tokens per part ([docs/WHITEBOARD.md](docs/WHITEBOARD.md)). Settings: `board.enabled` (false), `board.ttl_hours`, `board.max_entries` (200), `board.prompt_lines` (12).
 
 ## Commands
 
@@ -372,7 +381,7 @@ penelope screen demo URL       # real ScreenCodec: open and read in one process
 penelope screen tools          # the tools ScreenCodec really offers
 penelope cursor X Y [--click]  # Penelope's own pointer
 penelope stats
-penelope mcp [--root DIR]         # serve the 68 tools to another MCP client
+penelope mcp [--root DIR]         # serve the 73 tools to another MCP client
 penelope mcp add NAME COMMAND [ARGS...] [--allow]
 penelope mcp remove NAME
 penelope mcp allow|deny NAME
@@ -411,7 +420,7 @@ penelope doctor
   "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
   "cursor": {"command": "", "enabled": true},
   "eur_per_usd": 0.92,
-  "prices": {"opus": [15.0, 75.0], "sonnet": [3.0, 15.0], "haiku": [0.8, 4.0]},
+  "prices": {"opus": [4.0, 20.0], "sonnet": [2.0, 10.0], "haiku": [0.1, 0.5]},
   "global_memory": null,
   "plugin_dirs": null,
   "plugin_home": null,
@@ -469,7 +478,11 @@ a version before 0.5.0 is renamed to `.penelope` on the first start.
 
 ## Measured
 
-Main model Claude Sonnet, weaker model Claude Haiku. [`docs/RUNS.md`](docs/RUNS.md) holds every run with its numbers.
+Main model Claude Sonnet, weaker model Claude Haiku unless a row says otherwise. [`docs/RUNS.md`](docs/RUNS.md) holds every run with its numbers.
+EUR in this section are computed list prices of the Claude subscription called through the `claude` command. No money was spent.
+Every run is one run per arm. No row is a proven difference unless it says so.
+
+Single requests (2026-11-23 to 2026-11-24):
 
 | What | Number | Runs |
 |---|---|---|
@@ -480,6 +493,44 @@ Main model Claude Sonnet, weaker model Claude Haiku. [`docs/RUNS.md`](docs/RUNS.
 | Made-up token that stayed hidden from the model | 5 of 5 turns | 5 |
 
 No comparison run without condensing exists. No run of the lesson pair returned the right count.
+
+First test with 50 tasks (2026-11-26, own task set, `penelope eval`). This is a first test, not a proven lead:
+
+| Setup | Solved of 50 | Computed EUR (old price table) | Seconds |
+|---|---|---|---|
+| large (Sonnet alone) | 35 | 1.22 | 447 |
+| large with subagents | 39 | 6.22 | 1,638 |
+| cluster (Haiku workers, profile `eval-small`) | 39 | 1.03 | 905 |
+
+Paired, the cluster solved 4 tasks that large missed and large solved none that the cluster missed (exact McNemar p = 0.125).
+The EUR use the old price table (Sonnet 3/15, Haiku 0.8/4.0 USD per million tokens). With the corrected table (Sonnet 2/10, Haiku 0.1/0.5)
+the same tokens give 0.81 for large and 0.13 for the cluster (derived). At 50 tasks the smallest difference the test can see is about 11 points.
+10 of the 11 cluster failures were a sandbox refusing `mv` or `rm`. A later round with 50 other tasks (hold-out) was solved 50 of 50 by both arms, so it cannot separate them (p = 1.0).
+
+SWE-bench, 50 tasks (2026-11-30, one run per arm, same repositories in order):
+
+<p align="center"><img src="docs/charts/swebench50-arms.png" alt="SWE-bench 50: Sonnet alone 21 of 50 for 2.16 EUR, Haiku cluster 17 of 50 for 2.63 EUR, cascade 19 of 50 for 4.82 EUR" width="80%"></p>
+
+| Setup | Solved of 50 | Computed EUR | Seconds |
+|---|---|---|---|
+| large (Sonnet alone) | 21 | 2.16 | 5,385 |
+| cluster (Haiku, no validator) | 17 | 2.63 | 8,194 |
+| cluster-cascade (Haiku worker and validator, Sonnet once after a FAIL; 16 of 50 escalated) | 19 | 4.82 | 10,931 |
+
+The cascade solved 2 tasks fewer than Sonnet alone, at 2.2 times the cost and 2.0 times the time. Against Haiku alone it gained 2 tasks for 2.18 EUR more.
+Haiku costs more than Sonnet here although its list price per token is lower; the cause is not measured (unverified).
+On the 28-task tuning set the tuned cost mode solved 8 of 28, as Sonnet alone did, at 9.6 % of the cost (corrected prices); Claude Code alone with Haiku solved 9 of 28.
+
+Tool index (2026-11-30): DeepSeek V4.1 Flash through OpenCode Go, 50 tasks (20 calibration, 30 hold-out), the Mitos tool index against the full tool list:
+
+<p align="center"><img src="docs/charts/schema-index-tokens.png" alt="Schema index: input tokens 5.68 million without, 2.73 million with the index; solved 50 and 47 of 50" width="80%"></p>
+
+Input tokens fell from 5.68 M to 2.73 M (-51.9 %), computed cost from 0.869 to 0.440 EUR (-49.4 %), time from 1,683 s to 1,369 s (-18.7 %).
+The index arm solved 47 of 50 and the default arm 50: 3 lost, 0 won, p = 0.25. The saving is measured. A loss of 3 tasks is not ruled out as noise.
+
+Measurement 4 (40 tasks, 2026-11-30): a Haiku orchestrator solved 40 of 40 with 0 clusters started, for 1.48 EUR; Sonnet with subagents solved 38 of 40 with 0 subagents started, for 1.16 EUR; Sonnet alone solved 39 of 40 for 1.17 EUR. The set is saturated.
+
+Handover test (2026-11-29, Haiku, 10 tasks, 2 repeats, 40 runs): neighbour notes lost 0 of 140 facts, the whiteboard 1 of 140. The whiteboard cost 1,636 more input tokens per part, and the rule "at least 30 % fewer lost facts" was not met, so the board is off by default.
 
 ## Agents with `$`
 
@@ -549,6 +600,8 @@ None of the eight families is trained yet.
 - A real desktop click worked on this Wayland PC through the `/dev/uinput` helper (counter 0 → 1 → 2). Without the
   helper, Wayland needs ydotool with a running ydotoold; X11 uses xdotool; macOS uses cliclick or Quartz; Windows uses
   PowerShell. Windows and macOS were not run on hardware.
+- Every measured row has one run per arm. The first test with 50 tasks (p = 0.125) and the tool index (p = 0.25) do not separate the arms statistically.
+- The cascade and the cluster did not beat Sonnet alone on SWE-bench 50; the cost mode saving is measured on the 28 tuning tasks only.
 - A price is a proposal in `config.json`. A model without a price is counted and marked `no price`, never guessed.
 
 [`docs/ROADMAP.md`](docs/ROADMAP.md) lists every limit and every planned part.
@@ -556,9 +609,15 @@ None of the eight families is trained yet.
 
 ## Not built yet
 
-Bots, scheduled tasks, a Hugging Face model browser, a graphical window, hooks and agents of plugins, subagents in an
-isolated worktree, a long-lived MCP client for stateful servers, a tool that starts training runs, the eight model
-families.
+Bots, a Hugging Face model browser, hooks and agents of plugins, a long-lived MCP client for stateful servers,
+a tool that starts training runs, the eight model families. The graphical window is in development (next section).
+
+## Desktop (in development)
+
+Penelope Desktop is a graphical window on the same core. It is in development, has no release and is not part of this repository.
+The picture shows Code mode of a test build. The build contains desktop changes that are not merged yet.
+
+<p align="center"><img src="docs/screens/desktop-code.png" alt="Penelope Desktop, Code mode, empty start screen with a project folder demo and three suggestions; the UI is German" width="80%"></p>
 
 ## Folders
 
@@ -567,8 +626,9 @@ families.
 | [`core/`](core) | `penelope-core`, the shared library: settings, models, tools, clusters, memory, cost |
 | [`cli/`](cli) | the Rust crate with the command `penelope` |
 | [`cli/src/tui/`](cli/src/tui) | the full screen interface |
+| [`apps/`](apps) | two sample apps, `token-budget` and `cluster-view` |
 | [`brand/`](brand) | mark, lockup and the four pictures of the interface, see [`BRAND.md`](brand/BRAND.md) |
-| [`docs/`](docs) | [`ROADMAP.md`](docs/ROADMAP.md), [`PLAN.md`](docs/PLAN.md), [`PROVIDERS.md`](docs/PROVIDERS.md), [`RUNS.md`](docs/RUNS.md), [`DEVLOG.md`](docs/DEVLOG.md), [`AUTOUPDATE.md`](docs/AUTOUPDATE.md), [`SEARCH.md`](docs/SEARCH.md), [`MODES.md`](docs/MODES.md), [`SERVER.md`](docs/SERVER.md), [`SERVER-APIS.md`](docs/SERVER-APIS.md), [`NEXT.md`](docs/NEXT.md), [`PLAN-0.12.md`](docs/PLAN-0.12.md), [`FEATURES-BUGS.md`](docs/FEATURES-BUGS.md), [`Penelope 0.11.0 Devlog.pdf`](docs/Penelope%200.11.0%20Devlog.pdf), screen pictures |
+| [`docs/`](docs) | one file per topic: [`ROADMAP.md`](docs/ROADMAP.md), [`PLAN.md`](docs/PLAN.md), [`PROVIDERS.md`](docs/PROVIDERS.md), [`RUNS.md`](docs/RUNS.md), [`DEVLOG.md`](docs/DEVLOG.md), [`EVAL.md`](docs/EVAL.md), [`ROUTING.md`](docs/ROUTING.md), [`CLUSTERS.md`](docs/CLUSTERS.md), [`MODES.md`](docs/MODES.md), [`MITOS.md`](docs/MITOS.md), [`CHECKER.md`](docs/CHECKER.md), [`WHITEBOARD.md`](docs/WHITEBOARD.md), [`PERMISSIONS.md`](docs/PERMISSIONS.md), [`SEARCH.md`](docs/SEARCH.md), [`SERVER.md`](docs/SERVER.md), [`MODS.md`](docs/MODS.md), [`INBOX.md`](docs/INBOX.md), [`AUTOUPDATE.md`](docs/AUTOUPDATE.md), [`Penelope 0.11.0 Devlog.pdf`](docs/Penelope%200.11.0%20Devlog.pdf), [`charts/`](docs/charts) and [`screens/`](docs/screens) |
 
 ## Name
 
