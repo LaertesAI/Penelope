@@ -20,6 +20,7 @@ use crate::config::Ctx;
 use crate::plugins::Finding;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 40;
@@ -726,8 +727,46 @@ fn summary_text(req: &Req, lines: &[String], target: &Path) -> Result<String, St
 pub fn tool(ctx: &Ctx, kind: Kind, args: &Value) -> Result<String, String> {
     let timeout = crate::ask::timeout_secs(ctx);
     run(ctx, kind, args, crate::ask::main_turn_here(), &|qs| {
-        if crate::clarify::can_ask() { crate::ask::ask_confirm(qs, timeout) } else { Reply::Nobody }
+        if crate::clarify::can_ask() {
+            crate::ask::ask_confirm(qs, timeout)
+        } else if crate::ask::main_turn_here() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            // `penelope ask` in a terminal has no dialog: a plain y/N question stands in for it.
+            plain_reply(qs, &mut std::io::stdin().lock(), &mut std::io::stderr())
+        } else {
+            Reply::Nobody
+        }
     })
+}
+
+/// The question of the dialog as plain text: the question, then `[y/N]`. Only `y` or `yes` is a yes; an empty line,
+/// anything else and a closed input are a no (the default), so a stray Enter creates nothing.
+pub fn plain_reply(qs: &[Question], input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write) -> Reply {
+    let Some(q) = qs.first() else { return Reply::Closed };
+    let _ = write!(out, "\n{}\n[y/N] ", q.question);
+    let _ = out.flush();
+    let mut line = String::new();
+    if input.read_line(&mut line).unwrap_or(0) == 0 {
+        return Reply::Closed;
+    }
+    let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    let label = q.options.iter().map(|o| o.label.clone()).find(|l| l.starts_with(if yes { "Yes" } else { "No" })).unwrap_or_default();
+    Reply::Answers(vec![crate::ask::Answer { labels: vec![label], text: None, closed: false }])
+}
+
+/// POSIX single quotes around a text, so the command can be pasted into a shell as it stands.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The `penelope factory new` command for the factory the request describes, with the parsed arguments.
+fn factory_command(req: &Req, f: &FactoryReq) -> String {
+    let base = if f.base.is_empty() { "base" } else { f.base.as_str() };
+    let mut cmd = format!("penelope factory new {} --profile {}", req.name, base);
+    if let Some(v) = &f.every { cmd.push_str(&format!(" --every {}", shell_quote(v))); }
+    if let Some(v) = &f.at { cmd.push_str(&format!(" --at {}", shell_quote(v))); }
+    if let Some(v) = &f.cron { cmd.push_str(&format!(" --cron {}", shell_quote(v))); }
+    cmd.push_str(&format!(" --goal {} --yes", shell_quote(&f.goal)));
+    cmd
 }
 
 /// One creation. `Ok` means it was created; every `Err` starts with `NOT created.` and left nothing but a removed
@@ -788,6 +827,9 @@ fn create_in(ctx: &Ctx, req: &Req, stage: &Path, target: &Path, ask: &dyn Fn(&[Q
     let question = confirm(&format!("New {}", word), &summary_text(req, &lines, target)?, &format!("create the {}", word), "discard it");
     let reply = ask(std::slice::from_ref(&question));
     if !said_yes(&reply) {
+        if let (Reply::Nobody, Some(f)) = (&reply, &req.factory) {
+            return Err(format!("NOT created. Nobody can answer here: no dialog and no terminal. Nothing was registered. Create it yourself with: {}", factory_command(req, f)));
+        }
         return Err(format!("NOT created. {} Nothing was registered and the staging copy was removed.", why_not(&reply)));
     }
     match req.kind {
@@ -1103,6 +1145,30 @@ mod tests {
         let dry = crate::factories::install(&ctx, "careful", true, false).unwrap();
         assert!(dry.contains("--require-approval"), "{}", dry);
         assert!(crate::factories::list_text(&ctx).contains("approval yes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_dialog_a_factory_names_its_command_and_a_terminal_gets_a_plain_y_n() {
+        let (ctx, dir) = ctx();
+        let args = json!({"name": "morning", "description": "Writes one line every morning", "base": "base", "at": "09:30", "goal": "write one line"});
+        // No terminal and no dialog: the refusal carries the command with the parsed arguments.
+        let said = run(&ctx, Kind::Factory, &args, true, &|_| Reply::Nobody).unwrap_err();
+        assert!(said.starts_with("NOT created.") && said.contains("penelope factory new morning --profile base --at '09:30' --goal 'write one line' --yes"), "{}", said);
+        assert!(!ctx.root.join("clusters/profiles/morning.json").exists());
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        // A terminal: y and yes create it; Enter, n, anything else and a closed input do not (default No).
+        let ask_text = |line: &'static str| {
+            let mut out = Vec::new();
+            let reply = plain_reply(&[confirm("New factory", "Create the factory morning?", "create the factory", "discard it")], &mut std::io::Cursor::new(line), &mut out);
+            assert!(String::from_utf8(out).unwrap().ends_with("[y/N] "));
+            reply
+        };
+        assert!(said_yes(&ask_text("y\n")) && said_yes(&ask_text("YES\n")));
+        for refused in ["\n", "n\n", "maybe\n"] {
+            assert!(matches!(ask_text(refused), Reply::Answers(_)) && !said_yes(&ask_text(refused)), "{:?}", refused);
+        }
+        assert!(matches!(ask_text(""), Reply::Closed));
         let _ = fs::remove_dir_all(&dir);
     }
 

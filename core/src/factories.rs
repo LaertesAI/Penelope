@@ -240,7 +240,16 @@ fn needs_approval_each_run(ctx: &Ctx, profile: &str) -> bool {
 
 /// Puts the factory's run in front of the person. The answer folder is the normal `.penelope/approvals`; a running
 /// full screen interface watches it. No answer means no run. A timer therefore waits instead of acting alone.
+#[cfg(test)]
 fn approve_run_with(ctx: &Ctx, f: &Factory, timeout: u64) -> bool {
+    approval_with(ctx, f, timeout) == Approval::Yes
+}
+
+/// What the person answered to the question before a run.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Approval { Yes, No, Unanswered }
+
+fn approval_with(ctx: &Ctx, f: &Factory, timeout: u64) -> Approval {
     use crate::ask::{Opt, Question, Reply};
     let question = Question {
         header: "Factory".to_string(),
@@ -256,9 +265,12 @@ fn approve_run_with(ctx: &Ctx, f: &Factory, timeout: u64) -> bool {
     let _ = fs::create_dir_all(&dir);
     let reply = crate::ask::ask_in(&dir, &[question], timeout, true);
     match reply {
-        Reply::Answers(answers) => answers.first()
-            .map(|a| a.labels.iter().any(|l| l.eq_ignore_ascii_case("yes"))).unwrap_or(false),
-        _ => false,
+        Reply::Answers(answers) => match answers.first() {
+            Some(a) if a.labels.iter().any(|l| l.eq_ignore_ascii_case("yes")) => Approval::Yes,
+            Some(a) if a.labels.iter().any(|l| l.eq_ignore_ascii_case("no")) => Approval::No,
+            _ => Approval::Unanswered,
+        },
+        _ => Approval::Unanswered,
     }
 }
 
@@ -863,9 +875,17 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let mut f = find(ctx, name)?;
     crate::clusters::profile(ctx, &f.profile)?;
     if require || needs_approval_each_run(ctx, &f.profile) {
-        let approved = approve_run_with(ctx, &f, timeout);
-        if !approved {
-            return Ok(format!("factory {} did not run: a yes is required before each run, and no yes came before the deadline.", f.name));
+        match approval_with(ctx, &f, timeout) {
+            Approval::Yes => {}
+            // A no is an answer: nothing runs, nothing is counted (runs, last_run stay), one inbox line says so.
+            Approval::No => {
+                let _ = crate::inbox::push(ctx, "factory_refused", &format!("Factory {} refused", f.name),
+                                           &format!("factory {}: run refused", f.name), "", &format!("factory {}", f.name), &f.name);
+                return Ok(format!("factory {} did not run: the person said no.", f.name));
+            }
+            Approval::Unanswered => {
+                return Ok(format!("factory {} did not run: a yes is required before each run, and no yes came before the deadline.", f.name));
+            }
         }
     }
     let args = cluster_args(ctx, &f);
@@ -1391,6 +1411,32 @@ mod tests {
             });
             assert_eq!(got, expected);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_no_says_the_person_said_no_counts_nothing_and_writes_one_inbox_line() {
+        let (ctx, dir) = ctx();
+        let mut spec = crate::clarify::Spec::new(crate::clarify::Kind::Factory);
+        for (k, v) in [("goal", "Check mail"), ("approve_each_run", "yes"), ("budget", "2 EUR"), ("rights", "read-only")] { spec.values.insert(k.to_string(), v.to_string()); }
+        spec.confirmed = true;
+        new_factory_spec(&ctx, "nope", "base", Some("1h"), None, None, "Check mail", false, false, Some(&spec)).unwrap();
+        let said = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| run_with_approval_timeout(&ctx, "nope", true, 20));
+            for _ in 0..100 {
+                if !pending_approvals(&ctx).is_empty() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            approve(&ctx, Some("nope"), false).unwrap();
+            waiting.join().unwrap().unwrap()
+        });
+        assert!(said.contains("the person said no") && !said.contains("no yes came"), "{}", said);
+        let f = find(&ctx, "nope").unwrap();
+        assert_eq!((f.runs, f.last_run), (0, 0), "a no counts nothing");
+        assert!(crate::clusters::list(&ctx).is_empty());
+        let rows: Vec<Value> = crate::inbox::list(&ctx, false, None, 100).into_iter().collect();
+        let lines: Vec<String> = rows.iter().filter_map(|e| e["text"].as_str().map(|t| t.to_string())).filter(|t| t.contains("run refused")).collect();
+        assert_eq!(lines, vec!["factory nope: run refused".to_string()], "{:?}", rows);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -753,19 +753,23 @@ fn git_clone(target: &str, staging: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The refusal of an unattended install or update. It names the two config keys, the rights this app asks for as
+/// the value of `apps.rights`, and the interactive command that needs no config.
 fn config_grants(ctx: &Ctx, app: &App, verb: &str) -> Result<(), String> {
     let section = &ctx.cfg["apps"];
     let config = crate::files::show(&ctx.root.join("config.json"));
+    let command = if verb == "updated" { format!("penelope app update {}", app.name) } else { format!("penelope app install {}", app.source) };
+    let rights_json = format!("{{{}}}", app.rights.names().iter().map(|n| format!("\"{}\": true", n)).collect::<Vec<_>>().join(", "));
     if !section["allow_install"].as_bool().unwrap_or(false) {
-        return Err(format!("NOT {}. No person can answer yes here. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
-                           verb, config));
+        return Err(format!("NOT {}. No person can answer yes here. Set apps.allow_install=true and apps.rights={} in {} and use --yes, or run `{}` in a terminal and answer y.",
+                           verb, rights_json, config, command));
     }
     let allowed = Rights::parse(&section["rights"]);
     let missing = app.rights.missing_from(allowed);
     if !missing.is_empty() {
-        return Err(format!("NOT {}. app {} asks for the right{} {} and no person can grant {} here. Add {} under \"apps\": {{\"rights\": ...}} in {}.",
+        return Err(format!("NOT {}. app {} asks for the right{} {} and no person can grant {} here. Set apps.rights={} (now {}) in {}, or run `{}` in a terminal and answer y.",
                            verb, app.name, if missing.len() == 1 { "" } else { "s" }, missing.join(", "),
-                           if missing.len() == 1 { "it" } else { "them" }, missing.join(", "), config));
+                           if missing.len() == 1 { "it" } else { "them" }, rights_json, allowed.summary(), config, command));
     }
     Ok(())
 }
@@ -1115,7 +1119,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 return install(ctx, &target, true);
             }
             if !std::io::stdin().is_terminal() {
-                return Err(format!("NOT installed. A pipe cannot answer yes. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
+                return Err(format!("NOT installed. A pipe cannot answer yes. Run the command in a terminal and answer y, or set apps.allow_install=true and apps.rights (the rights the app asks for, such as {{\"files\": true}}) in {} and add --yes.",
                                    crate::files::show(&ctx.root.join("config.json"))));
             }
             let prepared = prepare(ctx, &target, false)?;
@@ -1150,7 +1154,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 return update(ctx, &name, true);
             }
             if !std::io::stdin().is_terminal() {
-                return Err(format!("NOT updated. A pipe cannot answer yes. Add --yes and set \"apps\": {{\"allow_install\": true}} in {}.",
+                return Err(format!("NOT updated. A pipe cannot answer yes. Run the command in a terminal and answer y, or set apps.allow_install=true and apps.rights (the rights the app asks for, such as {{\"files\": true}}) in {} and add --yes.",
                                    crate::files::show(&ctx.root.join("config.json"))));
             }
             let prepared = prepare_update(ctx, &name, false)?;
@@ -1558,9 +1562,13 @@ mod tests {
         let source = clean_app(&root, "quiet");
         let error = prepare(&ctx, &source.to_string_lossy(), true).unwrap_err();
         assert!(error.contains("allow_install"), "{}", error);
+        // The refusal names both keys, the rights the app asks for and the interactive command.
+        assert!(error.contains("apps.allow_install=true") && error.contains("apps.rights={\"files\": true}")
+                && error.contains(&format!("`penelope app install {}`", source.to_string_lossy())), "{}", error);
         ctx.cfg["apps"] = json!({"allow_install": true, "rights": {"files": false}});
         let error = prepare(&ctx, &source.to_string_lossy(), true).unwrap_err();
         assert!(error.contains("files") && error.contains("no person can grant"), "{}", error);
+        assert!(error.contains("apps.rights={\"files\": true}") && error.contains("penelope app install"), "{}", error);
         ctx.cfg["apps"]["rights"]["files"] = json!(true);
         let report = install(&ctx, &source.to_string_lossy(), true).unwrap();
         assert!(report.contains("app quiet 1.0.0 installed"), "{}", report);

@@ -308,6 +308,10 @@ penelope inbox                    # events of factories, clusters, workflows, me
 penelope message SESSION "TEXT"   # leave a message for another session
 penelope runs [--json]            # clusters, workflows and factories that run now
 penelope factory new NAME --profile P --cron "0 9 * * 1-5"    # a factory on a cron schedule
+penelope factory approve [NAME] yes|no   # answers a waiting run; a no skips the run, counts nothing and writes the inbox line "factory NAME: run refused"
+# The third identical request offers a factory (inbox line, nothing is created). A request counts again only 2 minutes
+# after its last count, on purpose: three identical asks within 2 minutes are one request tried again, not a habit.
+# "suggest_factories": false in config.json switches the line off.
 penelope crew                     # the eight model families and their stand-ins
 penelope memory map               # the whole memory map
 penelope memory go "how do we name api endpoints in java"

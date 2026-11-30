@@ -20,7 +20,7 @@ pub const POLL: Duration = Duration::from_secs(5);
 pub fn icon(kind: &str) -> &'static str {
     match kind {
         "factory_done" => "⚙",
-        "factory_failed" => "⚠",
+        "factory_failed" | "factory_refused" => "⚠",
         "cluster_done" => "❖",
         "workflow_done" => "≋",
         "memory_updated" => "◆",
@@ -144,7 +144,7 @@ impl App {
             (clean(str_of(e, "title")), body)
         };
         match kind {
-            "factory_done" | "factory_failed" => ("Factories".to_string(), penelope_core::factories::list_text(&self.ctx)),
+            "factory_done" | "factory_failed" | "factory_refused" => ("Factories".to_string(), penelope_core::factories::list_text(&self.ctx)),
             "cluster_done" if !r.is_empty() => ("Cluster".to_string(), penelope_core::clusters::status_text(&self.ctx, Some(r))),
             "workflow_done" if !r.is_empty() => match crate::workflows::status(&self.ctx, r) {
                 Ok(text) => (format!("Workflow {}", r), text),

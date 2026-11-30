@@ -16,7 +16,10 @@ use std::fs;
 
 /// The occurrence that triggers the line.
 pub const THRESHOLD: u64 = 3;
-/// A request counts again only this many seconds after its last count, so a retry is not a repeat.
+/// A request counts again only this many seconds after its last count, so a retry is not a repeat. This is on
+/// purpose: a live test asked the same thing three times within 2 minutes and got no line, because those asks are one
+/// request tried again (a failed run, a rephrase, a double send), not a task the person repeats over days. Lowering
+/// the gap would offer a factory for a retry.
 const MIN_GAP_SECS: u64 = 120;
 const MIN_WORDS: usize = 4;
 const MAX_WORDS: usize = 80;
