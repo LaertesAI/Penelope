@@ -453,7 +453,7 @@ fn add_link(ctx: &Ctx, entry: Value) {
 }
 
 /// Tools that change things outside a read: a hand-off to a mode that has more of them than the caller needs a yes.
-const RIGHTS: &[&str] = &["git_commit", "pr_create", "computer", "screen", "cursor", "cluster_start", "cluster_spawn", "cluster_respawn",
+const RIGHTS: &[&str] = &["git_commit", "pr_create", "pr_merge", "computer", "screen", "cursor", "cluster_start", "cluster_spawn", "cluster_respawn",
                           "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "write", "edit",
                           "mcp_install", "plugin_install", "workflow_new", "workflow_run"];
 
@@ -813,7 +813,7 @@ mod tests {
     #[test]
     fn a_hand_off_to_a_mode_with_more_rights_needs_the_person_unless_the_person_typed_it() {
         let c = ctx("rights");
-        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "computer", "screen", "cursor", "cluster_start", "cluster_spawn",
+        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "computer", "screen", "cursor", "cluster_start", "cluster_spawn",
                                                            "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new",
                                                            "workflow_new", "workflow_run"]);
         assert!(extra_rights(&c, "code", "work").is_empty());

@@ -86,6 +86,10 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         if !mode.is_empty() {
             entry["mode"] = json!(mode);
         }
+        // The branch of the project folder after the turn: the list shows whether it is pushed and its pull request.
+        if let Some(branch) = crate::git::current_branch(&crate::git::project_dir(ctx)) {
+            entry["branch"] = json!(branch);
+        }
         all.push(entry);                 // the list is ordered by the last turn, newest at the end
         while all.len() > 200 {          // the oldest entry goes; a pinned one stays while any other can go
             let at = all.iter().position(|s| s["pinned"] != json!(true)).unwrap_or(0);
@@ -348,7 +352,7 @@ pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
         "created": s["started"].as_u64().unwrap_or(0), "updated": s["last"].as_u64().unwrap_or(0),
         "turns": s["turns"].as_u64().unwrap_or(0), "cost_eur": s["eur"].as_f64().unwrap_or(0.0),
         "archived": s["archived"].as_bool().unwrap_or(false), "pinned": s["pinned"].as_bool().unwrap_or(false),
-        "mode": s["mode"].as_str().unwrap_or(""),
+        "mode": s["mode"].as_str().unwrap_or(""), "branch": s["branch"].as_str().unwrap_or(""),
     })).collect();
     rows.sort_by(|a, b| b["pinned"].as_bool().cmp(&a["pinned"].as_bool()).then(b["updated"].as_u64().cmp(&a["updated"].as_u64())));
     json!({"sessions": rows, "archived": archived})

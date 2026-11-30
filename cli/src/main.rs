@@ -66,6 +66,8 @@ penelope factory approve [NAME] yes|no
 penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
                               what the runs of a factory may do; ask refuses in a timer run
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+penelope git hosts | branch [NAME] [--json]        GitHub (gh) and GitLab (glab) sign-in, the state of a branch
+penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes
                               switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
@@ -517,6 +519,14 @@ fn main() {
             }
         }
         "privacy" => match privacy_bench::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "git" => match penelope_core::git::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "pr" => match penelope_core::git::pr_cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
