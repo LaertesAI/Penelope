@@ -1829,6 +1829,7 @@ impl App {
                 Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state, targets }) => {
                     self.upsert_run(runs::RunCard { id, kind, title, phase, done, total, eur, state, background: false, targets }, true);
                 }
+                Msg::Turn(TurnEvent::ToolOutput { .. }) => {}          // the transcript shows the condensed line of the call
                 Msg::Turn(TurnEvent::Masked(n)) => {
                     self.note("◆", "utis", format!("{} masked in the request before the model read it", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
                     self.refresh_side();
