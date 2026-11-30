@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "penelope-cli"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "penelope-core",
  "ratatui",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "penelope-core"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "flate2",
  "jsonschema",
