@@ -13,6 +13,15 @@ pub const THRESHOLD_PERCENT: u64 = 85;
 const TRANSCRIPT_MAX: usize = 120_000;
 /// Characters one message adds to the transcript at most.
 const MESSAGE_MAX: usize = 2_000;
+/// Characters an earlier summary adds at most. A summary is about 350 words, so a cut at `MESSAGE_MAX` would drop its
+/// last headings (Open tasks, Files touched) the second time the chat is compacted.
+const SUMMARY_MAX: usize = 6_000;
+/// The first words of the message `compact` writes. The next compaction recognizes its own summary by them.
+const SUMMARY_START: &str = "Summary of the earlier part of this conversation";
+/// Characters of an old tool result that stay when the history is still too big after the summary.
+pub const CLIPPED_KEEP: usize = 1_000;
+/// A tool result at or below this many characters is never clipped.
+const CLIP_ABOVE: usize = 1_500;
 
 const SYSTEM: &str = "You compact the older part of a conversation between a person and a coding agent. Write the summary the agent \
 continues from, in at most 350 words, with these headings: Decisions (what was agreed or chosen, with the reason in a few words), \
@@ -67,16 +76,26 @@ fn calls_of(m: &Value) -> Vec<String> {
     out
 }
 
+/// The answer of the agent that follows the summary message.
+const SUMMARY_ACK: &str = "Understood. I go on from this summary.";
+
 /// The older messages as plain text for the weaker model: the words of the person and of the agent, and one line per
 /// tool call. Tool results are left out.
-fn transcript(old: &[Value]) -> String {
+pub(crate) fn transcript(old: &[Value]) -> String {
     let mut lines = Vec::new();
     for m in old {
         match m["role"].as_str().unwrap_or("") {
-            "user" if starts_turn(m) => lines.push(format!("PERSON: {}", cut(&text_of(&m["content"]), MESSAGE_MAX))),
+            "user" if starts_turn(m) => {
+                let said = text_of(&m["content"]);
+                if said.starts_with(SUMMARY_START) {
+                    lines.push(format!("EARLIER SUMMARY (keep every fact in it): {}", cut(&said, SUMMARY_MAX)));
+                } else {
+                    lines.push(format!("PERSON: {}", cut(&said, MESSAGE_MAX)));
+                }
+            }
             "assistant" => {
                 let said = text_of(&m["content"]);
-                if !said.trim().is_empty() {
+                if !said.trim().is_empty() && said != SUMMARY_ACK {
                     lines.push(format!("AGENT: {}", cut(&said, MESSAGE_MAX)));
                 }
                 for call in calls_of(m) {
@@ -134,11 +153,63 @@ pub fn compact(ctx: &Ctx, history: &[Value]) -> Result<(Vec<Value>, String), Str
         return Err("the weaker model wrote no summary.".to_string());
     }
     let mut out = vec![
-        crate::llm::user_message(&format!("Summary of the earlier part of this conversation ({} turns, compacted by Penelope):\n{}", turns, summary)),
-        json!({"role": "assistant", "content": "Understood. I go on from this summary."}),
+        crate::llm::user_message(&format!("{} ({} turns, compacted by Penelope):\n{}", SUMMARY_START, turns, summary)),
+        json!({"role": "assistant", "content": SUMMARY_ACK}),
     ];
     out.extend(recent.iter().cloned());
     Ok((out, summary))
+}
+
+/// Cuts the text of one tool result to its first `CLIPPED_KEEP` characters. None when it is short already.
+fn clipped(text: &str) -> Option<String> {
+    let total = text.chars().count();
+    if total <= CLIP_ABOVE {
+        return None;
+    }
+    let head: String = text.chars().take(CLIPPED_KEEP).collect();
+    Some(format!("{}\n[... {} characters of this tool result were left out to keep the conversation inside the context window ...]", head, total - CLIPPED_KEEP))
+}
+
+/// Shortens tool results in the three wire formats. A few huge tool results keep the history over the limit after
+/// `compact` (the last 4 turns stay word for word); this makes room. With `all` every result is a candidate, which is
+/// right before a new request goes out. Without it the turn of the last request stays whole, which is right while that
+/// turn runs. Returns the number of results cut.
+pub fn clip_old_results(history: &mut [Value], all: bool) -> usize {
+    let end = if all { history.len() } else { history.iter().rposition(starts_turn).unwrap_or(0) };
+    let mut n = 0;
+    for m in history[..end].iter_mut() {
+        if m["role"] == "tool" {
+            if let Some(c) = m["content"].as_str().and_then(clipped) {
+                m["content"] = json!(c);
+                n += 1;
+            }
+        } else if m["role"] == "user" {
+            if let Some(blocks) = m["content"].as_array_mut() {
+                for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                    if let Some(c) = b["content"].as_str().and_then(clipped) {
+                        b["content"] = json!(c);
+                        n += 1;
+                    } else if let Some(parts) = b["content"].as_array_mut() {
+                        for p in parts.iter_mut().filter(|p| p["type"] == "text") {
+                            if let Some(c) = p["text"].as_str().and_then(clipped) {
+                                p["text"] = json!(c);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(c) = m["content"].as_str().filter(|s| s.trim_start().starts_with("<tool_response")).and_then(clipped) {
+                m["content"] = json!(c);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// True when the history alone, by the 4-characters-a-token estimate, is above the threshold.
+pub fn over_threshold(ctx: &Ctx, history: &[Value]) -> bool {
+    estimate_tokens(history) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
 }
 
 #[cfg(test)]
@@ -181,6 +252,54 @@ mod tests {
         let few: Vec<Value> = (1..=4).flat_map(turn).collect();
         assert!(compact(&ctx, &few).unwrap_err().starts_with("nothing to compact"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_second_compaction_keeps_the_whole_first_summary() {
+        std::env::set_var("PENELOPE_TEST_KEY_COMPACT2", "test-key-compact-0123456789");
+        // a summary of about 350 words: longer than the 2000 characters one message may add to a transcript
+        let long = format!("Decisions: {} Open tasks: ENDMARK-FIRST finish src/lib.rs.", "use the plan of the first request. ".repeat(80));
+        assert!(long.chars().count() > MESSAGE_MAX);
+        let reply = |text: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![reply(&long), reply("second summary")]);
+        let dir = std::env::temp_dir().join(format!("penelope-compact-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "weak-1", "api_key_env": "PENELOPE_TEST_KEY_COMPACT2"});
+        let history: Vec<Value> = (1..=7).flat_map(turn).collect();
+        let (mut new, _) = compact(&ctx, &history).unwrap();
+        new.extend((8..=10).flat_map(turn));
+        let (again, summary) = compact(&ctx, &new).unwrap();
+        assert_eq!(summary, "second summary");
+        let sent = seen.lock().unwrap()[1].body.to_string();
+        assert!(sent.contains("ENDMARK-FIRST"), "the end of the first summary was cut: {}", sent);
+        assert!(!sent.contains("Understood. I go on"), "the acknowledgement is noise: {}", sent);
+        assert_eq!(again[0]["role"], "user");
+        assert_eq!(again[1]["role"], "assistant");
+        assert_eq!(again[2]["content"], "request 7");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_tool_results_are_clipped_in_every_wire_format_and_the_last_turn_stays_whole() {
+        let big = "y".repeat(5000);
+        let mut history = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "tool", "tool_call_id": "a", "content": big}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "short"}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": big}, {"type": "tool_result", "tool_use_id": "d", "content": [{"type": "text", "text": big}]}]}),
+            json!({"role": "user", "content": format!("<tool_response id=\"e\">\n{}\n</tool_response>", big)}),
+            json!({"role": "user", "content": "second"}),
+            json!({"role": "tool", "tool_call_id": "f", "content": big}),
+        ];
+        assert_eq!(clip_old_results(&mut history, false), 4);
+        assert!(history[1]["content"].as_str().unwrap().chars().count() < 1300);
+        assert_eq!(history[2]["content"], "short");
+        assert!(history[3]["content"][0]["content"].as_str().unwrap().contains("left out"));
+        assert!(history[3]["content"][1]["content"][0]["text"].as_str().unwrap().contains("left out"));
+        assert!(history[4]["content"].as_str().unwrap().contains("left out"));
+        assert_eq!(history[6]["content"].as_str().unwrap().len(), 5000, "the result of the running turn stays whole");
+        assert_eq!(clip_old_results(&mut history, false), 0, "a clipped result is not clipped again");
     }
 
     #[test]

@@ -1539,6 +1539,46 @@ pub mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 500 notes on disk: a process that starts fresh finds a note it never saw, a warm find is fast, and one note
+    /// added to the warm graph is an update, not a rebuild. The numbers are printed for the report (debug build).
+    #[test]
+    fn five_hundred_notes_are_found_after_a_restart_and_the_warm_find_is_fast() {
+        let (dir, ctx) = fixture("scale");
+        let mut m = Memory::open(&ctx.root);
+        let started = std::time::Instant::now();
+        for i in 0..500 {
+            m.note(&format!("topic{}/item{}", i % 30, i), &format!("decision {} about module{} uses pattern{} for retries", i, i % 97, i % 13));
+        }
+        let wrote = started.elapsed();
+        m.note("special/needle", "the unique zebracrossing rule for the router");
+        drop(m);
+        // a restart: nothing is cached, everything comes from the files
+        let started = std::time::Instant::now();
+        let cold = Graph::build_with(&ctx, &Opts::for_find());
+        let cold_ms = started.elapsed();
+        assert!(cold.nodes.len() >= 500, "{}", cold.nodes.len());
+        assert_eq!(cold.find("zebracrossing router", 3, true)[0].id, "p:special/needle");
+        let first = std::time::Instant::now();
+        let g = cached(&ctx);
+        let first_ms = first.elapsed();
+        let warm = std::time::Instant::now();
+        let hit = g.find("zebracrossing", 3, true);
+        let warm_ms = warm.elapsed();
+        assert_eq!(hit[0].id, "p:special/needle");
+        drop(g);
+        let mut m = Memory::open(&ctx.root);
+        let builds = full_builds(&ctx);
+        m.note("special/second", "another quokka remark");
+        let upd = std::time::Instant::now();
+        let g = cached(&ctx);
+        let upd_ms = upd.elapsed();
+        assert_eq!(g.find("quokka", 3, true)[0].id, "p:special/second");
+        assert_eq!(full_builds(&ctx), builds, "one note must not rebuild 500");
+        eprintln!("scale: write 500 notes {:?}, cold build {:?}, first cached() {:?}, warm find {:?}, update after 1 note {:?}", wrote, cold_ms, first_ms, warm_ms, upd_ms);
+        assert!(cold_ms.as_secs() < 10 && warm_ms.as_millis() < 100 && upd_ms.as_secs() < 3, "too slow");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_note_that_names_a_new_file_or_a_removed_waypoint_makes_a_rebuild() {
         let (dir, ctx) = filled("warm-file");
