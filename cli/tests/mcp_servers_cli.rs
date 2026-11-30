@@ -95,3 +95,22 @@ fn the_vet_server_refuses_to_start_outside_a_project_without_a_scan_root() {
     let _ = std::fs::remove_dir_all(&cwd);
     let _ = std::fs::remove_dir_all(&config);
 }
+
+#[test]
+fn mcp_login_needs_a_terminal_and_logout_and_list_run_without_one() {
+    let cwd = temp("login");
+    let home = cwd.join("home");
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_penelope"))
+        .args(["--root", cwd.join(".penelope").to_str().unwrap(), "mcp"]).args(args)
+        .env("PENELOPE_HOME", &home).env("PENELOPE_MCP_OAUTH_FILE", home.join("mcp-oauth.json"))
+        .current_dir(&cwd).stdin(Stdio::null()).output().unwrap();
+    // A model that runs this through a shell has no terminal: no browser opens.
+    let refused = run(&["login", "some-server"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("needs you at a terminal"), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(!home.join("mcp-oauth.json").exists());
+    let list = run(&["login", "--list"]);
+    assert!(String::from_utf8_lossy(&list.stdout).contains("no MCP server is signed in"));
+    let out = run(&["logout", "some-server"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("was not signed in"));
+}

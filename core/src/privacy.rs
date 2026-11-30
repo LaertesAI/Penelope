@@ -164,7 +164,10 @@ fn word(w: &str, wait: &mut Wait, hits: &mut usize) -> String {
 
 /// The text with every secret replaced by `[masked:...]`, and the number of replacements.
 pub fn mask(text: &str) -> (String, usize) {
-    let (mut out, mut hits, mut in_key) = (String::with_capacity(text.len()), 0usize, false);
+    // An OAuth token of an MCP server is a random string with no key name next to it. The ones this process knows go first.
+    let (known, known_hits) = crate::mcpauth::mask_known(text);
+    let text = known.as_str();
+    let (mut out, mut hits, mut in_key) = (String::with_capacity(text.len()), known_hits, false);
     for line in text.split_inclusive('\n') {
         if in_key {
             in_key = !line.contains("-----END");

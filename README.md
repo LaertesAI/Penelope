@@ -355,6 +355,9 @@ penelope plugin list
 penelope plugin allow NAME
 penelope plugin allow --all [--yes]   # list every plugin with denied MCP tools, ask once, allow them all
 penelope mcp allow --callable   # allow every imported MCP server whose probe answered; prints what changed
+penelope mcp login NAME [--client-id ID] [--scope "a b"]   # OAuth sign-in for an HTTP server: browser, loopback callback, PKCE; tokens in ~/.penelope/mcp-oauth.json (0600)
+penelope mcp login --list      # signed-in servers and when each token ends
+penelope mcp logout NAME       # delete the stored tokens of one server
 penelope plugin deny NAME
 penelope tools                 # every tool, its arguments and the roles that may call it; then the MCP tools per allowed server and one line per denied server
 penelope tool call NAME JSON   # one call through the same gate a model uses

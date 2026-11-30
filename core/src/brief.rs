@@ -195,6 +195,11 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// SHA-256 as lower-case hex. The few lines keep the crate list unchanged.
 pub fn sha256_hex(data: &[u8]) -> String {
+    sha256(data).iter().map(|byte| format!("{:02x}", byte)).collect()
+}
+
+/// SHA-256 as the 32 raw bytes.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -259,7 +264,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
     }
-    state.iter().map(|word| format!("{:08x}", word)).collect()
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// The MIME type of a file name. Unknown endings are binary.
