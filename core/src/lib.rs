@@ -59,6 +59,7 @@ pub mod streammask;
 pub mod loom;
 pub mod lsp;
 pub mod mcp;
+pub mod mcpauth;
 pub mod mcpclient;
 pub mod mcpmem;
 pub mod mcpserv;

@@ -202,6 +202,8 @@ fn handshake(mut live: Server, server: &Value) -> Result<Server, String> {
 /// event stream, and the session id of `initialize` rides on every later request. Redirects are never followed, so a
 /// header with a key cannot reach another host.
 struct Http {
+    /// The name of the server, the key of its sign-in in the token file.
+    name: String,
     url: String,
     headers: Vec<(String, String)>,
     session: Option<String>,
@@ -211,7 +213,7 @@ struct Http {
 /// Replaces `${NAME}` and `${NAME:-default}` with the environment variable, and `${user_config.KEY}` with
 /// `CLAUDE_PLUGIN_OPTION_KEY`, the variable Claude Code exports for a plugin option. Returns the text and the names
 /// that stayed empty. A secret is read here, at the moment of use, and never written into a registry file.
-fn expand_vars(text: &str) -> (String, Vec<String>) {
+pub(crate) fn expand_vars(text: &str) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut missing = Vec::new();
     let mut rest = text;
@@ -237,7 +239,7 @@ fn expand_vars(text: &str) -> (String, Vec<String>) {
 
 fn spawn_http(name: &str, server: &Value, signature: String) -> Result<Server, String> {
     let (url, mut missing) = expand_vars(server["url"].as_str().unwrap_or("").trim());
-    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")) {
+    if !crate::mcpauth::secure_url(&url) {
         return Err(format!("MCP server {}: the url must start with https:// (http:// is allowed for localhost only)", name));
     }
     let mut headers = Vec::new();
@@ -258,7 +260,7 @@ fn spawn_http(name: &str, server: &Value, signature: String) -> Result<Server, S
     let (_tx, rx) = channel();
     let live = Server { name: name.to_string(), signature, child: None, input: None, rx, next: 0, alive: true, extension: None, tools: None,
                          full: HashMap::new(), list_changed: Arc::new(AtomicBool::new(false)), mitos: false, attach: false,
-                         http: Some(Http { url, headers, session: None, agent: ureq::AgentBuilder::new().redirects(0).build() }) };
+                         http: Some(Http { name: name.to_string(), url, headers, session: None, agent: ureq::AgentBuilder::new().redirects(0).build() }) };
     handshake(live, server)
 }
 
@@ -278,34 +280,61 @@ fn take_message(value: &Value, id: Option<u64>, changed: &AtomicBool) -> Option<
 
 impl Server {
     /// Sends one message over HTTP. With an id it returns the JSON-RPC answer to that id; without one it returns None.
+    /// A server without an Authorization header of its own gets the OAuth token that `penelope mcp login` stored for its
+    /// url. A token that ends within a minute is renewed first; a 401 renews it once and sends the message again.
     fn http_send(&mut self, message: &Value, id: Option<u64>, wait: Duration) -> Result<Option<Value>, String> {
-        let Some(http) = self.http.as_mut() else { return Err(format!("MCP server {} has no HTTP connection", self.name)) };
-        let mut req = http.agent.post(&http.url).timeout(wait)
-            .set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream")
-            .set("MCP-Protocol-Version", "2025-06-18");
-        if let Some(session) = &http.session {
-            req = req.set("Mcp-Session-Id", session);
-        }
-        for (k, v) in &http.headers {
-            req = req.set(k, v);
-        }
-        let response = match req.send_string(&message.to_string()) {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                self.alive = code != 404 && self.alive;
-                let challenge = r.header("www-authenticate").map(|h| h.chars().take(160).collect::<String>()).unwrap_or_default();
-                let body: String = r.into_string().unwrap_or_default().chars().take(200).collect();
-                return Err(if code == 401 || code == 403 {
-                    self.alive = false;
-                    format!("needs sign-in: MCP server {} answered {}{}. It asks for OAuth or a key, and Penelope has no OAuth flow for it yet. If it takes an API key, put \"headers\": {{\"Authorization\": \"Bearer ${{ENV_NAME}}\"}} in its entry and export ENV_NAME.",
-                             self.name, code, if challenge.is_empty() { String::new() } else { format!(" ({})", challenge) })
-                } else {
-                    format!("MCP server {} answered HTTP {}: {}", self.name, code, body.replace('\n', " "))
-                });
+        let Some(http) = self.http.as_ref() else { return Err(format!("MCP server {} has no HTTP connection", self.name)) };
+        let own_auth = http.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let (login_name, login_url) = (http.name.clone(), http.url.clone());
+        let mut token = if own_auth { None } else {
+            crate::mcpauth::bearer(&login_name, &login_url).map_err(|e| { self.alive = false; e })?
+        };
+        let mut renewed = false;
+        let response = loop {
+            let http = self.http.as_ref().unwrap();
+            let mut req = http.agent.post(&http.url).timeout(wait)
+                .set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream")
+                .set("MCP-Protocol-Version", "2025-06-18");
+            if let Some(session) = &http.session {
+                req = req.set("Mcp-Session-Id", session);
             }
-            Err(e) => {
-                self.alive = false;
-                return Err(format!("MCP server {} did not answer over HTTP: {}", self.name, e));
+            for (k, v) in &http.headers {
+                req = req.set(k, v);
+            }
+            if let Some(t) = &token {
+                req = req.set("Authorization", &format!("Bearer {}", t));
+            }
+            match req.send_string(&message.to_string()) {
+                Ok(r) => break r,
+                Err(ureq::Error::Status(401, _)) if token.is_some() && !renewed => {
+                    renewed = true;
+                    let rejected = token.take().unwrap_or_default();
+                    token = Some(crate::mcpauth::refresh_after_rejection(&login_name, &login_url, &rejected).map_err(|e| { self.alive = false; e })?);
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    self.alive = code != 404 && self.alive;
+                    let challenge = r.header("www-authenticate").map(|h| h.chars().take(160).collect::<String>()).unwrap_or_default();
+                    let body: String = r.into_string().unwrap_or_default().chars().take(200).collect();
+                    let shown = if challenge.is_empty() { String::new() } else { format!(" ({})", challenge) };
+                    return Err(if code == 401 && token.is_some() {
+                        self.alive = false;
+                        format!("needs sign-in: sign-in expired, run penelope mcp login {} (the server refused the stored token{}). Do not run it and do not open a browser yourself.", self.name, shown)
+                    } else if code == 403 && token.is_some() {
+                        self.alive = false;
+                        format!("MCP server {} answered 403{}. The signed-in account may lack the permission, or the scope is too small. The person can run: penelope mcp login {} --scope \"SCOPES\"", self.name, shown, self.name)
+                    } else if code == 401 || code == 403 {
+                        self.alive = false;
+                        let mut text = crate::mcpauth::needs_sign_in(&self.name, &format!("answered {}{}", code, shown));
+                        text.push_str(" If it takes an API key instead, put \"headers\": {\"Authorization\": \"Bearer ${ENV_NAME}\"} in its entry and export ENV_NAME.");
+                        text
+                    } else {
+                        format!("MCP server {} answered HTTP {}: {}", self.name, code, body.replace('\n', " "))
+                    });
+                }
+                Err(e) => {
+                    self.alive = false;
+                    return Err(format!("MCP server {} did not answer over HTTP: {}", self.name, e));
+                }
             }
         };
         if let Some(session) = response.header("mcp-session-id") {

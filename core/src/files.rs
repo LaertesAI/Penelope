@@ -46,6 +46,9 @@ const LINE_CUT: usize = 400;
 /// Lines of a file with their numbers. `offset` is the first line, counted from 1. `limit` 0 means 300 lines.
 pub fn read(ctx: &Ctx, path: &str, offset: usize, limit: usize, cwd: &str) -> String {
     let p = resolve(path, cwd);
+    if crate::mcpauth::is_secret_path(&p) {
+        return format!("NOT read. {} holds the MCP sign-in tokens. Penelope keeps it from every model.", show(&p));
+    }
     if let Ok(meta) = fs::metadata(&p) {
         if meta.is_file() && meta.len() > READ_MAX_BYTES {
             return format!("NOT read. {} has {} MB; read loads a file of at most {} MB. Read a part of it with offset and limit, or look for a line with grep.",
@@ -594,6 +597,9 @@ or ask the person to write that line.", show(p), now - was))
 /// Creates a file or replaces its whole content.
 pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
     let p = resolve(path, cwd);
+    if crate::mcpauth::is_secret_path(&p) {
+        return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
+    }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
     }
@@ -737,6 +743,9 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
 /// by the same offset, and the answer says so. Two places or more, or an offset that varies, change nothing.
 pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> String {
     let p = resolve(path, cwd);
+    if crate::mcpauth::is_secret_path(&p) {
+        return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
+    }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
     }
@@ -949,6 +958,8 @@ fn walk(root: &Path) -> Vec<String> {
                 if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) {
                     stack.push((e.path(), sets.clone()));
                 }
+            } else if (kind.is_file() || kind.is_symlink()) && crate::mcpauth::is_secret_path(&e.path()) {
+                // The token file is neither listed nor searched.
             } else if kind.is_file() && !is_ignored(&sets, &e.path(), false) {
                 // The parts are joined with /, so a pattern such as src/**/*.rs and the output read the same on Windows.
                 if let Ok(rel) = e.path().strip_prefix(root) {
@@ -1045,7 +1056,7 @@ pub fn tree(dir: &str, depth: usize, cwd: &str) -> String {
         let sets = with_dir(sets, dir);
         fs::read_dir(dir).map(|d| d.flatten().map(|e| match e.file_type() {
             Ok(t) if t.is_dir() && !SKIP.contains(&e.file_name().to_string_lossy().as_ref()) && !is_ignored(&sets, &e.path(), true) => count(&e.path(), &sets),
-            Ok(t) if t.is_file() && !is_ignored(&sets, &e.path(), false) => 1,
+            Ok(t) if t.is_file() && !is_ignored(&sets, &e.path(), false) && !crate::mcpauth::is_secret_path(&e.path()) => 1,
             _ => 0,
         }).sum()).unwrap_or(0)
     }
@@ -1057,6 +1068,9 @@ pub fn tree(dir: &str, depth: usize, cwd: &str) -> String {
         for (is_dir, name, path) in entries {
             if out.len() >= 300 {
                 return;
+            }
+            if !is_dir && crate::mcpauth::is_secret_path(&path) {
+                continue;
             }
             let pad = "  ".repeat(level);
             if !is_dir {
@@ -1091,6 +1105,9 @@ const OPENERS: &[&str] = &["fn ", "pub fn ", "pub(crate) fn ", "async fn ", "pub
 /// The outline of a file: the lines that open a function, a type, a class or a section, with their line numbers. At most 200.
 pub fn outline(ctx: &Ctx, path: &str, cwd: &str) -> String {
     let p = resolve(path, cwd);
+    if crate::mcpauth::is_secret_path(&p) {
+        return format!("NOT read. {} holds the MCP sign-in tokens. Penelope keeps it from every model.", show(&p));
+    }
     let text = match fs::read_to_string(&p) {
         Ok(t) => t,
         Err(e) => return format!("cannot read {}: {}", show(&p), e),
@@ -1151,6 +1168,9 @@ pub fn listing(dir: &Path) -> Vec<serde_json::Value> {
 
 /// A file as text for an editor. Refuses a binary file and a file over `limit` bytes.
 pub fn read_plain(path: &Path, limit: u64) -> Result<String, String> {
+    if crate::mcpauth::is_secret_path(path) {
+        return Err(format!("{} holds the MCP sign-in tokens and is not opened", show(path)));
+    }
     let meta = fs::metadata(path).map_err(|e| format!("cannot read {}: {}", show(path), e))?;
     if meta.is_dir() {
         return Err(format!("{} is a folder", show(path)));

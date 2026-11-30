@@ -808,6 +808,22 @@ fn main() {
                 Err(e) => { println!("{}", e); std::process::exit(2); }
             }
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("login") => {
+            // The login opens a browser, so it needs the person at a terminal. A model that runs this command through a
+            // shell tool has no terminal and stops here.
+            let list_only = args.len() == 2 || args.iter().any(|a| a == "--list");
+            if !list_only && !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+                loom::warn("NOT signed in. A login opens a browser and needs you at a terminal. Run penelope mcp login NAME yourself.");
+                std::process::exit(2);
+            }
+            match mcpauth::login_command(&ctx, &args[2..], &|line| eprintln!("{}", line), &mcpauth::ask_on_terminal, None) {
+                Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "mcp" if args.get(1).map(String::as_str) == Some("logout") && args.len() >= 3 => {
+            println!("{}", mcpauth::logout(&args[2]));
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("status") => {
             print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe")));
         }
@@ -822,7 +838,7 @@ fn main() {
         }
         "mcp" if args.len() > 1 => {
             // A mistyped or incomplete `mcp` verb must not start the stdio server, which would wait on stdin.
-            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
+            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | login NAME [--client-id ID] [--scope S] | login --list | logout NAME | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
             std::process::exit(2);
         }
         "mcp" => {
