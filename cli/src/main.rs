@@ -163,8 +163,10 @@ penelope run-agent NAME --goal TEXT
 penelope orchestrate TEXT      run an agent from a $name(...) call or from a plain goal
 penelope brain [--write]       the memory map as a graph; --write makes an Obsidian vault
 penelope consolidate          take the lasting rules of the last session into the shared memory
-penelope plugin install LINK  clone a plugin from git, check its scripts and register it
-penelope plugin import        take over the plugins of other harnesses on this PC
+penelope plugin install LINK|NAME  clone a plugin from git, or take NAME / NAME@MARKETPLACE / owner/repo from the marketplaces of Claude Code; check it and register it
+penelope plugin import        take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
+penelope plugin status [--probe]
+                              what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
 penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_get, memory_add, memory_status)
@@ -795,6 +797,9 @@ fn main() {
                 Err(e) => { println!("{}", e); std::process::exit(2); }
             }
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("status") => {
+            print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe")));
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("list") => {
             print!("{}", mcpclient::list(&ctx, args.iter().any(|a| a == "--probe")));
         }
@@ -853,6 +858,8 @@ fn main() {
             }
             let piped = read_piped_stdin();
             let text = ask_prompt(&words.join(" "), piped.as_deref());
+            // A plugin command typed as the text, `/PLUGIN:COMMAND ARGS`, runs as its prompt.
+            let text = plugins::expand_slash(&ctx, &text).unwrap_or(text);
             let bad_resume = resume_key.as_deref().map(|k| k.is_empty() || k.starts_with("--")).unwrap_or(false) || (cont && resume_key.is_some());
             if text.trim().is_empty() || bad_resume || (args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode)) {
                 loom::warn(&format!("usage: penelope ask [--json] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
@@ -1005,13 +1012,14 @@ fn main() {
             Some("add") => print_checked(plugins::add(&ctx, &args[2])),
             Some("install") => print_checked(plugins::install(&ctx, &args[2])),
             Some("import") => {
-                let lines = plugins::import_known(&ctx);
+                let lines = plugins::import_all(&ctx);
                 if lines.is_empty() { println!("no new plugin found in the folders of other harnesses"); }
                 for line in lines { println!("{}", line); }
             }
             Some(verb @ ("allow" | "deny")) => print_checked(plugins::set_allow(&ctx, &args[2], verb == "allow")),
             Some("update") => print_checked(plugins::update(&ctx, &args[2])),
             Some("remove") => print_checked(plugins::remove(&ctx, &args[2])),
+            Some("status") => print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe"))),
             Some("commands") => print!("{}", plugins::command_index(&ctx, args.get(2).map(String::as_str))),
             Some("command") => match plugins::expand_command(&ctx, &args[2], &args[3..].join(" ")) {
                 Some(text) => println!("{}", text),

@@ -26,7 +26,8 @@ pub fn chat(
     memory: &str,
     on: &mut dyn FnMut(backend::Event),
 ) -> Result<String, String> {
-    chat.turn_with(ctx, text, memory, on)
+    let expanded = crate::plugins::expand_slash(ctx, text);
+    chat.turn_with(ctx, expanded.as_deref().unwrap_or(text), memory, on)
 }
 
 /// One event as JSON. The desktop sends this over its event channel.

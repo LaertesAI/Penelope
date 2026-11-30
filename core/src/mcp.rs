@@ -177,6 +177,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "attachment_read" => crate::attach::read_tool(ctx, a),
         "tool_search" => Ok(tools::guard(ctx, &crate::toolsearch::tool(ctx, a))),
         "mcp_install" => Ok(crate::toolsearch::install_tool(ctx, a)),
+        "plugin_install" => Ok(crate::marketplace::install_tool(ctx, a)),
         "workflow_new" => Ok(crate::workflows::new_tool(ctx, a)),
         "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
