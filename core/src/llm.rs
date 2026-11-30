@@ -186,6 +186,11 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
 /// One request to the model of a setting. `history` holds messages in the format of the setting's kind. `tools` are
 /// tool descriptions in the MCP form with `name`, `description` and `inputSchema`.
 /// The effort level of a setting, when the provider accepts one.
+/// True for a model behind the OpenCode gateway (opencode.ai), which routes by the `x-opencode-session` header.
+pub fn needs_opencode_session(model: &Value) -> bool {
+    model["base_url"].as_str().map(|u| u.contains("://opencode.ai/") || u.contains(".opencode.ai/")).unwrap_or(false)
+}
+
 pub fn effort(model: &Value) -> Option<&str> {
     let name = model["model"].as_str().unwrap_or("");
     let provider = match kind_of(model) {
@@ -282,6 +287,11 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
         for (name, value) in extra {
             if let Some(v) = value.as_str() { headers.push((name.as_str(), v.to_string())); }
         }
+    }
+    // The OpenCode gateway refuses a request without a session header (status 400). Configs written before the
+    // provider catalog added it have none, so the header is filled in here.
+    if needs_opencode_session(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session")) {
+        headers.push(("x-opencode-session", "penelope".to_string()));
     }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
@@ -709,6 +719,8 @@ mod tests {
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o", "effort": "high"})), None);
         assert_eq!(effort(&json!({"kind": "anthropic", "model": "claude-3-5-sonnet", "effort": "high"})), None);
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "mimo-v2.6-flash", "effort": "high"})), None);
+        assert!(needs_opencode_session(&json!({"base_url": "https://opencode.ai/zen/go/v1"})));
+        assert!(!needs_opencode_session(&json!({"base_url": "https://api.example.test/v1"})));
     }
 
     #[test]
