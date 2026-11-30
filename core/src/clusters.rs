@@ -1355,6 +1355,18 @@ fn memory_line(ctx: &Ctx, c: &Cluster, part: &Part, model: &Value, text: &str, s
     let _ = fs::OpenOptions::new().create(true).append(true).open(memory_path(ctx, &c.id)).and_then(|mut f| f.write_all(entry.as_bytes()));
 }
 
+/// Runs the orchestration hooks of one event (`hooks.rs`). The text of a hook that blocked (exit code 2) goes to the
+/// cluster memory and the report stream, where the orchestrator reads it, and comes back to the caller.
+fn fire(ctx: &Ctx, c: &Cluster, event: &str, part: &str, detail: &str) -> Option<String> {
+    let payload = json!({"cluster": c.id, "name": c.name, "profile": c.profile, "state": c.state, "error": c.error,
+                         "result": detail.chars().take(4000).collect::<String>(), "cwd": part_root(ctx, c)});
+    let text = crate::hooks::orchestration(ctx, event, part, &payload)?;
+    stream_note(ctx, &c.id, &format!("HOOK {}{} · {}", event, if part.is_empty() { String::new() } else { format!(" {}", part) },
+                                     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>()));
+    append_memory(ctx, c, &format!("\n## hook · {}{}\n\n{}\n", event, if part.is_empty() { String::new() } else { format!(" · {}", part) }, text));
+    Some(text)
+}
+
 fn kill_requested(ctx: &Ctx, id: &str) -> bool {
     cluster_dir(ctx, id).join("kill").is_file()
 }
@@ -2207,6 +2219,15 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                 },
                 other => other,
             };
+            // `part_done` may refuse the result (exit 2); `part_failed` reports every failure to the hooks.
+            let blocked = match &out { Ok(done) => fire(ctx, c, "part_done", &part.name, &done.text), _ => None };
+            let out = match (out, blocked) {
+                (Ok(_), Some(why)) => Err(format!("blocked by hook: {}", why)),
+                (other, _) => other,
+            };
+            if let Err(e) = &out {
+                if e != "stopped" { let _ = fire(ctx, c, "part_failed", &part.name, e); }
+            }
             match out {
                 Ok(done) => {
                     let text = vote.as_ref().map(|v| if v.escalated { v.decided.clone() } else { done.text.clone() })
@@ -2370,6 +2391,12 @@ fn validate(ctx: &Ctx, c: &mut Cluster, profile: &Profile, ran: Option<&[usize]>
         };
     } else {
         c.error = text.lines().next().unwrap_or("validator said FAIL").chars().take(300).collect();
+    }
+    // A `validator_fail` hook may add its own feedback; it goes to the workers with the validator's text.
+    if !ok {
+        if let Some(extra) = fire(ctx, c, "validator_fail", "validator", &c.error.clone()) {
+            c.error = format!("{}\nhook feedback: {}", c.error, extra);
+        }
     }
     c.updated = now();
     save(ctx, c)?;
@@ -2852,7 +2879,8 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
     let end_focus = if c.escalated { format!("end escalated {}", c.escalated_parts.len()) } else { "end".to_string() };
     report(ctx, &c, &end_focus, &c.error);
     let cascade = if c.escalated { format!(" · escalated {} to {}", c.escalated_parts.join(", "), c.escalated_model) } else { String::new() };
-    Ok(format!("cluster {} {} · {}/{} parts · {:.4} EUR{}", id, c.state, c.done, c.total, budget_spent(ctx, before), cascade))
+    let hook = fire(ctx, &c, "cluster_done", "", &c.output).map(|t| format!(" · hook: {}", t)).unwrap_or_default();
+    Ok(format!("cluster {} {} · {}/{} parts · {:.4} EUR{}{}", id, c.state, c.done, c.total, budget_spent(ctx, before), cascade, hook))
 }
 
 /// True when `text` names the part: the name appears as a whole word, in any letter case.
@@ -3811,7 +3839,8 @@ fn stop_stuck(ctx: &Ctx, c: &mut Cluster, cause: &str) -> Result<String, String>
     write_dump(ctx, c, cause);
     save(ctx, c)?;
     report(ctx, c, "zombie", cause);
-    Ok(format!("cluster {} stuck: {}{}", c.id, cause, if note.is_empty() { String::new() } else { format!(" · {}", note) }))
+    let hook = fire(ctx, c, "cluster_stuck", "", cause).map(|t| format!(" · hook: {}", t)).unwrap_or_default();
+    Ok(format!("cluster {} stuck: {}{}{}", c.id, cause, if note.is_empty() { String::new() } else { format!(" · {}", note) }, hook))
 }
 
 pub fn dump(ctx: &Ctx, id: &str) -> String {
@@ -3933,6 +3962,19 @@ pub fn kill(ctx: &Ctx, id: &str) -> String {
     c.updated = now();
     let _ = save(ctx, &c);
     format!("cluster {} will stop before its next part{}", id, if note.is_empty() { String::new() } else { format!(" · {}", note) })
+}
+
+/// The orchestration lines of a cluster's report stream: steer, resume, hook, schema, gegenprobe and parallelism
+/// notes, oldest first. For `penelope cluster events ID` and the TUI.
+pub fn events_text(ctx: &Ctx, id: &str) -> Result<String, String> {
+    let c = find_target(ctx, id)?;
+    let body = fs::read_to_string(cluster_dir(ctx, &c.id).join("reports.jsonl")).unwrap_or_default();
+    let keys = [" STEER ", " RESUME ", " HOOK ", " SCHEMA ", " GEGENPROBE ", " PARALLEL ", " QUORUM ", " ESCALATE ", " ASK "];
+    let lines: Vec<&str> = body.lines().filter(|l| keys.iter().any(|k| l.contains(k))).collect();
+    if lines.is_empty() {
+        return Ok(format!("cluster {} has no orchestration events yet\n", c.id));
+    }
+    Ok(format!("cluster {} events\n{}\n", c.id, lines.join("\n")))
 }
 
 /// The orchestrator sends a task card to one part of a cluster. The part reads it at its next tool call. The card is
@@ -6683,6 +6725,56 @@ mod tests {
         for i in 0..4 { append_tool_log(&log, "run", &json!({"command": format!("step{}", i)}), &format!("out{}", i), true); }
         let text = part_tail(&ctx, &c.id, "coder", 2).unwrap();
         assert!(text.contains("step2") && text.contains("step3") && !text.contains("step1"), "{}", text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- orchestration hooks ----------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_part_done_hook_refuses_the_result_and_a_cluster_done_hook_talks_to_the_orchestrator() {
+        let (address, _seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        ctx.cfg["hooks"] = json!({
+            "part_done": [{"match": "coder", "command": "echo 'review first' >&2; exit 2"}],
+            "part_failed": [{"command": "echo failed > part_failed.txt"}],
+            "cluster_done": [{"command": "echo 'close the ticket' >&2; exit 2"}]
+        });
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "hooked", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        assert!(out.contains("failed") && out.contains("hook: The hook") && out.contains("close the ticket"), "{}", out);
+        let after = load(&ctx, &c.id).unwrap();
+        assert_eq!(after.parts[0].state, "failed");
+        assert!(after.parts[0].error.contains("blocked by hook") && after.parts[0].error.contains("review first"), "{}", after.parts[0].error);
+        let stream = fs::read_to_string(cluster_dir(&ctx, &c.id).join("reports.jsonl")).unwrap();
+        assert!(stream.contains("HOOK part_done coder") && stream.contains("HOOK cluster_done"), "{}", stream);
+        assert!(fs::read_to_string(memory_path(&ctx, &c.id)).unwrap().contains("## hook · part_done · coder"));
+        assert!(Path::new(&c.worktree).join("part_failed.txt").exists(), "part_failed ran in the cluster folder");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_validator_fail_hook_adds_feedback_and_a_cluster_stuck_hook_is_named_in_the_summary() {
+        let (address, _seen) = crate::llm::fake::serve(vec![
+            (200, text_reply("done")), (200, text_reply("FAIL: the check was not run")),
+            (200, text_reply("done again")), (200, text_reply("FAIL: still no check")),
+        ]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        ctx.cfg["hooks"] = json!({"validator_fail": [{"command": "echo 'run cargo test' >&2; exit 2"}],
+                                  "cluster_stuck": [{"command": "echo 'page the owner' >&2; exit 2"}]});
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "hooked2", "edit hello.txt", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        assert!(out.contains("failed"), "{}", out);
+        let after = load(&ctx, &c.id).unwrap();
+        assert!(after.error.contains("hook feedback") && after.error.contains("run cargo test"), "{}", after.error);
+        let mut stuck = load(&ctx, &c.id).unwrap();
+        let said = stop_stuck(&ctx, &mut stuck, "repeated tool call 3 times").unwrap();
+        assert!(said.contains("stuck: repeated tool call") && said.contains("page the owner"), "{}", said);
         let _ = fs::remove_dir_all(&dir);
     }
 }

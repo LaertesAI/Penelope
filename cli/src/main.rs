@@ -437,6 +437,14 @@ fn main() {
                         Err(e) => { loom::warn(&e); std::process::exit(2); }
                     }
                 }
+                "events" => {
+                    let id = args.get(2).cloned().unwrap_or_default();
+                    if id.is_empty() { loom::warn("usage: penelope cluster events ID"); std::process::exit(2); }
+                    match clusters::events_text(&ctx, &id) {
+                        Ok(text) => print!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
                 "cards" => print!("{}", penelope_core::board::cards_text(&ctx)),
                 "send" => {
                     let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
@@ -550,7 +558,7 @@ fn main() {
                     // A bare word after cluster is the goal, not a verb.
                     let goal = args[1..].join(" ");
                     if other.starts_with('-') || goal.trim().is_empty() {
-                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
+                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | events ID | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
                         std::process::exit(2);
                     }
                     match clusters::orchestrate(&ctx, &goal, None, true) {
