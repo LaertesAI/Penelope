@@ -250,6 +250,34 @@ impl Drop for Staged {
     }
 }
 
+/// Staging folders older than this are the rest of a process that was killed (Drop cannot run then).
+pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes `.incoming-*` folders in the plugin home that were last changed more than `older_than` ago. A folder that
+/// another install is filling right now is young and stays. Returns the names removed.
+pub fn clean_stale_older(home: &Path, older_than: std::time::Duration) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(home) else { return removed };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".incoming-") { continue; }
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_dir() { continue; }
+        let age = meta.modified().ok().and_then(|m| std::time::SystemTime::now().duration_since(m).ok()).unwrap_or_default();
+        if age > older_than && fs::remove_dir_all(e.path()).is_ok() {
+            removed.push(name);
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// `clean_stale_older` for this plugin home with the limit of one hour. It runs at the next install and at the start
+/// of every `penelope plugin` command.
+pub fn clean_stale(ctx: &Ctx) -> Vec<String> {
+    clean_stale_older(&crate::plugins::plugin_home(ctx), STALE_AFTER)
+}
+
 /// Fetches the plugin into a hidden folder and scans it. The scan result is in `checked`; a refusal is returned as
 /// `Err` and the folder is gone.
 pub fn stage(ctx: &Ctx, plan: &Plan) -> Result<Staged, String> {
@@ -261,6 +289,7 @@ pub fn stage(ctx: &Ctx, plan: &Plan) -> Result<Staged, String> {
         }
     }
     let home = crate::plugins::plugin_home(ctx);
+    clean_stale(ctx);
     let root = home.join(format!(".incoming-{}-{}", std::process::id(), stamp()));
     fs::create_dir_all(&root).map_err(|e| format!("NOT installed. The plugin folder could not be made: {}", e))?;
     let fetched = root.join("fetched");
@@ -383,8 +412,11 @@ pub fn install_typed(ctx: &Ctx, target: &str) -> String {
 /// The model tool `plugin_install`. `target` is a GitHub link, `owner/repo`, a plugin name, or `name@marketplace`.
 /// The person answers the dialog; without a dialog nothing is installed.
 pub fn install_tool(ctx: &Ctx, args: &Value) -> String {
-    install_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(),
-                      &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
+    // The dialog when one exists; in `penelope ask` and `chat --plain` a y/N question on the terminal; else a refusal.
+    match crate::ask::confirm_here(ctx) {
+        Some(ask) => install_tool_with(ctx, args, true, &*ask),
+        None => install_tool_with(ctx, args, false, &|_| crate::ask::Reply::Nobody),
+    }
 }
 
 pub fn install_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> String {
@@ -404,7 +436,7 @@ pub fn install_tool_fetch(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&
         Err(e) => return e,
     };
     if !can_ask {
-        return format!("NOT installed. Only the main turn with a dialog can install. Tell the person: /plugins install {}", target);
+        return format!("NOT installed. No dialog and no terminal can ask the person here. Tell the person to run: penelope plugin install {}", target);
     }
     let staged = match stage(ctx, &plan) {
         Ok(s) => s,
@@ -523,7 +555,7 @@ mod tests {
         assert!(incoming.is_empty(), "{:?}", incoming.iter().map(|e| e.path()).collect::<Vec<_>>());
         // No dialog at all: nothing is installed either.
         let said = install_tool_with(&ctx, &json!({"target": "local-demo"}), false, &answer(INSTALL));
-        assert!(said.starts_with("NOT installed. Only the main turn"), "{}", said);
+        assert!(said.starts_with("NOT installed. No dialog and no terminal") && said.contains("penelope plugin install local-demo"), "{}", said);
         assert!(crate::plugins::entries(&ctx).is_empty());
         // The yes: registered, tools denied, skill and command visible.
         let said = install_tool_with(&ctx, &json!({"target": "local-demo"}), true, &answer(INSTALL));
@@ -611,6 +643,79 @@ mod tests {
         assert_eq!(all[2].origin, Origin::Git { url: "https://github.com/owner/c".to_string(), git_ref: Some("v1".to_string()), path: Some("pkg/c".to_string()) });
         assert!(find(&ctx, "B@demo-market").is_some() && find(&ctx, "b@other").is_none());
         assert_eq!(split_tree("https://github.com/o/r/tree/main/plugins/x"), ("https://github.com/o/r".to_string(), Some("plugins/x".to_string())));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The answer source of a terminal: what the person types, and what the prompt printed.
+    fn typed(line: &str) -> (impl Fn(&[crate::ask::Question]) -> crate::ask::Reply, std::sync::Arc<std::sync::Mutex<String>>) {
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = printed.clone();
+        let line = line.to_string();
+        (move |qs: &[crate::ask::Question]| {
+            let mut out: Vec<u8> = Vec::new();
+            let reply = crate::ask::ask_terminal_in(&mut std::io::Cursor::new(line.clone().into_bytes()), &mut out, qs);
+            seen.lock().unwrap().push_str(&String::from_utf8_lossy(&out));
+            reply
+        }, printed)
+    }
+
+    #[test]
+    fn plugin_install_asks_y_n_on_a_terminal_when_no_dialog_exists() {
+        let (mut ctx, base) = setup("terminal");
+        let local = plugin_repo(&base.join("market/plugins"), "local-demo");
+        let _ = local;
+        let _second = plugin_repo(&base.join("market/plugins"), "second-demo");
+        let dir = market(&base, json!([{"name": "local-demo", "source": "./plugins/local-demo"}, {"name": "second-demo", "source": "./plugins/second-demo"}]));
+        ctx.cfg["marketplace_dirs"] = json!([dir.to_string_lossy()]);
+        // The route: no dialog folder and a terminal means the terminal asks; a terminal alone is not enough for a scout.
+        assert_eq!(crate::ask::where_to_ask(true, false, true), crate::ask::Where::Terminal);
+        assert_eq!(crate::ask::where_to_ask(true, true, true), crate::ask::Where::Dialog);
+        assert_eq!(crate::ask::where_to_ask(false, false, true), crate::ask::Where::Nowhere);
+        assert_eq!(crate::ask::where_to_ask(true, false, false), crate::ask::Where::Nowhere);
+        // An empty line is No (the default), so is "n" and a closed input.
+        for line in ["\n", "n\n", "maybe\n", ""] {
+            let (ask, _) = typed(line);
+            let said = install_tool_with(&ctx, &json!({"target": "local-demo"}), true, &ask);
+            assert!(said.starts_with("NOT installed") && said.contains("did not agree"), "{:?}: {}", line, said);
+            assert!(crate::plugins::entries(&ctx).is_empty());
+        }
+        // "y" installs with the tools denied, and the prompt shows the same text as the dialog.
+        let (ask, printed) = typed("y\n");
+        let said = install_tool_with(&ctx, &json!({"target": "local-demo", "reason": "needs a greeting"}), true, &ask);
+        assert!(said.contains("plugin local-demo registered"), "{}", said);
+        let shown = printed.lock().unwrap().clone();
+        assert!(shown.contains("Penelope wants to install the plugin local-demo") && shown.contains("MCP server local-demo-echo runs python3")
+                && shown.contains("Why: needs a greeting") && shown.contains("[y/N]") && !shown.contains("do-not-show"), "{}", shown);
+        let rows = crate::plugins::entries(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].allow, "a y installs with the tools denied");
+        // No terminal and no dialog: the refusal names the command to run.
+        let said = install_tool_with(&ctx, &json!({"target": "second-demo"}), false, &|_| crate::ask::Reply::Nobody);
+        assert!(said.starts_with("NOT installed") && said.contains("Tell the person to run: penelope plugin install second-demo"), "{}", said);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_staging_folders_go_and_young_ones_stay() {
+        let (ctx, base) = setup("stale");
+        let home = base.join("home");
+        let old = home.join(".incoming-111-1");
+        let young = home.join(".incoming-222-2");
+        let plugin = home.join("real-plugin");
+        for d in [&old, &young, &plugin] { fs::create_dir_all(d.join("fetched")).unwrap(); }
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::open(&old).unwrap().set_modified(two_hours_ago).unwrap();
+        fs::File::open(&plugin).unwrap().set_modified(two_hours_ago).unwrap();
+        // The next install clears the stale one: stage() runs the cleaning before it makes its own folder.
+        let removed = clean_stale(&ctx);
+        assert_eq!(removed, vec![".incoming-111-1".to_string()]);
+        assert!(!old.exists() && young.exists() && plugin.exists(), "only an old .incoming-* folder goes");
+        // A stage() of a bad folder also cleans first.
+        fs::File::open(&young).unwrap().set_modified(two_hours_ago).unwrap();
+        let plan = Plan { label: "x".to_string(), from: "x".to_string(), origin: Origin::Dir(base.join("no-such-dir")), from_model: false };
+        assert!(stage(&ctx, &plan).is_err());
+        assert!(!young.exists(), "the install removed the stale folder");
+        assert!(plugin.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

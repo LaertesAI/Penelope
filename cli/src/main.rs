@@ -769,6 +769,9 @@ fn main() {
             if said.ends_with("removed") { toolscan::forget(&ctx, &args[2]); }
             print_checked(said);
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("allow") && args.get(2).map(String::as_str) == Some("--callable") => {
+            print!("{}", plugins::allow_callable(&ctx));
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("allow") && args.len() >= 3 => {
             print_checked(toolscan::after_allow(&ctx, &args[2], &plugins::mcp_set_allow(&ctx, &args[2], true)));
         }
@@ -866,6 +869,7 @@ fn main() {
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
+            ask::mark_terminal();   // a plugin install asks y/N here; the tools run in a child that has no terminal of its own
             let mut chat = match key {
                 Some(key) => match sessions::pick(&ctx, &key) {
                     Some(entry) => backend::Chat::resume(&ctx, &entry),
@@ -999,7 +1003,10 @@ fn main() {
             }
         }
         "stats" => print!("{}", tools::stats(&ctx)),
-        "plugin" => match args.get(1).map(String::as_str) {
+        "plugin" => {
+            // A killed install leaves its staging folder; the ones older than an hour go now.
+            for name in marketplace::clean_stale(&ctx) { eprintln!("removed the stale staging folder {}", name); }
+            match args.get(1).map(String::as_str) {
             Some("new") => match penelope_core::create::new_cli(&ctx, penelope_core::create::Kind::Plugin, &args[2..]) {
                 Ok(text) => print!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -1016,6 +1023,23 @@ fn main() {
                 if lines.is_empty() { println!("no new plugin found in the folders of other harnesses"); }
                 for line in lines { println!("{}", line); }
             }
+            Some("allow") if args.get(2).map(String::as_str) == Some("--all") => {
+                let yes = args.iter().any(|a| a == "--yes");
+                let said = plugins::allow_all_with(&ctx, &|listing| {
+                    println!("{}", listing);
+                    if yes { return true; }
+                    if !std::io::stdin().is_terminal() {
+                        loom::warn("a pipe cannot answer yes. Add --yes to allow them.");
+                        return false;
+                    }
+                    print!("Allow all of them? [y/N] ");
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok();
+                    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                });
+                print_checked(said);
+            }
             Some(verb @ ("allow" | "deny")) => print_checked(plugins::set_allow(&ctx, &args[2], verb == "allow")),
             Some("update") => print_checked(plugins::update(&ctx, &args[2])),
             Some("remove") => print_checked(plugins::remove(&ctx, &args[2])),
@@ -1029,7 +1053,8 @@ fn main() {
                 }
             },
             _ => print!("{}", plugins::list(&ctx)),
-        },
+            }
+        }
         "chat" => {
             let mut resume = None;
             if let Some(i) = args.iter().position(|a| a == "--resume") {
@@ -1056,6 +1081,7 @@ fn main() {
             }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
             if plain {
+                ask::mark_terminal();
                 repl(&ctx, resume.map(|entry| backend::Chat::resume(&ctx, &entry)));
             } else if let Err(e) = tui::run(ctx, resume) {
                 loom::warn(&e);
@@ -1411,7 +1437,7 @@ fn repl_command(ctx: &config::Ctx, line: &str) -> bool {
 
 /// Every tool with the roles that may call it.
 fn tools_table(ctx: &config::Ctx) -> String {
-    route::table(ctx)
+    format!("{}{}", route::table(ctx), plugins::mcp_tools_report(ctx))
 }
 
 fn route_text(ctx: &config::Ctx) -> String {

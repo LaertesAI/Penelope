@@ -747,6 +747,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
         }
+        if std::env::var(crate::ask::TERMINAL_ENV).map(|v| v == "1").unwrap_or(false) {
+            servers["penelope"]["env"][crate::ask::TERMINAL_ENV] = json!("1");     // the plain front ends: a plugin install asks y/N on /dev/tty
+        }
         let acp_session = crate::ask::current_session();
         if !acp_session.is_empty() {
             servers["penelope"]["env"]["PENELOPE_ACP_SESSION"] = json!(acp_session);   // a question goes to this editor session

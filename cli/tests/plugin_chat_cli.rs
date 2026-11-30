@@ -156,7 +156,7 @@ fn without_a_person_or_with_a_no_nothing_is_installed() {
     let (code, out, asked) = ask(&w, "install greeter", None);
     assert_eq!(code, 0, "{}", out);
     assert!(asked.is_empty());
-    assert!(tool_message(&w, 1).starts_with("NOT installed. Only the main turn"), "{}", tool_message(&w, 1));
+    assert!(tool_message(&w, 1).starts_with("NOT installed. No dialog and no terminal") && tool_message(&w, 1).contains("penelope plugin install greeter"), "{}", tool_message(&w, 1));
     assert!(registry(&w)["plugins"].as_array().unwrap().is_empty());
     // The person says No.
     let w = world("no", vec![tool_call("plugin_install", json!({"target": "greeter"})), text("the person declined")], extra);
@@ -195,4 +195,46 @@ fn tempdir_for_market(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Runs `penelope ask` on a pseudo-terminal made by `script`, with `typed` as the keys of the person.
+fn ask_on_terminal(w: &World, prompt: &str, typed: &str) -> (i32, String) {
+    use std::io::Write;
+    let exe = env!("CARGO_BIN_EXE_penelope");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let line = format!("{} --root {} ask {}", quote(exe), quote(w.dir.join(".penelope").to_str().unwrap()), quote(prompt));
+    let mut child = Command::new("script")
+        .args(["-q", "-e", "-f", "-c", &line, "/dev/null"])
+        .env("PENELOPE_PLUGIN_CHAT_KEY", "test-key-plugin-chat-0123456789").env("HOME", &w.dir).env("PENELOPE_HOME", w.dir.join("phome"))
+        .env_remove("ANTHROPIC_API_KEY").env_remove("PENELOPE_ASK_DIR").env_remove("PENELOPE_APPROVE_DIR").env_remove("PENELOPE_TERMINAL")
+        .current_dir(&w.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // The keys wait in the line buffer of the terminal until the prompt reads them.
+    child.stdin.as_mut().unwrap().write_all(typed.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn on_a_terminal_penelope_ask_asks_y_n_and_installs_after_a_y() {
+    if Command::new("script").arg("--version").output().is_err() { return; }
+    for (tag, typed, installed) in [("pty-y", "y\n", true), ("pty-n", "\n", false)] {
+        let probe = tempdir_for_market(tag);
+        plugin(&probe.join("market/plugins"), "greeter");
+        std::fs::create_dir_all(probe.join("market/.claude-plugin")).unwrap();
+        std::fs::write(probe.join("market/.claude-plugin/marketplace.json"),
+                       json!({"name": "demo-market", "plugins": [{"name": "greeter", "source": "./plugins/greeter"}]}).to_string()).unwrap();
+        let w = world(tag, vec![tool_call("plugin_install", json!({"target": "greeter"})), text("done")],
+                      json!({"marketplace_dirs": [probe.join("market").to_string_lossy()]}));
+        let (code, out) = ask_on_terminal(&w, "install greeter", typed);
+        assert_eq!(code, 0, "{}", out);
+        assert!(out.contains("Penelope wants to install the plugin greeter") && out.contains("[y/N]"), "{}", out);
+        let said = tool_message(&w, 1);
+        if installed {
+            assert!(said.contains("plugin greeter registered"), "{}", said);
+            assert_eq!(registry(&w)["plugins"][0]["name"].as_str(), Some("greeter"));
+        } else {
+            assert!(said.starts_with("NOT installed") && said.contains("did not agree"), "{}", said);
+            assert!(registry(&w)["plugins"].as_array().unwrap().is_empty());
+        }
+    }
 }
