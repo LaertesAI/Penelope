@@ -2027,3 +2027,28 @@ with a systemd user timer, a factory created from a chat request, the approval o
   `penelope factory suggest` lists the counted requests; `"suggest_factories": false` switches it off.
 - **Not done.** The desktop app does not print the line itself; it appears in its inbox. A factory with a worktree
   profile merges untracked build files such as a new `Cargo.lock` and can end blocked; the run now says so.
+
+## Skill care, worth-it rule, lookup and Beleg (branch `feat/skill-care`, 2026-11-30)
+
+Owner request: build a skill only when it pays off, find a fitting skill at the start of a session, archive what nobody
+uses. Source: `Harness-Vergleich 30.11.md`, gaps 4 and 10, section 3. Details: [SKILLS.md](SKILLS.md).
+
+- **Usage and care** (`skillcare.rs`). `.usage.json` and `.changes.json` per skill. A loaded body counts as a use
+  (`plugins::skill_body`, the lookup). Care at the first request of a session, once a day: stale at 30 idle days,
+  archive at 45, delete at 90 days in `.archive/`. Pin keeps a skill out of both; lock stops patches. Every delete leaves
+  one line in `.penelope/skills/.care.log`. `penelope skills list|show|why|pin|unpin|lock|unlock|archive|restore|care [--dry-run]|prove`.
+- **Worth-it rule** (`skillworth.rs`). `from_trace` is gone. A skill is written only for a new language or framework, a
+  long iteration that the person accepted ("passt", "perfekt", "that's it" after 4 or more turns on the same files or
+  topic), or the third identical request. The signal, the sessions and the date go into the front matter. The name is
+  `<topic>-<project>`. The tool `skill_new` is refused unless `skills.allow_skill_new` is true.
+- **Lookup** (`skilluse.rs`). Score over name, project, topic, description and the `memory_find` pointers. At or above
+  `skills.load_without_asking` (0.6) the skill loads with one line; from `skills.ask_from` (0.2) one question through
+  the dialog when somebody can answer; below, nothing. The hook in `backend.rs` is one call in `turn_with` and one block
+  in the dynamic prompt.
+- **Quality.** A matching turn patches the skill (new steps under a dated heading, one change-log entry). The A/B rule is
+  `skillcare::verdict`: kept when the run with the skill passed and needed fewer calls or fewer tokens, else `unproven`.
+  `penelope skills prove NAME --with RUN --without RUN` reads two eval runs.
+- **Beleg.** `penelope skills why NAME`; `skillcare::overview_json` hands the same data to the desktop.
+- **Not done.** 0.6 is a guess, no series measured. Eval run records hold tokens but no tool call count, so the CLI A/B
+  compares tokens; the call count path exists in the library only. No automatic A/B run before a skill is kept. The
+  desktop does not show the Beleg yet. A skill of a dormant project still ages out (the Hermes idea of "project was open" is not built).

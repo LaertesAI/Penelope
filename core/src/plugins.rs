@@ -2007,6 +2007,7 @@ pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
 /// The body of a skill, at most 12,000 characters.
 pub fn skill_body(ctx: &Ctx, name: &str) -> String {
     if let Some(body) = crate::skills::body(ctx, name) {
+        crate::skillcare::touch(ctx, name);          // a loaded body counts as a use
         return body.chars().take(12_000).collect();
     }
     let reg = active(ctx);
