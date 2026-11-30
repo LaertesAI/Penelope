@@ -138,16 +138,30 @@ pub fn supported(env: impl Fn(&str) -> Option<String>) -> bool {
         || program == "ghostty" || program == "kitty" || env("GHOSTTY_RESOURCES_DIR").is_some() || program == "WezTerm" || env("KONSOLE_VERSION").is_some()
 }
 
-/// Reads the environment once at the start of the interface.
+/// Reads the environment once at the start of the interface. In a test build it stays a no-op: a terminal variable
+/// of the test host must not turn the picture on for unrelated layout tests.
+#[cfg(not(test))]
 pub fn detect() {
     ON.store(supported(|key| std::env::var(key).ok()), Ordering::Relaxed);
     DEBUG.store(std::env::var("PENELOPE_PICTURE_DEBUG").map(|v| v == "1").unwrap_or(false), Ordering::Relaxed);
 }
 
+#[cfg(test)]
+pub fn detect() {}
+
+/// Overrides the switch for the current test thread only. A process-wide write here raced with layout tests:
+/// a picture test could flip `ON` between the two renders of `a_mod_renames_orders_and_compacts` and change the
+/// number of spacer lines. Each Rust test runs on its own thread, so a thread-local override reaches the view of
+/// that test and no other test.
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 /// Sets the switch by hand, for tests and for the pictures of the screen in the docs.
 #[cfg(test)]
 pub fn force(on: bool) {
-    ON.store(on, Ordering::Relaxed);
+    TEST_FORCE.with(|cell| cell.set(Some(on)));
 }
 
 /// The quiet level of picture commands: 2 hides every answer, 1 lets the terminal report errors.
@@ -156,6 +170,10 @@ fn q() -> u8 {
 }
 
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_FORCE.with(|cell| cell.get()) {
+        return forced;
+    }
     ON.load(Ordering::Relaxed)
 }
 
@@ -304,6 +322,17 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert!(PNG.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn a_forced_switch_stays_on_its_own_test_thread() {
+        assert!(!on(), "the global switch is off unless a test forces it");
+        let handle = std::thread::spawn(|| {
+            force(true);
+            assert!(on());
+        });
+        handle.join().unwrap();
+        assert!(!on(), "another test thread must not see the forced switch");
     }
 
     #[test]
