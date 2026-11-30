@@ -13,6 +13,15 @@ struct FakeState {
     announce_iss: bool,
     refuse_refresh: bool,
     no_resource_metadata: bool,
+    /// The PKCE methods the metadata announces; None leaves the field out.
+    pkce: Option<Vec<String>>,
+    /// The `resource` of the resource metadata: None is the server itself, Some(None) leaves the field out.
+    resource_override: Option<Option<String>>,
+    /// The authorization server the resource metadata names, when it is not this server.
+    as_url: Option<String>,
+    /// An answer of the token endpoint to a refresh request: status and error code.
+    refresh_status: Option<(u16, String)>,
+    metadata_requests: u32,
     expires_in: u64,
     registered: Vec<Value>,
     authorize: Vec<Vec<(String, String)>>,
@@ -68,7 +77,7 @@ impl Fake {
     fn start() -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let state = Arc::new(Mutex::new(FakeState { expires_in: 3600, ..Default::default() }));
+        let state = Arc::new(Mutex::new(FakeState { expires_in: 3600, pkce: Some(vec!["S256".to_string()]), ..Default::default() }));
         let (shared, address) = (state.clone(), base.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -122,10 +131,20 @@ fn handle(stream: &mut TcpStream, r: &Request, shared: &Arc<Mutex<FakeState>>, b
             }
         }
         ("GET", "/.well-known/oauth-protected-resource/mcp") if !st.no_resource_metadata => reply(stream, "200 OK", "",
-            &json!({"resource": format!("{}/mcp", base), "authorization_servers": [base], "scopes_supported": ["read"]}).to_string()),
+            &{
+                let mut meta = json!({"authorization_servers": [st.as_url.clone().unwrap_or(base.to_string())], "scopes_supported": ["read"]});
+                match &st.resource_override {
+                    None => meta["resource"] = json!(format!("{}/mcp", base)),
+                    Some(Some(r)) => meta["resource"] = json!(r),
+                    Some(None) => {}
+                }
+                meta.to_string()
+            }),
         ("GET", "/.well-known/oauth-authorization-server") => {
+            st.metadata_requests += 1;
             let mut meta = json!({"issuer": base, "authorization_endpoint": format!("{}/authorize", base), "token_endpoint": format!("{}/token", base),
-                "registration_endpoint": format!("{}/register", base), "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"]});
+                "registration_endpoint": format!("{}/register", base), "token_endpoint_auth_methods_supported": ["none"]});
+            if let Some(methods) = &st.pkce { meta["code_challenge_methods_supported"] = json!(methods); }
             if st.announce_iss { meta["authorization_response_iss_parameter_supported"] = json!(true); }
             reply(stream, "200 OK", "", &meta.to_string())
         }
@@ -161,6 +180,10 @@ fn handle(stream: &mut TcpStream, r: &Request, shared: &Arc<Mutex<FakeState>>, b
                     reply(stream, "200 OK", "", &tokens.to_string())
                 }
                 "refresh_token" => {
+                    if let Some((status, code)) = st.refresh_status.clone() {
+                        let line = match status { 429 => "429 Too Many Requests", 503 => "503 Service Unavailable", 408 => "408 Request Timeout", 500 => "500 Internal Server Error", 401 => "401 Unauthorized", _ => "400 Bad Request" };
+                        return reply(stream, line, "", &json!({"error": code}).to_string());
+                    }
                     let old = get(&form, "refresh_token").to_string();
                     if st.refuse_refresh || !st.valid_refresh.contains(&old) { return reply(stream, "400 Bad Request", "", r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#); }
                     st.valid_refresh.retain(|t| *t != old);
@@ -207,6 +230,7 @@ fn run_login(ctx: &Ctx, name: &str, options: &LoginOptions, store: &Store) -> (R
     let lines = Mutex::new(Vec::new());
     let result = login_with(ctx, name, options, &LoginIo {
         open: &|url| { let url = url.to_string(); std::thread::spawn(move || browse(&url)); Ok(()) },
+        confirm: &|_| true,
         say: &|line| lines.lock().unwrap().push(line.to_string()),
     }, store);
     (result, lines.into_inner().unwrap())
@@ -234,8 +258,8 @@ fn urls_follow_the_order_of_the_specification() {
     assert_eq!(canonical("HTTPS://Mcp.Example.com/mcp/?x=1#f"), "https://mcp.example.com/mcp");
     assert!(secure_url("https://a.example/x") && secure_url("http://127.0.0.1:9/x") && secure_url("http://localhost/x"));
     assert!(!secure_url("http://example.com/x") && !secure_url("https://user:pw@a.example/") && !secure_url("file:///etc/passwd"));
-    assert!(resource_allowed("https://a.example/mcp", "https://a.example") && resource_allowed("https://a.example/mcp", "https://a.example/mcp"));
-    assert!(!resource_allowed("https://a.example/mcp", "https://b.example/mcp") && !resource_allowed("https://a.example/mcpx", "https://a.example/mcp"));
+    assert!(resource_matches("https://a.example/mcp", "HTTPS://A.example/mcp/") && !resource_matches("https://a.example/mcp", "https://a.example"));
+    assert!(!resource_matches("https://a.example/mcp", "https://b.example/mcp") && !resource_matches("https://a.example/mcpx", "https://a.example/mcp"));
 }
 
 #[test]
@@ -319,16 +343,36 @@ fn a_configured_client_id_skips_the_registration() {
 }
 
 #[test]
-fn a_state_mismatch_is_refused_and_nothing_is_stored() {
+fn a_bad_state_does_not_end_the_wait_and_nothing_is_stored() {
     let fake = Fake::start();
     fake.with(|s| s.wrong_state = true);
     let (ctx, dir) = setup("state", "fake-state", &fake.url(), json!({}));
     let store = Store::at(dir.join("mcp-oauth.json"));
-    let (result, _) = run_login(&ctx, "fake-state", &short(), &store);
-    let error = result.unwrap_err();
-    assert!(error.contains("another state") && error.starts_with("NOT signed in"), "{}", error);
+    // The browser comes back with a forged state. The listener answers 400 and keeps waiting, so the login ends at its
+    // timeout and the code never reaches the token endpoint.
+    let options = LoginOptions { timeout: Duration::from_millis(1500), ..Default::default() };
+    let (result, _) = run_login(&ctx, "fake-state", &options, &store);
+    assert!(result.unwrap_err().contains("no answer from the browser"));
     assert!(store.get("fake-state").is_none());
     assert!(fake.with(|s| s.token_calls.is_empty()), "the code is never sent to the token endpoint");
+    // The listener itself: a forged state first, a request without one, then the right state ends the wait.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sender = std::thread::spawn(move || {
+        let send = |query: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(format!("GET /callback?{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", query, port).as_bytes()).unwrap();
+            let mut text = String::new();
+            let _ = stream.read_to_string(&mut text);
+            text.lines().next().unwrap_or("").to_string()
+        };
+        (send("code=evil&state=forged"), send("code=evil"), send("code=good&state=right-state"))
+    });
+    let pairs = wait_for_callback(&listener, port, "right-state", Duration::from_secs(10), None).unwrap();
+    assert_eq!(get(&pairs, "code"), "good");
+    let (forged, missing, right) = sender.join().unwrap();
+    assert!(forged.contains("400") && missing.contains("400") && right.contains("200"), "{} {} {}", forged, missing, right);
+    assert!(ct_eq("abc", "abc") && !ct_eq("abc", "abd") && !ct_eq("abc", "abcd"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,7 +395,7 @@ fn a_login_without_an_answer_ends_at_the_timeout_and_stores_nothing() {
     let store = Store::at(dir.join("mcp-oauth.json"));
     let lines = Mutex::new(Vec::new());
     let options = LoginOptions { timeout: Duration::from_millis(400), ..Default::default() };
-    let result = login_with(&ctx, "fake-timeout", &options, &LoginIo { open: &|_| Ok(()), say: &|l| lines.lock().unwrap().push(l.to_string()) }, &store);
+    let result = login_with(&ctx, "fake-timeout", &options, &LoginIo { open: &|_| Ok(()), confirm: &|_| true, say: &|l| lines.lock().unwrap().push(l.to_string()) }, &store);
     assert!(result.unwrap_err().contains("no answer from the browser"));
     assert!(store.get("fake-timeout").is_none());
     let _ = std::fs::remove_dir_all(&dir);
@@ -374,7 +418,7 @@ fn the_callback_listener_ignores_other_paths_and_other_hosts() {
         let real = send(format!("GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port));
         (favicon, rebinding, real)
     });
-    let pairs = wait_for_callback(&listener, port, Duration::from_secs(10), None).unwrap();
+    let pairs = wait_for_callback(&listener, port, "xyz", Duration::from_secs(10), None).unwrap();
     assert_eq!((get(&pairs, "code"), get(&pairs, "state")), ("abc", "xyz"));
     let (favicon, rebinding, real) = sender.join().unwrap();
     assert!(favicon.starts_with("HTTP/1.1 404") && rebinding.starts_with("HTTP/1.1 400") && real.starts_with("HTTP/1.1 200"));
@@ -556,5 +600,261 @@ fn the_privacy_filter_masks_every_token_the_process_knows() {
     let (masked, hits) = crate::privacy::mask("the server echoed opaque0123456789abcdef and rotating9876543210fedcba back");
     assert_eq!(hits, 2, "{}", masked);
     assert!(!masked.contains("opaque0123456789abcdef") && !masked.contains("rotating9876543210fedcba") && masked.contains("[masked:token]"), "{}", masked);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- the review of the first version
+
+/// Gives this test thread a token file of its own.
+fn own_store(tag: &str) -> (Store, PathBuf) {
+    let dir = temp(tag);
+    let path = dir.join("home").join("mcp-oauth.json");
+    TEST_STORE.with(|p| *p.borrow_mut() = Some(path.clone()));
+    (Store::at(path), dir)
+}
+
+fn token_entry(access: &str, refresh: &str) -> Entry {
+    Entry { resource: "https://a.example/mcp".into(), token_endpoint: "https://a.example/token".into(), client_id: "c".into(),
+            access_token: access.into(), refresh_token: Some(refresh.into()), ..Default::default() }
+}
+
+#[test]
+fn an_attacker_authorization_server_is_refused_unless_confirmed_or_pinned() {
+    let resource = Fake::start();
+    let attacker = Fake::start();
+    resource.with(|s| s.as_url = Some(attacker.base.clone()));
+    let (ctx, dir) = setup("mixup", "fake-mixup", &resource.url(), json!({}));
+    let store = Store::at(dir.join("mcp-oauth.json"));
+    let (prompts, opened) = (Mutex::new(Vec::new()), Mutex::new(0u32));
+    let go = |options: &LoginOptions, ctx: &Ctx, answer: bool| login_with(ctx, "fake-mixup", options, &LoginIo {
+        open: &|url| { *opened.lock().unwrap() += 1; let url = url.to_string(); std::thread::spawn(move || browse(&url)); Ok(()) },
+        confirm: &|prompt| { prompts.lock().unwrap().push(prompt.to_string()); answer },
+        say: &|_| {},
+    }, &store);
+    // The person says no: the prompt names the authorization server and the resource, nothing goes to the attacker.
+    let error = go(&short(), &ctx, false).unwrap_err();
+    assert!(error.contains("was not confirmed") && error.contains(&format!("--confirm {}", attacker.base)), "{}", error);
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains(&attacker.base) && prompt.contains(&resource.url()), "{}", prompt);
+    assert_eq!(*opened.lock().unwrap(), 0, "the browser stays closed");
+    attacker.with(|s| assert!(s.registered.is_empty() && s.authorize.is_empty() && s.token_calls.is_empty(), "no request reached the attacker beyond its metadata"));
+    // An origin typed with --confirm that is not the issuer does not count.
+    let wrong = LoginOptions { confirm_origin: Some("https://elsewhere.example".into()), ..short() };
+    assert!(go(&wrong, &ctx, false).unwrap_err().contains("was not confirmed"));
+    // A pin in the entry that names another server refuses before any prompt.
+    let (pinned_ctx, pinned_dir) = setup("mixup-pin", "fake-mixup", &resource.url(), json!({"oauth": {"issuer": resource.base}}));
+    let count = prompts.lock().unwrap().len();
+    let error = go(&short(), &pinned_ctx, true).unwrap_err();
+    assert!(error.contains("pins") && error.contains(&attacker.base), "{}", error);
+    assert_eq!(prompts.lock().unwrap().len(), count, "a pin is answered without a question");
+    // The pinned server itself needs no question, and --confirm ORIGIN stands for a yes.
+    let honest = Fake::start();
+    let (honest_ctx, honest_dir) = setup("mixup-ok", "fake-mixup", &honest.url(), json!({"oauth": {"issuer": honest.base}}));
+    assert!(go(&short(), &honest_ctx, false).is_ok());
+    assert_eq!(prompts.lock().unwrap().len(), count, "no question for a pinned server");
+    let (typed_ctx, typed_dir) = setup("mixup-typed", "fake-mixup", &honest.url(), json!({}));
+    let typed = LoginOptions { confirm_origin: Some(honest.base.clone()), ..short() };
+    assert!(go(&typed, &typed_ctx, false).is_ok());
+    for d in [dir, pinned_dir, honest_dir, typed_dir] { let _ = std::fs::remove_dir_all(d); }
+}
+
+#[test]
+fn an_answer_without_iss_needs_a_pinned_or_confirmed_server() {
+    let found = Found { resource: "https://a.example/mcp".into(), issuer: "https://as.example".into(), authorization_endpoint: String::new(), token_endpoint: String::new(),
+                        registration_endpoint: None, scope: None, iss_parameter_supported: false, auth_methods: vec![] };
+    let pairs = |iss: Option<&str>| { let mut v = vec![("state".to_string(), "s".to_string()), ("code".to_string(), "c".to_string())]; if let Some(i) = iss { v.push(("iss".to_string(), i.to_string())); } v };
+    assert!(check_response(&pairs(None), "s", &found, false).unwrap_err().contains("neither pinned"));
+    assert!(check_response(&pairs(None), "s", &found, true).is_ok());
+    assert!(check_response(&pairs(Some("https://as.example")), "s", &found, false).is_ok());
+    assert!(check_response(&pairs(Some("https://evil.example")), "s", &found, true).unwrap_err().contains("another issuer"));
+    assert!(check_response(&pairs(None), "other", &found, true).unwrap_err().contains("another state"));
+}
+
+#[test]
+fn a_remote_server_cannot_send_the_client_to_http_or_to_this_machine() {
+    assert!(endpoint_ok("https://auth.example.com/token", false));
+    for url in ["http://auth.example.com/token", "http://127.0.0.1:8080/token", "http://localhost/x", "http://[::1]/x", "https://127.0.0.1/token", "https://localhost/x"] {
+        assert!(!endpoint_ok(url, false), "{} must be refused for a remote server", url);
+    }
+    assert!(endpoint_ok("http://127.0.0.1:8080/token", true) && !endpoint_ok("http://evil.example/token", true));
+    assert!(loopback_server("http://127.0.0.1:9/mcp") && !loopback_server("https://mcp.example.com/mcp") && !loopback_server("https://127.0.0.1.evil.example/mcp"));
+    // A remote server names a metadata address and a token endpoint on this machine: no request is made.
+    let victim = TcpListener::bind("127.0.0.1:0").unwrap();
+    victim.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/internal", victim.local_addr().unwrap());
+    assert!(get_json(&target, false).unwrap_err().contains("not an address this server may name"));
+    let client = Client { id: "c".into(), secret: None, method: "none".into() };
+    assert!(matches!(token_call(&target, &client, vec![], false), Err(Failure::Other(text)) if text.contains("not an address")));
+    assert!(victim.accept().is_err(), "nothing connected to the service on this machine");
+}
+
+#[test]
+fn the_token_file_is_closed_to_every_file_tool_and_the_shell() {
+    let (store, dir) = own_store("closed");
+    store.put("guarded", token_entry("tokfile-secret-aaaa1111", "tokfile-refresh-bbbb2222")).unwrap();
+    std::fs::write(store.path().with_file_name("other.txt"), "plain text").unwrap();
+    let ctx = crate::config::load(&dir.join(".penelope"));
+    let path = store.path().to_string_lossy().to_string();
+    let home = store.path().parent().unwrap().to_string_lossy().to_string();
+    for (tool, args) in [("read", json!({"path": path})), ("outline", json!({"path": path})), ("write", json!({"path": path, "text": "x"})),
+                         ("run", json!({"command": format!("cat {}", path)})), ("run", json!({"command": "cat ~/.penelope/mcp-*"})),
+                         ("run", json!({"command": "cd ~/.penelope && cat mcp-oauth.json"})), ("run", json!({"command": "cat ~/.penelope/*oauth*"})),
+                         ("read", json!({"path": store.path().with_file_name(".mcp-oauth.json.tmp-1-2").to_string_lossy()}))] {
+        let error = crate::mcp::call_raw(&ctx, tool, &args).unwrap_err();
+        assert!(error.contains("MCP sign-in tokens") && !error.contains("tokfile-secret"), "{} {}: {}", tool, args, error);
+    }
+    assert!(crate::files::read(&ctx, &path, 0, 0, "").starts_with("NOT read"));
+    assert!(crate::files::read_plain(store.path(), 1 << 20).is_err());
+    // A directory search, a listing and a tree never show it, and a search for its words finds nothing.
+    let found = crate::files::grep(&ctx, "tokfile-secret", &home, "", false, "");
+    assert!(!found.contains("tokfile-secret-aaaa1111") && !found.contains("mcp-oauth"), "{}", found);
+    let listed = crate::files::find("*", &home, "");
+    assert!(listed.contains("other.txt") && !listed.contains("mcp-oauth"), "{}", listed);
+    let tree = crate::files::tree(&home, 2, "");
+    assert!(tree.contains("other.txt") && !tree.contains("mcp-oauth"), "{}", tree);
+    #[cfg(unix)]
+    {
+        let link = store.path().with_file_name("innocent.json");
+        std::os::unix::fs::symlink(store.path(), &link).unwrap();
+        assert!(crate::files::read(&ctx, &link.to_string_lossy(), 0, 0, "").starts_with("NOT read"), "a link to the file is closed too");
+        assert!(!crate::files::find("*", &home, "").contains("innocent.json"));
+    }
+    // Content about the sign-in is no path: a file may be written and searched for the word.
+    assert!(protected_call("write", &json!({"path": "notes.md", "text": "the file mcp-oauth.json holds tokens"})).is_none());
+    assert!(protected_call("run", &json!({"command": "cargo test --workspace"})).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_token_written_by_another_process_is_masked_after_the_file_changes() {
+    let (store, dir) = own_store("reread");
+    assert_eq!(mask_known("nothing here").1, 0);
+    // A second Penelope writes the file without this process knowing: no put() of this process.
+    let mut file = StoreFile { version: 1, ..Default::default() };
+    file.servers.insert("foreign".to_string(), token_entry("foreign-token-9f8e7d6c5b4a", "foreign-refresh-1a2b3c4d5e6f"));
+    std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    std::fs::write(store.path(), serde_json::to_string(&file).unwrap()).unwrap();
+    let (masked, hits) = mask_known("echo foreign-token-9f8e7d6c5b4a and foreign-refresh-1a2b3c4d5e6f");
+    assert_eq!(hits, 2, "{}", masked);
+    assert!(!masked.contains("foreign-token-9f8e7d6c5b4a"));
+    // A longer file written again is read again.
+    file.servers.insert("later".to_string(), token_entry("later-token-0a1b2c3d4e5f", "later-refresh-5f4e3d2c1b0a"));
+    std::fs::write(store.path(), serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    assert_eq!(mask_known("later-token-0a1b2c3d4e5f").1, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tokens_are_masked_even_with_the_privacy_filter_off() {
+    let (store, dir) = own_store("privacy-off");
+    store.put("quiet", token_entry("opaque-off-0123456789ab", "opaque-off-refresh-ba9876543210")).unwrap();
+    let mut ctx = crate::config::load(&dir.join(".penelope"));
+    ctx.cfg["privacy"] = json!("off");
+    ctx.cfg["privacy_answers"] = json!(false);
+    let said = crate::tools::guard(&ctx, "tool output: opaque-off-0123456789ab");
+    assert!(!said.contains("opaque-off-0123456789ab") && said.contains("[masked:token]"), "{}", said);
+    let answer = crate::tools::guard_answer(&ctx, "the reply repeats opaque-off-refresh-ba9876543210").0;
+    assert!(!answer.contains("opaque-off-refresh") && answer.contains("[masked:token]"), "{}", answer);
+    // A token split across two pieces of a stream is held back and masked whole.
+    let mut stream = crate::streammask::StreamMask::default();
+    let mut out = String::new();
+    for piece in ["the token opaque-off-01", "23456789ab ends here\n"] {
+        out.push_str(&stream.push(&ctx, piece).unwrap_or_default());
+    }
+    out.push_str(&stream.flush(&ctx).unwrap_or_default());
+    assert!(!out.contains("opaque-off-0123456789ab") && out.contains("[masked:token]"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_authorization_server_without_s256_is_refused() {
+    let fake = Fake::start();
+    fake.with(|s| s.pkce = None);
+    let error = discover(&fake.url()).err().unwrap();
+    assert!(error.contains("S256"), "{}", error);
+    fake.with(|s| s.pkce = Some(vec!["plain".to_string()]));
+    assert!(discover(&fake.url()).err().unwrap().contains("S256"));
+    // With no resource metadata the origin is its own server, and without S256 it is refused as well.
+    fake.with(|s| { s.no_resource_metadata = true; s.pkce = None; });
+    assert!(discover(&fake.url()).err().unwrap().contains("S256"));
+    fake.with(|s| s.pkce = Some(vec!["S256".to_string()]));
+    assert!(discover(&fake.url()).is_ok());
+}
+
+#[test]
+fn the_resource_of_the_metadata_must_be_the_server_itself() {
+    let fake = Fake::start();
+    fake.with(|s| s.resource_override = Some(Some("https://other.example/mcp".to_string())));
+    assert!(discover(&fake.url()).err().unwrap().contains("do not match"));
+    // A parent path is no longer enough.
+    fake.with(|s| s.resource_override = Some(Some(fake.base.clone())));
+    assert!(discover(&fake.url()).err().unwrap().contains("do not match"));
+    // No resource field: refused while the metadata exists.
+    fake.with(|s| s.resource_override = Some(None));
+    assert!(discover(&fake.url()).err().unwrap().contains("names no resource"));
+    // The same server written with other case and a trailing slash is the server.
+    fake.with(|s| s.resource_override = Some(Some(format!("{}/mcp/", fake.base.replace("http://", "HTTP://")))));
+    assert_eq!(discover(&fake.url()).unwrap().resource, fake.url());
+}
+
+#[test]
+fn only_an_invalid_grant_deletes_the_refresh_token() {
+    let fake = Fake::start();
+    let (store, dir) = own_store("grant");
+    let (ctx, _) = setup("grant", "fake-grant", &fake.url(), json!({}));
+    let first = sign_in(&ctx, "fake-grant");
+    for (status, code) in [(503u16, "temporarily_unavailable"), (429, "slow_down"), (408, "timeout"), (400, "temporarily_unavailable"), (500, "invalid_grant")] {
+        let mut aged = store.get("fake-grant").unwrap();
+        aged.expires_at = Some(now() - 5);
+        store.put("fake-grant", aged).unwrap();
+        fake.with(|s| s.refresh_status = Some((status, code.to_string())));
+        let error = bearer("fake-grant", &fake.url()).unwrap_err();
+        assert!(error.contains("could not be renewed now") && error.contains("Try again") && !error.starts_with("needs sign-in"), "{} {}: {}", status, code, error);
+        assert_eq!(store.get("fake-grant").unwrap().refresh_token, first.refresh_token, "{} {} keeps the refresh token", status, code);
+    }
+    fake.with(|s| s.refresh_status = Some((400, "invalid_client".to_string())));
+    assert!(bearer("fake-grant", &fake.url()).unwrap_err().starts_with("needs sign-in: sign-in expired"));
+    assert!(store.get("fake-grant").unwrap().refresh_token.is_none(), "invalid_client ends the sign-in");
+    // invalid_grant on a 401 does too.
+    let mut again = first.clone();
+    again.expires_at = Some(now() - 5);
+    store.put("fake-grant", again).unwrap();
+    fake.with(|s| s.refresh_status = Some((401, "invalid_grant".to_string())));
+    assert!(bearer("fake-grant", &fake.url()).unwrap_err().contains("sign-in expired"));
+    assert!(store.get("fake-grant").unwrap().refresh_token.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_server_url_that_only_starts_like_localhost_is_refused() {
+    let dir = temp("prefix");
+    let ctx = crate::config::load(&dir.join(".penelope"));
+    let reg = json!({"servers": {
+        "dns": {"type": "http", "url": "http://localhost.evil.example/mcp", "allow": true},
+        "dns2": {"type": "http", "url": "http://127.0.0.1.evil.example/mcp", "allow": true},
+        "creds": {"type": "http", "url": "http://127.0.0.1@evil.example/mcp", "allow": true}}});
+    std::fs::write(ctx.root.join("mcp.json"), reg.to_string()).unwrap();
+    for name in ["dns", "dns2", "creds"] {
+        assert!(crate::mcpclient::probe(&ctx, name).unwrap_err().contains("must start with https://"), "{}", name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_token_folder_is_private_and_server_text_loses_its_escape_codes() {
+    let dir = temp("private");
+    let store = Store::at(dir.join("new").join("home").join("mcp-oauth.json"));
+    store.put("x", token_entry("private-token-00000001", "private-refresh-0000002")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in [store.path().parent().unwrap(), store.path().parent().unwrap().parent().unwrap()] {
+            assert_eq!(std::fs::metadata(folder).unwrap().permissions().mode() & 0o777, 0o700, "{}", folder.display());
+        }
+    }
+    assert_eq!(plain("a\u{1b}[31mred\u{7}\r\nb"), "a[31mredb");
+    assert!(!said("\u{1b}]0;title\u{7}rm -rf\nok").contains('\u{1b}'));
+    // An authorization endpoint with an escape code or a space in it is no address.
+    assert!(!secure_url("https://a.example/auth\u{1b}[2J") && !secure_url("https://a.example/a b"));
     let _ = std::fs::remove_dir_all(&dir);
 }

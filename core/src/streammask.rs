@@ -22,7 +22,10 @@ pub struct StreamMask {
 impl StreamMask {
     /// True when the config lets text through unchanged, so nothing needs to be held back.
     fn off(ctx: &Ctx) -> bool {
-        !ctx.cfg["privacy_answers"].as_bool().unwrap_or(true) || ctx.cfg["privacy"].as_str().unwrap_or("rules") == "off"
+        // With the filter off, text still waits for its line break while this process holds an MCP token, so a token
+        // that splits across two pieces is masked whole.
+        (!ctx.cfg["privacy_answers"].as_bool().unwrap_or(true) || ctx.cfg["privacy"].as_str().unwrap_or("rules") == "off")
+            && !crate::mcpauth::has_secrets()
     }
 
     /// Takes a piece. Returns the masked text that may be shown now, if any.
@@ -112,7 +115,8 @@ mod tests {
         // a private key block is held until its END line
         let (shown, all) = run(&ctx, &["Here:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\nabcdef\n", "-----END PRIVATE KEY-----\ndone\n"]);
         assert!(!all.contains("MIIEvQ") && !all.contains("abcdef") && all.contains("[masked:private key]") && all.contains("done"), "{:?}", shown);
-        // the switch turns the holding off
+        // the switch turns the holding off (when no MCP token is stored: a token file with tokens keeps the holding)
+        crate::mcpauth::TEST_STORE.with(|p| *p.borrow_mut() = Some(std::env::temp_dir().join(format!("penelope-streammask-none-{}", std::process::id())).join("mcp-oauth.json")));
         let mut off = ctx.clone();
         off.cfg["privacy_answers"] = serde_json::json!(false);
         assert_eq!(StreamMask::default().push(&off, "gh").as_deref(), Some("gh"));

@@ -239,7 +239,7 @@ pub(crate) fn expand_vars(text: &str) -> (String, Vec<String>) {
 
 fn spawn_http(name: &str, server: &Value, signature: String) -> Result<Server, String> {
     let (url, mut missing) = expand_vars(server["url"].as_str().unwrap_or("").trim());
-    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")) {
+    if !crate::mcpauth::secure_url(&url) {
         return Err(format!("MCP server {}: the url must start with https:// (http:// is allowed for localhost only)", name));
     }
     let mut headers = Vec::new();

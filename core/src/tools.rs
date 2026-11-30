@@ -154,7 +154,8 @@ pub(crate) fn count(ctx: &Ctx, tool: &str, raw: usize, sent: usize) {
 pub fn guard_count(ctx: &Ctx, text: &str) -> (String, usize) {
     let level = ctx.cfg["privacy"].as_str().unwrap_or("rules");
     if level == "off" {
-        return (text.to_string(), 0);
+        // Switching the filter off keeps the OAuth tokens of MCP servers out of the text all the same.
+        return crate::mcpauth::mask_known(text);
     }
     let (mut masked, mut hits) = crate::privacy::mask(text);
     if level == "pii" {
@@ -189,7 +190,7 @@ pub fn guard(ctx: &Ctx, text: &str) -> String {
 /// request, and its masked items go to the same count. With "privacy_answers": false the block passes unchanged.
 pub fn guard_answer(ctx: &Ctx, text: &str) -> (String, usize) {
     if !ctx.cfg["privacy_answers"].as_bool().unwrap_or(true) {
-        return (text.to_string(), 0);
+        return crate::mcpauth::mask_known(text);
     }
     guard_count(ctx, text)
 }

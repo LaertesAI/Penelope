@@ -147,13 +147,32 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// True for an https URL, or an http URL on the loopback interface (a local server and the tests). A URL with
-/// credentials in it is never accepted.
+/// credentials, a control character or a space in it is never accepted. This is the rule for the address of an MCP
+/// server itself.
 pub fn secure_url(url: &str) -> bool {
     let Some((scheme, authority, _)) = split_url(url) else { return false };
-    if authority.contains('@') {
+    if authority.contains('@') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    scheme == "https" || (scheme == "http" && is_loopback(host_of(&authority)))
+    let host = host_of(&authority);
+    scheme == "https" || (scheme == "http" && is_loopback(host))
+}
+
+/// True when the address of the MCP server is on this machine. Only then may its metadata, authorization, token and
+/// registration endpoints use plain http on the loopback interface.
+pub fn loopback_server(server_url: &str) -> bool {
+    split_url(server_url).map(|(_, authority, _)| is_loopback(host_of(&authority))).unwrap_or(false)
+}
+
+/// The rule for every address a server names (metadata, authorization, token, registration). A remote server may name
+/// https addresses on other hosts only: plain http and the loopback interface would let it reach services on this
+/// machine. A server on the loopback interface (a local server, the tests) may name http addresses on the loopback.
+pub fn endpoint_ok(url: &str, local_server: bool) -> bool {
+    if !secure_url(url) {
+        return false;
+    }
+    let Some((scheme, authority, _)) = split_url(url) else { return false };
+    if local_server { is_loopback(host_of(&authority)) || scheme == "https" } else { scheme == "https" && !is_loopback(host_of(&authority)) }
 }
 
 /// The origin of a URL: `https://host:port`.
@@ -228,16 +247,24 @@ pub fn challenge_param(header: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Whether a resource named by the metadata may stand for the server URL: same origin, and the path of the server
-/// starts with the path of the resource at a segment boundary.
-fn resource_allowed(server_url: &str, resource: &str) -> bool {
-    let (Some(server), Some(wanted)) = (split_url(server_url), split_url(resource)) else { return false };
-    if server.0 != wanted.0 || server.1 != wanted.1 {
-        return false;
+/// Whether the resource named by the metadata is the server itself, after canonicalisation (RFC 9728 section 3.3).
+fn resource_matches(server_url: &str, resource: &str) -> bool {
+    canonical(server_url) == canonical(resource)
+}
+
+/// Compares two secrets in time that does not depend on where they differ.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
-    let server_path = server.2.split('?').next().unwrap_or("").trim_end_matches('/').to_string();
-    let wanted_path = wanted.2.split('?').next().unwrap_or("").trim_end_matches('/').to_string();
-    server_path == wanted_path || server_path.starts_with(&format!("{}/", wanted_path))
+    diff == 0
+}
+
+/// Server-supplied text without control and escape characters, so it cannot move the cursor or recolour the terminal.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 // ---------------------------------------------------------------- the token file
@@ -278,6 +305,12 @@ struct StoreFile {
     servers: BTreeMap<String, Entry>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test that needs a token file of its own (the thread of a test is its own) names it here.
+    pub(crate) static TEST_STORE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The token file. Every change takes a lock in this process and a lock file between processes.
 pub struct Store {
     path: PathBuf,
@@ -296,6 +329,10 @@ impl Store {
     /// `~/.penelope/mcp-oauth.json`, or the file in `PENELOPE_MCP_OAUTH_FILE`. A test build without the variable uses a
     /// folder of its own, so no test touches the home of the person.
     pub fn standard() -> Store {
+        #[cfg(test)]
+        if let Some(path) = TEST_STORE.with(|p| p.borrow().clone()) {
+            return Store::at(path);
+        }
         if let Some(path) = std::env::var("PENELOPE_MCP_OAUTH_FILE").ok().filter(|p| !p.trim().is_empty()) {
             return Store::at(PathBuf::from(path));
         }
@@ -337,7 +374,7 @@ impl Store {
         refuse_git_tree(&self.path)?;
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        make_private_dir(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
         let _file_lock = crate::fslock::Lock::take(&dir, "mcp-oauth.lock")?;
         let mut file = self.read();
         file.version = 1;
@@ -360,6 +397,21 @@ impl Store {
         }
         self.update(|servers| servers.remove(name).is_some())
     }
+}
+
+/// Creates the folder of the token file. A folder this call creates gets mode 0700; one that exists keeps its rights.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 /// Writes through a temporary file that is created with mode 0600, so the bytes are never readable by others, then renames.
@@ -408,13 +460,37 @@ fn refuse_git_tree(path: &Path) -> Result<(), String> {
 
 fn known() -> &'static Mutex<Vec<String>> {
     static KNOWN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    KNOWN.get_or_init(|| {
-        let mut list = Vec::new();
-        for (_, entry) in Store::standard().names() {
-            collect_secrets(&entry, &mut list);
-        }
-        Mutex::new(list)
-    })
+    KNOWN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The size and change time of the token file at the last read for masking.
+fn stamp_cell() -> &'static Mutex<Option<(PathBuf, u64, SystemTime)>> {
+    static STAMP: OnceLock<Mutex<Option<(PathBuf, u64, SystemTime)>>> = OnceLock::new();
+    STAMP.get_or_init(|| Mutex::new(None))
+}
+
+/// Reads the token file again when its size or change time differ from the last read. Another process (a second
+/// Penelope, a login in another terminal) may have written tokens this process never saw. A token that left the file
+/// stays in the list: it was a secret once.
+fn refresh_known() {
+    let store = Store::standard();
+    let now_stamp = std::fs::metadata(store.path()).ok().and_then(|m| m.modified().ok().map(|t| (store.path().to_path_buf(), m.len(), t)));
+    let mut last = stamp_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if *last == now_stamp && last.is_some() {
+        return;
+    }
+    *last = now_stamp;
+    drop(last);
+    let mut list = known().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, entry) in store.names() {
+        collect_secrets(&entry, &mut list);
+    }
+}
+
+/// True when this process holds a token it must keep out of text, or the token file exists and may hold some.
+pub fn has_secrets() -> bool {
+    refresh_known();
+    Store::standard().names().iter().any(|(_, e)| !e.access_token.is_empty() || e.refresh_token.is_some())
 }
 
 fn collect_secrets(entry: &Entry, list: &mut Vec<String>) {
@@ -432,6 +508,7 @@ fn register_secrets(entry: &Entry) {
 
 /// The text with every token this process knows replaced by `[masked:token]`, and the number of replacements.
 pub fn mask_known(text: &str) -> (String, usize) {
+    refresh_known();
     let list = known().lock().unwrap_or_else(|e| e.into_inner());
     let (mut out, mut hits) = (text.to_string(), 0usize);
     for secret in list.iter() {
@@ -442,6 +519,65 @@ pub fn mask_known(text: &str) -> (String, usize) {
         }
     }
     (out, hits)
+}
+
+// ---------------------------------------------------------------- keeping the model away from the file
+
+fn secret_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("mcp-oauth") || lower.starts_with(".mcp-oauth")
+}
+
+/// True for the token file, its temporary files and its lock, and for any link that leads to the token file.
+pub fn is_secret_path(path: &Path) -> bool {
+    if path.file_name().map(|n| secret_name(&n.to_string_lossy())).unwrap_or(false) {
+        return true;
+    }
+    let standard = Store::standard();
+    if path == standard.path() {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(standard.path())) {
+        (Ok(a), Ok(b)) => a == b || a.file_name().map(|n| secret_name(&n.to_string_lossy())).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// True when a shell command or a path argument names the token file, or a pattern that would match it.
+fn names_the_store(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const FRAGMENTS: &[&str] = &["mcp-oauth", "mcp-oa", "mcp-o*", "mcp-o?", "mcp-*", "mcp-?", "mcp-[", "oauth.js", "oauth.*", "oauth*", "oauth?"];
+    if FRAGMENTS.iter().any(|f| lower.contains(f)) {
+        return true;
+    }
+    let store = Store::standard();
+    let full = store.path().to_string_lossy().to_lowercase().replace('\\', "/");
+    lower.replace('\\', "/").contains(&full)
+}
+
+/// Keys whose value is content, not an address or a command. A file about the sign-in may be written and searched.
+const CONTENT_KEYS: &[&str] = &["text", "old", "new", "content", "replacements", "body", "message", "prompt", "query", "question", "note", "summary", "description"];
+
+fn walk_strings(value: &Value, key: &str, hit: &mut bool) {
+    match value {
+        Value::String(s) if !CONTENT_KEYS.contains(&key) => {
+            if names_the_store(s) || (!s.contains('\n') && s.len() < 1024 && is_secret_path(&crate::files::resolve(s, ""))) {
+                *hit = true;
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| walk_strings(v, key, hit)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| walk_strings(v, k, hit)),
+        _ => {}
+    }
+}
+
+/// The refusal for a tool call that names the token file in a path or a command, or `None`. Every tool call of a
+/// model passes this before it runs. It stops the file tools and a shell command that spells the name or a pattern
+/// for it. A command that builds the name from pieces is out of its reach; a sandbox is the answer to that.
+pub fn protected_call(name: &str, args: &Value) -> Option<String> {
+    let mut hit = false;
+    walk_strings(args, "", &mut hit);
+    hit.then(|| format!("NOT done. {} names the file with the MCP sign-in tokens. Penelope keeps that file from every model. The person signs in with penelope mcp login and out with penelope mcp logout.", name))
 }
 
 // ---------------------------------------------------------------- HTTP helpers
@@ -465,9 +601,9 @@ fn answer(result: Result<ureq::Response, ureq::Error>) -> Result<Answer, String>
     }
 }
 
-fn get_json(url: &str) -> Result<Value, String> {
-    if !secure_url(url) {
-        return Err(format!("{} is not an https address", url));
+fn get_json(url: &str, local_server: bool) -> Result<Value, String> {
+    if !endpoint_ok(url, local_server) {
+        return Err(format!("{} is not an address this server may name (https only{})", plain(url), if local_server { "" } else { ", and not this machine" }));
     }
     let a = answer(crate::net::agent(20).get(url).set("Accept", "application/json").call())?;
     if a.status != 200 {
@@ -476,9 +612,9 @@ fn get_json(url: &str) -> Result<Value, String> {
     serde_json::from_str(a.body.trim()).map_err(|_| format!("{} did not answer JSON", url))
 }
 
-fn post_form(url: &str, pairs: &[(&str, &str)], basic: Option<(&str, &str)>) -> Result<Answer, String> {
-    if !secure_url(url) {
-        return Err(format!("{} is not an https address", url));
+fn post_form(url: &str, pairs: &[(&str, &str)], basic: Option<(&str, &str)>, local_server: bool) -> Result<Answer, String> {
+    if !endpoint_ok(url, local_server) {
+        return Err(format!("{} is not an address this server may name (https only{})", plain(url), if local_server { "" } else { ", and not this machine" }));
     }
     let mut request = crate::net::agent(30).post(url).set("Content-Type", "application/x-www-form-urlencoded").set("Accept", "application/json");
     if let Some((id, secret)) = basic {
@@ -490,7 +626,7 @@ fn post_form(url: &str, pairs: &[(&str, &str)], basic: Option<(&str, &str)>) -> 
 
 /// One short, masked line of what a server said, for an error message.
 fn said(text: &str) -> String {
-    crate::privacy::mask(&text.chars().take(200).collect::<String>().replace('\n', " ")).0
+    plain(&crate::privacy::mask(&text.chars().take(200).collect::<String>()).0)
 }
 
 // ---------------------------------------------------------------- discovery
@@ -531,10 +667,10 @@ fn same_issuer(a: &str, b: &str) -> bool {
 }
 
 /// The metadata of one authorization server. The first document that answers and names the same issuer wins.
-fn as_metadata(issuer: &str) -> Result<Value, String> {
+fn as_metadata(issuer: &str, local_server: bool) -> Result<Value, String> {
     let mut last = String::from("no metadata address");
     for url in as_metadata_candidates(issuer) {
-        match get_json(&url) {
+        match get_json(&url, local_server) {
             Ok(doc) if doc["issuer"].as_str().map(|i| same_issuer(i, issuer)).unwrap_or(false) => return Ok(doc),
             Ok(_) => last = format!("{} names another issuer than {}. It is not used.", url, issuer),
             Err(e) => last = e,
@@ -555,56 +691,51 @@ pub fn discover(server_url: &str) -> Result<Found, String> {
             candidates.push(url);
         }
     }
-    let meta = candidates.iter().find_map(|url| get_json(url).ok().filter(|v| v.is_object()));
-    let mut resource = canonical(server_url);
+    let local = loopback_server(server_url);
+    let meta = candidates.iter().find_map(|url| get_json(url, local).ok().filter(|v| v.is_object()));
+    let resource = canonical(server_url);
     let mut issuers: Vec<String> = Vec::new();
     let mut scopes_supported = None;
-    let has_metadata = meta.is_some();
     if let Some(meta) = &meta {
-        if let Some(r) = meta["resource"].as_str() {
-            if !resource_allowed(server_url, r) {
-                return Err(format!("the server names the resource {} and its own address is {}. They do not match, so no token is requested.", r, resource));
-            }
-            resource = r.to_string();
+        // The metadata must name this server as its resource, or a token for another resource could be requested.
+        match meta["resource"].as_str() {
+            Some(r) if resource_matches(server_url, r) => {}
+            Some(r) => return Err(format!("the server names the resource {} and its own address is {}. They do not match, so no token is requested.", plain(r), resource)),
+            None => return Err("the resource metadata of the server names no resource, so no token is requested.".to_string()),
         }
         issuers = meta["authorization_servers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if issuers.is_empty() {
+            return Err("the resource metadata of the server names no authorization server.".to_string());
+        }
         scopes_supported = meta["scopes_supported"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
-    }
-    if issuers.is_empty() {
-        // A server of the 2025-03 revision is its own authorization server.
+    } else {
+        // A server of the 2025-03 revision without resource metadata is its own authorization server.
         issuers.push(origin_of(server_url).ok_or_else(|| "the server url is no address".to_string())?);
     }
     let mut last = String::new();
     for issuer in &issuers {
-        if !secure_url(issuer) {
-            last = format!("{} is not an https address", issuer);
+        if !endpoint_ok(issuer, local) {
+            last = format!("{} is not an address this server may name", plain(issuer));
             continue;
         }
-        let doc = match as_metadata(issuer) {
+        let doc = match as_metadata(issuer, local) {
             Ok(doc) => doc,
-            Err(_) if !has_metadata => {
-                // No document anywhere: the fixed paths of the 2025-03 revision.
-                let base = issuer.trim_end_matches('/');
-                json!({"issuer": issuer, "authorization_endpoint": format!("{}/authorize", base), "token_endpoint": format!("{}/token", base),
-                       "registration_endpoint": format!("{}/register", base)})
-            }
             Err(e) => { last = e; continue; }
         };
         let (Some(authorization_endpoint), Some(token_endpoint)) = (doc["authorization_endpoint"].as_str(), doc["token_endpoint"].as_str()) else {
-            last = format!("the metadata of {} names no authorization or token endpoint", issuer);
+            last = format!("the metadata of {} names no authorization or token endpoint", plain(issuer));
             continue;
         };
         for endpoint in [authorization_endpoint, token_endpoint] {
-            if !secure_url(endpoint) {
-                return Err(format!("the authorization server names {}, which is no https address. Nothing is sent there.", endpoint));
+            if !endpoint_ok(endpoint, local) {
+                return Err(format!("the authorization server names {}, which this server may not name (https only, and not this machine). Nothing is sent there.", plain(endpoint)));
             }
         }
-        if let Some(methods) = doc["code_challenge_methods_supported"].as_array() {
-            if !methods.iter().any(|m| m.as_str() == Some("S256")) {
-                return Err(format!("the authorization server {} does not support PKCE with S256. The login is refused.", issuer));
-            }
+        // PKCE with S256 must be announced. A server that does not list it, or lists nothing, is refused.
+        if !doc["code_challenge_methods_supported"].as_array().map(|m| m.iter().any(|m| m.as_str() == Some("S256"))).unwrap_or(false) {
+            return Err(format!("the authorization server {} does not announce PKCE with S256 in code_challenge_methods_supported. The login is refused.", plain(issuer)));
         }
-        let registration = doc["registration_endpoint"].as_str().filter(|u| secure_url(u)).map(str::to_string);
+        let registration = doc["registration_endpoint"].as_str().filter(|u| endpoint_ok(u, local)).map(str::to_string);
         return Ok(Found {
             resource, issuer: doc["issuer"].as_str().unwrap_or(issuer).to_string(),
             authorization_endpoint: authorization_endpoint.to_string(), token_endpoint: token_endpoint.to_string(),
@@ -626,15 +757,15 @@ struct Client {
 }
 
 /// RFC 7591 with a loopback redirect. The answer gives the client id; a secret is kept if the server hands one out.
-fn register(found: &Found, endpoint: &str, redirect_uri: &str) -> Result<Client, String> {
-    if !secure_url(endpoint) {
-        return Err(format!("{} is not an https address", endpoint));
+fn register(found: &Found, endpoint: &str, redirect_uri: &str, local_server: bool) -> Result<Client, String> {
+    if !endpoint_ok(endpoint, local_server) {
+        return Err(format!("{} is not an address this server may name", plain(endpoint)));
     }
     let body = json!({"client_name": "Penelope", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"],
                       "response_types": ["code"], "token_endpoint_auth_method": "none", "application_type": "native"});
     let a = answer(crate::net::agent(30).post(endpoint).set("Content-Type", "application/json").set("Accept", "application/json").send_string(&body.to_string()))?;
     if !(200..300).contains(&a.status) {
-        return Err(format!("the registration at {} answered HTTP {}: {}", endpoint, a.status, said(&a.body)));
+        return Err(format!("the registration at {} answered HTTP {}: {}", plain(endpoint), a.status, said(&a.body)));
     }
     let value: Value = serde_json::from_str(a.body.trim()).map_err(|_| "the registration answer is no JSON".to_string())?;
     let id = value["client_id"].as_str().filter(|s| !s.is_empty()).ok_or("the registration answer holds no client_id")?.to_string();
@@ -663,7 +794,7 @@ enum Failure {
 }
 
 /// One request to the token endpoint, with the client authentication of the entry.
-fn token_call(endpoint: &str, client: &Client, mut pairs: Vec<(&str, String)>) -> Result<Value, Failure> {
+fn token_call(endpoint: &str, client: &Client, mut pairs: Vec<(&str, String)>, local_server: bool) -> Result<Value, Failure> {
     let mut basic = None;
     match client.method.as_str() {
         "basic" => basic = Some((client.id.as_str(), client.secret.as_deref().unwrap_or(""))),
@@ -674,13 +805,15 @@ fn token_call(endpoint: &str, client: &Client, mut pairs: Vec<(&str, String)>) -
         _ => pairs.push(("client_id", client.id.clone())),
     }
     let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let a = post_form(endpoint, &borrowed, basic).map_err(Failure::Other)?;
+    let a = post_form(endpoint, &borrowed, basic, local_server).map_err(Failure::Other)?;
     let value: Value = serde_json::from_str(a.body.trim()).unwrap_or(Value::Null);
     if a.status != 200 {
         let code = value["error"].as_str().unwrap_or("").to_string();
         let text = format!("the token endpoint answered HTTP {}{}{}", a.status, if code.is_empty() { String::new() } else { format!(" ({})", said(&code)) },
                            value["error_description"].as_str().map(|d| format!(": {}", said(d))).unwrap_or_default());
-        return Err(if (400..500).contains(&a.status) { Failure::Rejected(text) } else { Failure::Other(text) });
+        // Only a 400 or 401 that says the grant or the client is no good ends the sign-in. A 429, a 408, a 5xx and every
+        // other answer say "try again", and the refresh token stays.
+        return Err(if matches!(a.status, 400 | 401) && matches!(code.as_str(), "invalid_grant" | "invalid_client") { Failure::Rejected(text) } else { Failure::Other(text) });
     }
     if value["access_token"].as_str().map(str::is_empty).unwrap_or(true) {
         return Err(Failure::Other("the token endpoint answered without an access_token".to_string()));
@@ -716,19 +849,25 @@ pub struct LoginOptions {
     pub scope: Option<String>,
     /// 0 picks a free port.
     pub port: u16,
+    /// The origin of the authorization server, typed by the person (`--confirm ORIGIN`) where no question can be
+    /// asked on a terminal. It counts as a yes when it names the origin of the issuer.
+    pub confirm_origin: Option<String>,
     pub timeout: Duration,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
 }
 
 impl Default for LoginOptions {
     fn default() -> Self {
-        LoginOptions { client_id: None, scope: None, port: 0, timeout: LOGIN_TIMEOUT, cancel: None }
+        LoginOptions { client_id: None, scope: None, port: 0, confirm_origin: None, timeout: LOGIN_TIMEOUT, cancel: None }
     }
 }
 
 /// The two things a login does outside the process: opening the browser and telling the person. Tests replace both.
 pub struct LoginIo<'a> {
     pub open: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Shows the authorization server and the resource and returns the answer of the person. Called before any
+    /// request goes to the authorization server and before the browser opens.
+    pub confirm: &'a dyn Fn(&str) -> bool,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -769,7 +908,7 @@ fn authorization_url(found: &Found, client_id: &str, redirect_uri: &str, state: 
 
 /// Waits for the one request of the browser on `/callback`. Other paths and wrong `Host` headers get an error page and
 /// the wait goes on. The answer page claims nothing about the sign-in; the caller checks `state` first.
-fn wait_for_callback(listener: &TcpListener, port: u16, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Vec<(String, String)>, String> {
+fn wait_for_callback(listener: &TcpListener, port: u16, state: &str, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Vec<(String, String)>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -797,8 +936,15 @@ fn wait_for_callback(listener: &TcpListener, port: u16, timeout: Duration, cance
             respond(&mut stream, "404 Not Found", "Nothing here.");
             continue;
         }
+        // A request with another state, or none, is not the answer of this login: it cannot end the wait, so a page or a
+        // local program cannot cancel a login by sending a bad request first.
+        let pairs = parse_query(query);
+        if !query_value(&pairs, "state").map(|got| ct_eq(got, state)).unwrap_or(false) {
+            respond(&mut stream, "400 Bad Request", "This request does not belong to the sign-in. Penelope keeps waiting.");
+            continue;
+        }
         respond(&mut stream, "200 OK", "Penelope received the answer. Go back to the terminal. You can close this tab.");
-        return Ok(parse_query(query));
+        return Ok(pairs);
     }
 }
 
@@ -854,6 +1000,26 @@ pub fn login_with(ctx: &Ctx, name: &str, options: &LoginOptions, io: &LoginIo, s
     let previous = store.get(name);
     (io.say)(&format!("{}: asking {} what sign-in it wants", name, origin_of(&url).unwrap_or_default()));
     let found = discover(&url).map_err(|e| format!("NOT signed in. {}", e))?;
+    let local = loopback_server(&url);
+
+    // A resource server can name any authorization server, so the person sees which one it is before anything is sent
+    // to it. A pinned issuer in the entry (`"oauth": {"issuer": "https://..."}`) is the standing yes.
+    let pinned = entry["oauth"]["issuer"].as_str().map(str::trim).filter(|i| !i.is_empty());
+    let trusted = match pinned {
+        Some(pin) if same_issuer(pin, &found.issuer) => true,
+        Some(pin) => return Err(format!("NOT signed in. {} names the authorization server {} and the entry pins {}. Nothing was sent to it.", name, plain(&found.issuer), plain(pin))),
+        None => {
+            let issuer_origin = origin_of(&found.issuer).unwrap_or_default();
+            let named = options.confirm_origin.as_deref().map(|o| canonical(o) == issuer_origin).unwrap_or(false);
+            let prompt = format!("{} asks you to sign in through another address.\n  authorization server: {}\n  sign-in page on:      {}\n  resource (the MCP server): {}\nOnly go on if you expect this authorization server.",
+                                 name, plain(&found.issuer), plain(&origin_of(&found.authorization_endpoint).unwrap_or_default()), plain(&found.resource));
+            if !named && !(io.confirm)(&prompt) {
+                return Err(format!("NOT signed in. The authorization server {} was not confirmed. Nothing was sent to it. Pin it with \"oauth\": {{\"issuer\": \"{}\"}} in the entry, or run again with --confirm {}",
+                                   plain(&found.issuer), plain(&found.issuer), issuer_origin));
+            }
+            true
+        }
+    };
 
     // Bind first: a registered redirect needs the real port.
     let listener = TcpListener::bind(("127.0.0.1", options.port)).map_err(|e| format!("NOT signed in. Cannot listen on 127.0.0.1:{}: {}", options.port, e))?;
@@ -870,7 +1036,7 @@ pub fn login_with(ctx: &Ctx, name: &str, options: &LoginOptions, io: &LoginIo, s
         None => match &found.registration_endpoint {
             Some(endpoint) => {
                 (io.say)(&format!("{}: registering Penelope as a client at {}", name, origin_of(endpoint).unwrap_or_default()));
-                register(&found, endpoint, &redirect_uri).map_err(|e| format!("NOT signed in. {}", e))?
+                register(&found, endpoint, &redirect_uri, local).map_err(|e| format!("NOT signed in. {}", e))?
             }
             None => return Err(format!("NOT signed in. {} offers no client registration. Register a client at the service with the redirect address http://127.0.0.1:PORT/callback and run: penelope mcp login {} --client-id ID --port PORT", name, name)),
         },
@@ -881,30 +1047,22 @@ pub fn login_with(ctx: &Ctx, name: &str, options: &LoginOptions, io: &LoginIo, s
     let scope = options.scope.clone().or_else(|| entry["oauth"]["scope"].as_str().map(str::to_string)).or(found.scope.clone())
         .or_else(|| previous.as_ref().and_then(|p| p.scope.clone()));
     let auth_url = authorization_url(&found, &client.id, &redirect_uri, &state, &pkce_challenge(&verifier), scope.as_deref());
-    (io.say)(&format!("{}: sign in at this address (the browser opens by itself; if it does not, open it yourself):\n{}", name, auth_url));
+    (io.say)(&format!("{}: sign in at this address (the browser opens by itself; if it does not, open it yourself):\n{}", name, plain(&auth_url)));
     if let Err(e) = (io.open)(&auth_url) {
         (io.say)(&format!("{}: the browser did not open ({}). Open the address above yourself.", name, said(&e)));
     }
     (io.say)(&format!("{}: waiting up to {} minutes for the answer on {}", name, options.timeout.as_secs() / 60, redirect_uri));
-    let pairs = wait_for_callback(&listener, port, options.timeout, options.cancel.as_deref())?;
+    let pairs = wait_for_callback(&listener, port, &state, options.timeout, options.cancel.as_deref())?;
     drop(listener);
 
-    // The response is checked before anything of it is acted on, errors included (RFC 9207).
-    if query_value(&pairs, "state") != Some(state.as_str()) {
-        return Err("NOT signed in. The answer of the browser carries another state than this login sent. It is refused and nothing was stored.".to_string());
-    }
-    match query_value(&pairs, "iss") {
-        Some(iss) if iss != found.issuer => return Err("NOT signed in. The answer names another issuer than the one this login asked. It is refused and nothing was stored.".to_string()),
-        None if found.iss_parameter_supported => return Err("NOT signed in. The authorization server announces the iss parameter and the answer has none. It is refused.".to_string()),
-        _ => {}
-    }
+    check_response(&pairs, &state, &found, trusted)?;
     if let Some(error) = query_value(&pairs, "error") {
         return Err(format!("NOT signed in. The service refused: {}{}", said(error), query_value(&pairs, "error_description").map(|d| format!(" ({})", said(d))).unwrap_or_default()));
     }
     let code = query_value(&pairs, "code").filter(|c| !c.is_empty()).ok_or("NOT signed in. The answer of the browser holds no code.")?.to_string();
 
     let value = token_call(&found.token_endpoint, &client, vec![("grant_type", "authorization_code".to_string()), ("code", code),
-        ("redirect_uri", redirect_uri.clone()), ("code_verifier", verifier), ("resource", found.resource.clone())])
+        ("redirect_uri", redirect_uri.clone()), ("code_verifier", verifier), ("resource", found.resource.clone())], local)
         .map_err(|f| match f { Failure::Rejected(t) | Failure::Other(t) => format!("NOT signed in. {}", t) })?;
     let mut stored = Entry {
         resource: canonical(&url), resource_param: found.resource.clone(), issuer: found.issuer.clone(), token_endpoint: found.token_endpoint.clone(),
@@ -920,13 +1078,36 @@ pub fn login_with(ctx: &Ctx, name: &str, options: &LoginOptions, io: &LoginIo, s
                crate::files::show(store.path()), name))
 }
 
-/// `login_with` for the real browser and the real token file.
-pub fn login(ctx: &Ctx, name: &str, options: &LoginOptions, say: &dyn Fn(&str)) -> Result<String, String> {
-    login_with(ctx, name, options, &LoginIo { open: &open_browser, say }, &Store::standard())
+/// The checks on the answer of the browser, before the code goes anywhere (RFC 9207). `trusted` is true when the
+/// issuer is pinned in the entry or the person confirmed it. Without a trusted issuer an answer with no `iss` is refused.
+fn check_response(pairs: &[(String, String)], state: &str, found: &Found, trusted: bool) -> Result<(), String> {
+    if !query_value(pairs, "state").map(|got| ct_eq(got, state)).unwrap_or(false) {
+        return Err("NOT signed in. The answer of the browser carries another state than this login sent. It is refused and nothing was stored.".to_string());
+    }
+    match query_value(pairs, "iss") {
+        Some(iss) if iss != found.issuer => Err("NOT signed in. The answer names another issuer than the one this login asked. It is refused and nothing was stored.".to_string()),
+        None if found.iss_parameter_supported => Err("NOT signed in. The authorization server announces the iss parameter and the answer has none. It is refused.".to_string()),
+        None if !trusted => Err("NOT signed in. The answer carries no iss and the authorization server is neither pinned in the entry nor confirmed. It is refused.".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The question on the terminal: the text, then y or N.
+pub fn ask_on_terminal(prompt: &str) -> bool {
+    eprint!("{}\nContinue? [y/N] ", prompt);
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// `login_with` for the real browser and the real token file. `confirm` asks the person; a frontend without a
+/// terminal passes a function that shows the text and answers no, and the person then types `--confirm ORIGIN`.
+pub fn login(ctx: &Ctx, name: &str, options: &LoginOptions, say: &dyn Fn(&str), confirm: &dyn Fn(&str) -> bool) -> Result<String, String> {
+    login_with(ctx, name, options, &LoginIo { open: &open_browser, confirm, say }, &Store::standard())
 }
 
 /// The words after `penelope mcp login` or `/mcp login`: `NAME [--client-id ID] [--scope "a b"] [--port N]`.
-pub fn login_command(ctx: &Ctx, args: &[String], say: &dyn Fn(&str), cancel: Option<std::sync::Arc<AtomicBool>>) -> Result<String, String> {
+pub fn login_command(ctx: &Ctx, args: &[String], say: &dyn Fn(&str), confirm: &dyn Fn(&str) -> bool, cancel: Option<std::sync::Arc<AtomicBool>>) -> Result<String, String> {
     let mut options = LoginOptions { cancel, ..Default::default() };
     let mut name = None;
     let mut iter = args.iter();
@@ -935,14 +1116,15 @@ pub fn login_command(ctx: &Ctx, args: &[String], say: &dyn Fn(&str), cancel: Opt
             "--client-id" => options.client_id = Some(iter.next().ok_or("--client-id needs a value")?.clone()),
             "--scope" => options.scope = Some(iter.next().ok_or("--scope needs a value")?.clone()),
             "--port" => options.port = iter.next().and_then(|p| p.parse().ok()).ok_or("--port needs a number")?,
+            "--confirm" => options.confirm_origin = Some(iter.next().ok_or("--confirm needs the origin of the authorization server")?.clone()),
             "--list" => return Ok(list_text(&Store::standard())),
-            other if other.starts_with("--") => return Err(format!("unknown option {}. penelope mcp login NAME [--client-id ID] [--scope \"a b\"] [--port N] | login --list", other)),
+            other if other.starts_with("--") => return Err(format!("unknown option {}. penelope mcp login NAME [--client-id ID] [--scope \"a b\"] [--port N] [--confirm ORIGIN] | login --list", other)),
             other if name.is_none() => name = Some(other.to_string()),
             _ => return Err("penelope mcp login takes one server name".to_string()),
         }
     }
     match name {
-        Some(name) => login(ctx, &name, &options, say),
+        Some(name) => login(ctx, &name, &options, say, confirm),
         None => Ok(list_text(&Store::standard())),
     }
 }
@@ -1048,7 +1230,7 @@ fn renew(store: &Store, name: &str, server_url: &str, rejected: &str) -> Result<
         if !entry.resource_param.is_empty() {
             pairs.push(("resource", entry.resource_param.clone()));
         }
-        match token_call(&entry.token_endpoint, &client_of(entry), pairs) {
+        match token_call(&entry.token_endpoint, &client_of(entry), pairs, loopback_server(&entry.resource)) {
             Ok(value) => {
                 apply_tokens(entry, &value);
                 Ok(entry.access_token.clone())
@@ -1059,7 +1241,8 @@ fn renew(store: &Store, name: &str, server_url: &str, rejected: &str) -> Result<
                 entry.expires_at = None;
                 Err(expired(name))
             }
-            Err(Failure::Other(text)) => Err(format!("MCP server {}: the sign-in could not be renewed ({}). Try again, or run: penelope mcp login {}", name, text, name)),
+            // The refresh token stays: the service may be busy or the network down, and a later call can renew.
+            Err(Failure::Other(text)) => Err(format!("MCP server {}: the sign-in could not be renewed now ({}). The stored sign-in is kept. Try again in a moment; if it keeps failing, run: penelope mcp login {}", name, text, name)),
         }
     })?;
     outcome

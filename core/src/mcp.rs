@@ -86,6 +86,10 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
+    if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
+        return Err(refusal);
+    }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
         return Ok(refusal);
     }

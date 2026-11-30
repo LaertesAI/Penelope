@@ -816,7 +816,7 @@ fn main() {
                 loom::warn("NOT signed in. A login opens a browser and needs you at a terminal. Run penelope mcp login NAME yourself.");
                 std::process::exit(2);
             }
-            match mcpauth::login_command(&ctx, &args[2..], &|line| eprintln!("{}", line), None) {
+            match mcpauth::login_command(&ctx, &args[2..], &|line| eprintln!("{}", line), &mcpauth::ask_on_terminal, None) {
                 Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
