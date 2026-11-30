@@ -109,6 +109,15 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                                                a["max_pages"].as_u64().unwrap_or(4) as usize, a["recency"].as_str().unwrap_or(""))),
         "deep_research" => Ok(crate::deepresearch::run_tool(ctx, &s("question"), a["max_rounds"].as_u64())),
         "hand_off" => crate::modes::hand_off(ctx, a),
+        "session_message" => {
+            // The sender is the chat session of this call: the session of this process, else the one the chat wrote into
+            // the live turn file (a stream server gets no PENELOPE_SESSION), else the environment; a call without one
+            // comes from the main chat.
+            let from = ctx.cfg["_session"].as_str().map(str::to_string).filter(|s| !s.is_empty())
+                .or_else(|| Some(crate::gates::live_session()).filter(|s| !s.is_empty()))
+                .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
+            crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
+        }
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
         "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),
         "edit" => {

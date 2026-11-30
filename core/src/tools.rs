@@ -923,7 +923,11 @@ pub fn memory_note_scope(ctx: &Ctx, path: &str, text: &str, scope: &str) -> Stri
     let shared = scope == "global" || (scope == "auto" && crate::memory::scope_for(text) == "global");
     let written = if shared { crate::memory::shared(ctx).try_note(path, text) } else { local.try_note(path, text) };
     match written {
-        Ok(id) => format!("noted at {}{}", id, if shared { " (shared by every project)" } else { "" }),
+        Ok(id) => {
+            // The inbox names the waypoint, never the text of the note.
+            let _ = crate::inbox::push(ctx, "memory_updated", "Memory note written", &format!("note at {}{}", id, if shared { " (shared)" } else { "" }), "", "memory", &id);
+            format!("noted at {}{}", id, if shared { " (shared by every project)" } else { "" })
+        }
         Err(e) => format!("NOT noted. {}", e),
     }
 }
@@ -938,7 +942,10 @@ pub fn memory_forget(ctx: &Ctx, text: &str, scope: &str) -> String {
         _ => local.forget(text),
     };
     match found {
-        Some(id) => format!("forgotten at {}: {}", id, text.trim()),
+        Some(id) => {
+            let _ = crate::inbox::push(ctx, "memory_updated", "Memory note forgotten", &format!("note at {} taken back", id), "", "memory", &id);
+            format!("forgotten at {}: {}", id, text.trim())
+        }
         None => format!("no note holds that text{}", if scope == "project" { " in this project (try scope global)" } else { "" }),
     }
 }

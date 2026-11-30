@@ -68,8 +68,8 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group { key: "web", label: "Web search", what: "search the web, read pages, research and deep research, HTTP requests",
             tools: &["web_search", "fetch", "research", "deep_research", "http_request"] },
-    Group { key: "subagents", label: "Subagents", what: "scouts, agents, hand-offs to another mode, clusters",
-            tools: &["scout", "scouts", "agent", "hand_off", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "workflow_run"] },
+    Group { key: "subagents", label: "Subagents", what: "scouts, agents, hand-offs to another mode, messages to other sessions, clusters",
+            tools: &["scout", "scouts", "agent", "hand_off", "session_message", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "workflow_run"] },
     Group { key: "shell", label: "Shell commands", what: "run commands, background jobs, fix checks and the tools Penelope wrote",
             tools: &["run", "job_start", "verify_fix"] },
     Group { key: "write", label: "File changes", what: "write, edit, unzip, undo, commit and pull requests",

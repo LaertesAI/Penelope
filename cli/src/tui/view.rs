@@ -16,7 +16,7 @@ const GREEN: art::Rgb = (0x7F, 0xD1, 0x8B);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-fn fg(c: art::Rgb) -> Style {
+pub(super) fn fg(c: art::Rgb) -> Style {
     Style::default().fg(col(c))
 }
 
@@ -143,13 +143,20 @@ fn tilde_all(text: &str) -> String {
 fn footer(f: &mut Frame, app: &App, area: Rect) {
     let cwd = tilde(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
     let right = format!("penelope {}", env!("CARGO_PKG_VERSION"));
-    put(f, area, area.x + 2, area.y, &clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6)), fg(DIM));
+    // The inbox counter sits right of the folder; the folder gives it room.
+    let mark = if app.inbox_unread > 0 { format!("✉ {}", app.inbox_unread) } else { String::new() };
+    let reserved = if mark.is_empty() { 0 } else { width(&mark) + 3 };
+    let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved));
+    put(f, area, area.x + 2, area.y, &shown, fg(DIM));
     put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
     // The model and its effort sit left of the version, so an effort change shows at once.
     let model = app.footer_label();
     let at = area.right().saturating_sub((width(&right) + width(&model) + 6) as u16);
     if at > area.x + 2 + width(&cwd).min(12) as u16 {
         put(f, area, at, area.y, &model, fg(SEA));
+    }
+    if !mark.is_empty() {
+        put(f, area, area.x + 2 + width(&shown) as u16 + 2, area.y, &mark, bold(CLAY).bg(col(NIGHT)));
     }
 }
 
@@ -379,7 +386,7 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
             Item::Note { .. } if app.ui.hidden("transcript.note") => continue,
             _ => {}
         }
-        let small = matches!(item, Item::Tool { .. } | Item::Note { .. });
+        let small = matches!(item, Item::Tool { .. } | Item::Note { .. } | Item::Run(_));
         if !out.is_empty() && !(small && last_small) && !app.ui.compact() {
             out.push(Line::default());
         }
@@ -426,6 +433,10 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
                 } else if !summary.is_empty() {
                     out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(clip(&tilde_all(summary), w.saturating_sub(8)), fg(DIM))]));
                 }
+            }
+            Item::Run(card) => {
+                let selected = app.run_sel_id() == Some(card.id.as_str());
+                out.extend(super::runs::lines(card, selected, spinner(app), w));
             }
             Item::Note { icon, label, text, colour } => {
                 let room = w.saturating_sub(width(label) + 8);
@@ -676,7 +687,19 @@ fn subagent_rows(app: &App) -> Vec<Row> {
         crew.push((String::new(), "gold · Laertes model, in training".to_string(), DIM));
     }
     // The last scout, agent and hand_off calls of this chat with their state and the model that ran them.
-    let calls: Vec<&Item> = app.items.iter().filter(|i| matches!(i, Item::Tool { name, .. } if is_subagent_call(name))).collect();
+    let cards: Vec<&super::runs::RunCard> = app.items.iter().filter_map(|i| if let Item::Run(c) = i { Some(c) } else { None })
+        .filter(|c| matches!(c.kind.as_str(), "scout" | "agent" | "hand_off")).collect();
+    for c in cards.iter().rev().take(3).rev() {
+        let (icon, colour) = match c.state.as_str() {
+            "running" => (spinner(app), CLAY),
+            "done" => ("●", SEA),
+            "failed" => ("●", RED),
+            _ => ("●", ASH),
+        };
+        let model = if c.kind == "scout" { weak.clone() } else { main.clone() };
+        crew.push((String::new(), format!("{} {} · {} · {}", icon, c.kind, c.state, model), colour));
+    }
+    let calls: Vec<&Item> = if cards.is_empty() { app.items.iter().filter(|i| matches!(i, Item::Tool { name, .. } if is_subagent_call(name))).collect() } else { Vec::new() };
     for item in calls.iter().rev().take(3).rev() {
         if let Item::Tool { name, state, .. } = item {
             let (icon, word, colour) = match state {
@@ -699,11 +722,13 @@ fn is_subagent_call(name: &str) -> bool {
 }
 
 fn cluster_rows(app: &App) -> Vec<Row> {
-    if app.side.cluster_rows.is_empty() {
+    let live: Vec<&super::runs::RunCard> = app.side.run_rows.iter().filter(|c| c.state == "running" && super::runs::is_background(&c.kind)).take(6).collect();
+    if live.is_empty() {
         return vec![(String::new(), "none working".to_string(), DIM)];
     }
-    app.side.cluster_rows.iter().map(|(name, state, done, total, eur)| {
-        (String::new(), format!("{} · {} {}/{} · {:.2} EUR", name, state, done, total, eur), if state == "working" { CLAY } else { PAPER })
+    live.iter().map(|c| {
+        let parts = if c.total > 0 { format!(" {}/{}", c.done, c.total) } else { String::new() };
+        (String::new(), format!("{} {} · {}{} · {:.2} EUR", super::runs::icon(&c.kind), clip(&c.title, 24), c.phase, parts, c.eur), CLAY)
     }).collect()
 }
 
@@ -1091,6 +1116,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
         fill(f, area, INK);
     }
     match &app.overlay {
+        Overlay::Inbox { sel, armed } => super::inbox_ui::draw(f, area, app, *sel, *armed),
         Overlay::Providers { sel, target, scroll } => providers_dialog(f, app, area, *sel, target, *scroll),
         Overlay::Roles { sel } => roles_dialog(f, app, area, *sel),
         Overlay::Plugins { sel, scroll, filter, mode } => plugins_dialog(f, app, area, *sel, *scroll, filter, *mode),
@@ -1216,32 +1242,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             put(f, inner, inner.x, y + 1, "enter or the number chooses · esc closes without an answer", on(DIM, RAISED));
         }
         Overlay::Ask { dialog, .. } => super::ask::draw(f, area, dialog, penelope_core::ask::now_secs()),
-        Overlay::Sessions { sel } => {
-            let all = penelope_core::sessions::all(&app.ctx);
-            let inner = dialog(f, area, "Sessions", 92, all.len().min(16) as u16 + 7);
-            put(f, inner, inner.x, inner.y, "enter opens · entf deletes · the newest is on top", on(ASH, RAISED));
-            let rows = inner.height.saturating_sub(2) as usize;
-            let first = (sel + 1).saturating_sub(rows);
-            for (i, e) in all.iter().rev().skip(first).take(rows).enumerate() {
-                let y = inner.y + 2 + i as u16;
-                let chosen = first + i == *sel;
-                let open = app.session_id.as_deref() == e["id"].as_str();
-                let (bg, main, side) = if chosen { (CLAY, INK, INK) } else { (RAISED, PAPER, ASH) };
-                let row = Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1);
-                fill(f, row, bg);
-                let meta = format!("{}  {:>3} turns", penelope_core::sessions::stamp(e["last"].as_u64().unwrap_or(0)), e["turns"].as_u64().unwrap_or(0));
-                put(f, row, inner.x, y, &format!("{:>2}", all.len() - first - i), on(side, bg));
-                put(f, row, inner.x + 4, y, &meta, on(side, bg));
-                put(f, row, inner.x + 6 + width(&meta) as u16, y, &clip(e["title"].as_str().unwrap_or(""), (inner.width as usize).saturating_sub(width(&meta) + 14)),
-                    on(main, bg).add_modifier(if open { Modifier::BOLD } else { Modifier::empty() }));
-                if open {
-                    put(f, row, inner.right().saturating_sub(4), y, "open", on(side, bg));
-                }
-            }
-            if all.is_empty() {
-                put(f, inner, inner.x, inner.y + 2, "no session yet. A session is stored after its first answer.", on(DIM, RAISED));
-            }
-        }
+        Overlay::Sessions { sel, archived, ask } => super::sessions_ui::draw(f, area, app, *sel, *archived, ask),
         Overlay::Graph(view) => super::graph::draw(f, area, view),
         Overlay::Brain { scroll } => {
             let body = penelope_core::brain::ascii(&app.ctx);

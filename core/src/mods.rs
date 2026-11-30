@@ -588,6 +588,19 @@ static COMPONENTS: &[Component] = &[
     comp("side.routed", "desktop", "escalation of the saving mode"),
     comp("side.plugins", "desktop", "background tasks and servers"),
     comp("side.questions", "desktop", "answered questions"),
+    comp("header.inbox", "desktop", "the bell with the count of unread events"),
+    comp("header.screen", "desktop", "the pill shown while the screen is in use"),
+    comp("inbox", "desktop", "the panel of events under the bell"),
+    comp("inbox.list", "desktop", "the list of events"),
+    comp("inbox.readall", "desktop", "the button that marks every event read"),
+    comp("inbox.clear", "desktop", "the button that clears the events"),
+    comp("chat.runs", "desktop", "the run cards in the message list"),
+    comp("chat.note", "desktop", "the message notes in the message list"),
+    comp("composer.edit", "desktop", "the hint that the last message is being edited"),
+    comp("side.runs.agents", "desktop", "run cards and tool calls in the Subagenten section"),
+    comp("side.runs.clusters", "desktop", "cluster cards in the Cluster section"),
+    comp("sessions.list", "desktop", "the session rows with their actions"),
+    comp("sessions.archive", "desktop", "the toggle that shows archived sessions"),
 ];
 
 /// Components that stay on screen because the person needs them to leave a mod.

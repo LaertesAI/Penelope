@@ -120,7 +120,10 @@ pub fn from_trace(ctx: &Ctx, request: &str, trace: &[crate::tools::Call]) -> Opt
         body.push_str(&format!("{}. `{}` — {}\n", i + 1, tool, detail.chars().take(200).collect::<String>()));
     }
     body.push_str("\n## After the steps\n\nHand the claim and the evidence to `check`. If a step failed, do not copy it; write a new lesson instead.\n");
-    write(ctx, &name, &description, &body).ok().map(|_| name)
+    write(ctx, &name, &description, &body).ok().map(|_| {
+        let _ = crate::inbox::push(ctx, "skill_learned", &format!("Skill {} learned", name), &format!("written after a turn with {} working tool calls", worked.len()), "", "auto skill", &name);
+        name
+    })
 }
 
 #[cfg(test)]

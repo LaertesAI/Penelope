@@ -510,6 +510,150 @@ pub fn route_label(ctx: &Ctx, chat: Option<&backend::Chat>) -> String {
     })
 }
 
+/// How long a finished cluster stays on the run cards, in seconds.
+const RECENT_SECS: u64 = 600;
+/// A cluster that has not written for this long and is not final counts as dead: its process is gone.
+const STALE_SECS: u64 = 1800;
+
+/// The run cards for a front end to poll every few seconds:
+/// `{"runs": [{id, kind, title, phase, done, total, eur, state, started}]}`. `kind` is `cluster`, `workflow` or
+/// `factory`; `state` is `running`, `done`, `failed` or `stopped`; `started` is seconds since 1970. Clusters come
+/// from the cluster files (a part that works is the `phase`; `done` and `total` count the parts; a cluster is shown
+/// while it runs and for 10 minutes after it ended), workflow runs from their journals (the last phase, agents
+/// done), factories from the marker of a run in progress. Spawned parts and the cluster of a running factory are not
+/// cards of their own. Running cards come first, then the newest.
+pub fn run_cards(ctx: &Ctx) -> Value {
+    let now = cost::now();
+    let mut runs: Vec<Value> = Vec::new();
+    let factories = crate::factories::running(ctx);
+    let eur_of: std::collections::HashMap<String, f64> = clusters_json(ctx).as_array().map(|a| a.iter()
+        .filter_map(|c| Some((c["id"].as_str()?.to_string(), c["eur"].as_f64().unwrap_or(0.0)))).collect()).unwrap_or_default();
+    for c in clusters::list(ctx) {
+        if c.parent.is_some() || factories.iter().any(|(name, _, _)| *name == c.profile) {
+            continue;
+        }
+        let live = matches!(c.state.as_str(), "queued" | "working" | "validating" | "killing");
+        let state = match c.state.as_str() {
+            _ if live && now.saturating_sub(c.updated) > STALE_SECS => continue,
+            "queued" | "working" | "validating" | "killing" => "running",
+            "done" => "done",
+            "killed" => "stopped",
+            _ => "failed",
+        };
+        if !live && now.saturating_sub(c.updated) > RECENT_SECS {
+            continue;
+        }
+        let working = c.parts.iter().find(|p| p.state == "working").map(|p| p.name.clone());
+        let title: String = c.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+        runs.push(json!({"id": c.id, "kind": "cluster", "title": if title.is_empty() { c.name.clone() } else { title },
+                         "phase": working.unwrap_or_else(|| c.state.clone()), "done": c.done, "total": c.total,
+                         "eur": eur_of.get(&c.id).copied().unwrap_or(0.0), "state": state, "started": c.started}));
+    }
+    for w in crate::workflows::live_runs(ctx) {
+        runs.push(json!({"id": w["id"], "kind": "workflow", "title": w["name"], "phase": w["phase"], "done": w["done"], "total": w["total"],
+                         "eur": w["eur"], "state": w["state"], "started": w["started"]}));
+    }
+    for (name, started, goal) in factories {
+        let title: String = goal.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+        runs.push(json!({"id": name, "kind": "factory", "title": if title.is_empty() { name.clone() } else { title }, "phase": "running",
+                         "done": 0, "total": 1, "eur": 0.0, "state": "running", "started": started}));
+    }
+    runs.sort_by(|a, b| (b["state"] == "running").cmp(&(a["state"] == "running")).then(b["started"].as_u64().cmp(&a["started"].as_u64())));
+    json!({"runs": runs})
+}
+
+/// `penelope runs`: the run cards as text, one line each, running first.
+pub fn runs_text(ctx: &Ctx) -> String {
+    let cards = run_cards(ctx);
+    let rows = cards["runs"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return "no run is going and none ended in the last 10 minutes\n".to_string();
+    }
+    let mut out = format!("{:<9} {:<8} {:>5}  {:>8}  {:<28} {}\n", "state", "kind", "parts", "EUR", "phase", "title");
+    for r in rows {
+        out.push_str(&format!("{:<9} {:<8} {:>5}  {:>8.4}  {:<28} {}\n", r["state"].as_str().unwrap_or(""), r["kind"].as_str().unwrap_or(""),
+                              format!("{}/{}", r["done"], r["total"]), r["eur"].as_f64().unwrap_or(0.0),
+                              r["phase"].as_str().unwrap_or("").chars().take(28).collect::<String>(), r["title"].as_str().unwrap_or("")));
+    }
+    out
+}
+
+/// The command of ScreenCodec: `screencodec.command`, else `screencodec-mcp` on the PATH. None when no file is there.
+fn screen_command(ctx: &Ctx) -> Option<std::path::PathBuf> {
+    let configured = ctx.cfg["screencodec"]["command"].as_str().unwrap_or("").trim();
+    if configured.is_empty() {
+        config::which("screencodec-mcp")
+    } else {
+        Some(std::path::PathBuf::from(configured)).filter(|p| p.is_file() || config::which(configured).is_some())
+    }
+}
+
+/// What a settings screen needs to show ScreenCodec:
+/// `{"installed", "command": path|null, "desktop": "off"|"ask"|"on", "desktop_input": "off"|"on", "wayland",
+/// "input_tool": "ydotool"|"xdotool"|null, "hint"}`. `desktop` is the capture of the real screen: `off`, `ask`
+/// (each capture needs a local yes) or `on`. `desktop_input` lets ScreenCodec click and type on the desktop. `hint`
+/// says in one text what is missing, empty when nothing is.
+pub fn screen_state(ctx: &Ctx) -> Value {
+    let command = screen_command(ctx);
+    let desktop = match ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off") { v @ ("ask" | "on") => v, _ => "off" };
+    let desktop_input = if ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") == "off" { "off" } else { "on" };
+    let wayland = std::env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
+    // Wayland takes ydotool; X11 takes xdotool (the order `cursor` uses).
+    let input_tool = if cfg!(target_os = "linux") {
+        let (x, y) = (config::which("xdotool").is_some(), config::which("ydotool").is_some());
+        if wayland && y { Some("ydotool") } else if x { Some("xdotool") } else if y { Some("ydotool") } else { None }
+    } else {
+        None
+    };
+    let mut hint = Vec::new();
+    if command.is_none() {
+        hint.push("ScreenCodec is not installed: put screencodec-mcp on the PATH or set screencodec.command.".to_string());
+    }
+    if cfg!(target_os = "linux") && input_tool.is_none() && (desktop_input == "on" || desktop != "off") {
+        let helper = crate::platform::input_binary().is_file();
+        hint.push(if wayland && !helper {
+            "Clicks and typing on the desktop need ydotool (with ydotoold) or the uinput helper: run penelope input install.".to_string()
+        } else if !wayland {
+            "Clicks and typing on the desktop need xdotool or ydotool: install one of them.".to_string()
+        } else {
+            "No ydotool: the uinput helper is installed; penelope input enable points ScreenCodec at it.".to_string()
+        });
+    }
+    json!({"installed": command.is_some(), "command": command.map(|p| p.display().to_string()), "desktop": desktop,
+           "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" ")})
+}
+
+/// Writes `screencodec.desktop` (`off`, `ask` or `on`) and `screencodec.desktop_input` (`off`, `on` or a boolean) from
+/// the patch, and nothing else. A value outside these is an error and nothing is written. A running ScreenCodec
+/// process restarts at its next call, because the settings are part of its signature.
+pub fn screen_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
+    let mut cfg = ctx.cfg.clone();
+    let mut paths: Vec<&[&str]> = Vec::new();
+    if let Some(v) = patch.get("desktop").filter(|v| !v.is_null()) {
+        match v.as_str() {
+            Some(x @ ("off" | "ask" | "on")) => cfg["screencodec"]["desktop"] = json!(x),
+            _ => return Err("desktop must be off, ask or on".to_string()),
+        }
+        paths.push(&["screencodec", "desktop"]);
+    }
+    if let Some(v) = patch.get("desktop_input").filter(|v| !v.is_null()) {
+        let on = match (v.as_str(), v.as_bool()) {
+            (Some("on"), _) | (_, Some(true)) => true,
+            (Some("off"), _) | (_, Some(false)) => false,
+            _ => return Err("desktop_input must be off or on".to_string()),
+        };
+        cfg["screencodec"]["desktop_input"] = json!(if on { "on" } else { "off" });
+        paths.push(&["screencodec", "desktop_input"]);
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
+    config::save_paths(&copy, &paths)?;
+    ctx.cfg = cfg;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +690,118 @@ mod tests {
         let text = rows.to_string();
         assert!(text.contains("claude-cli") && text.contains("state"));
         assert!(!text.contains("sk-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_ctx(tag: &str) -> (Ctx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("penelope-api-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (load(&dir), dir)
+    }
+
+    #[test]
+    fn the_run_cards_list_a_running_cluster_a_live_workflow_and_a_running_factory_and_no_dead_one() {
+        let (ctx, dir) = temp_ctx("runs");
+        assert_eq!(run_cards(&ctx), json!({"runs": []}));
+        assert!(runs_text(&ctx).contains("no run is going"));
+        let now = cost::now();
+        let write = |id: &str, state: &str, updated: u64, parent: Option<&str>| {
+            std::fs::create_dir_all(ctx.root.join("clusters")).unwrap();
+            std::fs::write(ctx.root.join("clusters").join(format!("{}.json", id)), json!({
+                "id": id, "name": id, "profile": "solo", "task": "build the thing\nand test it", "parent": parent, "state": state,
+                "done": 1, "total": 3, "started": now - 60, "updated": updated,
+                "parts": [{"name": "coder", "state": "done"}, {"name": "tests", "state": "working"}, {"name": "check", "state": "queued"}]}).to_string()).unwrap();
+        };
+        write("live-1", "working", now - 5, None);
+        write("stale-1", "working", now - 4000, None);
+        write("done-1", "done", now - 30, None);
+        write("old-1", "done", now - 4000, None);
+        write("bad-1", "blocked", now - 30, None);
+        write("child-1", "working", now - 5, Some("live-1"));
+        write("kill-1", "killed", now - 30, None);
+        let runs = run_cards(&ctx)["runs"].as_array().unwrap().clone();
+        let by = |id: &str| runs.iter().find(|r| r["id"] == id).cloned();
+        let live = by("live-1").unwrap();
+        assert_eq!((live["kind"].as_str(), live["state"].as_str(), live["phase"].as_str(), live["done"].as_u64(), live["total"].as_u64()),
+                   (Some("cluster"), Some("running"), Some("tests"), Some(1), Some(3)));
+        assert_eq!((live["title"].as_str(), live["started"].as_u64()), (Some("build the thing and test it"), Some(now - 60)));
+        assert!(live["eur"].is_number());
+        assert_eq!(by("done-1").unwrap()["state"], "done");
+        assert_eq!(by("bad-1").unwrap()["state"], "failed");
+        assert_eq!(by("kill-1").unwrap()["state"], "stopped");
+        assert!(by("stale-1").is_none() && by("old-1").is_none() && by("child-1").is_none(), "{:?}", runs);
+        assert_eq!(runs[0]["state"], "running", "running first");
+        // a workflow run with a journal and a live process, one without a process, one that finished
+        let wf = ctx.root.join("workflows");
+        let id = "report-2026-11-29-164007-123";
+        std::fs::create_dir_all(wf.join(id)).unwrap();
+        std::fs::write(wf.join("report.rhai"), "agent(\"a\", #{}); agent(\"b\", #{}); agent(\"c\", #{});").unwrap();
+        std::fs::write(wf.join(id).join("journal.jsonl"), "{\"phase\": \"collect\"}\n{\"key\": \"k1\", \"phase\": \"collect\", \"label\": \"a\", \"value\": 1, \"eur\": 0.02}\n{\"key\": \"k2\", \"phase\": \"write\", \"label\": \"b\", \"value\": 2, \"eur\": 0.03}\n").unwrap();
+        std::fs::write(wf.join(id).join("run.json"), json!({"pid": std::process::id()}).to_string()).unwrap();
+        std::fs::create_dir_all(wf.join("dead-2026-11-29-164007-124")).unwrap();
+        std::fs::write(wf.join("dead-2026-11-29-164007-124").join("run.json"), r#"{"pid": 4000000000}"#).unwrap();
+        std::fs::create_dir_all(wf.join("fin-2026-11-29-164007-125")).unwrap();
+        std::fs::write(wf.join("fin-2026-11-29-164007-125").join("result.json"), "{}").unwrap();
+        let runs = run_cards(&ctx)["runs"].as_array().unwrap().clone();
+        let w = runs.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!((w["kind"].as_str(), w["title"].as_str(), w["state"].as_str(), w["phase"].as_str(), w["done"].as_u64(), w["total"].as_u64()),
+                   (Some("workflow"), Some("report"), Some("running"), Some("write"), Some(2), Some(3)), "{}", w);
+        assert!((w["eur"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(runs.iter().find(|r| r["id"] == "fin-2026-11-29-164007-125").unwrap()["state"], "done");
+        assert!(!runs.iter().any(|r| r["id"] == "dead-2026-11-29-164007-124"), "a journal of a dead process is no card");
+        // a live process id with another start is a run that died: no running card
+        if let Some(start) = crate::ask::pid_start(std::process::id()) {
+            std::fs::create_dir_all(wf.join("reuse-2026-11-29-164007-126")).unwrap();
+            std::fs::write(wf.join("reuse-2026-11-29-164007-126").join("journal.jsonl"), "{\"phase\": \"x\"}\n").unwrap();
+            std::fs::write(wf.join("reuse-2026-11-29-164007-126").join("run.json"), json!({"pid": std::process::id(), "pid_start": start + 1}).to_string()).unwrap();
+            let runs = run_cards(&ctx)["runs"].as_array().unwrap().clone();
+            assert!(!runs.iter().any(|r| r["id"] == "reuse-2026-11-29-164007-126"), "a reused process id is no card");
+            assert!(runs.iter().any(|r| r["id"] == id && r["state"] == "running"), "the live run stays");
+        }
+        // a running factory is a card, and its own cluster is not a second one
+        crate::factories::new_factory(&ctx, "mail", "solo", Some("1h"), None, None, "check the mail", false, false).unwrap();
+        write("mail-run", "working", now - 5, None);
+        let text = std::fs::read_to_string(ctx.root.join("clusters").join("mail-run.json")).unwrap().replace("\"profile\":\"solo\"", "\"profile\":\"mail\"");
+        std::fs::write(ctx.root.join("clusters").join("mail-run.json"), text).unwrap();
+        std::fs::create_dir_all(ctx.root.join("factories").join("mail")).unwrap();
+        std::fs::write(ctx.root.join("factories").join("mail").join("running.json"), json!({"pid": std::process::id(), "started": now - 20}).to_string()).unwrap();
+        let runs = run_cards(&ctx)["runs"].as_array().unwrap().clone();
+        let f = runs.iter().find(|r| r["kind"] == "factory").unwrap();
+        assert_eq!((f["id"].as_str(), f["title"].as_str(), f["state"].as_str(), f["started"].as_u64()), (Some("mail"), Some("check the mail"), Some("running"), Some(now - 20)));
+        assert!(!runs.iter().any(|r| r["id"] == "mail-run"), "{:?}", runs);
+        let table = runs_text(&ctx);
+        assert!(table.contains("running") && table.contains("workflow") && table.contains("factory") && table.contains("1/3"), "{}", table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_screen_state_reports_the_command_the_modes_and_what_is_missing_and_the_save_writes_two_keys() {
+        let (mut ctx, dir) = temp_ctx("screen");
+        ctx.cfg["screencodec"]["command"] = json!(dir.join("no-such-screencodec").display().to_string());
+        let s = screen_state(&ctx);
+        assert_eq!((s["installed"].as_bool(), s["desktop"].as_str(), s["desktop_input"].as_str()), (Some(false), Some("off"), Some("off")));
+        assert!(s["command"].is_null() && s["wayland"].is_boolean() && s["hint"].as_str().unwrap().contains("not installed"), "{}", s);
+        let fake = dir.join(if cfg!(windows) { "screencodec-mcp.exe" } else { "screencodec-mcp" });
+        std::fs::write(&fake, "x").unwrap();
+        ctx.cfg["screencodec"]["command"] = json!(fake.display().to_string());
+        let s = screen_state(&ctx);
+        assert_eq!((s["installed"].as_bool(), s["command"].as_str()), (Some(true), Some(fake.display().to_string().as_str())));
+        assert!(!s["hint"].as_str().unwrap().contains("not installed"));
+        assert!(matches!(s["input_tool"].as_str(), None | Some("ydotool") | Some("xdotool")));
+        // the save writes only the two keys and refuses a value the settings do not know
+        std::fs::write(ctx.root.join("config.json"), json!({"main": {"kind": "claude-cli", "model": "opus"}, "screencodec": {"hosts": "example.com"}}).to_string()).unwrap();
+        screen_save(&mut ctx, &json!({"desktop": "ask", "desktop_input": true, "hosts": "evil.test", "command": "/bin/sh"})).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(ctx.root.join("config.json")).unwrap()).unwrap();
+        assert_eq!((saved["screencodec"]["desktop"].as_str(), saved["screencodec"]["desktop_input"].as_str()), (Some("ask"), Some("on")));
+        assert_eq!((saved["screencodec"]["hosts"].as_str(), saved["main"]["model"].as_str()), (Some("example.com"), Some("opus")));
+        assert!(saved["screencodec"]["command"].is_null(), "the command is not a key this screen writes: {}", saved);
+        assert_eq!((screen_state(&ctx)["desktop"].as_str(), screen_state(&ctx)["desktop_input"].as_str()), (Some("ask"), Some("on")));
+        assert!(screen_save(&mut ctx, &json!({"desktop": "view"})).unwrap_err().contains("off, ask or on"));
+        assert!(screen_save(&mut ctx, &json!({"desktop_input": "maybe"})).unwrap_err().contains("off or on"));
+        screen_save(&mut ctx, &json!({"desktop": "off"})).unwrap();
+        assert_eq!(screen_state(&ctx)["desktop"], "off");
+        screen_save(&mut ctx, &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

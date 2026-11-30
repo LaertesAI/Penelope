@@ -92,7 +92,7 @@ fn root_with_model(d: &Path, address: &str) -> PathBuf {
 fn help_names_the_factory_commands() {
     let (ok, out, err) = run_bin(&["--help"]);
     assert!(ok, "{} {}", out, err);
-    assert!(out.contains("penelope factory new NAME --profile P (--every 3h | --at HH:MM)"), "{}", out);
+    assert!(out.contains("penelope factory new NAME --profile P (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\")"), "{}", out);
     assert!(out.contains("penelope factory list"), "{}", out);
     assert!(out.contains("penelope factory run NAME"), "{}", out);
     assert!(out.contains("penelope factory stop NAME"), "{}", out);
@@ -123,6 +123,18 @@ fn a_dry_factory_prints_the_unit_and_writes_neither_profile_nor_registry() {
     let (ok, out, err) = run_bin(&["--root", root.to_str().unwrap(), "factory", "new", "morning", "--profile", "base", "--at", "09:30", "--dry"]);
     assert!(ok, "{} {}", out, err);
     assert!(at.iter().all(|l| out.contains(l)), "{}", out);
+    // A cron schedule goes through the same flag parser, as one argument, and renders for this system's scheduler.
+    let (ok, out, err) = run_bin(&["--root", root.to_str().unwrap(), "factory", "new", "weekdays", "--profile", "base", "--cron", "0 9 * * mon-fri", "--dry"]);
+    assert!(ok, "{} {}", out, err);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let cron = vec!["OnCalendar=Mon..Fri *-*-* 09:00:00"];
+    #[cfg(target_os = "macos")]
+    let cron = vec!["<key>StartCalendarInterval</key>", "<key>Weekday</key>"];
+    #[cfg(windows)]
+    let cron = vec!["<ScheduleByWeek>", "<Monday/>"];
+    assert!(cron.iter().all(|l| out.contains(l)) && out.contains("cron 0 9 * * 1-5 (Mon to Fri at 09:00)"), "{}", out);
+    let (ok, _, err) = run_bin(&["--root", root.to_str().unwrap(), "factory", "new", "bad", "--profile", "base", "--cron", "0 9 * *", "--dry"]);
+    assert!(!ok && err.contains("5 fields"), "{}", err);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -162,6 +174,18 @@ fn three_manual_factory_runs_write_three_lines_with_a_fake_local_model() {
     assert!(registry.contains("\"runs\": 3") && registry.contains("\"last_result\": \"exit 0\""), "{}", registry);
     let log = std::fs::read_to_string(root.join("factories/ticker/runs.log")).unwrap();
     assert_eq!(log.matches("exit=0").count(), 3, "{}", log);
+    // Each run left one line in the inbox, and the cluster of the run left none of its own.
+    let (ok, out, err) = run_bin(&["--root", root.to_str().unwrap(), "inbox", "json"]);
+    assert!(ok, "{} {}", out, err);
+    let inbox: Value = serde_json::from_str(out.trim()).unwrap();
+    let kinds: Vec<&str> = inbox["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!((kinds.as_slice(), inbox["unread"].as_u64()), (["factory_done", "factory_done", "factory_done"].as_slice(), Some(3)), "{}", out);
+    assert_eq!(inbox["events"][0]["ref"], "ticker");
+    assert!(inbox["events"][0]["text"].as_str().unwrap().starts_with("exit 0"), "{}", out);
+    let (ok, out, _) = run_bin(&["--root", root.to_str().unwrap(), "inbox", "read-all"]);
+    assert!(ok && out.contains("3 marked as read"), "{}", out);
+    let (ok, out, _) = run_bin(&["--root", root.to_str().unwrap(), "runs"]);
+    assert!(ok && !out.contains("running") && out.contains("done      cluster"), "nothing runs, the three clusters show as done: {}", out);
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -52,8 +52,9 @@ penelope cluster advise [NAME] [--apply]
                               --apply writes the suggested model into the profile for the next run and refuses a running cluster
 penelope cluster profile NAME [JSON]
                               create or change a profile under .penelope/clusters/profiles
-penelope factory new NAME --profile P (--every 3h | --at HH:MM) [--goal TEXT] [--dry] [--yes]
-                              copy a cluster profile into a factory and show its operating-system timer
+penelope factory new NAME --profile P (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") [--goal TEXT] [--dry] [--yes]
+                              copy a cluster profile into a factory and show its operating-system timer; a cron schedule
+                              takes numbers, lists 1,3, ranges 1-5, steps */15 and the names mon-fri and jan-dec
 penelope factory list        the factories, schedules, runs and armed state
 penelope factory install NAME [--dry] [--yes]
                               show the unit files; --yes writes them and enables the timer
@@ -78,7 +79,15 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json
-penelope sessions             list the stored sessions, newest first
+penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
+penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
+                              manage a session; ID is a full id, an id prefix that only one session has, or #N for
+                              line N of the list; fork copies the transcript and the history of an endpoint session;
+                              delete also removes its checkpoints
+penelope inbox [list|unread|read ID|read-all|clear|json]
+                              the events of factories, clusters, workflows, the memory and other sessions (.penelope/inbox.jsonl)
+penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
+penelope runs [--json]        the clusters, workflows and factories that run now, with their phase, parts and cost
 penelope crew                 the eight model families and what does each job today
 penelope check [TEST [--run CMD] [--module CMD]] | check best TEST [N] [--files a,b] -- ISSUE | check gate|report|off
                               run a reproduction test on the original code and on the change; best-of-N tries your change first, then the smallest passing model fix
@@ -956,7 +965,32 @@ fn main() {
             }
         }
         "crew" => print!("{}", tools::crew(&ctx)),
-        "sessions" => print!("{}", sessions::list(&ctx)),
+        "sessions" => match sessions::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "inbox" => match inbox::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "message" => {
+            let (to, text) = (args.get(1).cloned().unwrap_or_default(), args[args.len().min(2)..].join(" "));
+            if to.is_empty() || text.trim().is_empty() {
+                loom::warn("usage: penelope message TO TEXT (TO is a session id, a session title or all)");
+                std::process::exit(2);
+            }
+            match inbox::send_message(&ctx, &to, &text, "user") {
+                Ok(text) => println!("{}", text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "runs" => {
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", api::run_cards(&ctx));
+            } else {
+                print!("{}", api::runs_text(&ctx));
+            }
+        }
         "stats" => print!("{}", tools::stats(&ctx)),
         "plugin" => match args.get(1).map(String::as_str) {
             Some("new") => match penelope_core::create::new_cli(&ctx, penelope_core::create::Kind::Plugin, &args[2..]) {
@@ -1190,6 +1224,8 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
             if let Some(path) = path { line["path"] = serde_json::json!(path); line["added"] = serde_json::json!(added); line["removed"] = serde_json::json!(removed); line["diff"] = serde_json::json!(diff); }
             emit(line)
         }
+        backend::Event::Run { id, kind, title, phase, done, total, eur, state, targets } =>
+            emit(serde_json::json!({"event": "run", "id": id, "kind": kind, "title": title, "phase": phase, "done": done, "total": total, "eur": eur, "state": state, "targets": targets})),
         backend::Event::Masked(n) => emit(serde_json::json!({"event": "masked_request", "items": n})),
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
     });
@@ -1423,9 +1459,27 @@ mod tests {
         assert!(HELP.contains("penelope cluster advise [NAME]"), "{}", HELP);
         assert!(HELP.contains("--apply writes the suggested model into the profile"), "{}", HELP);
         assert!(HELP.contains("(built-in, .json or .cluster)"), "{}", HELP);
-        assert!(HELP.contains("penelope factory new NAME --profile P (--every 3h | --at HH:MM)"), "{}", HELP);
+        assert!(HELP.contains("penelope factory new NAME --profile P (--every 3h | --at HH:MM | --cron"), "{}", HELP);
         assert!(HELP.contains("penelope factory list") && HELP.contains("penelope factory run NAME") && HELP.contains("penelope factory stop NAME"), "{}", HELP);
         assert!(HELP.contains("penelope acp") && HELP.contains("Agent Client Protocol"), "{}", HELP);
         assert!(HELP.contains("penelope workflow run NAME|FILE") && HELP.contains("penelope models [PROVIDER]"), "{}", HELP);
+        assert!(HELP.contains("penelope inbox [list|unread|read ID|read-all|clear|json]") && HELP.contains("penelope message TO TEXT")
+                && HELP.contains("penelope runs [--json]") && HELP.contains("penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes"), "{}", HELP);
+        assert!(HELP.contains("--cron \"MIN HOUR DOM MON DOW\"") && HELP.contains("penelope sessions [--all]"), "{}", HELP);
+    }
+
+    #[test]
+    fn the_new_commands_run_against_a_folder() {
+        let dir = std::env::temp_dir().join(format!("penelope-cli-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = config::load(&dir.join(".penelope"));
+        sessions::record(&ctx, "api-x1", "first chat", 1, (1, 1)).unwrap();
+        sessions::record(&ctx, "api-x2", "second chat", 1, (1, 1)).unwrap();
+        assert_eq!(inbox::send_message(&ctx, "first chat", "hello", "user").unwrap(), "message sent to session api-x1");
+        assert!(inbox::cli(&ctx, &["unread".to_string()]).unwrap().contains("Message from user"));
+        assert!(sessions::cli(&ctx, &["rename".to_string(), "api-x2".to_string(), "Renamed".to_string()]).unwrap().contains("renamed"));
+        assert_eq!(api::run_cards(&ctx), serde_json::json!({"runs": []}));
+        assert!(api::runs_text(&ctx).contains("no run is going"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

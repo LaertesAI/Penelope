@@ -5,7 +5,7 @@ One field per group of tools, each `allow`, `ask` or `deny`. The groups are the 
 | Group | Tools |
 |---|---|
 | `web` | web_search, fetch, research, deep_research, http_request |
-| `subagents` | scout, scouts, agent, hand_off, cluster_start, cluster_spawn, cluster_respawn, cluster_ask, workflow_run |
+| `subagents` | scout, scouts, agent, hand_off, session_message, cluster_start, cluster_spawn, cluster_respawn, cluster_ask, workflow_run |
 | `shell` | run, job_start, verify_fix, and every tool Penelope wrote (`tool_new`) |
 | `write` | write, edit, unzip, undo, git_commit, pr_create |
 | `computer` | computer, screen, cursor, clipboard |
