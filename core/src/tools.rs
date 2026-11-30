@@ -440,6 +440,14 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
     }
+    if ctx.cfg["run_policy"].as_str() == Some("ask") && !crate::scout::inside() && crate::route::current_role() != "scout" {
+        // Access level `every`: each command of the lead asks, also one of the safe list. A yes counts for this call only.
+        return match ask_person(command, cwd, "command", "") {
+            Some(true) => None,
+            Some(false) => Some("NOT run. The user declined this command.".to_string()),
+            None => Some("NOT run. Every command asks the user first (access level every, \"run_policy\": \"ask\"), and nobody can answer here.".to_string()),
+        };
+    }
     if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || is_safe(command) {
         return None;
     }
@@ -1860,6 +1868,20 @@ mod tests {
         assert!(started.elapsed().as_secs() < 10);
         assert_eq!(out.stopped.as_deref(), Some("the turn was stopped."));
         assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+    }
+
+    #[test]
+    fn under_the_access_level_every_a_safe_command_of_the_lead_asks_and_a_scout_still_reads() {
+        let dir = std::env::temp_dir().join(format!("penelope-run-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("ask");
+        allow_command(&ctx, "ls");          // an earlier yes does not lift the question either
+        let refused = permit_command(&ctx, "ls", "").expect("nobody can answer in a test: refused");
+        assert!(refused.starts_with("NOT run. Every command asks the user first"), "{}", refused);
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "git status", "").is_none(), "a scout reads without a question"));
+        assert!(crate::gates::other_dialog_for_test(&ctx, "run", &serde_json::json!({"command": "ls"})), "the run dialog asks, so the gate does not ask twice");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

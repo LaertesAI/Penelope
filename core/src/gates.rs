@@ -984,12 +984,21 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
     }
 }
 
+#[cfg(test)]
+pub fn other_dialog_for_test(ctx: &Ctx, name: &str, args: &Value) -> bool {
+    other_dialog(ctx, name, args)
+}
+
 /// True when another dialog already asks the person for this call, or refuses it.
 fn other_dialog(ctx: &Ctx, name: &str, args: &Value) -> bool {
     match name {
         "run" | "job_start" => {
             let command = arg(args, "command");
-            ctx.cfg["run_policy"].as_str().unwrap_or("safe") != "all" && !crate::tools::is_safe(&command) && !crate::tools::is_allowed(ctx, &command)
+            match ctx.cfg["run_policy"].as_str().unwrap_or("safe") {
+                "all" => false,
+                "ask" => true,          // access level every: the run dialog asks for each command
+                _ => !crate::tools::is_safe(&command) && !crate::tools::is_allowed(ctx, &command),
+            }
         }
         "write" | "edit" | "unzip" => ctx.cfg["edit_policy"].as_str().unwrap_or("ask") != "all",
         _ => false,

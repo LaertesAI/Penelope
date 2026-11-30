@@ -11,6 +11,7 @@
 // The default settings are one json! literal with more keys than the default macro recursion allows.
 #![recursion_limit = "256"]
 
+pub mod access;
 pub mod acp;
 pub mod advise;
 pub mod agents;
