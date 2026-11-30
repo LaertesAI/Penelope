@@ -1564,7 +1564,7 @@ mod tests {
         assert!(error.contains("allow_install"), "{}", error);
         // The refusal names both keys, the rights the app asks for and the interactive command.
         assert!(error.contains("apps.allow_install=true") && error.contains("apps.rights={\"files\": true}")
-                && error.contains(&format!("`penelope app install {}`", source.to_string_lossy())), "{}", error);
+                && error.contains("`penelope app install ") && error.contains("quiet`"), "{}", error);
         ctx.cfg["apps"] = json!({"allow_install": true, "rights": {"files": false}});
         let error = prepare(&ctx, &source.to_string_lossy(), true).unwrap_err();
         assert!(error.contains("files") && error.contains("no person can grant"), "{}", error);

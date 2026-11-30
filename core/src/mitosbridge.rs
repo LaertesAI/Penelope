@@ -3073,14 +3073,20 @@ if mode.endswith("stubborn"):
         // One byte at a time, never finishing the line: closed when the one deadline is over.
         let started = Instant::now();
         let mut drip = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        for _ in 0..12 {
-            if drip.write_all(b"x").is_err() {
-                break;
+        // A writer thread drips one byte every 250 ms for 3 s; the reader measures when the bridge closes. Write
+        // results are not used, because Windows accepts writes for a while after the peer closed.
+        let mut writer = drip.try_clone().unwrap();
+        let dripper = std::thread::spawn(move || {
+            for _ in 0..12 {
+                if writer.write_all(b"x").is_err() { break; }
+                std::thread::sleep(Duration::from_millis(250));
             }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        });
         assert!(closed_by_peer(&mut drip));
-        assert!(started.elapsed() < Duration::from_millis(3500), "a restarting timeout would keep it open: {:?}", started.elapsed());
+        let closed_after = started.elapsed();
+        let _ = dripper.join();
+        // The one deadline is 800 ms. A timeout that restarted with every byte would close only after the 3 s of drips.
+        assert!(closed_after < Duration::from_millis(2500), "a restarting timeout would keep it open: {:?}", closed_after);
         let mut good = socket_client(&endpoint);
         assert_eq!(good.call("echo", json!({"text": "ok"}))["content"][0]["text"], json!("echo:ok"));
         good.close();
