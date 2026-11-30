@@ -688,6 +688,105 @@ pub fn graph_text(ctx: &Ctx) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Resume after a crash
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A card or a cluster that was running when its process ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Orphan {
+    /// `card` or `cluster`.
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    /// The last stored step: the last thing the run did, or the parts of the cluster that finished.
+    pub step: String,
+}
+
+/// The cards whose runner is gone and the clusters that nobody has updated for `tasks.cluster_stale_secs` while their
+/// state says they work. A cluster that a card started is left to its card. A cluster that is a part of another
+/// cluster is left to its parent. A cluster has no process id; its last update is the only sign of life, so a
+/// cluster that runs longer than the limit without any part changing looks orphaned.
+pub fn orphans(ctx: &Ctx) -> Vec<Orphan> {
+    let (t, lim) = (now(), limits(ctx));
+    let cards = load_all(ctx);
+    let mut out: Vec<Orphan> = cards.iter().filter_map(|c| stale_cause(c, t, &lim).map(|why| Orphan {
+        kind: "card".to_string(), id: c.id.clone(), title: c.title.clone(), why, step: c.step.clone(),
+    })).collect();
+    let owned: HashSet<&str> = cards.iter().filter(|c| !c.cluster.is_empty()).map(|c| c.cluster.as_str()).collect();
+    for c in crate::clusters::list(ctx) {
+        if c.parent.is_some() || owned.contains(c.id.as_str()) { continue; }
+        if !matches!(c.state.as_str(), "queued" | "working" | "validating") { continue; }
+        let idle = t.saturating_sub(c.updated.max(c.started));
+        if idle <= lim.cluster_stale_secs { continue; }
+        let finished: Vec<String> = c.parts.iter().filter(|p| p.state == "done").map(|p| p.name.clone()).collect();
+        out.push(Orphan {
+            kind: "cluster".to_string(), id: c.id.clone(), title: cut(&one_line(&c.task), 80),
+            why: format!("state {} and no update for {} s (limit {} s)", c.state, idle, lim.cluster_stale_secs),
+            step: if finished.is_empty() { format!("{}/{} parts done", c.done, c.total) } else { format!("{}/{} parts done: {}", c.done, c.total, finished.join(", ")) },
+        });
+    }
+    out
+}
+
+pub fn orphans_json(ctx: &Ctx) -> Value {
+    json!({"orphans": orphans(ctx).iter().map(|o| json!({"kind": o.kind, "id": o.id, "title": o.title, "why": o.why, "step": o.step})).collect::<Vec<_>>()})
+}
+
+/// The text a respawned cluster gets: the parts that already finished, with the start of their results.
+fn finished_parts(c: &crate::clusters::Cluster) -> String {
+    let done: Vec<String> = c.parts.iter().filter(|p| p.state == "done")
+        .map(|p| format!("- {}: {}", p.name, cut(&one_line(&p.output), 300))).collect();
+    if done.is_empty() { "No part had finished.".to_string() } else { format!("These parts had finished before the process ended; do not redo them:\n{}", done.join("\n")) }
+}
+
+/// Writes the dump file that `clusters::respawn` needs (`.penelope/clusters/ID/dump.json`: cause, state, time).
+fn write_cluster_dump(ctx: &Ctx, id: &str, state: &str, cause: &str) {
+    let d = ctx.root.join("clusters").join(id);
+    let _ = fs::create_dir_all(&d);
+    let _ = fs::write(d.join("dump.json"), serde_json::to_string_pretty(&json!({"cause": cause, "state": state, "at": now()})).unwrap());
+}
+
+/// Continues what was running when the process ended: every orphaned card goes back to `ready` and runs again with its
+/// last stored step in the prompt; every orphaned cluster is started again from its dump with the list of finished
+/// parts (`clusters::respawn`, at most twice per cluster). `run` runs the cards. Returns one line per item.
+pub fn resume_with(ctx: &Ctx, run: Runner, restart_cluster: &dyn Fn(&Ctx, &str, &str) -> String) -> Result<Vec<String>, String> {
+    let list = orphans(ctx);
+    if list.is_empty() {
+        return Ok(vec!["nothing was running when the process ended.".to_string()]);
+    }
+    let mut lines = Vec::new();
+    let mut tick = Tick::default();
+    let card_ids: Vec<String> = list.iter().filter(|o| o.kind == "card").map(|o| o.id.clone()).collect();
+    if !card_ids.is_empty() {
+        // `claim` recovers every stale card; only the orphaned ones start now.
+        let started = claim(ctx, Some(&card_ids), true, &mut tick)?;
+        for id in &card_ids {
+            if !started.iter().any(|c| &c.id == id) {
+                lines.push(format!("card {} is {}; it was not started.", id, get(ctx, id).map(|c| c.state).unwrap_or_default()));
+            }
+        }
+        run_claimed(ctx, started, run, &mut tick);
+        for id in &card_ids {
+            if let Ok(c) = get(ctx, id) {
+                lines.push(format!("card {} resumed from \"{}\" -> {}", c.id, if c.step.is_empty() { "its start" } else { &c.step }, c.state));
+            }
+        }
+    }
+    for o in list.iter().filter(|o| o.kind == "cluster") {
+        let Some(c) = crate::clusters::list(ctx).into_iter().find(|c| c.id == o.id) else { continue };
+        write_cluster_dump(ctx, &c.id, &c.state, &format!("the process ended: {}", o.why));
+        let said = restart_cluster(ctx, &c.id, &finished_parts(&c));
+        lines.push(format!("cluster {} ({}) -> {}", c.id, o.step, said.lines().next().unwrap_or("").trim()));
+    }
+    Ok(lines)
+}
+
+pub fn resume(ctx: &Ctx) -> Result<Vec<String>, String> {
+    resume_with(ctx, &run_card, &|ctx, id, extra| crate::clusters::respawn(ctx, id, extra))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Tools for the model
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -748,6 +847,7 @@ fn help() -> String {
      penelope task retry ID            a blocked or failed card gets a fresh start\n\
      penelope task done ID [RESULT]\n\
      penelope task graph [--json]\n\
+     penelope task resume [--list]     continue what ran when the process ended\n\
      penelope task timer [--every 1m] [--yes]   a timer of the system that runs tick\n".to_string()
 }
 
@@ -788,6 +888,14 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "retry" => Ok(format!("card {} is ready again\n", retry(ctx, &id_arg()?)?.id)),
         "done" => Ok(format!("card {} done\n", mark_done(ctx, &id_arg()?, &args[2.min(args.len())..].join(" "))?.id)),
         "graph" => Ok(if args.iter().any(|a| a == "--json") { format!("{}\n", graph_json(ctx)) } else { graph_text(ctx) }),
+        "resume" => {
+            if args.iter().any(|a| a == "--list") {
+                let list = orphans(ctx);
+                if list.is_empty() { return Ok("nothing was running when the process ended.\n".to_string()); }
+                return Ok(list.iter().map(|o| format!("{} {} · {} · {}{}\n", o.kind, o.id, o.title, o.why, if o.step.is_empty() { String::new() } else { format!(" · last step: {}", o.step) })).collect());
+            }
+            Ok(resume(ctx)?.iter().map(|l| format!("{}\n", l)).collect())
+        }
         "timer" => {
             let every = args.iter().position(|a| a == "--every").and_then(|i| args.get(i + 1)).map(String::as_str).unwrap_or("1m");
             crate::factories::new_task_timer(ctx, every, args.iter().any(|a| a == "--yes"))
@@ -916,6 +1024,8 @@ mod tests {
         card.heartbeat = now();
         card.runner_pid = 4_000_000_000;
         save(&c, &card).unwrap();
+        assert_eq!(orphans(&c).len(), 1);
+        assert!(orphans(&c)[0].why.contains("is gone"));
         let t = tick_with(&c, &ok_runner).unwrap();
         assert_eq!(t.recovered, vec!["t1"]);
         assert!(get(&c, "t1").unwrap().body.contains("runner process 4000000000 is gone"));
@@ -1070,6 +1180,56 @@ mod tests {
         assert!(say(&["done", "t1", "all", "good"]).unwrap().contains("done"));
         assert!(say(&["nonsense"]).unwrap_err().contains("unknown task command"));
         assert!(say(&["show"]).unwrap_err().contains("usage"));
+    }
+
+    #[test]
+    fn resume_runs_the_orphaned_card_again_and_restarts_the_orphaned_cluster_with_its_finished_parts() {
+        let c = ctx("resume");
+        assert_eq!(resume_with(&c, &ok_runner, &|_, _, _| String::new()).unwrap(), vec!["nothing was running when the process ended."]);
+        add(&c, "Card job", "body", &[], "").unwrap();
+        let mut card = get(&c, "t1").unwrap();
+        card.state = "running".to_string();
+        card.attempts = 1;
+        card.heartbeat = now() - 500;
+        card.step = "tool edit src/x.rs".to_string();
+        save(&c, &card).unwrap();
+        // an orphaned cluster: working, nobody updated it for an hour, one part finished
+        let d = c.root.join("clusters");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("c1.json"), json!({"id": "c1", "name": "api", "profile": "solo", "task": "build the api", "state": "working", "done": 1, "total": 2,
+            "started": now() - 4000, "updated": now() - 3600,
+            "parts": [{"name": "coder", "state": "done", "output": "wrote the routes"}, {"name": "tests", "state": "working", "output": ""}]}).to_string()).unwrap();
+        // a cluster that is fresh, one that ended and one that a card owns are not orphans
+        fs::write(d.join("c2.json"), json!({"id": "c2", "name": "x", "profile": "solo", "task": "t", "state": "working", "started": now(), "updated": now()}).to_string()).unwrap();
+        fs::write(d.join("c3.json"), json!({"id": "c3", "name": "x", "profile": "solo", "task": "t", "state": "done", "started": 1, "updated": 1}).to_string()).unwrap();
+        let listed = orphans(&c);
+        assert_eq!(listed.iter().map(|o| format!("{} {}", o.kind, o.id)).collect::<Vec<_>>(), vec!["card t1", "cluster c1"]);
+        assert!(listed[1].step.contains("1/2 parts done: coder"), "{}", listed[1].step);
+        assert!(cli(&c, &["resume".into(), "--list".into()]).unwrap().contains("cluster c1"));
+        let asked = std::sync::Mutex::new(Vec::new());
+        let restart = |ctx: &Ctx, id: &str, extra: &str| -> String {
+            asked.lock().unwrap().push((id.to_string(), extra.to_string(), ctx.root.join("clusters/c1/dump.json").is_file()));
+            "cluster c1 respawned (1 of 2) as c4".to_string()
+        };
+        let lines = resume_with(&c, &ok_runner, &restart).unwrap();
+        assert!(lines[0].contains("card t1 resumed from \"tool edit src/x.rs\" -> done"), "{:?}", lines);
+        assert!(lines[1].contains("cluster c1") && lines[1].contains("respawned"), "{:?}", lines);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].1.contains("coder: wrote the routes") && asked[0].2, "{:?}", asked[0]);
+        assert_eq!(get(&c, "t1").unwrap().attempts, 2);
+    }
+
+    #[test]
+    fn a_cluster_that_a_card_started_is_left_to_its_card() {
+        let c = ctx("owned");
+        add(&c, "Run it", "", &[], "").unwrap();
+        let mut card = get(&c, "t1").unwrap();
+        card.cluster = "c1".to_string();
+        save(&c, &card).unwrap();
+        fs::create_dir_all(c.root.join("clusters")).unwrap();
+        fs::write(c.root.join("clusters/c1.json"), json!({"id": "c1", "name": "n", "profile": "solo", "task": "t", "state": "working", "started": 1, "updated": 1}).to_string()).unwrap();
+        assert!(orphans(&c).is_empty());
     }
 
     #[test]
