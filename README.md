@@ -194,7 +194,7 @@ The two screens are separate. `/providers` connects a provider: arrows choose, `
 | Background jobs | `job_start`, `job_read` and `job_stop` run servers, watchers and long builds next to the conversation. At most 8 run at once. A command outside the safe list asks first. | 0.10 | 1 turn with 3 tool calls |
 | Provider table | 23 entries at 0.10, 35 today. `penelope providers` and `penelope provider use`. | 0.10 | test only |
 | Messages API | The kind `anthropic` talks to the Messages API with tool use. | 0.10 | test only |
-| Eurykleia | `eurykleia.rs` checks every tool call against its schema before it runs, without a model. The third failed call of one tool in a turn closes that tool. Config `eurykleia`, default `on`. | after 0.12 | 309 calls of one SWE-bench run: 0 reports, while 20 of 28 patches failed ([`CHECKER.md`](docs/CHECKER.md)) |
+| Eurykleia | `eurykleia.rs` checks every tool call against its schema before it runs, without a model. The third failed call of one tool in a turn closes that tool. Config `eurykleia`, default `on`. | after 0.12 | 309 calls of one SWE-bench run: 0 reports, while 20 of 28 tasks failed ([`CHECKER.md`](docs/CHECKER.md)) |
 | Executable checker | The checker runs the task's check command before the final answer, because the shape check does not see a wrong patch. | after 0.12 | SWE-bench runs ([`CHECKER.md`](docs/CHECKER.md)) |
 | Mitos | An MCP extension: a short tool index instead of the full tool list, full spec on demand. Every Mitos server stays a valid MCP server. `penelope mitos bridge` puts it in front of any MCP server. | after 0.12 | 1 live run, input tokens -51.9 % (see [Measured](#measured)) |
 | Factories, apps, mods | A factory runs a cluster profile on a cron schedule with an approval per run; an app is a small HTML page with data from `.penelope/`; a mod changes the interface and runs no code. | after 0.12 | checked by hand in a sandbox folder, 2026-11-30 |
@@ -530,7 +530,7 @@ The index arm solved 47 of 50 and the default arm 50: 3 lost, 0 won, p = 0.25. T
 
 Measurement 4 (40 tasks, 2026-11-30): a Haiku orchestrator solved 40 of 40 with 0 clusters started, for 1.48 EUR; Sonnet with subagents solved 38 of 40 with 0 subagents started, for 1.16 EUR; Sonnet alone solved 39 of 40 for 1.17 EUR. The set is saturated.
 
-Handover test (2026-11-29, Haiku, 10 tasks, 2 repeats, 40 runs): neighbour notes lost 0 of 140 facts, the whiteboard 1 of 140. The whiteboard cost 1,636 more input tokens per part, and the rule "at least 30 % fewer lost facts" was not met, so the board is off by default.
+Handover test (2026-11-29, Haiku, 10 tasks, 2 repeats, 40 runs): neighbour notes lost 0 of 140 facts, the whiteboard 1 of 140 (regex count; semantic count 0 of 140 in both arms). The whiteboard cost 1,636 more input tokens per part, and the rule "at least 30 % fewer lost facts" was not met, so the board is off by default.
 
 ## Agents with `$`
 
