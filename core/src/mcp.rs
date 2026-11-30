@@ -69,6 +69,9 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     let result = call_raw_inner(ctx, name, a);
+    // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
+    // call read taints the session in this one place, so no path can skip it.
+    crate::gates::observe(ctx, name, a);
     if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
         if !path.trim().is_empty() {
             let line = json!({"name": name, "args": a, "ok": result.is_ok(),
