@@ -558,6 +558,24 @@ impl Chat {
     /// turn runs on the weak or the main model (see `autoroute.rs`); a trigger during a weak turn adds one follow-up
     /// turn on the main model.
     pub fn turn_with(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        // The stored state of the session: running now, then done, stopped or failed (`sessions::set_state`). A first
+        // turn gets its session id during the turn, so only its end is stored.
+        if let Some(id) = &self.session {
+            crate::sessions::set_state(ctx, id, "running");
+        }
+        let out = self.turn_with_inner(ctx, user, memory, on);
+        if let Some(id) = &self.session {
+            let state = match &out {
+                Ok(_) => "done",
+                Err(e) if e == "stopped" || self.cancel.load(Ordering::SeqCst) => "stopped",
+                Err(_) => "failed",
+            };
+            crate::sessions::set_state(ctx, id, state);
+        }
+        out
+    }
+
+    fn turn_with_inner(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         // The third identical request of a person gets one line that offers a factory (`repeats.rs`). A turn of a
         // scout, a cluster part or a subagent is no request of the person.
         self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
@@ -1310,6 +1328,27 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         let last = spawns(&dir).pop().unwrap();
         assert!(last.contains("-p [Messages from other sessions") && last.contains("- from api-other: second note") && last.contains("[The person's request]\nThird request"), "{}", last);
         assert!(!last.contains("--append-system-prompt [Messages") && !last.split("--append-system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_stores_its_state_after_each_turn() {
+        let body = format!("{}{}", HEAD, r#"while IFS= read -r line; do
+case "$line" in
+  *FAIL*) printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"x"}],"usage":{}}}' '{"type":"result","is_error":true,"result":"the model broke","session_id":"S1","usage":{},"num_turns":1}';;
+  *) printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{}}}' '{"type":"result","is_error":false,"result":"ok","session_id":"S1","usage":{"input_tokens":3,"output_tokens":1},"num_turns":1}';;
+esac
+done
+"#);
+        let (ctx, dir) = fake_claude_with("state", Some(&body));
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "First request please answer", "", &mut |_| {}).unwrap();
+        let state = |ctx: &Ctx| crate::sessions::list_json(ctx, true)["sessions"][0]["state"].as_str().unwrap_or("").to_string();
+        assert_eq!(state(&ctx), "done", "a first turn stores its end");
+        assert!(chat.turn_with(&ctx, "Second request FAIL", "", &mut |_| {}).is_err());
+        assert_eq!(state(&ctx), "failed");
+        assert!(crate::sessions::list(&ctx).contains("failed"), "{}", crate::sessions::list(&ctx));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
