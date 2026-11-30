@@ -28,6 +28,8 @@ pub struct Reply {
     pub tokens_out: u64,
     /// `stop_reason` or `finish_reason` of the provider.
     pub stop: String,
+    /// True when the provider sent no token count and the numbers are estimates (four characters a token).
+    pub estimated: bool,
 }
 
 /// What a tool loop used.
@@ -38,6 +40,8 @@ pub struct Usage {
     pub steps: u64,
     /// The largest input of one request in the loop: the context at its fullest.
     pub max_in: u64,
+    /// True when some token count of the loop is an estimate, because a stream carried no usage or broke off.
+    pub estimated: bool,
 }
 
 pub fn is_api(kind: &str) -> bool {
@@ -198,11 +202,16 @@ fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, k
     let owned: Vec<(String, String)> = headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
     match crate::llmstream::run(url, &owned, &body, key, seconds, cancel, anthropic, on_piece)? {
         crate::llmstream::Outcome::Answer(v) => Ok(v),
-        crate::llmstream::Outcome::Refused => {
-            if let Ok(mut list) = NO_STREAM.lock() {
-                list.push(name);
+        crate::llmstream::Outcome::Refused(said) => {
+            // A client error can mean the endpoint cannot stream or that the request is wrong. The plain request
+            // tells: when it works, streaming is what the endpoint refuses; when it fails too, its error is the real
+            // one. The endpoint is marked only for a refusal that names the stream or a plain request that works.
+            let named = said.to_lowercase().contains("stream");
+            let mark = |name: String| if let Ok(mut list) = NO_STREAM.lock() { list.push(name) };
+            match post(url, headers, &plain, key, seconds, cancel) {
+                Ok(v) => { mark(name); Ok(v) }
+                Err(e) => { if named { mark(name); } Err(e) }
             }
-            post(url, headers, &plain, key, seconds, cancel)
         }
     }
 }
@@ -297,6 +306,8 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string();
         let mut calls: Vec<ToolCall> = blocks.iter().filter(|b| b["type"] == "tool_use").map(|b| ToolCall {
             id: b["id"].as_str().unwrap_or("").to_string(), name: b["name"].as_str().unwrap_or("").to_string(), args: b["input"].clone() }).collect();
+        // A streamed input that did not parse is Null for the loop (which tells the model), but the history must keep an object.
+        let blocks: Vec<Value> = blocks.into_iter().map(|mut b| { if b["type"] == "tool_use" && b["input"].is_null() { b["input"] = json!({}); } b }).collect();
         let mut text = text;
         if calls.is_empty() && model["tool_format"].as_str() == Some("text") && (text.contains("<tool_call>") || text.contains(DSML)) {
             let (found, rest) = text_tool_calls(&text);
@@ -307,7 +318,7 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         let tokens_in = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
         return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
-                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }) });
+                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
     let mut messages = Vec::new();
@@ -368,7 +379,7 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     }
     Ok(Reply { text, calls, message,
                tokens_in: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-               stop: choice["finish_reason"].as_str().unwrap_or("").to_string() })
+               stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
 }
 
 /// Tool calls written as text in the Qwen and Hermes format: one JSON object with `name` and `arguments` between
@@ -564,6 +575,13 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
                        exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
                        mut on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { kind_of(model).to_string() };
+    // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
+    let has_pieces = on_piece.is_some();
+    let spent = std::cell::Cell::new((0u64, 0u64, false));
+    let mut wrapped = |piece: Piece| match piece {
+        Piece::Usage { tokens_in, tokens_out, estimated } => spent.set((tokens_in, tokens_out, estimated)),
+        other => if let Some(f) = on_piece.as_mut() { f(other) },
+    };
     for round in 0..rounds {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("stopped".to_string());
@@ -571,7 +589,18 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         if let Some(stop) = tick(usage) {
             return Err(stop);
         }
-        let reply = chat_stream(model, system, history, tools, cancel, on_piece.as_mut().map(|f| &mut **f as &mut dyn FnMut(Piece)))?;
+        spent.set((0, 0, false));
+        let reply = match chat_stream(model, system, history, tools, cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
+            Ok(reply) => reply,
+            Err(e) => {
+                let (tokens_in, tokens_out, estimated) = spent.get();
+                usage.tokens_in += tokens_in;
+                usage.tokens_out += tokens_out;
+                usage.estimated |= estimated;
+                return Err(e);
+            }
+        };
+        usage.estimated |= reply.estimated;
         usage.tokens_in += reply.tokens_in;
         usage.max_in = usage.max_in.max(reply.tokens_in);
         usage.tokens_out += reply.tokens_out;
@@ -593,12 +622,18 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         history.push(reply.message);
         if stop == "pause_turn" {          // the provider paused a long turn: the same history goes back and the turn goes on
+            if !reply.text.is_empty() {
+                on_text(&reply.text);          // the pieces on the screen are a block of their own
+            }
             continue;
         }
         if reply.calls.is_empty() {
             // A code edit without a check gets one reminder, but only while a round is left for the answer to it.
             if round + 1 < rounds {
                 if let Some(reminder) = crate::checker::before_final() {
+                    if !reply.text.is_empty() {
+                        on_text(&reply.text);          // this text is no answer; the one after the reminder is
+                    }
                     history.push(user_message(&reminder));
                     continue;
                 }
@@ -630,13 +665,14 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         history.extend(result_messages(&kind, &results));
         if let Some(stop) = stop_text {
-            let final_reply = match chat_stream(model, system, history, &[], cancel, on_piece.as_mut().map(|f| &mut **f as &mut dyn FnMut(Piece))) {
+            let final_reply = match chat_stream(model, system, history, &[], cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
                 Ok(reply) => reply,
                 Err(e) if e == "stopped" => return Err(e),
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
             usage.tokens_in += final_reply.tokens_in;
             usage.tokens_out += final_reply.tokens_out;
+            usage.estimated |= final_reply.estimated;
             history.push(final_reply.message);
             if !final_reply.text.trim().is_empty() {
                 return Ok(final_reply.text);

@@ -54,6 +54,7 @@ pub mod inbox;
 pub mod jobs;
 pub mod llm;
 pub mod llmstream;
+pub mod streammask;
 pub mod loom;
 pub mod lsp;
 pub mod mcp;

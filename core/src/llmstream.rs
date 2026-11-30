@@ -2,13 +2,14 @@
 //! builds the same JSON a plain answer has, so `llm::chat_stream` parses one shape. The caller's thread gets the pieces
 //! of text and thinking while they arrive and watches the cancel flag every 50 ms, so a stop ends the wait at once.
 //!
-//! Failure rules: a refused request (status 400, 405, 415, 422, 501) is reported as `Outcome::Refused` and the caller
-//! sends the plain request. 429 and 5xx before the first event are tried again twice, as in the plain path. An error
-//! event, a cut connection or silence after the first event ends the call with an error, because the pieces are on
-//! the screen already and a second request would write them twice.
+//! Failure rules: a refused request (status 400, 405, 415, 422, 501) is reported as `Outcome::Refused` with the body of
+//! the answer, and the caller decides whether the endpoint cannot stream or the request is wrong. 429 and 5xx before
+//! the first event are tried again twice, as in the plain path. An error event, a cut connection or silence after the
+//! first event ends the call with an error, because the pieces are on the screen already and a second request would
+//! write them twice. A stream that breaks off reports the tokens it counted so far as `Piece::Usage`.
 
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -17,22 +18,57 @@ use std::time::{Duration, Instant};
 pub enum Piece<'a> {
     Text(&'a str),
     Thinking(&'a str),
+    /// The tokens of a stream that ended with an error, so the cost and the budget count what was spent.
+    Usage { tokens_in: u64, tokens_out: u64, estimated: bool },
 }
 
 pub enum Outcome {
     /// The answer in the shape of a plain answer of the format.
     Answer(Value),
-    /// The endpoint does not take a streamed request.
-    Refused,
+    /// The endpoint answered the streamed request with a client error. The body is what it said.
+    Refused(String),
 }
 
 enum Msg {
     Piece(bool, String),
+    Usage(u64, u64, bool),
     End(Result<Outcome, String>),
 }
 
 /// The whole stream may last this many times the idle limit of the setting `timeout`.
 const DEADLINE_FACTOR: u64 = 6;
+/// One line of a stream may be this long.
+const LINE_MAX: usize = 1 << 20;
+/// A body that is no stream may be this long.
+const BODY_MAX: usize = 32 << 20;
+
+/// The abort flag and the deadline of one request, checked between reads.
+struct Guard<'a> {
+    started: Instant,
+    seconds: u64,
+    abort: &'a AtomicBool,
+}
+
+impl Guard<'_> {
+    fn check(&self, url: &str) -> Result<(), String> {
+        if self.abort.load(Ordering::SeqCst) {
+            return Err("stopped".to_string());
+        }
+        let limit = self.seconds.max(1) * DEADLINE_FACTOR;
+        if self.started.elapsed() > Duration::from_secs(limit) {
+            return Err(format!("the answer of {} ran longer than {} seconds and was cut", url, limit));
+        }
+        Ok(())
+    }
+}
+
+/// An id for a tool call the provider sent without one. It repeats neither within a process nor across processes, so
+/// two rounds of one history never hold the same id (the Messages API refuses a history with equal tool_use ids).
+pub fn fresh_call_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("call_{:x}_{}", nanos, NEXT.fetch_add(1, Ordering::SeqCst))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>, anthropic: bool,
@@ -42,9 +78,10 @@ pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, sec
     }
     let (tx, rx) = mpsc::channel();
     let abort = Arc::new(AtomicBool::new(false));
+    let prompt = body.to_string().chars().count() as u64 / 4;
     let (url_w, headers_w, body_w, key_w, abort_w) = (url.to_string(), headers.to_vec(), body.clone(), key.to_string(), abort.clone());
     std::thread::spawn(move || {
-        let end = worker(&url_w, &headers_w, &body_w, &key_w, seconds, &abort_w, anthropic, &tx);
+        let end = worker(&url_w, &headers_w, &body_w, &key_w, seconds, &abort_w, anthropic, prompt, &tx);
         let _ = tx.send(Msg::End(end));
     });
     loop {
@@ -55,6 +92,7 @@ pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, sec
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Msg::Piece(false, s)) => on_piece(Piece::Text(&s)),
             Ok(Msg::Piece(true, s)) => on_piece(Piece::Thinking(&s)),
+            Ok(Msg::Usage(tokens_in, tokens_out, estimated)) => on_piece(Piece::Usage { tokens_in, tokens_out, estimated }),
             Ok(Msg::End(result)) => return result,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(format!("no answer from {}", url)),
@@ -63,13 +101,12 @@ pub fn run(url: &str, headers: &[(String, String)], body: &Value, key: &str, sec
 }
 
 #[allow(clippy::too_many_arguments)]
-fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, abort: &AtomicBool, anthropic: bool,
+fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seconds: u64, abort: &AtomicBool, anthropic: bool, prompt: u64,
           tx: &mpsc::Sender<Msg>) -> Result<Outcome, String> {
+    let guard = Guard { started: Instant::now(), seconds, abort };
     let mut wait = 2;
     for attempt in 0..3 {
-        if abort.load(Ordering::SeqCst) {
-            return Err("stopped".to_string());
-        }
+        guard.check(url)?;
         let mut req = crate::net::agent_stream(seconds).post(url).set("accept", "text/event-stream");
         for (name, value) in headers {
             req = req.set(name, value);
@@ -91,17 +128,17 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
             } else {
                 // A server that ignores `stream` sends one JSON body. A server that streams without the header sends
                 // events; the text tells them apart.
-                let text = resp.into_string().map_err(|e| format!("the answer of {} could not be read: {}", url, e))?;
+                let text = read_body(resp.into_reader(), &guard, url)?;
                 let text = crate::llm::scrub(&text, key);
                 if !text.trim_start().starts_with("data:") && !text.trim_start().starts_with("event:") {
                     return serde_json::from_str(&text).map(Outcome::Answer).map_err(|_| format!("{} answered with text that is no JSON", url));
                 }
                 Box::new(std::io::Cursor::new(text.into_bytes()))
             };
-            return read_events(&mut *reader, url, key, seconds, abort, anthropic, tx).map(Outcome::Answer);
+            return read_events(&mut *reader, url, key, &guard, anthropic, prompt, tx).map(Outcome::Answer);
         }
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
-        let text = crate::llm::scrub(&resp.into_string().unwrap_or_default(), key);
+        let text = crate::llm::scrub(&read_body(resp.into_reader(), &guard, url).unwrap_or_default(), key);
         if (status == 429 || status >= 500) && attempt < 2 {
             if !crate::llm::sleep_cancel(retry_after.unwrap_or(wait).min(20), Some(abort)) {
                 return Err("stopped".to_string());
@@ -110,45 +147,97 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
             continue;
         }
         if matches!(status, 400 | 405 | 415 | 422 | 501) {
-            return Ok(Outcome::Refused);
+            return Ok(Outcome::Refused(text));
         }
         return Err(crate::llm::status_error(url, status, &text));
     }
     Err(format!("{} gave no answer in 3 tries", url))
 }
 
-/// Reads events until the stream ends and returns the assembled answer.
-fn read_events(reader: &mut dyn BufRead, url: &str, key: &str, seconds: u64, abort: &AtomicBool, anthropic: bool, tx: &mpsc::Sender<Msg>) -> Result<Value, String> {
-    let started = Instant::now();
+/// A whole body as text, read in pieces so the abort flag and the deadline count, up to `BODY_MAX` bytes.
+fn read_body(mut reader: impl Read, guard: &Guard, url: &str) -> Result<String, String> {
+    let (mut all, mut buf) = (Vec::new(), [0u8; 16 * 1024]);
+    loop {
+        guard.check(url)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+                return Err(format!("the answer of {} went silent for {} seconds", url, guard.seconds)),
+            Err(e) => return Err(format!("the answer of {} could not be read: {}", url, e)),
+        };
+        if n == 0 {
+            return Ok(String::from_utf8_lossy(&all).to_string());
+        }
+        all.extend_from_slice(&buf[..n]);
+        if all.len() > BODY_MAX {
+            return Err(format!("the answer of {} is longer than {} MiB and was cut", url, BODY_MAX >> 20));
+        }
+    }
+}
+
+/// One line without its break, at most `LINE_MAX` bytes. Bytes that are no UTF-8 become U+FFFD. Returns false at the end.
+fn read_line(reader: &mut dyn BufRead, line: &mut String) -> std::io::Result<bool> {
+    let mut bytes = Vec::new();
+    let mut any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        any = true;
+        let (used, done) = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        bytes.extend_from_slice(&buf[..used]);
+        reader.consume(used);
+        if bytes.len() > LINE_MAX {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+        }
+        if done {
+            break;
+        }
+    }
+    *line = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string();
+    Ok(any)
+}
+
+/// Reads events until the stream ends and returns the assembled answer. An error sends the tokens counted so far first.
+fn read_events(reader: &mut dyn BufRead, url: &str, key: &str, guard: &Guard, anthropic: bool, prompt: u64, tx: &mpsc::Sender<Msg>) -> Result<Value, String> {
+    let mut open = OpenAi::default();
+    let mut claude = Claude::default();
+    let result = read_inner(reader, url, key, guard, anthropic, tx, &mut open, &mut claude);
+    let counted = if anthropic { claude.started.then(|| claude.tokens(prompt)) } else { open.any.then(|| open.tokens(prompt)) };
+    let answer = result.and_then(|()| if anthropic { claude.finish(prompt) } else { open.finish(prompt) });
+    if let (Err(_), Some((tokens_in, tokens_out, estimated))) = (&answer, counted) {
+        let _ = tx.send(Msg::Usage(tokens_in, tokens_out, estimated));
+    }
+    answer
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_inner(reader: &mut dyn BufRead, url: &str, key: &str, guard: &Guard, anthropic: bool, tx: &mpsc::Sender<Msg>, open: &mut OpenAi, claude: &mut Claude) -> Result<(), String> {
     let mut emit = |thinking: bool, s: &str| -> Result<(), String> {
         if s.is_empty() {
             return Ok(());
         }
         tx.send(Msg::Piece(thinking, s.to_string())).map_err(|_| "stopped".to_string())
     };
-    let mut open = OpenAi::default();
-    let mut claude = Claude::default();
     let mut data = String::new();
     let mut line = String::new();
     let mut ended = false;
     loop {
-        if abort.load(Ordering::SeqCst) {
-            return Err("stopped".to_string());
-        }
-        if started.elapsed() > Duration::from_secs(seconds.max(1) * DEADLINE_FACTOR) {
-            return Err(format!("the stream of {} ran longer than {} seconds and was cut", url, seconds.max(1) * DEADLINE_FACTOR));
-        }
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(n) => n,
+        guard.check(url)?;
+        let more = match read_line(reader, &mut line) {
+            Ok(more) => more,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
-                return Err(format!("the stream of {} went silent for {} seconds", url, seconds)),
+                return Err(format!("the stream of {} went silent for {} seconds", url, guard.seconds)),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && e.to_string() == "line too long" =>
+                return Err(format!("the stream of {} sent a line longer than {} MiB and was cut", url, LINE_MAX >> 20)),
             Err(e) => return Err(format!("the stream of {} broke off: {}", url, crate::llm::scrub(&e.to_string(), key))),
         };
-        let eof = n == 0;
-        let text = line.trim_end_matches(['\r', '\n']);
-        if !eof && !text.is_empty() {
-            if let Some(rest) = text.strip_prefix("data:") {
+        if more && !line.is_empty() {
+            if let Some(rest) = line.strip_prefix("data:") {
                 if !data.is_empty() {
                     data.push('\n');
                 }
@@ -167,11 +256,10 @@ fn read_events(reader: &mut dyn BufRead, url: &str, key: &str, seconds: u64, abo
             }
             // Text that is no JSON (a proxy's note) is skipped.
         }
-        if ended || eof || (anthropic && claude.stopped) {
-            break;
+        if ended || !more || (anthropic && claude.stopped) {
+            return Ok(());
         }
     }
-    if anthropic { claude.finish() } else { open.finish() }
 }
 
 /// An error object in a stream event.
@@ -190,7 +278,7 @@ fn error_in(v: &Value) -> Option<String> {
 struct OpenAi {
     text: String,
     thinking: String,
-    /// id, name and the arguments text of every call, in the order of their index.
+    /// id, name and the arguments text of every call, in the order they started, with the index the provider gave them.
     calls: Vec<(String, String, String)>,
     indexes: Vec<i64>,
     finish: String,
@@ -229,9 +317,11 @@ impl OpenAi {
             let index = c["index"].as_i64().unwrap_or_else(|| {
                 if !id.is_empty() && self.calls.last().map(|l| l.0 != id).unwrap_or(true) { self.indexes.len() as i64 } else { self.indexes.last().copied().unwrap_or(0) }
             });
-            let at = match self.indexes.iter().position(|i| *i == index) {
-                Some(at) => at,
-                None => {
+            // The last call with this index takes the chunk, unless the chunk starts another call: some providers give
+            // every parallel call the index 0 and tell them apart by their ids.
+            let at = match self.indexes.iter().rposition(|i| *i == index) {
+                Some(at) if id.is_empty() || self.calls[at].0.is_empty() || self.calls[at].0 == id => at,
+                _ => {
                     self.indexes.push(index);
                     self.calls.push((String::new(), String::new(), String::new()));
                     self.calls.len() - 1
@@ -255,24 +345,35 @@ impl OpenAi {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, String> {
+    /// Tokens in and out, and whether they are estimates (the provider sent no usage).
+    fn tokens(&self, prompt: u64) -> (u64, u64, bool) {
+        if self.usage.is_object() {
+            return (self.usage["prompt_tokens"].as_u64().unwrap_or(0), self.usage["completion_tokens"].as_u64().unwrap_or(0), false);
+        }
+        let chars = self.text.chars().count() + self.thinking.chars().count() + self.calls.iter().map(|c| c.1.chars().count() + c.2.chars().count()).sum::<usize>();
+        (prompt, chars as u64 / 4, true)
+    }
+
+    fn finish(self, prompt: u64) -> Result<Value, String> {
         if !self.any {
             return Err("the stream ended without an answer".to_string());
         }
         if self.finish.is_empty() {
             return Err("the stream ended before the answer was complete (no finish reason). Nothing was kept of it.".to_string());
         }
+        let (tokens_in, tokens_out, estimated) = self.tokens(prompt);
         let mut message = json!({"role": "assistant", "content": if self.text.is_empty() { Value::Null } else { json!(self.text) }});
         if !self.thinking.is_empty() {
             message["reasoning_content"] = json!(self.thinking);          // DeepSeek wants it back in the next request
         }
         if !self.calls.is_empty() {
-            message["tool_calls"] = self.calls.iter().enumerate().map(|(i, (id, name, args))| json!({
-                "id": if id.is_empty() { format!("call_{}", i) } else { id.clone() }, "type": "function", "function": {"name": name, "arguments": args}})).collect();
+            message["tool_calls"] = self.calls.iter().map(|(id, name, args)| json!({
+                "id": if id.is_empty() { fresh_call_id() } else { id.clone() }, "type": "function", "function": {"name": name, "arguments": args}})).collect();
         }
-        let mut out = json!({"choices": [{"message": message, "finish_reason": self.finish}]});
-        if self.usage.is_object() {
-            out["usage"] = self.usage;
+        let mut out = json!({"choices": [{"message": message, "finish_reason": self.finish}],
+                             "usage": {"prompt_tokens": tokens_in, "completion_tokens": tokens_out}});
+        if estimated {
+            out["usage"]["estimated"] = json!(true);
         }
         Ok(out)
     }
@@ -287,6 +388,8 @@ struct Claude {
     details: Value,
     started: bool,
     stopped: bool,
+    /// True once `message_delta` gave the count of output tokens (`message_start` holds only a first guess).
+    counted: bool,
 }
 
 impl Claude {
@@ -350,6 +453,7 @@ impl Claude {
                     for (k, val) in u.iter().filter(|(_, val)| !val.is_null()) {
                         self.usage.insert(k.clone(), val.clone());
                     }
+                    self.counted = self.counted || u.contains_key("output_tokens");
                 }
             }
             "message_stop" => self.stopped = true,
@@ -358,20 +462,42 @@ impl Claude {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, String> {
+    /// Tokens in and out, and whether one of them is an estimate.
+    fn tokens(&self, prompt: u64) -> (u64, u64, bool) {
+        let seen = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| self.usage.get(*k).and_then(Value::as_u64).unwrap_or(0)).sum::<u64>();
+        let chars: usize = self.blocks.iter().map(|(_, b, partial)| {
+            b["text"].as_str().map(|t| t.chars().count()).unwrap_or(0) + b["thinking"].as_str().map(|t| t.chars().count()).unwrap_or(0) + partial.chars().count()
+        }).sum();
+        let (tokens_in, in_estimated) = if seen > 0 { (seen, false) } else { (prompt, true) };
+        let (tokens_out, out_estimated) = if self.counted { (self.usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0), false) } else { (chars as u64 / 4, true) };
+        (tokens_in, tokens_out, in_estimated || out_estimated)
+    }
+
+    fn finish(self, prompt: u64) -> Result<Value, String> {
         if !self.started && self.blocks.is_empty() {
             return Err("the stream ended without an answer".to_string());
         }
         if !self.stopped && self.stop.is_empty() {
             return Err("the stream ended before the answer was complete (no message_stop). Nothing was kept of it.".to_string());
         }
+        let (tokens_in, tokens_out, estimated) = self.tokens(prompt);
+        let mut usage = self.usage.clone();
+        if estimated {
+            if ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().all(|k| usage.get(*k).and_then(Value::as_u64).unwrap_or(0) == 0) {
+                usage.insert("input_tokens".to_string(), json!(tokens_in));
+            }
+            usage.insert("output_tokens".to_string(), json!(tokens_out));
+            usage.insert("estimated".to_string(), json!(true));
+        }
         let blocks: Vec<Value> = self.blocks.into_iter().map(|(_, mut block, partial)| {
             if block["type"] == "tool_use" {
-                block["input"] = if partial.trim().is_empty() { json!({}) } else { serde_json::from_str(&partial).unwrap_or_else(|_| json!({})) };
+                // No input at all is an empty object. Text that does not parse becomes Null, which the tool loop
+                // reports to the model as "no valid JSON" instead of running the tool with empty arguments.
+                block["input"] = if partial.trim().is_empty() { json!({}) } else { serde_json::from_str(&partial).unwrap_or(Value::Null) };
             }
             block
         }).collect();
-        let mut out = json!({"content": blocks, "usage": Value::Object(self.usage)});
+        let mut out = json!({"content": blocks, "usage": Value::Object(usage)});
         out["stop_reason"] = json!(self.stop);
         if !self.details.is_null() {
             out["stop_details"] = self.details;
@@ -414,6 +540,7 @@ mod tests {
         let reply = chat_stream(model, "", &hello(), tools, None, Some(&mut |p: Piece| match p {
             Piece::Text(t) => pieces.push((false, t.to_string(), started.elapsed().as_millis())),
             Piece::Thinking(t) => pieces.push((true, t.to_string(), started.elapsed().as_millis())),
+            Piece::Usage { .. } => {}
         }));
         (reply, pieces)
     }
@@ -625,5 +752,137 @@ mod tests {
         assert_eq!((usage.tokens_in, usage.tokens_out, usage.steps, usage.max_in), (40, 6, 1, 30));
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(history.last().unwrap()["content"], "Two files.");
+    }
+
+    fn call_chunk(index: u64, id: Option<&str>, name: Option<&str>, args: &str) -> String {
+        let mut c = json!({"index": index, "function": {"arguments": args}});
+        if let Some(id) = id { c["id"] = json!(id); c["type"] = json!("function"); }
+        if let Some(name) = name { c["function"]["name"] = json!(name); }
+        ev(json!({"choices": [{"delta": {"tool_calls": [c]}}]}))
+    }
+
+    #[test]
+    fn a_client_error_for_another_reason_returns_the_real_error_and_the_endpoint_keeps_streaming() {
+        let bad = json!({"error": {"message": "maximum context length is 8192 tokens"}}).to_string();
+        let (address, seen) = fake::serve_stream(vec![
+            (400, "application/json", vec![(0, bad.clone())]),
+            (400, "application/json", vec![(0, bad)]),
+            (200, "text/event-stream", vec![(0, ev(delta("fine"))), (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))), (0, "data: [DONE]\n\n".to_string())]),
+        ]);
+        let model = openai(&address, "stream-real-error");
+        let err = collect(&model, &[]).0.err().unwrap();
+        assert!(err.contains("maximum context length") && err.contains("status 400"), "{}", err);
+        let (reply, pieces) = collect(&model, &[]);
+        assert_eq!(reply.unwrap().text, "fine");
+        assert_eq!(pieces.len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[2].body["stream"], json!(true), "the endpoint was marked as unable to stream by an unrelated error");
+    }
+
+    #[test]
+    fn parallel_calls_that_all_carry_index_zero_stay_apart_by_their_ids() {
+        let (address, _) = fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, call_chunk(0, Some("call_a"), Some("read"), "")),
+            (0, call_chunk(0, None, None, "{\"path\": \"a.rs\"}")),
+            (0, call_chunk(0, Some("call_b"), Some("tree"), "")),
+            (0, call_chunk(0, None, None, "{}")),
+            (0, call_chunk(0, Some("call_c"), Some("read"), "{\"path\": \"c.rs\"}")),
+            (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let reply = collect(&openai(&address, "stream-index-zero"), &[]).0.unwrap();
+        let got: Vec<(String, String, Value)> = reply.calls.iter().map(|c| (c.id.clone(), c.name.clone(), c.args.clone())).collect();
+        assert_eq!(got, vec![("call_a".to_string(), "read".to_string(), json!({"path": "a.rs"})), ("call_b".to_string(), "tree".to_string(), json!({})),
+                             ("call_c".to_string(), "read".to_string(), json!({"path": "c.rs"}))]);
+    }
+
+    #[test]
+    fn a_stream_without_usage_is_estimated_and_a_cut_stream_keeps_the_tokens_it_counted() {
+        let words = "word ".repeat(100);          // 500 characters
+        let (address, _) = fake::serve_stream(vec![
+            (200, "text/event-stream", vec![(0, ev(delta(&words))), (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))), (0, "data: [DONE]\n\n".to_string())]),
+            (200, "text/event-stream", vec![(0, ev(delta(&words)))]),
+            (200, "text/event-stream", vec![(0, ev(delta(&words))), (0, ev(json!({"choices": [], "usage": {"prompt_tokens": 90, "completion_tokens": 40}})))]),
+        ]);
+        let reply = collect(&openai(&address, "stream-no-usage"), &[]).0.unwrap();
+        assert!(reply.estimated && reply.tokens_in > 0 && reply.tokens_out == 125, "{} {}", reply.tokens_in, reply.tokens_out);
+        // cut without usage: the loop counts an estimate
+        let model = openai(&address, "stream-cut");
+        let (mut usage, mut history) = (Usage::default(), hello());
+        let err = run_loop_stream(&model, "", &mut history, &[], 2, None, &mut usage, &mut |_| None, &mut || None, &mut |_| (String::new(), true), &mut |_| {}, Some(&mut |_: Piece| {})).err().unwrap();
+        assert!(err.contains("before the answer was complete"), "{}", err);
+        assert!(usage.estimated && usage.tokens_out == 125 && usage.tokens_in > 0, "{} {} {}", usage.estimated, usage.tokens_in, usage.tokens_out);
+        // cut after the usage chunk: the counted tokens stay and are no estimate
+        let (mut usage, mut history) = (Usage::default(), hello());
+        let _ = run_loop_stream(&model, "", &mut history, &[], 2, None, &mut usage, &mut |_| None, &mut || None, &mut |_| (String::new(), true), &mut |_| {}, Some(&mut |_: Piece| {}));
+        assert_eq!((usage.tokens_in, usage.tokens_out, usage.estimated), (90, 40, false));
+    }
+
+    #[test]
+    fn a_line_over_one_mebibyte_ends_the_call_with_an_error() {
+        let long = format!("data: {}\n\n", "x".repeat((LINE_MAX) + 10));
+        let (address, _) = fake::serve_stream(vec![(200, "text/event-stream", vec![(0, ev(delta("ok "))), (0, long)])]);
+        let err = collect(&openai(&address, "stream-long-line"), &[]).0.err().unwrap();
+        assert!(err.contains("longer than 1 MiB"), "{}", err);
+        // a line with bytes that are no UTF-8 is read, not an error
+        let mut line = String::new();
+        let mut reader = std::io::Cursor::new(vec![b'd', b'a', b't', b'a', b':', b' ', 0xff, 0xfe, b'\n', b'n', b'e', b'x', b't']);
+        assert!(read_line(&mut reader, &mut line).unwrap() && line.starts_with("data: ") && line.contains('\u{fffd}'));
+        assert!(read_line(&mut reader, &mut line).unwrap() && line == "next");
+        assert!(!read_line(&mut reader, &mut line).unwrap());
+    }
+
+    #[test]
+    fn a_body_that_is_no_stream_obeys_the_abort_flag_the_deadline_and_the_size_cap() {
+        let url = "http://example.test/v1";
+        let flag = AtomicBool::new(false);
+        let guard = Guard { started: Instant::now(), seconds: 5, abort: &flag };
+        let err = read_body(std::io::repeat(b'a'), &guard, url).err().unwrap();
+        assert!(err.contains("longer than 32 MiB"), "{}", err);
+        assert_eq!(read_body(&b"{\"a\": 1}"[..], &guard, url).unwrap(), "{\"a\": 1}");
+        flag.store(true, Ordering::SeqCst);
+        assert_eq!(read_body(std::io::repeat(b'a'), &guard, url).err().as_deref(), Some("stopped"));
+        flag.store(false, Ordering::SeqCst);
+        let late = Guard { started: Instant::now().checked_sub(Duration::from_secs(60)).unwrap(), seconds: 5, abort: &flag };
+        assert!(read_body(std::io::repeat(b'a'), &late, url).err().unwrap().contains("ran longer than 30 seconds"));
+    }
+
+    #[test]
+    fn a_tool_input_that_does_not_parse_reaches_the_loop_as_null_and_the_history_keeps_an_object() {
+        let e = |name: &str, v: Value| format!("event: {}\ndata: {}\n\n", name, v);
+        let (address, _) = fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, e("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}}))),
+            (0, e("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_9", "name": "read", "input": {}}}))),
+            (0, e("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"src/ma"}}))),
+            (0, e("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}))),
+            (0, e("message_stop", json!({"type": "message_stop"}))),
+        ])]);
+        let reply = collect(&claude(&address, "claude-3-5-sonnet"), &[]).0.unwrap();
+        assert!(reply.calls[0].args.is_null());
+        assert_eq!(reply.message["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn a_call_without_an_id_gets_an_id_that_no_other_round_has() {
+        let chunks = || vec![(0, ev(json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "tree", "arguments": "{}"}}]}}]}))),
+                             (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}))), (0, "data: [DONE]\n\n".to_string())];
+        let (address, _) = fake::serve_stream(vec![(200, "text/event-stream", chunks()), (200, "text/event-stream", chunks())]);
+        let model = openai(&address, "stream-ids");
+        let a = collect(&model, &[]).0.unwrap().calls[0].id.clone();
+        let b = collect(&model, &[]).0.unwrap().calls[0].id.clone();
+        assert!(a.starts_with("call_") && b.starts_with("call_") && a != b, "{} {}", a, b);
+        let ids: std::collections::HashSet<String> = (0..2000).map(|_| fresh_call_id()).collect();
+        assert_eq!(ids.len(), 2000);
+    }
+
+    #[test]
+    fn text_before_a_paused_turn_is_a_finished_block_of_its_own() {
+        let round = |text: &str, finish: &str| (200, "text/event-stream", vec![(0, ev(delta(text))), (0, ev(json!({"choices": [{"delta": {}, "finish_reason": finish}]}))), (0, "data: [DONE]\n\n".to_string())]);
+        let (address, _) = fake::serve_stream(vec![round("Part one.", "pause_turn"), round("Part two.", "stop")]);
+        let model = openai(&address, "stream-pause");
+        let (mut usage, mut history, mut blocks, mut pieces) = (Usage::default(), hello(), Vec::new(), Vec::new());
+        let answer = run_loop_stream(&model, "", &mut history, &[], 4, None, &mut usage, &mut |_| None, &mut || None, &mut |_| (String::new(), true),
+                                     &mut |t| blocks.push(t.to_string()), Some(&mut |p: Piece| if let Piece::Text(t) = p { pieces.push(t.to_string()) })).unwrap();
+        assert_eq!((answer.as_str(), blocks, pieces), ("Part two.", vec!["Part one.".to_string()], vec!["Part one.".to_string(), "Part two.".to_string()]));
     }
 }

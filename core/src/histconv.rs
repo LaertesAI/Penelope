@@ -13,6 +13,73 @@ fn text_of(content: &Value) -> String {
     }
 }
 
+/// A tool result that failed carries this prefix in the chat-completions format, which has no error flag.
+const ERROR_PREFIX: &str = "[error] ";
+
+/// An image part of the chat-completions format as an image block of the Messages format.
+fn image_to_claude(part: &Value) -> Option<Value> {
+    let url = part["image_url"]["url"].as_str().or(part["image_url"].as_str())?;
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (head, data) = rest.split_once(',')?;
+        let media = head.split(';').next().filter(|m| !m.is_empty()).unwrap_or("image/png");
+        return Some(json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}));
+    }
+    Some(json!({"type": "image", "source": {"type": "url", "url": url}}))
+}
+
+/// An image block of the Messages format as an image part of the chat-completions format.
+fn image_to_openai(block: &Value) -> Option<Value> {
+    let src = &block["source"];
+    let url = match src["type"].as_str()? {
+        "base64" => format!("data:{};base64,{}", src["media_type"].as_str().unwrap_or("image/png"), src["data"].as_str()?),
+        "url" => src["url"].as_str()?.to_string(),
+        _ => return None,
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
+/// The content of a message of the person for the Messages format: text stays text, images become image blocks.
+fn content_to_claude(content: &Value) -> Value {
+    let Value::Array(parts) = content else { return json!(text_of(content)) };
+    if !parts.iter().any(|p| p["type"] == "image_url" || p["type"] == "image") {
+        return json!(text_of(content));
+    }
+    let blocks: Vec<Value> = parts.iter().filter_map(|p| match p["type"].as_str().unwrap_or("") {
+        "text" => Some(json!({"type": "text", "text": p["text"]})),
+        "image_url" => image_to_claude(p),
+        "image" => Some(p.clone()),
+        _ => None,
+    }).collect();
+    json!(blocks)
+}
+
+/// The content of a message of the person for the chat-completions format. Tool results are not part of it.
+fn content_to_openai(content: &Value) -> Value {
+    let Value::Array(parts) = content else { return json!(text_of(content)) };
+    if !parts.iter().any(|p| p["type"] == "image" || p["type"] == "image_url") {
+        return json!(text_of(content));
+    }
+    let blocks: Vec<Value> = parts.iter().filter_map(|p| match p["type"].as_str().unwrap_or("") {
+        "text" => Some(json!({"type": "text", "text": p["text"]})),
+        "image" => image_to_openai(p),
+        "image_url" => Some(p.clone()),
+        _ => None,
+    }).collect();
+    json!(blocks)
+}
+
+/// The text of a tool result. The chat-completions format holds no image in a tool message, so an image becomes a note.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks.iter().filter_map(|b| match b["type"].as_str().unwrap_or("") {
+            "text" => b["text"].as_str().map(String::from),
+            "image" | "image_url" => Some("[image not carried over]".to_string()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n"),
+        other => text_of(other),
+    }
+}
+
 /// The history in the format `to` ("openai" or "anthropic"). The same format returns the messages unchanged.
 pub fn convert(history: &[Value], from: &str, to: &str) -> Result<Vec<Value>, String> {
     match (from, to) {
@@ -25,6 +92,12 @@ pub fn convert(history: &[Value], from: &str, to: &str) -> Result<Vec<Value>, St
 
 fn to_anthropic(history: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
+    // The Messages API refuses a history in which two tool_use blocks share an id. Older stored histories hold ids that
+    // repeat (a provider that numbers its calls from 0 in every answer), so a repeated or missing id is replaced and the
+    // results that follow are tied to the new one.
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rename: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut unnamed: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for m in history {
         match m["role"].as_str().unwrap_or("") {
             "assistant" => {
@@ -33,9 +106,14 @@ fn to_anthropic(history: &[Value]) -> Vec<Value> {
                 if !said.trim().is_empty() {
                     blocks.push(json!({"type": "text", "text": said}));
                 }
+                unnamed.clear();
                 for c in m["tool_calls"].as_array().into_iter().flatten() {
                     let input = c["function"]["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-                    blocks.push(json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": input}));
+                    let raw = c["id"].as_str().unwrap_or("");
+                    let id = if raw.is_empty() || used.contains(raw) { crate::llmstream::fresh_call_id() } else { raw.to_string() };
+                    used.insert(id.clone());
+                    if raw.is_empty() { unnamed.push_back(id.clone()); } else { rename.insert(raw.to_string(), id.clone()); }
+                    blocks.push(json!({"type": "tool_use", "id": id, "name": c["function"]["name"], "input": input}));
                 }
                 if blocks.is_empty() {
                     blocks.push(json!({"type": "text", "text": "(no text)"}));
@@ -43,14 +121,21 @@ fn to_anthropic(history: &[Value]) -> Vec<Value> {
                 out.push(json!({"role": "assistant", "content": blocks}));
             }
             "tool" => {
-                let block = json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text_of(&m["content"])});
+                let raw = m["tool_call_id"].as_str().unwrap_or("");
+                let id = if raw.is_empty() { unnamed.pop_front().unwrap_or_default() } else { rename.get(raw).cloned().unwrap_or_else(|| raw.to_string()) };
+                let text = result_text(&m["content"]);
+                let mut block = json!({"type": "tool_result", "tool_use_id": id, "content": text});
+                if let Some(rest) = text.strip_prefix(ERROR_PREFIX) {
+                    block["content"] = json!(rest);
+                    block["is_error"] = json!(true);
+                }
                 // Results of one answer travel in one user message.
                 match out.last_mut().filter(|l| l["role"] == "user" && l["content"].as_array().map(|a| a.iter().all(|b| b["type"] == "tool_result")).unwrap_or(false)) {
                     Some(last) => last["content"].as_array_mut().unwrap().push(block),
                     None => out.push(json!({"role": "user", "content": [block]})),
                 }
             }
-            "user" => out.push(json!({"role": "user", "content": text_of(&m["content"])})),
+            "user" => out.push(json!({"role": "user", "content": content_to_claude(&m["content"])})),
             _ => {}
         }
     }
@@ -74,14 +159,17 @@ fn to_openai(history: &[Value]) -> Vec<Value> {
             "user" => match &m["content"] {
                 Value::Array(blocks) => {
                     for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
-                        out.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": text_of(&b["content"])}));
+                        let text = result_text(&b["content"]);
+                        let text = if b["is_error"].as_bool().unwrap_or(false) && !text.starts_with(ERROR_PREFIX) { format!("{}{}", ERROR_PREFIX, text) } else { text };
+                        out.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": text}));
                     }
-                    let said = text_of(&m["content"]);
-                    if !said.trim().is_empty() {
+                    let rest: Vec<Value> = blocks.iter().filter(|b| b["type"] != "tool_result").cloned().collect();
+                    let said = content_to_openai(&json!(rest));
+                    if !said.as_str().map(|t| t.trim().is_empty()).unwrap_or(rest.is_empty()) {
                         out.push(json!({"role": "user", "content": said}));
                     }
                 }
-                other => out.push(json!({"role": "user", "content": text_of(other)})),
+                other => out.push(json!({"role": "user", "content": content_to_openai(other)})),
             },
             _ => {}
         }
@@ -220,5 +308,50 @@ mod tests {
         assert!(!o[1].to_string().contains("hmm"));
         assert_eq!(o[2]["content"], "line 1");
         assert!(convert(&a, "anthropic", "claude-cli").is_err());
+    }
+
+    #[test]
+    fn images_and_error_flags_survive_the_move_between_the_formats() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let o = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "what is in this"}, {"type": "image_url", "image_url": {"url": png}},
+                                               {"type": "image_url", "image_url": {"url": "https://example.test/a.jpg"}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "[error] NOT run. the command failed"}),
+            json!({"role": "assistant", "content": "it failed"}),
+        ];
+        let a = convert(&o, "openai", "anthropic").unwrap();
+        assert_eq!(a[0]["content"][1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}));
+        assert_eq!(a[0]["content"][2], json!({"type": "image", "source": {"type": "url", "url": "https://example.test/a.jpg"}}));
+        assert_eq!(a[0]["content"][0]["text"], "what is in this");
+        assert_eq!(a[2]["content"][0]["is_error"], json!(true));
+        assert_eq!(a[2]["content"][0]["content"], "NOT run. the command failed");
+        let back = convert(&a, "anthropic", "openai").unwrap();
+        assert_eq!(back[0], o[0]);
+        assert_eq!(back[2], o[2]);
+        // an image in a tool result is named, not silently dropped
+        let r = vec![json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "shot"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}]})];
+        assert_eq!(convert(&r, "anthropic", "openai").unwrap()[0]["content"], "shot\n[image not carried over]");
+    }
+
+    #[test]
+    fn tool_use_ids_are_unique_after_the_move_and_each_result_follows_its_call() {
+        // two answers of an old session, both numbered from call_0, and a call without any id
+        let o = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "tree", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": "first tree"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                                                                        {"type": "function", "function": {"name": "grep", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": "the file"}),
+            json!({"role": "tool", "content": "the matches"}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        let a = convert(&o, "openai", "anthropic").unwrap();
+        let ids: Vec<String> = a.iter().flat_map(|m| m["content"].as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_use").map(|b| b["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{:?}", ids);
+        let result_ids: Vec<String> = a.iter().flat_map(|m| m["content"].as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_result").map(|b| b["tool_use_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(result_ids, vec![ids[0].clone(), ids[1].clone(), ids[2].clone()]);
     }
 }

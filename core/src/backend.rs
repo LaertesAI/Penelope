@@ -671,7 +671,36 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // The run cards of this turn: id, kind, title and the euro total when the call started.
         let mut runs: Vec<(String, &'static str, String, f64)> = Vec::new();
         let stop_flag = self.cancel.clone();
+        // Pieces of an answer pass the privacy filter like a finished block: held back to the line end, masked, then let go.
+        // An empty Delta or Thinking asks for the rest of that stream to be let go (end of a block, a tool, the turn).
+        let (mut text_mask, mut think_mask) = (crate::streammask::StreamMask::default(), crate::streammask::StreamMask::default());
         let mut watch = |e: Event| {
+            match &e {
+                Event::Delta(t) => {
+                    let out = if t.is_empty() { text_mask.flush(ctx) } else { text_mask.push(ctx, t) };
+                    if let Some(shown) = out {
+                        on(Event::Delta(shown));
+                    }
+                    return;
+                }
+                Event::Thinking(t) => {
+                    let out = if t.is_empty() { think_mask.flush(ctx) } else { think_mask.push(ctx, t) };
+                    if let Some(shown) = out {
+                        on(Event::Thinking(shown));
+                    }
+                    return;
+                }
+                Event::Text(_) | Event::ToolStart { .. } => {
+                    // the block ends here: what is held goes out masked before the finished text or the tool card
+                    if let Some(shown) = text_mask.flush(ctx) {
+                        on(Event::Delta(shown));
+                    }
+                    if let Some(shown) = think_mask.flush(ctx) {
+                        on(Event::Thinking(shown));
+                    }
+                }
+                _ => {}
+            }
             if let Event::Text(text) = &e {          // a finished block passes the privacy filter before anyone draws or stores it
                 let (shown, hits) = answers.block(ctx, text);
                 on(Event::Text(shown));
@@ -714,6 +743,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
             _ => self.turn_claude(ctx, user, &stable, &dynamic, &mut watch),
         };
+        watch(Event::Delta(String::new()));          // the turn ended, also by an error: nothing stays held back
+        watch(Event::Thinking(String::new()));
         let checked = { let _t = crate::timing::span("post-turn: checker note"); crate::checker::turn_note(ctx, &trace, crate::checker::turn_start()) };
         self.trace = trace;
         let out = out.map(|answer| match checked {
@@ -1076,6 +1107,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             Some(&mut |piece| match piece {
                 crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
+                crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
             }));
         // The last answer came in pieces: the finished text replaces them, after the privacy filter, so the screen and the transcript agree.
         if let (Ok(answer), true) = (&out, drawn.get()) {
@@ -1952,7 +1984,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             (0, sse(json!({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 3}}))),
             (0, "data: [DONE]\n\n".to_string()),
         ])]);
-        let (ctx, dir) = api_ctx("stream-turn", &address);
+        let (mut ctx, dir) = api_ctx("stream-turn", &address);
+        ctx.cfg["privacy_answers"] = json!(false);          // with the filter on, pieces wait for the line end (see the secret test)
         let mut chat = Chat::new();
         let mut events: Vec<(Event, std::time::Instant)> = Vec::new();
         let said = chat.turn_with(&ctx, "list the files please", "", &mut |e| events.push((e, std::time::Instant::now()))).unwrap();
@@ -1969,6 +2002,29 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         assert_eq!(seen.lock().unwrap()[0].body["stream"], json!(true));
         // the stored history holds the finished answer
         assert_eq!(chat.history().last().unwrap()["content"], "Two files here.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_split_across_stream_pieces_reaches_no_event_unmasked() {
+        let sse = |v: Value| format!("data: {}\n\n", v);
+        let delta = |t: &str| sse(json!({"choices": [{"delta": {"content": t}}]}));
+        let think = |t: &str| sse(json!({"choices": [{"delta": {"reasoning_content": t}}]}));
+        let (address, _) = crate::llm::fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, think("The token is gh")), (0, think("p_0123456789abcdefghijABCDEFGHIJ.\n")),
+            (0, delta("Use the token gh")), (0, delta("p_0123456789abcdef")), (0, delta("ghijABCDEFGHIJ now.\nDone.")),
+            (0, sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))), (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let (ctx, dir) = api_ctx("stream-secret", &address);
+        let mut chat = Chat::new();
+        let mut events = Vec::new();
+        let said = chat.turn_with(&ctx, "show the token please", "", &mut |e| events.push(e)).unwrap();
+        assert!(!said.contains("ghp_"), "{}", said);
+        let seen: Vec<String> = events.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
+        assert!(seen.iter().all(|e| !e.contains("ghp_") && !e.contains("0123456789abcdef")), "{:?}", seen);
+        let pieces: String = events.iter().filter_map(|e| if let Event::Delta(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert!(pieces.contains("[masked:") && pieces.ends_with("Done."), "{}", pieces);
+        assert!(events.iter().any(|e| matches!(e, Event::Thinking(t) if t.contains("[masked:"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

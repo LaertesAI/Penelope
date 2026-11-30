@@ -283,7 +283,7 @@ mod tests {
         ctx.cfg["monthly_budget_eur"] = json!(0.0);
         ctx.cfg["session_budget_eur"] = json!(1.0);
         assert!(budget_stop(&ctx, 0.0, 3.0).is_none(), "nothing spent since the session began");
-        let usage = crate::llm::Usage { tokens_in: 0, tokens_out: 100_000, steps: 1, max_in: 0 };                // 1.5 EUR in the running loop
+        let usage = crate::llm::Usage { tokens_in: 0, tokens_out: 100_000, steps: 1, max_in: 0, estimated: false };                // 1.5 EUR in the running loop
         let stop = turn_stop(&ctx, "claude-sonnet-5", &usage, 3.0).expect("1.5 EUR in the loop is over 1 EUR");
         assert!(stop.starts_with("BUDGET: the session budget") && stop.contains("session_budget_eur"), "{}", stop);
         assert!(turn_stop(&ctx, "unpriced-model", &usage, 3.0).is_none(), "a model without a price adds nothing");
