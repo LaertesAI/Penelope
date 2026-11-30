@@ -15,6 +15,41 @@ use std::path::PathBuf;
 const HISTORY_MAX_BYTES: usize = 1_500_000;
 const STEER_MAX_CHARS: usize = 2000;
 
+/// The JSON in an answer: the whole text, the body of a fenced block, or the span from the first `{` or `[` to the last
+/// matching closer. None when no JSON value is in it.
+pub fn extract_json(text: &str) -> Option<Value> {
+    let t = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        return Some(v);
+    }
+    if let Some(start) = t.find("```") {
+        let rest = &t[start + 3..];
+        let rest = rest.strip_prefix("json").or_else(|| rest.strip_prefix("JSON")).unwrap_or(rest);
+        if let Some(end) = rest.find("```") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest[..end].trim()) {
+                return Some(v);
+            }
+        }
+    }
+    for (open, close) in [('{', '}'), ('[', ']')] {
+        if let (Some(a), Some(b)) = (t.find(open), t.rfind(close)) {
+            if a < b {
+                if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks a part's answer against the schema of its profile in code: type, enum, required fields, item and property
+/// types (the subset `route.rs` checks for tool arguments). Err names the first field that does not fit.
+pub fn check_schema(schema: &Value, answer: &str) -> Result<(), String> {
+    let value = extract_json(answer).ok_or_else(|| "the answer holds no JSON".to_string())?;
+    crate::route::check(schema, &value, "result").map_err(|e| e.replacen("argument ", "", 1))
+}
+
 fn steer_path(ctx: &Ctx, cluster: &str, part: &str) -> PathBuf {
     crate::clusters::cluster_dir(ctx, cluster).join(format!("steer-{}.txt", crate::clusters::safe(part)))
 }
@@ -184,5 +219,25 @@ mod tests {
         assert!(t[0].contains("cmd3") && t[0].contains("-> failed out 3") && t[1].contains("cmd4") && t[1].contains("-> ok"), "{:?}", t);
         assert_eq!(tail_lines(&log, 50).len(), 5);
         assert!(tail_lines("not json\n", 3).is_empty());
+    }
+
+    #[test]
+    fn json_is_found_in_plain_fenced_and_surrounded_answers() {
+        assert_eq!(extract_json("{\"a\": 1}").unwrap()["a"], 1);
+        assert_eq!(extract_json("Here it is:\n```json\n{\"a\": 2}\n```\nDone.").unwrap()["a"], 2);
+        assert_eq!(extract_json("result: {\"a\": 3} thanks").unwrap()["a"], 3);
+        assert_eq!(extract_json("[1, 2]").unwrap().as_array().unwrap().len(), 2);
+        assert!(extract_json("no json here {oops").is_none());
+    }
+
+    #[test]
+    fn a_schema_check_names_the_field_that_does_not_fit() {
+        let schema = json!({"type": "object", "required": ["files", "ok"],
+                            "properties": {"files": {"type": "array", "items": {"type": "string"}}, "ok": {"type": "boolean"}, "level": {"type": "string", "enum": ["low", "high"]}}});
+        assert!(check_schema(&schema, "{\"files\": [\"a.rs\"], \"ok\": true}").is_ok());
+        assert!(check_schema(&schema, "prose only").unwrap_err().contains("no JSON"));
+        assert!(check_schema(&schema, "{\"files\": [\"a.rs\"]}").unwrap_err().contains("result.ok is required"));
+        assert!(check_schema(&schema, "{\"files\": [3], \"ok\": true}").unwrap_err().contains("result.files[0] must be string"));
+        assert!(check_schema(&schema, "{\"files\": [], \"ok\": true, \"level\": \"mid\"}").unwrap_err().contains("must be one of: low, high"));
     }
 }

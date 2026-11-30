@@ -134,7 +134,7 @@ fn fits(kind: &str, v: &Value) -> bool {
 }
 
 /// Checks one value against one schema. `path` is the argument name shown in the refusal.
-fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     if let Some(list) = schema["enum"].as_array() {
         if !list.iter().any(|v| v == value) {
             let options = list.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
