@@ -999,7 +999,7 @@ fn timer_active(f: &Factory) -> Option<bool> {
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         match Command::new("systemctl").args(["--user", "is-active", &format!("penelope-factory-{}.timer", f.name)]).output() {
-            Ok(out) => Some(String::from_utf8_lossy(&out.stdout).trim() == "active"),
+            Ok(out) => Some(out.status.success()),          // exit 0 only for an active timer
             Err(_) => None,
         }
     }
