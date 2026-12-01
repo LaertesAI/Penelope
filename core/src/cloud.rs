@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn a_change_is_a_different_goal_profile_or_schedule() {
         let f = factories::Factory { name: "n".into(), base: "solo".into(), profile: "n".into(), goal: "g".into(), every: Some("3h".into()), at: None,
-                                     cron: None, armed: true, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+                                     cron: None, armed: true,  paused: false, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
         let same: Schedule = (Some("3h".into()), None, None);
         assert!(!changed(&f, "g", "solo", &same));
         assert!(changed(&f, "other", "solo", &same));

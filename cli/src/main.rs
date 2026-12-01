@@ -714,14 +714,9 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
-        "mod" => match args.get(1).map(String::as_str) {
-            Some("new") => match penelope_core::create::new_cli(&ctx, penelope_core::create::Kind::Mod, &args[2..]) {
-                Ok(text) => print!("{}", text),
-                Err(e) => { loom::warn(&e); std::process::exit(2); }
-            },
-            Some("components") => print!("{}", penelope_core::mods::components_text()),
-            Some("show") => print!("{}", penelope_core::mods::show(&ctx)),
-            _ => print!("{}", penelope_core::mods::report(&ctx)),
+        "mod" => match mod_cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "app" => match apps::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
@@ -2099,6 +2094,44 @@ fn suggest_command(input: &str) -> Option<&'static str> {
         .filter(|(d, _)| *d <= max_dist)
         .min_by_key(|(d, _)| *d)
         .map(|(_, cmd)| cmd)
+}
+
+/// `penelope mod ...`: the same verbs as `/mod` in the interface. `on` checks the whole mod (manifest, colours, keys)
+/// before it remembers the name, so a broken mod leaves the old look; the interface applies it when it starts.
+fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
+    const VERBS: &str = "list, new TEXT, on NAME, off, remove NAME, show, components";
+    let verb = args.first().map(String::as_str).unwrap_or("list");
+    let arg = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
+    let arg = arg.trim();
+    match verb {
+        "" | "list" => Ok(mods::report(ctx)),
+        "new" => penelope_core::create::new_cli(ctx, penelope_core::create::Kind::Mod, &args[1..]),
+        "components" => Ok(mods::components_text()),
+        "show" => Ok(mods::show(ctx)),
+        "on" => {
+            if arg.is_empty() { return Err(format!("usage: penelope mod on NAME. The mods: {}", mods::list(ctx).iter().map(|m| m.folder.clone()).collect::<Vec<_>>().join(", "))); }
+            let module = mods::open(ctx, arg).map_err(|e| format!("mod {} was not turned on: {}", arg, e))?;
+            tui::art::Palette::DEFAULT.with(&module.theme).map_err(|e| format!("mod {} was not turned on: {}", arg, e))?;
+            mods::Keys::default().with(&module.keys).map_err(|e| format!("mod {} was not turned on: {}", arg, e))?;
+            mods::set_active(ctx, Some(&module.folder))?;
+            let mut out = format!("mod {} on · layout {} · {} colour{} · {} key{}. The interface shows it the next time it starts.\n", module.folder, module.layout.name(),
+                                  module.theme.len(), if module.theme.len() == 1 { "" } else { "s" }, module.keys.len(), if module.keys.len() == 1 { "" } else { "s" });
+            for warning in &module.warnings { out.push_str(&format!("  ! {}\n", warning)); }
+            Ok(out)
+        }
+        "off" => match mods::active(ctx) {
+            Some(name) => {
+                mods::set_active(ctx, None)?;
+                Ok(format!("mod {} off · the previous theme, picture, layout, keys and interface components are back the next time the interface starts", name))
+            }
+            None => Ok("no mod is active".to_string()),
+        },
+        "remove" => {
+            if arg.is_empty() { return Err("usage: penelope mod remove NAME".to_string()); }
+            mods::remove(ctx, arg)
+        }
+        other => Err(format!("unknown mod command {}. The commands are {}.", other, VERBS)),
+    }
 }
 
 #[cfg(test)]
