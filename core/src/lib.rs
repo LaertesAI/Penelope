@@ -53,6 +53,7 @@ pub mod deepresearch;
 pub mod eval;
 pub mod factories;
 pub mod factory_templates;
+pub mod recorder;
 pub mod refine;
 pub mod repeats;
 pub mod skillcare;
