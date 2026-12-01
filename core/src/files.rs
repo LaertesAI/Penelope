@@ -576,6 +576,13 @@ pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
     if target == file || target.starts_with(&file) {
         return "NOT unpacked. The target would overwrite the archive.".to_string();
     }
+    // An archive with `teams/x/chat.krk` or `agents.json` unpacked into a `.penelope` folder would write what write and edit refuse.
+    if target.file_name().map(|n| n == ".penelope").unwrap_or(false) {
+        return format!("NOT unpacked. {} is the state folder of Penelope.", show(&target));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &target) {
+        return refusal;
+    }
     let plan = match zip_plan(&file) { Ok(p) => p, Err(e) => return e };
     let preview: Vec<String> = plan.names.iter().take(24).cloned().collect();
     let size = if plan.bytes >= 1024 { format!("{} KB", plan.bytes / 1024) } else { format!("{} bytes", plan.bytes) };

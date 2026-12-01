@@ -42,6 +42,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
         (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
+            && crate::agentchat::tool_visible(ctx, role, name)
     }).collect())
 }
 
@@ -133,6 +134,13 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
+        "agent_send" => crate::agentchat::tool_send(ctx, a),
+        "agent_replies" => crate::agentchat::tool_replies(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "agent_create" => crate::agentchat::tool_create(ctx, a),
+        "agent_note" => crate::agentchat::tool_note(ctx, a),
+        "team_post" => crate::teams::tool_post(ctx, a),
+        "team_read" => crate::teams::tool_read(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "team_send" => crate::teams::tool_send(ctx, a),
         "task_add" => crate::tasks::tool_add(ctx, a),
         "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),

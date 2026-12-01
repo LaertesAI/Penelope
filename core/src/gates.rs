@@ -964,7 +964,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
                                                    || (tool.starts_with(v) && tool[v.len()..].starts_with(|c: char| c.is_ascii_uppercase())));
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
-        "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new"
+        "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "agent_create"
             | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
         // The decision for input on a screen: the click, typing, key and scroll actions on the agent's own virtual display,
         // or under the person's release of the cursor, are no TaintedSink. Outside text can steer the model, but not the
@@ -997,6 +997,13 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // The text lands in another session, which reads it as a message: outside text must not travel that way unasked.
         "session_message" => Some(Risk { class: "delegate", what: format!("send a message to session {} with text from this session: {}", arg(args, "to"),
                                                                          arg(args, "text").chars().take(80).collect::<String>()) }),
+        // The text lands in the inbox of an agent or the chat of a team and starts a turn there.
+        "agent_send" => Some(Risk { class: "delegate", what: format!("send a message to agent {} with text from this session: {}", arg(args, "name"),
+                                                                    arg(args, "text").chars().take(80).collect::<String>()) }),
+        "team_send" => Some(Risk { class: "delegate", what: format!("write to team {} with text from this session: {}", arg(args, "team"),
+                                                                   arg(args, "text").chars().take(80).collect::<String>()) }),
+        // The memory file of an agent outlives the turn and goes into every later prompt.
+        "agent_note" => Some(Risk { class: "memory", what: "write the memory file of this agent".to_string() }),
         // A card runs later as a turn of its own with this text; outside text must not travel that way unasked.
         "task_done" => Some(Risk { class: "delegate", what: format!("close the task card {} with a result from this session; later cards read it", arg(args, "id")) }),
         "task_add" => Some(Risk { class: "delegate", what: format!("add the task card \"{}\" that runs later with text from this session", arg(args, "title").chars().take(80).collect::<String>()) }),
@@ -1035,7 +1042,9 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
     match name {
         "read" | "outline" | "json_query" => {
             let p = target(args, "path");
-            if inside(ctx, &p).is_none() {
+            if inside(ctx, &p).is_none() || crate::protect::is_conversation_path(ctx, &p) {
+                // chat.md, chat.krk, conversation.jsonl and history.json hold model output: a read of them is outside text,
+                // not project text, whatever the file's own level says.
                 return 0;
             }
             match crate::clusters::file_level(ctx, &p) {
@@ -1043,10 +1052,12 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
                 _ => 1,
             }
         }
-        "grep" | "git_diff" => if level0_files(ctx).is_empty() { 1 } else { 0 },
+        "grep" | "git_diff" => if level0_files(ctx).is_empty() && !(name == "grep" && crate::protect::is_conversation_path(ctx, &target(args, "path"))) { 1 } else { 0 },
         "run" => if (crate::tools::is_safe(&arg(args, "command")) || in_sandbox(ctx)) && level0_files(ctx).is_empty() { 1 } else { 0 },
         "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
+        // Messages of teams and answers of agents are model output: outside text for whoever reads them.
+        "team_read" | "agent_replies" => 0,
         "clipboard" => if args["action"].as_str() == Some("read") { 0 } else { 1 },
         // Entries of the whiteboard that came from outside text keep level 0 for whoever opens them.
         "board_read" => crate::board::read_level(ctx, args),
