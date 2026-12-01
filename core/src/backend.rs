@@ -500,6 +500,9 @@ pub struct Chat {
     screen_used: bool,
     /// The work mode of this chat (`modes.rs`): chat, work, agents or code. Empty runs without a mode.
     pub mode: String,
+    /// True in a front end that shows clarifying questions next to the chat (the desktop, the TUI): a vague first
+    /// request then gets questions from the weaker model (`refine.rs`). An editor (ACP) and `penelope ask` leave it off.
+    pub refine: bool,
     /// The one line of the last turn that offers a factory for a request the person made three times. Set by
     /// `turn_with`; the front end that prints it clears it with `take_hint`.
     pub hint: Option<String>,
@@ -577,7 +580,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, compacted: None }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -651,6 +654,21 @@ impl Chat {
         // The third identical request of a person gets one line that offers a factory (`repeats.rs`). A turn of a
         // scout, a cluster part or a subagent is no request of the person.
         self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
+        // A vague first request gets questions from the weaker model before the main model reads it (`refine.rs`).
+        let refined;
+        let user = if self.refine && crate::ask::main_turn_here() && (crate::ask::available() || crate::ask::terminal_here())
+            && crate::refine::needs_check(ctx, user, self.turns == 0 && self.session.is_none()) {
+            on(Event::ToolStart { id: "refine".to_string(), name: "clarify".to_string(), detail: "checks whether the request needs questions".to_string() });
+            let timeout = crate::ask::timeout_secs(ctx);
+            refined = crate::refine::refine(ctx, user, true, &mut |qs| {
+                if crate::ask::available() { crate::ask::ask_questions(qs, timeout) } else { crate::ask::ask_terminal(qs) }
+            });
+            let added = refined.len() > user.len();
+            on(Event::ToolEnd { id: "refine".to_string(), ok: true, summary: if added { "answers to the clarifying questions go along".to_string() } else { "no questions needed".to_string() }, path: None, added: None, removed: None, diff: None });
+            refined.as_str()
+        } else {
+            user
+        };
         // A chat in a work mode runs on the settings of that mode: its model, effort, route and tool set.
         let moded;
         let ctx = if crate::modes::valid(&self.mode) {

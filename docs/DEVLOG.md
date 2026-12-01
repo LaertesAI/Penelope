@@ -2088,3 +2088,14 @@ with a systemd user timer, a factory created from a chat request, the approval o
 - **Branch state.** `git::branch_state`: upstream, commits not pushed, pushed, and the newest pull request of the
   branch. `sessions::record_full` stores the branch of the project folder after each turn, `list_json` returns it.
 - **CLI.** `penelope git hosts | branch [NAME] [--json]`, `penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes`.
+
+## 2026-11-30: Clarifying questions for vague requests (branch `feat/refine-vague`)
+
+- **What.** `refine.rs`: the first request of a new chat that looks vague (3 to 24 words, no path, file name, link or
+  code, no question mark) goes to the weaker model first. It answers in JSON whether the request is specific enough and,
+  if not, with up to 4 questions of 2 to 4 suggested answers, the most likely marked (Recommended). The person clicks
+  through them in the question dialog (the chat card of the desktop, the TUI dialog); the answers go along with the
+  request to the main model as a block "[The person answered clarifying questions before the work]".
+- **Where.** Only in front ends that show the questions: `Chat::refine` is true in the desktop and the TUI, false in
+  ACP and `penelope ask`. Config `ask.refine`: `auto` (default), `always`, `off`. The weaker model reads only the
+  request and has no tools.

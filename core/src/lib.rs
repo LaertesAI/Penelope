@@ -47,6 +47,7 @@ pub mod eurykleia;
 pub mod deepresearch;
 pub mod eval;
 pub mod factories;
+pub mod refine;
 pub mod repeats;
 pub mod files;
 pub mod forge;
