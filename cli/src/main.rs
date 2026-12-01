@@ -65,7 +65,18 @@ penelope factory approve [NAME] yes|no
                               answer the runs that wait for a yes (the spec asks for approval of each run) without the interface
 penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
                               what the runs of a factory may do; ask refuses in a timer run
+penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]
+                              create a hosted factory at the Laertes account backend instead of a local timer
+penelope cloud login|logout|status|plans|factories
+                              the Laertes account: the key is read from stdin, never from the command line
+penelope cloud factory stop|start|rm NAME
+                              stop, start or delete a hosted factory
+penelope cloud agent [--once]
+                              on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+penelope git hosts | branch [NAME] [--json]        GitHub (gh) and GitLab (glab) sign-in, the state of a branch
+penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes
+penelope access [full|dangerous|every] [--json]   full access, ask before dangerous commands, ask before every command
                               switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
@@ -203,6 +214,36 @@ penelope work diff NAME       the patch the worker made, without touching the li
 penelope work apply NAME      apply that patch to the live tree
 penelope work remove NAME     remove the worktree (--force discards changes)
 penelope doctor               check the programs and models Penelope needs";
+
+/// The settings of `penelope cluster run`.
+#[derive(Debug, PartialEq)]
+struct ClusterRun {
+    profile: Option<String>,
+    shadow: Option<String>,
+    parallel: bool,
+    dry: bool,
+    goal: String,
+}
+
+/// Reads the arguments after `cluster run`. A bare `--` ends the options: everything after it is the goal, so a goal
+/// that starts with `--` (for example `--dry`) is a goal and not a flag. Factory timers write the goal after `--`.
+fn parse_cluster_run(args: &[String]) -> ClusterRun {
+    let mut run = ClusterRun { profile: None, shadow: None, parallel: true, dry: false, goal: String::new() };
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => { words.extend(args[i + 1..].iter().cloned()); break; }
+            "--profile" => { run.profile = args.get(i + 1).cloned(); i += 2; }
+            "--shadow" => { run.shadow = args.get(i + 1).cloned(); i += 2; }
+            "--sequential" => { run.parallel = false; i += 1; }
+            "--dry" => { run.dry = true; i += 1; }
+            other => { words.push(other.to_string()); i += 1; }
+        }
+    }
+    run.goal = words.join(" ");
+    run
+}
 
 fn main() {
     timing::start();
@@ -463,22 +504,7 @@ fn main() {
                     }
                 }
                 "run" => {
-                    let mut profile = None;
-                    let mut shadow = None;
-                    let mut parallel = true;
-                    let mut dry = false;
-                    let mut words = Vec::new();
-                    let mut i = 2;
-                    while i < args.len() {
-                        match args[i].as_str() {
-                            "--profile" => { profile = args.get(i + 1).cloned(); i += 2; }
-                            "--shadow" => { shadow = args.get(i + 1).cloned(); i += 2; }
-                            "--sequential" => { parallel = false; i += 1; }
-                            "--dry" => { dry = true; i += 1; }
-                            other => { words.push(other.to_string()); i += 1; }
-                        }
-                    }
-                    let goal = words.join(" ");
+                    let ClusterRun { profile, shadow, parallel, dry, goal } = parse_cluster_run(&args[2..]);
                     if dry {
                         if let Some(name) = shadow.as_deref().filter(|s| !s.trim().is_empty()) {
                             if let Err(e) = clusters::profile(&ctx, name) {
@@ -521,11 +547,27 @@ fn main() {
             Ok(text) => print!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "git" => match penelope_core::git::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "pr" => match penelope_core::git::pr_cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "access" => match penelope_core::access::cli(&mut ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "permissions" => match penelope_core::permissions::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "factory" => match factories::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "cloud" => match penelope_core::cloud::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
@@ -1296,8 +1338,12 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         }
         backend::Event::Run { id, kind, title, phase, done, total, eur, state, targets } =>
             emit(serde_json::json!({"event": "run", "id": id, "kind": kind, "title": title, "phase": phase, "done": done, "total": total, "eur": eur, "state": state, "targets": targets})),
+        backend::Event::ToolOutput { id, text } => emit(serde_json::json!({"event": "tool_output", "id": id, "text": text})),
+        backend::Event::Tools { state, failed } => emit(serde_json::json!({"event": "tools", "state": state, "failed": failed})),
         backend::Event::Masked(n) => emit(serde_json::json!({"event": "masked_request", "items": n})),
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
+        backend::Event::Compact { note, path, before, after } =>
+            emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
@@ -1641,6 +1687,23 @@ mod tests {
         assert_eq!(api::run_cards(&ctx), serde_json::json!({"runs": []}));
         assert!(api::runs_text(&ctx).contains("no run is going"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn words(text: &str) -> Vec<String> { text.split(' ').map(str::to_string).collect() }
+
+    #[test]
+    fn cluster_run_reads_a_goal_after_double_dash_verbatim() {
+        let plain = parse_cluster_run(&words("--profile research --sequential write the report"));
+        assert_eq!((plain.profile.as_deref(), plain.parallel, plain.dry, plain.goal.as_str()), (Some("research"), false, false, "write the report"));
+        // Without `--` a flag in the goal is a flag.
+        assert!(parse_cluster_run(&words("--dry fix it")).dry);
+        // After `--` it is a goal, whatever it looks like.
+        let run = parse_cluster_run(&words("--profile solo -- --dry"));
+        assert_eq!((run.profile.as_deref(), run.dry, run.goal.as_str()), (Some("solo"), false, "--dry"));
+        let run = parse_cluster_run(&words("--profile solo -- --profile x --shadow y --sequential -- tail"));
+        assert_eq!((run.profile.as_deref(), run.shadow.as_deref(), run.parallel, run.goal.as_str()), (Some("solo"), None, true, "--profile x --shadow y --sequential -- tail"));
+        // An empty goal after `--` stays empty, so the usual usage error follows.
+        assert_eq!(parse_cluster_run(&words("--profile solo --")).goal, "");
     }
 }
 
