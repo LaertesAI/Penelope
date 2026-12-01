@@ -98,7 +98,7 @@ The Kerkis server says `memory_add` only, since it has no `/note`. It points at 
 
 The stored conversations are a fourth kind of pointer, `session` (id `s:SESSION`, path `sessions/ID.json`, level 3). They come
 after the notes, ranked by BM25 over the session index, and carry the best matching line of the conversation. The text of a
-session has the level of the notes of the person, so the Kerkis server shows the title only, without the line, unless it
+session has the level of the notes of the person, so the Kerkis server lists no session at all unless it
 was started with `--allow-person`.
 
 The graph behind the tool is cached per project folder and rebuilt when a map, a use count or a cluster log changed, or after 30 seconds. A rebuild reads everything again, so the first call after a write costs the cold time of the table in `docs/MEMORY.md`. The scout and worker roles may call `memory_find` (they may call `memory_go`); the judge and tool roles may not read memory.

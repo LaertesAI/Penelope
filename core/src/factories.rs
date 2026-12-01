@@ -318,6 +318,7 @@ fn spec_line(spec: &Value) -> String {
 /// The command every timer starts: the normal cluster command, or `factory run NAME` when the spec asks for a yes
 /// before each run. The outer `factory run` asks and only then starts the cluster.
 fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
+    // TODO(#95): self_exe
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
     if needs_approval_each_run(ctx, &f.profile) {
         return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
@@ -328,6 +329,7 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
+    // TODO(#95): self_exe
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
     // The timer of the task board has no profile: it runs one pass of the dispatcher.
     if f.profile == crate::tasks::TICK_PROFILE {
@@ -756,6 +758,9 @@ pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, Strin
 /// removes the narrowing, so the runs follow the settings.
 pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, String> {
     let f = find(ctx, name)?;
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return Err(format!("factory {} runs `penelope task tick`, not a cluster, so it has no permissions to set. The cards it starts follow the settings.", name));
+    }
     let clean = crate::permissions::validate(ctx, perms)?;
     let path = ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile));
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read the profile of factory {}: {}", name, e))?;
@@ -789,7 +794,10 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     }
     let all: Vec<Factory> = load(ctx)?.into_iter().filter(|x| x.name != name).collect();
     save(ctx, &all)?;
-    let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    // The task timer has no profile file; a cluster profile that happens to be called `tasks` is not its file.
+    if f.profile != crate::tasks::TICK_PROFILE {
+        let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    }
     Ok(format!("factory {} removed", name))
 }
 
@@ -1246,6 +1254,21 @@ mod tests {
             "max_models": 2, "max_steps": 3, "retries": 0, "worktree": false
         }"#).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn the_task_timer_never_touches_a_cluster_profile_named_tasks() {
+        let (ctx, dir) = ctx();
+        fs::write(dir.join(".penelope/clusters/profiles/tasks.json"), r#"{"name":"tasks","workers":[{"name":"w","role":"worker","task":"mine"}]}"#).unwrap();
+        let said = new_task_timer(&ctx, "1m", false).unwrap();
+        assert!(said.contains("task\" tick") || said.contains("task tick") || said.contains("tick"), "{}", said);
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).unwrap().profile == crate::tasks::TICK_PROFILE);
+        assert!(crate::tasks::TICK_PROFILE.contains('@'), "no profile name can hold an @");
+        let err = set_permissions(&ctx, crate::tasks::TICK_FACTORY, &json!({"web": "deny"})).unwrap_err();
+        assert!(err.contains("no permissions to set"), "{}", err);
+        remove(&ctx, crate::tasks::TICK_FACTORY).unwrap();
+        assert!(dir.join(".penelope/clusters/profiles/tasks.json").is_file(), "the real profile survives");
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).is_err());
     }
 
     #[test]

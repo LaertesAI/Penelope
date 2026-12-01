@@ -10,8 +10,8 @@
 //! in the index and indexes the sessions that differ, so a transcript that another process wrote is found as well.
 //!
 //! The text of a session is what the person typed and what the model answered, so it keeps the level of the notes of
-//! the person (level 3, see `mitos.rs`). `memory_find` shows a session's matching lines only where it shows level 3
-//! notes; elsewhere it shows the title.
+//! the person (level 3, see `mitos.rs`). `memory_find` lists sessions only where it lists level 3 notes: the built-in
+//! tool and the Kerkis server started with `--allow-person`. Without the flag no session is listed, not even a title.
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
@@ -221,8 +221,7 @@ pub fn text(ctx: &Ctx, query: &str, limit: usize) -> String {
     out
 }
 
-/// The sessions as pointers for `memory_find`, in its line format. `lines` false (no person flag) leaves the text out
-/// and shows the title only. Returns the lines and the highest level among them (0 when there are none).
+/// The sessions as pointers for `memory_find`, in its line format. `lines` false leaves the matching text out. Returns the lines and the highest level among them (0 when there are none).
 pub fn pointer_lines(ctx: &Ctx, query: &str, limit: usize, lines: bool, start: usize) -> (Vec<String>, u8) {
     let hits = search(ctx, query, limit);
     let level = if hits.is_empty() { 0 } else { LEVEL };

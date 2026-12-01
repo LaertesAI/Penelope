@@ -2046,7 +2046,7 @@ Source: gaps 3, 8 and 11 of `intern/research/Harness-Vergleich 30.11.md`. Detail
 - **Session search (`core/src/sessindex.rs`).** `.penelope/session-index.json` is an inverted index over the `user` and
   `reply` items of the transcripts. `save_transcript` updates one session; a search compares the transcript stamps and
   indexes what changed. BM25 comes from `toolsearch::bm25_term`, which `toolsearch::bm25` uses too. `memory_find` shows
-  sessions as level 3 pointers (`s:ID`); the Kerkis server shows titles only without `--allow-person`.
+  sessions as level 3 pointers (`s:ID`); the Kerkis server lists no session without `--allow-person`.
   `penelope sessions search WORDS`.
 - **Agent files (`core/src/agentfiles.rs`).** `penelope agents import --list|--from claude,codex,gemini` maps
   `.claude/agents/*.md`, `.codex/agents/*.toml` and `.gemini/agents/*.md` to one-part cluster profiles. The reader knows

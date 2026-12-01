@@ -126,7 +126,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
         "task_add" => crate::tasks::tool_add(ctx, a),
-        "task_list" => crate::tasks::tool_list(ctx, a),
+        "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
         "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),

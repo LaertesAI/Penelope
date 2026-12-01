@@ -273,8 +273,8 @@ fn find(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
         },
     };
     let pointers = crate::graph::cached_for_query(ctx, query).find(query, limit, allow_person);
-    // The sessions are level 3 text. Without the person flag the title is shown and the matching lines are not.
-    let sessions = crate::sessindex::search(ctx, query, limit);
+    // The text of a session is level 3, like the notes of the person: without the person flag no session is listed.
+    let sessions = if allow_person { crate::sessindex::search(ctx, query, limit) } else { Vec::new() };
     if pointers.is_empty() && sessions.is_empty() {
         return Ok(Reply { text: format!("unknown: nothing stored about \"{}\"; note it after the session with memory_add", one_line(query).chars().take(80).collect::<String>()), level: 1 });
     }
@@ -285,7 +285,7 @@ fn find(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
         "kind": p.kind, "score": p.score, "read": crate::graph::read_hint(&p.id),
         "_meta": {crate::mitos::EXTENSION_ID: {"l": p.level}}})).collect();
     rows.extend(sessions.iter().map(|h| json!({
-        "id": format!("s:{}", h.id), "title": h.title, "line": if allow_person { h.lines.first().cloned().unwrap_or_default() } else { String::new() },
+        "id": format!("s:{}", h.id), "title": h.title, "line": h.lines.first().cloned().unwrap_or_default(),
         "path": format!("sessions/{}.json", h.id), "L": crate::sessindex::LEVEL, "origin": "sessions", "kind": "session", "score": h.score,
         "read": "", "_meta": {crate::mitos::EXTENSION_ID: {"l": crate::sessindex::LEVEL}}})));
     reply(json!({"returned": rows.len(), "pointers": rows}), level)
@@ -418,25 +418,26 @@ mod tests {
     }
 
     #[test]
-    fn memory_find_lists_sessions_as_level_three_pointers_with_lines_only_for_the_person_flag() {
+    fn memory_find_lists_sessions_only_with_the_person_flag() {
         let tx = vec![json!({"k": "user", "t": "How do I renew the zeppelin licence?"}), json!({"k": "reply", "t": "Send form Z-9 to the harbour office."})];
         let (dir, plain) = server("find-session", false);
         let ctx = crate::config::load(&dir.join(".penelope"));
         crate::sessions::record(&ctx, "s1", "zeppelin licence", 1, (1, 1)).unwrap();
         crate::sessions::save_transcript(&ctx, "s1", &tx);
         let out = exchange(&plain, &[call(1, "memory_find", json!({"query": "zeppelin licence"}))]);
-        let found = payload(&out[0]);
-        assert_eq!((found["pointers"][0]["id"].as_str(), found["pointers"][0]["kind"].as_str()), (Some("s:s1"), Some("session")));
-        assert_eq!(found["pointers"][0]["title"], "zeppelin licence");
-        assert_eq!(found["pointers"][0]["line"], "", "titles only without the person flag");
-        assert_eq!(out[0]["result"]["_meta"][EXTENSION_ID]["l"], 3);
+        let text = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("unknown:") && !text.contains("s:s1") && !text.contains("sessions/"), "no session without the person flag: {}", text);
+        assert_eq!(out[0]["result"]["_meta"][EXTENSION_ID]["l"], 1);
         let _ = fs::remove_dir_all(&dir);
         let (dir2, allowed) = server("find-session-person", true);
         let ctx2 = crate::config::load(&dir2.join(".penelope"));
         crate::sessions::record(&ctx2, "s1", "zeppelin licence", 1, (1, 1)).unwrap();
         crate::sessions::save_transcript(&ctx2, "s1", &tx);
         let out = exchange(&allowed, &[call(1, "memory_find", json!({"query": "zeppelin licence"}))]);
-        assert_eq!(payload(&out[0])["pointers"][0]["line"], "How do I renew the zeppelin licence?");
+        let found = payload(&out[0]);
+        assert_eq!((found["pointers"][0]["id"].as_str(), found["pointers"][0]["kind"].as_str(), found["pointers"][0]["L"].as_u64()), (Some("s:s1"), Some("session"), Some(3)));
+        assert_eq!(found["pointers"][0]["line"], "How do I renew the zeppelin licence?");
+        assert_eq!(out[0]["result"]["_meta"][EXTENSION_ID]["l"], 3);
         let _ = fs::remove_dir_all(&dir2);
     }
 

@@ -51,6 +51,7 @@ const WORK_TOOLS: &[&str] = &[
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve",
+    "task_add", "task_list", "task_done",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
@@ -59,6 +60,7 @@ const AGENTS_TOOLS: &[&str] = &[
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve",
+    "task_add", "task_list", "task_done",
 ];
 
 fn default_tools(name: &str) -> Vec<String> {

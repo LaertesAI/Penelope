@@ -31,7 +31,11 @@ One pass of the dispatcher (`penelope task tick`):
    runs it again. After `tasks.retries` retries (2) it is `blocked` (inbox: `task_blocked`). A card that the model
    closed with `task_done` during its run keeps that state.
 
-The second attempt gets the error of the first and its last stored step in the prompt.
+The second attempt gets the error of the first and its last stored step in the prompt. Title, body and results are
+masked like tool output (`tools::guard`) when they go into a prompt. A card that `task_add` or `task_done` wrote in a
+session that had read outside text carries `tainted` (the source), and the prompt of that card and of the cards that
+read its result says so. `task_add` and `task_done` are delegate calls: after outside text the person is asked first.
+A `cluster` card finds its cluster by the task text (`Task card ID:`) while it runs and stores the id at once.
 
 Settings (`tasks` in the settings): `max_in_progress` 1, `retries` 2, `stale_secs` 120, `heartbeat_secs` 10,
 `timeout_secs` 3600, `cluster_stale_secs` 900.
@@ -100,7 +104,7 @@ penelope sessions search WORDS
 
 `memory_find` appends the sessions after the notes as pointers with the id `s:SESSIONID`, level 3 and the matching
 line. The text of a session is level 3 like the notes of the person: the Kerkis MCP server (`penelope mcp serve
-kerkis`) shows the title only unless it was started with `--allow-person`.
+kerkis`) lists no session unless it was started with `--allow-person`.
 
 ## Agent files of other harnesses
 
