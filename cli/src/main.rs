@@ -65,7 +65,18 @@ penelope factory approve [NAME] yes|no
                               answer the runs that wait for a yes (the spec asks for approval of each run) without the interface
 penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
                               what the runs of a factory may do; ask refuses in a timer run
+penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]
+                              create a hosted factory at the Laertes account backend instead of a local timer
+penelope cloud login|logout|status|plans|factories
+                              the Laertes account: the key is read from stdin, never from the command line
+penelope cloud factory stop|start|rm NAME
+                              stop, start or delete a hosted factory
+penelope cloud agent [--once]
+                              on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+penelope git hosts | branch [NAME] [--json]        GitHub (gh) and GitLab (glab) sign-in, the state of a branch
+penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes
+penelope access [full|dangerous|every] [--json]   full access, ask before dangerous commands, ask before every command
                               switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
@@ -86,8 +97,9 @@ penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace
 penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
                               manage a session; ID is a full id, an id prefix that only one session has, or #N for
-                              line N of the list; fork copies the transcript and the history of an endpoint session;
-                              delete also removes its checkpoints
+                              line N of the list; fork copies the transcript and the history of a session (a claude
+                              session goes on from its transcript), fork ID --at N keeps it up to request N;
+                              cut ID N --yes drops request N and everything after it; delete also removes its checkpoints
 penelope inbox [list|unread|read ID|read-all|clear|json]
                               the events of factories, clusters, workflows, the memory and other sessions (.penelope/inbox.jsonl)
 penelope task add TITLE [--body TEXT] [--after t1,t2] [--cluster PROFILE]
@@ -177,7 +189,8 @@ penelope orchestrate TEXT      run an agent from a $name(...) call or from a pla
 penelope brain [--write]       the memory map as a graph; --write makes an Obsidian vault
 penelope consolidate          take the lasting rules of the last session into the shared memory
 penelope plugin install LINK|NAME  clone a plugin from git, or take NAME / NAME@MARKETPLACE / owner/repo from the marketplaces of Claude Code; check it and register it
-penelope plugin import        take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
+penelope plugin import [--list] [--from claude-code,claude-desktop,opencode,codex,cursor,skills]
+                              take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
 penelope plugin status [--probe]
                               what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
@@ -209,6 +222,36 @@ penelope work diff NAME       the patch the worker made, without touching the li
 penelope work apply NAME      apply that patch to the live tree
 penelope work remove NAME     remove the worktree (--force discards changes)
 penelope doctor               check the programs and models Penelope needs";
+
+/// The settings of `penelope cluster run`.
+#[derive(Debug, PartialEq)]
+struct ClusterRun {
+    profile: Option<String>,
+    shadow: Option<String>,
+    parallel: bool,
+    dry: bool,
+    goal: String,
+}
+
+/// Reads the arguments after `cluster run`. A bare `--` ends the options: everything after it is the goal, so a goal
+/// that starts with `--` (for example `--dry`) is a goal and not a flag. Factory timers write the goal after `--`.
+fn parse_cluster_run(args: &[String]) -> ClusterRun {
+    let mut run = ClusterRun { profile: None, shadow: None, parallel: true, dry: false, goal: String::new() };
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => { words.extend(args[i + 1..].iter().cloned()); break; }
+            "--profile" => { run.profile = args.get(i + 1).cloned(); i += 2; }
+            "--shadow" => { run.shadow = args.get(i + 1).cloned(); i += 2; }
+            "--sequential" => { run.parallel = false; i += 1; }
+            "--dry" => { run.dry = true; i += 1; }
+            other => { words.push(other.to_string()); i += 1; }
+        }
+    }
+    run.goal = words.join(" ");
+    run
+}
 
 fn main() {
     timing::start();
@@ -469,22 +512,7 @@ fn main() {
                     }
                 }
                 "run" => {
-                    let mut profile = None;
-                    let mut shadow = None;
-                    let mut parallel = true;
-                    let mut dry = false;
-                    let mut words = Vec::new();
-                    let mut i = 2;
-                    while i < args.len() {
-                        match args[i].as_str() {
-                            "--profile" => { profile = args.get(i + 1).cloned(); i += 2; }
-                            "--shadow" => { shadow = args.get(i + 1).cloned(); i += 2; }
-                            "--sequential" => { parallel = false; i += 1; }
-                            "--dry" => { dry = true; i += 1; }
-                            other => { words.push(other.to_string()); i += 1; }
-                        }
-                    }
-                    let goal = words.join(" ");
+                    let ClusterRun { profile, shadow, parallel, dry, goal } = parse_cluster_run(&args[2..]);
                     if dry {
                         if let Some(name) = shadow.as_deref().filter(|s| !s.trim().is_empty()) {
                             if let Err(e) = clusters::profile(&ctx, name) {
@@ -527,11 +555,27 @@ fn main() {
             Ok(text) => print!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "git" => match penelope_core::git::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "pr" => match penelope_core::git::pr_cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "access" => match penelope_core::access::cli(&mut ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "permissions" => match penelope_core::permissions::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "factory" => match factories::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "cloud" => match penelope_core::cloud::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
@@ -557,6 +601,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "agents" => print!("{}", agents::list(&ctx)),
+        "skills" if args.len() > 1 => match penelope_core::skillcare::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "skills" => print!("{}", skills_list(&ctx)),
         "run-agent" => {
             let name = args.get(1).cloned().unwrap_or_default();
@@ -1057,6 +1105,17 @@ fn main() {
             }
             Some("add") => print_checked(plugins::add(&ctx, &args[2])),
             Some("install") => print_checked(plugins::install(&ctx, &args[2])),
+            Some("import") if args.iter().any(|a| a == "--list") => {
+                println!("{}", serde_json::to_string_pretty(&plugins::sources_json(&ctx)).unwrap_or_default());
+            }
+            Some("import") if args.iter().any(|a| a.starts_with("--from")) => {
+                let from = args.iter().position(|a| a == "--from").and_then(|i| args.get(i + 1)).cloned()
+                    .or_else(|| args.iter().find_map(|a| a.strip_prefix("--from=").map(String::from))).unwrap_or_default();
+                let wanted: Vec<String> = from.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                let lines = plugins::import_from(&ctx, &wanted);
+                if lines.is_empty() { println!("nothing to import from {}", from); }
+                for line in lines { println!("{}", line); }
+            }
             Some("import") => {
                 let lines = plugins::import_all(&ctx);
                 if lines.is_empty() { println!("no new plugin found in the folders of other harnesses"); }
@@ -1299,6 +1358,8 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         }
         backend::Event::Run { id, kind, title, phase, done, total, eur, state, targets } =>
             emit(serde_json::json!({"event": "run", "id": id, "kind": kind, "title": title, "phase": phase, "done": done, "total": total, "eur": eur, "state": state, "targets": targets})),
+        backend::Event::ToolOutput { id, text } => emit(serde_json::json!({"event": "tool_output", "id": id, "text": text})),
+        backend::Event::Tools { state, failed } => emit(serde_json::json!({"event": "tools", "state": state, "failed": failed})),
         backend::Event::Masked(n) => emit(serde_json::json!({"event": "masked_request", "items": n})),
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
         backend::Event::Compact { note, path, before, after } =>
@@ -1458,8 +1519,8 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
                 for id in tools::consolidate(ctx, &[text.to_string()]) {
                     loom::say(&format!("kept for every project: {}", id));
                 }
-                if let Some(name) = skills::from_trace(ctx, text, &chat.trace) {
-                    loom::say(&format!("learned skill: {}", name));
+                if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace, chat.taint()) {
+                    loom::say(&format!("skill: {}", line));
                 }
             }
             true
@@ -1576,17 +1637,16 @@ fn route_text(ctx: &config::Ctx) -> String {
 }
 
 fn skills_list(ctx: &config::Ctx) -> String {
-    let local = penelope_core::skills::list(ctx);
-    let mut out = String::new();
-    for (name, description) in &local {
-        out.push_str(&format!("{} — {} (learned here)\n", name, description));
+    let mut out = penelope_core::skillcare::list_text(ctx);
+    if out.starts_with("no skill yet") {
+        out.clear();
     }
     for p in plugins::load(ctx)["plugins"].as_array().cloned().unwrap_or_default() {
         for s in p["skills"].as_array().cloned().unwrap_or_default() {
             out.push_str(&format!("{} — {} (plugin {})\n", s["name"].as_str().unwrap_or("?"), s["description"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("?")));
         }
     }
-    if out.is_empty() { "no skill yet. A turn with 5 or more tool calls writes one, or the model writes one with skill_new.".to_string() } else { out }
+    if out.is_empty() { "no skill yet. Penelope writes one only when it pays off: a new language in the project, a long iteration you accepted, or the same procedure three times. penelope skills list|show|why|pin|unpin|lock|archive|restore|care [--dry-run].".to_string() } else { out }
 }
 
 fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
@@ -1646,6 +1706,23 @@ mod tests {
         assert_eq!(api::run_cards(&ctx), serde_json::json!({"runs": []}));
         assert!(api::runs_text(&ctx).contains("no run is going"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn words(text: &str) -> Vec<String> { text.split(' ').map(str::to_string).collect() }
+
+    #[test]
+    fn cluster_run_reads_a_goal_after_double_dash_verbatim() {
+        let plain = parse_cluster_run(&words("--profile research --sequential write the report"));
+        assert_eq!((plain.profile.as_deref(), plain.parallel, plain.dry, plain.goal.as_str()), (Some("research"), false, false, "write the report"));
+        // Without `--` a flag in the goal is a flag.
+        assert!(parse_cluster_run(&words("--dry fix it")).dry);
+        // After `--` it is a goal, whatever it looks like.
+        let run = parse_cluster_run(&words("--profile solo -- --dry"));
+        assert_eq!((run.profile.as_deref(), run.dry, run.goal.as_str()), (Some("solo"), false, "--dry"));
+        let run = parse_cluster_run(&words("--profile solo -- --profile x --shadow y --sequential -- tail"));
+        assert_eq!((run.profile.as_deref(), run.shadow.as_deref(), run.parallel, run.goal.as_str()), (Some("solo"), None, true, "--profile x --shadow y --sequential -- tail"));
+        // An empty goal after `--` stays empty, so the usual usage error follows.
+        assert_eq!(parse_cluster_run(&words("--profile solo --")).goal, "");
     }
 }
 

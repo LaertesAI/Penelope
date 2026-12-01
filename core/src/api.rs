@@ -162,6 +162,7 @@ pub fn settings_json(ctx: &Ctx) -> Value {
         "sandbox": ctx.cfg["sandbox"].as_str().unwrap_or("off"),
         "run_policy": ctx.cfg["run_policy"].as_str().unwrap_or("safe"),
         "edit_policy": ctx.cfg["edit_policy"].as_str().unwrap_or("ask"),
+        "access": crate::access::rows(&ctx.cfg),
         "eurykleia": ctx.cfg["eurykleia"].as_str().unwrap_or("on"),
         "delegate": ctx.cfg["delegate"].as_str().unwrap_or("auto"),
         "mode": ctx.cfg["mode"].as_str().unwrap_or("auto"),
@@ -230,8 +231,15 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
         }
         Some(_) => return Err("mode must be a string".to_string()),
     };
+    // An access level sets both policies; the policy fields of the same patch are then not taken.
+    let new_access = match patch.get("access") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(crate::access::preset(&mut cfg, name)?),
+        Some(_) => return Err("access must be a string".to_string()),
+    };
     for key in allowed {
-        if new_mode.is_some() && ["run_policy", "edit_policy", "delegate"].contains(&key) {
+        if (new_mode.is_some() && ["run_policy", "edit_policy", "delegate"].contains(&key))
+            || (new_access.is_some() && ["run_policy", "edit_policy"].contains(&key)) {
             continue;
         }
         if let Some(value) = patch.get(key) {
@@ -674,6 +682,11 @@ mod tests {
         .is_ok());
         assert_eq!(ctx.cfg["sandbox"], "bwrap");
         assert!(ctx.cfg["api_key"].is_null());
+        assert!(save_settings(&mut ctx, &json!({"access": "full", "run_policy": "safe"})).is_ok());
+        assert_eq!((ctx.cfg["run_policy"].as_str(), ctx.cfg["edit_policy"].as_str()), (Some("all"), Some("all")), "the level wins over a policy field");
+        assert_eq!(settings_json(&ctx)["access"]["current"], "full");
+        assert!(save_settings(&mut ctx, &json!({"access": "nope"})).unwrap_err().starts_with("NOT set."));
+        assert_eq!(ctx.cfg["run_policy"], "all", "nothing changes on a wrong level");
         assert!(save_settings(&mut ctx, &json!({"prices": {"x": [1]}})).is_err());
         assert!(save_settings(&mut ctx, &json!({"prices": {"x": [1.0, 2.0]}})).is_ok());
         assert_eq!(ctx.cfg["prices"]["x"], json!([1.0, 2.0]));

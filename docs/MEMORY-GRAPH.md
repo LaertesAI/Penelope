@@ -1,4 +1,21 @@
-# Memory graph
+# Memory and the knowledge map
+
+Penelope keeps notes between sessions in a tree of waypoints. The German interface calls it "Gedächtnis". This page gives the overview, then the graph view of the same notes.
+
+## Overview
+
+- **Waypoints.** Notes live at waypoints under `.penelope/memory/`, for example `java/microservices/api`. A lookup (`memory_go`, `penelope memory go QUERY`) follows signposts one level at a time and never searches all notes. A finished walk is stored, so the same request jumps to its waypoint.
+- **Writing.** `memory_note` and `penelope memory note [--path a/b] TEXT` store a rule or fact. Without a path the note is filed by language or topic. `penelope memory unravel [N]` takes back the last N notes, and `/forget TEXT` removes one.
+- **Learning.** After each answer the weaker model files lasting rules of the user at a waypoint (`auto_learn`). After a failed or refused tool call it files up to 3 lessons under the waypoint `tools`. A lesson is written by a model and is not checked, so `unravel` takes a wrong one back.
+- **Shared memory.** `scope global` and a shared map (`~/.penelope/global-memory`, or `global_memory` in the settings) serve every project. `penelope consolidate` keeps rules and complaints of the last session without a model call.
+- **Whiteboard.** Short-term memory that every part, cluster and session of one project shares. After 72 hours it is consolidated into the notes. See [`WHITEBOARD.md`](WHITEBOARD.md). It is off by default because the handover test did not meet its rule, see [`RESEARCH.md`](RESEARCH.md).
+- **Views.** `penelope memory map` prints the tree, `/brain` draws it as a graph, `penelope brain --write` writes an Obsidian vault of Markdown files with `[[links]]`. `penelope memory find QUERY` returns pointers to the nodes that hold an answer.
+- **Privacy.** The graph export and the Kerkis memory server leave out level 3 (person) nodes, which includes the notes you wrote, unless you pass `--include-person` or `--allow-person`.
+- **Speed and quality.** Measured on synthetic stores with no model call: [`MEMORY.md`](MEMORY.md).
+
+<p align="center"><img src="screens/brain-0.11.0.png" alt="The brain screen: the memory map as a tree with four waypoints and two notes" width="80%"></p>
+
+## The graph
 
 The memory of Penelope is a tree of waypoints with notes. The graph view turns it into a graph with cross-links, shows it in the terminal, exports it, and gives models a pointer tool. Nothing here calls a model or the network.
 
@@ -105,4 +122,4 @@ The graph behind the tool is cached per project folder and rebuilt when a map, a
 
 ## Not part of this feature
 
-The nightly COAA cassettes for local models are not built here.
+Nightly recorded runs against local models are not built here.

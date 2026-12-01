@@ -167,9 +167,13 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "board_pin" => crate::board::tool_pin(ctx, a),
         "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
+        "skill_new" if !ctx.cfg["skills"]["allow_skill_new"].as_bool().unwrap_or(false) => Err(
+            "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Do not retry. Keep the procedure in your answer or in a memory_note; the person can set skills.allow_skill_new to true to let a model write a skill by hand.".to_string()),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
         "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
         "pr_create" => Ok(tools::pr_create(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"))),
+        "pr_view" => Ok(crate::git::pr_view_tool(ctx, &s("pr"), &s("cwd"))),
+        "pr_merge" => Ok(crate::git::pr_merge_tool(ctx, &s("pr"), &s("method"), &s("cwd"))),
         "check" => Ok(tools::check(ctx, &s("claim"), &s("evidence"))),
         "verify_fix" => Ok(crate::checker::verify(ctx, a)),
         "scouts" => Ok(tools::scouts(ctx, &a["tasks"], &s("cwd"))),
@@ -329,6 +333,12 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
+    if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
+        if !path.trim().is_empty() {
+            let _ = std::fs::write(path.trim(), std::process::id().to_string());
+        }
+    }
     // Fabrik-H8.2: optional warm-up. The first `memory_find` otherwise builds the graph in the request path.
     if std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
         let _ = crate::graph::cached(ctx);

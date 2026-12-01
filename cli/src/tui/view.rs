@@ -812,7 +812,7 @@ fn plugin_rows(app: &App) -> Vec<Row> {
         ("cursor".into(), if app.side.cursor { "● own cursor".into() } else { "○ no cursor command".into() }, if app.side.cursor { SEA } else { DIM }),
         ("plugins".into(), format!("{}", app.side.plugins), PAPER),
         ("clusters".into(), if app.side.clusters > 0 { format!("{} working", app.side.clusters) } else { "none working".to_string() }, if app.side.clusters > 0 { CLAY } else { DIM }),
-        ("policy".into(), app.ctx.cfg["run_policy"].as_str().unwrap_or("safe").to_string(), PAPER),
+        ("access".into(), penelope_core::access::current(&app.ctx.cfg).to_string(), PAPER),
     ]
 }
 

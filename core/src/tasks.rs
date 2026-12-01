@@ -592,8 +592,7 @@ fn cluster_of_card(ctx: &Ctx, id: &str, since: u64) -> Option<crate::clusters::C
 /// verdict from the exit code (a cluster also from its state).
 pub fn run_card(ctx: &Ctx, card: &Card) -> Result<String, String> {
     use std::process::{Command, Stdio};
-    // TODO(#95): self_exe
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the penelope program: {}", e))?;
+    let exe = crate::platform::self_exe()?;          // after an update the running file is "(deleted)": take the live one
     let log = log_path(ctx, &card.id);
     fs::create_dir_all(log.parent().unwrap()).map_err(|e| format!("cannot make {}: {}", log.display(), e))?;
     let out = fs::File::create(&log).map_err(|e| format!("cannot write {}: {}", log.display(), e))?;

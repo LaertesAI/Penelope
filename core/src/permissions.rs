@@ -73,7 +73,7 @@ pub const GROUPS: &[Group] = &[
     Group { key: "shell", label: "Shell commands", what: "run commands, background jobs, fix checks and the tools Penelope wrote",
             tools: &["run", "job_start", "verify_fix"] },
     Group { key: "write", label: "File changes", what: "write, edit, unzip, undo, commit and pull requests",
-            tools: &["write", "edit", "unzip", "undo", "git_commit", "pr_create"] },
+            tools: &["write", "edit", "unzip", "undo", "git_commit", "pr_create", "pr_merge"] },
     Group { key: "computer", label: "Computer use", what: "screen, pointer, clicks and the clipboard",
             tools: &["computer", "screen", "cursor", "clipboard"] },
     Group { key: "create", label: "New extensions", what: "new tools, skills, plugins, mods, factories, apps, workflows and cluster profiles",

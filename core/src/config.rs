@@ -37,6 +37,7 @@ pub fn default_config() -> Value {
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
+        "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},
@@ -61,7 +62,7 @@ pub fn default_config() -> Value {
         "global_memory": null,
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "ask": {"timeout_secs": 900, "clarify": "often", "refine": "auto"},
         "permissions": {},
         "hooks": {},
         "hooks_enabled": true,
@@ -243,7 +244,7 @@ fn apply_policy_env(cfg: &mut Value) {
 
 fn apply_policy(cfg: &mut Value, run: Option<&str>, edit: Option<&str>) {
     for (key, value, allowed) in [
-        ("run_policy", run, &["safe", "all"][..]),
+        ("run_policy", run, &["safe", "all", "ask"][..]),
         ("edit_policy", edit, &["ask", "all", "never"][..]),
     ] {
         if let Some(value) = value.map(str::trim).filter(|v| allowed.contains(v)) {
