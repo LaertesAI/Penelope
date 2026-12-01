@@ -34,6 +34,7 @@ pub fn default_config() -> Value {
         "research": {"max_rounds": 3, "max_parallel": 3, "pages_per_sub": 4, "page_chars": 12000, "max_queries": 3, "max_searches": 3, "max_checks": 80, "default_price": [3.0, 15.0]},
         "reader": {"enabled": true, "url": "", "api_key_env": "PENELOPE_READER_API_KEY"},
         "privacy": "rules",
+        "language": "auto",
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
@@ -168,6 +169,7 @@ pub fn load(root: &Path) -> Ctx {
         let _ = fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
     }
     apply_policy_env(&mut cfg);
+    crate::i18n::configure(&cfg);
     Ctx { root: root.to_path_buf(), cfg }
 }
 

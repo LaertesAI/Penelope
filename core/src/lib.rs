@@ -91,6 +91,7 @@ pub mod orch;
 pub mod platform;
 pub mod panel;
 pub mod permissions;
+pub mod i18n;
 pub mod pii;
 pub mod marketplace;
 pub mod plugins;

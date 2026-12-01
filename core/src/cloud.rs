@@ -8,6 +8,7 @@
 
 use crate::config::Ctx;
 use crate::factories;
+use crate::i18n::{pick, Lang};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -1032,8 +1033,8 @@ impl Credits {
         let t = text.trim();
         if t.eq_ignore_ascii_case("unlimited") { Some(Credits::Unlimited) } else { t.parse().ok().map(Credits::Count) }
     }
-    fn show(&self) -> String {
-        match self { Credits::Count(n) => n.to_string(), Credits::Unlimited => "unlimited".to_string() }
+    fn show_in(&self, lang: Lang) -> String {
+        match self { Credits::Count(n) => n.to_string(), Credits::Unlimited => pick(lang, "unlimited", "unbegrenzt", "ilimitado").to_string() }
     }
 }
 
@@ -1126,34 +1127,73 @@ impl QuotaInfo {
         best.map(|(name, _, reset)| (name, reset))
     }
 
-    fn left_line(&self) -> String {
-        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
-        format!("5h {}, 7d {}, month {}", show(&self.left_5h), show(&self.left_7d), show(&self.left_month))
+    fn left_line(&self, lang: Lang) -> String {
+        let show = |c: &Option<Credits>| c.map(|c| c.show_in(lang)).unwrap_or_else(|| pick(lang, "unknown", "unbekannt", "desconocido").to_string());
+        format!("5h {}, 7d {}, {} {}", show(&self.left_5h), show(&self.left_7d), pick(lang, "month", "Monat", "mes"), show(&self.left_month))
     }
 
     /// The two lines shown at `warn` and `critical`: what is left, then what to do, chosen from the numbers.
     pub fn notice(&self, now: u64) -> String {
+        self.notice_in(now, crate::i18n::current())
+    }
+
+    /// The same notice in English, German or Spanish. At `stopped` it says that the credits are used up and what to do.
+    pub fn notice_in(&self, now: u64, lang: Lang) -> String {
+        let stopped = self.state == "stopped";
         let used = if self.state == "critical" { "95 %" } else { "80 %" };
-        let mut out = format!("Laertes credits {}: {} or more of a limit is used. Left: {}.", self.state, used, self.left_line());
+        let left = self.left_line(lang);
+        let mut out = match (self.state.as_str(), lang) {
+            ("stopped", Lang::En) => format!("Laertes credits stopped: no request goes out until credits are free again. Left: {}.", left),
+            ("stopped", Lang::De) => format!("Laertes-Guthaben gestoppt: keine Anfrage geht hinaus, bis wieder Guthaben frei ist. \u{dc}brig: {}.", left),
+            ("stopped", Lang::Es) => format!("Cr\u{e9}ditos de Laertes detenidos: no sale ninguna solicitud hasta que haya cr\u{e9}ditos libres. Quedan: {}.", left),
+            (_, Lang::En) => format!("Laertes credits {}: {} or more of a limit is used. Left: {}.", self.state, used, left),
+            (state, Lang::De) => format!("Laertes-Guthaben {}: {} oder mehr eines Limits sind verbraucht. \u{dc}brig: {}.", if state == "critical" { "kritisch" } else { "Warnung" }, used, left),
+            (state, Lang::Es) => format!("Cr\u{e9}ditos de Laertes {}: se us\u{f3} {} o m\u{e1}s de un l\u{ed}mite. Quedan: {}.", if state == "critical" { "cr\u{ed}tico" } else { "en aviso" }, used, left),
+        };
         let mut steps: Vec<String> = Vec::new();
         match self.tight() {
             Some((window, reset)) if window != "month" => {
                 if reset > now {
-                    steps.push(format!("Wait until {} ({} min) for the {} window to free credits.", local_time(reset, now), (reset - now).div_ceil(60), window));
+                    let (at, min) = (local_time(reset, now), (reset - now).div_ceil(60));
+                    steps.push(match lang {
+                        Lang::En => format!("Wait until {} ({} min) for the {} window to free credits.", at, min, window),
+                        Lang::De => format!("Warte bis {} ({} Min.), dann gibt das {}-Fenster Guthaben frei.", at, min, window),
+                        Lang::Es => format!("Espera hasta las {} ({} min) para que la ventana de {} libere cr\u{e9}ditos.", at, min, window),
+                    });
                 }
             }
             Some(_) => {
-                if self.payg_limit == 0 {
-                    steps.push("The month is nearly used: set a pay-as-you-go spending limit or upgrade the plan (penelope cloud plans).".to_string());
-                } else if self.payg_spent < self.payg_limit {
-                    steps.push(format!("The month is nearly used: pay-as-you-go has room ({} of {} credits spent); raise the limit or upgrade the plan to go further.", self.payg_spent, self.payg_limit));
+                let (spent, limit) = (self.payg_spent, self.payg_limit);
+                steps.push(if self.payg_limit == 0 {
+                    match (lang, stopped) {
+                        (Lang::En, false) => "The month is nearly used: set a pay-as-you-go spending limit or upgrade the plan (penelope cloud plans).".to_string(),
+                        (Lang::En, true) => "The month is used up: set a pay-as-you-go spending limit or upgrade the plan (penelope cloud plans).".to_string(),
+                        (Lang::De, false) => "Der Monat ist fast verbraucht: setze ein Pay-as-you-go-Ausgabenlimit oder wechsle den Tarif (penelope cloud plans).".to_string(),
+                        (Lang::De, true) => "Der Monat ist verbraucht: setze ein Pay-as-you-go-Ausgabenlimit oder wechsle den Tarif (penelope cloud plans).".to_string(),
+                        (Lang::Es, false) => "El mes casi se ha agotado: fija un l\u{ed}mite de gasto de pago por uso o mejora el plan (penelope cloud plans).".to_string(),
+                        (Lang::Es, true) => "El mes se ha agotado: fija un l\u{ed}mite de gasto de pago por uso o mejora el plan (penelope cloud plans).".to_string(),
+                    }
+                } else if spent < limit {
+                    match lang {
+                        Lang::En => format!("The month is nearly used: pay-as-you-go has room ({} of {} credits spent); raise the limit or upgrade the plan to go further.", spent, limit),
+                        Lang::De => format!("Der Monat ist fast verbraucht: Pay-as-you-go hat Spielraum ({} von {} Credits ausgegeben); erh\u{f6}he das Limit oder wechsle den Tarif, um weiterzumachen.", spent, limit),
+                        Lang::Es => format!("El mes casi se ha agotado: el pago por uso tiene margen ({} de {} cr\u{e9}ditos gastados); sube el l\u{ed}mite o mejora el plan para seguir.", spent, limit),
+                    }
                 } else {
-                    steps.push(format!("The month is nearly used and the pay-as-you-go limit is reached ({} of {} credits): raise the limit or upgrade the plan.", self.payg_spent, self.payg_limit));
-                }
+                    match lang {
+                        Lang::En => format!("The month is nearly used and the pay-as-you-go limit is reached ({} of {} credits): raise the limit or upgrade the plan.", spent, limit),
+                        Lang::De => format!("Der Monat ist fast verbraucht und das Pay-as-you-go-Limit ist erreicht ({} von {} Credits): erh\u{f6}he das Limit oder wechsle den Tarif.", spent, limit),
+                        Lang::Es => format!("El mes casi se ha agotado y se alcanz\u{f3} el l\u{ed}mite de pago por uso ({} de {} cr\u{e9}ditos): sube el l\u{ed}mite o mejora el plan.", spent, limit),
+                    }
+                });
             }
             None => {}
         }
-        steps.push("Or switch to a cheaper model: penelope provider use laertes --model NAME (in the TUI: /model).".to_string());
+        steps.push(match lang {
+            Lang::En => "Or switch to a cheaper model: penelope provider use laertes --model NAME (in the TUI: /model).".to_string(),
+            Lang::De => "Oder wechsle zu einem g\u{fc}nstigeren Modell: penelope provider use laertes --model NAME (in der TUI: /model).".to_string(),
+            Lang::Es => "O cambia a un modelo m\u{e1}s barato: penelope provider use laertes --model NAME (en la TUI: /model).".to_string(),
+        });
         out.push('\n');
         out.push_str(&steps.join(" "));
         out
@@ -1161,25 +1201,56 @@ impl QuotaInfo {
 
     /// The block of `cloud status`.
     pub fn status_text(&self, now: u64) -> String {
-        let reset = |at: u64| if at == 0 { "window is empty".to_string() } else if at > now { format!("oldest credits leave at {} (in {} min)", local_time(at, now), (at - now).div_ceil(60)) } else { "oldest credits have left".to_string() };
-        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
-        let mut out = format!("\nCredits (Messages API; 1 credit = 1 cent) · state {} · model {} · region {}\n", if self.state.is_empty() { "unknown" } else { &self.state },
-                              if self.model.is_empty() { "unknown" } else { &self.model }, if self.region.is_empty() { "unknown" } else { &self.region });
-        out.push_str(&format!("  5h window  {:>10} left · {}\n", show(&self.left_5h), reset(self.reset_5h)));
-        out.push_str(&format!("  7d window  {:>10} left · {}\n", show(&self.left_7d), reset(self.reset_7d)));
-        out.push_str(&format!("  month      {:>10} left · next month starts {}\n", show(&self.left_month), if self.reset_month == 0 { "unknown".to_string() } else { local_time(self.reset_month, now) }));
+        self.status_text_in(now, crate::i18n::current())
+    }
+
+    pub fn status_text_in(&self, now: u64, lang: Lang) -> String {
+        let reset = |at: u64| if at == 0 { pick(lang, "window is empty".to_string(), "Fenster ist leer".into(), "la ventana est\u{e1} vac\u{ed}a".into()) }
+            else if at > now { let (t, m) = (local_time(at, now), (at - now).div_ceil(60));
+                pick(lang, format!("oldest credits leave at {} (in {} min)", t, m), format!("\u{e4}lteste Credits verfallen um {} (in {} Min.)", t, m), format!("los cr\u{e9}ditos m\u{e1}s antiguos salen a las {} (en {} min)", t, m)) }
+            else { pick(lang, "oldest credits have left".to_string(), "\u{e4}lteste Credits sind verfallen".into(), "los cr\u{e9}ditos m\u{e1}s antiguos ya salieron".into()) };
+        let show = |c: &Option<Credits>| c.map(|c| c.show_in(lang)).unwrap_or_else(|| pick(lang, "unknown", "unbekannt", "desconocido").to_string());
+        let unknown = pick(lang, "unknown", "unbekannt", "desconocido");
+        let (state, model, region) = (if self.state.is_empty() { unknown } else { &self.state }, if self.model.is_empty() { unknown } else { &self.model }, if self.region.is_empty() { unknown } else { &self.region });
+        let mut out = match lang {
+            Lang::En => format!("\nCredits (Messages API; 1 credit = 1 cent) \u{b7} state {} \u{b7} model {} \u{b7} region {}\n", state, model, region),
+            Lang::De => format!("\nGuthaben (Messages API; 1 Credit = 1 Cent) \u{b7} Zustand {} \u{b7} Modell {} \u{b7} Region {}\n", state, model, region),
+            Lang::Es => format!("\nCr\u{e9}ditos (Messages API; 1 cr\u{e9}dito = 1 c\u{e9}ntimo) \u{b7} estado {} \u{b7} modelo {} \u{b7} regi\u{f3}n {}\n", state, model, region),
+        };
+        let (left, win, month) = (pick(lang, "left", "\u{fc}brig", "quedan"), pick(lang, "window", "Fenster", "ventana"), pick(lang, "month", "Monat", "mes"));
+        out.push_str(&format!("  5h {}  {:>10} {} \u{b7} {}\n", win, show(&self.left_5h), left, reset(self.reset_5h)));
+        out.push_str(&format!("  7d {}  {:>10} {} \u{b7} {}\n", win, show(&self.left_7d), left, reset(self.reset_7d)));
+        let next = if self.reset_month == 0 { unknown.to_string() } else { local_time(self.reset_month, now) };
+        out.push_str(&format!("  {:<10} {:>10} {} \u{b7} {} {}\n", month, show(&self.left_month), left,
+                              pick(lang, "next month starts", "n\u{e4}chster Monat beginnt", "el mes siguiente empieza"), next));
         if self.payg_limit == 0 {
-            out.push_str("  pay-as-you-go  off (limit 0)\n");
+            out.push_str(&format!("  pay-as-you-go  {}\n", pick(lang, "off (limit 0)", "aus (Limit 0)", "desactivado (l\u{ed}mite 0)")));
         } else {
-            out.push_str(&format!("  pay-as-you-go  {} of {} credits spent this month\n", self.payg_spent, self.payg_limit));
+            out.push_str(&format!("  pay-as-you-go  {}\n", match lang {
+                Lang::En => format!("{} of {} credits spent this month", self.payg_spent, self.payg_limit),
+                Lang::De => format!("{} von {} Credits diesen Monat ausgegeben", self.payg_spent, self.payg_limit),
+                Lang::Es => format!("{} de {} cr\u{e9}ditos gastados este mes", self.payg_spent, self.payg_limit),
+            }));
         }
+        let fee = if self.fee.is_empty() { "0" } else { &self.fee };
         match self.billing.as_str() {
-            "own_key" => out.push_str(&format!("  billing: own_key (platform fee ~{} credits)\n", if self.fee.is_empty() { "0" } else { &self.fee })),
-            "platform" => out.push_str("  billing: platform\n"),
+            "own_key" => out.push_str(&match lang {
+                Lang::En => format!("  billing: own_key (platform fee ~{} credits)\n", fee),
+                Lang::De => format!("  Abrechnung: own_key (Plattformgeb\u{fc}hr ~{} Credits)\n", fee),
+                Lang::Es => format!("  facturaci\u{f3}n: own_key (tarifa de plataforma ~{} cr\u{e9}ditos)\n", fee),
+            }),
+            "platform" => out.push_str(&format!("  {}: platform\n", pick(lang, "billing", "Abrechnung", "facturaci\u{f3}n"))),
             _ => {}
         }
-        if !self.reason.is_empty() { out.push_str(&format!("  last refusal   {}\n", self.reason)); }
-        if self.seen_at > 0 { out.push_str(&format!("  read {} min ago{}\n", now.saturating_sub(self.seen_at) / 60, if self.request_id.is_empty() { String::new() } else { format!(" · request {}", self.request_id) })); }
+        if !self.reason.is_empty() { out.push_str(&format!("  {}   {}\n", pick(lang, "last refusal", "letzte Ablehnung", "\u{fa}ltimo rechazo"), self.reason)); }
+        if self.seen_at > 0 {
+            let (min, req) = (now.saturating_sub(self.seen_at) / 60, &self.request_id);
+            out.push_str(&match lang {
+                Lang::En => format!("  read {} min ago{}\n", min, if req.is_empty() { String::new() } else { format!(" \u{b7} request {}", req) }),
+                Lang::De => format!("  vor {} Min. gelesen{}\n", min, if req.is_empty() { String::new() } else { format!(" \u{b7} Anfrage {}", req) }),
+                Lang::Es => format!("  le\u{ed}do hace {} min{}\n", min, if req.is_empty() { String::new() } else { format!(" \u{b7} solicitud {}", req) }),
+            });
+        }
         out
     }
 }
@@ -1600,6 +1671,49 @@ mod tests {
         // all unlimited: no window, no money, only the cheaper model
         let free = info(all("warn", "unlimited", "unlimited", "unlimited", "0", ("0", "0"))).notice(NOW);
         assert!(!free.contains("Wait until") && !free.contains("spending limit") && free.contains("cheaper model"), "{}", free);
+    }
+
+    #[test]
+    fn the_notices_and_the_status_block_speak_english_german_and_spanish() {
+        let info = |pairs: Vec<(&str, &str)>| QuotaInfo::from_headers(&headers(&pairs)).unwrap();
+        // (state, 5h left, month left, reset, payg) and the words each language must hold
+        let cases: [(&str, &str, &str, (&str, &str), [&[&str]; 3]); 7] = [
+            ("warn", "300", "90000", ("0", "0"), [&["credits warn", "80 %", "5h 300", "month 90000", "Wait until", "(42 min)", "5h window", "cheaper model"],
+                                                  &["Warnung", "80 %", "Monat 90000", "Warte bis", "(42 Min.)", "5h-Fenster", "günstigeren Modell"],
+                                                  &["en aviso", "80 %", "mes 90000", "Espera hasta las", "(42 min)", "ventana de 5h", "modelo más barato"]]),
+            ("critical", "9000", "700", ("0", "0"), [&["credits critical", "95 %", "spending limit", "nearly used"], &["kritisch", "95 %", "Ausgabenlimit", "fast verbraucht"], &["crítico", "95 %", "límite de gasto", "casi se ha agotado"]]),
+            ("warn", "9000", "700", ("40", "500"), [&["has room (40 of 500", "raise the limit"], &["Spielraum (40 von 500", "erhöhe das Limit"], &["tiene margen (40 de 500", "sube el límite"]]),
+            ("critical", "9000", "700", ("500", "500"), [&["limit is reached (500 of 500"], &["Limit ist erreicht (500 von 500"], &["se alcanzó el límite de pago por uso (500 de 500"]]),
+            ("warn", "unlimited", "unlimited", ("0", "0"), [&["5h unlimited", "cheaper model"], &["5h unbegrenzt", "günstigeren Modell"], &["5h ilimitado", "modelo más barato"]]),
+            ("stopped", "9000", "700", ("0", "0"), [&["credits stopped", "no request goes out", "month is used up", "spending limit"], &["gestoppt", "keine Anfrage", "Monat ist verbraucht", "Ausgabenlimit"], &["detenidos", "no sale ninguna solicitud", "mes se ha agotado", "límite de gasto"]]),
+            ("stopped", "0", "9000", ("0", "0"), [&["credits stopped", "Wait until"], &["gestoppt", "Warte bis"], &["detenidos", "Espera hasta"]]),
+        ];
+        for (state, five, month, payg, words) in cases {
+            let i = info(all(state, five, "unlimited", month, "1900002520", payg));
+            for (lang, words) in [Lang::En, Lang::De, Lang::Es].into_iter().zip(words) {
+                let text = i.notice_in(NOW, lang);
+                for w in words {
+                    assert!(text.contains(w), "{:?} {} {}: {:?} not in\n{}", lang, state, month, w, text);
+                }
+                assert_eq!(text.lines().count(), 2, "{:?}: {}", lang, text);
+            }
+        }
+        let q = info(all("warn", "300", "unlimited", "90000", "1900002520", ("40", "500")));
+        for (lang, words) in [(Lang::En, ["5h window", "300 left", "unlimited left", "(in 42 min)", "window is empty", "next month starts", "40 of 500 credits spent"]),
+                              (Lang::De, ["5h Fenster", "300 übrig", "unbegrenzt übrig", "(in 42 Min.)", "Fenster ist leer", "nächster Monat beginnt", "40 von 500 Credits"]),
+                              (Lang::Es, ["5h ventana", "300 quedan", "ilimitado quedan", "(en 42 min)", "la ventana está vacía", "el mes siguiente empieza", "40 de 500 créditos"])] {
+            let text = q.status_text_in(NOW, lang);
+            for w in words {
+                assert!(text.contains(w), "{:?}: {:?} not in\n{}", lang, w, text);
+            }
+        }
+        // the plain `notice` and `status_text` follow the language the process was configured with
+        assert!(q.notice(NOW).contains("credits warn"));
+        crate::i18n::set_test_lang(Some(Lang::De));
+        assert!(q.notice(NOW).contains("Warnung") && q.status_text(NOW).contains("übrig"));
+        crate::i18n::set_test_lang(Some(Lang::Es));
+        assert!(q.notice(NOW).contains("en aviso"));
+        crate::i18n::set_test_lang(None);
     }
 
     #[test]
