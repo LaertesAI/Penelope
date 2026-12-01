@@ -34,6 +34,8 @@ pub struct Request {
     /// The name next to the cursor.
     pub label: String,
     pub risk: String,
+    /// ScreenCodec's reason for the risk (`risk word: pay`); the interface applies the same payment rule as the core.
+    pub reason: String,
     pub summary: String,
 }
 
@@ -119,7 +121,7 @@ fn forget(slug: &str, code: &str) {
 pub fn ask(req: &Request, seconds: u64) -> Option<bool> {
     let remote_parent = local_server_path().is_none() && std::env::var(SOCKET_ENV).map(|v| !v.is_empty()).unwrap_or(false);
     if remote_parent {
-        let line = format!("post\t{}\t{}\t{}\t{}\t{}", clean(&req.slug), clean(&req.code), clean(&req.label), clean(&req.risk), clean(&req.summary));
+        let line = format!("post\t{}\t{}\t{}\t{}\t{}\t{}", clean(&req.slug), clean(&req.code), clean(&req.label), clean(&req.risk), clean(&req.reason), clean(&req.summary));
         remote(&line)?;
     } else {
         post(req.clone());
@@ -222,8 +224,8 @@ fn serve(stream: std::os::unix::net::UnixStream) {
     let parts: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
     let reply = match parts.as_slice() {
         ["grant"] => local_grant_left().unwrap_or(0).to_string(),
-        ["post", slug, code, label, risk, summary] => {
-            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), summary: summary.to_string() });
+        ["post", slug, code, label, risk, reason, summary] => {
+            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), reason: reason.to_string(), summary: summary.to_string() });
             "ok".to_string()
         }
         ["take", slug, code] => match take_local(slug, code) {
@@ -291,7 +293,7 @@ mod tests {
         revoke();
         assert_eq!(grant_left(), None);
         // an answer needs a waiting click and comes only from `answer`
-        let req = Request { slug: "agent-x".into(), code: "111".into(), label: "x".into(), risk: "sending messages".into(), summary: "Send".into() };
+        let req = Request { slug: "agent-x".into(), code: "111".into(), label: "x".into(), risk: "sending messages".into(), reason: String::new(), summary: "Send".into() };
         assert!(!answer("agent-x", "111", true), "nothing waits yet");
         post(req.clone());
         assert_eq!(pending(), vec![req.clone()]);
@@ -321,7 +323,7 @@ mod tests {
         let secs: u64 = remote_at(&sock, "grant").unwrap().trim().parse().unwrap();
         assert!(secs > 290 && secs <= 300);
         // the child posts a click, the person answers in the parent process, the child takes the answer
-        assert_eq!(remote_at(&sock, "post\tagent-x\t111\tx\tsending messages\tSend").unwrap().trim(), "ok");
+        assert_eq!(remote_at(&sock, "post\tagent-x\t111\tx\tsending messages\t\tSend").unwrap().trim(), "ok");
         assert_eq!(pending().len(), 1);
         assert_eq!(remote_at(&sock, "take\tagent-x\t111").unwrap().trim(), "none");
         assert!(answer("agent-x", "111", true));

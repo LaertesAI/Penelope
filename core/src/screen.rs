@@ -445,9 +445,16 @@ fn risk_word(p: &Pending) -> String {
 
 /// A payment or a transfer: a risk class of the click check, or a risk word of a click on a real screen.
 fn payment_like(p: &Pending) -> bool {
-    let r = p.risk.to_lowercase();
+    payment_like_risk(&p.risk, &p.reason)
+}
+
+/// The rule of `payment_like` on the plain fields, for an interface that shows the waiting click (the desktop app) and
+/// must refuse the same clicks: `reason` is ScreenCodec's `risk word: pay`.
+pub fn payment_like_risk(risk: &str, reason: &str) -> bool {
+    let r = risk.to_lowercase();
+    let word = reason.strip_prefix("risk word: ").unwrap_or("").trim().to_lowercase();
     r.contains("payment") || r.contains("transfer")
-        || (r == "desktop click" && ["pay", "buy", "order", "purchase", "checkout", "transfer", "kaufen", "bezahlen", "zahlen", "bestellen"].contains(&risk_word(p).as_str()))
+        || (r == "desktop click" && ["pay", "buy", "order", "purchase", "checkout", "transfer", "kaufen", "bezahlen", "zahlen", "bestellen"].contains(&word.as_str()))
 }
 
 fn send_like(p: &Pending) -> bool {
@@ -506,7 +513,7 @@ fn person_answer(actor: &Actor, p: &Pending) -> Option<bool> {
             return Some(answer);
         }
     }
-    let req = crate::decisions::Request { slug: actor.slug(), code: p.code.clone(), label: actor.label.clone(), risk: p.risk.clone(),
+    let req = crate::decisions::Request { slug: actor.slug(), code: p.code.clone(), label: actor.label.clone(), risk: p.risk.clone(), reason: p.reason.clone(),
                                           summary: p.summary.chars().take(300).collect() };
     crate::decisions::ask(&req, ANSWER_WAIT_SECS)
 }
@@ -1201,7 +1208,7 @@ for line in sys.stdin:
         assert!(confirm.starts_with(&state.dir));
         // a shell writes the file the old design trusted: nothing is clicked, and nobody is asked twice
         fs::write(confirm.join("approved"), "123456").unwrap();
-        let req = crate::decisions::Request { slug: actor.slug(), code: "123456".into(), label: "nomail".into(), risk: "clicking".into(), summary: "Click Pay now".into() };
+        let req = crate::decisions::Request { slug: actor.slug(), code: "123456".into(), label: "nomail".into(), risk: "clicking".into(), reason: String::new(), summary: "Click Pay now".into() };
         let waiting = std::thread::spawn({ let req = req.clone(); move || crate::decisions::ask(&req, 1) });
         let nothing = waiting.join().unwrap();
         assert_eq!(nothing, None, "one second, no answer of the person");
@@ -1220,6 +1227,13 @@ for line in sys.stdin:
         assert_eq!(fs::read_to_string(confirm.join("approved")).unwrap(), p.code);
         crate::decisions::reset();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_payment_rule_is_one_function_for_the_core_and_the_interfaces() {
+        assert!(payment_like_risk("payment", "") && payment_like_risk("Transfer of money", ""));
+        assert!(payment_like_risk("desktop click", "risk word: Pay") && payment_like_risk("desktop click", "risk word: kaufen"));
+        assert!(!payment_like_risk("desktop click", "risk word: send") && !payment_like_risk("sending messages", ""));
     }
 
     #[test]
