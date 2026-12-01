@@ -567,6 +567,11 @@ fn load_with(ctx: &Ctx, uri: &str, local: bool) -> Result<(Attachment, Vec<u8>),
     Ok((att, data))
 }
 
+/// Whether the bytes of the attachment `sha` (64 hex digits) are in the store.
+pub fn has(ctx: &Ctx, sha: &str) -> bool {
+    is_sha(sha) && data_path(ctx, sha).is_file()
+}
+
 /// The origin level of a stored attachment, or `None` for an unknown uri.
 pub fn level_of(ctx: &Ctx, uri: &str) -> Option<u8> {
     let sha = uri.strip_prefix(URI_PREFIX).or_else(|| uri.strip_prefix(LOCAL_PREFIX))?;
