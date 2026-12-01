@@ -318,7 +318,7 @@ fn spec_line(spec: &Value) -> String {
 /// The command every timer starts: the normal cluster command, or `factory run NAME` when the spec asks for a yes
 /// before each run. The outer `factory run` asks and only then starts the cluster.
 fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
     if needs_approval_each_run(ctx, &f.profile) {
         return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
                     "factory".to_string(), "run".to_string(), f.name.clone(), "--require-approval".to_string()];
@@ -329,7 +329,7 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
 /// The goal comes after `--`, so a goal such as `--dry` or `--profile x` is read as the goal and never as a flag.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
     vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
          "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), "--".to_string(), f.goal.clone()]
 }

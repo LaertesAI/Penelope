@@ -326,6 +326,12 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
+    if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
+        if !path.trim().is_empty() {
+            let _ = std::fs::write(path.trim(), std::process::id().to_string());
+        }
+    }
     // Fabrik-H8.2: optional warm-up. The first `memory_find` otherwise builds the graph in the request path.
     if std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
         let _ = crate::graph::cached(ctx);

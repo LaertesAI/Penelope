@@ -578,6 +578,8 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
                 protocol.update(session_id, tool_end_update(&tool_id, ok, &summary, path.as_deref(), added, removed, diff.as_deref()));
             }
             backend::Event::Run { .. } => {}          // the run cards belong to the desktop; an editor sees the tool calls
+            backend::Event::Tools { state, .. } if state != "connected" => eprintln!("penelope acp: Penelope's tools: {}", state),
+            backend::Event::Tools { .. } => {}
             backend::Event::Compact { .. } => {}      // the compaction shows as its tool call; the note stays in the memory
             backend::Event::Masked(n) => eprintln!("penelope acp: the privacy filter masked {} items in the request", n),
             backend::Event::MaskedAnswer(n) => eprintln!("penelope acp: the privacy filter masked {} items in the answer", n),

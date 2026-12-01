@@ -1064,7 +1064,7 @@ pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crat
 
 /// Starts `penelope workflow run NAME --yes` as its own process with the log next to the runs.
 fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::platform::self_exe()?;
     let dir = ctx.root.join("workflows");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let log_path = dir.join(format!("{}-last.log", name));
