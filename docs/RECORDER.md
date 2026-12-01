@@ -57,7 +57,7 @@ and is unchanged.
 - `show` prints the steps up to STEP. Results come from the attachment store; a result that was evicted is marked.
 - `checkpoints` writes one JSON line per failed step: `session`, `step`, `request` (the user text of the turn),
   `prior` (the earlier calls of the turn with arguments, result excerpt up to 2000 characters and sha256),
-  `failed_call`, `fail`, `tools` (the input schemas of the tools that occur), `git_head` and `source`. The export is
+  `failed_call`, `fail`, `tools` (name, description and input schema of the tools that occur), `git_head` and `source`. The export is
   named "checkpoints for offline analysis". `source` is `local`; with `--owner` it is `owner`.
 - `verify` checks an alternative call against a checkpoint. `--call` is `{"tool": "...", "args": {...}}`. It prints one
   line `{"ok": bool, "reason": "..."}`. Exit codes:

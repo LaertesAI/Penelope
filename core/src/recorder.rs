@@ -359,7 +359,7 @@ pub fn checkpoints_of(ctx: &Ctx, session: &str, source: &str) -> Vec<Value> {
             names.sort();
             names.dedup();
             let tools: Vec<Value> = specs.iter().filter(|s| s["name"].as_str().map(|n| names.contains(&n)).unwrap_or(false))
-                .map(|s| json!({"name": s["name"], "inputSchema": s["inputSchema"]})).collect();
+                .map(|s| json!({"name": s["name"], "description": s["description"], "inputSchema": s["inputSchema"]})).collect();
             out.push(json!({"session": session, "step": step, "request": user, "prior": prior,
                             "failed_call": {"tool": l["tool"], "args": l["args"]}, "fail": l["fail"], "tools": tools,
                             "git_head": head, "source": source}));
@@ -652,6 +652,7 @@ mod tests {
         let names: Vec<&str> = first["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["read", "write"]);
         assert!(first["tools"][0]["inputSchema"]["properties"].is_object());
+        assert!(first["tools"][0]["description"].as_str().map(|d| !d.is_empty()).unwrap_or(false));
         assert_eq!(cps[1]["prior"].as_array().unwrap().len(), 2);
         assert_eq!(cps[2]["prior"].as_array().unwrap().len(), 0);
         assert_eq!(cps[2]["request"], json!("open the folder"));
