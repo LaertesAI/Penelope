@@ -78,9 +78,6 @@ pub fn base_url() -> Result<String, String> {
 /// of the agent unit.
 pub const AGENT_ENV: &str = "/etc/penelope/agent.env";
 
-/// The path of the model gateway below the backend address.
-pub const GATEWAY_PATH: &str = "/api/v1/gateway";
-
 /// The model of the gateway that `provider use laertes` writes when no model is named.
 pub const GATEWAY_MODEL: &str = "deepseek-v4.1-flash";
 
@@ -95,16 +92,65 @@ fn env_file_value(path: &Path, name: &str) -> Option<String> {
     })
 }
 
-/// The address of the model gateway: the backend address of `base_url`, with the agent file of a hosted server as
-/// the last place before the default. Never taken from a project config, so a cloned repository cannot send the key
-/// of the user to a server of its own.
-pub fn gateway_base() -> Result<String, String> {
-    gateway_base_from(std::env::var("LAERTES_API").ok(), read_file_url(&key_file()), env_file_value(Path::new(AGENT_ENV), "LAERTES_API"))
+// ---------------------------------------------------------------- the Laertes server switch
+
+/// The one answer of every cloud command and of the Laertes provider while the switch is off.
+pub const NOT_ACTIVE: &str = "Laertes servers are not active yet";
+
+/// The public address of the Messages API of Laertes. Requests go to `{url}/v1/chat/completions`.
+pub const MESSAGES_API_URL: &str = "https://cloud.laertes.ai/api/v1/messages";
+
+/// The user config that holds `laertes_server`. A project config is never read for it, because a cloned repository
+/// could switch the server on or point the key of the user at a host of its own.
+fn user_config() -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(crate::platform::penelope_home().join("config.json")).ok()?).ok()
 }
 
-fn gateway_base_from(env: Option<String>, file_url: Option<String>, agent_url: Option<String>) -> Result<String, String> {
-    let file = file_url.filter(|s| !s.trim().is_empty()).or(agent_url);
-    Ok(format!("{}{}", base_from(env, file)?, GATEWAY_PATH))
+/// `LAERTES_SERVER_ENABLED` (1/true/on or 0/false/off) wins over the field `laertes_server.enabled` of the user config.
+/// Default off.
+fn enabled_from(env: Option<String>, config: Option<&Value>) -> bool {
+    match env.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => return true,
+        Some("0" | "false" | "off" | "no") => return false,
+        _ => {}
+    }
+    config.map(|c| c["laertes_server"]["enabled"].as_bool() == Some(true)).unwrap_or(false)
+}
+
+/// True when the master switch `laertes_server.enabled` is on. Nothing reaches a Laertes server while it is off.
+pub fn server_enabled() -> bool {
+    enabled_from(std::env::var("LAERTES_SERVER_ENABLED").ok(), user_config().as_ref())
+}
+
+/// The first line of every entry point that talks to a Laertes server: `Err(NOT_ACTIVE)` while the switch is off.
+pub fn require_server() -> Result<(), String> {
+    if server_enabled() { Ok(()) } else { Err(NOT_ACTIVE.to_string()) }
+}
+
+/// `LAERTES_MESSAGES_API_URL`, then the field `laertes_server.messages_api_url`, then `MESSAGES_API_URL`. No trailing slash.
+fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<String, String> {
+    let pick = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let url = pick(env)
+        .or_else(|| pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))))
+        .unwrap_or_else(|| MESSAGES_API_URL.to_string());
+    check_url(&url)
+}
+
+/// The base of the model requests while the switch is on: the Messages API address with `/v1`, so the request code
+/// that adds `/chat/completions` (or `/models`) reaches `{url}/v1/chat/completions`. Never taken from a project config.
+pub fn gateway_base() -> Result<String, String> {
+    require_server()?;
+    Ok(format!("{}/v1", messages_url_from(std::env::var("LAERTES_MESSAGES_API_URL").ok(), user_config().as_ref())?))
+}
+
+/// One id per logical request. A retry of the same request sends the same id, so the server counts it once.
+pub fn idempotency_key() -> String {
+    let bytes = crate::mcpauth::random_bytes(16).unwrap_or_else(|_| {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        n.to_le_bytes().repeat(2)
+    });
+    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 /// The key for the model gateway: `LAERTES_API_KEY`, the key file, `LAERTES_AGENT_TOKEN`, then the token line of the
@@ -127,6 +173,7 @@ fn gateway_key_from(env_key: Option<String>, file_key: Option<String>, env_token
 /// Points main, weak and scout of a hosted server at the model gateway, so factory runs use the quota of the
 /// instance owner. A slot that already names a gateway model keeps its model. Returns the slots it changed.
 pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
+    require_server()?;
     let mut changed = Vec::new();
     for slot in ["main", "weak", "scout"] {
         if crate::providers::is_gateway(&ctx.cfg[slot]) { continue; }
@@ -351,12 +398,14 @@ fn login_with(base: &str, input: &mut dyn BufRead, path: &Path, prompt: bool) ->
 }
 
 pub fn login(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     login_with(&base_url()?, &mut stdin.lock(), &key_file(), terminal)
 }
 
 pub fn logout() -> Result<String, String> {
+    require_server()?;
     let path = key_file();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(format!("key file {} deleted\n", path.display())),
@@ -366,16 +415,19 @@ pub fn logout() -> Result<String, String> {
 }
 
 pub fn status(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     Ok(status_text(&base, &key, &get(&base, "/cloud", Some(&key))?))
 }
 
 pub fn plans(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let base = base_url()?;
     Ok(plans_text(&base, &get(&base, "/plans", None)?))
 }
 
 pub fn factories(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     let v = get(&base, "/cloud/factories", Some(&key))?;
     let list = v["factories"].as_array().cloned().unwrap_or_default();
@@ -385,6 +437,7 @@ pub fn factories(_ctx: &Ctx) -> Result<String, String> {
 
 /// `stop`, `start` or `rm` of one hosted factory.
 pub fn factory_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     if name.is_empty() || name.contains('/') { return Err(format!("usage: penelope cloud factory {} NAME", verb)); }
     let url = format!("{}/api/v1/cloud/factories/{}", base, name);
@@ -433,6 +486,7 @@ fn create_remote(base: &str, key: &str, body: &Value) -> Result<String, String> 
 /// `penelope factory new NAME --cloud ...`: posts the factory to the backend instead of writing a local timer.
 #[allow(clippy::too_many_arguments)]
 pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str, dry: bool) -> Result<String, String> {
+    require_server()?;
     let body = new_body(name, profile, every, at, cron, goal)?;
     if dry {
         return Ok(format!("Dry run · nothing sent. Would POST to {}/api/v1/cloud/factories:\n{}\n", base_url()?, serde_json::to_string_pretty(&body).unwrap()));
@@ -441,6 +495,7 @@ pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, a
 }
 
 pub fn agents_list(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let v = get(&base_url()?, "/cloud/agents", Some(&need_key()?))?;
     let list = v["agents"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -462,6 +517,7 @@ pub fn agents_list(_ctx: &Ctx) -> Result<String, String> {
 }
 
 pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &str) -> Result<String, String> {
+    require_server()?;
     let body = json!({
         "name": name, "role": role, "virtual_desktop": desktop, "email": email,
         "privacy_shield": true, "pii_redaction": true, "safety_gate": "strict",
@@ -474,6 +530,7 @@ pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &s
 }
 
 pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/agents/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/agents/{}/start", name)),
@@ -485,6 +542,7 @@ pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> 
 }
 
 pub fn apps_list(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let v = get(&base_url()?, "/cloud/apps", Some(&need_key()?))?;
     let list = v["apps"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -504,12 +562,14 @@ pub fn apps_list(_ctx: &Ctx) -> Result<String, String> {
 }
 
 pub fn app_deploy(_ctx: &Ctx, name: &str, source: &str) -> Result<String, String> {
+    require_server()?;
     let body = json!({"name": name, "source": source, "entry": "index.html"});
     let v = call("POST", &format!("{}/api/v1/cloud/apps", base_url()?), Some(&need_key()?), Some(&body)).map_err(|e| explain(&e))?;
     Ok(format!("hosted app {} queued (state={})\n", v["name"].as_str().unwrap_or(name), v["state"].as_str().unwrap_or("pending")))
 }
 
 pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/apps/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/apps/{}/start", name)),
@@ -522,6 +582,7 @@ pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
 
 pub fn help_text() -> String {
     "Laertes cloud: hosted factories, agents (with virtual desktop + PII/Privacy shield) and apps\n\n\
+     Every command below answers \"Laertes servers are not active yet\" until laertes_server.enabled is true (default false).\n\n\
      penelope cloud login                  read a key lae_... from stdin, check it and save it (0600)\n\
      penelope cloud logout                 delete the saved key\n\
      penelope cloud status                 plan, tokens of the month, instances, factories, agents and apps\n\
@@ -544,7 +605,9 @@ pub fn help_text() -> String {
 
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-    match args.first().map(String::as_str).unwrap_or("help") {
+    let verb = args.first().map(String::as_str).unwrap_or("help");
+    if !matches!(verb, "" | "help" | "--help" | "-h") { require_server()?; }          // the help text stays local
+    match verb {
         "" | "help" | "--help" | "-h" => Ok(help_text()),
         "login" => login(ctx),
         "logout" => logout(),
@@ -810,6 +873,7 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
 /// The loop of `penelope cloud agent`. `once` does one round and returns; without it the loop never ends, and a
 /// network error costs one round only.
 pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
+    require_server()?;
     let token = std::env::var("LAERTES_AGENT_TOKEN").unwrap_or_default().trim().to_string();
     if !valid_agent_token(&token) {
         return Err("LAERTES_AGENT_TOKEN is missing or is not an agent token (lai_ and 40 letters or digits).".to_string());
@@ -915,6 +979,26 @@ fn stream_loop(base: &str, token: &str, tx: std::sync::mpsc::Sender<()>) {
     }
 }
 
+/// Test helper: holds a process-wide lock and sets the switch and the Messages API address through the environment, so
+/// tests that touch the switch never run at the same time. The environment is cleared again on drop.
+#[cfg(test)]
+pub(crate) mod switch_test {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub fn set(enabled: bool, url: Option<&str>) -> Guard {
+        let guard = Guard(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        std::env::set_var("LAERTES_SERVER_ENABLED", if enabled { "1" } else { "0" });
+        match url { Some(u) => std::env::set_var("LAERTES_MESSAGES_API_URL", u), None => std::env::remove_var("LAERTES_MESSAGES_API_URL") }
+        guard
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            std::env::remove_var("LAERTES_SERVER_ENABLED");
+            std::env::remove_var("LAERTES_MESSAGES_API_URL");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,13 +1083,81 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_address_takes_the_agent_file_before_the_default() {
-        let some = |s: &str| Some(s.to_string());
-        assert_eq!(gateway_base_from(None, None, None).unwrap(), format!("{}{}", DEFAULT_URL, GATEWAY_PATH));
-        assert_eq!(gateway_base_from(None, None, some("https://api.laertes.test")).unwrap(), "https://api.laertes.test/api/v1/gateway");
-        assert_eq!(gateway_base_from(None, some("https://user.test/"), some("https://agent.test")).unwrap(), "https://user.test/api/v1/gateway");
-        assert_eq!(gateway_base_from(some("http://localhost:8000"), None, None).unwrap(), "http://localhost:8000/api/v1/gateway");
-        assert!(gateway_base_from(None, None, some("http://agent.example")).is_err());
+    fn the_switch_is_off_by_default_and_the_environment_beats_the_user_config() {
+        let on = json!({"laertes_server": {"enabled": true}});
+        let off = json!({"laertes_server": {"enabled": false}});
+        assert!(!enabled_from(None, None) && !enabled_from(None, Some(&off)) && !enabled_from(None, Some(&json!({}))));
+        assert!(enabled_from(None, Some(&on)));
+        assert!(enabled_from(Some("1".into()), None) && enabled_from(Some(" TRUE ".into()), Some(&off)));
+        assert!(!enabled_from(Some("0".into()), Some(&on)) && !enabled_from(Some("off".into()), Some(&on)));
+        assert!(enabled_from(Some("maybe".into()), Some(&on)), "an unknown value falls back to the config");
+        assert!(!crate::config::default_config()["laertes_server"]["enabled"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn the_messages_api_address_follows_env_then_user_config_then_the_default() {
+        let cfg = json!({"laertes_server": {"messages_api_url": "https://cfg.example/api/v1/messages/"}});
+        assert_eq!(messages_url_from(None, None).unwrap(), MESSAGES_API_URL);
+        assert_eq!(messages_url_from(None, Some(&json!({"laertes_server": {"messages_api_url": ""}}))).unwrap(), MESSAGES_API_URL);
+        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://cfg.example/api/v1/messages");
+        assert_eq!(messages_url_from(Some("http://127.0.0.1:8000/m/".into()), Some(&cfg)).unwrap(), "http://127.0.0.1:8000/m");
+        assert!(messages_url_from(Some("http://evil.example/m".into()), None).is_err(), "plain http only for localhost");
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        assert_eq!(gateway_base().unwrap(), "http://127.0.0.1:9/api/v1/messages/v1");
+    }
+
+    #[test]
+    fn an_idempotency_key_is_a_fresh_uuid_shape_every_time() {
+        let (a, b) = (idempotency_key(), idempotency_key());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(a.split('-').map(str::len).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert!(a.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+    }
+
+    /// Every cloud entry point with the switch off: the exact message, and a listener that counts connections sees none.
+    #[test]
+    fn with_the_switch_off_every_cloud_entry_answers_not_active_and_opens_no_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let _g = switch_test::set(false, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API", &address);
+        std::env::set_var("LAERTES_API_KEY", KEY);
+        std::env::set_var("LAERTES_AGENT_TOKEN", TOKEN);
+        let d = temp("off");
+        let mut ctx = Ctx { root: d.clone(), cfg: crate::config::default_config() };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut answers: Vec<(String, Result<String, String>)> = Vec::new();
+        for args in [vec!["login"], vec!["logout"], vec!["status"], vec!["plans"], vec!["factories"], vec!["factory", "stop", "news"],
+                     vec!["agents"], vec!["agent-new", "a1"], vec!["agent-stop", "a1"], vec!["agent-start", "a1"], vec!["agent-rm", "a1"],
+                     vec!["apps"], vec!["app-deploy", "x"], vec!["app-stop", "x"], vec!["app-start", "x"], vec!["app-rm", "x"],
+                     vec!["agent", "--once"], vec!["nonsense"], vec!["factory"]] {
+            answers.push((format!("cloud {}", args.join(" ")), cli(&ctx, &s(&args))));
+        }
+        answers.push(("cloud slash status".into(), slash(&ctx, "status")));
+        answers.push(("factory new --cloud".into(), factories::cli(&ctx, &s(&["new", "news", "--cloud", "--every", "3h", "--goal", "g"]))));
+        answers.push(("factory new --cloud --dry".into(), factories::cli(&ctx, &s(&["new", "news", "--cloud", "--every", "3h", "--goal", "g", "--dry"]))));
+        answers.push(("factory slash --cloud".into(), factories::slash_asked(&ctx, "new news --cloud --every 3h --goal g")));
+        answers.push(("new_factory".into(), new_factory(&ctx, "news", "solo", Some("3h"), None, None, "g", false)));
+        answers.push(("ensure_gateway".into(), ensure_gateway(&mut ctx).map(|v| v.join(","))));
+        answers.push(("gateway_base".into(), gateway_base()));
+        let said = crate::providers::use_provider(&mut ctx, &s(&["laertes"]));
+        let said_model = crate::providers::use_provider(&mut ctx, &s(&["laertes", "--model", "Argos 1"]));
+        let provider = crate::providers::get("laertes").unwrap();
+        answers.push(("providers::setting".into(), crate::providers::setting(provider, None, None, None).map(|v| v.to_string())));
+        answers.push(("llm::chat".into(), crate::llm::chat(&json!({"kind": "openai", "gateway": "laertes", "base_url": address, "model": "m",
+            "api_key_env": "LAERTES_API_KEY"}), "", &[json!({"role": "user", "content": "hi"})], &[]).map(|r| r.text)));
+        answers.push(("llm::fetch_models".into(), crate::providers::fetch_models(&ctx, "laertes", &json!({})).map(|l| l.len().to_string())));
+        for k in ["LAERTES_API", "LAERTES_API_KEY", "LAERTES_AGENT_TOKEN"] { std::env::remove_var(k); }
+        for (name, answer) in &answers {
+            assert_eq!(answer.as_ref().err().map(String::as_str), Some(NOT_ACTIVE), "{}: {:?}", name, answer);
+        }
+        assert_eq!(said, NOT_ACTIVE);
+        assert_eq!(said_model, NOT_ACTIVE);
+        assert!(cli(&ctx, &s(&["help"])).unwrap().contains("not active yet"));
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "a connection reached the server");
+        assert!(!d.join("config.json").exists(), "the off switch wrote no gateway setting");
     }
 
     #[test]
@@ -1021,6 +1173,7 @@ mod tests {
 
     #[test]
     fn the_agent_points_main_weak_and_scout_at_the_gateway_once() {
+        let _g = switch_test::set(true, None);
         let d = temp("ensure");
         let mut ctx = Ctx { root: d.clone(), cfg: crate::config::default_config() };
         ctx.cfg["scout"] = json!({"kind": "openai", "gateway": "laertes", "base_url": "x", "model": "own-choice"});

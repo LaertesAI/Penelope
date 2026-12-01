@@ -377,6 +377,11 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     if needs_opencode_session(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session")) {
         headers.push(("x-opencode-session", "penelope".to_string()));
     }
+    // The Messages API of Laertes counts a request once per Idempotency-Key. `send` and `post` reuse these headers on
+    // every retry and on the plain request after a refused stream, so one logical request carries one key.
+    if crate::providers::is_gateway(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("idempotency-key")) {
+        headers.push(("Idempotency-Key", crate::cloud::idempotency_key()));
+    }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
     }
@@ -855,26 +860,77 @@ mod tests {
         assert!(quota_used_up(429, r#"{"error":{"code":"quota_exceeded"}}"#) && !quota_used_up(429, r#"{"error":{"code":"rate_limited"}}"#));
     }
 
+    const GW_KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+
+    fn gateway_model() -> Value {
+        // The stored address is the one a cloned repository could plant; the request must not go there.
+        json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
+               "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}})
+    }
+
     #[test]
-    fn a_gateway_setting_goes_to_the_laertes_address_with_the_laertes_key() {
+    fn a_gateway_setting_goes_to_the_messages_api_with_the_laertes_key_and_an_idempotency_key() {
         let (address, seen) = fake::serve(vec![
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
                         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string()),
         ]);
-        std::env::set_var("LAERTES_API", &address);
-        std::env::set_var("LAERTES_API_KEY", "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst");
-        // The stored address is the one a cloned repository could plant; the request must not go there.
-        let model = json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
-                           "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}});
-        let reply = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]);
-        std::env::remove_var("LAERTES_API");
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
         std::env::remove_var("LAERTES_API_KEY");
         assert!(reply.is_ok(), "{:?}", reply.err());
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].path, "/api/v1/gateway/chat/completions");
-        assert!(seen[0].headers.iter().any(|h| h == "authorization: bearer lae_abcdefghijabcdefghij0123456789klmnopqrst"), "{:?}", seen[0].headers);
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())), "{:?}", seen[0].headers);
         assert!(seen[0].headers.iter().any(|h| h == "x-laertes-role: main"));
+        let ids: Vec<&String> = seen[0].headers.iter().filter(|h| h.starts_with("idempotency-key: ")).collect();
+        assert_eq!(ids.len(), 1, "{:?}", seen[0].headers);
+        assert_eq!(ids[0].len(), "idempotency-key: ".len() + 36);
         assert_eq!(seen[0].body["model"], "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn a_retried_gateway_request_carries_the_same_idempotency_key() {
+        let busy = json!({"error": {"message": "slow down", "type": "rate_limited", "code": "rate_limited"}}).to_string();
+        let (address, seen) = fake::serve(vec![
+            (429, busy),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}).to_string()),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap().text, "ok");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
+        assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
+    }
+
+    #[test]
+    fn a_gateway_stream_through_the_messages_api_yields_the_same_pieces() {
+        let ev = |v: Value| format!("data: {}\n\n", v);
+        let delta = |s: &str| json!({"choices": [{"delta": {"content": s}}]});
+        let (address, seen) = fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, ev(delta("Hel"))), (0, ev(delta("lo"))),
+            (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))),
+            (0, ev(json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let mut pieces: Vec<String> = Vec::new();
+        let reply = chat_stream(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[], None,
+                                Some(&mut |p: Piece| if let Piece::Text(s) = p { pieces.push(s.to_string()) }));
+        std::env::remove_var("LAERTES_API_KEY");
+        let reply = reply.unwrap();
+        assert_eq!(pieces, vec!["Hel", "lo"]);
+        assert_eq!((reply.text.as_str(), reply.tokens_in, reply.tokens_out), ("Hello", 5, 2));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert_eq!(seen[0].body["stream"], json!(true));
+        assert!(seen[0].headers.iter().any(|h| h.starts_with("idempotency-key: ")));
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())));
     }
 
     #[test]

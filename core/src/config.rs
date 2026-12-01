@@ -38,6 +38,7 @@ pub fn default_config() -> Value {
         "auto_learn": true,
         "auto_skills": true,
         "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
+        "laertes_server": {"enabled": false, "messages_api_url": crate::cloud::MESSAGES_API_URL},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},

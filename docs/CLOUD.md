@@ -65,7 +65,9 @@ penelope models laertes                           # the models of the gateway ca
 ```
 
 The key comes from `LAERTES_API_KEY`, then the key file, then `LAERTES_AGENT_TOKEN`, then the line
-`LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. The address comes from `LAERTES_API`, then the field `url` of the key
+`LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. Model requests go to the Messages API address of the section
+"Laertes server switch" below, not to `/api/v1/gateway`. The account commands (`cloud status`, factories) still use
+the backend address from `LAERTES_API`, then the field `url` of the key
 file, then the line `LAERTES_API=` of `/etc/penelope/agent.env`, then `https://laertes.ai`. Penelope puts the address in at
 every request and ignores the `base_url` stored in `config.json`, so a config of a cloned repository cannot send the key
 to another host. Each request sends `X-Laertes-Role` with the role it was set for.
@@ -74,6 +76,53 @@ On a hosted server `penelope cloud agent` points main, weak and scout at the gat
 `deepseek-v4.1-flash`, a slot that already names a gateway model keeps it). Factory runs of the user `penelope` read the
 agent token from `/etc/penelope/agent.env` (mode 0640, group `penelope`), so hosted runs count against the quota of the
 instance owner.
+
+## Laertes server switch
+
+One master switch, `laertes_server.enabled`, decides whether Penelope talks to a Laertes server at all. It is off by
+default. The server (the Messages API, with a privacy layer and lossless compression in front of the provider) is not
+live yet, so the client path is built and switched off.
+
+While the switch is off:
+
+- `penelope cloud ...` (every verb except `help`), `penelope factory new --cloud`, `/cloud`, `/factory new --cloud`,
+  `penelope provider use laertes` and `penelope cloud agent` fail with the exact text `Laertes servers are not active
+  yet`. The exit code is 2. No socket is opened.
+- A model setting with `"gateway": "laertes"` is refused at the request with the same text. Nothing is sent.
+- Local work stays as it is: sessions, factories without `--cloud`, clusters, memory, files, and the providers with
+  your own keys (OpenAI, Anthropic, DeepSeek, Ollama and the rest) go straight to their own hosts. They never pass
+  through a Laertes server, on or off.
+- `penelope cloud help` still prints the help.
+
+Turn it on:
+
+```bash
+# ~/.penelope/config.json (the user config; a project config is never read for the switch or the address)
+{"laertes_server": {"enabled": true, "messages_api_url": "https://cloud.laertes.ai/api/v1/messages"}}
+
+# or for one shell
+LAERTES_SERVER_ENABLED=1 penelope cloud status
+```
+
+`LAERTES_SERVER_ENABLED` (`1`, `true`, `on` or `0`, `false`, `off`) wins over the file. `messages_api_url` can be
+overridden by `LAERTES_MESSAGES_API_URL`; it needs `https://`, or `http://` for `localhost` and `127.0.0.1`. A trailing
+slash is dropped.
+
+While the switch is on, a request of the provider `laertes` goes to the Messages API with the key `lae_...` of the user
+or the agent token `lai_...` of a hosted server (same key order as above):
+
+| Request | URL | Header |
+|---|---|---|
+| OpenAI shape, what Penelope sends | `POST {messages_api_url}/v1/chat/completions` | `Authorization: Bearer KEY` |
+| Anthropic shape (server side, not used by the provider) | `POST {messages_api_url}/v1/messages` | `x-api-key: KEY`, `anthropic-version: 2023-06-01` |
+| Model list | `GET {messages_api_url}/v1/models` | `Authorization: Bearer KEY` |
+
+The body is the body Penelope already builds, and streaming (SSE) works as before. Two more headers go out:
+`Idempotency-Key` (one random id per logical request; the retries after a 429, a 5xx or a refused stream carry the same
+id, so the server counts the request once) and `X-Laertes-Role` (set by `provider use laertes --role R` and by the
+hosted agent for main, weak and scout). The server answers errors as `{"error": {"message", "type", "code"}}`: 401
+`invalid_api_key`, 429 `quota_exceeded`, `rate_limited` or `too_many_concurrent` (with `Retry-After`), 400
+`invalid_request`, 404 `model_not_found`. A used-up quota is not retried.
 
 ## Environment
 

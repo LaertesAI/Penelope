@@ -39,7 +39,7 @@ penelope auth verify [ROLE]   one real request per model setting (main, weak or 
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-                              write one model setting from the table to config.json
+                              write one model setting from the table to config.json; `laertes` answers "Laertes servers are not active yet" until `laertes_server.enabled` is true (docs/CLOUD.md)
 penelope stats                how much tool output the weaker model kept away from the main model
 penelope cost                 tokens and euro per role and model
 penelope price MODEL IN OUT   set a price in dollars per million tokens

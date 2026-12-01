@@ -126,6 +126,7 @@ fn run(e: &Env, backend: Option<&Backend>, extra: &[(&str, &str)], stdin: Option
         .env("HOME", &e.home).env("XDG_CONFIG_HOME", e.home.join(".config")).env("PATH", path)
         .env_remove("LAERTES_API_KEY").env_remove("LAERTES_AGENT_TOKEN").env_remove("LAERTES_API")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env("LAERTES_SERVER_ENABLED", "1");          // the cloud commands answer "not active yet" while the switch is off
     if let Some(b) = backend { cmd.env("LAERTES_API", &b.address); }
     for (k, v) in extra { cmd.env(k, v); }
     let mut child = cmd.spawn().unwrap();
@@ -534,5 +535,19 @@ fn the_agent_needs_a_token_and_survives_a_network_error() {
     // Nothing listens on port 1: one round fails with a message, no panic.
     let (ok, _, err) = run(&e, None, &[("LAERTES_AGENT_TOKEN", TOKEN), ("LAERTES_API", "http://127.0.0.1:1")], None, &["cloud", "agent", "--once"]);
     assert!(!ok && err.contains("cannot reach") && !err.contains("panicked"), "{}", err);
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn with_the_switch_off_the_cloud_commands_fail_with_one_message_and_touch_no_server() {
+    let e = env("off");
+    let b = Backend::start();
+    for args in [vec!["cloud", "status"], vec!["cloud", "plans"], vec!["cloud", "factories"], vec!["cloud", "agent", "--once"],
+                 vec!["factory", "new", "news", "--cloud", "--every", "3h", "--goal", "g"], vec!["provider", "use", "laertes"]] {
+        let (ok, out, err) = run(&e, Some(&b), &[("LAERTES_SERVER_ENABLED", "0"), ("LAERTES_API_KEY", KEY), ("LAERTES_AGENT_TOKEN", TOKEN)], None, &args);
+        assert!(!ok, "{:?} must fail: {} {}", args, out, err);
+        assert!(err.contains("Laertes servers are not active yet") || out.contains("Laertes servers are not active yet"), "{:?}: {} {}", args, out, err);
+    }
+    assert!(b.seen.lock().unwrap().is_empty(), "the backend saw a request");
     let _ = std::fs::remove_dir_all(&e.dir);
 }
