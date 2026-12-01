@@ -324,6 +324,7 @@ fn main() {
             loom::say("settings copied from ~/.penelope/config.json");
         }
         memory::Memory::open(&ctx.root);
+        runtime_ignore::ensure(&ctx.root);
         loom::say(&format!("ready: {}", root.display()));
         loom::say("next: run 'penelope setup' to pick a model, or 'penelope' to start");
         return;

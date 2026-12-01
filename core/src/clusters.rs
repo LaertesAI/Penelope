@@ -3302,6 +3302,7 @@ fn new_cluster(ctx: &Ctx, profile: &Profile, name: &str, task: &str, parent: Opt
                       quorum_agreed: 0, quorum_escalated: 0, shadow: false, shadow_of: String::new(),
                       match_rate: None, escalated: false, escalated_parts: Vec::new(), escalated_model: String::new(),
                       parts };
+    crate::runtime_ignore::ensure(&ctx.root);
     save(ctx, &c)?;
     let _ = fs::write(memory_path(ctx, &id), format!("# Cluster {} · {}\n\nTask: {}\n\n", name, profile.name, task));
     Ok(c)
