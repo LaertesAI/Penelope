@@ -321,7 +321,7 @@ mod tests {
         let dir = tmp_dir().join(format!("replaced-exe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let prog = dir.join("sleeper");
+        let prog = dir.join("sleep");          // named like the original: a multicall coreutils picks its applet from the name
         std::fs::copy("/bin/sleep", &prog).unwrap();
         let mut child = Command::new(&prog).arg("20").spawn().unwrap();
         // Under a loaded parallel test run the entry may still name the test program for a moment: wait for the exec.

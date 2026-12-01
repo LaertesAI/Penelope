@@ -1857,7 +1857,7 @@ done
     }
 
     #[test]
-    fn a_work_mode_without_mcp_call_or_screen_gets_no_plugin_server_and_no_screencodec_tool() {
+    fn chat_and_agents_modes_get_no_plugin_server_and_no_screencodec_tool_and_work_gets_both() {
         let root = std::env::temp_dir().join(format!("penelope-extra-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut ctx = crate::config::load(&root);
@@ -1877,8 +1877,9 @@ done
             let (servers, allowed) = build(mode);
             assert!(servers.as_object().unwrap().is_empty() && allowed.is_empty(), "{} {:?}", mode, allowed);
         }
+        // Work mode lists `screen` and `cursor` since d4dfa5d (screen and cursor allowed in work mode), so it gets ScreenCodec too.
         let (servers, allowed) = build("work");
-        assert!(servers["db"].is_object() && servers["screencodec"].is_null() && !allowed.iter().any(|a| a.contains("screencodec")));
+        assert!(servers["db"].is_object() && servers["screencodec"].is_object() && allowed.iter().any(|a| a.starts_with("mcp__screencodec__")));
         assert!(build("code").0["screencodec"].is_object());
         let _ = std::fs::remove_dir_all(&root);
     }
