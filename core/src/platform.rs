@@ -339,7 +339,17 @@ mod tests {
         assert_eq!(picked, PathBuf::from(&proc_exe));
         // argv[0] would be "/proc/N/exe"; a multicall coreutils (uutils on newer Ubuntu runners) then finds no applet "exe".
         use std::os::unix::process::CommandExt;
-        assert!(Command::new(&picked).arg0("sleep").arg("0").status().unwrap().success(), "the old build starts from /proc");
+        let out = Command::new(&picked).arg0("sleep").arg("0").output().unwrap();
+        let diag = || {
+            let ls = Command::new("ls").args(["-l", &proc_exe]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines()
+                .filter(|l| l.contains(dir.parent().and_then(|p| p.to_str()).unwrap_or("/tmp"))).collect::<Vec<_>>().join("\n");
+            let ver = Command::new("/bin/sleep").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            format!("status {:?}\nstdout {:?}\nstderr {:?}\nls -l {}\nmounts {}\nsleep --version {}\nbin sleep {:?}",
+                    out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), ls, mounts, ver,
+                    std::fs::read_link("/bin/sleep"))
+        };
+        assert!(out.status.success(), "the old build starts from /proc\n{}", diag());
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
