@@ -315,31 +315,37 @@ mod tests {
     }
 
     /// The real case: a program copied to a folder runs, an update replaces its file, and its /proc entry still starts it.
+    /// The program is `sh`, not `sleep`: the uutils multicall coreutils of newer Ubuntu runners refuse to start when the
+    /// name of the executable (here "sleep (deleted)") differs from the applet name. That check belongs to coreutils,
+    /// not to the /proc path under test; dash and bash do not look at their own file name.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_proc_entry_of_a_replaced_program_still_exists_and_starts() {
+        use std::os::unix::process::CommandExt;
         let dir = tmp_dir().join(format!("replaced-exe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let prog = dir.join("sleep");          // named like the original: a multicall coreutils picks its applet from the name
-        std::fs::copy("/bin/sleep", &prog).unwrap();
-        let mut child = Command::new(&prog).arg("20").spawn().unwrap();
+        let prog = dir.join("sh");
+        std::fs::copy("/bin/sh", &prog).unwrap();
+        // The copy must run before anything is replaced; this separates a broken copy from a broken /proc start.
+        let copy = Command::new(&prog).arg0("sh").args(["-c", "exit 0"]).output().unwrap();
+        assert!(copy.status.success(), "the copied shell does not start: {:?} {}", copy.status, String::from_utf8_lossy(&copy.stderr));
+        let mut child = Command::new(&prog).arg0("sh").args(["-c", "sleep 20; sleep 20"]).spawn().unwrap();
         // Under a loaded parallel test run the entry may still name the test program for a moment: wait for the exec.
         let proc_link = format!("/proc/{}/exe", child.id());
         for _ in 0..200 {
             if std::fs::read_link(&proc_link).map(|l| l == prog).unwrap_or(false) { break; }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::fs::copy("/bin/sleep", dir.join("sleeper.new")).unwrap();
-        std::fs::rename(dir.join("sleeper.new"), &prog).unwrap();          // what an installer does
+        std::fs::copy("/bin/sh", dir.join("sh.new")).unwrap();
+        std::fs::rename(dir.join("sh.new"), &prog).unwrap();          // what an installer does
         let reported = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
         assert!(reported.to_string_lossy().ends_with(DELETED), "{}", reported.display());
         let proc_exe = format!("/proc/{}/exe", child.id());
         let picked = launchable(reported, &proc_exe, |p| p.exists());
         assert_eq!(picked, PathBuf::from(&proc_exe));
-        // argv[0] would be "/proc/N/exe"; a multicall coreutils (uutils on newer Ubuntu runners) then finds no applet "exe".
-        use std::os::unix::process::CommandExt;
-        assert!(Command::new(&picked).arg0("sleep").arg("0").status().unwrap().success(), "the old build starts from /proc");
+        let out = Command::new(&picked).arg0("sh").args(["-c", "exit 0"]).output().unwrap();
+        assert!(out.status.success(), "the old build starts from /proc: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1228,7 +1228,9 @@ mod tests {
         assert!(line.contains(&format!("F:{}|R:kay|K:ask|X:run the tests", label)), "{}", line);
         // the woken thread (inline in tests) ran kay: wait for its answer line
         for _ in 0..150 {
-            if crate::teams::read_lines(&ctx, "duo").len() >= 2 { break; }
+            // The readable file is written after the chat line: wait for both, so the last assert does not race the writer.
+            let readable = fs::read_to_string(crate::teams::readable_path(&ctx, "duo")).unwrap_or_default();
+            if crate::teams::read_lines(&ctx, "duo").len() >= 2 && readable.contains("kay → session-cli · Fertig · 42/42 pass") { break; }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let lines = crate::teams::read_lines(&ctx, "duo");

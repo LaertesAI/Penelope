@@ -20,7 +20,6 @@ use crate::config::Ctx;
 use crate::plugins::Finding;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 40;
@@ -729,7 +728,7 @@ pub fn tool(ctx: &Ctx, kind: Kind, args: &Value) -> Result<String, String> {
     run(ctx, kind, args, crate::ask::main_turn_here(), &|qs| {
         if crate::clarify::can_ask() {
             crate::ask::ask_confirm(qs, timeout)
-        } else if crate::ask::main_turn_here() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        } else if crate::ask::main_turn_here() && crate::ask::own_terminal() {
             // `penelope ask` in a terminal has no dialog: a plain y/N question stands in for it.
             plain_reply(qs, &mut std::io::stdin().lock(), &mut std::io::stderr())
         } else {

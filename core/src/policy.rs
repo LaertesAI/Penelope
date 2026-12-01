@@ -835,10 +835,19 @@ pub fn vault_path() -> String {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    {
         Path::new(&format!("/proc/{}", pid)).exists()
-    } else {
-        true
+    }
+    // macOS and the BSDs: `ps -p` exits non-zero when no process has this id. A failed start counts as alive, so a live
+    // process never loses its table file.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("ps").args(["-p", &pid.to_string()]).output().map(|o| o.status.success()).unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::process_alive(pid as u64, "")
     }
 }
 

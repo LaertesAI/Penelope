@@ -260,7 +260,12 @@ mod tests {
         assert!(is_protected_path_fold(&ctx, &ctx.root.join("Config.JSON"), true));
         assert!(is_protected_path_fold(&ctx, &home.join("LAERTES-QUOTA.json"), true));
         assert!(is_protected_path_fold(&ctx, &PathBuf::from(ctx.root.to_string_lossy().to_uppercase()).join("agents.json"), true));
-        assert!(!is_protected_path_fold(&ctx, &ctx.root.join("Config.JSON"), false), "case-sensitive systems keep the exact name");
+        // The file must not exist: on a case-insensitive disk canonicalize reports the stored spelling of an existing file,
+        // so `Config.JSON` next to a real `config.json` is the real name even in the exact mode.
+        let absent = ctx.root.join("Billing.JSON");
+        assert!(!absent.exists() && !ctx.root.join("billing.json").exists());
+        assert!(!is_protected_path_fold(&ctx, &absent, false), "case-sensitive systems keep the exact name");
+        assert!(is_protected_path_fold(&ctx, &absent, true));
         let _ = fs::remove_dir_all(&dir);
     }
 
