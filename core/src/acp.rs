@@ -112,6 +112,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let server = Server { ctx: ctx.clone(), protocol: protocol.clone(), sessions: Mutex::new(HashMap::new()), seq: AtomicU64::new(1) };
     let stop_asking = Arc::new(AtomicBool::new(false));
     start_ask_poller(&protocol, &ctx.root, &stop_asking);
+    crate::ask::own_terminal();          // read before stdin is locked and read: see its comment
     let stdin = std::io::stdin();
     let mut input = std::io::BufReader::new(stdin.lock());
     let mut framing = Framing::Lines;
