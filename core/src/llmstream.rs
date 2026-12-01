@@ -139,7 +139,7 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
         }
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
         let text = crate::llm::scrub(&read_body(resp.into_reader(), &guard, url).unwrap_or_default(), key);
-        if (status == 429 || status >= 500) && attempt < 2 {
+        if (status == 429 || status >= 500) && attempt < 2 && !crate::llm::quota_used_up(status, &text) {
             if !crate::llm::sleep_cancel(retry_after.unwrap_or(wait).min(20), Some(abort)) {
                 return Err("stopped".to_string());
             }

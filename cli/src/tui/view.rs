@@ -862,7 +862,7 @@ pub(super) fn dialog(f: &mut Frame, area: Rect, title: &str, want_w: u16, want_h
 
 fn provider_state(p: &penelope_core::providers::Provider, claude: &str) -> (&'static str, art::Rgb) {
     if p.kind == "laertes" {
-        return ("in training", GOLD);
+        return if penelope_core::cloud::gateway_key().is_some() { ("key set", GOLD) } else { ("no key", CLAY) };
     }
     if p.name == "claude-cli" {
         let signed = claude.starts_with("claude: signed in");
@@ -926,7 +926,7 @@ fn providers_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, target: &s
     let detail = format!("{} · example {} · {}", base, p.model, p.note);
     put(f, inner, inner.x, inner.bottom().saturating_sub(2), &clip(&detail, inner.width as usize), on(DIM, RAISED));
     let hint = if p.kind == "claude-cli" { "enter signs in with the official claude command" }
-        else if p.kind == "laertes" { "this family is in training" }
+        else if p.kind == "laertes" { "enter uses the key of penelope cloud login, tokens count against the plan" }
         else { "enter opens the masked API-key window" };
     put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip(hint, inner.width.saturating_sub(20) as usize), on(CLAY, RAISED));
     put(f, inner, inner.right().saturating_sub(19), inner.bottom().saturating_sub(1), "tab main/weak · esc", on(DIM, RAISED));

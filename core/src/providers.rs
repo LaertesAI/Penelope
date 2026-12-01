@@ -33,8 +33,8 @@ pub const TABLE: &[Provider] = &[
                model: "claude-opus-5-5", note: "Messages API with tool use, claude-haiku-5-5 is the smaller model" },
     Provider { name: "openai", label: "OpenAI", kind: "openai", base: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY", key_optional: false,
                model: "gpt-6.2-astra", note: "chat completions" },
-    Provider { name: "laertes", label: "A Laertes model family, in training", kind: "laertes", base: "", key_env: "", key_optional: true,
-               model: "Telemach 1", note: "Nostos, Tiresias, Utis, Aiolos, Argos, Klea, Telemach or Proteus; shown in gold, cannot answer yet" },
+    Provider { name: "laertes", label: "Laertes models with your plan", kind: "laertes", base: "", key_env: "LAERTES_API_KEY", key_optional: false,
+               model: "deepseek-v4.1-flash", note: "the Laertes model gateway with the key of penelope cloud login, tokens count against the plan; the families Nostos, Tiresias, Utis, Aiolos, Argos, Klea, Telemach and Proteus are in training and refused" },
     Provider { name: "perplexity", label: "Perplexity", kind: "openai", base: "https://api.perplexity.ai", key_env: "PERPLEXITY_API_KEY", key_optional: false,
                model: "sonar-pro", note: "search answers, OpenAI-compatible chat completions" },
     Provider { name: "cohere", label: "Cohere", kind: "openai", base: "https://api.cohere.ai/compatibility/v1", key_env: "COHERE_API_KEY", key_optional: false,
@@ -107,6 +107,9 @@ pub fn get(name: &str) -> Option<&'static Provider> {
 
 /// The table entry a model setting belongs to: same kind and same address. An Alibaba address matches with any workspace.
 pub fn of(model: &Value) -> Option<&'static Provider> {
+    if is_gateway(model) {
+        return get("laertes");
+    }
     let kind = model["kind"].as_str().unwrap_or("claude-cli");
     if kind == "claude-cli" {
         return get("claude-cli");
@@ -168,8 +171,25 @@ pub fn known_price(model: &str) -> Option<(f64, f64)> {
     best.map(|(_, i, o)| (i, o))
 }
 
+/// True for a setting that sends its requests to the Laertes model gateway (`"gateway": "laertes"`).
+pub fn is_gateway(model: &Value) -> bool {
+    model["gateway"].as_str() == Some("laertes") && model["kind"].as_str() == Some("openai")
+}
+
+/// A gateway setting with the address of the backend put in at the time of the request. The stored `base_url` is
+/// ignored, so a config of a cloned repository cannot send the Laertes key to another host.
+pub fn gateway_setting(model: &Value) -> Result<Value, String> {
+    let mut resolved = model.clone();
+    resolved["base_url"] = json!(crate::cloud::gateway_base()?);
+    Ok(resolved)
+}
+
 /// The key of a model setting, read from the environment variable it names. Empty when none is named or set.
+/// A gateway setting takes the Laertes key or the agent token of a hosted server (`cloud::gateway_key`).
 pub fn key(model: &Value) -> String {
+    if is_gateway(model) {
+        return crate::cloud::gateway_key().unwrap_or_default();
+    }
     // The environment wins for one session; a stored login is the fallback.
     if let Some(v) = model["api_key_env"].as_str().filter(|n| is_env_name(n)).and_then(|n| std::env::var(n).ok()) {
         if !v.trim().is_empty() {
@@ -181,6 +201,9 @@ pub fn key(model: &Value) -> String {
 
 /// The state of a provider for the table and `doctor`: the environment first, then a stored login.
 pub fn state_of(p: &Provider) -> &'static str {
+    if p.name == "laertes" {
+        return if crate::cloud::gateway_key().is_some() { "key set" } else { "no key" };
+    }
     let env = key_state(p.key_env, p.key_optional);
     if env == "key set" || env == "no key needed" || env == "no key, optional" {
         return env;
@@ -192,7 +215,7 @@ pub fn state_of(p: &Provider) -> &'static str {
 /// its own login. A local server (`no key, optional`) counts only after it answered, so the caller decides that one.
 pub fn connected(p: &Provider) -> bool {
     match p.kind {
-        "laertes" => false,
+        "laertes" => crate::cloud::gateway_key().is_some(),
         "claude-cli" => crate::config::which("claude").is_some(),
         _ => matches!(state_of(p), "key set" | "stored"),
     }
@@ -216,7 +239,9 @@ pub fn list(ctx: &Ctx) -> String {
     for p in TABLE {
         out.push_str(&format!("{:<14} {:<10} {}\n", p.name, p.kind, state_of(p)));
         out.push_str(&format!("  key     {}\n", if p.key_env.is_empty() { "none needed".to_string() } else { p.key_env.to_string() }));
-        out.push_str(&format!("  address {}\n", if p.base.is_empty() { "the claude command".to_string() } else { p.base.to_string() }));
+        let address = if p.name == "laertes" { crate::cloud::gateway_base().unwrap_or_else(|e| e) }
+            else if p.base.is_empty() { "the claude command".to_string() } else { p.base.to_string() };
+        out.push_str(&format!("  address {}\n", address));
         out.push_str(&format!("  example {} · {}\n", p.model, p.note));
     }
     out.push_str("\nIn use here:\n");
@@ -249,8 +274,13 @@ pub fn setting(p: &Provider, model: Option<&str>, workspace: Option<&str>, base_
         return Ok(v);
     }
     if p.kind == "laertes" {
-        let family = crate::crew::family_of(&json!({"model": model})).unwrap_or("Telemach");
-        return Ok(json!({"kind": "laertes", "family": family, "model": model, "label": format!("{} 1", family)}));
+        // A family name stays a family in training, shown in gold and refused before a request. Any other name is a
+        // model of the gateway; its address is put in again at every request (`gateway_setting`).
+        if let Some(family) = crate::crew::family_of(&json!({"model": model})) {
+            return Ok(json!({"kind": "laertes", "family": family, "model": model, "label": format!("{} 1", family)}));
+        }
+        return Ok(json!({"kind": "openai", "gateway": "laertes", "base_url": crate::cloud::gateway_base()?, "model": model,
+                         "api_key_env": p.key_env}));
     }
     let base = match (base_url.map(|b| b.trim().trim_end_matches('/')), p.base.contains(WORKSPACE)) {
         (Some(b), _) if b.starts_with("http://") || b.starts_with("https://") => b.to_string(),
@@ -302,10 +332,13 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
         r if crate::route::role_names().contains(&r) => format!("roles.{}", r),
         _ => return format!("NOT set. The role is main, weak, scout or one of: {}.", crate::route::role_names().join(", ")),
     };
-    let value = match setting(p, flag("--model"), flag("--workspace"), flag("--base-url")) {
+    let mut value = match setting(p, flag("--model"), flag("--workspace"), flag("--base-url")) {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if is_gateway(&value) {
+        value["headers"] = json!({"X-Laertes-Role": role});          // the usage page of the account groups by it
+    }
     if let Some(name) = slot.strip_prefix("roles.") {
         if !ctx.cfg["roles"].is_object() {
             ctx.cfg["roles"] = json!({});
@@ -539,12 +572,12 @@ fn chat_model(provider: &str, value: &Value, id: &str) -> bool {
 /// Asks the provider for its chat models. OpenAI-compatible endpoints answer at `/models`, Anthropic at `/v1/models`.
 /// The answer is cached; a failure leaves the last cached list or the static catalog in place.
 pub fn fetch_models(ctx: &Ctx, provider: &str, model: &Value) -> Result<Vec<ModelInfo>, String> {
-    if provider == "laertes" { return Err("the Laertes family has no model endpoint yet".to_string()); }
     if provider == "claude-cli" { return Ok(static_models("claude-cli")); }
     let Some(p) = get(provider) else { return Err(format!("no provider named {}", provider)) };
-    let base = model["base_url"].as_str().filter(|b| !b.trim().is_empty()).unwrap_or(p.base).trim_end_matches('/');
+    let gateway = if p.name == "laertes" { Some(crate::cloud::gateway_base()?) } else { None };
+    let base = gateway.as_deref().unwrap_or_else(|| model["base_url"].as_str().filter(|b| !b.trim().is_empty()).unwrap_or(p.base)).trim_end_matches('/');
     if base.is_empty() || base.contains(WORKSPACE) { return Err(format!("{} has no usable base address", provider)); }
-    let key = key(model);
+    let key = if gateway.is_some() { crate::cloud::gateway_key().unwrap_or_default() } else { key(model) };
     let anthropic = p.kind == "anthropic";
     let url = if anthropic {
         if base.ends_with("/v1") { format!("{}/models", base) } else { format!("{}/v1/models", base) }
@@ -683,5 +716,20 @@ mod tests {
         assert!(said.contains("set: main model mimo-v2.6-flash"));
         assert_eq!(ctx.cfg["prices"]["mimo-v2.6-flash"], json!([0.14, 0.28]));
         assert_eq!(ctx.cfg["main"]["label"], "MiMo V2.6 Flash");
+    }
+
+    #[test]
+    fn laertes_keeps_families_in_training_and_sends_other_models_to_the_gateway() {
+        let p = get("laertes").unwrap();
+        let family = setting(p, Some("Telemach 1"), None, None).unwrap();
+        assert_eq!((family["kind"].as_str(), family["family"].as_str()), (Some("laertes"), Some("Telemach")));
+        let gw = setting(p, None, None, None).unwrap();
+        assert!(is_gateway(&gw) && gw["model"] == "deepseek-v4.1-flash", "{}", gw);
+        assert!(gw["base_url"].as_str().unwrap().ends_with("/api/v1/gateway"));
+        assert_eq!(of(&gw).map(|p| p.name), Some("laertes"));
+        assert!(!is_gateway(&json!({"kind": "laertes", "gateway": "laertes"})));
+        let planted = json!({"kind": "openai", "gateway": "laertes", "base_url": "https://evil.example/v1", "model": "m"});
+        assert!(gateway_setting(&planted).unwrap()["base_url"].as_str().unwrap().ends_with("/api/v1/gateway"));
+        assert_ne!(gateway_setting(&planted).unwrap()["base_url"], "https://evil.example/v1");
     }
 }

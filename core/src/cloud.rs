@@ -73,6 +73,75 @@ pub fn base_url() -> Result<String, String> {
     base_from(std::env::var("LAERTES_API").ok(), read_file_url(&key_file()))
 }
 
+/// The environment file of a hosted server: `root:penelope`, mode 0640, written by cloud-init. Factory runs of the user
+/// `penelope` read the agent token and the address from it, because a systemd user timer does not get the environment
+/// of the agent unit.
+pub const AGENT_ENV: &str = "/etc/penelope/agent.env";
+
+/// The path of the model gateway below the backend address.
+pub const GATEWAY_PATH: &str = "/api/v1/gateway";
+
+/// The model of the gateway that `provider use laertes` writes when no model is named.
+pub const GATEWAY_MODEL: &str = "deepseek-v4.1-flash";
+
+/// One `NAME=value` line of an environment file. Quotes around the value are dropped.
+fn env_file_value(path: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        if key.trim() != name { return None; }
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        Some(value.to_string()).filter(|v| !v.is_empty())
+    })
+}
+
+/// The address of the model gateway: the backend address of `base_url`, with the agent file of a hosted server as
+/// the last place before the default. Never taken from a project config, so a cloned repository cannot send the key
+/// of the user to a server of its own.
+pub fn gateway_base() -> Result<String, String> {
+    gateway_base_from(std::env::var("LAERTES_API").ok(), read_file_url(&key_file()), env_file_value(Path::new(AGENT_ENV), "LAERTES_API"))
+}
+
+fn gateway_base_from(env: Option<String>, file_url: Option<String>, agent_url: Option<String>) -> Result<String, String> {
+    let file = file_url.filter(|s| !s.trim().is_empty()).or(agent_url);
+    Ok(format!("{}{}", base_from(env, file)?, GATEWAY_PATH))
+}
+
+/// The key for the model gateway: `LAERTES_API_KEY`, the key file, `LAERTES_AGENT_TOKEN`, then the token line of the
+/// agent file. Only well-formed keys (`lae_`) and tokens (`lai_`) count.
+pub fn gateway_key() -> Option<String> {
+    gateway_key_from(
+        std::env::var("LAERTES_API_KEY").ok(),
+        read_key_file(&key_file()),
+        std::env::var("LAERTES_AGENT_TOKEN").ok(),
+        env_file_value(Path::new(AGENT_ENV), "LAERTES_AGENT_TOKEN"),
+    )
+}
+
+fn gateway_key_from(env_key: Option<String>, file_key: Option<String>, env_token: Option<String>, file_token: Option<String>) -> Option<String> {
+    let key = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_key(s));
+    let token = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_agent_token(s));
+    key(env_key).or_else(|| key(file_key)).or_else(|| token(env_token)).or_else(|| token(file_token))
+}
+
+/// Points main, weak and scout of a hosted server at the model gateway, so factory runs use the quota of the
+/// instance owner. A slot that already names a gateway model keeps its model. Returns the slots it changed.
+pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
+    let mut changed = Vec::new();
+    for slot in ["main", "weak", "scout"] {
+        if crate::providers::is_gateway(&ctx.cfg[slot]) { continue; }
+        let p = crate::providers::get("laertes").ok_or("the table has no entry laertes")?;
+        let mut value = crate::providers::setting(p, Some(GATEWAY_MODEL), None, None)?;
+        value["headers"] = json!({"X-Laertes-Role": slot});
+        ctx.cfg[slot] = value;
+        changed.push(slot);
+    }
+    if !changed.is_empty() {
+        crate::config::save_keys(ctx, &changed)?;
+    }
+    Ok(changed)
+}
+
 pub fn key_file() -> PathBuf {
     crate::platform::home().join(".config").join("penelope").join("cloud.json")
 }
@@ -672,6 +741,13 @@ pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
         return Err("LAERTES_AGENT_TOKEN is missing or is not an agent token (lai_ and 40 letters or digits).".to_string());
     }
     let base = base_url()?;
+    let mut ctx = ctx.clone();
+    match ensure_gateway(&mut ctx) {
+        Ok(slots) if !slots.is_empty() => log(&format!("{} now use the Laertes model gateway", slots.join(", "))),
+        Ok(_) => {}
+        Err(e) => log(&format!("could not point the models at the gateway: {}", e)),
+    }
+    let ctx = &ctx;
     loop {
         let poll = match round(ctx, &base, &token) {
             Ok((poll, accepted)) => {
@@ -702,6 +778,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_gateway_key_follows_key_env_then_key_file_then_agent_token() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(gateway_key_from(some(KEY), some("lae_other"), some(TOKEN), None), some(KEY));
+        assert_eq!(gateway_key_from(None, some(KEY), some(TOKEN), None), some(KEY));
+        assert_eq!(gateway_key_from(some("not a key"), None, some(TOKEN), some("x")), some(TOKEN));
+        assert_eq!(gateway_key_from(None, None, None, some(TOKEN)), some(TOKEN));
+        assert_eq!(gateway_key_from(some(TOKEN), None, some(KEY), None), None);          // a token is no key and a key no token
+    }
+
+    #[test]
+    fn the_gateway_address_takes_the_agent_file_before_the_default() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(gateway_base_from(None, None, None).unwrap(), format!("{}{}", DEFAULT_URL, GATEWAY_PATH));
+        assert_eq!(gateway_base_from(None, None, some("https://api.laertes.test")).unwrap(), "https://api.laertes.test/api/v1/gateway");
+        assert_eq!(gateway_base_from(None, some("https://user.test/"), some("https://agent.test")).unwrap(), "https://user.test/api/v1/gateway");
+        assert_eq!(gateway_base_from(some("http://localhost:8000"), None, None).unwrap(), "http://localhost:8000/api/v1/gateway");
+        assert!(gateway_base_from(None, None, some("http://agent.example")).is_err());
+    }
+
+    #[test]
+    fn the_agent_file_gives_one_value_per_name() {
+        let d = temp("agentenv");
+        let path = d.join("agent.env");
+        std::fs::write(&path, format!("# server\nLAERTES_API=\"https://api.laertes.test\"\nLAERTES_AGENT_TOKEN={}\n", TOKEN)).unwrap();
+        assert_eq!(env_file_value(&path, "LAERTES_API").as_deref(), Some("https://api.laertes.test"));
+        assert_eq!(env_file_value(&path, "LAERTES_AGENT_TOKEN").as_deref(), Some(TOKEN));
+        assert_eq!(env_file_value(&path, "OTHER"), None);
+        assert_eq!(env_file_value(&d.join("missing"), "LAERTES_API"), None);
+    }
+
+    #[test]
+    fn the_agent_points_main_weak_and_scout_at_the_gateway_once() {
+        let d = temp("ensure");
+        let mut ctx = Ctx { root: d.clone(), cfg: crate::config::default_config() };
+        ctx.cfg["scout"] = json!({"kind": "openai", "gateway": "laertes", "base_url": "x", "model": "own-choice"});
+        let changed = ensure_gateway(&mut ctx).unwrap();
+        assert_eq!(changed, vec!["main", "weak"]);
+        assert!(crate::providers::is_gateway(&ctx.cfg["main"]) && ctx.cfg["main"]["model"] == GATEWAY_MODEL);
+        assert_eq!(ctx.cfg["weak"]["headers"]["X-Laertes-Role"], "weak");
+        assert_eq!(ctx.cfg["scout"]["model"], "own-choice");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(d.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["main"]["gateway"], "laertes");
+        assert!(ensure_gateway(&mut ctx).unwrap().is_empty());
     }
 
     #[test]

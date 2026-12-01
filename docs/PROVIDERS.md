@@ -44,19 +44,19 @@ The model screen and `penelope models` ask the provider instead of relying only 
 | `claude-cli` | the official `claude` command as a child process | none, the command has its own login | MCP server `penelope mcp` |
 | `openai` | `POST BASE/chat/completions` | `Authorization: Bearer KEY` | `tools` with `type: function`, answers carry `tool_calls` |
 | `anthropic` | `POST BASE/v1/messages` | `x-api-key: KEY` and `anthropic-version: 2026-10-21` | `tools` with `input_schema`, answers carry `tool_use` blocks |
-| `laertes` | none, the family is in training | none | none; a role that names it is refused before a request |
+| `laertes` | a family name: none, the family is in training; any other model: `POST BASE/chat/completions` at the Laertes model gateway | `Authorization: Bearer` with the Laertes key or agent token | as `openai`; a family name is refused before a request |
 
 ## The table
 
 <!-- providers:start -->
-Generated on 2026-11-30 from `core/src/providers.rs` by a script. **35 providers**: 1 through the `claude` command, 1 Laertes family in training, 29 cloud endpoints with a key, 4 local servers. **32 catalog models**: 4 Claude models and 29 OpenCode Go models, 1 id in both lists. The table also names 30 distinct example models, so the code names 56 distinct model ids in all. Regenerate with `gen_providers.py REPO --inject docs/PROVIDERS.md`.
+Generated on 2026-11-30 from `core/src/providers.rs` by a script. **35 providers**: 1 through the `claude` command, 1 for the Laertes model gateway (and the families in training), 29 cloud endpoints with a key, 4 local servers. **32 catalog models**: 4 Claude models and 29 OpenCode Go models, 1 id in both lists. The table also names 30 distinct example models, so the code names 56 distinct model ids in all. Regenerate with `gen_providers.py REPO --inject docs/PROVIDERS.md`.
 
 | Provider | Name for commands | Kind | How it connects | Base address | Example model |
 |---|---|---|---|---|---|
 | Claude subscription | `claude-cli` | `claude-cli` | CLI login: the `claude` command, no key | none | `sonnet` |
 | Anthropic API | `anthropic` | `anthropic` | key in `ANTHROPIC_API_KEY` | `https://api.anthropic.com` | `claude-opus-5-5` |
 | OpenAI | `openai` | `openai` | key in `OPENAI_API_KEY` | `https://api.openai.com/v1` | `gpt-6.2-astra` |
-| A Laertes model family, in training | `laertes` | `laertes` | none, in training, refused before a request | none | `Telemach 1` |
+| Laertes models with your plan | `laertes` | `laertes` | the Laertes model gateway with the key of `penelope cloud login`; a family name is refused before a request | backend address plus `/api/v1/gateway` | `deepseek-v4.1-flash` |
 | Perplexity | `perplexity` | `openai` | key in `PERPLEXITY_API_KEY` | `https://api.perplexity.ai` | `sonar-pro` |
 | Cohere | `cohere` | `openai` | key in `COHERE_API_KEY` | `https://api.cohere.ai/compatibility/v1` | `command-r-plus` |
 | DeepInfra | `deepinfra` | `openai` | key in `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` | `meta-llama/Llama-3.3-70B-Instruct` |
@@ -146,7 +146,7 @@ The page each address and variable name was read on, 2026-11-24. This list is ke
 | `claude-cli` | `cli/src/backend.rs` of this repository |
 | `anthropic` | https://platform.claude.com/docs/en/api/messages/create and https://platform.claude.com/docs/en/api/versioning |
 | `openai` | https://developers.openai.com/api/reference/overview and https://developers.openai.com/api/docs/quickstart |
-| `laertes` | the eight families of `Laertes/README.md`; none is trained |
+| `laertes` | `backend/docs/gateway.md` of the web repository; the eight families of `Laertes/README.md` are not trained |
 | `opencode` | the model list and the error text of the service on 2026-11-24; needs `x-opencode-session` |
 | `perplexity` | https://docs.perplexity.ai/api-reference/chat-completions |
 | `cohere` | https://docs.cohere.com/docs/compatibility-api |
@@ -187,8 +187,9 @@ The page each address and variable name was read on, 2026-11-24. This list is ke
 - `opencode`: the service requires an `x-opencode-session` header. `penelope provider use opencode` writes a constant
   one; the key is `OPENCODE_API_KEY`. The endpoint is OpenAI-compatible and supports tool calls. Prices in the model
   list are list prices, not a bill for the subscription.
-- `laertes`: this entry does not call anything. It puts one of the eight families into a role so the crew panel can
-  show it in gold as `in training`; a request is refused before it leaves the PC.
+- `laertes`: a model name other than a family goes to the Laertes model gateway, and its tokens count against the plan
+  (see `docs/CLOUD.md`, Model usage). A family name (`Telemach 1`, `argos-1`) still puts the family into a role so the
+  crew panel can show it in gold as `in training`; such a request is refused before it leaves the PC.
 - `alibaba-intl` and `alibaba-cn`: the address holds the workspace of the account, written as `{WorkspaceId}`. The flag
   `--workspace ID` of `penelope provider use` fills it in. The page says a key from one region is rejected in another region with status 401.
 - `alibaba-cn`: the English page lists Beijing with the Singapore host. The Chinese page shows `cn-beijing` 28 times,

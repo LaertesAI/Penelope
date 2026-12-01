@@ -166,7 +166,7 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
             return serde_json::from_str(&text).map_err(|_| format!("{} answered with text that is no JSON", url));
         }
         let code = raw.status;
-        if (code == 429 || code >= 500) && attempt < 2 {
+        if (code == 429 || code >= 500) && attempt < 2 && !quota_used_up(code, &text) {
             let pause = raw.retry_after.unwrap_or(wait).min(20);
             if !sleep_cancel(pause, cancel) {
                 return Err("stopped".to_string());
@@ -217,6 +217,12 @@ fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, k
 }
 
 /// The error text for an answer with a status outside 2xx. `text` is the body with the key already scrubbed out.
+/// True for the answer of the Laertes gateway when the plan quota is used up. Waiting does not help until the next
+/// month, so the request is not tried again.
+pub(crate) fn quota_used_up(code: u16, text: &str) -> bool {
+    code == 429 && text.contains("\"quota_exceeded\"")
+}
+
 pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
@@ -265,6 +271,13 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
 /// the endpoint does not take a streamed request, the call is the plain one.
 pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                    on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
+    let resolved;
+    let model = if crate::providers::is_gateway(model) {
+        resolved = crate::providers::gateway_setting(model)?;
+        &resolved
+    } else {
+        model
+    };
     let key = crate::providers::key(model);
     let base_check = model["base_url"].as_str().unwrap_or("");
     let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().any(|h| base_check.starts_with(h));
@@ -827,6 +840,41 @@ mod tests {
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "mimo-v2.6-flash", "effort": "high"})), None);
         assert!(needs_opencode_session(&json!({"base_url": "https://opencode.ai/zen/go/v1"})));
         assert!(!needs_opencode_session(&json!({"base_url": "https://api.example.test/v1"})));
+    }
+
+    #[test]
+    fn a_used_up_quota_is_not_tried_again_and_shows_the_server_text() {
+        std::env::set_var("PENELOPE_TEST_KEY_QUOTA", "test-key-quota-0123456789");
+        let refused = json!({"error": {"message": "The monthly quota of Plan Mini (3,000,000 Laertes tokens) is used up.",
+                                       "type": "quota_exceeded", "code": "quota_exceeded"}}).to_string();
+        let (address, seen) = fake::serve(vec![(429, refused.clone()), (429, refused)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_QUOTA"});
+        let Err(err) = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]) else { panic!("the request must fail") };
+        assert!(err.contains("status 429") && err.contains("Plan Mini"), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(quota_used_up(429, r#"{"error":{"code":"quota_exceeded"}}"#) && !quota_used_up(429, r#"{"error":{"code":"rate_limited"}}"#));
+    }
+
+    #[test]
+    fn a_gateway_setting_goes_to_the_laertes_address_with_the_laertes_key() {
+        let (address, seen) = fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string()),
+        ]);
+        std::env::set_var("LAERTES_API", &address);
+        std::env::set_var("LAERTES_API_KEY", "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst");
+        // The stored address is the one a cloned repository could plant; the request must not go there.
+        let model = json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
+                           "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}});
+        let reply = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]);
+        std::env::remove_var("LAERTES_API");
+        std::env::remove_var("LAERTES_API_KEY");
+        assert!(reply.is_ok(), "{:?}", reply.err());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/gateway/chat/completions");
+        assert!(seen[0].headers.iter().any(|h| h == "authorization: bearer lae_abcdefghijabcdefghij0123456789klmnopqrst"), "{:?}", seen[0].headers);
+        assert!(seen[0].headers.iter().any(|h| h == "x-laertes-role: main"));
+        assert_eq!(seen[0].body["model"], "deepseek-v4.1-flash");
     }
 
     #[test]
