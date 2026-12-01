@@ -78,9 +78,6 @@ pub fn base_url() -> Result<String, String> {
 /// of the agent unit.
 pub const AGENT_ENV: &str = "/etc/penelope/agent.env";
 
-/// The path of the model gateway below the backend address.
-pub const GATEWAY_PATH: &str = "/api/v1/gateway";
-
 /// The model of the gateway that `provider use laertes` writes when no model is named.
 pub const GATEWAY_MODEL: &str = "deepseek-v4.1-flash";
 
@@ -95,16 +92,90 @@ fn env_file_value(path: &Path, name: &str) -> Option<String> {
     })
 }
 
-/// The address of the model gateway: the backend address of `base_url`, with the agent file of a hosted server as
-/// the last place before the default. Never taken from a project config, so a cloned repository cannot send the key
-/// of the user to a server of its own.
-pub fn gateway_base() -> Result<String, String> {
-    gateway_base_from(std::env::var("LAERTES_API").ok(), read_file_url(&key_file()), env_file_value(Path::new(AGENT_ENV), "LAERTES_API"))
+// ---------------------------------------------------------------- the Laertes server switch
+
+/// The one answer of every cloud command and of the Laertes provider while the switch is off.
+pub const NOT_ACTIVE: &str = "Laertes servers are not active yet";
+
+/// The public address of the Messages API of Laertes. Requests go to `{url}/v1/chat/completions`.
+pub const MESSAGES_API_URL: &str = "https://cloud.laertes.ai/api/v1/messages";
+
+/// The user config that holds `laertes_server`. A project config is never read for it, because a cloned repository
+/// could switch the server on or point the key of the user at a host of its own.
+fn user_config() -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(crate::platform::penelope_home().join("config.json")).ok()?).ok()
 }
 
-fn gateway_base_from(env: Option<String>, file_url: Option<String>, agent_url: Option<String>) -> Result<String, String> {
-    let file = file_url.filter(|s| !s.trim().is_empty()).or(agent_url);
-    Ok(format!("{}{}", base_from(env, file)?, GATEWAY_PATH))
+/// `LAERTES_SERVER_ENABLED` (1/true/on or 0/false/off) wins over the field `laertes_server.enabled` of the user config.
+/// Default off.
+fn enabled_from(env: Option<String>, config: Option<&Value>) -> bool {
+    match env.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => return true,
+        Some("0" | "false" | "off" | "no") => return false,
+        _ => {}
+    }
+    config.map(|c| c["laertes_server"]["enabled"].as_bool() == Some(true)).unwrap_or(false)
+}
+
+/// True when the master switch `laertes_server.enabled` is on. Nothing reaches a Laertes server while it is off.
+pub fn server_enabled() -> bool {
+    enabled_from(std::env::var("LAERTES_SERVER_ENABLED").ok(), user_config().as_ref())
+}
+
+/// The first line of every entry point that talks to a Laertes server: `Err(NOT_ACTIVE)` while the switch is off.
+pub fn require_server() -> Result<(), String> {
+    if server_enabled() { Ok(()) } else { Err(NOT_ACTIVE.to_string()) }
+}
+
+/// `LAERTES_MESSAGES_API_URL`, then the field `laertes_server.messages_api_url`, then `MESSAGES_API_URL`. No trailing slash.
+///
+/// The key, the prompts and the own provider key go to this address. The settings file is a file a model could edit
+/// if a check failed, so it may name only Laertes (`laertes.ai` and its subdomains) or the local machine. Any other
+/// host takes the environment variable, which a model cannot set in the process of the person.
+fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<String, String> {
+    let pick = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(url) = pick(env) {
+        return check_url(&url);
+    }
+    match pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))) {
+        Some(url) => {
+            let url = check_url(&url)?;
+            if trusted_host(&url) {
+                Ok(url)
+            } else {
+                Err(format!("the address {:?} in the settings file is refused: it must be on laertes.ai or localhost. For another host set LAERTES_MESSAGES_API_URL.", url))
+            }
+        }
+        None => check_url(MESSAGES_API_URL),
+    }
+}
+
+/// `laertes.ai`, a subdomain of it, `localhost` or `127.0.0.1`, with or without a port.
+fn trusted_host(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    }.to_ascii_lowercase();
+    host == "laertes.ai" || host.ends_with(".laertes.ai") || host == "localhost" || host == "127.0.0.1"
+}
+
+/// The base of the model requests while the switch is on: the Messages API address with `/v1`, so the request code
+/// that adds `/chat/completions` (or `/models`) reaches `{url}/v1/chat/completions`. Never taken from a project config.
+pub fn gateway_base() -> Result<String, String> {
+    require_server()?;
+    Ok(format!("{}/v1", messages_url_from(std::env::var("LAERTES_MESSAGES_API_URL").ok(), user_config().as_ref())?))
+}
+
+/// One id per logical request. A retry of the same request sends the same id, so the server counts it once.
+pub fn idempotency_key() -> String {
+    let bytes = crate::mcpauth::random_bytes(16).unwrap_or_else(|_| {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        n.to_le_bytes().repeat(2)
+    });
+    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 /// The key for the model gateway: `LAERTES_API_KEY`, the key file, `LAERTES_AGENT_TOKEN`, then the token line of the
@@ -127,6 +198,7 @@ fn gateway_key_from(env_key: Option<String>, file_key: Option<String>, env_token
 /// Points main, weak and scout of a hosted server at the model gateway, so factory runs use the quota of the
 /// instance owner. A slot that already names a gateway model keeps its model. Returns the slots it changed.
 pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
+    require_server()?;
     let mut changed = Vec::new();
     for slot in ["main", "weak", "scout"] {
         if crate::providers::is_gateway(&ctx.cfg[slot]) { continue; }
@@ -351,12 +423,14 @@ fn login_with(base: &str, input: &mut dyn BufRead, path: &Path, prompt: bool) ->
 }
 
 pub fn login(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     login_with(&base_url()?, &mut stdin.lock(), &key_file(), terminal)
 }
 
 pub fn logout() -> Result<String, String> {
+    require_server()?;
     let path = key_file();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(format!("key file {} deleted\n", path.display())),
@@ -366,16 +440,21 @@ pub fn logout() -> Result<String, String> {
 }
 
 pub fn status(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
-    Ok(status_text(&base, &key, &get(&base, "/cloud", Some(&key))?))
+    let mut text = status_text(&base, &key, &get(&base, "/cloud", Some(&key))?);
+    text.push_str(&quota_block());
+    Ok(text)
 }
 
 pub fn plans(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let base = base_url()?;
     Ok(plans_text(&base, &get(&base, "/plans", None)?))
 }
 
 pub fn factories(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     let v = get(&base, "/cloud/factories", Some(&key))?;
     let list = v["factories"].as_array().cloned().unwrap_or_default();
@@ -385,6 +464,7 @@ pub fn factories(_ctx: &Ctx) -> Result<String, String> {
 
 /// `stop`, `start` or `rm` of one hosted factory.
 pub fn factory_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (base, key) = (base_url()?, need_key()?);
     if name.is_empty() || name.contains('/') { return Err(format!("usage: penelope cloud factory {} NAME", verb)); }
     let url = format!("{}/api/v1/cloud/factories/{}", base, name);
@@ -433,6 +513,7 @@ fn create_remote(base: &str, key: &str, body: &Value) -> Result<String, String> 
 /// `penelope factory new NAME --cloud ...`: posts the factory to the backend instead of writing a local timer.
 #[allow(clippy::too_many_arguments)]
 pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str, dry: bool) -> Result<String, String> {
+    require_server()?;
     let body = new_body(name, profile, every, at, cron, goal)?;
     if dry {
         return Ok(format!("Dry run · nothing sent. Would POST to {}/api/v1/cloud/factories:\n{}\n", base_url()?, serde_json::to_string_pretty(&body).unwrap()));
@@ -441,6 +522,7 @@ pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, a
 }
 
 pub fn agents_list(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let v = get(&base_url()?, "/cloud/agents", Some(&need_key()?))?;
     let list = v["agents"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -462,6 +544,7 @@ pub fn agents_list(_ctx: &Ctx) -> Result<String, String> {
 }
 
 pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &str) -> Result<String, String> {
+    require_server()?;
     let body = json!({
         "name": name, "role": role, "virtual_desktop": desktop, "email": email,
         "privacy_shield": true, "pii_redaction": true, "safety_gate": "strict",
@@ -474,6 +557,7 @@ pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &s
 }
 
 pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/agents/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/agents/{}/start", name)),
@@ -485,6 +569,7 @@ pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> 
 }
 
 pub fn apps_list(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
     let v = get(&base_url()?, "/cloud/apps", Some(&need_key()?))?;
     let list = v["apps"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -504,12 +589,14 @@ pub fn apps_list(_ctx: &Ctx) -> Result<String, String> {
 }
 
 pub fn app_deploy(_ctx: &Ctx, name: &str, source: &str) -> Result<String, String> {
+    require_server()?;
     let body = json!({"name": name, "source": source, "entry": "index.html"});
     let v = call("POST", &format!("{}/api/v1/cloud/apps", base_url()?), Some(&need_key()?), Some(&body)).map_err(|e| explain(&e))?;
     Ok(format!("hosted app {} queued (state={})\n", v["name"].as_str().unwrap_or(name), v["state"].as_str().unwrap_or("pending")))
 }
 
 pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    require_server()?;
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/apps/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/apps/{}/start", name)),
@@ -522,6 +609,7 @@ pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
 
 pub fn help_text() -> String {
     "Laertes cloud: hosted factories, agents (with virtual desktop + PII/Privacy shield) and apps\n\n\
+     Every command below answers \"Laertes servers are not active yet\" until laertes_server.enabled is true (default false).\n\n\
      penelope cloud login                  read a key lae_... from stdin, check it and save it (0600)\n\
      penelope cloud logout                 delete the saved key\n\
      penelope cloud status                 plan, tokens of the month, instances, factories, agents and apps\n\
@@ -544,7 +632,9 @@ pub fn help_text() -> String {
 
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-    match args.first().map(String::as_str).unwrap_or("help") {
+    let verb = args.first().map(String::as_str).unwrap_or("help");
+    if !matches!(verb, "" | "help" | "--help" | "-h") { require_server()?; }          // the help text stays local
+    match verb {
         "" | "help" | "--help" | "-h" => Ok(help_text()),
         "login" => login(ctx),
         "logout" => logout(),
@@ -718,6 +808,15 @@ fn log(line: &str) {
     eprintln!("penelope cloud agent: {}", line);
 }
 
+/// Keeps the plan of the last sync in `cloud-state.json`, so the agent rows can show Premium and the plan name.
+fn save_cloud_state(ctx: &Ctx, plan: &Value) {
+    let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut state = json!({"synced_at": seen});
+    if plan.is_object() { state["plan"] = json!({"name": s(plan, "name"), "slug": s(plan, "slug"), "kind": s(plan, "kind"), "paid": plan["paid"]}); }
+    let _ = std::fs::create_dir_all(&ctx.root);
+    let _ = std::fs::write(ctx.root.join("cloud-state.json"), state.to_string());
+}
+
 /// Applies hosted cloud agents from `/api/v1/cloud/agent/sync` into `.penelope/agents.json` with `hosted` policy.
 pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
     let mut applied = 0;
@@ -744,6 +843,8 @@ pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
             let mail_policy = if mail_raw == "inbound" || mail_raw == "allow" { "allow" } else if mail_raw == "ask" { "ask" } else { "none" };
             let _ = crate::agents::set_policy(ctx, &name, email, mail_policy, "hosted", &[]);
             let _ = crate::agents::set_archived(ctx, &name, desired == "stopped");
+            let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = crate::agents::patch_entry(ctx, &name, |e| { e["last_sync"] = json!(seen); });
             if desired == "running" && a["virtual_desktop"].as_bool().unwrap_or(false) {
                 let desk_dir = ctx.root.join("agents").join("desktops").join(&name);
                 let _ = std::fs::create_dir_all(desk_dir.join("profile"));
@@ -791,6 +892,7 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     // An answer without the list is no answer: an empty default would make every factory an orphan.
     let remote = sync["factories"].as_array().cloned().ok_or_else(|| "the sync answer has no factories list".to_string())?;
     let entries = apply(ctx, &remote);
+    save_cloud_state(ctx, &sync["plan"]);
     if let Some(remote_agents) = sync["agents"].as_array() {
         let n = apply_agents(ctx, remote_agents);
         if n > 0 { log(&format!("synced {} hosted agent(s)", n)); }
@@ -810,6 +912,7 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
 /// The loop of `penelope cloud agent`. `once` does one round and returns; without it the loop never ends, and a
 /// network error costs one round only.
 pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
+    require_server()?;
     let token = std::env::var("LAERTES_AGENT_TOKEN").unwrap_or_default().trim().to_string();
     if !valid_agent_token(&token) {
         return Err("LAERTES_AGENT_TOKEN is missing or is not an agent token (lai_ and 40 letters or digits).".to_string());
@@ -915,6 +1018,319 @@ fn stream_loop(base: &str, token: &str, tx: std::sync::mpsc::Sender<()>) {
     }
 }
 
+// ---------------------------------------------------------------- credits, windows and pay-as-you-go
+
+/// Credits left in one window, or `unlimited`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Credits {
+    Count(u64),
+    Unlimited,
+}
+
+impl Credits {
+    fn parse(text: &str) -> Option<Credits> {
+        let t = text.trim();
+        if t.eq_ignore_ascii_case("unlimited") { Some(Credits::Unlimited) } else { t.parse().ok().map(Credits::Count) }
+    }
+    fn show(&self) -> String {
+        match self { Credits::Count(n) => n.to_string(), Credits::Unlimited => "unlimited".to_string() }
+    }
+}
+
+/// What the Messages API said about the quota in its last answer (the `x-laertes-*` response headers). A header the
+/// server did not send stays `None` or 0.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct QuotaInfo {
+    /// `ok`, `warn` (80 %), `critical` (95 %) or `stopped`.
+    pub state: String,
+    pub left_5h: Option<Credits>,
+    pub left_7d: Option<Credits>,
+    pub left_month: Option<Credits>,
+    /// Unix seconds when the oldest credits leave the window (0: the window is empty).
+    pub reset_5h: u64,
+    pub reset_7d: u64,
+    /// Unix seconds of the start of the next month.
+    pub reset_month: u64,
+    pub payg_spent: u64,
+    /// The spending limit of pay-as-you-go in credits. 0 means pay-as-you-go is off.
+    pub payg_limit: u64,
+    /// `eu`, `us` or `other`: where the model route runs. No promise beyond that value.
+    pub region: String,
+    /// Only on a refusal: `window_5h_exhausted`, `window_7d_exhausted`, `quota_exhausted`, `payg_limit_reached`,
+    /// `too_many_concurrent` or `policy_blocked`.
+    pub reason: String,
+    pub request_id: String,
+    /// `platform` or `own_key`: who pays the model provider for the request.
+    pub billing: String,
+    /// The platform fee reserved for the request in credits, as the decimal string of the header (`0.042`; `0` under `platform`).
+    pub fee: String,
+    /// The model of the request, as Penelope sent it.
+    pub model: String,
+    /// Unix seconds when Penelope read the answer.
+    pub seen_at: u64,
+}
+
+impl QuotaInfo {
+    /// Reads the headers through `get` (a case-insensitive lookup). `None` when the answer has no valid quota state.
+    pub fn from_headers(get: &dyn Fn(&str) -> Option<String>) -> Option<QuotaInfo> {
+        let state = get("x-laertes-quota-state")?.trim().to_lowercase();
+        if !matches!(state.as_str(), "ok" | "warn" | "critical" | "stopped") {
+            return None;
+        }
+        let num = |name: &str| get(name).and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+        let credits = |name: &str| get(name).and_then(|t| Credits::parse(&t));
+        Some(QuotaInfo {
+            state,
+            left_5h: credits("x-laertes-credits-5h-remaining"),
+            left_7d: credits("x-laertes-credits-7d-remaining"),
+            left_month: credits("x-laertes-credits-month-remaining"),
+            reset_5h: num("x-laertes-reset-5h"), reset_7d: num("x-laertes-reset-7d"), reset_month: num("x-laertes-reset-month"),
+            payg_spent: num("x-laertes-payg-spent"), payg_limit: num("x-laertes-payg-limit"),
+            region: get("x-laertes-region").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
+            reason: get("x-laertes-quota-reason").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
+            request_id: get("x-laertes-request-id").map(|r| r.trim().to_string()).unwrap_or_default(),
+            billing: get("x-laertes-billing").map(|r| r.trim().to_lowercase()).filter(|b| matches!(b.as_str(), "platform" | "own_key")).unwrap_or_default(),
+            fee: get("x-laertes-fee").map(|f| f.trim().to_string()).filter(|f| !f.is_empty() && f.len() < 24 && f.chars().all(|c| c.is_ascii_digit() || c == '.')).unwrap_or_default(),
+            model: String::new(), seen_at: now_secs(),
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let c = |c: &Option<Credits>| match c { Some(Credits::Count(n)) => json!(n), Some(Credits::Unlimited) => json!("unlimited"), None => Value::Null };
+        json!({"state": self.state, "left_5h": c(&self.left_5h), "left_7d": c(&self.left_7d), "left_month": c(&self.left_month),
+               "reset_5h": self.reset_5h, "reset_7d": self.reset_7d, "reset_month": self.reset_month,
+               "payg_spent": self.payg_spent, "payg_limit": self.payg_limit, "region": self.region, "reason": self.reason,
+               "request_id": self.request_id, "billing": self.billing, "fee": self.fee, "model": self.model, "seen_at": self.seen_at})
+    }
+
+    fn from_json(v: &Value) -> Option<QuotaInfo> {
+        let state = v["state"].as_str()?.to_string();
+        let c = |k: &str| match &v[k] { Value::Number(n) => n.as_u64().map(Credits::Count), Value::String(s) => Credits::parse(s), _ => None };
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        let t = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        Some(QuotaInfo { state, left_5h: c("left_5h"), left_7d: c("left_7d"), left_month: c("left_month"),
+                         reset_5h: n("reset_5h"), reset_7d: n("reset_7d"), reset_month: n("reset_month"),
+                         payg_spent: n("payg_spent"), payg_limit: n("payg_limit"), region: t("region"), reason: t("reason"),
+                         request_id: t("request_id"), billing: t("billing"), fee: t("fee"), model: t("model"), seen_at: n("seen_at") })
+    }
+
+    /// The limit that runs out first: the one with the fewest credits left (an `unlimited` one never binds; on a tie the
+    /// month wins). The name is `5h`, `7d` or `month`; the number is its reset time.
+    fn tight(&self) -> Option<(&'static str, u64)> {
+        let mut best: Option<(&'static str, u64, u64)> = None;
+        for (name, left, reset) in [("month", self.left_month, self.reset_month), ("7d", self.left_7d, self.reset_7d), ("5h", self.left_5h, self.reset_5h)] {
+            if let Some(Credits::Count(n)) = left {
+                if best.map(|b| n < b.1).unwrap_or(true) { best = Some((name, n, reset)); }
+            }
+        }
+        best.map(|(name, _, reset)| (name, reset))
+    }
+
+    fn left_line(&self) -> String {
+        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
+        format!("5h {}, 7d {}, month {}", show(&self.left_5h), show(&self.left_7d), show(&self.left_month))
+    }
+
+    /// The two lines shown at `warn` and `critical`: what is left, then what to do, chosen from the numbers.
+    pub fn notice(&self, now: u64) -> String {
+        let used = if self.state == "critical" { "95 %" } else { "80 %" };
+        let mut out = format!("Laertes credits {}: {} or more of a limit is used. Left: {}.", self.state, used, self.left_line());
+        let mut steps: Vec<String> = Vec::new();
+        match self.tight() {
+            Some((window, reset)) if window != "month" => {
+                if reset > now {
+                    steps.push(format!("Wait until {} ({} min) for the {} window to free credits.", local_time(reset, now), (reset - now).div_ceil(60), window));
+                }
+            }
+            Some(_) => {
+                if self.payg_limit == 0 {
+                    steps.push("The month is nearly used: set a pay-as-you-go spending limit or upgrade the plan (penelope cloud plans).".to_string());
+                } else if self.payg_spent < self.payg_limit {
+                    steps.push(format!("The month is nearly used: pay-as-you-go has room ({} of {} credits spent); raise the limit or upgrade the plan to go further.", self.payg_spent, self.payg_limit));
+                } else {
+                    steps.push(format!("The month is nearly used and the pay-as-you-go limit is reached ({} of {} credits): raise the limit or upgrade the plan.", self.payg_spent, self.payg_limit));
+                }
+            }
+            None => {}
+        }
+        steps.push("Or switch to a cheaper model: penelope provider use laertes --model NAME (in the TUI: /model).".to_string());
+        out.push('\n');
+        out.push_str(&steps.join(" "));
+        out
+    }
+
+    /// The block of `cloud status`.
+    pub fn status_text(&self, now: u64) -> String {
+        let reset = |at: u64| if at == 0 { "window is empty".to_string() } else if at > now { format!("oldest credits leave at {} (in {} min)", local_time(at, now), (at - now).div_ceil(60)) } else { "oldest credits have left".to_string() };
+        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
+        let mut out = format!("\nCredits (Messages API; 1 credit = 1 cent) · state {} · model {} · region {}\n", if self.state.is_empty() { "unknown" } else { &self.state },
+                              if self.model.is_empty() { "unknown" } else { &self.model }, if self.region.is_empty() { "unknown" } else { &self.region });
+        out.push_str(&format!("  5h window  {:>10} left · {}\n", show(&self.left_5h), reset(self.reset_5h)));
+        out.push_str(&format!("  7d window  {:>10} left · {}\n", show(&self.left_7d), reset(self.reset_7d)));
+        out.push_str(&format!("  month      {:>10} left · next month starts {}\n", show(&self.left_month), if self.reset_month == 0 { "unknown".to_string() } else { local_time(self.reset_month, now) }));
+        if self.payg_limit == 0 {
+            out.push_str("  pay-as-you-go  off (limit 0)\n");
+        } else {
+            out.push_str(&format!("  pay-as-you-go  {} of {} credits spent this month\n", self.payg_spent, self.payg_limit));
+        }
+        match self.billing.as_str() {
+            "own_key" => out.push_str(&format!("  billing: own_key (platform fee ~{} credits)\n", if self.fee.is_empty() { "0" } else { &self.fee })),
+            "platform" => out.push_str("  billing: platform\n"),
+            _ => {}
+        }
+        if !self.reason.is_empty() { out.push_str(&format!("  last refusal   {}\n", self.reason)); }
+        if self.seen_at > 0 { out.push_str(&format!("  read {} min ago{}\n", now.saturating_sub(self.seen_at) / 60, if self.request_id.is_empty() { String::new() } else { format!(" · request {}", self.request_id) })); }
+        out
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A Unix time as local time: `HH:MM` on the day of `now`, else `YYYY-MM-DD HH:MM`. Asks the system `date` for the
+/// zone; without it the UTC stamp with a `UTC` mark.
+fn local_time(secs: u64, now: u64) -> String {
+    let ask = |at: u64, fmt: &str| -> Option<String> {
+        for args in [vec!["-d".to_string(), format!("@{}", at), format!("+{}", fmt)], vec!["-r".to_string(), at.to_string(), format!("+{}", fmt)]] {
+            if let Ok(o) = std::process::Command::new("date").args(&args).output() {
+                if o.status.success() {
+                    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if !t.is_empty() { return Some(t); }
+                }
+            }
+        }
+        None
+    };
+    match (ask(secs, "%Y-%m-%d %H:%M"), ask(now, "%Y-%m-%d")) {
+        (Some(full), Some(today)) => if full.starts_with(&today) { full[11..].to_string() } else { full },
+        _ => format!("{} UTC", crate::sessions::stamp(secs)),
+    }
+}
+
+static QUOTA: std::sync::Mutex<Option<QuotaInfo>> = std::sync::Mutex::new(None);
+/// The state the person was last told about (or saw as fine). A notice comes only when the state differs from it.
+static NOTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LAST_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The model of the request that is about to go to the Messages API. `cloud status` prints it next to the region.
+pub fn note_model(name: &str) {
+    if let Ok(mut m) = LAST_MODEL.lock() { *m = name.to_string(); }
+}
+
+fn quota_file() -> PathBuf {
+    crate::platform::penelope_home().join("laertes-quota.json")
+}
+
+fn read_quota_file(path: &Path) -> Option<QuotaInfo> {
+    QuotaInfo::from_json(&serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?)
+}
+
+/// True when `url` is under the Messages API address and the switch is on.
+fn is_messages_url(url: &str) -> bool {
+    gateway_base().map(|b| url.starts_with(&b)).unwrap_or(false)
+}
+
+/// Called for every answer of an HTTP request. For an answer from the Messages API (switch on, address matches) it
+/// stores the quota headers and returns the refusal reason of `x-laertes-quota-reason`. Any other answer is ignored.
+pub fn observe(url: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if !is_messages_url(url) { return None; }
+    let mut info = QuotaInfo::from_headers(get)?;
+    info.model = LAST_MODEL.lock().map(|m| m.clone()).unwrap_or_default();
+    let reason = Some(info.reason.clone()).filter(|r| !r.is_empty());
+    #[cfg(not(test))]
+    {
+        // The command line starts a new process for `cloud status`; the file lets it show the last answer. Best effort.
+        let path = quota_file();
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(&path, serde_json::to_string(&info.to_json()).unwrap_or_default());
+    }
+    if let Ok(mut q) = QUOTA.lock() { *q = Some(info); }
+    reason
+}
+
+/// The last quota answer of this process, else the one the last process stored.
+pub fn quota_info() -> Option<QuotaInfo> {
+    if let Some(q) = QUOTA.lock().ok().and_then(|q| q.clone()) { return Some(q); }
+    #[cfg(not(test))]
+    { read_quota_file(&quota_file()) }
+    #[cfg(test)]
+    { None }
+}
+
+/// The notice for a state change, else `None`: the state `warn` or `critical` that differs from the state the person
+/// was last told about. A change back to `ok` re-arms it, so a second `warn` later is announced again.
+pub fn take_notice() -> Option<String> {
+    if !server_enabled() { return None; }
+    let info = QUOTA.lock().ok().and_then(|q| q.clone())?;
+    let mut noted = NOTED.lock().ok()?;
+    if *noted == info.state { return None; }
+    *noted = info.state.clone();
+    if matches!(info.state.as_str(), "warn" | "critical") { Some(info.notice(now_secs())) } else { None }
+}
+
+/// The text of an answer the client must not repeat: a refusal by quota (402, 429 with a window or quota reason), a provider key the provider rejected (401 `byok_key_rejected`), by the
+/// spending limit, or by company policy (403 `policy_blocked`). It is the message of the server as it is. `too_many_concurrent`
+/// is not one: it may retry after `Retry-After`. Only for the Messages API.
+pub fn hard_refusal(url: &str, status: u16, reason: Option<&str>, body: &str) -> Option<String> {
+    if !matches!(status, 401 | 402 | 403 | 429) || !is_messages_url(url) { return None; }
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = v["error"]["code"].as_str().unwrap_or("");
+    let stop = |r: &str| matches!(r, "window_5h_exhausted" | "window_7d_exhausted" | "quota_exhausted" | "payg_limit_reached" | "byok_key_rejected");
+    let hard = reason.map(stop).unwrap_or(false) || stop(code) || (status == 403 && code == "policy_blocked");
+    if !hard { return None; }
+    Some(v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
+        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// The own provider key of the person (bring your own key). `LAERTES_PROVIDER_KEY`, else the variable that
+/// `laertes_server.provider_key_env` of the user config names. Only while the switch is on; empty, odd or multi-line values count as none.
+/// The value is sent as a request header to the Messages API and goes nowhere else: `llm::scrub` takes it out of every error text.
+pub fn provider_key() -> Option<String> {
+    if !server_enabled() { return None; }
+    let named = user_config().and_then(|c| c["laertes_server"]["provider_key_env"].as_str().map(str::to_string)).filter(|n| crate::providers::is_env_name(n));
+    let value = std::env::var("LAERTES_PROVIDER_KEY").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| named.and_then(|n| std::env::var(n).ok()))?;
+    let value = value.trim().to_string();
+    if value.is_empty() || value.chars().any(|c| c.is_control()) { None } else { Some(value) }
+}
+
+/// The credits block of `cloud status`, from the last answer of the Messages API.
+fn quota_block() -> String {
+    match quota_info() {
+        Some(q) => q.status_text(now_secs()),
+        None => "\nCredits (Messages API): no answer seen yet. They show after the first request through laertes.\n".to_string(),
+    }
+}
+
+#[cfg(test)]
+fn reset_quota() {
+    *QUOTA.lock().unwrap() = None;
+    NOTED.lock().unwrap().clear();
+    LAST_MODEL.lock().unwrap().clear();
+}
+
+/// Test helper: holds a process-wide lock and sets the switch and the Messages API address through the environment, so
+/// tests that touch the switch never run at the same time. The environment is cleared again on drop.
+#[cfg(test)]
+pub(crate) mod switch_test {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub fn set(enabled: bool, url: Option<&str>) -> Guard {
+        let guard = Guard(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        super::reset_quota();
+        std::env::set_var("LAERTES_SERVER_ENABLED", if enabled { "1" } else { "0" });
+        match url { Some(u) => std::env::set_var("LAERTES_MESSAGES_API_URL", u), None => std::env::remove_var("LAERTES_MESSAGES_API_URL") }
+        guard
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            std::env::remove_var("LAERTES_SERVER_ENABLED");
+            std::env::remove_var("LAERTES_MESSAGES_API_URL");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,13 +1415,270 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_address_takes_the_agent_file_before_the_default() {
-        let some = |s: &str| Some(s.to_string());
-        assert_eq!(gateway_base_from(None, None, None).unwrap(), format!("{}{}", DEFAULT_URL, GATEWAY_PATH));
-        assert_eq!(gateway_base_from(None, None, some("https://api.laertes.test")).unwrap(), "https://api.laertes.test/api/v1/gateway");
-        assert_eq!(gateway_base_from(None, some("https://user.test/"), some("https://agent.test")).unwrap(), "https://user.test/api/v1/gateway");
-        assert_eq!(gateway_base_from(some("http://localhost:8000"), None, None).unwrap(), "http://localhost:8000/api/v1/gateway");
-        assert!(gateway_base_from(None, None, some("http://agent.example")).is_err());
+    fn the_switch_is_off_by_default_and_the_environment_beats_the_user_config() {
+        let on = json!({"laertes_server": {"enabled": true}});
+        let off = json!({"laertes_server": {"enabled": false}});
+        assert!(!enabled_from(None, None) && !enabled_from(None, Some(&off)) && !enabled_from(None, Some(&json!({}))));
+        assert!(enabled_from(None, Some(&on)));
+        assert!(enabled_from(Some("1".into()), None) && enabled_from(Some(" TRUE ".into()), Some(&off)));
+        assert!(!enabled_from(Some("0".into()), Some(&on)) && !enabled_from(Some("off".into()), Some(&on)));
+        assert!(enabled_from(Some("maybe".into()), Some(&on)), "an unknown value falls back to the config");
+        assert!(!crate::config::default_config()["laertes_server"]["enabled"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn the_messages_api_address_follows_env_then_user_config_then_the_default() {
+        let cfg = json!({"laertes_server": {"messages_api_url": "https://eu.laertes.ai/api/v1/messages/"}});
+        assert_eq!(messages_url_from(None, None).unwrap(), MESSAGES_API_URL);
+        assert_eq!(messages_url_from(None, Some(&json!({"laertes_server": {"messages_api_url": ""}}))).unwrap(), MESSAGES_API_URL);
+        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://eu.laertes.ai/api/v1/messages");
+        assert_eq!(messages_url_from(Some("http://127.0.0.1:8000/m/".into()), Some(&cfg)).unwrap(), "http://127.0.0.1:8000/m");
+        assert!(messages_url_from(Some("http://evil.example/m".into()), None).is_err(), "plain http only for localhost");
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        assert_eq!(gateway_base().unwrap(), "http://127.0.0.1:9/api/v1/messages/v1");
+    }
+
+    #[test]
+    fn the_settings_file_may_name_only_laertes_or_localhost_and_a_free_host_needs_the_environment() {
+        let cfg = |u: &str| json!({"laertes_server": {"messages_api_url": u}});
+        for ok in ["https://cloud.laertes.ai/api/v1/messages", "https://laertes.ai/m", "https://EU.Laertes.AI:8443/m", "http://localhost:8090/m", "http://127.0.0.1:8090/m"] {
+            assert!(messages_url_from(None, Some(&cfg(ok))).is_ok(), "{ok}");
+        }
+        for bad in ["https://attacker.example/m", "https://laertes.ai.attacker.example/m", "https://notlaertes.ai/m", "https://attacker.example/laertes.ai", "https://evil.example/?h=cloud.laertes.ai"] {
+            let e = messages_url_from(None, Some(&cfg(bad))).unwrap_err();
+            assert!(e.contains("laertes.ai or localhost") && e.contains("LAERTES_MESSAGES_API_URL"), "{bad}: {e}");
+        }
+        // the environment variable is the way to another host
+        assert_eq!(messages_url_from(Some("https://my-proxy.example/m".into()), Some(&cfg("https://attacker.example/m"))).unwrap(), "https://my-proxy.example/m");
+        // with the switch on and a forbidden address in the file, no request base exists
+        let _g = switch_test::set(true, None);
+        let (_a, _b) = (cfg("https://attacker.example/m"), 0);
+        assert!(messages_url_from(None, Some(&_a)).is_err());
+    }
+
+    #[test]
+    fn an_idempotency_key_is_a_fresh_uuid_shape_every_time() {
+        let (a, b) = (idempotency_key(), idempotency_key());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(a.split('-').map(str::len).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert!(a.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+    }
+
+    /// Every cloud entry point with the switch off: the exact message, and a listener that counts connections sees none.
+    #[test]
+    fn with_the_switch_off_every_cloud_entry_answers_not_active_and_opens_no_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let _g = switch_test::set(false, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API", &address);
+        std::env::set_var("LAERTES_API_KEY", KEY);
+        std::env::set_var("LAERTES_AGENT_TOKEN", TOKEN);
+        let d = temp("off");
+        let mut ctx = Ctx { root: d.clone(), cfg: crate::config::default_config() };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut answers: Vec<(String, Result<String, String>)> = Vec::new();
+        for args in [vec!["login"], vec!["logout"], vec!["status"], vec!["plans"], vec!["factories"], vec!["factory", "stop", "news"],
+                     vec!["agents"], vec!["agent-new", "a1"], vec!["agent-stop", "a1"], vec!["agent-start", "a1"], vec!["agent-rm", "a1"],
+                     vec!["apps"], vec!["app-deploy", "x"], vec!["app-stop", "x"], vec!["app-start", "x"], vec!["app-rm", "x"],
+                     vec!["agent", "--once"], vec!["nonsense"], vec!["factory"]] {
+            answers.push((format!("cloud {}", args.join(" ")), cli(&ctx, &s(&args))));
+        }
+        answers.push(("cloud slash status".into(), slash(&ctx, "status")));
+        answers.push(("factory new --cloud".into(), factories::cli(&ctx, &s(&["new", "news", "--cloud", "--every", "3h", "--goal", "g"]))));
+        answers.push(("factory new --cloud --dry".into(), factories::cli(&ctx, &s(&["new", "news", "--cloud", "--every", "3h", "--goal", "g", "--dry"]))));
+        answers.push(("factory slash --cloud".into(), factories::slash_asked(&ctx, "new news --cloud --every 3h --goal g")));
+        answers.push(("new_factory".into(), new_factory(&ctx, "news", "solo", Some("3h"), None, None, "g", false)));
+        answers.push(("ensure_gateway".into(), ensure_gateway(&mut ctx).map(|v| v.join(","))));
+        answers.push(("gateway_base".into(), gateway_base()));
+        let said = crate::providers::use_provider(&mut ctx, &s(&["laertes"]));
+        let said_model = crate::providers::use_provider(&mut ctx, &s(&["laertes", "--model", "Argos 1"]));
+        let provider = crate::providers::get("laertes").unwrap();
+        answers.push(("providers::setting".into(), crate::providers::setting(provider, None, None, None).map(|v| v.to_string())));
+        answers.push(("llm::chat".into(), crate::llm::chat(&json!({"kind": "openai", "gateway": "laertes", "base_url": address, "model": "m",
+            "api_key_env": "LAERTES_API_KEY"}), "", &[json!({"role": "user", "content": "hi"})], &[]).map(|r| r.text)));
+        answers.push(("llm::fetch_models".into(), crate::providers::fetch_models(&ctx, "laertes", &json!({})).map(|l| l.len().to_string())));
+        for k in ["LAERTES_API", "LAERTES_API_KEY", "LAERTES_AGENT_TOKEN"] { std::env::remove_var(k); }
+        for (name, answer) in &answers {
+            assert_eq!(answer.as_ref().err().map(String::as_str), Some(NOT_ACTIVE), "{}: {:?}", name, answer);
+        }
+        assert_eq!(said, NOT_ACTIVE);
+        assert_eq!(said_model, NOT_ACTIVE);
+        assert!(cli(&ctx, &s(&["help"])).unwrap().contains("not active yet"));
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "a connection reached the server");
+        assert!(!d.join("config.json").exists(), "the off switch wrote no gateway setting");
+    }
+
+    const NOW: u64 = 1_900_000_000;
+
+    /// Headers of an answer as a lookup, names in lower case.
+    fn headers(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+        move |name: &str| map.get(&name.to_lowercase()).cloned()
+    }
+
+    fn all(state: &'static str, five: &'static str, seven: &'static str, month: &'static str, reset_5h: &'static str, payg: (&'static str, &'static str)) -> Vec<(&'static str, &'static str)> {
+        vec![("x-laertes-quota-state", state), ("x-laertes-credits-5h-remaining", five), ("x-laertes-credits-7d-remaining", seven),
+             ("x-laertes-credits-month-remaining", month), ("x-laertes-reset-5h", reset_5h), ("x-laertes-reset-7d", "0"),
+             ("x-laertes-reset-month", "1902592000"), ("x-laertes-payg-spent", payg.0), ("x-laertes-payg-limit", payg.1),
+             ("x-laertes-region", "us"), ("x-laertes-request-id", "req_1")]
+    }
+
+    fn see(url: &str, pairs: &[(&str, &str)]) {
+        observe(&format!("{}/v1/chat/completions", url), &headers(pairs));
+    }
+
+    #[test]
+    fn quota_headers_become_a_quota_info_for_every_state_and_for_unlimited() {
+        for state in ["ok", "warn", "critical", "stopped"] {
+            let q = QuotaInfo::from_headers(&headers(&all(state, "100", "unlimited", "5000", "1900001000", ("0", "0")))).unwrap();
+            assert_eq!(q.state, state);
+            assert_eq!((q.left_5h, q.left_7d, q.left_month), (Some(Credits::Count(100)), Some(Credits::Unlimited), Some(Credits::Count(5000))));
+            assert_eq!((q.reset_5h, q.reset_7d, q.reset_month, q.region.as_str(), q.request_id.as_str()), (1_900_001_000, 0, 1_902_592_000, "us", "req_1"));
+        }
+        let mut refused = all("stopped", "0", "0", "0", "0", ("500", "500"));
+        refused.push(("X-Laertes-Quota-Reason", "payg_limit_reached"));
+        let q = QuotaInfo::from_headers(&headers(&refused)).unwrap();
+        assert_eq!((q.reason.as_str(), q.payg_spent, q.payg_limit), ("payg_limit_reached", 500, 500));
+        // no state, or a state the contract does not name: no info
+        assert!(QuotaInfo::from_headers(&headers(&[("x-laertes-region", "eu")])).is_none());
+        assert!(QuotaInfo::from_headers(&headers(&[("x-laertes-quota-state", "amber")])).is_none());
+        // a stored copy reads back the same
+        assert_eq!(QuotaInfo::from_json(&q.to_json()).unwrap(), q);
+        let path = temp("quota-file").join("laertes-quota.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, q.to_json().to_string()).unwrap();
+        assert_eq!(read_quota_file(&path).unwrap(), q);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_warn_notice_comes_once_and_again_only_after_the_state_changes() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let url = gateway_base().unwrap();
+        let url = url.trim_end_matches("/v1");
+        assert!(take_notice().is_none(), "nothing seen yet");
+        see(url, &all("ok", "5000", "9000", "90000", "0", ("0", "0")));
+        assert!(take_notice().is_none());
+        see(url, &all("warn", "100", "9000", "90000", "1900001500", ("0", "0")));
+        let first = take_notice().expect("the first warn is announced");
+        assert!(first.contains("warn") && first.contains("5h 100"), "{}", first);
+        for _ in 0..3 {
+            see(url, &all("warn", "90", "9000", "90000", "1900001500", ("0", "0")));
+            assert!(take_notice().is_none(), "the same state is not announced again");
+        }
+        see(url, &all("critical", "10", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().expect("critical is a new state").contains("critical"));
+        assert!(take_notice().is_none());
+        see(url, &all("stopped", "0", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().is_none(), "the refusal itself tells the person");
+        see(url, &all("ok", "5000", "9000", "90000", "0", ("0", "0")));
+        assert!(take_notice().is_none());
+        see(url, &all("warn", "100", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().is_some(), "after a pass through ok the warn is news again");
+    }
+
+    #[test]
+    fn the_notice_recommends_waiting_when_a_window_is_tight_and_money_options_when_the_month_is() {
+        let info = |pairs: Vec<(&str, &str)>| QuotaInfo::from_headers(&headers(&pairs)).unwrap();
+        // the 5h window has the fewest credits left: wait for its reset (42 minutes away)
+        let window = info(all("warn", "300", "9000", "90000", "1900002520", ("0", "0"))).notice(NOW);
+        assert!(window.contains("Wait until") && window.contains("(42 min)") && window.contains("5h window"), "{}", window);
+        assert!(!window.contains("spending limit"), "{}", window);
+        assert!(window.contains("cheaper model") && window.contains("penelope provider use laertes --model") && window.contains("/model"), "{}", window);
+        assert_eq!(window.lines().count(), 2, "{}", window);
+        // the month is tight, pay-as-you-go is off: a limit or an upgrade
+        let off = info(all("critical", "9000", "unlimited", "700", "1900002520", ("0", "0"))).notice(NOW);
+        assert!(off.contains("spending limit") && off.contains("upgrade the plan") && !off.contains("Wait until"), "{}", off);
+        // pay-as-you-go with room
+        let room = info(all("warn", "9000", "9000", "700", "1900002520", ("40", "500"))).notice(NOW);
+        assert!(room.contains("has room (40 of 500") && room.contains("cheaper model") && !room.contains("Wait until"), "{}", room);
+        // pay-as-you-go used up
+        let used = info(all("critical", "9000", "9000", "700", "1900002520", ("500", "500"))).notice(NOW);
+        assert!(used.contains("limit is reached (500 of 500") && used.contains("raise the limit"), "{}", used);
+        // all unlimited: no window, no money, only the cheaper model
+        let free = info(all("warn", "unlimited", "unlimited", "unlimited", "0", ("0", "0"))).notice(NOW);
+        assert!(!free.contains("Wait until") && !free.contains("spending limit") && free.contains("cheaper model"), "{}", free);
+    }
+
+    #[test]
+    fn cloud_status_lists_state_credits_windows_pay_as_you_go_region_and_the_reset_times() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        note_model("deepseek-v4.1-flash");
+        let base = gateway_base().unwrap();
+        see(base.trim_end_matches("/v1"), &all("warn", "300", "unlimited", "90000", "1900002520", ("40", "500")));
+        let text = quota_info().unwrap().status_text(NOW);
+        for want in ["state warn", "model deepseek-v4.1-flash", "region us", "5h window", "300 left", "7d window", "unlimited left", "month", "90000 left",
+                     "(in 42 min)", "window is empty", "next month starts", "40 of 500 credits spent", "request req_1"] {
+            assert!(text.contains(want), "{} not in\n{}", want, text);
+        }
+        assert!(!text.contains("EU") && !text.contains("stays"), "no claim about where data stays: {}", text);
+        let off = QuotaInfo::from_headers(&headers(&all("ok", "1", "1", "1", "0", ("0", "0")))).unwrap().status_text(NOW);
+        assert!(off.contains("pay-as-you-go  off"), "{}", off);
+        assert!(quota_block().contains("state warn"));
+    }
+
+    #[test]
+    fn billing_and_fee_are_parsed_and_shown_in_cloud_status() {
+        let mut own = all("ok", "10", "10", "10", "0", ("0", "0"));
+        own.extend([("x-laertes-billing", "own_key"), ("x-laertes-fee", "0.042")]);
+        let q = QuotaInfo::from_headers(&headers(&own)).unwrap();
+        assert_eq!((q.billing.as_str(), q.fee.as_str()), ("own_key", "0.042"));
+        let text = q.status_text(NOW);
+        assert!(text.contains("billing: own_key (platform fee ~0.042 credits)") && text.contains("1 credit = 1 cent"), "{}", text);
+        assert_eq!(QuotaInfo::from_json(&q.to_json()).unwrap(), q);
+        let mut plat = all("ok", "10", "10", "10", "0", ("0", "0"));
+        plat.extend([("x-laertes-billing", "platform"), ("x-laertes-fee", "0")]);
+        let q = QuotaInfo::from_headers(&headers(&plat)).unwrap();
+        assert!(q.status_text(NOW).contains("billing: platform\n") && !q.status_text(NOW).contains("fee"));
+        // an unknown value or a fee with letters is dropped
+        let mut odd = all("ok", "10", "10", "10", "0", ("0", "0"));
+        odd.extend([("x-laertes-billing", "free"), ("x-laertes-fee", "12abc")]);
+        let q = QuotaInfo::from_headers(&headers(&odd)).unwrap();
+        assert_eq!((q.billing.as_str(), q.fee.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn the_provider_key_comes_from_the_variable_or_the_one_the_config_names_and_only_with_the_switch_on() {
+        let _g = switch_test::set(true, None);
+        let home = temp("provider-key-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), r#"{"laertes_server": {"provider_key_env": "MY_OWN_PROVIDER_KEY"}}"#).unwrap();
+        std::env::set_var("PENELOPE_HOME", &home);
+        assert!(provider_key().is_none(), "default none");
+        std::env::set_var("MY_OWN_PROVIDER_KEY", "  sk-named-0123456789  ");
+        assert_eq!(provider_key().as_deref(), Some("sk-named-0123456789"));
+        std::env::set_var("LAERTES_PROVIDER_KEY", "sk-direct-0123456789");
+        assert_eq!(provider_key().as_deref(), Some("sk-direct-0123456789"));
+        std::env::set_var("LAERTES_PROVIDER_KEY", "sk-bad\r\nX-Evil: 1");
+        assert!(provider_key().is_none(), "a value with a line break is no key");
+        std::env::remove_var("LAERTES_PROVIDER_KEY");
+        assert!(provider_key().is_some());
+        std::env::set_var("LAERTES_SERVER_ENABLED", "0");          // same guard: no other test sees the variables meanwhile
+        assert!(provider_key().is_none());
+        std::env::remove_var("MY_OWN_PROVIDER_KEY");
+        std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_quota_spending_and_policy_refusals_are_final() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let url = format!("{}/chat/completions", gateway_base().unwrap());
+        let body = |m: &str, c: &str| json!({"error": {"message": m, "type": "t", "code": c}}).to_string();
+        assert_eq!(hard_refusal(&url, 402, None, &body("used up", "quota_exhausted")).as_deref(), Some("used up"));
+        assert_eq!(hard_refusal(&url, 429, Some("window_7d_exhausted"), "not even json").as_deref(), Some("not even json"));
+        assert_eq!(hard_refusal(&url, 402, Some("payg_limit_reached"), &body("limit", "payg_limit_reached")).as_deref(), Some("limit"));
+        assert_eq!(hard_refusal(&url, 403, None, &body("rule x", "policy_blocked")).as_deref(), Some("rule x"));
+        assert!(hard_refusal(&url, 429, Some("too_many_concurrent"), &body("busy", "too_many_concurrent")).is_none());
+        assert!(hard_refusal(&url, 429, None, &body("slow", "rate_limited")).is_none());
+        assert!(hard_refusal(&url, 403, None, &body("no", "forbidden")).is_none());
+        assert!(hard_refusal(&url, 500, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none());
+        assert!(hard_refusal("https://elsewhere.example/v1/chat/completions", 402, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none());
+        drop(_g);
+        let _off = switch_test::set(false, None);
+        assert!(hard_refusal(&url, 402, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none(), "off: not the client's business");
     }
 
     #[test]
@@ -1021,6 +1694,7 @@ mod tests {
 
     #[test]
     fn the_agent_points_main_weak_and_scout_at_the_gateway_once() {
+        let _g = switch_test::set(true, None);
         let d = temp("ensure");
         let mut ctx = Ctx { root: d.clone(), cfg: crate::config::default_config() };
         ctx.cfg["scout"] = json!({"kind": "openai", "gateway": "laertes", "base_url": "x", "model": "own-choice"});

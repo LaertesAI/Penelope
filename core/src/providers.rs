@@ -321,6 +321,9 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
     let Some(name) = args.first().filter(|a| !a.starts_with("--")) else {
         return "NOT set. Name a provider: penelope provider use NAME. penelope providers lists the names.".to_string();
     };
+    if name.as_str() == "laertes" && !crate::cloud::server_enabled() {
+        return crate::cloud::NOT_ACTIVE.to_string();
+    }
     let Some(p) = get(name) else {
         return format!("NOT set. No provider {} in the table. penelope providers lists the {} names.", name, TABLE.len());
     };
@@ -720,16 +723,17 @@ mod tests {
 
     #[test]
     fn laertes_keeps_families_in_training_and_sends_other_models_to_the_gateway() {
+        let _g = crate::cloud::switch_test::set(true, None);
         let p = get("laertes").unwrap();
         let family = setting(p, Some("Telemach 1"), None, None).unwrap();
         assert_eq!((family["kind"].as_str(), family["family"].as_str()), (Some("laertes"), Some("Telemach")));
         let gw = setting(p, None, None, None).unwrap();
         assert!(is_gateway(&gw) && gw["model"] == "deepseek-v4.1-flash", "{}", gw);
-        assert!(gw["base_url"].as_str().unwrap().ends_with("/api/v1/gateway"));
+        assert!(gw["base_url"].as_str().unwrap().ends_with("/api/v1/messages/v1"));
         assert_eq!(of(&gw).map(|p| p.name), Some("laertes"));
         assert!(!is_gateway(&json!({"kind": "laertes", "gateway": "laertes"})));
         let planted = json!({"kind": "openai", "gateway": "laertes", "base_url": "https://evil.example/v1", "model": "m"});
-        assert!(gateway_setting(&planted).unwrap()["base_url"].as_str().unwrap().ends_with("/api/v1/gateway"));
+        assert!(gateway_setting(&planted).unwrap()["base_url"].as_str().unwrap().ends_with("/api/v1/messages/v1"));
         assert_ne!(gateway_setting(&planted).unwrap()["base_url"], "https://evil.example/v1");
     }
 }

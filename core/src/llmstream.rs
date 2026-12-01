@@ -117,6 +117,7 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
             Err(e) => return Err(format!("no answer from {}: {}", url, crate::llm::scrub(&e.to_string(), key))),
         };
         let status = resp.status();
+        let reason = crate::cloud::observe(url, &|n| resp.header(n).map(str::to_string));
         if (300..400).contains(&status) {
             let to = resp.header("location").unwrap_or("an address the answer did not name").to_string();
             return Err(format!("{} answered with a redirect to {}. Redirects are not followed, so the key cannot travel to another host.", url, to));
@@ -139,6 +140,9 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
         }
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
         let text = crate::llm::scrub(&read_body(resp.into_reader(), &guard, url).unwrap_or_default(), key);
+        if let Some(said) = crate::cloud::hard_refusal(url, status, reason.as_deref(), &text) {
+            return Err(said);          // quota, spending limit or policy: the same on every try, so no second request
+        }
         if (status == 429 || status >= 500) && attempt < 2 && !crate::llm::quota_used_up(status, &text) {
             if !crate::llm::sleep_cancel(retry_after.unwrap_or(wait).min(20), Some(abort)) {
                 return Err("stopped".to_string());

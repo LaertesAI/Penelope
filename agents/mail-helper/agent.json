@@ -1,0 +1,13 @@
+{
+  "name": "mail-helper",
+  "description": "Drafts replies to mail. It asks before it touches the mail client.",
+  "role": "lead",
+  "thinking": "low",
+  "goal": "Help with mail. Draft replies in the language of the sender. Before you open the mail client, ask the person.",
+  "max_steps": 8,
+  "budget_eur": 0.5,
+  "verify": false,
+  "language": "en",
+  "mail_access": "ask",
+  "allowed_apps": ["browser_sandbox"]
+}

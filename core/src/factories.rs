@@ -986,6 +986,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "last_result": recent_runs(ctx, f, 1).last().and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| f.last_result.clone()),
             "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words(f),
             "permissions": permissions_of(ctx, f),
+            "billing": crate::billing::row(ctx, "factories", &f.name, f.armed && !f.paused),
         })).collect::<Vec<_>>(),
         "file": registry_path(ctx).display().to_string(),
         "scheduler": platform_name(),
@@ -1444,6 +1445,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "" | "list" => Ok(list_text(ctx)),
         "help" | "--help" | "-h" => Ok(help_text()),
         "new" if args.iter().any(|a| a == "--cloud") => {
+            crate::cloud::require_server()?;
             let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
             let (name, profile, every, at, cron, goal, dry, _) = parse_new_raw(&rest)?;
             crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry)
@@ -1527,6 +1529,7 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
         return cli(ctx, &args);
     }
     if args.iter().any(|a| a == "--cloud") {
+        crate::cloud::require_server()?;          // before the questions: a switched-off server asks nothing
         let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
         let (name, profile, every, at, cron, goal, _, _) = parse_new_raw(&rest)?;
         let mut preset = serde_json::Map::new();

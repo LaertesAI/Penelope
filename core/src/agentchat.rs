@@ -155,6 +155,9 @@ fn lock_live(path: &std::path::Path) -> bool {
     pid != 0 && pid_alive(pid) && age < 6 * 3600
 }
 
+/// Whether a lock file names a live process.
+pub(crate) fn lock_alive(path: &std::path::Path) -> bool { lock_live(path) }
+
 /// True while a turn of this agent runs in some process.
 pub fn is_busy(ctx: &Ctx, name: &str) -> bool {
     lock_live(&agent_dir(ctx, name).join("turn.lock"))
@@ -269,14 +272,14 @@ fn frame(from: &str, person: bool, text: &str) -> String {
 pub const LEAN_TOOLS: [&str; 8] = ["read", "grep", "edit", "write", "run", "team_post", "team_read", "agent_note"];
 
 /// The tool names a turn is narrowed to, or None for every tool. `agents.tools` wins; without it a turn that a person did
-/// not type is lean.
-fn tool_filter(ctx: &Ctx, person: bool) -> Option<Vec<String>> {
+/// not type is lean, plus `screen` and `cursor` for an agent that needs the screen.
+fn tool_filter(ctx: &Ctx, person: bool, screen: bool) -> Option<Vec<String>> {
     match ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()) {
         Some(list) => {
             let names: Vec<String> = list.iter().filter_map(|n| n.as_str().map(String::from)).collect();
             if names.iter().any(|n| n == "*") { None } else { Some(names) }
         }
-        None if !person => Some(LEAN_TOOLS.iter().map(|s| s.to_string()).collect()),
+        None if !person => Some(LEAN_TOOLS.iter().chain(if screen { crate::route::SCREEN_TOOLS.iter() } else { [].iter() }).map(|s| s.to_string()).collect()),
         None => None,
     }
 }
@@ -305,6 +308,14 @@ fn log_item(ctx: &Ctx, name: &str, mut item: Value) {
 /// arguments as typed by the person). `wait` makes the call wait for a running turn instead of refusing.
 #[allow(clippy::too_many_arguments)]
 fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside: Option<&str>, wait: bool, cancel: Option<&AtomicBool>, on: &mut dyn FnMut(Event)) -> Result<Report, String> {
+    // An agent with a virtual desktop (or `screen` in `agents.tools`) keeps `screen` and `cursor` whatever its role is,
+    // on an HTTP model and on the claude command alike (the MCP server of that run gets the grant in its env).
+    let screen = crate::agents::needs_screen(ctx, name);
+    crate::route::with_screen(screen, || run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside: Option<&str>, wait: bool, cancel: Option<&AtomicBool>, on: &mut dyn FnMut(Event), screen: bool) -> Result<Report, String> {
     let entry = crate::agents::entry(ctx, name).ok_or_else(|| format!("NOT run. No stored agent '{}'. penelope agents lists them.", name))?;
     if entry["archived"].as_bool().unwrap_or(false) {
         return Err(format!("NOT run. ${} is archived. Restore it first.", name));
@@ -371,7 +382,7 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
         // about 100 tokens for the team lines. A turn that a message starts (a team pump, the inbox) therefore gets the lean
         // set `LEAN_TOOLS`. The setting `agents.tools` (a list of tool names) replaces it for every turn, the person's own
         // included; `["*"]` means all tools.
-        if let Some(only) = tool_filter(ctx, person) {
+        if let Some(only) = tool_filter(ctx, person, screen) {
             full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
         }
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
@@ -823,6 +834,9 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
     if !["none", "ask"].contains(&mail.as_str()) {
         return Err("NOT created. mail_access is none or ask. Only the person sets allow.".to_string());
     }
+    if !a["billing"].is_null() {
+        return Err("NOT created. billing is a choice of the person. A new agent bills the plan.".to_string());
+    }
     if a["user_desktop"].as_bool().unwrap_or(false) || a["virtual_desktop"].as_bool().unwrap_or(false) {
         return Err("NOT created. user_desktop and virtual_desktop are switches of the person. They stay off.".to_string());
     }
@@ -1103,6 +1117,9 @@ mod tests {
         assert_eq!(e["user_desktop"], false);
         assert_eq!(e["virtual_desktop"], false);
         assert_eq!(e["execution_host"], "local");
+        assert_eq!(e["billing"]["source"], "plan");
+        let e2 = tool_create(&ctx, &json!({"name": "rich", "role": "worker", "billing": {"source": "own_key"}})).unwrap_err();
+        assert!(e2.contains("billing is a choice of the person"), "{}", e2);
         assert!(!e.to_string().contains("tidy the docs"), "the goal is not stored");
         for (args, want) in [
             (json!({"name": "kit", "role": "worker"}), "exists"),
@@ -1247,6 +1264,39 @@ mod tests {
         crate::teams::post(&c, "lm", "session-cli", "lia", "ask", "third").unwrap();
         pump_team(&c, "lm", 1, None, &mut |_| {}).unwrap();
         assert!(tool_names(&seen, 3).len() > 40);
+    }
+
+    #[test]
+    fn a_worker_or_judge_with_a_desktop_gets_the_screen_tools_and_one_without_does_not() {
+        let (ctx, seen) = project("screengrant", vec![say("a"), say("b"), say("c"), say("d"), say("e")]);
+        let empty_home = std::env::temp_dir().join(format!("penelope-screengrant-home-{}", std::process::id()));
+        std::fs::create_dir_all(&empty_home).unwrap();
+        crate::agents::TEST_HOME.with(|h| *h.borrow_mut() = Some(empty_home));
+        for (n, role) in [("wk", "worker"), ("jd", "judge"), ("pl", "worker")] {
+            crate::agents::save(&ctx, &crate::agents::parse(&format!("${}(role={}, max_steps=6)", n, role)).unwrap()).unwrap();
+        }
+        // `hosted` keeps the test from starting an Xvfb; the switch itself is what the grant reads.
+        for n in ["wk", "jd"] {
+            crate::agents::patch_entry(&ctx, n, |e| { e["virtual_desktop"] = json!(true); e["execution_host"] = json!("hosted"); }).unwrap();
+        }
+        send_message(&ctx, "wk", "click the button", None, &mut |_| {}).unwrap();
+        send_message(&ctx, "jd", "look at the page", None, &mut |_| {}).unwrap();
+        send_message(&ctx, "pl", "click the button", None, &mut |_| {}).unwrap();
+        for at in [0, 1] {
+            let names = tool_names(&seen, at);
+            assert!(names.contains(&"screen".to_string()) && names.contains(&"cursor".to_string()), "request {}: {:?}", at, names);
+        }
+        assert!(!tool_names(&seen, 2).contains(&"screen".to_string()), "a worker without a desktop has no screen tool");
+        // the judge with a desktop still has no tool that writes
+        assert!(!tool_names(&seen, 1).contains(&"write".to_string()));
+        // a turn that a message starts is lean, plus the two screen tools for the agent with a desktop
+        crate::teams::create(&ctx, "sg", &["wk".into(), "pl".into()], "person").unwrap();
+        crate::teams::post(&ctx, "sg", "session-cli", "wk", "ask", "go").unwrap();
+        crate::teams::post(&ctx, "sg", "session-cli", "pl", "ask", "go").unwrap();
+        pump_team(&ctx, "sg", 1, None, &mut |_| {}).unwrap();
+        let (with, without) = (tool_names(&seen, 3), tool_names(&seen, 4));
+        assert!(with.contains(&"screen".to_string()) && with.iter().all(|t| LEAN_TOOLS.contains(&t.as_str()) || t == "screen" || t == "cursor"), "{:?}", with);
+        assert!(!without.contains(&"screen".to_string()), "{:?}", without);
     }
 
     #[test]

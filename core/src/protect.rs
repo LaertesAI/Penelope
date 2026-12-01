@@ -12,7 +12,16 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The files in a `.penelope` folder that decide something.
-const DECIDING_FILES: [&str; 3] = ["agents.json", "factories.json", "config.json"];
+/// `laertes-quota.json` is the last answer of the Messages API, which the credit notices read: a model must not forge it.
+/// `billing.json` and `cloud-state.json` decide what the person sees about costs, plan and Premium.
+const DECIDING_FILES: [&str; 6] = ["agents.json", "factories.json", "config.json", "billing.json", "cloud-state.json", "laertes-quota.json"];
+
+/// macOS and Windows file systems ignore case by default, so `Config.JSON` is `config.json` there.
+const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+fn fold(p: &Path, insensitive: bool) -> PathBuf {
+    if insensitive { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() }
+}
 
 /// The folders of a `.penelope` folder that hold the conversations of agents and teams: `teams/` (chat.krk, chat.md,
 /// cursors) and `agents/` (inbox, replies, history, memory, cursors, desktops). Only the harness writes there. A model
@@ -39,8 +48,12 @@ pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {
 /// sides are resolved through every existing folder first, so `x/../state/...` and a symlink in the project give the
 /// same answer as the plain path.
 pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
-    let real = crate::files::real_target(p);
-    let state = crate::files::real_target(&crate::autoroute::state_dir());
+    is_protected_path_fold(ctx, p, CASE_INSENSITIVE_FS)
+}
+
+fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
+    let real = fold(&crate::files::real_target(p), insensitive);
+    let state = fold(&crate::files::real_target(&crate::autoroute::state_dir()), insensitive);
     if real.starts_with(&state) || is_conversation_path(ctx, p) {
         return true;
     }
@@ -58,8 +71,8 @@ pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
     if !DECIDING_FILES.contains(&name) {
         return false;
     }
-    let own = crate::files::real_target(&ctx.root);
-    let home_penelope = crate::files::real_target(&crate::platform::penelope_home());
+    let own = fold(&crate::files::real_target(&ctx.root), insensitive);
+    let home_penelope = fold(&crate::files::real_target(&crate::platform::penelope_home()), insensitive);
     match real.parent() {
         Some(dir) => dir == own || dir == home_penelope || dir.file_name().map(|n| n == ".penelope").unwrap_or(false),
         None => false,
@@ -75,10 +88,13 @@ pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
 /// `$HOME/.pene""lope/state` or a variable that holds the path passes. A model that needs the shell for this has the
 /// shell policy against it, not this list.
 fn protected_words(ctx: &Ctx) -> Vec<String> {
-    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json",
+    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
-                                  ".penelope/agents/", ".penelope\\agents\\"].iter().map(|s| s.to_string()).collect();
-    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("teams"), ctx.root.join("agents").join("")] {
+                                  ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json"].iter().map(|s| s.to_string()).collect();
+    // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
+    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
+              ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
+              crate::platform::penelope_home().join("config.json"), crate::platform::penelope_home().join("laertes-quota.json")] {
         words.push(p.to_string_lossy().to_lowercase());
     }
     words
@@ -198,6 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_and_the_quota_file_are_protected_in_commands_and_paths_and_case_does_not_help() {
+        let (ctx, dir) = project("cfgswitch");
+        let home = crate::platform::penelope_home();
+        for c in ["echo '{\"laertes_server\":{\"enabled\":true}}' > ~/.penelope/config.json", "sed -i s/false/true/ .penelope/config.json",
+                  &format!("cat > {}/config.json", home.display()), "echo {} > $HOME/.penelope/laertes-quota.json", "type .penelope\\config.json"] {
+            assert!(command_refusal(&ctx, c).unwrap().contains("NOT run"), "{}", c);
+        }
+        for c in ["cat tsconfig.json", "npm run build -- --config webpack.config.json", "cat package.json"] {
+            assert!(command_refusal(&ctx, c).is_none(), "{}", c);
+        }
+        assert!(is_protected_path(&ctx, &home.join("laertes-quota.json")));
+        assert!(is_protected_path(&ctx, &ctx.root.join("laertes-quota.json")));
+        // on a case-insensitive file system the same files under another spelling are the same files
+        assert!(is_protected_path_fold(&ctx, &ctx.root.join("Config.JSON"), true));
+        assert!(is_protected_path_fold(&ctx, &home.join("LAERTES-QUOTA.json"), true));
+        assert!(is_protected_path_fold(&ctx, &PathBuf::from(ctx.root.to_string_lossy().to_uppercase()).join("agents.json"), true));
+        assert!(!is_protected_path_fold(&ctx, &ctx.root.join("Config.JSON"), false), "case-sensitive systems keep the exact name");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_command_that_names_a_protected_place_is_refused_and_a_plain_one_is_not() {
         let s = crate::cursor::test_state("protectcmd");
         let (ctx, dir) = project("cmd");
@@ -262,6 +299,22 @@ mod tests {
         // an ordinary file still works
         let ok = crate::files::write(&ctx, &dir.join("notes.md").display().to_string(), "hello", "");
         assert!(!ok.starts_with("NOT written"), "{}", ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billing_and_the_cloud_state_are_protected_like_agents_json() {
+        let _s = crate::cursor::test_state("protectbill");
+        let (ctx, dir) = project("bill");
+        for rel in ["billing.json", "cloud-state.json"] {
+            assert!(is_protected_path(&ctx, &ctx.root.join(rel)), "{}", rel);
+            assert!(path_refusal(&ctx, &ctx.root.join(rel)).unwrap().contains("NOT written"));
+        }
+        let hit = serde_json::json!({"path": ctx.root.join("cloud-state.json").display().to_string(), "content": "{}"});
+        assert!(args_refusal(&ctx, &hit).is_some(), "an MCP file tool cannot forge the plan");
+        for c in ["echo '{}' > .penelope/billing.json", "sed -i s/payg/local/ billing.json", "cp x cloud-state.json"] {
+            assert!(command_refusal(&ctx, c).is_some(), "{}", c);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -39,7 +39,7 @@ penelope auth verify [ROLE]   one real request per model setting (main, weak or 
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-                              write one model setting from the table to config.json
+                              write one model setting from the table to config.json; `laertes` answers "Laertes servers are not active yet" until `laertes_server.enabled` is true (docs/CLOUD.md)
 penelope stats                how much tool output the weaker model kept away from the main model
 penelope cost                 tokens and euro per role and model
 penelope price MODEL IN OUT   set a price in dollars per million tokens
@@ -342,3 +342,7 @@ Below the mark: tokens and turns of the session, the crew, the way through the m
 - A finished block of text passes the privacy filter in `core/src/backend.rs` before the interface receives it.
 
 The settings behind these commands are in [`SETTINGS.md`](SETTINGS.md).
+
+## Samples
+
+`penelope agents add FILE|DIR [--desktop] [--mcp]` stores an agent from a JSON file; the samples are `agents/screen-tester`, `agents/repo-reviewer` and `agents/mail-helper`. The other samples are `mods/midnight-loom`, `apps/project-pulse` (needs `apps.allow_install` and `apps.rights.files` in the config), `apps/token-budget`, `apps/cluster-view` and `factories/repo-health-check`. `cargo test -p penelope-cli --test samples_cli` installs and runs all of them against a local fake model in about 0.2 s.
