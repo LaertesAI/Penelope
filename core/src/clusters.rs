@@ -3482,7 +3482,7 @@ fn plan(ctx: &Ctx, goal: &str, hint: Option<&str>) -> Vec<PlanCluster> {
     let model = crate::route::model_for(ctx, "router").or_else(|| Some(&ctx.cfg["weak"])).cloned();
     if let Some(model) = model.filter(|m| m["model"].is_string()) {
         let system = "You are the orchestrator of Penelope, a cluster framework. Split the task into 1 to 4 clusters. \\
-A cluster is a group of parts with one job, not a subagent. Available profiles: coding, backend, frontend, live-test, research, solo. \\
+A cluster is a group of parts with one job, not a subagent. Available profiles are listed in the user message. \\
 Answer ONLY one JSON object: {\"clusters\":[{\"name\":\"backend\",\"profile\":\"backend\",\"task\":\"one concrete job\",\"after\":[]}]}. \\
 Use after names when one cluster needs another (a live-test cluster comes after coding). Keep names short and unique.";
         let user = format!("Task: {}\nProfiles: {}\n", goal, profile_names(ctx).join(", "));

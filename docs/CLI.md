@@ -240,7 +240,7 @@ penelope message TO TEXT      leave a message for another session; TO is a sessi
 ### Measurement
 
 ```text
-penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
+penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store

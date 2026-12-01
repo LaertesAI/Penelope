@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The setups the runner knows.
-pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "agent-subagents", "orchestrator"];
+pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "cluster-split", "agent-subagents", "orchestrator"];
 
 /// The setups `--setup all` runs. The cascade and the two setups where the model decides about delegation are not part
 /// of it, so `all` keeps its cost and its three comparable arms; name them to measure them.
@@ -44,7 +44,12 @@ const CASCADE_PROFILE: &str = "eval-small-cascade";
 
 /// True for the two setups that run a cluster on the weak model.
 fn is_cluster_setup(setup: &str) -> bool {
-    setup == "cluster" || setup == "cluster-cascade"
+    setup == "cluster" || setup == "cluster-cascade" || setup == "cluster-split"
+}
+
+/// True for the setups whose profile escalates a failed part to the main model.
+fn is_cascade_setup(setup: &str) -> bool {
+    setup == "cluster-cascade" || setup == "cluster-split"
 }
 
 /// True for the two setups whose model may start subagents or clusters on its own. Their task text does not carry the
@@ -182,7 +187,7 @@ impl SetupResult {
     }
     /// `N of M` for the cascade setup, `-` for a setup that cannot escalate.
     pub fn escalated_text(&self) -> String {
-        if self.setup == "cluster-cascade" { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
+        if is_cascade_setup(&self.setup) { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
     }
     pub fn wall_ms(&self) -> u128 {
         self.tasks.iter().map(|t| t.wall_ms).sum()
@@ -402,7 +407,10 @@ fn task_text(task: &Task, workdir: &Path, setup: &str) -> String {
     } else {
         format!("The check command that judges the result is `{}`.", task.check)
     };
-    let tail = if !may_delegate(setup) {
+    let tail = if setup == "cluster-split" {
+        "Split the task into independent clusters when it has independent parts; use the profile eval-small-cascade for every cluster. \
+Do not start a cluster or a subagent of your own beyond that."
+    } else if !may_delegate(setup) {
         "Do not start a cluster or a subagent of your own; do the task here and then stop."
     } else if setup == "orchestrator" {
         "Cluster profiles for this task: eval-worker (one worker part), eval-checked (one worker part and one validator part) \
@@ -626,7 +634,7 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
 
 fn setup_model(ctx: &Ctx, setup: &str) -> String {
     let model = match setup {
-        "cluster" | "cluster-cascade" | "orchestrator" => &ctx.cfg["weak"],
+        "cluster" | "cluster-cascade" | "cluster-split" | "orchestrator" => &ctx.cfg["weak"],
         _ => &ctx.cfg["main"],
     };
     model["model"].as_str().unwrap_or("?").to_string()
@@ -745,6 +753,11 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
         "cluster-cascade" => {
             crate::clusters::orchestrate(ctx, &prompt, Some(CASCADE_PROFILE), false)
         }
+        // No hint: the planner on the weak model splits the task into 1 to 4 clusters that run in parallel. The task
+        // text tells it to use the cascade profile for every cluster, so every part is cheap and may escalate.
+        "cluster-split" => {
+            crate::clusters::orchestrate(ctx, &prompt, None, true)
+        }
         other => Err(format!("unknown setup {} (use {})", other, SETUPS.join(", "))),
     }
 }
@@ -766,7 +779,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
         return Err(format!("unknown setup {} (use {} or all)", setup, SETUPS.join(", ")));
     }
     if is_cluster_setup(setup) {
-        ensure_cluster_profile(ctx, setup == "cluster-cascade")?;
+        ensure_cluster_profile(ctx, is_cascade_setup(setup))?;
     }
     if setup == "orchestrator" {
         ensure_orchestrator_profiles(ctx)?;
@@ -939,7 +952,7 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
         text.push_str(&format!("\nCheck command in the task text ({}): shown in {} of {} tasks, hidden in {}. A task without `hide_check` shows it, which leaks the check to the model.\n",
                                r.setup, r.check_shown, r.tasks.len(), hidden));
     }
-    for r in results.iter().filter(|r| r.setup == "cluster-cascade") {
+    for r in results.iter().filter(|r| is_cascade_setup(&r.setup)) {
         text.push_str(&format!("\nCascade: escalated {} of {} tasks ({}); the other tasks stayed at the small-model price.\n",
                                r.escalated(), r.tasks.len(), r.setup));
     }
@@ -1427,6 +1440,17 @@ mod tests {
         let plain = SetupResult { setup: "cluster".into(), tasks: vec![TaskResult::default()], ..Default::default() };
         assert_eq!(plain.escalated_text(), "-");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_split_setup_lets_the_planner_split_and_names_the_cascade_profile() {
+        assert!(SETUPS.contains(&"cluster-split") && !ALL_SETUPS.contains(&"cluster-split"));
+        assert!(is_cluster_setup("cluster-split") && is_cascade_setup("cluster-split") && !is_cascade_setup("cluster"));
+        let task = Task { id: "t".into(), prompt: "do it".into(), repo: PathBuf::from("."), cwd: String::new(), copy: true,
+                          check: "true".into(), check_timeout_seconds: 5, max_steps: 1, base_commit: String::new(), hide_check: true };
+        let text = task_text(&task, Path::new("/w"), "cluster-split");
+        assert!(text.contains(CASCADE_PROFILE) && text.contains("independent clusters"), "{}", text);
+        assert!(!task_text(&task, Path::new("/w"), "cluster-cascade").contains("independent clusters"));
     }
 
     #[test]
