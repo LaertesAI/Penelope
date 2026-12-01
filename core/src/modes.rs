@@ -52,7 +52,7 @@ const WORK_TOOLS: &[&str] = &[
     "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "attachment_read",
     "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
-    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
+    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done", "screen", "cursor",
 ];
@@ -60,7 +60,7 @@ const WORK_TOOLS: &[&str] = &[
 const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile", "cluster_steer", "cluster_resume", "cluster_tail",
     "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
-    "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message",
+    "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done",

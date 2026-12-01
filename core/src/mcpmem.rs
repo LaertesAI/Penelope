@@ -35,7 +35,9 @@ pub fn specs() -> Vec<Value> {
                "description": "Find where the memory holds an answer: returns pointers only (id, title, one line, path, origin level, score), not whole entries. Read one with memory_get. If nothing matches it answers unknown.",
                "inputSchema": {"type": "object", "properties": {
                    "query": {"type": "string", "description": "words of the question; the best places score highest"},
-                   "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "default 8"}},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "default 8"},
+                   "compact": {"type": "boolean", "description": "answer with a short text list, ranked and cut to a token budget, instead of JSON pointers"},
+                   "budget": {"type": "integer", "description": "tokens of the compact list, default 160"}},
                    "required": ["query"]}}),
         json!({"name": "memory_get",
                "description": "Read one memory entry by its id, written as CLUSTER:LINE as memory_search returns it.",
@@ -272,6 +274,13 @@ fn find(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
             _ => return Err(Fail::Params("limit must be an integer from 1 to 20".into())),
         },
     };
+    if a.get("compact").and_then(Value::as_bool) == Some(true) {
+        // The map (`mapdb.rs`) answers with one short line per hit; the level filter is part of its query.
+        let hits = crate::mapdb::hits(ctx, query, allow_person);
+        let level = hits.iter().map(|h| h.level).max().unwrap_or(1);
+        let budget = a.get("budget").and_then(Value::as_u64).map(|b| (b as usize).clamp(20, 2000)).unwrap_or(crate::mapdb::DEFAULT_BUDGET);
+        return Ok(Reply { text: crate::mapdb::render(&hits, budget), level });
+    }
     let pointers = crate::graph::cached_for_query(ctx, query).find(query, limit, allow_person);
     // The text of a session is level 3, like the notes of the person: without the person flag no session is listed.
     let sessions = if allow_person { crate::sessindex::search(ctx, query, limit) } else { Vec::new() };
@@ -415,6 +424,25 @@ mod tests {
         assert!(lazy[2]["result"]["tools"][0]["inputSchema"]["properties"].get("ENT").is_some());
         assert_eq!(lazy[2]["result"]["unknown"], json!(["nope"]));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_memory_find_keeps_notes_of_the_person_back_without_the_flag() {
+        for (allow, tag) in [(false, "compact-plain"), (true, "compact-person")] {
+            let (dir, p) = server(tag, allow);
+            let ctx = crate::config::load(&dir.join(".penelope"));
+            crate::memory::Memory::open(&ctx.root).note("rust/errors", "Use anyhow in the binary.");
+            exchange(&p, &[call(1, "memory_add", add_args(1))]);
+            let out = exchange(&p, &[call(1, "memory_find", json!({"query": "anyhow binary", "compact": true})),
+                                     call(2, "memory_find", json!({"query": "parser owner", "compact": true, "budget": 60})),
+                                     call(3, "memory_find", json!({"query": "quantum chromodynamics", "compact": true}))]);
+            let text = |i: usize| out[i]["result"]["content"][0]["text"].as_str().unwrap().to_string();
+            assert_eq!(text(0).contains("anyhow"), allow, "level 3 note only with the flag: {}", text(0));
+            assert_eq!(out[0]["result"]["_meta"][EXTENSION_ID]["l"], if allow { 3 } else { 1 });
+            assert!(text(1).contains("Anna") && text(1).starts_with("c:kerkis-memory"), "{}", text(1));
+            assert_eq!(text(2), "unknown");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

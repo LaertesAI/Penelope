@@ -537,7 +537,7 @@ fn run_turn(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol
 fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol: &Protocol) -> Result<String, String> {
     let slash = crate::plugins::expand_slash(ctx, text);
     let expanded = crate::context::expand(ctx, slash.as_deref().unwrap_or(text));
-    let (notes, trail, _cached) = crate::tools::recall_all(ctx, &expanded.text, 1600);
+    let (notes, trail, _cached) = crate::tools::recall_prompt(ctx, &expanded.text, 200);
     let mut emitted: Vec<String> = Vec::new();
     let mut last_tool: Option<String> = None;
     let mut tool_seq = 0u64;
@@ -634,7 +634,7 @@ fn tool_kind(name: &str) -> &'static str {
         "write" | "edit" | "undo" | "unzip" | "forge" | "tool_new" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "workflow_new" | "mcp_install" | "plugin_install" => "edit",
         "run" | "job_start" | "job_stop" | "cursor" | "screen" => "execute",
         "fetch" => "fetch",
-        "memory_go" | "memory_map" | "memory_note" | "plan" => "think",
+        "memory_go" | "memory_lookup" | "memory_map" | "memory_note" | "plan" => "think",
         _ => "other",
     }
 }

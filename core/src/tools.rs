@@ -520,7 +520,7 @@ pub fn transient(text: &str) -> bool {
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "read" | "find" | "grep" | "tree" | "outline" | "run_detail" | "fetch" | "web_search" | "session_search" |
-        "json_query" | "memory_go" | "memory_find" | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" => true,
+        "json_query" | "memory_go" | "memory_find" | "memory_lookup" | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
         "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open"),
         "cursor" => args["click"].as_bool() != Some(true),
@@ -968,6 +968,19 @@ pub fn memory_go(ctx: &Ctx, query: &str) -> String {
             if cached { " (stored walk)" } else { "" }, if text.is_empty() { "(no notes on this way)".to_string() } else { text })
 }
 
+/// The compact lookup: a ranked hit list within a token budget, or the whole text behind handles (`open`). Notes are
+/// level 3 and this is the person's own session, as for `memory_find`.
+pub fn memory_lookup(ctx: &Ctx, query: &str, budget: Option<usize>, open: &serde_json::Value) -> String {
+    let handles: Vec<String> = open.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect()).unwrap_or_default();
+    if !handles.is_empty() {
+        return crate::mapdb::open_text(ctx, &handles, true);
+    }
+    if query.trim().is_empty() {
+        return "give a query, or open: [handles]".to_string();
+    }
+    crate::mapdb::lookup_text(ctx, query, budget.unwrap_or(crate::mapdb::DEFAULT_BUDGET).clamp(20, 2000), true)
+}
+
 pub fn memory_note(ctx: &Ctx, path: &str, text: &str) -> String {
     memory_note_scope(ctx, path, text, "project")
 }
@@ -1017,6 +1030,34 @@ pub fn recall_all(ctx: &Ctx, query: &str, limit: usize) -> (String, Vec<String>,
         local = format!("[shared by every project]\n{}\n{}", shared, local);
     }
     (local, trail, cached)
+}
+
+/// The memory text of a prompt for one request, lean: the standing notes of the shared memory (at most 300 characters,
+/// each once) and the hits of the map for the request within `budget` tokens. Returns the text, the waypoints that
+/// answered, and false. Falls back to the walk of `recall_all` when the map cannot be opened.
+pub fn recall_prompt(ctx: &Ctx, query: &str, budget: usize) -> (String, Vec<String>, bool) {
+    if !crate::mapdb::ready(ctx) {
+        return recall_all(ctx, query, 1600);
+    }
+    let standing = crate::mapdb::standing(ctx, 300);
+    let hits: Vec<crate::mapdb::Hit> = crate::mapdb::hits(ctx, query, true).into_iter().filter(|h| !standing.iter().any(|s| *s == h.text)).collect();
+    let mut text = String::new();
+    if !standing.is_empty() {
+        text.push_str(&format!("rules: {}\n", standing.join(" | ")));
+    }
+    let found = crate::mapdb::render(&hits, budget);
+    if found != "unknown" {
+        text.push_str(&found);
+        text.push('\n');
+    }
+    let mut trail: Vec<String> = Vec::new();
+    for h in &hits {
+        let wp = h.label.trim_start_matches("g:").trim_start_matches("c:").to_string();
+        if !trail.contains(&wp) {
+            trail.push(wp);
+        }
+    }
+    (text, trail, false)
 }
 
 /// At the end of a session: the user's lasting rules go to the shared memory, deduplicated. This runs without a model,
