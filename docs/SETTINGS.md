@@ -1,0 +1,75 @@
+# Settings
+
+`.penelope/config.json` with its defaults. `penelope init` and `penelope setup --here` start a new project from `~/.penelope/config.json` when it exists, so the main model and privacy level chosen once carry over:
+
+```json
+{
+  "main": {"kind": "claude-cli", "model": "sonnet"},
+  "weak": {"kind": "claude-cli", "model": "haiku"},
+  "run_policy": "safe",
+  "edit_policy": "ask",
+  "route": "fixed",
+  "route_context_limit": 100000,
+  "test_command": "",
+  "test_attempts": 3,
+  "delegate": "auto",
+  "search": {"kind": "auto", "fanout": true, "cache": true, "cache_ttl": 3600, "limit": 8, "language": "en", "safe": true,
+             "jina": false, "wikipedia": false, "api_url": "", "urls": [],
+             "rerank": {"enabled": false, "url": "", "api_key_env": "RERANK_API_KEY"}},
+  "reader": {"enabled": true, "url": "", "api_key_env": "PENELOPE_READER_API_KEY"},
+  "privacy": "rules",
+  "privacy_answers": true,
+  "auto_learn": true,
+  "roles": {},
+  "mode": "auto",
+  "agent_verify": true,
+  "auto_skills": true,
+  "update": {"url": "", "channel": "stable", "public_key": ""},
+  "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
+  "cursor": {"command": "", "enabled": true},
+  "eur_per_usd": 0.92,
+  "prices": {"opus": [4.0, 20.0], "sonnet": [2.0, 10.0], "haiku": [0.1, 0.5]},
+  "global_memory": null,
+  "plugin_dirs": null,
+  "plugin_home": null,
+  "clipboard": {"read": "", "write": ""}
+}
+```
+
+| Setting | Values | Effect |
+|---|---|---|
+| `main`, `weak`, `scout` | `kind` is `claude-cli`, `openai` or `anthropic` | The HTTP kinds take `base_url`, `model`, `api_key_env` and optionally `effort` (`low`, `medium`, `high`, `max`, or an OpenCode level). `anthropic` also takes `max_tokens` (default 16000) and `api_version`. Without `scout` the scout uses `weak`. Search stays client-side by default; the local server is in [`docs/SERVER.md`](SERVER.md) and the remaining APIs are in [`docs/SERVER-APIS.md`](SERVER-APIS.md). |
+| `run_policy` | `safe`, `all` | `safe` runs read-only and build commands without shell operators. Every other command asks in the interface and is refused outside it. `all` runs every command. |
+| `edit_policy` | `ask`, `all`, `never` | `ask` asks before every change to a file. `all` changes files without a question. `never` refuses every change. |
+| `test_command` | shell command | Empty means the test loop is off. After a successful `write` or `edit`, Penelope runs the command in the project or the call's `cwd` and adds its last 20 lines to the tool result. It is a normal shell command, not another tool call. |
+| `test_attempts` | number, default 3 | Failed test runs in one turn before the loop stops. The next tool result says `TEST LOOP STOPPED`; no further tool runs in that turn and the main model answers with the failure. A new user turn starts the count again. A cluster part uses its profile's `test_command` only, so the loop stays off there by default. |
+| `delegate` | `auto`, `web`, `offer`, `off` | `auto` sends every search to the scout, the main model has no search tools. `web` sends web research only. `offer` lets the main model choose. `off` has no scout. |
+| `search` | object | `kind` is `auto`, `startpage`, `duckduckgo`, `bing`, `searxng`, `brave`, `tavily`, `exa`, `firecrawl`, `wikipedia`, `api` or `off`. `fanout` asks all configured engines and merges; `cache` and `cache_ttl` keep a query; `limit`, `language`, `safe`; `jina` sends a JavaScript page to `r.jina.ai`; `wikipedia` adds it to the normal fanout. `api_url` is a server search API (`POST` with `{query, language, country, safe, recency, limit, page}`; `server_api_key_env` names its bearer key); `urls` lists several SearXNG instances; `rerank` is `{enabled, url, api_key_env}` and reorders the top hits with `{query, documents, top_k}`. Key variables: `api_key_env` (Brave), `tavily_api_key_env`, `exa_api_key_env`, `firecrawl_api_key_env`, `PENELOPE_SEARCH_API_KEY`, `RERANK_API_KEY`; the reader row names `PENELOPE_READER_API_KEY`. `penelope login tavily|exa|firecrawl|brave|search|rerank|reader` stores a service key. `penelope search health [--probe]` shows or measures each engine. |
+| `reader` | `enabled`, `url`, `api_key_env` | The P1 reader endpoint. Empty `url` means no server reader; static HTML and local PDF still work. `POST {url, max_chars, formats:["markdown"], wait_ms}` must answer `{title, author, published, markdown, links, final_url, content_type}`. A private, loopback or unresolved target is refused before the request. |
+| `privacy` | `rules`, `pii`, `off` | `rules` masks secrets. `pii` also masks e-mail addresses and IBANs. `off` passes everything unchanged. |
+| `privacy_answers` | `true`, `false` | `true` sends every finished text block of a model through the filter. |
+| `auto_learn` | `true`, `false` | `true` lets the weaker model file rules and lessons after a turn. |
+| `screencodec` | `command`, `hosts`, `images`, `args`, `desktop`, `desktop_input`, `input_cmd` | Path of `screencodec-mcp`, allowed hosts, picture folders, extra arguments. `desktop` is `off`, `ask` or `on`; `desktop_input` allows clicks; `input_cmd` names the pointer injector. `penelope input install` and `input enable` fill the last two. An empty `command` looks on the `PATH`. |
+| `roles` | object | One model setting per role: `router`, `filter`, `judge`, `worker`, `condenser`. A role without a model runs on fixed rules. `penelope provider use NAME --role ROLE` writes one. |
+| `notify` | `desktop`, `kinds` | `desktop` true shows a desktop notification for each event kind in `kinds` (default `factory_done`, `factory_failed`, `cluster_done`, `workflow_done`, `message`). See [`docs/INBOX.md`](INBOX.md). |
+| `cursor` | `command`, `enabled` | `command` takes `{x}`, `{y}` and `{label}`; empty tries xdotool or ydotool. `enabled` false turns the pointer off. |
+| `prices` | object | Dollars per million tokens: `{"model-name": [input, output]}`. The longest name that occurs in the model wins. A model without a price is marked `no price`. |
+| `monthly_budget_eur` | number | A monthly euro limit, default 0 (no limit). The side panel and `/cost` show spent and remaining. Set it with `/budget 20`. |
+| `sandbox` | `off`, `bwrap` | `bwrap` runs every `run` through bubblewrap: read-only root, the working folder writable, private `/tmp`, no network. |
+| `eur_per_usd` | number | The rate for the cost report, default 0.92. |
+| `global_memory` | path | The shared memory. Empty means `~/.penelope/global-memory`. |
+| `plugin_dirs` | list | Folders that `plugin import` scans. Empty means the folders of Claude, Codex, Cursor, OpenCode and `~/.penelope/plugins`. |
+| `plugin_home` | path | Where `plugin install` clones a plugin, default `~/.penelope/plugins`. The model tool `plugin_install` (an install from a chat; in `penelope ask` and `chat --plain` on a terminal it asks y/N, default No; without a terminal it refuses and names `penelope plugin install TARGET`) and `/plugins install` use the same folder: a plugin folder is global, whatever project the chat runs in. Only the entry in `plugins.json` follows the root of the running chat. `.incoming-*` staging folders in it that a killed install left are removed after one hour, at the next install and at the start of every `penelope plugin` command. |
+| `clipboard` | `read`, `write` | Shell commands for the clipboard when no wl-clipboard, xclip or pbcopy is installed. Text goes in through stdin. |
+| `mode` | `auto`, `manual`, `safe`, `plan`, `review`, `privacy`, `power` | The preset shown in the side panel. `penelope mode NAME` writes the fields. |
+| `modes` | `default`, and per mode `chat`, `work`, `agents`, `code`: `model`, `effort`, `tools`, `route` | The work modes. Each mode sets the tools, the model, the effort and the cost route of a chat. `/mode NAME` and Shift+Tab switch, `hand_off` and `/send` give a task to another mode. See [`docs/MODES.md`](MODES.md). |
+| `agent_verify` | true, false | Adds the judge step to an agent unless the `$` call says otherwise. |
+| `auto_skills` | true, false | A successful turn with 5 or more tool calls writes a playbook skill. |
+| `update` | `url`, `channel`, `public_key` | The updater. No server yet; see [`docs/AUTOUPDATE.md`](AUTOUPDATE.md). |
+
+The safe list holds 25 programs such as `ls`, `cat`, `grep`, `git` and `cargo`. `git`, `cargo`, `npm`, `node`,
+`python3` and `rustc` pass with read-only or build subcommands only. A command with `|`, `;`, `&&`, `>` or `sudo`
+always asks.
+
+`.penelope/plugins.json` holds one entry per plugin with `"allow": true` or `false`. A folder `.strix` or `.kate` of
+a version before 0.5.0 is renamed to `.penelope` on the first start.
