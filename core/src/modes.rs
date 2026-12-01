@@ -54,7 +54,7 @@ const WORK_TOOLS: &[&str] = &[
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
-    "task_add", "task_list", "task_done",
+    "task_add", "task_list", "task_done", "screen", "cursor",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
@@ -989,7 +989,7 @@ mod tests {
     #[test]
     fn a_hand_off_to_a_mode_with_more_rights_needs_the_person_unless_the_person_typed_it() {
         let c = ctx("rights");
-        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "computer", "screen", "cursor", "cluster_start", "cluster_spawn",
+        assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "computer", "cluster_start", "cluster_spawn",
                                                            "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new",
                                                            "workflow_new", "workflow_run"]);
         assert!(extra_rights(&c, "code", "work").is_empty());

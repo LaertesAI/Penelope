@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Pulse — Penelope App</title>
+  <style>
+    :root { --bg: #151412; --card: #1f1d19; --ink: #ede7dc; --muted: #9a9183; --accent: #c4623e; --ok: #7fd18b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--ink); font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; }
+    h1 { margin: 0 0 4px; font-size: 20px; }
+    .sub { color: var(--muted); margin: 0 0 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid #2e2a24; border-radius: 10px; padding: 14px 16px; }
+    .k { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+    .v { font-size: 24px; font-weight: 700; margin-top: 4px; color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #2a2620; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
+    .ok { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <h1>Project Pulse</h1>
+  <p class="sub">Penelope Test App · reads <code>usage.json</code> &amp; <code>sessions.json</code> locally (no network, no shell)</p>
+  <div class="grid">
+    <div class="card"><div class="k">Sessions</div><div class="v" id="m-sessions">0</div></div>
+    <div class="card"><div class="k">Total Calls</div><div class="v" id="m-calls">0</div></div>
+    <div class="card"><div class="k">Tokens In</div><div class="v" id="m-in">0</div></div>
+    <div class="card"><div class="k">Tokens Out</div><div class="v" id="m-out">0</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Session</th><th>Title</th><th>Turns</th><th>Status</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="4" style="color:var(--muted)">Loading local snapshot…</td></tr></tbody>
+  </table>
+  <script>
+    async function loadJson(name) {
+      try { const r = await fetch("./data/" + name); return r.ok ? await r.json() : null; } catch { return null; }
+    }
+    (async () => {
+      const [usage, sessions] = await Promise.all([loadJson("usage.json"), loadJson("sessions.json")]);
+      const list = Array.isArray(sessions) ? sessions : (sessions?.sessions || []);
+      let calls = 0, tin = 0, tout = 0;
+      for (const row of (Array.isArray(usage) ? usage : (usage?.entries || []))) {
+        calls += Number(row.calls || 1);
+        tin += Number(row.input_tokens || row.in || 0);
+        tout += Number(row.output_tokens || row.out || 0);
+      }
+      document.getElementById("m-sessions").textContent = String(list.length);
+      document.getElementById("m-calls").textContent = String(calls);
+      document.getElementById("m-in").textContent = tin.toLocaleString();
+      document.getElementById("m-out").textContent = tout.toLocaleString();
+      const tbody = document.getElementById("rows");
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No sessions recorded yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.slice(0, 12).map((s) =>
+        `<tr><td><code>${String(s.id || "?").slice(0, 14)}</code></td><td>${String(s.title || "Untitled").replace(/</g, "&lt;")}</td><td>${Number(s.turns || 0)}</td><td class="ok">${s.archived ? "archived" : "active"}</td></tr>`
+      ).join("");
+    })();
+  </script>
+</body>
+</html>
