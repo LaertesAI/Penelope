@@ -15,6 +15,12 @@ pub fn backend(ctx: &Ctx) -> (String, bool) {
     if !custom.is_empty() {
         return (format!("cursor.command: {}", custom.chars().take(80).collect::<String>()), true);
     }
+    #[cfg(windows)]
+    {
+        if let Some(p) = crate::config::which("powershell") {
+            return (format!("Windows pointer via PowerShell: {}", p.display()), true);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(p) = crate::config::which("cliclick") {

@@ -87,6 +87,7 @@ pub fn text(ctx: &Ctx) -> String {
         .as_str()
         .filter(|c| !c.is_empty())
         .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file() || config::which(&p.to_string_lossy()).is_some())
         .or_else(|| config::which("screencodec-mcp"));
     line(
         "screencodec-mcp (eyes: pages and pictures as text)",

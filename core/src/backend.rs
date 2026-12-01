@@ -466,10 +466,21 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
     }
     let sc_cmd = ctx.cfg["screencodec"]["command"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).or_else(|| which("screencodec-mcp"));
     if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen")) {
-        servers["screencodec"] = json!({"command": sc.to_string_lossy(), "args": [], "env": {
+        let args: Vec<String> = ctx.cfg["screencodec"]["args"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
+        let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
+        let desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off");
+        let input_cmd = ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or("");
+        let mut env = json!({
             "SDL_MCP_ALLOW_HOSTS": ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
-            "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or("")}});
-        for t in ["open", "screen", "zoom", "click", "type", "select", "key", "scroll", "image"] {
+            "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""),
+            "SDL_MCP_DESKTOP": desktop,
+            "SDL_MCP_DESKTOP_INPUT": desktop_input
+        });
+        if !input_cmd.is_empty() {
+            env["SDL_MCP_INPUT_CMD"] = json!(input_cmd);
+        }
+        servers["screencodec"] = json!({"command": sc.to_string_lossy(), "args": args, "env": env});
+        for t in ["open", "screen", "zoom", "click", "type", "select", "key", "scroll", "image", "desktop", "desktop_watch", "desktop_click", "confirm"] {
             allowed.push(format!("mcp__screencodec__{}", t));
         }
     }

@@ -134,7 +134,7 @@ fn now() -> u64 {
 
 /// The status of the Claude command as one line without the e-mail address.
 pub fn claude_status() -> String {
-    let out = match Command::new("claude").args(["auth", "status"]).output() {
+    let out = match Command::new("claude").args(["auth", "status", "--json"]).output() {
         Ok(o) => o,
         Err(_) => return "claude: the claude command is not on the PATH".to_string(),
     };
