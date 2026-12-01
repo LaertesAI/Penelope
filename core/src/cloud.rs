@@ -1,0 +1,704 @@
+//! Hosted factories: the Laertes account backend and the agent that runs on a hosted server.
+//!
+//! The customer side stores a key `lae_...`, shows the plan and usage, and creates, stops, starts and deletes hosted
+//! factories through the backend (`/api/v1/cloud/...`). The server side is `penelope cloud agent`: it polls the backend
+//! with an agent token `lai_...`, turns every wanted factory into a local factory with the code of `factories.rs`
+//! (profile copy, registry, systemd timer), and reports state, runs and last run back. The backend never starts a
+//! process on the server; the agent is the only writer of the local registry for names it created.
+
+use crate::config::Ctx;
+use crate::factories;
+use serde_json::{json, Value};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_URL: &str = "https://laertes.ai";
+pub const PRICING_URL: &str = "https://laertes.ai/#/pricing";
+const MIN_POLL: u64 = 10;
+const MAX_POLL: u64 = 600;
+const DEFAULT_POLL: u64 = 60;
+/// The base profile of a hosted factory that names none.
+const DEFAULT_PROFILE: &str = "solo";
+
+// ---------------------------------------------------------------- keys and addresses
+
+/// `lae_` and 40 letters or digits.
+pub fn valid_key(key: &str) -> bool {
+    key.len() == 44 && key.starts_with("lae_") && key[4..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// `lai_` and 40 letters or digits.
+pub fn valid_agent_token(token: &str) -> bool {
+    token.len() == 44 && token.starts_with("lai_") && token[4..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// `lae_` and the first 8 characters. The rest never reaches a screen or a log.
+pub fn mask(key: &str) -> String {
+    let head: String = key.chars().skip(4).take(8).collect();
+    format!("lae_{}...", head)
+}
+
+/// Order: environment `LAERTES_API`, then `cloud.url` of the config, then the default. No trailing slash.
+fn base_from(env: Option<String>, cfg: &Value) -> String {
+    let url = env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| cfg["cloud"]["url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| DEFAULT_URL.to_string());
+    url.trim_end_matches('/').to_string()
+}
+
+pub fn base_url(ctx: &Ctx) -> String {
+    base_from(std::env::var("LAERTES_API").ok(), &ctx.cfg)
+}
+
+pub fn key_file() -> PathBuf {
+    crate::platform::home().join(".config").join("penelope").join("cloud.json")
+}
+
+fn read_key_file(path: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v["key"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn write_key_file(path: &Path, key: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    }
+    let text = serde_json::to_string_pretty(&json!({"key": key})).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        file.write_all(text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        // A file that existed before keeps its old mode through `open`; set it again.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("cannot protect {}: {}", path.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+/// The customer key: `LAERTES_API_KEY` wins, else the key file.
+pub fn load_key() -> Option<String> {
+    std::env::var("LAERTES_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| read_key_file(&key_file()))
+}
+
+fn need_key() -> Result<String, String> {
+    let key = load_key().ok_or_else(|| "no key. Run `penelope cloud login` in a terminal, or set LAERTES_API_KEY.".to_string())?;
+    if !valid_key(&key) {
+        return Err(format!("the key {} is not a Laertes key (lae_ and 40 letters or digits). Run `penelope cloud login`.", mask(&key)));
+    }
+    Ok(key)
+}
+
+// ---------------------------------------------------------------- HTTP
+
+struct ApiError {
+    status: u16,
+    text: String,
+}
+
+fn call(method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Value, ApiError> {
+    let mut request = crate::net::agent(30).request(method, url).set("Accept", "application/json");
+    if let Some(t) = token {
+        request = request.set("Authorization", &format!("Bearer {}", t));
+    }
+    let result = match body {
+        Some(b) => request.send_json(b.clone()),
+        None => request.call(),
+    };
+    match result {
+        Ok(response) => Ok(response.into_json::<Value>().unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(status, response)) => {
+            let body = response.into_json::<Value>().unwrap_or(Value::Null);
+            let text = body["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("the server answered {}", status));
+            Err(ApiError { status, text })
+        }
+        Err(e) => Err(ApiError { status: 0, text: format!("cannot reach {}: {}", url, e) }),
+    }
+}
+
+fn explain(e: &ApiError) -> String {
+    match e.status {
+        401 => format!("{} The key was refused. Run `penelope cloud login` with a current key.", e.text),
+        402 => format!("{} Hosted plans are listed by `penelope cloud plans` and at {}.", e.text, PRICING_URL),
+        _ => e.text.clone(),
+    }
+}
+
+fn get(base: &str, path: &str, token: Option<&str>) -> Result<Value, String> {
+    call("GET", &format!("{}/api/v1{}", base, path), token, None).map_err(|e| explain(&e))
+}
+
+// ---------------------------------------------------------------- customer commands
+
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+}
+
+fn count(v: &Value, key: &str) -> String {
+    number(&v[key]).map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+}
+
+/// Apps are planned, not hosted. `max_apps` is null when a plan has none.
+fn apps_text(plan: &Value) -> String {
+    match number(&plan["max_apps"]) {
+        Some(n) => format!("apps: {} planned", n),
+        None => "apps: none planned".to_string(),
+    }
+}
+
+fn when(v: &Value) -> String {
+    match number(v) {
+        Some(0) | None => v.as_str().map(str::to_string).unwrap_or_else(|| "never".to_string()),
+        Some(n) => crate::sessions::stamp(n),
+    }
+}
+
+fn schedule_of(f: &Value) -> String {
+    if let Some(e) = f["every"].as_str().filter(|x| !x.is_empty()) { return format!("every {}", e); }
+    if let Some(a) = f["at"].as_str().filter(|x| !x.is_empty()) { return format!("daily at {}", a); }
+    if let Some(c) = f["cron"].as_str().filter(|x| !x.is_empty()) { return format!("cron {}", c); }
+    "no schedule".to_string()
+}
+
+fn factory_rows(list: &[Value]) -> String {
+    let mut out = format!("{:<14} {:<14} {:<20} {:<9} {:>4}  {}\n", "name", "profile", "schedule", "state", "runs", "last");
+    for f in list {
+        let (st, desired) = (s(f, "state"), s(f, "desired"));
+        let st = if st.is_empty() { "pending" } else { st };
+        let state = if desired == "stopped" && st != "stopped" || desired == "deleted" { format!("{}>{}", st, desired) } else { st.to_string() };
+        out.push_str(&format!("{:<14} {:<14} {:<20} {:<9} {:>4}  {}\n", s(f, "name"), s(f, "profile"), schedule_of(f), state,
+                              number(&f["runs"]).unwrap_or(0), when(&f["last_run"])));
+        if !s(f, "message").is_empty() {
+            out.push_str(&format!("{:<14} {}\n", "", s(f, "message")));
+        }
+    }
+    out
+}
+
+fn status_text(base: &str, key: &str, v: &Value) -> String {
+    let (plan, usage) = (&v["plan"], &v["usage"]);
+    let mut out = format!("Laertes cloud · {}\nkey {}\n\n", base, mask(key));
+    out.push_str(&format!("plan: {} ({}, {})\n  factories: up to {} · tokens per month: {} · {}\n", s(plan, "name"), s(plan, "slug"), s(plan, "kind"),
+                          count(plan, "max_factories"), count(plan, "monthly_tokens"), apps_text(plan)));
+    out.push_str(&format!("tokens {}: used {} of {} · {} left\n", s(usage, "month"), count(usage, "laertes_tokens"), count(usage, "limit"), count(usage, "remaining")));
+    let instances = v["instances"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nInstances ({})\n", instances.len()));
+    if instances.is_empty() { out.push_str("  none\n"); }
+    for i in &instances {
+        out.push_str(&format!("  {:<10} {:<10} {:<24} {} vCPU · {} GB · {} · since {}\n", s(i, "id"), s(i, "status"), s(i, "host"),
+                              count(i, "vcpu"), count(i, "ram_gb"), s(i, "region"), s(i, "created_at")));
+    }
+    let factories = v["factories"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nFactories ({})\n", factories.len()));
+    if factories.is_empty() { out.push_str("  none. Start one with: penelope factory new NAME --cloud --every 3h --goal \"...\"\n"); } else { out.push_str(&factory_rows(&factories)); }
+    out
+}
+
+fn plans_text(base: &str, v: &Value) -> String {
+    let plans = v["plans"].as_array().cloned().unwrap_or_default();
+    let mut out = format!("Laertes plans · {}\n\n", base);
+    if plans.is_empty() { out.push_str("no plan listed\n"); }
+    for p in &plans {
+        let vat = if v["vat_included"].as_bool().unwrap_or(false) { " incl. VAT" } else { "" };
+        out.push_str(&format!("{} ({}, {}) · {}{}\n  tokens per month: {} · {} vCPU · {} GB · factories: up to {} · desktop: {} · {}\n",
+                              s(p, "name"), s(p, "slug"), s(p, "kind"), s(p, "price_text"), vat, count(p, "monthly_tokens"), count(p, "vcpu"), count(p, "ram_gb"),
+                              count(p, "max_factories"), if p["desktop"].as_bool().unwrap_or(false) { "yes" } else { "no" }, apps_text(p)));
+        if !s(p, "description").is_empty() { out.push_str(&format!("  {}\n", s(p, "description"))); }
+        for f in p["features"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) { out.push_str(&format!("  - {}\n", f)); }
+    }
+    if v["orderable"].as_bool() == Some(false) {
+        out.push_str("\nOrdering is not open yet.\n");
+    } else {
+        out.push_str(&format!("\nOrder at {}\n", PRICING_URL));
+    }
+    out
+}
+
+/// Reads one key from `input`, checks the format and the account, and saves it.
+fn login_with(base: &str, input: &mut dyn BufRead, path: &Path, prompt: bool) -> Result<String, String> {
+    if prompt {
+        eprint!("Laertes key (lae_...): ");
+        let _ = std::io::stderr().flush();
+    }
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| format!("cannot read the key: {}", e))?;
+    let key = line.trim().to_string();
+    if key.is_empty() {
+        return Err("no key given. Pipe it in (`penelope cloud login < keyfile`) or type it at the prompt. A key is never a command line argument.".to_string());
+    }
+    if !valid_key(&key) {
+        return Err("that is not a Laertes key. A key is lae_ and 40 letters or digits.".to_string());
+    }
+    let account = get(base, "/cloud", Some(&key))?;
+    write_key_file(path, &key)?;
+    Ok(format!("logged in with key {} · plan {} · saved to {}\n", mask(&key), s(&account["plan"], "name"), path.display()))
+}
+
+pub fn login(ctx: &Ctx) -> Result<String, String> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    login_with(&base_url(ctx), &mut stdin.lock(), &key_file(), terminal)
+}
+
+pub fn logout() -> Result<String, String> {
+    let path = key_file();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(format!("key file {} deleted\n", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("no key file. Nothing to delete.\n".to_string()),
+        Err(e) => Err(format!("cannot delete {}: {}", path.display(), e)),
+    }
+}
+
+pub fn status(ctx: &Ctx) -> Result<String, String> {
+    let (base, key) = (base_url(ctx), need_key()?);
+    Ok(status_text(&base, &key, &get(&base, "/cloud", Some(&key))?))
+}
+
+pub fn plans(ctx: &Ctx) -> Result<String, String> {
+    let base = base_url(ctx);
+    Ok(plans_text(&base, &get(&base, "/plans", None)?))
+}
+
+pub fn factories(ctx: &Ctx) -> Result<String, String> {
+    let (base, key) = (base_url(ctx), need_key()?);
+    let v = get(&base, "/cloud/factories", Some(&key))?;
+    let list = v["factories"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() { return Ok("no hosted factory yet. Start one with: penelope factory new NAME --cloud --every 3h --goal \"...\"\n".to_string()); }
+    Ok(format!("Hosted factories ({})\n\n{}", list.len(), factory_rows(&list)))
+}
+
+/// `stop`, `start` or `rm` of one hosted factory.
+pub fn factory_verb(ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    let (base, key) = (base_url(ctx), need_key()?);
+    if name.is_empty() || name.contains('/') { return Err(format!("usage: penelope cloud factory {} NAME", verb)); }
+    let url = format!("{}/api/v1/cloud/factories/{}", base, name);
+    let (method, url, done) = match verb {
+        "stop" => ("POST", format!("{}/stop", url), "stop requested"),
+        "start" => ("POST", format!("{}/start", url), "start requested"),
+        "rm" | "delete" => ("DELETE", url, "delete requested"),
+        other => return Err(format!("unknown cloud factory command {}. The commands are stop, start and rm.", other)),
+    };
+    call(method, &url, Some(&key), None).map_err(|e| explain(&e))?;
+    Ok(format!("hosted factory {}: {}. The server agent applies it on its next poll.\n", name, done))
+}
+
+/// The JSON body of a hosted factory. Exactly one schedule, normalized by the same functions as a local factory.
+#[allow(clippy::too_many_arguments)]
+fn new_body(name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str) -> Result<Value, String> {
+    let name = name.trim();
+    if !factories::valid_name(name) {
+        return Err("NOT created. A factory name is 1 to 32 lower case letters, digits, _ or -, starting with a letter.".to_string());
+    }
+    let goal = factories::one_line(goal);
+    if goal.is_empty() { return Err("NOT created. --goal says what each run does.".to_string()); }
+    fn blank(o: Option<&str>) -> Option<&str> { o.map(str::trim).filter(|t| !t.is_empty()) }
+    let (every, at, cron) = (blank(every), blank(at), blank(cron));
+    if [every.is_some(), at.is_some(), cron.is_some()].iter().filter(|x| **x).count() != 1 {
+        return Err("NOT created. give one of --every 3h, --at HH:MM or --cron \"MIN HOUR DOM MON DOW\".".to_string());
+    }
+    let mut body = json!({"name": name, "goal": goal});
+    if !profile.trim().is_empty() { body["profile"] = json!(profile.trim()); }
+    if let Some(e) = every { body["every"] = json!(factories::normalize_every(e)?); }
+    if let Some(a) = at { body["at"] = json!(factories::normalize_at(a)?); }
+    if let Some(c) = cron { body["cron"] = json!(factories::normalize_cron(c).map_err(|e| format!("NOT created. {}", e))?); }
+    Ok(body)
+}
+
+fn create_remote(base: &str, key: &str, body: &Value) -> Result<String, String> {
+    let url = format!("{}/api/v1/cloud/factories", base);
+    match call("POST", &url, Some(key), Some(body)) {
+        Ok(f) => Ok(format!("hosted factory {} created. {}\nThe server agent starts its timer on its next poll (`penelope cloud factories` shows the state).\n",
+                            s(&f, "name"), schedule_of(&f))),
+        Err(e) if e.status == 402 => Err(format!("NOT created. {} Hosted plans: `penelope cloud plans` or {}.", e.text, PRICING_URL)),
+        Err(e) => Err(format!("NOT created. {}", explain(&e))),
+    }
+}
+
+/// `penelope factory new NAME --cloud ...`: posts the factory to the backend instead of writing a local timer.
+#[allow(clippy::too_many_arguments)]
+pub fn new_factory(ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str, dry: bool) -> Result<String, String> {
+    let body = new_body(name, profile, every, at, cron, goal)?;
+    if dry {
+        return Ok(format!("Dry run · nothing sent. Would POST to {}/api/v1/cloud/factories:\n{}\n", base_url(ctx), serde_json::to_string_pretty(&body).unwrap()));
+    }
+    create_remote(&base_url(ctx), &need_key()?, &body)
+}
+
+pub fn help_text() -> String {
+    "Laertes cloud: hosted factories\n\n\
+     penelope cloud login                  read a key lae_... from stdin, check it and save it (0600)\n\
+     penelope cloud logout                 delete the saved key\n\
+     penelope cloud status                 plan, tokens of the month, instances and factories\n\
+     penelope cloud plans                  the hosted plans and prices\n\
+     penelope cloud factories              the hosted factories with state, runs and last run\n\
+     penelope cloud factory stop|start|rm NAME\n\
+                                           stop, start or delete a hosted factory\n\
+     penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]\n\
+                                           create a hosted factory; the server agent starts its timer\n\
+     penelope cloud agent [--once]         on the hosted server: poll the backend and run the factories\n\n\
+     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (config key cloud.url, default https://laertes.ai),\n\
+     LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|factory ...\n"
+        .to_string()
+}
+
+pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    match args.first().map(String::as_str).unwrap_or("help") {
+        "" | "help" | "--help" | "-h" => Ok(help_text()),
+        "login" => login(ctx),
+        "logout" => logout(),
+        "status" => status(ctx),
+        "plans" => plans(ctx),
+        "factories" => factories(ctx),
+        "factory" => match rest.as_slice() {
+            [verb, name] => factory_verb(ctx, verb, name),
+            _ => Err("usage: penelope cloud factory stop|start|rm NAME".to_string()),
+        },
+        "agent" => agent(ctx, rest.contains(&"--once")),
+        other => Err(format!("unknown cloud command {}. The commands are login, logout, status, plans, factories, factory and agent.", other)),
+    }
+}
+
+/// `/cloud` in the interface: the verbs of the command line, except login and the agent.
+pub fn slash(ctx: &Ctx, rest: &str) -> Result<String, String> {
+    let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    match args.first().map(String::as_str) {
+        Some("login") => Ok("The key is typed outside the chat. Run `penelope cloud login` in a terminal.\n".to_string()),
+        Some("agent") => Ok("The agent runs on the hosted server: `penelope cloud agent` there, not in the interface.\n".to_string()),
+        _ => cli(ctx, &args),
+    }
+}
+
+// ---------------------------------------------------------------- the agent on the hosted server
+
+fn owned_path(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("cloud-agent.json")
+}
+
+fn load_owned(ctx: &Ctx) -> Vec<String> {
+    std::fs::read_to_string(owned_path(ctx)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["names"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())).unwrap_or_default()
+}
+
+fn save_owned(ctx: &Ctx, names: &[String]) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&ctx.root);
+    let mut names = names.to_vec();
+    names.sort();
+    names.dedup();
+    std::fs::write(owned_path(ctx), serde_json::to_string_pretty(&json!({"names": names})).unwrap())
+        .map_err(|e| format!("cannot write {}: {}", owned_path(ctx).display(), e))
+}
+
+/// The wanted schedule of a remote factory, normalized like a local one: (every, at, cron).
+type Schedule = (Option<String>, Option<String>, Option<String>);
+
+fn remote_schedule(r: &Value) -> Result<Schedule, String> {
+    let pick = |k: &str| r[k].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let every = pick("every").map(factories::normalize_every).transpose()?;
+    let at = pick("at").map(factories::normalize_at).transpose()?;
+    let cron = pick("cron").map(factories::normalize_cron).transpose()?;
+    if [every.is_some(), at.is_some(), cron.is_some()].iter().filter(|x| **x).count() != 1 {
+        return Err("the schedule needs exactly one of every, at and cron".to_string());
+    }
+    Ok((every, at, cron))
+}
+
+/// True when the local factory is not what the backend wants: goal, base profile or schedule differ.
+fn changed(local: &factories::Factory, goal: &str, profile: &str, schedule: &Schedule) -> bool {
+    local.goal != goal || local.base != profile || (local.every.clone(), local.at.clone(), local.cron.clone()) != *schedule
+}
+
+fn apply_one(ctx: &Ctx, owned: &mut Vec<String>, r: &Value, name: &str) -> Result<&'static str, String> {
+    if !factories::valid_name(name) {
+        return Err(format!("the name {:?} is not a factory name (lower case letters, digits, _ or -, at most 32)", name));
+    }
+    let local = factories::load(ctx)?.into_iter().find(|f| f.name == name);
+    let mine = owned.iter().any(|n| n == name);
+    if local.is_some() && !mine {
+        return Err(format!("a local factory {} exists that this agent did not create. Rename the hosted factory or remove the local one.", name));
+    }
+    match s(r, "desired") {
+        "deleted" => {
+            if local.is_some() { factories::remove(ctx, name)?; }
+            owned.retain(|n| n != name);
+            Ok("removed")
+        }
+        "stopped" => {
+            if let Some(f) = &local {
+                if f.armed || !f.installed.is_empty() { factories::stop(ctx, name)?; }
+            }
+            Ok("stopped")
+        }
+        _ => {
+            let goal = factories::one_line(s(r, "goal"));
+            if goal.is_empty() { return Err("the factory has no goal".to_string()); }
+            let profile = Some(s(r, "profile").trim()).filter(|p| !p.is_empty()).unwrap_or(DEFAULT_PROFILE);
+            let schedule = remote_schedule(r)?;
+            let mut keep = false;
+            if let Some(f) = &local {
+                if changed(f, &goal, profile, &schedule) { factories::remove(ctx, name)?; } else { keep = true; }
+            }
+            if !keep {
+                factories::new_factory(ctx, name, profile, schedule.0.as_deref(), schedule.1.as_deref(), schedule.2.as_deref(), &goal, false, false)?;
+                owned.push(name.to_string());
+                save_owned(ctx, owned)?;
+            }
+            let armed = factories::load(ctx)?.into_iter().find(|f| f.name == name).map(|f| f.armed).unwrap_or(false);
+            if !armed { factories::install(ctx, name, false, true)?; }
+            Ok("armed")
+        }
+    }
+}
+
+/// Applies every factory the backend wants and returns the report entries. A factory that fails is reported with
+/// state `failed` and the error text; the others still run.
+pub fn apply(ctx: &Ctx, remote: &[Value]) -> Vec<Value> {
+    let mut owned = load_owned(ctx);
+    let mut report = Vec::new();
+    for r in remote {
+        let name = s(r, "name").trim().to_string();
+        let result = apply_one(ctx, &mut owned, r, &name);
+        let local = factories::load(ctx).unwrap_or_default().into_iter().find(|f| f.name == name);
+        let (state, message) = match &result {
+            Ok(state) => (*state, local.as_ref().map(|f| f.last_result.clone()).unwrap_or_default()),
+            Err(e) => ("failed", e.clone()),
+        };
+        let (runs, last_run) = local.as_ref().map(|f| (f.runs, f.last_run)).unwrap_or((0, 0));
+        report.push(json!({"name": name, "state": state, "message": message, "runs": runs,
+                           "last_run": if last_run > 0 { json!(last_run) } else { Value::Null }}));
+    }
+    let _ = save_owned(ctx, &owned);
+    report
+}
+
+fn log(line: &str) {
+    eprintln!("penelope cloud agent: {}", line);
+}
+
+/// One round: sync, apply, report. Returns the poll interval the backend asked for and the number of accepted entries.
+fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
+    let sync = get(base, "/cloud/agent/sync", Some(token))?;
+    let poll = number(&sync["poll_seconds"]).unwrap_or(DEFAULT_POLL).clamp(MIN_POLL, MAX_POLL);
+    let remote = sync["factories"].as_array().cloned().unwrap_or_default();
+    let entries = apply(ctx, &remote);
+    for e in entries.iter().filter(|e| e["state"] == "failed") {
+        log(&format!("{} failed: {}", s(e, "name"), s(e, "message")));
+    }
+    let body = json!({"client_version": env!("CARGO_PKG_VERSION"), "factories": entries});
+    let reply = call("POST", &format!("{}/api/v1/cloud/agent/report", base), Some(token), Some(&body)).map_err(|e| explain(&e))?;
+    Ok((poll, number(&reply["accepted"]).unwrap_or(0)))
+}
+
+/// The loop of `penelope cloud agent`. `once` does one round and returns; without it the loop never ends, and a
+/// network error costs one round only.
+pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
+    let token = std::env::var("LAERTES_AGENT_TOKEN").unwrap_or_default().trim().to_string();
+    if !valid_agent_token(&token) {
+        return Err("LAERTES_AGENT_TOKEN is missing or is not an agent token (lai_ and 40 letters or digits).".to_string());
+    }
+    let base = base_url(ctx);
+    loop {
+        let poll = match round(ctx, &base, &token) {
+            Ok((poll, accepted)) => {
+                if once { return Ok(format!("agent round done: {} reports accepted\n", accepted)); }
+                log(&format!("round done, {} reports accepted, next in {}s", accepted, poll));
+                poll
+            }
+            Err(e) => {
+                if once { return Err(e); }
+                log(&format!("round failed: {}. Trying again in {}s.", e, DEFAULT_POLL));
+                DEFAULT_POLL
+            }
+        };
+        std::thread::sleep(std::time::Duration::from_secs(poll));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+    const TOKEN: &str = "lai_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("penelope-cloud-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn keys_and_tokens_have_a_fixed_shape() {
+        assert_eq!(KEY.len(), 44);
+        assert!(valid_key(KEY) && !valid_key("lae_short") && !valid_key(TOKEN));
+        assert!(valid_agent_token(TOKEN) && !valid_agent_token(KEY));
+        assert!(!valid_key(&format!("lae_{}!", &KEY[4..43])));
+    }
+
+    #[test]
+    fn a_masked_key_shows_lae_and_eight_characters_only() {
+        let m = mask(KEY);
+        assert_eq!(m, "lae_abcdefgh...");
+        assert!(!m.contains("ABCDEFGHIJ"));
+    }
+
+    #[test]
+    fn the_address_follows_env_then_config_then_default() {
+        let cfg = json!({"cloud": {"url": "https://cfg.example/"}});
+        assert_eq!(base_from(Some("http://env.example/".into()), &cfg), "http://env.example");
+        assert_eq!(base_from(None, &cfg), "https://cfg.example");
+        assert_eq!(base_from(Some("  ".into()), &json!({})), DEFAULT_URL);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_file_is_private_and_round_trips() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("keyfile");
+        let path = d.join("sub/cloud.json");
+        write_key_file(&path, KEY).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_key_file(&path).as_deref(), Some(KEY));
+        // An older file with wide rights is narrowed again.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_key_file(&path, KEY).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn login_rejects_a_malformed_key_before_any_request() {
+        let d = temp("login-bad");
+        let path = d.join("cloud.json");
+        let e = login_with("http://127.0.0.1:1", &mut Cursor::new("not-a-key\n"), &path, false).unwrap_err();
+        assert!(e.contains("not a Laertes key"), "{}", e);
+        let e = login_with("http://127.0.0.1:1", &mut Cursor::new(""), &path, false).unwrap_err();
+        assert!(e.contains("no key given"), "{}", e);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn login_checks_the_account_then_saves_and_never_prints_the_key() {
+        let d = temp("login-ok");
+        let path = d.join("cloud.json");
+        let (base, seen) = crate::llm::fake::serve(vec![(200, json!({"plan": {"name": "Hosted"}}).to_string())]);
+        let out = login_with(&base, &mut Cursor::new(format!("{}\n", KEY)), &path, false).unwrap();
+        assert!(out.contains("lae_abcdefgh...") && !out.contains(KEY), "{}", out);
+        assert_eq!(read_key_file(&path).as_deref(), Some(KEY));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/cloud");
+        assert!(seen[0].headers.contains(&format!("authorization: bearer {}", KEY.to_lowercase())), "{:?}", seen[0].headers);
+        drop(seen);
+        // A refused key is not saved.
+        let path2 = d.join("other.json");
+        let (base, _) = crate::llm::fake::serve(vec![(401, json!({"error": "Unknown key."}).to_string())]);
+        let e = login_with(&base, &mut Cursor::new(format!("{}\n", KEY)), &path2, false).unwrap_err();
+        assert!(e.contains("Unknown key.") && !path2.exists(), "{}", e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_shows_plan_tokens_apps_instances_and_factories() {
+        let v = json!({
+            "plan": {"slug": "cloud-s", "name": "Cloud S", "kind": "hosted", "max_factories": 5, "monthly_tokens": 2000000, "max_apps": 3},
+            "usage": {"month": "2026-12", "laertes_tokens": 1200, "limit": 2000000, "remaining": 1998800},
+            "instances": [{"id": "i-1", "status": "running", "host": "h1.example", "vcpu": 2, "ram_gb": 4, "region": "fsn", "created_at": "2026-12-01"}],
+            "factories": [{"name": "news", "profile": "research", "every": "3h", "desired": "running", "state": "armed", "runs": 4, "last_run": 0, "message": ""}]
+        });
+        let t = status_text("https://laertes.ai", KEY, &v);
+        for want in ["Cloud S", "apps: 3 planned", "used 1200 of 2000000", "1998800 left", "i-1", "2 vCPU", "news", "every 3h", "armed", "lae_abcdefgh..."] {
+            assert!(t.contains(want), "{} missing in\n{}", want, t);
+        }
+        assert!(!t.contains(KEY));
+        let none = status_text("u", KEY, &json!({"plan": {"name": "Free", "max_apps": null}, "usage": {}, "instances": [], "factories": []}));
+        assert!(none.contains("apps: none planned") && none.contains("none"), "{}", none);
+    }
+
+    #[test]
+    fn plans_list_prices_and_apps() {
+        let v = json!({"currency": "EUR", "vat_included": true, "orderable": false, "plans": [
+            {"slug": "cloud-s", "name": "Cloud S", "kind": "hosted", "price_cents": 2900, "price_text": "29 EUR / month", "monthly_tokens": 2000000,
+             "vcpu": 2, "ram_gb": 4, "max_factories": 5, "max_apps": 3, "desktop": false, "description": "Small.", "features": ["5 factories"]}]});
+        let t = plans_text("https://laertes.ai", &v);
+        for want in ["Cloud S", "29 EUR / month incl. VAT", "apps: 3 planned", "factories: up to 5", "- 5 factories", "not open yet"] {
+            assert!(t.contains(want), "{} missing in\n{}", want, t);
+        }
+    }
+
+    #[test]
+    fn a_hosted_body_has_one_normalized_schedule() {
+        let b = new_body("news", "research", Some("3H"), None, None, "  read   the news ").unwrap();
+        assert_eq!(b, json!({"name": "news", "goal": "read the news", "profile": "research", "every": "3h"}));
+        let b = new_body("daily", "", None, None, Some("0 9 * * mon-fri"), "x").unwrap();
+        assert_eq!(b["cron"], "0 9 * * 1-5");
+        assert!(b.get("profile").is_none());
+        assert!(new_body("Bad", "", Some("3h"), None, None, "x").is_err());
+        assert!(new_body("a", "", None, None, None, "x").unwrap_err().contains("give one of"));
+        assert!(new_body("a", "", Some("3h"), Some("09:00"), None, "x").unwrap_err().contains("give one of"));
+        assert!(new_body("a", "", Some("3h"), None, None, " ").unwrap_err().contains("--goal"));
+        assert!(new_body("a", "", Some("1s"), None, None, "x").is_err());
+    }
+
+    #[test]
+    fn errors_of_the_backend_become_plain_messages() {
+        let body = json!({"name": "a", "goal": "g", "every": "3h"});
+        let (base, _) = crate::llm::fake::serve(vec![(402, json!({"error": "A hosted plan is needed."}).to_string())]);
+        let e = create_remote(&base, KEY, &body).unwrap_err();
+        assert!(e.starts_with("NOT created.") && e.contains("A hosted plan is needed.") && e.contains(PRICING_URL) && e.contains("penelope cloud plans"), "{}", e);
+        let (base, _) = crate::llm::fake::serve(vec![(409, json!({"error": "Factory a exists."}).to_string())]);
+        assert!(create_remote(&base, KEY, &body).unwrap_err().contains("Factory a exists."));
+        let (base, seen) = crate::llm::fake::serve(vec![(201, json!({"name": "a", "every": "3h"}).to_string())]);
+        let ok = create_remote(&base, KEY, &body).unwrap();
+        assert!(ok.contains("hosted factory a created") && ok.contains("every 3h"), "{}", ok);
+        assert_eq!(seen.lock().unwrap()[0].body, body);
+        let e = create_remote("http://127.0.0.1:1", KEY, &body).unwrap_err();
+        assert!(e.contains("cannot reach"), "{}", e);
+    }
+
+    #[test]
+    fn a_change_is_a_different_goal_profile_or_schedule() {
+        let f = factories::Factory { name: "n".into(), base: "solo".into(), profile: "n".into(), goal: "g".into(), every: Some("3h".into()), at: None,
+                                     cron: None, armed: true, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+        let same: Schedule = (Some("3h".into()), None, None);
+        assert!(!changed(&f, "g", "solo", &same));
+        assert!(changed(&f, "other", "solo", &same));
+        assert!(changed(&f, "g", "research", &same));
+        assert!(changed(&f, "g", "solo", &(Some("4h".into()), None, None)));
+        assert!(changed(&f, "g", "solo", &(None, Some("09:00".into()), None)));
+    }
+
+    #[test]
+    fn a_remote_factory_with_two_schedules_is_reported_failed() {
+        let d = temp("apply-bad");
+        let ctx = Ctx { root: d.join(".penelope"), cfg: json!({}) };
+        let remote = vec![json!({"name": "both", "goal": "g", "every": "3h", "at": "09:00", "desired": "running"}),
+                          json!({"name": "Bad Name", "goal": "g", "every": "3h", "desired": "running"})];
+        let report = apply(&ctx, &remote);
+        assert_eq!(report[0]["state"], "failed");
+        assert!(report[0]["message"].as_str().unwrap().contains("exactly one"), "{}", report[0]);
+        assert_eq!(report[1]["state"], "failed");
+        // Deleting something that was never here is a removal with nothing to do.
+        let report = apply(&ctx, &[json!({"name": "ghost", "goal": "g", "desired": "deleted"})]);
+        assert_eq!(report[0]["state"], "removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn slash_sends_login_to_a_terminal_and_the_agent_to_the_server() {
+        let ctx = Ctx { root: PathBuf::from("/nonexistent/.penelope"), cfg: json!({}) };
+        assert!(slash(&ctx, "login").unwrap().contains("penelope cloud login"));
+        assert!(slash(&ctx, "agent").unwrap().contains("hosted server"));
+        assert!(slash(&ctx, "help").unwrap().contains("penelope cloud status"));
+        assert!(cli(&ctx, &["bogus".to_string()]).is_err());
+    }
+}
