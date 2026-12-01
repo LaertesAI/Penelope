@@ -226,6 +226,8 @@ penelope privacy factory --out DIR [--seed N] [--count N]
 penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model [--cloud]] [--misses N] [--json]
                               recall and precision of the privacy filter per kind of personal data
 penelope privacy scan FILE... masks the privacy filter would set in any file, per 1,000 lines
+penelope privacy policy show | check FILE | test TEXT
+                              the local privacy policy: block, redact or replace terms, regexes, networks, markers and paths
 penelope agents               the agents written with $name(...)
 penelope skills [list|show NAME|why NAME|pin NAME|unpin NAME|lock NAME|archive NAME|restore NAME|care [--dry-run]]
                               inspect and manage the skills Penelope wrote for this project
@@ -300,6 +302,7 @@ fn parse_cluster_run(args: &[String]) -> ClusterRun {
 }
 
 fn main() {
+    let _vault = penelope_core::policy::ExitGuard;          // the placeholder table of the privacy policy goes with the program
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;
@@ -723,6 +726,10 @@ fn main() {
                 }
             }
         }
+        "privacy" if args.get(1).map(String::as_str) == Some("policy") => match penelope_core::policy::cli(&ctx, &args[2..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "privacy" => match privacy_bench::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }

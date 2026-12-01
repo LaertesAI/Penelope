@@ -64,7 +64,7 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn run_bin(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_penelope")).args(args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_penelope")).args(args).env("LC_ALL", "C").output().unwrap();          // English words whatever the locale of the machine
     (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
 }
 

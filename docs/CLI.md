@@ -252,6 +252,8 @@ penelope privacy factory --out DIR [--seed N] [--count N]
 penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model [--cloud]] [--misses N] [--json]
                               recall and precision of the privacy filter per kind of personal data
 penelope privacy scan FILE... masks the privacy filter would set in any file, per 1,000 lines
+penelope privacy policy show | check FILE | test TEXT
+                              the local privacy policy: files read, rules and where they came from (values are not printed); check a file; run a text through the rules
 ```
 
 ### Commands the dispatcher knows without a help line

@@ -341,6 +341,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let _turn = TurnLock::take(ctx, name, wait)?;
     LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
     let (virtual_display, display, _note) = crate::agents::open_display(ctx, name);
+    let _policy = crate::policy::enter(ctx);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(name, display));
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
     let _depth = crate::agents::depth_guard();
@@ -718,32 +719,69 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
             if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
                 break 'rounds;
             }
-            // The harness reads the lines for the agent and puts them in its message: no tool round, no extra request.
-            let lines = crate::teams::read_for(ctx, team, &m, crate::teams::READ_DEFAULT).unwrap_or_default();
+            // The harness reads the lines for the agent and puts them in its message: no tool round, no extra request. The
+            // cursor moves only after a turn that worked, so a failed turn leaves its lines unread for the next pump.
+            let Ok((lines, moved)) = crate::teams::peek_for(ctx, team, &m, crate::teams::READ_DEFAULT) else { continue };
             if lines.is_empty() {
+                let _ = crate::teams::set_cursor(ctx, team, &m, moved);          // only lines for others: nothing to run
                 continue;
             }
-            let left = crate::teams::unread_for(ctx, team, &m);
+            let left = crate::teams::unread_for(ctx, team, &m).saturating_sub(lines.len());
             say(&format!("${} wakes: {} line(s)", m, lines.len()));
             let text = format!("Team {}, new lines for you:\n{}{}\nDo your part. Answer with team_post. When the team's task is complete, post kind done to *.",
                                team, lines.iter().map(crate::teams::view_line).collect::<Vec<_>>().join("\n"),
                                if left > 0 { format!("\n+{} more: team_read", left) } else { String::new() });
             let source = format!("team chat {}", team);
-            LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
-            match run_turn(ctx, &m, &format!("team {}", team), &text, false, Some(&source), true, cancel, &mut |_| {}) {
-                Ok(r) => {
-                    tin += r.tokens_in;
-                    tout += r.tokens_out;
-                    eur += r.eur;
-                    turns.push(json!({"agent": m, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "eur": r.eur}));
+            let mut failure = None;
+            let mut cancelled = false;
+            for attempt in 0..2 {
+                LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
+                // A second try would run the tools of the first again (a command, an edit, a post). It is made only when
+                // the first failed before any tool started.
+                let mut tool_ran = false;
+                match run_turn(ctx, &m, &format!("team {}", team), &text, false, Some(&source), true, cancel, &mut |e| if matches!(e, Event::ToolStart { .. }) { tool_ran = true }) {
+                    Ok(r) => {
+                        tin += r.tokens_in;
+                        tout += r.tokens_out;
+                        eur += r.eur;
+                        turns.push(json!({"agent": m, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "eur": r.eur}));
+                        failure = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let (ti, to, te) = LAST_USAGE.with(|c| c.replace((0, 0, 0.0)));
+                        tin += ti;
+                        tout += to;
+                        eur += te;
+                        let stop = cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+                        let again = attempt == 0 && !tool_ran && !stop;
+                        say(&format!("${} failed{}: {}", m, if again { ", trying once more" } else { "" }, e));
+                        turns.push(json!({"agent": m, "error": e, "tokens_in": ti, "tokens_out": to, "eur": te, "tools_ran": tool_ran}));
+                        failure = Some((e, tool_ran));
+                        cancelled = stop;
+                        if !again {
+                            break;
+                        }
+                    }
                 }
-                Err(e) => {
-                    let (ti, to, te) = LAST_USAGE.with(|c| c.replace((0, 0, 0.0)));
-                    tin += ti;
-                    tout += to;
-                    eur += te;
-                    say(&format!("${} failed: {}", m, e));
-                    turns.push(json!({"agent": m, "error": e, "tokens_in": ti, "tokens_out": to, "eur": te}));
+            }
+            if cancelled {
+                break 'rounds;          // the person stopped the run: no failure to report, the lines stay unread
+            }
+            // The failure goes to the session that wrote the lines (or to everyone when members wrote them).
+            let to = lines.iter().find(|l| l.from.starts_with("session-")).map(|l| l.from.clone()).unwrap_or_else(|| "*".to_string());
+            match failure {
+                None => {
+                    if let Err(e) = crate::teams::set_cursor(ctx, team, &m, moved) {
+                        say(&format!("${}: the read position could not be saved: {}", m, e));
+                        let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("the read position of {} could not be saved, its lines may come again: {}", m, e.chars().take(120).collect::<String>()));
+                    }
+                }
+                Some((e, tool_ran)) => {
+                    // The lines stay unread for the next pump. The chat says so, and the block ends this run.
+                    let why: String = crate::tools::guard(ctx, &e.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(160).collect();
+                    let how = if tool_ran { "failed after its tools ran, so it was not tried again" } else { "failed twice" };
+                    let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("turn of {} {}, its {} line(s) stay unread: {}", m, how, lines.len(), why));
                 }
             }
             // `done` ends the run. So does `block` to everyone or to a session: the sender cannot go on, and waking the other
@@ -919,6 +957,7 @@ mod tests {
         ctx.cfg["roles"] = json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
         ctx.cfg["_agents_inline"] = json!(true);
         ctx.cfg["gates"] = json!("off");
+        ctx.cfg["language"] = json!("de");
         (ctx, seen)
     }
 
@@ -1380,5 +1419,92 @@ mod tests {
         assert_eq!(rep["done"], false);
         assert_eq!(rep["turns"].as_array().unwrap().len(), 1, "the other member is not woken for a block");
         assert_eq!(seen.lock().unwrap().len(), 2, "one turn: the call and the closing text");
+    }
+
+    fn broken() -> (u16, String) {
+        (400, json!({"error": {"message": "the model is down"}}).to_string())
+    }
+
+    #[test]
+    fn a_member_turn_that_fails_once_is_tried_again_and_the_lines_are_not_lost() {
+        let (ctx, seen) = project("failonce", vec![broken(), broken(), say("on it")]);          // the client sends a failed request twice;
+        store(&ctx, &["mia", "ned"]);
+        crate::teams::create(&ctx, "fo", &["mia".into(), "ned".into()], "person").unwrap();
+        crate::teams::post(&ctx, "fo", "session-cli", "mia", "ask", "run the tests").unwrap();
+        let rep = pump_team(&ctx, "fo", 3, None, &mut |_| {}).unwrap();
+        let turns = rep["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "{}", rep);
+        assert!(turns[0]["error"].is_string() && turns[1]["error"].is_null(), "{}", rep);
+        let bodies: Vec<String> = seen.lock().unwrap().iter().map(|r| r.body.to_string()).collect();
+        assert_eq!(bodies.len(), 3, "two requests of the failed turn, one of the retry");
+        assert!(bodies[0].contains("run the tests") && bodies[2].contains("run the tests"), "the retry carries the same lines");
+        assert_eq!(crate::teams::unread_for(&ctx, "fo", "mia"), 0, "the cursor moved after the turn that worked");
+        assert_eq!(rep["blocked"], false);
+        assert!(!crate::teams::read_lines(&ctx, "fo").iter().any(|l| l.from == "penelope"), "no block line when the retry worked");
+    }
+
+    #[test]
+    fn a_member_turn_that_fails_twice_keeps_its_lines_unread_and_says_so_in_the_chat() {
+        let (ctx, seen) = project("failtwice", vec![broken(), broken(), broken(), broken(), say("later")]);
+        store(&ctx, &["oli", "pia"]);
+        crate::teams::create(&ctx, "ft", &["oli".into(), "pia".into()], "person").unwrap();
+        crate::teams::post(&ctx, "ft", "session-cli", "oli", "ask", "fix the parser").unwrap();
+        let rep = pump_team(&ctx, "ft", 3, None, &mut |_| {}).unwrap();
+        assert_eq!(rep["turns"].as_array().unwrap().len(), 2, "one try and one retry: {}", rep);
+        assert_eq!(rep["blocked"], true, "{}", rep);
+        let lines = crate::teams::read_lines(&ctx, "ft");
+        let block = lines.last().unwrap();
+        assert_eq!((block.from.as_str(), block.to.as_str(), block.kind.as_str()), ("penelope", "session-cli", "block"), "the block goes to the session that wrote the lines: {:?}", lines);
+        assert!(block.text.contains("oli") && block.text.contains("failed twice") && block.text.contains("the model is down"), "{}", block.text);
+        let (kept, _) = crate::teams::peek_for(&ctx, "ft", "oli", 12).unwrap();
+        assert!(kept.iter().any(|l| l.text == "fix the parser"), "the line stays unread: {:?}", kept);
+        // an agent cannot write under that name
+        crate::agents::save(&ctx, &crate::agents::parse("$penelope(role=lead)").unwrap()).unwrap();
+        crate::teams::add_member(&ctx, "ft", "penelope").unwrap();
+        assert!(crate::teams::post(&ctx, "ft", "penelope", "*", "info", "fake").unwrap_err().contains("NOT posted"));
+        // the next pump gets the lines again and the turn works
+        let rep = pump_team(&ctx, "ft", 1, None, &mut |_| {}).unwrap();
+        assert!(rep["turns"].as_array().unwrap().iter().any(|t| t["error"].is_null()), "{}", rep);
+        assert!(seen.lock().unwrap().len() >= 5);
+        let (after, _) = crate::teams::peek_for(&ctx, "ft", "oli", 12).unwrap();
+        assert!(!after.iter().any(|l| l.text == "fix the parser"), "the turn that worked moved the cursor past the line: {:?}", after);
+    }
+
+    #[test]
+    fn a_turn_that_failed_after_its_tools_ran_is_not_tried_again() {
+        // the first answer starts a tool (a post to the chat); the next requests fail
+        let (ctx, seen) = project("toolsran", vec![call("team_post", json!({"to": "*", "kind": "info", "text": "started the build"})), broken(), broken(), say("never")]);
+        store(&ctx, &["rae", "sol"]);
+        crate::teams::create(&ctx, "tr", &["rae".into(), "sol".into()], "person").unwrap();
+        crate::teams::post(&ctx, "tr", "rae", "sol", "ask", "build it").unwrap();
+        let rep = pump_team(&ctx, "tr", 2, None, &mut |_| {}).unwrap();
+        let turns = rep["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 1, "no second try: {}", rep);
+        assert_eq!(turns[0]["tools_ran"], true);
+        assert_eq!(seen.lock().unwrap().len(), 3, "one tool round and the failed request twice, no replay");
+        let lines = crate::teams::read_lines(&ctx, "tr");
+        assert_eq!(lines.iter().filter(|l| l.text == "started the build").count(), 1, "the post was not repeated");
+        assert!(lines.last().unwrap().text.contains("not tried again"), "{:?}", lines.last());
+    }
+
+    #[test]
+    fn a_stopped_pump_does_not_report_a_failure_and_a_cursor_that_cannot_be_saved_is_reported() {
+        let (ctx, _) = project("stopped", vec![broken(), broken(), broken(), broken()]);
+        store(&ctx, &["tia", "uri"]);
+        crate::teams::create(&ctx, "st", &["tia".into(), "uri".into()], "person").unwrap();
+        crate::teams::post(&ctx, "st", "session-cli", "tia", "ask", "go").unwrap();
+        let stop = AtomicBool::new(false);
+        let rep = pump_team(&ctx, "st", 3, Some(&stop), &mut |said: &str| if said.contains("wakes") { stop.store(true, std::sync::atomic::Ordering::SeqCst) }).unwrap();
+        assert!(!crate::teams::read_lines(&ctx, "st").iter().any(|l| l.from == "penelope"), "a stop is no failure: {}", rep);
+        assert_eq!(rep["blocked"], false);
+        // a cursor file that cannot be written: the turn works, the chat says the position is not saved
+        let (ctx, _) = project("cursorfail", vec![say("ok")]);
+        store(&ctx, &["vik", "wes"]);
+        crate::teams::create(&ctx, "cf", &["vik".into(), "wes".into()], "person").unwrap();
+        crate::teams::post(&ctx, "cf", "session-cli", "vik", "ask", "go").unwrap();
+        fs::create_dir_all(crate::teams::team_dir(&ctx, "cf").join("cursors.json")).unwrap();
+        let rep = pump_team(&ctx, "cf", 1, None, &mut |_| {}).unwrap();
+        let block = crate::teams::read_lines(&ctx, "cf").into_iter().find(|l| l.from == "penelope").expect("a block line");
+        assert!(block.text.contains("read position") && block.to == "session-cli", "{:?} {}", block, rep);
     }
 }
