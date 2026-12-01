@@ -208,11 +208,20 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
     let prev = all.iter().find(|a| a["name"].as_str() == Some(spec.name.as_str()));
     let was_archived = prev.and_then(|a| a["archived"].as_bool()).unwrap_or(false);
     let had_desktop = prev.and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false);
+    let email = prev.and_then(|a| a["email"].as_str()).unwrap_or("").to_string();
+    let mail_access = prev.and_then(|a| a["mail_access"].as_str()).unwrap_or("none").to_string();
+    let execution_host = prev.and_then(|a| a["execution_host"].as_str()).unwrap_or("local").to_string();
+    let allowed_apps: Vec<Value> = prev
+        .and_then(|a| a["allowed_apps"].as_array())
+        .cloned()
+        .unwrap_or_else(|| vec![json!("browser_sandbox")]);
     all.retain(|a| a["name"].as_str() != Some(spec.name.as_str()));
     all.push(json!({"name": spec.name, "role": spec.role, "thinking": spec.thinking, "max_sub_agents": spec.max_sub_agents,
                     "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
                     "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
-                    "archived": was_archived, "virtual_desktop": had_desktop}));
+                    "archived": was_archived, "virtual_desktop": had_desktop,
+                    "email": email, "mail_access": mail_access,
+                    "execution_host": execution_host, "allowed_apps": allowed_apps}));
     all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
 }
@@ -410,6 +419,61 @@ pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value
     Ok(rows)
 }
 
+/// Configures an agent's default registration email, mail client access, and host policy (`local` vs `hosted`).
+/// On `local` PCs, only explicitly listed `allowed_apps` may run without asking; `hosted` machines allow all apps.
+pub fn set_policy(
+    ctx: &Ctx,
+    name: &str,
+    email: &str,
+    mail_access: &str,
+    execution_host: &str,
+    allowed_apps: &[String],
+) -> Result<Value, String> {
+    let mail = mail_access.trim().to_lowercase();
+    if !["none", "ask", "allow"].contains(&mail.as_str()) {
+        return Err("mail_access muss none, ask oder allow sein.".to_string());
+    }
+    let host = execution_host.trim().to_lowercase();
+    if !["local", "hosted"].contains(&host.as_str()) {
+        return Err("execution_host muss local oder hosted sein.".to_string());
+    }
+    let clean_email = email.trim();
+    if !clean_email.is_empty() && (!clean_email.contains('@') || clean_email.len() > 120) {
+        return Err("Ungültige Standard-E-Mail-Adresse.".to_string());
+    }
+    let clean_apps: Vec<String> = allowed_apps.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(name)) else {
+        return Err(format!("no stored agent '{}'", name));
+    };
+    entry["email"] = json!(clean_email);
+    entry["mail_access"] = json!(mail);
+    entry["execution_host"] = json!(host);
+    entry["allowed_apps"] = json!(clean_apps);
+    fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))?;
+    Ok(rows_json(ctx))
+}
+
+/// Returns whether `app_name` may be launched directly by `name` without user confirmation.
+pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bool, String> {
+    let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let Some(entry) = all.iter().find(|a| a["name"].as_str() == Some(name)) else {
+        return Err(format!("no stored agent '{}'", name));
+    };
+    if entry["execution_host"].as_str() == Some("hosted") {
+        return Ok(true);
+    }
+    let target = app_name.trim().to_lowercase();
+    if target == "mail" && entry["mail_access"].as_str() == Some("allow") {
+        return Ok(true);
+    }
+    let allowed = entry["allowed_apps"]
+        .as_array()
+        .map(|arr| arr.iter().any(|v| v.as_str().map(|s| s.eq_ignore_ascii_case(&target)).unwrap_or(false)))
+        .unwrap_or(false);
+    Ok(allowed)
+}
+
 /// Removes a stored agent from `.penelope/agents.json`.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<(), String> {
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -466,6 +530,10 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "desktop_dir": if a["virtual_desktop"].as_bool().unwrap_or(false) {
                 ctx.root.join("agents").join("desktops").join(&name).to_string_lossy().to_string()
             } else { String::new() },
+            "email": a["email"].as_str().unwrap_or(""),
+            "mail_access": a["mail_access"].as_str().unwrap_or("none"),
+            "execution_host": a["execution_host"].as_str().unwrap_or("local"),
+            "allowed_apps": a["allowed_apps"].as_array().cloned().unwrap_or_else(|| vec![json!("browser_sandbox")]),
             "runs": counts.get(&name).copied().unwrap_or(0),
         });
         if is_archived {
@@ -959,6 +1027,29 @@ mod tests {
             set_archived(&ctx, "worker1", true).unwrap();
             assert_eq!(rows_json(&ctx)["archived"][0]["virtual_desktop"], false);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_agents_enforce_app_whitelist_while_hosted_agents_have_full_machine_access() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-pol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let spec = parse("$scout1(role=worker,goal=\"check\")").unwrap();
+        save(&ctx, &spec).unwrap();
+        // Default: local PC, only browser_sandbox allowed, mail not allowed.
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "browser_sandbox").unwrap(), true);
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "mail").unwrap(), false);
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "terminal").unwrap(), false);
+        // Grant default email + mail access on local PC.
+        let rows = set_policy(&ctx, "scout1", "scout1@example.com", "allow", "local", &["browser_sandbox".into()]).unwrap();
+        assert_eq!(rows["active"][0]["email"], "scout1@example.com");
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "mail").unwrap(), true);
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "terminal").unwrap(), false);
+        // Switch to hosted machine -> full app access on its own machine.
+        set_policy(&ctx, "scout1", "scout1@example.com", "allow", "hosted", &[]).unwrap();
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "terminal").unwrap(), true);
+        assert_eq!(app_allowed_for_agent(&ctx, "scout1", "anything").unwrap(), true);
         let _ = fs::remove_dir_all(&dir);
     }
 }
