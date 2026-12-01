@@ -323,6 +323,12 @@ mod tests {
         let prog = dir.join("sleeper");
         std::fs::copy("/bin/sleep", &prog).unwrap();
         let mut child = Command::new(&prog).arg("20").spawn().unwrap();
+        // Under a loaded parallel test run the entry may still name the test program for a moment: wait for the exec.
+        let proc_link = format!("/proc/{}/exe", child.id());
+        for _ in 0..200 {
+            if std::fs::read_link(&proc_link).map(|l| l == prog).unwrap_or(false) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::fs::copy("/bin/sleep", dir.join("sleeper.new")).unwrap();
         std::fs::rename(dir.join("sleeper.new"), &prog).unwrap();          // what an installer does
         let reported = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
