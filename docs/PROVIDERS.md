@@ -1,7 +1,7 @@
 # Penelope providers
 
-The table in `cli/src/providers.rs` has 35 entries: 1 for the `claude` command, 1 for a Laertes family in training and
-33 for HTTP endpoints. Every address and every variable name was read in the provider's own documentation, or in the
+The table in `core/src/providers.rs` has 35 entries: 1 for the `claude` command, 1 for a Laertes family in training and
+33 for HTTP endpoints (29 cloud endpoints with a key, 4 local servers). Every address and every variable name was read in the provider's own documentation, or in the
 service's own model list, on 2026-11-24. OpenCode Go answered three live runs on that day; the other HTTP endpoints ran
 against stand-in servers only.
 
@@ -48,43 +48,136 @@ The model screen and `penelope models` ask the provider instead of relying only 
 
 ## The table
 
-| Name | Kind | Base address | Key variable | Example model | Source, read on 2026-11-24 |
+<!-- providers:start -->
+Generated on 2026-11-30 from `core/src/providers.rs` by a script. **35 providers**: 1 through the `claude` command, 1 for the Laertes model gateway (and the families in training), 29 cloud endpoints with a key, 4 local servers. **32 catalog models**: 4 Claude models and 29 OpenCode Go models, 1 id in both lists. The table also names 30 distinct example models, so the code names 56 distinct model ids in all. Regenerate with `gen_providers.py REPO --inject docs/PROVIDERS.md`.
+
+| Provider | Name for commands | Kind | How it connects | Base address | Example model |
 |---|---|---|---|---|---|
-| `claude-cli` | claude-cli | none | none | `sonnet` | `cli/src/backend.rs` of this repository |
-| `anthropic` | anthropic | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-opus-5-5` | https://platform.claude.com/docs/en/api/messages/create and https://platform.claude.com/docs/en/api/versioning |
-| `openai` | openai | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `gpt-6.2-astra` | https://developers.openai.com/api/reference/overview and https://developers.openai.com/api/docs/quickstart |
-| `laertes` | laertes | backend address plus `/api/v1/gateway` | `LAERTES_API_KEY` or the key of `penelope cloud login` | `deepseek-v4.1-flash` | `backend/docs/gateway.md` of the web repository; the eight families of `Laertes/README.md` are not trained |
-| `opencode` | openai | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` | `mimo-v2.6-flash` | the model list and the error text of the service on 2026-11-24; needs `x-opencode-session` |
-| `perplexity` | openai | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` | `sonar-pro` | https://docs.perplexity.ai/api-reference/chat-completions |
-| `cohere` | openai | `https://api.cohere.ai/compatibility/v1` | `COHERE_API_KEY` | `command-r-plus` | https://docs.cohere.com/docs/compatibility-api |
-| `deepinfra` | openai | `https://api.deepinfra.com/v1/openai` | `DEEPINFRA_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct` | https://deepinfra.com/docs/openai_api |
-| `nebius` | openai | `https://api.studio.nebius.ai/v1` | `NEBIUS_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct` | https://docs.nebius.com/studio/inference/api |
-| `novita` | openai | `https://api.novita.ai/v3/openai` | `NOVITA_API_KEY` | `meta-llama/llama-3.3-70b-instruct` | https://novita.ai/docs/api-reference/model-apis-llm-create-chat-completion |
-| `hyperbolic` | openai | `https://api.hyperbolic.xyz/v1` | `HYPERBOLIC_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct` | https://docs.hyperbolic.xyz/docs/getting-started |
-| `lambda` | openai | `https://api.lambdalabs.com/v1` | `LAMBDA_API_KEY` | `llama3.3-70b-instruct-fp8` | https://docs.lambdalabs.com/public-cloud/on-demand/api |
-| `sambanova` | openai | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` | `Meta-Llama-3.3-70B-Instruct` | https://docs.sambanova.ai/cloud/docs/get-started/overview |
-| `nous` | openai | `https://inference-api.nousresearch.com/v1` | `NOUS_API_KEY` | `Hermes-3-Llama-3.1-70B` | https://docs.nousresearch.com/docs/api-reference |
-| `github-models` | openai | `https://models.inference.ai.azure.com` | `GITHUB_TOKEN` | `gpt-4o` | https://docs.github.com/en/github-models/use-github-models/prototyping-with-ai-models |
-| `openrouter` | openai | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `openai/gpt-5.2` | https://openrouter.ai/docs/quickstart and https://openrouter.ai/docs/api/reference/overview |
-| `alibaba-intl` | openai | `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` | `qwen4-max` | https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope and https://www.alibabacloud.com/help/en/model-studio/first-api-call-to-qwen |
-| `alibaba-cn` | openai | `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` | `qwen4-max` | https://help.aliyun.com/zh/model-studio/first-api-call-to-qwen and https://www.alibabacloud.com/help/en/model-studio/regions |
-| `deepseek` | openai | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `deepseek-flash` | https://api-docs.deepseek.com/ |
-| `mistral` | openai | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | `mistral-large-latest` | https://docs.mistral.ai/api/endpoint/chat |
-| `groq` | openai | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | https://console.groq.com/docs/openai and https://console.groq.com/docs/quickstart |
-| `together` | openai | `https://api.together.ai/v1` | `TOGETHER_API_KEY` | `MiniMaxAI/MiniMax-M3.1-Flash` | https://docs.together.ai/docs/openai-api-compatibility |
-| `fireworks` | openai | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` | `accounts/fireworks/models/glm-5p3-flash` | https://docs.fireworks.ai/getting-started/quickstart |
-| `gemini` | openai | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `gemini-4-hydrogen` | https://ai.google.dev/gemini-api/docs/openai |
-| `xai` | openai | `https://api.x.ai/v1` | `XAI_API_KEY` | `grok-4.7` | https://docs.x.ai/docs/guides/chat-completions |
-| `cerebras` | openai | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` | `qwen-3.8-27b` | https://inference-docs.cerebras.ai/resources/openai |
-| `moonshot` | openai | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` | `kimi-k3.1-pro` | https://platform.kimi.ai/docs/guide/start-using-kimi-api |
-| `moonshot-cn` | openai | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` | `kimi-k3.1-pro` | https://platform.moonshot.cn/docs/guide/start-using-kimi-api |
-| `zhipu` | openai | `https://api.z.ai/api/paas/v4` | `ZAI_API_KEY` | `glm-5.3` | https://docs.z.ai/guides/develop/openai/python |
-| `zhipu-cn` | openai | `https://open.bigmodel.cn/api/paas/v4` | `ZAI_API_KEY` | `glm-5.3` | https://docs.bigmodel.cn/cn/guide/develop/openai/introduction |
-| `huggingface` | openai | `https://router.huggingface.co/v1` | `HF_TOKEN` | `deepseek-ai/DeepSeek-V4.1-Flash` | https://huggingface.co/docs/inference-providers/index |
-| `ollama` | openai | `http://localhost:11434/v1` | none | `qwen3:8b` | https://docs.ollama.com/api/openai-compatibility |
-| `lmstudio` | openai | `http://localhost:1234/v1` | `LM_API_TOKEN`, optional | `ibm/granite-4-micro` | https://lmstudio.ai/docs/developer/openai-compat and https://lmstudio.ai/docs/developer/core/authentication |
-| `llamacpp` | openai | `http://localhost:9931/v1` | `LLAMA_API_KEY`, optional | `gpt-3.5-turbo` | https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md |
-| `vllm` | openai | `http://localhost:8000/v1` | `VLLM_API_KEY`, optional | `Qwen/Qwen2.5-1.5B-Instruct` | https://docs.vllm.ai/en/latest/getting_started/quickstart/ and https://docs.vllm.ai/en/latest/features/tool_calling/ |
+| Claude subscription | `claude-cli` | `claude-cli` | CLI login: the `claude` command, no key | none | `sonnet` |
+| Anthropic API | `anthropic` | `anthropic` | key in `ANTHROPIC_API_KEY` | `https://api.anthropic.com` | `claude-opus-5-5` |
+| OpenAI | `openai` | `openai` | key in `OPENAI_API_KEY` | `https://api.openai.com/v1` | `gpt-6.2-astra` |
+| Laertes models with your plan | `laertes` | `laertes` | the Laertes model gateway with the key of `penelope cloud login`; a family name is refused before a request | backend address plus `/api/v1/gateway` | `deepseek-v4.1-flash` |
+| Perplexity | `perplexity` | `openai` | key in `PERPLEXITY_API_KEY` | `https://api.perplexity.ai` | `sonar-pro` |
+| Cohere | `cohere` | `openai` | key in `COHERE_API_KEY` | `https://api.cohere.ai/compatibility/v1` | `command-r-plus` |
+| DeepInfra | `deepinfra` | `openai` | key in `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` | `meta-llama/Llama-3.3-70B-Instruct` |
+| Nebius AI Studio | `nebius` | `openai` | key in `NEBIUS_API_KEY` | `https://api.studio.nebius.ai/v1` | `meta-llama/Llama-3.3-70B-Instruct` |
+| Novita AI | `novita` | `openai` | key in `NOVITA_API_KEY` | `https://api.novita.ai/v3/openai` | `meta-llama/llama-3.3-70b-instruct` |
+| Hyperbolic | `hyperbolic` | `openai` | key in `HYPERBOLIC_API_KEY` | `https://api.hyperbolic.xyz/v1` | `meta-llama/Llama-3.3-70B-Instruct` |
+| Lambda Inference | `lambda` | `openai` | key in `LAMBDA_API_KEY` | `https://api.lambdalabs.com/v1` | `llama3.3-70b-instruct-fp8` |
+| SambaNova | `sambanova` | `openai` | key in `SAMBANOVA_API_KEY` | `https://api.sambanova.ai/v1` | `Meta-Llama-3.3-70B-Instruct` |
+| Nous Research | `nous` | `openai` | key in `NOUS_API_KEY` | `https://inference-api.nousresearch.com/v1` | `Hermes-3-Llama-3.1-70B` |
+| GitHub Models | `github-models` | `openai` | key in `GITHUB_TOKEN` | `https://models.inference.ai.azure.com` | `gpt-4o` |
+| OpenRouter | `openrouter` | `openai` | key in `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `openai/gpt-5.2` |
+| Alibaba Cloud Model Studio, Singapore | `alibaba-intl` | `openai` | key in `DASHSCOPE_API_KEY` | `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | `qwen4-max` |
+| Alibaba Cloud Model Studio, Beijing | `alibaba-cn` | `openai` | key in `DASHSCOPE_API_KEY` | `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen4-max` |
+| DeepSeek | `deepseek` | `openai` | key in `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | `deepseek-flash` |
+| Mistral | `mistral` | `openai` | key in `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | `mistral-large-latest` |
+| Groq | `groq` | `openai` | key in `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
+| Together AI | `together` | `openai` | key in `TOGETHER_API_KEY` | `https://api.together.ai/v1` | `MiniMaxAI/MiniMax-M3.1-Flash` |
+| Fireworks AI | `fireworks` | `openai` | key in `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | `accounts/fireworks/models/glm-5p3-flash` |
+| Google Gemini | `gemini` | `openai` | key in `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-4-hydrogen` |
+| xAI | `xai` | `openai` | key in `XAI_API_KEY` | `https://api.x.ai/v1` | `grok-4.7` |
+| Cerebras | `cerebras` | `openai` | key in `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | `qwen-3.8-27b` |
+| Moonshot (Kimi), international | `moonshot` | `openai` | key in `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1` | `kimi-k3.1-pro` |
+| Moonshot (Kimi), mainland China | `moonshot-cn` | `openai` | key in `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro` |
+| Zhipu (GLM), international as Z.ai | `zhipu` | `openai` | key in `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` | `glm-5.3` |
+| Zhipu (GLM), mainland China | `zhipu-cn` | `openai` | key in `ZAI_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3` |
+| Hugging Face inference router | `huggingface` | `openai` | key in `HF_TOKEN` | `https://router.huggingface.co/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` |
+| OpenCode Go | `opencode` | `openai` | key in `OPENCODE_API_KEY` | `https://opencode.ai/zen/go/v1` | `mimo-v2.6-flash` |
+| Ollama on this PC | `ollama` | `openai` | local server, no key | `http://localhost:11434/v1` | `qwen3:8b` |
+| LM Studio on this PC | `lmstudio` | `openai` | local server, optional key in `LM_API_TOKEN` | `http://localhost:1234/v1` | `ibm/granite-4-micro` |
+| llama.cpp server on this PC | `llamacpp` | `openai` | local server, optional key in `LLAMA_API_KEY` | `http://localhost:9931/v1` | `gpt-3.5-turbo` |
+| vLLM on this PC | `vllm` | `openai` | local server, optional key in `VLLM_API_KEY` | `http://localhost:8000/v1` | `Qwen/Qwen2.5-1.5B-Instruct` |
+
+An address with `{WorkspaceId}` needs `--workspace ID`: 2 entries, the two Alibaba regions.
+
+Built-in catalog of `claude-cli` and `anthropic` (4 models):
+
+| Model id | Name |
+|---|---|
+| `claude-fable-5-2` | Claude Fable 5.2 |
+| `claude-opus-5-5` | Claude Opus 5.5 |
+| `claude-sonnet-5-5` | Claude Sonnet 5.5 |
+| `claude-haiku-5-5` | Claude Haiku 5.5 |
+
+Built-in catalog of `opencode` (29 models):
+
+| Model id | Name |
+|---|---|
+| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 |
+| `deepseek-v4-pro` | DeepSeek V4 Pro |
+| `glm-5.3` | GLM-5.3 |
+| `glm-5.3-flash` | GLM-5.3 Flash |
+| `grok-4.7` | Grok 4.7 |
+| `muse-spark-1.3-contributor` | Muse Spark 1.3 |
+| `gpt-6-luna` | GPT-6 Luna |
+| `gpt-5.6-luna` | GPT-5.6 Luna |
+| `claude-haiku-5-5` | Claude Haiku 5.5 |
+| `kimi-k3` | Kimi K3 |
+| `kimi-k3.1-pro` | Kimi K3.1 Pro |
+| `kimi-k2.7-code` | Kimi K2.7 Code |
+| `minimax-m3.1-flash` | MiniMax M3.1 Flash |
+| `minimax-m3` | MiniMax M3 |
+| `mimo-v2.6-flash` | MiMo V2.6 Flash |
+| `mimo-v2.6-pro` | MiMo V2.6 Pro |
+| `qwen4-max` | Qwen4 Max |
+| `qwen3.8-max` | Qwen3.8 Max |
+| `qwen3.8-flash` | Qwen3.8 Flash |
+| `qwen3.7-plus` | Qwen3.7 Plus |
+| `gemini-4-argon` | Gemini 4 Argon |
+| `gemini-decision-1` | Gemini Decision 1 |
+| `gpt-6-luna-decision` | GPT-6 Luna Decision |
+| `step-5-preview` | Step 5 Preview |
+| `hy4` | Hy4 |
+| `hy4-preview` | Hy4 Preview |
+| `hy3` | Hy3 |
+| `longcat-2.5` | LongCat 2.5 |
+| `jev-1.14` | Jev 1.14 |
+
+Every other provider reports its own list. `penelope models PROVIDER` asks the provider and caches the answer; the table names one example model per entry.
+<!-- providers:end -->
+
+## Sources
+
+The page each address and variable name was read on, 2026-11-24. This list is kept by hand; the table above is not.
+
+| Name | Source |
+|---|---|
+| `claude-cli` | `cli/src/backend.rs` of this repository |
+| `anthropic` | https://platform.claude.com/docs/en/api/messages/create and https://platform.claude.com/docs/en/api/versioning |
+| `openai` | https://developers.openai.com/api/reference/overview and https://developers.openai.com/api/docs/quickstart |
+| `laertes` | `backend/docs/gateway.md` of the web repository; the eight families of `Laertes/README.md` are not trained |
+| `opencode` | the model list and the error text of the service on 2026-11-24; needs `x-opencode-session` |
+| `perplexity` | https://docs.perplexity.ai/api-reference/chat-completions |
+| `cohere` | https://docs.cohere.com/docs/compatibility-api |
+| `deepinfra` | https://deepinfra.com/docs/openai_api |
+| `nebius` | https://docs.nebius.com/studio/inference/api |
+| `novita` | https://novita.ai/docs/api-reference/model-apis-llm-create-chat-completion |
+| `hyperbolic` | https://docs.hyperbolic.xyz/docs/getting-started |
+| `lambda` | https://docs.lambdalabs.com/public-cloud/on-demand/api |
+| `sambanova` | https://docs.sambanova.ai/cloud/docs/get-started/overview |
+| `nous` | https://docs.nousresearch.com/docs/api-reference |
+| `github-models` | https://docs.github.com/en/github-models/use-github-models/prototyping-with-ai-models |
+| `openrouter` | https://openrouter.ai/docs/quickstart and https://openrouter.ai/docs/api/reference/overview |
+| `alibaba-intl` | https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope and https://www.alibabacloud.com/help/en/model-studio/first-api-call-to-qwen |
+| `alibaba-cn` | https://help.aliyun.com/zh/model-studio/first-api-call-to-qwen and https://www.alibabacloud.com/help/en/model-studio/regions |
+| `deepseek` | https://api-docs.deepseek.com/ |
+| `mistral` | https://docs.mistral.ai/api/endpoint/chat |
+| `groq` | https://console.groq.com/docs/openai and https://console.groq.com/docs/quickstart |
+| `together` | https://docs.together.ai/docs/openai-api-compatibility |
+| `fireworks` | https://docs.fireworks.ai/getting-started/quickstart |
+| `gemini` | https://ai.google.dev/gemini-api/docs/openai |
+| `xai` | https://docs.x.ai/docs/guides/chat-completions |
+| `cerebras` | https://inference-docs.cerebras.ai/resources/openai |
+| `moonshot` | https://platform.kimi.ai/docs/guide/start-using-kimi-api |
+| `moonshot-cn` | https://platform.moonshot.cn/docs/guide/start-using-kimi-api |
+| `zhipu` | https://docs.z.ai/guides/develop/openai/python |
+| `zhipu-cn` | https://docs.bigmodel.cn/cn/guide/develop/openai/introduction |
+| `huggingface` | https://huggingface.co/docs/inference-providers/index |
+| `ollama` | https://docs.ollama.com/api/openai-compatibility |
+| `lmstudio` | https://lmstudio.ai/docs/developer/openai-compat and https://lmstudio.ai/docs/developer/core/authentication |
+| `llamacpp` | https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md |
+| `vllm` | https://docs.vllm.ai/en/latest/getting_started/quickstart/ and https://docs.vllm.ai/en/latest/features/tool_calling/ |
 
 ## Notes per entry
 
@@ -118,8 +211,8 @@ The model screen and `penelope models` ask the provider instead of relying only 
   The documentation names both only as addresses to migrate away from. The flag `--base-url` can still set one of the 2 old addresses.
 - The token `LM_API_TOKEN` of LM Studio appears in an example for the path `/api/v1/chat`. Its use on the path
   `/v1/chat/completions` was not found on the 2 pages read.
-- Tool calls were found in the documentation of 10 entries: `anthropic`, `openai`, `alibaba-intl`, `mistral`, `gemini`,
-  `moonshot`, `zhipu`, `ollama`, `llamacpp` and `vllm`. For the other 12 HTTP entries no page on tool calls was read.
+- Tool calls were found in the documentation of 10 of the 33 HTTP entries: `anthropic`, `openai`, `alibaba-intl`, `mistral`, `gemini`,
+  `moonshot`, `zhipu`, `ollama`, `llamacpp` and `vllm`. For the other 23 HTTP entries no page on tool calls was read.
 - DeepSeek documents a second address `https://api.deepseek.com/anthropic` in the format of the Messages API. Alibaba
   documents a path `/apps/anthropic` in the same format on its regions page. Neither has an entry, because the version header they accept was not looked up.
 - Example models were copied from the pages on 2026-11-24. No request checked that an account can call them.

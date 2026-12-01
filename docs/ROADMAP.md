@@ -121,7 +121,7 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 
 ## Limits known today
 
-- No request has reached a real provider through the kinds `openai` and `anthropic`. No key was set on the test PC.
+- Real requests reached the `claude` command and OpenCode Go (through the kind `openai`). Every other provider was tested against a stand-in server only.
 - Tool calls are documented for 10 of the 22 HTTP entries of the provider table. For the other 12 no page on tool calls was read.
 - Text appears piece by piece with the claude command only. The kinds `openai` and `anthropic` send whole blocks.
 - The history file of an HTTP session holds the blocks of the model without the privacy filter. The provider needs them back unchanged.
@@ -153,3 +153,40 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 - A question about an unsafe command exists in the full screen interface only. Every other caller gets a refusal.
 - The interface was run in tmux with 124 columns and 40 rows. Other terminals are untested.
 - The mood asleep starts after 3 minutes without a key. No test waits that long.
+
+## Limits on 2026-11-30
+
+The list that the README carried before it was split. It supersedes the first bullet of the older list above.
+
+- Live runs on 2026-11-24 reached OpenCode Go through the `openai` kind: one `run` tool call, one one-step agent and
+  one ScreenCodec click sequence. The key lived only in the environment; `config.json` holds the variable name.
+- The `anthropic` kind and every other provider were tested against a stand-in server only.
+- Text appears piece by piece with the `claude` command only. An HTTP endpoint sends whole blocks.
+- An HTTP endpoint gets Penelope's own tools. Plugin MCP tools are reached with `mcp_servers` and `mcp_call`, one
+  process per call; a stateful server (a browser, a database session) still needs the `claude` command or its own tool.
+- The privacy filter works with fixed rules. A secret without a known prefix and without a key name passes.
+- The level `pii` knows e-mail addresses and IBANs only. Names, addresses and phone numbers pass.
+- A lesson is written by the weaker model and is not checked. `penelope memory unravel` takes a wrong one back.
+- A scout cannot run commands outside the safe list and cannot change files.
+- The interface was run in tmux with 120 and 124 columns and 40 rows. Other terminals are untested.
+- The Windows branches (`cmd /C`, `taskkill`, `clip`, PowerShell pointer) compile only as source; no Windows machine was
+  available to run them.
+- `penelope input enable` writes a helper that injects real clicks through `/dev/uinput`; use it only on a desktop whose
+  user has an ACL on that device. The setting is off until you run it.
+- `"allow"` covers every tool of every MCP server of one plugin. A rule for a single tool is missing.
+- DuckDuckGo and Bing refuse automated clients after a few queries from one address. Wikipedia is the last resort; a
+  SearXNG instance or a keyed search API is the reliable path. No Google, Yandex or Mojeek.
+- The search ranker is lexical, not semantic. A page that needs JavaScript needs ScreenCodec or `search.jina`.
+- `max_parallel` of an agent is stored and shown, but the steps run in order: a worker may change a file that the judge
+  then reads.
+- A real desktop click worked on this Wayland PC through the `/dev/uinput` helper (counter 0 → 1 → 2). Without the
+  helper, Wayland needs ydotool with a running ydotoold; X11 uses xdotool; macOS uses cliclick or Quartz; Windows uses
+  PowerShell. Windows and macOS were not run on hardware.
+- Every measured row has one run per arm. The first test with 50 tasks (p = 0.125) and the tool index (p = 0.25) do not separate the arms statistically.
+- The cascade and the cluster did not beat Sonnet alone on SWE-bench 50; the cost mode saving is measured on the 28 tuning tasks only.
+- A price is a proposal in `config.json`. A model without a price is counted and marked `no price`, never guessed.
+
+## Not built yet
+
+Bots, a Hugging Face model browser, hooks and agents of plugins, a long-lived MCP client for stateful servers,
+a tool that starts training runs, the eight model families. The graphical window is in development, see [`DESKTOP.md`](DESKTOP.md).
