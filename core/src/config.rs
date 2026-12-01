@@ -36,6 +36,7 @@ pub fn default_config() -> Value {
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
+        "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},

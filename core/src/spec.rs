@@ -111,7 +111,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Close a question or replace a decision on the whiteboard. The entry leaves the index and stays in the log. Write the new decision with board_write.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"# },
     Tool { name: "skill_new",
-        description: "Write a reusable skill for this project: a name, a one-line description and a Markdown body of instructions. Use it after a procedure worked and will be needed again. The skill then appears in the system prompt and in /skills.",
+        description: "Write a reusable skill for this project: a name, a one-line description and a Markdown body of instructions. It is refused unless the person set skills.allow_skill_new: Penelope writes a skill by itself only when it pays off (a new language, an accepted long iteration, the same procedure three times).",
         schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lower case letters, digits, - and _."},"description":{"type":"string"},"body":{"type":"string","description":"Markdown with the steps, the checks and the pitfalls."}},"required":["name","description","body"]}"# },
     Tool { name: "skill",
         description: "Read the instructions of one installed skill by its name. The system prompt lists the skills.",
