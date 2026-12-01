@@ -1447,7 +1447,7 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
                 for id in tools::consolidate(ctx, &[text.to_string()]) {
                     loom::say(&format!("kept for every project: {}", id));
                 }
-                if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace) {
+                if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace, chat.taint()) {
                     loom::say(&format!("skill: {}", line));
                 }
             }

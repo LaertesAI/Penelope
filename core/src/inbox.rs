@@ -1001,7 +1001,7 @@ mod tests {
         let trace: Vec<crate::tools::Call> = (1..=6).map(|i| ("run".to_string(), format!("cargo test --test {}", i), true, "output".to_string())).collect();
         crate::skillworth::seed_seen(&ctx);
         let rs: Vec<crate::tools::Call> = trace.iter().take(3).map(|(t, d, o, r)| (t.clone(), format!("{} src/lib.rs", d), *o, r.clone())).collect();
-        assert!(crate::skillworth::observe(&ctx, "inbox-session", "Run the six test files and report failures", &rs).is_some());
+        assert!(crate::skillworth::observe(&ctx, "inbox-session", "Run the six test files and report failures", &rs, None).is_some());
         let name = crate::skills::list(&ctx)[0].0.clone();
         let events = list(&ctx, false, None, 10);
         assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["skill_learned", "memory_updated", "memory_updated"]);

@@ -56,6 +56,7 @@ fn stem5(w: &str) -> String {
 pub struct Hit {
     pub name: String,
     pub score: f64,
+    /// False for an `unproven` skill or one with a `taint:` key: it may be offered, never loaded without asking.
     pub proven: bool,
 }
 
@@ -87,7 +88,7 @@ pub fn score_skills(ctx: &Ctx, request: &str, graph: &[(String, f64)], floor: f6
         let from_graph = graph.iter().filter(|(hay, _)| hay.to_lowercase().contains(&name)).map(|(_, s)| *s).fold(0.0, f64::max);
         let score = own.max(from_graph);
         if score >= floor {
-            hits.push(Hit { score: (score * 100.0).round() / 100.0, proven: crate::skillcare::usage(ctx, &name).proof != "unproven", name });
+            hits.push(Hit { score: (score * 100.0).round() / 100.0, proven: crate::skillcare::usage(ctx, &name).proof != "unproven" && crate::skills::front(&text, "taint").map(|t| t.is_empty()).unwrap_or(true), name });
         }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.name.cmp(&b.name)));
@@ -107,7 +108,8 @@ pub enum Decision {
     Ask(Hit),
 }
 
-/// What to do with the best hit. An unproven skill is never loaded without asking.
+/// What to do with the best hit. An unproven skill, and a skill whose front matter names a tainted source (`taint:`), is
+/// never loaded without asking.
 pub fn decide(ctx: &Ctx, hits: &[Hit]) -> Decision {
     let (high, low) = thresholds(ctx);
     match hits.first() {
@@ -284,6 +286,17 @@ mod tests {
         crate::skillcare::set_proof(&ctx, "ui-creation-laertes", "unproven", "test").unwrap();
         let hits = score_skills(&ctx, "make the thing pretty again", &graph, 0.2);
         assert!(!hits[0].proven && matches!(decide(&ctx, &hits), Decision::Ask(_)), "an unproven skill is never loaded without asking");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skill_that_names_a_tainted_source_is_asked_never_loaded_alone() {
+        let (ctx, dir) = ctx("taintskill");
+        crate::skills::write_meta(&ctx, "web-notes-laertes", "Notes taken from a fetched page for laertes.", "A body that is long enough for the writer.",
+            &[("project", "laertes".into()), ("taint", "fetch https://e.example".into())]).unwrap();
+        let hits = score_skills(&ctx, "web notes laertes", &[], 0.2);
+        assert!(hits[0].score >= 0.6 && !hits[0].proven);
+        assert!(matches!(decide(&ctx, &hits), Decision::Ask(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -165,7 +165,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
         "skill_new" if !ctx.cfg["skills"]["allow_skill_new"].as_bool().unwrap_or(false) => Err(
-            "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Set skills.allow_skill_new to true to let a model write one by hand.".to_string()),
+            "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Do not retry. Keep the procedure in your answer or in a memory_note; the person can set skills.allow_skill_new to true to let a model write a skill by hand.".to_string()),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
         "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
         "pr_create" => Ok(tools::pr_create(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"))),

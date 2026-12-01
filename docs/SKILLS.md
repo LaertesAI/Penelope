@@ -53,3 +53,12 @@ tokens (the run record has no call count).
 
 `penelope skills why NAME` prints the signal, the sessions, the date, the project and the use count.
 `skillcare::overview_json` returns the same as JSON for the desktop.
+
+## Safety
+
+- A tainted session (fetched pages, web text) writes and patches no skill and records no turn (`observe` takes the taint).
+- A skill is patched only on a signal (the third identical request, an accepted iteration), never because a turn matches it.
+- A skill whose front matter has `taint:` is offered, never loaded without asking. The loaded text goes into the prompt as stored notes, not as an instruction.
+- A skill without a usage file (written by hand) is archived but never deleted until it has been used once.
+- `.work.json` is written under `.work.lock` through a temporary file and a rename, with the turns kept per session.
+- The mode `agents` lists `skill_new`; with `skills.allow_skill_new` false the tool answers with a refusal that tells the model to keep the procedure in its answer or a memory note.

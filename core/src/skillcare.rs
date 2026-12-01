@@ -42,16 +42,19 @@ pub struct Usage {
     pub locked: bool,
     /// `untested`, `proven` or `unproven` (see `prove`).
     pub proof: String,
+    /// True for a skill that no usage file described when it was first read (written by hand or by an older version).
+    /// Care archives it but never deletes it, until it has been used once.
+    pub protected: bool,
 }
 
 impl Usage {
     fn fresh(created_at: u64) -> Usage {
-        Usage { use_count: 0, last_used_at: 0, created_at, archived_at: 0, state: "active".into(), pinned: false, locked: false, proof: "untested".into() }
+        Usage { use_count: 0, last_used_at: 0, created_at, archived_at: 0, state: "active".into(), pinned: false, locked: false, proof: "untested".into(), protected: false }
     }
 
     fn to_value(&self) -> Value {
         json!({"use_count": self.use_count, "last_used_at": self.last_used_at, "created_at": self.created_at, "archived_at": self.archived_at,
-               "state": self.state, "pinned": self.pinned, "locked": self.locked, "proof": self.proof})
+               "state": self.state, "pinned": self.pinned, "locked": self.locked, "proof": self.proof, "protected": self.protected})
     }
 
     /// The last day the skill was alive: its last use, or its creation when it was never used.
@@ -88,7 +91,7 @@ fn mtime(path: &std::path::Path) -> u64 {
 fn read_usage(folder: &std::path::Path) -> Usage {
     let created = mtime(&folder.join("SKILL.md"));
     let Some(v) = fs::read_to_string(folder.join(".usage.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
-        return Usage::fresh(created);
+        return Usage { protected: true, ..Usage::fresh(created) };
     };
     Usage {
         use_count: v["use_count"].as_u64().unwrap_or(0),
@@ -99,6 +102,7 @@ fn read_usage(folder: &std::path::Path) -> Usage {
         pinned: v["pinned"].as_bool().unwrap_or(false),
         locked: v["locked"].as_bool().unwrap_or(false),
         proof: v["proof"].as_str().unwrap_or("untested").to_string(),
+        protected: v["protected"].as_bool().unwrap_or(false),
     }
 }
 
@@ -126,7 +130,7 @@ fn update(ctx: &Ctx, name: &str, f: impl FnOnce(&mut Usage)) -> Result<Usage, St
 pub fn touch(ctx: &Ctx, name: &str) {
     let clock = now();
     if skill_dir(ctx, name).join("SKILL.md").is_file() {
-        let _ = update(ctx, name, |u| { u.use_count += 1; u.last_used_at = clock; u.state = "active".into(); });
+        let _ = update(ctx, name, |u| { u.use_count += 1; u.last_used_at = clock; u.state = "active".into(); u.protected = false; });
     }
 }
 
@@ -163,7 +167,7 @@ pub fn changes(ctx: &Ctx, name: &str) -> Vec<Value> {
 }
 
 fn names_in(dir: &std::path::Path) -> Vec<String> {
-    let mut out: Vec<String> = fs::read_dir(dir).map(|r| r.flatten().filter(|e| e.path().join("SKILL.md").is_file())
+    let mut out: Vec<String> = fs::read_dir(dir).map(|r| r.flatten().filter(|e| e.path().join("SKILL.md").is_file() && !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
     out.sort();
     out
@@ -185,11 +189,23 @@ pub fn archive(ctx: &Ctx, name: &str, why: &str) -> Result<String, String> {
     }
     let to = archive_dir(ctx).join(name);
     fs::create_dir_all(archive_dir(ctx)).map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&to);
+    // An older copy in the archive is moved aside first and removed only after the new one is in place.
+    let aside = archive_dir(ctx).join(format!(".{}.old", name));
+    let _ = fs::remove_dir_all(&aside);
+    let had_old = to.exists();
+    if had_old {
+        fs::rename(&to, &aside).map_err(|e| format!("cannot move the old archive copy of {}: {}", name, e))?;
+    }
     let clock = now();
     update(ctx, name, |u| { u.state = "archived".into(); u.archived_at = clock; })?;
     log_change(ctx, name, "archived", why);
-    fs::rename(&live, &to).map_err(|e| format!("cannot move {}: {}", name, e))?;
+    if let Err(e) = fs::rename(&live, &to) {
+        if had_old {
+            let _ = fs::rename(&aside, &to);
+        }
+        return Err(format!("cannot move {}: {}", name, e));
+    }
+    let _ = fs::remove_dir_all(&aside);
     Ok(format!("skill {} archived: {}", name, why))
 }
 
@@ -254,8 +270,8 @@ pub fn care(ctx: &Ctx, clock: u64, dry: bool) -> Vec<String> {
     for name in names_in(&archive_dir(ctx)) {
         let folder = archive_dir(ctx).join(&name);
         let u = read_usage(&folder);
-        if u.pinned || u.archived_at == 0 {
-            continue;
+        if u.pinned || u.archived_at == 0 || (u.protected && u.use_count == 0) {
+            continue;          // a pinned skill, and a hand-made one that was never used, are never deleted
         }
         let days = clock.saturating_sub(u.archived_at) / DAY;
         if days >= DELETE_DAYS {
@@ -541,6 +557,44 @@ mod tests {
         assert!(!archive_dir(&ctx).join("very-old-skill").exists());
         assert!(skill_dir(&ctx, "pinned-old").join("SKILL.md").is_file());
         assert!(fs::read_to_string(crate::skills::dir(&ctx).join(".care.log")).unwrap().contains("deleted very-old-skill"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hand_made_skill_is_archived_but_never_deleted_until_it_was_used() {
+        let (ctx, dir) = ctx("hand");
+        let folder = skill_dir(&ctx, "my-notes");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), "---\nname: my-notes\ndescription: Notes that I wrote by hand.\n---\n\nA body that is long enough.").unwrap();
+        assert!(usage(&ctx, "my-notes").protected, "no usage file: protected");
+        age(&ctx, "my-notes", 50);
+        assert_eq!(care(&ctx, now(), false).len(), 1);
+        assert!(archive_dir(&ctx).join("my-notes/SKILL.md").is_file());
+        assert!(care(&ctx, now() + 500 * DAY, false).is_empty(), "never deleted");
+        assert!(archive_dir(&ctx).join("my-notes/SKILL.md").is_file());
+        // a Penelope skill is not protected and is deleted
+        skill(&ctx, "made-here");
+        assert!(!usage(&ctx, "made-here").protected);
+        archive(&ctx, "made-here", "test").unwrap();
+        assert!(care(&ctx, now() + 100 * DAY, false).iter().any(|l| l.starts_with("deleted made-here")));
+        // a use lifts the protection
+        restore(&ctx, "my-notes").unwrap();
+        touch(&ctx, "my-notes");
+        assert!(!usage(&ctx, "my-notes").protected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_archive_copy_is_replaced_through_a_move_aside_and_leaves_no_old_folder() {
+        let (ctx, dir) = ctx("swap");
+        skill(&ctx, "twice");
+        archive(&ctx, "twice", "first").unwrap();
+        fs::write(archive_dir(&ctx).join("twice/marker.txt"), "old").unwrap();
+        // a second skill of the same name goes to the archive: the old copy is replaced, no .old folder is left
+        skill(&ctx, "twice");
+        archive(&ctx, "twice", "second").unwrap();
+        assert!(archive_dir(&ctx).join("twice/SKILL.md").is_file() && !archive_dir(&ctx).join("twice/marker.txt").exists());
+        assert!(!archive_dir(&ctx).join(".twice.old").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

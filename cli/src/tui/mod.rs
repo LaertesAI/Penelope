@@ -1734,6 +1734,7 @@ impl App {
             let ok = result.is_ok();
             let trace = chat.trace.clone();
             let session_id = chat.session.clone().unwrap_or_default();
+            let taint = chat.taint().map(str::to_string);
             let _ = tx.send(Msg::Done(Box::new(chat), result));
             // The lessons are a side effect: a panic there ends them, nothing else.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1746,7 +1747,7 @@ impl App {
                     let _ = tx.send(Msg::Lessons(lessons));
                 }
                 if ok {
-                    if let Some(line) = penelope_core::skillworth::observe(&ctx, &session_id, &text, &trace) {
+                    if let Some(line) = penelope_core::skillworth::observe(&ctx, &session_id, &text, &trace, taint.as_deref()) {
                         let _ = tx.send(Msg::Skill(line));
                     }
                 }
