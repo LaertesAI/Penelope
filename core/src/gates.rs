@@ -973,6 +973,14 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         },
         "cursor" => (args["click"].as_bool() == Some(true)).then(|| Risk { class: "desktop", what: "a click on the screen".to_string() }),
         "computer" => Some(Risk { class: "desktop", what: format!("computer task \"{}\"", arg(args, "task").chars().take(80).collect::<String>()) }),
+        // A card or a steer text lands in the context of another part as a message. A tainted session must not send it unasked.
+        "board_send" => Some(Risk { class: "delegate", what: format!("send a task card to {} with text from this session: {}",
+                                                                   { let t = arg(args, "to"); if t.is_empty() { "any part".to_string() } else { t } },
+                                                                   arg(args, "text").chars().take(80).collect::<String>()) }),
+        // A claim, an end or a veto changes the shared board that other parts act on.
+        "board_claim" => Some(Risk { class: "delegate", what: format!("{} card {} on the shared board", { let s = arg(args, "state"); if s.is_empty() { "claim".to_string() } else { format!("set {} on", s) } }, arg(args, "id")) }),
+        "cluster_steer" => Some(Risk { class: "delegate", what: format!("steer part {} of cluster {} with text from this session", arg(args, "part"), arg(args, "id")) }),
+        "cluster_resume" => Some(Risk { class: "delegate", what: format!("resume part {} of cluster {} with text from this session", arg(args, "part"), arg(args, "id")) }),
         "cluster_start" | "cluster_spawn" | "cluster_respawn" | "cluster_ask" => Some(Risk { class: "delegate", what: format!("{} with text from this session", name) }),
         "workflow_run" => Some(Risk { class: "delegate", what: format!("start the workflow {} in the background with text from this session", arg(args, "name")) }),
         "hand_off" => Some(Risk { class: "delegate", what: format!("hand a task to mode {} with text from this session: {}", arg(args, "to_mode"),
@@ -1028,7 +1036,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         }
         "grep" | "git_diff" => if level0_files(ctx).is_empty() { 1 } else { 0 },
         "run" => if (crate::tools::is_safe(&arg(args, "command")) || in_sandbox(ctx)) && level0_files(ctx).is_empty() { 1 } else { 0 },
-        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status"
+        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
         "clipboard" => if args["action"].as_str() == Some("read") { 0 } else { 1 },
         // Entries of the whiteboard that came from outside text keep level 0 for whoever opens them.

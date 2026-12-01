@@ -85,7 +85,15 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
             }
         }
     }
-    result
+    // A part of a cluster reads its mailbox and its steer note here, at the boundary between two calls. The tool log
+    // above keeps the result as the tool wrote it.
+    match result {
+        Ok(text) => {
+            let notes = crate::orch::current_notes(ctx);
+            Ok(if notes.is_empty() { text } else { format!("{}\n\n{}", text, notes) })
+        }
+        err => err,
+    }
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
@@ -165,6 +173,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
         "board_pin" => crate::board::tool_pin(ctx, a),
+        "board_send" => crate::board::tool_send(ctx, a),
+        "board_claim" => crate::board::tool_claim(ctx, a),
         "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
         "skill_new" if !ctx.cfg["skills"]["allow_skill_new"].as_bool().unwrap_or(false) => Err(
@@ -214,6 +224,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_status" => Ok(crate::clusters::status_text(ctx, a["id"].as_str())),
         "cluster_kill" => Ok(crate::clusters::kill(ctx, &s("id"))),
         "cluster_dump" => Ok(crate::clusters::dump(ctx, &s("id"))),
+        "cluster_steer" => crate::clusters::steer(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_resume" => crate::clusters::resume(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_tail" => crate::clusters::part_tail(ctx, &s("id"), &s("part"), a["lines"].as_u64().unwrap_or(20) as usize),
         "cluster_respawn" => Ok(crate::clusters::respawn(ctx, &s("id"), &s("extra"))),
         // The permissions of a profile narrow an unattended run; a model may neither set, widen nor remove them here.
         "cluster_profile" if a["fields"].get("permissions").is_some() =>

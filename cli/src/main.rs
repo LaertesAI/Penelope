@@ -461,6 +461,80 @@ fn main() {
                     print!("{}", clusters::dump(&ctx, &id));
                 }
                 "profiles" => print!("{}", clusters::profiles_text(&ctx)),
+                "steer" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    let text = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+                    if id.is_empty() || part.is_empty() || text.trim().is_empty() { loom::warn("usage: penelope cluster steer ID PART TEXT"); std::process::exit(2); }
+                    match clusters::steer(&ctx, &id, &part, &text) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "resume" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    if id.is_empty() || part.is_empty() { loom::warn("usage: penelope cluster resume ID PART [TEXT]"); std::process::exit(2); }
+                    match clusters::resume(&ctx, &id, &part, &args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ")) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "tail" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    if id.is_empty() || part.is_empty() { loom::warn("usage: penelope cluster tail ID PART [LINES]"); std::process::exit(2); }
+                    let lines = args.get(4).and_then(|n| n.parse().ok()).unwrap_or(20);
+                    match clusters::part_tail(&ctx, &id, &part, lines) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "handoffs" => print!("{}", penelope_core::modes::cards_text(&ctx)),
+                "handoff" => {
+                    let fork = args.iter().any(|a| a == "--fork");
+                    let nowait = args.iter().any(|a| a == "--no-wait");
+                    let words: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with("--")).collect();
+                    let (to, task) = (words.first().map(|s| s.to_string()).unwrap_or_default(), words.iter().skip(1).map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+                    if to.is_empty() || task.trim().is_empty() { loom::warn("usage: penelope cluster handoff MODE TASK [--fork] [--no-wait]"); std::process::exit(2); }
+                    match penelope_core::modes::hand_off(&ctx, &serde_json::json!({"to_mode": to, "task": task, "fork": fork, "wait": !nowait})) {
+                        Ok(text) => {
+                            println!("{}", text);
+                            // A process that ends takes its background thread with it: wait for the card.
+                            if nowait {
+                                if let Some(id) = text.split_whitespace().find(|w| w.starts_with("hc-")) {
+                                    if let Some(card) = penelope_core::modes::wait_card(&ctx, id.trim_end_matches(['.', ',']), 600) {
+                                        println!("{} {}: {}", card["id"].as_str().unwrap_or(""), card["state"].as_str().unwrap_or(""), card["summary"].as_str().unwrap_or(""));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "events" => {
+                    let id = args.get(2).cloned().unwrap_or_default();
+                    if id.is_empty() { loom::warn("usage: penelope cluster events ID"); std::process::exit(2); }
+                    match clusters::events_text(&ctx, &id) {
+                        Ok(text) => print!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "cards" => print!("{}", penelope_core::board::cards_text(&ctx)),
+                "send" => {
+                    let (id, part) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+                    let text = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+                    if id.is_empty() || part.is_empty() || text.trim().is_empty() { loom::warn("usage: penelope cluster send ID PART TEXT"); std::process::exit(2); }
+                    match clusters::send_card(&ctx, &id, &part, &text, &[]) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "veto" => {
+                    let card = args.get(2).cloned().unwrap_or_default();
+                    if card.is_empty() { loom::warn("usage: penelope cluster veto CARD"); std::process::exit(2); }
+                    match clusters::veto_card(&ctx, &card) {
+                        Ok(text) => println!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
                 "kill" => {
                     let id = args.get(2).cloned().unwrap_or_default();
                     if id.is_empty() { loom::warn("usage: penelope cluster kill ID"); std::process::exit(2); }
@@ -541,7 +615,7 @@ fn main() {
                     // A bare word after cluster is the goal, not a verb.
                     let goal = args[1..].join(" ");
                     if other.starts_with('-') || goal.trim().is_empty() {
-                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
+                        loom::warn("usage: penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] | list | status [ID] | dump ID | respawn ID [EXTRA] | cards | send ID PART TEXT | veto CARD | steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | events ID | handoff MODE TASK [--fork] [--no-wait] | handoffs | advise [NAME] [--apply] | profile NAME [JSON] | profiles | kill ID");
                         std::process::exit(2);
                     }
                     match clusters::orchestrate(&ctx, &goal, None, true) {

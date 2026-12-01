@@ -80,6 +80,7 @@ pub mod modes;
 pub mod mods;
 pub mod net;
 pub mod notes;
+pub mod orch;
 pub mod platform;
 pub mod panel;
 pub mod permissions;

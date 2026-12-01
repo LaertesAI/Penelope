@@ -7,6 +7,18 @@ Obsidian brain, cost in euro, ScreenCodec and Penelope's own cursor, plugin inst
 the commands and views that make these reachable.  
 **Tests:** 349 passed, 0 failed. No test needs a key. The live runs against OpenCode Go are written down below and used no test fixture.
 
+## Orchestration between parts (branch `feat/orchestration`, 2026-11-30)
+
+Source: the gap analysis `Harness-Vergleich 30.11.md`, gaps 1, 2, 5, 6, 7 and 9, plus two features no harness in it has.
+Done: task cards and mailboxes (`board_send`, `board_claim`), steer and resume of a part with a live tail, five hook events,
+schemas for part results with one correction round, `hand_off` with `wait: false` and `fork: true`, the Gegenprobe adversary
+part, and a wave width that follows the remaining budget. Details and limits are in `CLUSTERS.md`, section "Orchestration
+between running parts". New file `core/src/orch.rs` holds the boundary notes (mailbox and steer text added to the result of a
+part's tool call in `mcp::call_raw`), the stored part history, the JSON schema check helpers and the tail format.
+Not done: a Claude CLI part keeps no history of its own, so its resume starts from text; a steer or mail reaches a part only
+at a tool call, never inside a long model answer; the TUI shows these as text in the pager and notes, not as a panel with one
+column per part.
+
 ## DeepSeek phase 1 (branch `feat/phase1-worktree-evidence`)
 
 ### 1.1 One git worktree per cluster
