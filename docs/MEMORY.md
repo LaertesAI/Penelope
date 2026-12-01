@@ -56,6 +56,15 @@ The map is one SQLite file per memory folder (`memory/index.db`, `global-memory/
 - Tools: built-in `memory_lookup {query, budget, open}`, `penelope memory lookup [--budget N] QUERY`, `penelope memory open HANDLE...`, Kerkis `memory_find {compact: true, budget}`. The old commands and their output did not change.
 - Prompt: `context::memory_digest` is one line of area counts plus up to 450 characters of deduplicated lessons, first in the dynamic part so the same store gives the same bytes. `tools::recall_prompt` replaces the 1,600 character walk: shared notes (300 characters, each once) plus the hits for the request within 200 tokens. A folder that cannot hold a database falls back to the old walk.
 
+### Safety of the map file
+
+- The prompt block takes notes only. A cluster log entry has an origin level that the taint gate must see; it reaches a model only through `memory_lookup` or the Kerkis `memory_find`, whose result carries the level of the call.
+- `memory/index.db`, `-wal` and `-shm` (and the shared `global-memory` one) are protected paths: write, edit and shell tools refuse them.
+- A file that is not a database or is corrupt is deleted and built again once, from the notes and logs. `penelope memory reindex` reports a file it cannot remove instead of printing "map rebuilt".
+- A forgotten note leaves no text behind: `secure_delete` zeroes freed pages, and after a line left the map the FTS5 segments are merged and the write-ahead log is truncated. A test reads the database files for the forgotten words.
+- A log is read again from its start when it is shorter than before or when a hash of its first 64 bytes changed. A same-length edit further in the file is not seen until `reindex`.
+- The first opener creates the tables under one write lock; a query is cut to 512 characters and 12 distinct words.
+
 ### Sources
 
 Read in the source, as quoted:

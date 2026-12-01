@@ -55,17 +55,39 @@ fn stamp_of(path: &Path) -> String {
     }
 }
 
-fn open_db(dir: &Path) -> Option<Connection> {
-    fs::create_dir_all(dir).ok()?;
-    let conn = Connection::open(dir.join(FILE)).ok()?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000)).ok()?;
+fn is_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt) | Some(rusqlite::ErrorCode::NotADatabase))
+}
+
+/// Removes the database and its journal files. A file that is already gone is no error; a file that cannot be removed
+/// (open in another process on Windows, no rights) is.
+fn wipe(dir: &Path) -> Result<(), String> {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = dir.join(format!("{}{}", FILE, suffix));
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("cannot remove {}: {}", path.display(), e));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn try_open(dir: &Path) -> rusqlite::Result<Connection> {
+    fs::create_dir_all(dir).map_err(|_| rusqlite::Error::InvalidPath(dir.to_path_buf()))?;
+    let mut conn = Connection::open(dir.join(FILE))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    // a deleted line must not stay in a free page: the text of a forgotten note is level 3
+    let _ = conn.pragma_update(None, "secure_delete", "ON");
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
+    // the version check and the table creation run under one write lock, so two first openers do not race
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version != VERSION {
-        conn.execute_batch("DROP TABLE IF EXISTS vocab; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS src;").ok()?;
+        tx.execute_batch("DROP TABLE IF EXISTS vocab; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS src;")?;
     }
-    conn.execute_batch(
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS src(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, pos INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS node(id INTEGER PRIMARY KEY, src TEXT NOT NULL, wp TEXT NOT NULL, n INTEGER NOT NULL,
                                          kind TEXT NOT NULL, level INTEGER NOT NULL, tok INTEGER NOT NULL, ts INTEGER NOT NULL);
@@ -73,11 +95,12 @@ fn open_db(dir: &Path) -> Option<Connection> {
          CREATE INDEX IF NOT EXISTS node_wp ON node(wp, n);
          CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(wp, text, tokenize='unicode61 remove_diacritics 2', prefix='4 5');
          CREATE VIRTUAL TABLE IF NOT EXISTS vocab USING fts5vocab(fts, 'row');",
-    ).ok()?;
+    )?;
     if version != VERSION {
-        let _ = conn.pragma_update(None, "user_version", VERSION);
+        tx.pragma_update(None, "user_version", VERSION)?;
     }
-    Some(conn)
+    tx.commit()?;
+    Ok(conn)
 }
 
 fn purge(tx: &rusqlite::Transaction, src: &str) -> rusqlite::Result<()> {
@@ -115,16 +138,18 @@ fn sync_notes(conn: &mut Connection, dir: &Path) -> rusqlite::Result<()> {
             }
         }
     }
-    let known: HashMap<String, String> = {
-        let mut st = conn.prepare("SELECT path, stamp FROM src WHERE path LIKE 'notes/%'")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let known_full: HashMap<String, (String, i64)> = {
+        let mut st = conn.prepare("SELECT path, stamp, n FROM src WHERE path LIKE 'notes/%'")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)?))))?;
         rows.flatten().map(|(p, s)| (p.trim_start_matches("notes/").to_string(), s)).collect()
     };
+    let known: HashMap<String, String> = known_full.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect();
     let changed: Vec<&String> = disk.iter().filter(|(k, v)| known.get(*k) != Some(*v)).map(|(k, _)| k).collect();
     let gone: Vec<&String> = known.keys().filter(|k| !disk.contains_key(*k)).collect();
     if changed.is_empty() && gone.is_empty() {
         return Ok(());
     }
+    let mut removed = !gone.is_empty();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for name in gone {
         purge(&tx, &format!("notes/{}", name))?;
@@ -144,9 +169,23 @@ fn sync_notes(conn: &mut Connection, dir: &Path) -> rusqlite::Result<()> {
             n += 1;
             insert(&tx, &src, &wp, n, "note", 3, ts, line.trim())?;
         }
+        if known_full.get(name).map(|(_, old)| n < *old).unwrap_or(false) {
+            removed = true; // a line left the file: a forgotten note
+        }
         tx.execute("INSERT OR REPLACE INTO src(path, stamp, pos, n) VALUES (?1, ?2, 0, ?3)", params![src, disk[name], n])?;
     }
-    tx.commit()
+    tx.commit()?;
+    if removed {
+        scrub(conn);
+    }
+    Ok(())
+}
+
+/// After text left the map (a forgotten note, a deleted file, a rewritten log): merge the FTS5 segments so the old
+/// words are gone from them, and empty the write-ahead log. With `secure_delete` the freed pages are zeroed.
+fn scrub(conn: &Connection) {
+    let _ = conn.execute("INSERT INTO fts(fts) VALUES ('optimize')", []);
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
 /// The title and the one-line text of a cluster log entry. An entry written by the Kerkis server has ENT, ATT and VAL
@@ -163,38 +202,44 @@ fn entry_text(raw: &str) -> (String, String) {
 }
 
 fn sync_logs(conn: &mut Connection, clusters: &Path) -> rusqlite::Result<()> {
-    let mut disk: Vec<(String, u64)> = Vec::new();
+    let mut disk: Vec<(String, u64, String)> = Vec::new();
     if let Ok(read) = fs::read_dir(clusters) {
         for e in read.flatten() {
-            if let Ok(m) = fs::metadata(e.path().join("memory.log")) {
-                disk.push((e.file_name().to_string_lossy().to_string(), m.len()));
+            let path = e.path().join("memory.log");
+            if let Ok(m) = fs::metadata(&path) {
+                disk.push((e.file_name().to_string_lossy().to_string(), m.len(), head_hash(&path)));
             }
         }
     }
     disk.sort();
-    let known: HashMap<String, (i64, i64)> = {
-        let mut st = conn.prepare("SELECT path, pos, n FROM src WHERE path LIKE 'clusters/%'")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
+    let known: HashMap<String, (i64, String)> = {
+        let mut st = conn.prepare("SELECT path, pos, stamp FROM src WHERE path LIKE 'clusters/%'")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?))))?;
         rows.flatten().map(|(p, v)| (p.trim_start_matches("clusters/").to_string(), v)).collect()
     };
-    let todo: Vec<&(String, u64)> = disk.iter().filter(|(c, len)| known.get(c).map(|(pos, _)| *pos as u64 != *len).unwrap_or(true)).collect();
-    let on_disk: HashSet<&String> = disk.iter().map(|(c, _)| c).collect();
+    // a log is read again when it grew or when its first bytes are not the ones indexed (a rewritten log)
+    let todo: Vec<&(String, u64, String)> = disk.iter().filter(|(c, len, h)| known.get(c).map(|(pos, hash)| *pos as u64 != *len || hash != h).unwrap_or(true)).collect();
+    let on_disk: HashSet<&String> = disk.iter().map(|(c, _, _)| c).collect();
     let gone: Vec<&String> = known.keys().filter(|c| !on_disk.contains(c)).collect();
     if todo.is_empty() && gone.is_empty() {
         return Ok(());
     }
+    let mut removed = !gone.is_empty();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for c in gone {
         purge(&tx, &format!("clusters/{}", c))?;
         tx.execute("DELETE FROM src WHERE path = ?1", params![format!("clusters/{}", c)])?;
     }
-    for (c, _) in todo {
+    for (c, _, _) in todo {
         let src = format!("clusters/{}", c);
         // read the position again under the write lock: another process may have indexed these lines already
-        let (mut pos, mut n): (i64, i64) = tx.query_row("SELECT pos, n FROM src WHERE path = ?1", params![src], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, 0));
+        let (mut pos, mut n, old_hash): (i64, i64, String) = tx.query_row("SELECT pos, n, stamp FROM src WHERE path = ?1", params![src],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((0, 0, String::new()));
         let bytes = fs::read(clusters.join(c).join("memory.log")).unwrap_or_default();
-        if (bytes.len() as i64) < pos {
+        let hash = head_hash_of(&bytes);
+        if (bytes.len() as i64) < pos || (pos > 0 && hash != old_hash) {
             purge(&tx, &src)?;
+            removed = true;
             pos = 0;
             n = 0;
         }
@@ -214,20 +259,52 @@ fn sync_logs(conn: &mut Connection, clusters: &Path) -> rusqlite::Result<()> {
             tx.execute("INSERT INTO fts(rowid, wp, text) VALUES (?1, ?2, ?3)", params![id, format!("{} {}", c, title), text])?;
         }
         pos += end as i64;
-        tx.execute("INSERT OR REPLACE INTO src(path, stamp, pos, n) VALUES (?1, '', ?2, ?3)", params![src, pos, n])?;
+        tx.execute("INSERT OR REPLACE INTO src(path, stamp, pos, n) VALUES (?1, ?2, ?3, ?4)", params![src, hash, pos, n])?;
     }
-    tx.commit()
+    tx.commit()?;
+    if removed {
+        scrub(conn);
+    }
+    Ok(())
+}
+
+/// A hash of the first 64 bytes of a file (FNV-1a), as text. An append leaves it as it was; a rewrite changes it.
+fn head_hash_of(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes.iter().take(64) {
+        h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn head_hash(path: &Path) -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 64];
+    let n = fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    head_hash_of(&buf[..n])
+}
+
+fn try_synced(dir: &Path, clusters: Option<&Path>) -> rusqlite::Result<Connection> {
+    let mut conn = try_open(dir)?;
+    sync_notes(&mut conn, dir)?;
+    if let Some(c) = clusters {
+        sync_logs(&mut conn, c)?;
+    }
+    Ok(conn)
 }
 
 /// The map of one memory folder, up to date. `clusters` is the folder of the cluster logs (the project memory only).
-/// `None` when the folder cannot hold a database (read-only): callers fall back to the old search.
+/// A file that is not a database or is corrupt is deleted and built again once from the notes and logs. `None` when the
+/// folder cannot hold a database (read-only): callers fall back to the old search.
 pub fn open_synced(dir: &Path, clusters: Option<&Path>) -> Option<Connection> {
-    let mut conn = open_db(dir)?;
-    sync_notes(&mut conn, dir).ok()?;
-    if let Some(c) = clusters {
-        sync_logs(&mut conn, c).ok()?;
+    match try_synced(dir, clusters) {
+        Ok(conn) => Some(conn),
+        Err(e) if is_corrupt(&e) => {
+            wipe(dir).ok()?;
+            try_synced(dir, clusters).ok()
+        }
+        Err(_) => None,
     }
-    Some(conn)
 }
 
 /// Brings the map of a memory folder up to date after a write. A failure only costs the speed-up: the next lookup
@@ -236,18 +313,18 @@ pub fn refresh(dir: &Path) {
     let _ = open_synced(dir, None);
 }
 
-/// Deletes the database and builds it again from the notes and logs. Returns the number of rows.
-pub fn reindex(ctx: &Ctx) -> usize {
+/// Deletes the database and builds it again from the notes and logs. Returns the number of rows, or the file that could
+/// not be removed (open in another process, no rights) or the folder that could not be read.
+pub fn reindex(ctx: &Ctx) -> Result<usize, String> {
     let mut rows = 0;
     for (dir, clusters) in sources(ctx) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(dir.join(format!("{}{}", FILE, suffix)));
-        }
-        if let Some(conn) = open_synced(&dir, clusters.as_deref()) {
-            rows += conn.query_row("SELECT count(*) FROM node", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize;
+        wipe(&dir)?;
+        match open_synced(&dir, clusters.as_deref()) {
+            Some(conn) => rows += conn.query_row("SELECT count(*) FROM node", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize,
+            None => return Err(format!("cannot build the map in {}", dir.display())),
         }
     }
-    rows
+    Ok(rows)
 }
 
 fn sources(ctx: &Ctx) -> Vec<(PathBuf, Option<PathBuf>)> {
@@ -255,15 +332,21 @@ fn sources(ctx: &Ctx) -> Vec<(PathBuf, Option<PathBuf>)> {
 }
 
 const TERM_STOP: &[&str] = &[];
+/// A query is cut to this many characters and this many distinct words before it reaches SQL.
+const MAX_QUERY_CHARS: usize = 512;
+const MAX_TERMS: usize = 12;
 
 fn terms(query: &str) -> Vec<String> {
-    let lower = query.to_lowercase();
+    let lower: String = query.chars().take(MAX_QUERY_CHARS).collect::<String>().to_lowercase();
     let mut out: Vec<String> = Vec::new();
     for w in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 1) {
         if crate::graph::FIND_STOP.contains(&w) || TERM_STOP.contains(&w) || out.iter().any(|o| o == w) {
             continue;
         }
         out.push(w.to_string());
+        if out.len() >= MAX_TERMS {
+            break;
+        }
     }
     out
 }
@@ -599,7 +682,7 @@ mod tests {
         assert_eq!(handles(&hits(&ctx, "only one", true)), vec!["c:c1-1:1".to_string()]);
         // a rebuild gives the same answers
         let before = handles(&hits(&ctx, "rust errors", true));
-        reindex(&ctx);
+        reindex(&ctx).unwrap();
         assert_eq!(handles(&hits(&ctx, "rust errors", true)), before);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -648,6 +731,83 @@ mod tests {
         let (text, trail, _) = crate::tools::recall_prompt(&ctx, "edit the file before running", 120);
         assert!(text.starts_with("rules: Never add emojis"), "{}", text);
         assert!(!trail.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_takes_notes_only_and_the_map_files_are_protected() {
+        let (dir, ctx) = crate::graph::tests::filled("mapdb-prompt");
+        let (text, trail, _) = crate::tools::recall_prompt(&ctx, "parser owner Anna errors", 200);
+        assert!(!text.contains("Anna uses") && !trail.iter().any(|t| t.starts_with("c1-1")), "a log entry has an origin level, a prompt line none: {}", text);
+        assert!(lookup_text(&ctx, "parser owner", 100, true).contains("Anna"), "the tool still finds it, with the level of the call");
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            assert!(crate::protect::is_protected_path(&ctx, &ctx.root.join("memory").join(name)), "{}", name);
+        }
+        assert!(!crate::protect::is_protected_path(&ctx, &ctx.root.join("memory/notes/rust__errors.md")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_deleted_and_built_again_and_reindex_reports_what_it_cannot_remove() {
+        let (dir, ctx) = crate::graph::tests::filled("mapdb-corrupt");
+        assert!(!hits(&ctx, "rust errors", true).is_empty());
+        let db = ctx.root.join("memory").join(FILE);
+        fs::write(&db, b"this is not a database, not even close, but long enough to look like a header").unwrap();
+        let _ = fs::remove_file(ctx.root.join("memory").join("index.db-wal"));
+        let _ = fs::remove_file(ctx.root.join("memory").join("index.db-shm"));
+        assert!(!hits(&ctx, "rust errors", true).is_empty(), "rebuilt from the notes");
+        assert!(reindex(&ctx).unwrap() > 0);
+        // a file that cannot be removed is an error, not a message about a rebuilt map
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(ctx.root.join("memory").join(format!("{}{}", FILE, suffix)));
+        }
+        fs::create_dir(&db).unwrap();
+        assert!(reindex(&ctx).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forgotten_note_leaves_no_text_in_the_database_files() {
+        let (dir, ctx) = crate::graph::tests::fixture("mapdb-forget");
+        let mut m = Memory::open(&ctx.root);
+        m.note("rust/secret", "The vault word is zebrafishxylophone and nobody else may read it.");
+        m.note("rust/secret", "Keep the second line.");
+        assert!(!hits(&ctx, "zebrafishxylophone", true).is_empty());
+        assert!(m.forget("The vault word is zebrafishxylophone and nobody else may read it.").is_some());
+        assert!(hits(&ctx, "zebrafishxylophone", true).is_empty());
+        for name in ["index.db", "index.db-wal"] {
+            let bytes = fs::read(ctx.root.join("memory").join(name)).unwrap_or_default();
+            assert!(!bytes.windows(14).any(|w| w == b"zebrafishxylop"), "{} still holds the forgotten text", name);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_rewritten_to_the_same_length_is_read_again_from_its_start() {
+        let (dir, ctx) = crate::graph::tests::fixture("mapdb-rewrite");
+        let log = ctx.root.join("clusters/c9-1");
+        fs::create_dir_all(&log).unwrap();
+        let line = |ent: &str| format!("{}\n", serde_json::json!({"t": 1, "C": "c9-1", "L": 1, "text": format!("ENT: {}\nATT: owner\nVAL: Anna", ent)}));
+        fs::write(log.join("memory.log"), line("alpha")).unwrap();
+        assert_eq!(handles(&hits(&ctx, "alpha owner", true)), vec!["c:c9-1:1".to_string()]);
+        fs::write(log.join("memory.log"), line("omega")).unwrap();
+        assert!(hits(&ctx, "alpha", true).is_empty(), "the old entry is gone");
+        assert_eq!(handles(&hits(&ctx, "omega owner", true)), vec!["c:c9-1:1".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eight_first_openers_all_get_a_map_and_a_long_query_is_cut() {
+        let (dir, ctx) = crate::graph::tests::fixture("mapdb-race");
+        Memory::open(&ctx.root).note("rust/errors", "Use anyhow in the binary.");
+        let _ = fs::remove_file(ctx.root.join("memory").join(FILE));
+        let mem = ctx.root.join("memory");
+        let threads: Vec<_> = (0..8).map(|_| { let m = mem.clone(); std::thread::spawn(move || open_synced(&m, None).is_some()) }).collect();
+        assert!(threads.into_iter().all(|t| t.join().unwrap()));
+        let long = (0..200).map(|i| format!("word{}", i)).collect::<Vec<_>>().join(" ");
+        assert!(terms(&long).len() <= MAX_TERMS);
+        assert!(terms(&format!("{} anyhow", "x".repeat(600))).iter().all(|t| t.chars().count() <= MAX_QUERY_CHARS));
+        assert!(hits(&ctx, &format!("{} anyhow", long), true).len() <= 60);
         let _ = fs::remove_dir_all(&dir);
     }
 }

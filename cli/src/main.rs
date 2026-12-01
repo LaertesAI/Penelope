@@ -1559,7 +1559,10 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
             println!("{}", tools::memory_lookup(ctx, &rest.join(" "), budget, &serde_json::Value::Null));
         }
         Some("open") => println!("{}", tools::memory_lookup(ctx, "", None, &serde_json::json!(args[1..]))),
-        Some("reindex") => println!("map rebuilt: {} rows", penelope_core::mapdb::reindex(ctx)),
+        Some("reindex") => match penelope_core::mapdb::reindex(ctx) {
+            Ok(rows) => println!("map rebuilt: {} rows", rows),
+            Err(e) => { loom::warn(&format!("NOT rebuilt. {}", e)); std::process::exit(1); }
+        },
         // The memory text of one prompt, for measuring: the lean block by default, the walk and the full lists with --old.
         Some("block") => {
             let old = args.get(1).map(String::as_str) == Some("--old");

@@ -1040,7 +1040,10 @@ pub fn recall_prompt(ctx: &Ctx, query: &str, budget: usize) -> (String, Vec<Stri
         return recall_all(ctx, query, 1600);
     }
     let standing = crate::mapdb::standing(ctx, 300);
-    let hits: Vec<crate::mapdb::Hit> = crate::mapdb::hits(ctx, query, true).into_iter().filter(|h| !standing.iter().any(|s| *s == h.text)).collect();
+    // Notes only: a cluster log entry has an origin level the taint gate must see, and a prompt line has none. The
+    // entries stay behind memory_lookup, whose result carries the level of the call.
+    let hits: Vec<crate::mapdb::Hit> = crate::mapdb::hits(ctx, query, true).into_iter()
+        .filter(|h| !h.label.starts_with("c:") && !standing.iter().any(|s| *s == h.text)).collect();
     let mut text = String::new();
     if !standing.is_empty() {
         text.push_str(&format!("rules: {}\n", standing.join(" | ")));
