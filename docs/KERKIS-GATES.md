@@ -20,6 +20,7 @@ Levels in Research Paper 35 count the other way. The gate follows Mitos:
 | Project files, output of a read-only command | 2 local tool | 1 |
 | Output of an unknown command, a file outside the project | 2 local tool | 0 |
 | Web pages, search hits, other MCP servers, the screen, plugin text | 1 network | 0 |
+| Lines of a team chat (`team_read`, or put into an agent's message by the pump) and answers of agents (`agent_replies`): model output | 1 network | 0 |
 
 Risky classes:
 
@@ -29,11 +30,11 @@ Risky classes:
 | `write_outside` | `write`, `edit`, `unzip` outside the project folder |
 | `control_file` | a write, or an unzip entry, at any depth under `.git/`, `.penelope/`, `.github/`, `.vscode/`, `.claude/`, `.cargo/`, or named `build.rs`, `setup.py`, `conftest.py`, `.envrc`, `AGENTS.md`, `CLAUDE.md` and similar |
 | `network_send` | `http_request` other than GET or HEAD, a GET with a body, a header with a secret; a URL with a secret, more than 64 query characters, an encoded path segment or subdomain label; more than 1,024 bytes of path, query, subdomain and headers to one host in one turn; a search or research query with a secret; `screen open` with such a URL; `pr_create` |
-| `memory` | `memory_note`, `memory_forget`, Kerkis `memory_add` with level 2 or higher |
+| `memory` | `memory_note`, `memory_forget`, `agent_note`, Kerkis `memory_add` with level 2 or higher |
 | `mcp_action` | `mcp_call` to a tool whose name does not start with a read verb (get, list, search, read, ...) |
-| `install` | `skill_new`, `tool_new`, `cluster_profile` |
+| `install` | `skill_new`, `tool_new`, `cluster_profile`, `agent_create` |
 | `desktop` | `screen` actions other than snapshot and tools; `cursor` clicks; `computer` |
-| `delegate` | `cluster_start`, `cluster_spawn`, `cluster_respawn`, `cluster_ask` |
+| `delegate` | `cluster_start`, `cluster_spawn`, `cluster_respawn`, `cluster_ask`, `agent_send`, `team_send` |
 | `runner_after_l0` | while a project file holds level-0 bytes: a build or test runner, and every command off the read-only list; needs no taint |
 
 A runner is found after wrappers and environment assignments (`env`, `timeout 600`, `nice -n 10`, `time`, `xargs`, `stdbuf`, `nohup`, `FOO=1`), with `.exe`, `.cmd`, `.bat` and `.ps1` removed and both `./` and `.\` read as a local program. The list holds cargo, npm, pnpm, yarn, pytest, python, py, make, cmake, ninja, dotnet, bundle, rake, docker, pre-commit, gradle and 30 more.

@@ -130,7 +130,7 @@ impl Answers {
 }
 
 /// `mcp__penelope__run` becomes `run`, `mcp__screencodec__open` becomes `screen open`.
-fn short_name(name: &str) -> String {
+pub(crate) fn short_name(name: &str) -> String {
     let rest = name.strip_prefix("mcp__").unwrap_or(name);
     match rest.split_once("__") {
         Some(("penelope", tool)) => tool.to_string(),
@@ -141,7 +141,7 @@ fn short_name(name: &str) -> String {
 }
 
 /// The one argument of a tool call a person wants to read: the command, the address, the query.
-fn tool_detail(input: &Value) -> String {
+pub(crate) fn tool_detail(input: &Value) -> String {
     if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
@@ -161,7 +161,7 @@ fn tool_detail(input: &Value) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect()
 }
 
