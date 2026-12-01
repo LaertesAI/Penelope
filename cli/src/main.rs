@@ -126,6 +126,8 @@ penelope task resume [--list] continue the cards and clusters that were running 
 penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
 penelope agents chat NAME \"TEXT\"
                               one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory
+penelope agents add FILE|DIR [--no-desktop]
+                              store an agent from a JSON file (a folder reads agent.json); the samples are in agents/
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
 penelope teams new NAME --members a,b
@@ -812,6 +814,16 @@ fn main() {
             if name.is_empty() { loom::warn("usage: penelope agents unarchive NAME"); std::process::exit(2); }
             match agents::set_archived(&ctx, name, false) {
                 Ok(()) => println!("restored ${}", name),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("add") => {
+            let Some(file) = args.get(2).filter(|a| !a.starts_with("--")) else {
+                loom::warn("usage: penelope agents add FILE|DIR [--no-desktop]");
+                std::process::exit(2);
+            };
+            match agents::add_file(&ctx, std::path::Path::new(file), !args.iter().any(|a| a == "--no-desktop")) {
+                Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }

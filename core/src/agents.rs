@@ -455,6 +455,80 @@ pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
     res
 }
 
+/// The keys an agent file may hold. Everything the person switches on later (`user_desktop`, `allow` for mail, a hosted
+/// machine, apps beyond the browser sandbox) is refused in a file, because a file can come from anywhere.
+const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "language", "max_steps", "max_sub_agents", "max_parallel", "budget_eur",
+                             "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description"];
+
+/// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
+/// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
+/// desktop; it is switched on only when `desktop` is true and the capacity test of this PC passes, and the answer says
+/// which happened. An agent that exists is refused.
+pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool) -> Result<String, String> {
+    let file = if path.is_dir() { path.join("agent.json") } else { path.to_path_buf() };
+    let text = fs::read_to_string(&file).map_err(|e| format!("NOT added. Cannot read {}: {}", file.display(), e))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("NOT added. {} is no JSON: {}", file.display(), e))?;
+    let Some(obj) = v.as_object() else { return Err("NOT added. The agent file is one JSON object.".to_string()) };
+    if let Some(bad) = obj.keys().find(|k| !FILE_KEYS.contains(&k.as_str())) {
+        return Err(format!("NOT added. Unknown key {}. The keys are: {}.", bad, FILE_KEYS.join(", ")));
+    }
+    let name = v["name"].as_str().unwrap_or("").trim().trim_start_matches('$').to_lowercase();
+    if v["role"].as_str().unwrap_or("").is_empty() {
+        return Err("NOT added. role is required: orchestrator, lead, worker or judge.".to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for k in ["role", "thinking", "goal", "model", "language"] {
+        if let Some(x) = v[k].as_str().filter(|x| !x.trim().is_empty()) {
+            parts.push(format!("{}=\"{}\"", k, x.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
+    }
+    for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
+        if !v[k].is_null() {
+            parts.push(format!("{}=\"{}\"", k, v[k].to_string().trim_matches('"')));
+        }
+    }
+    if let Some(b) = v["verify"].as_bool() {
+        parts.push(format!("verify=\"{}\"", b));
+    }
+    if let Some(list) = v["mcp"].as_array() {
+        parts.push(format!("mcp=\"{}\"", list.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(",")));
+    }
+    let spec = parse(&format!("${}({})", name, parts.join(",")))?;
+    let mail = v["mail_access"].as_str().unwrap_or("none").trim().to_lowercase();
+    if !["none", "ask"].contains(&mail.as_str()) {
+        return Err("NOT added. mail_access in a file is none or ask. Only the person sets allow, with the desktop app or the terminal interface.".to_string());
+    }
+    let apps: Vec<String> = v["allowed_apps"].as_array().map(|l| l.iter().filter_map(|a| a.as_str()).map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_else(|| vec!["browser_sandbox".to_string()]);
+    if let Some(bad) = apps.iter().find(|a| *a != "browser_sandbox") {
+        return Err(format!("NOT added. allowed_apps in a file names only browser_sandbox, not '{}'.", bad));
+    }
+    let email = v["email"].as_str().unwrap_or("").trim().to_string();
+    if !email.is_empty() && (!email.contains('@') || email.len() > 120) {
+        return Err("NOT added. email is no address.".to_string());
+    }
+    create_entry(ctx, &spec, "person", &email, &mail, &apps)?;
+    let goal = v["goal"].as_str().unwrap_or("").trim();
+    if !goal.is_empty() {
+        let dir = crate::agentchat::agent_dir(ctx, &name);
+        let _ = fs::create_dir_all(&dir);
+        let seed: String = format!("Standing goal: {}", goal).chars().take(crate::agentchat::MEMORY_MAX).collect();
+        let _ = fs::write(dir.join("memory.md"), seed);
+    }
+    let mut out = format!("added ${} (role {}, mail_access {}, apps {})", name, spec.role, mail, apps.join(","));
+    if v["virtual_desktop"].as_bool().unwrap_or(false) {
+        if !desktop {
+            out.push_str("\nvirtual desktop: asked for, not switched on (--no-desktop). penelope agents desktop NAME on switches it on.");
+        } else {
+            match set_virtual_desktop(ctx, &name, true) {
+                Ok(_) => out.push_str("\nvirtual desktop: on"),
+                Err(e) => out.push_str(&format!("\nvirtual desktop: asked for, not switched on ({}). penelope agents desktop NAME on tries again.", e)),
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Enables or disables a dedicated isolated virtual desktop for one agent — gated by a live system capacity test.
 pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value, String> {
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -504,6 +578,13 @@ fn entry_of(ctx: &Ctx, name: &str) -> Option<Value> {
 /// fresh release of the cursor.
 pub fn user_desktop(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).and_then(|a| a["user_desktop"].as_bool()).unwrap_or(false)
+}
+
+/// True when the tasks of the agent need the screen tool: it has a virtual desktop, or `agents.tools` lists `screen`.
+/// Such an agent gets `screen` and `cursor` whatever its role is and whatever backend answers (`route::with_screen`).
+pub fn needs_screen(ctx: &Ctx, name: &str) -> bool {
+    entry_of(ctx, name).and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false)
+        || ctx.cfg["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))).unwrap_or(false)
 }
 
 /// The `mail_access` of a stored agent: `none`, `ask` or `allow`.
@@ -854,9 +935,13 @@ Report facts, paths and command output. Say plainly what failed. Tools are check
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
 }
 
-pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
-    let exe = crate::platform::self_exe()?;
-    let mut env = json!({"PENELOPE_ROLE": step.role});
+/// The environment of the Penelope MCP server that a claude command gets for one step. `PENELOPE_SCREEN=1` hands the
+/// server the screen grant of the run, so a worker or judge of an agent with a desktop sees `screen` and `cursor`.
+pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
+    let mut env = json!({"PENELOPE_ROLE": role});
+    if crate::route::screen_granted() {
+        env["PENELOPE_SCREEN"] = json!("1");
+    }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
@@ -873,6 +958,12 @@ pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, pr
     for (k, v) in crate::cursor::child_env() {
         env[k] = json!(v);
     }
+    env
+}
+
+pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
+    let exe = crate::platform::self_exe()?;
+    let env = claude_env(ctx, step.role);
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\
@@ -929,6 +1020,10 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Result<String, String> {
 /// The same run, with a flag another thread can set to stop it before the next step and inside the tool loop of an
 /// HTTP model. A running claude command is not killed; the run stops after it returns.
 pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
+    crate::route::with_screen(needs_screen(ctx, &spec.name), || run_steps(ctx, spec, cancel))
+}
+
+fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
@@ -1033,6 +1128,48 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_claude_command_gets_the_screen_tools_through_the_mcp_server_of_an_agent_with_a_desktop() {
+        let dir = std::env::temp_dir().join(format!("penelope-screenenv-{}", std::process::id()));
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let names = |on: bool, role: &str| crate::route::with_screen(on, || {
+            (crate::agents::claude_env(&ctx, role), crate::route::allowed_for(role).iter().map(|t| format!("mcp__penelope__{}", t)).collect::<Vec<_>>())
+        });
+        for role in ["worker", "judge"] {
+            let (env, allowed) = names(true, role);
+            assert_eq!(env["PENELOPE_SCREEN"], "1", "{}", role);
+            assert!(allowed.contains(&"mcp__penelope__screen".to_string()) && allowed.contains(&"mcp__penelope__cursor".to_string()), "{} {:?}", role, allowed);
+            let (env, allowed) = names(false, role);
+            assert!(env["PENELOPE_SCREEN"].is_null() && !allowed.contains(&"mcp__penelope__screen".to_string()), "{}", role);
+        }
+        // a scout never gets the grant, and a judge with it still cannot write
+        assert!(!crate::route::with_screen(true, || crate::route::may_call("scout", "screen")));
+        assert!(!crate::route::with_screen(true, || crate::route::may_call("judge", "write")));
+    }
+
+    #[test]
+    fn an_agent_file_adds_an_agent_and_refuses_what_only_the_person_sets() {
+        let dir = std::env::temp_dir().join(format!("penelope-addfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let write = |name: &str, body: &str| { let p = dir.join(name); std::fs::write(&p, body).unwrap(); p };
+        let ok = write("a.json", r#"{"name": "rev", "role": "judge", "goal": "Review the repo.", "budget_eur": 0.5, "verify": false, "mail_access": "ask", "virtual_desktop": true}"#);
+        let out = super::add_file(&ctx, &ok, false).unwrap();
+        assert!(out.contains("added $rev") && out.contains("not switched on"), "{}", out);
+        let e = super::entry(&ctx, "rev").unwrap();
+        assert_eq!((e["role"].as_str(), e["mail_access"].as_str(), e["virtual_desktop"].as_bool(), e["created_by"].as_str()), (Some("judge"), Some("ask"), Some(false), Some("person")));
+        assert!(crate::agentchat::memory_of(&ctx, "rev").contains("Review the repo."));
+        assert!(super::add_file(&ctx, &ok, false).unwrap_err().contains("exists"));
+        for (body, word) in [(r#"{"name": "x1", "role": "lead", "mail_access": "allow"}"#, "mail_access"), (r#"{"name": "x2", "role": "lead", "allowed_apps": ["terminal"]}"#, "allowed_apps"),
+                             (r#"{"name": "x3", "role": "lead", "user_desktop": true}"#, "Unknown key"), (r#"{"name": "x4"}"#, "role is required"), ("[1]", "one JSON object")] {
+            let err = super::add_file(&ctx, &write("b.json", body), false).unwrap_err();
+            assert!(err.contains(word), "{} {}", body, err);
+        }
+        assert!(super::entry(&ctx, "x1").is_none() && super::entry(&ctx, "x3").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
