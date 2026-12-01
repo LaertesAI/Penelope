@@ -46,6 +46,8 @@ pub struct Router {
     pub tasks: u32,
     pub escalations: u32,
     begun: bool,
+    /// True once the pre-gate has labelled this task.
+    gated: bool,
     /// The number of this task in the `usage.json` log, and whether its escalation is written there.
     log_id: u64,
     logged: bool,
@@ -59,6 +61,7 @@ impl Router {
             self.fails = 0;
             self.escalated = None;
             self.logged = false;
+            self.gated = false;
         }
         self.begun = true;
         self.tasks += 1;
@@ -337,6 +340,36 @@ pub fn pick(ctx: &Ctx, rid: &RouteId, user: &str) -> Value {
     with(ctx, Some(&rid.id), |r| r.note_user(user));
     write_log(ctx, &rid.id);
     with(ctx, Some(&rid.id), |r| r.choose(&ctx.cfg["weak"], &ctx.cfg["main"])).0
+}
+
+/// The pre-gate: labels the task EASY or HARD before its first turn, once per task. HARD escalates at once. Returns the
+/// label, or `None` when the gate is off, the task was labelled already or it runs on the main model anyway.
+pub fn gate(ctx: &Ctx, rid: &RouteId, user: &str) -> Option<&'static str> {
+    if !active(ctx) || !crate::gate::enabled(ctx) {
+        return None;
+    }
+    let todo = with(ctx, Some(&rid.id), |r| {
+        if r.gated || r.escalated.is_some() { return false; }
+        r.gated = true;
+        true
+    });
+    if !todo {
+        return None;
+    }
+    // The model call runs outside the registry lock.
+    let (hard, why) = match crate::gate::classify(ctx, user) {
+        Ok(h) => (h, "gate HARD"),
+        Err(_) => (true, "gate failed"),
+    };
+    crate::cost::update(ctx, |v| {
+        let k = if hard { "hard" } else { "easy" };
+        v["route"]["gate"][k] = json!(v["route"]["gate"][k].as_u64().unwrap_or(0) + 1);
+    });
+    if hard {
+        with(ctx, Some(&rid.id), |r| r.escalate(why));
+        write_log(ctx, &rid.id);
+    }
+    Some(if hard { "HARD" } else { "EASY" })
 }
 
 /// Takes the events of one chat after a turn: each file is renamed first, so an event written meanwhile waits for the

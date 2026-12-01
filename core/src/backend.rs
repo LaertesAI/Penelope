@@ -749,6 +749,9 @@ impl Chat {
         if !self.routed {
             crate::autoroute::start_task(ctx, &self.route);
             self.routed = true;
+            if let Some(label) = crate::autoroute::gate(ctx, &self.route, user) {
+                on(Event::ToolEnd { id: "gate".to_string(), ok: true, summary: format!("gate: {}", label), path: None, added: None, removed: None, diff: None });
+            }
         }
         let (out, fired) = self.turn_routed(ctx, user, memory, on);
         match fired {
@@ -2350,6 +2353,44 @@ done
     fn answer(text: &str, tokens_in: u64) -> (u16, String) {
         (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
                      "usage": {"prompt_tokens": tokens_in, "completion_tokens": 5}}).to_string())
+    }
+
+    #[test]
+    fn the_gate_sends_a_hard_task_to_the_main_model_and_an_easy_one_to_the_weak_model() {
+        for (label, expect) in [("HARD", "main-x"), ("EASY", "weak-x")] {
+            let (address, seen) = crate::llm::fake::serve(vec![answer(label, 900), answer("done", 40)]);
+            let (mut ctx, dir) = api_ctx(&format!("gate-{}", label), &address);
+            ctx.cfg["weak"]["model"] = json!("weak-x");
+            ctx.cfg["main"]["model"] = json!("main-x");
+            ctx.cfg["route"] = json!("auto");
+            ctx.cfg["route_gate"] = json!("on");
+            let mut chat = Chat::new();
+            chat.turn_with(&ctx, "Find the cause of the failing test and fix it.", "", &mut |_| {}).unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one call for the label, one for the turn");
+            let gate = seen[0].body.to_string();
+            assert!(gate.contains("Labelled examples") && gate.contains("Find the cause of the failing test") && gate.matches("Label: EASY").count() == 4, "{}", gate);
+            assert!(seen[0].body["tools"].is_null());
+            assert_eq!(seen[1].body["model"], expect, "{}", label);
+            let usage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+            assert_eq!(usage["route"]["gate"][label.to_lowercase()], 1, "{}", usage);
+            assert!(usage["models"].as_object().unwrap().keys().any(|k| k.starts_with("router|")), "{}", usage);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn without_the_switch_the_gate_makes_no_call() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("done", 40)]);
+        let (mut ctx, dir) = api_ctx("gate-off", &address);
+        ctx.cfg["weak"]["model"] = json!("weak-x");
+        ctx.cfg["route"] = json!("auto");
+        ctx.cfg["route_gate"] = json!("off");
+        Chat::new().turn_with(&ctx, "Find the cause of the failing test and fix it.", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body["model"], "weak-x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
