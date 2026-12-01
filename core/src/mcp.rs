@@ -70,11 +70,9 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     let result = call_raw_inner(ctx, name, a);
-    crate::tools::trace_stage("call_raw: inner done");
     // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
     // call read taints the session in this one place, so no path can skip it.
     crate::gates::observe(ctx, name, a);
-    crate::tools::trace_stage("call_raw: observe done");
     if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
         if !path.trim().is_empty() {
             let line = json!({"name": name, "args": a, "ok": result.is_ok(),
@@ -93,7 +91,6 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
     match result {
         Ok(text) => {
             let notes = crate::orch::current_notes(ctx);
-            crate::tools::trace_stage("call_raw: notes done");
             Ok(if notes.is_empty() { text } else { format!("{}\n\n{}", text, notes) })
         }
         err => err,
@@ -102,7 +99,6 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
-    crate::tools::trace_stage("inner: start");
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
         return Err(refusal);
     }
@@ -110,7 +106,6 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         return Ok(refusal);
     }
     // An eval task sets its scratch folder as the default cwd; a model that names no cwd still works there.
-    crate::tools::trace_stage("inner: before dispatch");
     let task_cwd = crate::eval::task_cwd();
     let s = |k: &str| {
         let v = a[k].as_str().unwrap_or("");

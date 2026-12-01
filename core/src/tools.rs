@@ -696,37 +696,23 @@ pub fn dispatch_retry(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Valu
 
 /// The same call without the attachment step: the text as the tool made it. The MCP server uses it, because it
 /// answers in the shape its client announced.
-pub fn trace_stage(stage: &str) {
-    if std::env::var_os("PENELOPE_TRACE_DISPATCH").is_some() {
-        eprintln!("dispatch stage: {}", stage);
-    }
-}
-
 pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
     if TEST_STOPPED.with(|s| s.get()) {
         return (format!("{}: STOP. The test command already failed in this turn. No tool runs for the rest of this turn. Answer with the failure, what you changed and what remains open.", TEST_STOP), false);
     }
-    trace_stage("eurykleia");
     if let Some(refusal) = crate::eurykleia::guard(ctx, name, args) {
         return (refusal, false);
     }
-    trace_stage("gates::check");
     if let Some(refusal) = crate::gates::check(ctx, name, args) {
         return (refusal, false);
     }
-    trace_stage("pre_tool");
     if let Some(refusal) = crate::hooks::pre_tool(ctx, name, args) {
         return (refusal, false);          // a pre_tool hook of the person exited with 2
     }
-    trace_stage("before_call");
     let tree = crate::gates::before_call(ctx, name, args);
-    trace_stage("retry_loop");
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
-    trace_stage("after_call");
     crate::gates::after_call(ctx, tree);
-    trace_stage("after_edit");
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
-    trace_stage("post_tool");
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
     let text = if hooked.is_empty() { text } else { format!("{}\n{}", text.trim_end(), hooked) };
     let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
