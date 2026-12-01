@@ -188,10 +188,43 @@ pub fn parse(text: &str) -> Result<Cron, String> {
     Ok(c)
 }
 
+/// (year, month, day) of a day number since 1970-01-01.
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
 impl Cron {
     /// The schedule in its stored form: names are numbers, `*/1` is `*`, one space between the fields.
     pub fn canonical(&self) -> String {
         [&self.minute, &self.hour, &self.dom, &self.month, &self.dow].iter().map(|f| f.text()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The first minute after `from` (seconds since 1970 in the time zone the schedule is read in) that the schedule
+    /// selects, as seconds in that zone. None when none comes within 8 years.
+    pub fn next_after(&self, from: u64) -> Option<u64> {
+        let (mins, hours, doms, months, dows) = (self.minute.values(), self.hour.values(), self.dom.values(), self.month.values(), self.dow.values());
+        let mut t = from / 60 * 60 + 60;
+        let end = t + 8 * 366 * 86_400;
+        while t < end {
+            let days = (t / 86_400) as i64;
+            let (y, m, d) = civil(days);
+            let _ = y;
+            let dow = ((days + 4).rem_euclid(7)) as u32;
+            let day_ok = months.contains(&m) && if !self.dom.is_star() { doms.contains(&d) } else if !self.dow.is_star() { dows.contains(&dow) || (dow == 0 && dows.contains(&7)) } else { true };
+            if !day_ok { t = (days as u64 + 1) * 86_400; continue; }
+            let (hour, minute) = ((t % 86_400 / 3600) as u32, (t % 3600 / 60) as u32);
+            if !hours.contains(&hour) { t = t / 3600 * 3600 + 3600; continue; }
+            if mins.contains(&minute) { return Some(t); }
+            t += 60;
+        }
+        None
     }
 
     /// The minutes, hours, days of month, months and days of week the schedule selects.
@@ -350,6 +383,15 @@ fn week_text(days: &[u32], range: &str, list: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_run_follows_the_calendar_and_skips_the_weekend() {
+        let weekdays = parse("0 9 * * 1-5").unwrap();
+        assert_eq!(weekdays.next_after(1_796_119_200), Some(1_796_202_000));          // Tue 10:00 -> Wed 09:00
+        assert_eq!(weekdays.next_after(1_796_464_800), Some(1_796_634_000));          // Sat 10:00 -> Mon 09:00
+        assert_eq!(parse("30 18 * * *").unwrap().next_after(1_796_119_200), Some(1_796_149_800));
+        assert_eq!(parse("0 0 31 2 *").map(|c| c.next_after(0)).ok(), None);          // no February 31st: parse refuses it
+    }
 
     #[test]
     fn a_schedule_is_stored_with_numbers_and_the_text_names_the_days() {

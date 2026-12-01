@@ -195,7 +195,8 @@ fn push_with(ctx: &Ctx, kind: &str, title: &str, text: &str, session: &str, from
         let _lock = crate::fslock::Lock::take(&ctx.root, "inbox.lock")?;
         use std::io::Write;
         let mut file = fs::OpenOptions::new().create(true).append(true).open(path(ctx)).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
-        writeln!(file, "{}", event).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
+        // One write of the whole line: with O_APPEND it lands in one piece even beside a writer that holds no lock.
+        file.write_all(format!("{}\n", event).as_bytes()).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
         drop(file);
         invalidate(ctx);
         if fs::metadata(path(ctx)).map(|m| m.len()).unwrap_or(0) > COUNT_ABOVE_BYTES {
