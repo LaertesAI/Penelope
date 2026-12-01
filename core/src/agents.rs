@@ -604,10 +604,20 @@ pub fn needs_screen(ctx: &Ctx, name: &str) -> bool {
         || user_tools_list_has_screen()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test points the person's home folder at a temporary one for its own thread, so it never reads `~/.penelope`.
+    pub(crate) static TEST_HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `agents.tools` of the person's own config (`~/.penelope/config.json`). The config of a project comes with a cloned
 /// repository, so it never widens the screen grant.
 fn user_tools_list_has_screen() -> bool {
-    let text = fs::read_to_string(crate::platform::penelope_home().join("config.json")).unwrap_or_default();
+    #[cfg(test)]
+    let home = TEST_HOME.with(|h| h.borrow().clone()).unwrap_or_else(crate::platform::penelope_home);
+    #[cfg(not(test))]
+    let home = crate::platform::penelope_home();
+    let text = fs::read_to_string(home.join("config.json")).unwrap_or_default();
     serde_json::from_str::<Value>(&text).ok()
         .and_then(|v| v["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))))
         .unwrap_or(false)

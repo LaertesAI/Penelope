@@ -1258,6 +1258,9 @@ mod tests {
     #[test]
     fn a_worker_or_judge_with_a_desktop_gets_the_screen_tools_and_one_without_does_not() {
         let (ctx, seen) = project("screengrant", vec![say("a"), say("b"), say("c"), say("d"), say("e")]);
+        let empty_home = std::env::temp_dir().join(format!("penelope-screengrant-home-{}", std::process::id()));
+        std::fs::create_dir_all(&empty_home).unwrap();
+        crate::agents::TEST_HOME.with(|h| *h.borrow_mut() = Some(empty_home));
         for (n, role) in [("wk", "worker"), ("jd", "judge"), ("pl", "worker")] {
             crate::agents::save(&ctx, &crate::agents::parse(&format!("${}(role={}, max_steps=6)", n, role)).unwrap()).unwrap();
         }
