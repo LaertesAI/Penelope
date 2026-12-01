@@ -155,6 +155,7 @@ fn seed_from(home_config: &Path, root: &Path) -> bool {
 pub fn load(root: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
+    crate::cursor::note_root(root);
     let _ = fs::create_dir_all(root.join("runs"));
     let path = root.join("config.json");
     let mut cfg = default_config();

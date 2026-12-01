@@ -8,11 +8,14 @@
 //! `tools`); it maps onto the tools of ScreenCodec and refuses a name that the server did not list.
 
 use crate::config::Ctx;
+use crate::cursor::Actor;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct Bridge {
@@ -20,18 +23,39 @@ struct Bridge {
     input: ChildStdin,
     rx: Receiver<(u64, Value)>,
     next: u64,
-    /// Command, arguments, hosts, image folders and desktop mode. A settings change starts a new process.
+    /// Command, arguments, hosts, image folders, desktop mode, display and actor. A change starts a new process.
     signature: String,
     tools: Vec<Value>,
 }
 
-static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
+/// One ScreenCodec process per signature. The signature holds the display and the actor, so two agents on two
+/// displays do not kill each other's process, and a call of one actor never waits for the call of another.
+type Slot = Arc<Mutex<Option<Bridge>>>;
+static BRIDGES: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 
-/// Drops the running ScreenCodec process. The next call starts a new one.
+fn slot_for(signature: &str) -> Slot {
+    let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).entry(signature.to_string()).or_insert_with(|| Arc::new(Mutex::new(None))).clone()
+}
+
+/// Drops every running ScreenCodec process. The next call starts a new one.
 #[cfg(test)]
 pub fn reset() {
-    if let Ok(mut b) = BRIDGE.lock() {
-        *b = None;
+    let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+    *map = None;
+}
+
+/// Drops the ScreenCodec processes of one display, when its Xvfb stops.
+fn close_display(display: &str) {
+    let tag = format!("|display={}|", display);
+    let slots: Vec<Slot> = {
+        let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_mut() else { return };
+        let keys: Vec<String> = m.keys().filter(|k| k.contains(&tag)).cloned().collect();
+        keys.iter().filter_map(|k| m.remove(k)).collect()
+    };
+    for slot in slots {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -46,22 +70,36 @@ fn command_of(ctx: &Ctx) -> Option<(String, Vec<String>)> {
     Some((path, args))
 }
 
-fn signature_of(ctx: &Ctx) -> String {
+fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
-    format!("{}|{}|{}|{}|{}|{}|{}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
+    format!("{}|{}|{}|{}|{}|{}|{}|display={}|actor={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
             ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""), ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off"),
             ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off"),
-            ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""))
+            ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default(), actor.slug())
 }
 
-fn spawn(ctx: &Ctx) -> Result<Bridge, String> {
+/// The environment of a program on an agent's display: that X display only, no Wayland, no Hyprland. An empty
+/// XDG_CONFIG_HOME keeps a `chromium-flags.conf` with `--ozone-platform=wayland` from sending Chromium to Wayland.
+fn on_display(cmd: &mut Command, display: &str) {
+    let xdg = crate::autoroute::state_dir().join("virtual-xdg");
+    let _ = std::fs::create_dir_all(&xdg);
+    crate::cursor::on_x_display(cmd, display);
+    cmd.env_remove("HYPRLAND_INSTANCE_SIGNATURE").env("XDG_SESSION_TYPE", "x11").env("XDG_CONFIG_HOME", xdg);
+}
+
+/// The folder of the second confirmation channel of one actor.
+pub fn confirm_dir_of(actor: &Actor) -> PathBuf {
+    crate::autoroute::state_dir().join("screen-confirm").join(actor.slug())
+}
+
+fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     let Some((command, args)) = command_of(ctx) else {
         return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
     };
     let host = ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or("");
     let images = ctx.cfg["screencodec"]["images"].as_str().unwrap_or("");
-    let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
-    let desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off");
+    let mut desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off").to_string();
+    let mut desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off").to_string();
     // A Wayland desktop without ydotool can use the small uinput helper. Only when input is already on.
     let mut input_cmd = ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or("").to_string();
     if input_cmd.is_empty() && desktop_input != "off" && std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("ydotool").is_none() {
@@ -70,12 +108,25 @@ fn spawn(ctx: &Ctx) -> Result<Bridge, String> {
             input_cmd = helper.to_string_lossy().to_string();
         }
     }
-    let mut child = Command::new(&command).args(&args)
-        .env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", desktop)
-        .env("SDL_MCP_DESKTOP_INPUT", desktop_input)
+    let confirm = confirm_dir_of(actor);
+    let _ = std::fs::create_dir_all(&confirm);
+    let mut cmd = Command::new(&command);
+    cmd.args(&args);
+    // The agent's own display: ScreenCodec sees only that X display, its browser window shows there, and input goes
+    // through xdotool on it. The real Wayland pointer and the config's uinput helper stay out.
+    if let Some(display) = &actor.display {
+        desktop = "on".to_string();
+        desktop_input = "on".to_string();
+        input_cmd = String::new();
+        on_display(&mut cmd, display);
+        cmd.env("SDL_MCP_SHOW", "1");
+    }
+    cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
+        .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
         .env("SDL_MCP_INPUT_CMD", input_cmd)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}", command, e))?;
+        .env("SDL_MCP_CONFIRM_DIR", &confirm)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}", command, e))?;
     let input = child.stdin.take().ok_or("ScreenCodec has no stdin")?;
     let stdout = child.stdout.take().ok_or("ScreenCodec has no stdout")?;
     let (tx, rx) = channel();
@@ -89,7 +140,7 @@ fn spawn(ctx: &Ctx) -> Result<Bridge, String> {
             }
         }
     });
-    let mut bridge = Bridge { child, input, rx, next: 0, signature: signature_of(ctx), tools: Vec::new() };
+    let mut bridge = Bridge { child, input, rx, next: 0, signature: signature_of(ctx, actor), tools: Vec::new() };
     let hello = bridge.request("initialize", json!({
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "penelope", "version": env!("CARGO_PKG_VERSION")}
@@ -148,18 +199,16 @@ impl Drop for Bridge {
 }
 
 fn with_bridge<T>(ctx: &Ctx, f: &mut dyn FnMut(&mut Bridge) -> Result<T, String>) -> Result<T, String> {
-    let wanted = signature_of(ctx);
-    let mut guard = BRIDGE.lock().map_err(|_| "the ScreenCodec bridge is poisoned".to_string())?;
+    let actor = crate::cursor::current();
+    let wanted = signature_of(ctx, &actor);
+    if !wanted.split('|').next().map(|c| !c.is_empty()).unwrap_or(false) {
+        return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
+    }
+    let slot = slot_for(&wanted);
+    let mut guard = slot.lock().map_err(|_| "the ScreenCodec bridge is poisoned".to_string())?;
     if guard.as_ref().map(|b| b.signature != wanted).unwrap_or(true) {
         *guard = None;
-        if !wanted.is_empty() && wanted.split('|').next().map(|c| !c.is_empty()).unwrap_or(false) {
-            *guard = match spawn(ctx) {
-                Ok(b) => Some(b),
-                Err(e) => return Err(e),
-            };
-        } else {
-            return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
-        }
+        *guard = Some(spawn(ctx, &actor)?);
     }
     let out = f(guard.as_mut().unwrap());
     if out.is_err() {
@@ -187,10 +236,555 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The virtual desktop of an agent: a real X display (Xvfb) that only this agent's ScreenCodec and programs use.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static LIVE: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+static LAUNCHED: Mutex<Vec<(String, Child)>> = Mutex::new(Vec::new());
+static DISPLAY_START: Mutex<()> = Mutex::new(());
+
+/// An Xvfb display for one agent run. It stops, with the programs started on it, when the value drops.
+pub struct VirtualDisplay {
+    pub display: String,
+    pub pid: u32,
+    child: Child,
+    state: PathBuf,
+}
+
+fn display_taken(n: u32) -> bool {
+    Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists() || Path::new(&format!("/tmp/.X{}-lock", n)).exists()
+}
+
+fn write_state(path: &Path, patch: Value) {
+    let mut v: Value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if let (Some(o), Some(p)) = (v.as_object_mut(), patch.as_object()) {
+        for (k, x) in p {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// The cookie file of one display, in the format of `~/.Xauthority`: a local entry for this host and display number,
+/// with 16 random bytes. Xvfb gets it with `-auth`, and every client of the display (ScreenCodec, xdotool, the programs
+/// the agent starts) gets it as `XAUTHORITY`. A client without it is refused by the server.
+fn write_cookie(path: &Path, number: u32) -> Result<(), String> {
+    use std::io::Read;
+    let mut cookie = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut cookie)).map_err(|e| format!("no random bytes for the display cookie: {}", e))?;
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "localhost".to_string());
+    let mut out = Vec::new();
+    out.extend_from_slice(&256u16.to_be_bytes());               // FamilyLocal
+    for field in [host.as_bytes(), number.to_string().as_bytes(), b"MIT-MAGIC-COOKIE-1".as_slice(), &cookie] {
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| format!("cookie file: {}", e))?;
+        std::io::Write::write_all(&mut f, &out).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &out).map_err(|e| format!("cookie file: {}", e))
+    }
+}
+
+/// The process id that Xvfb wrote into `/tmp/.XN-lock`: the proof that this very server owns the display.
+fn lock_pid(n: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/tmp/.X{}-lock", n)).ok()?.trim().parse().ok()
+}
+
+/// Starts Xvfb on display `n` and returns it only when it is up and owns the display: the lock file of the display
+/// names this process and the process still runs. A socket that exists says nothing, it may belong to another Penelope
+/// that took the same number a moment before; that server's lock names another process, and this Xvfb exits.
+fn bring_up(xvfb: &Path, n: u32, xauth: &Path) -> Result<Child, String> {
+    let display = format!(":{}", n);
+    let mut child = Command::new(xvfb).args([&display, "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-auth"]).arg(xauth)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Xvfb: {}", e))?;
+    let mut up = false;
+    for _ in 0..50 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists() && lock_pid(n) == Some(child.id()) {
+            // The server may still fail after it showed itself; one more look after a moment.
+            std::thread::sleep(Duration::from_millis(150));
+            up = !matches!(child.try_wait(), Ok(Some(_)));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if up {
+        Ok(child)
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(format!("Xvfb did not come up on {}", display))
+    }
+}
+
+impl VirtualDisplay {
+    /// Starts `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth COOKIE` on the first free display from :100 up and
+    /// records the display, the process id and the cookie file in `desktops/NAME/state.json`. A display counts as up
+    /// only when the lock file of the display names the process started here and that process still runs: a socket
+    /// that exists says nothing, it may belong to another Penelope that took the same number a moment before.
+    pub fn start(ctx: &Ctx, name: &str) -> Result<VirtualDisplay, String> {
+        let xvfb = crate::config::which("Xvfb").ok_or("Xvfb is not installed")?;
+        let desk = ctx.root.join("agents").join("desktops").join(name);
+        let _ = std::fs::create_dir_all(desk.join("screenshots"));
+        let _one_at_a_time = DISPLAY_START.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = String::from("no free display from :100 to :199");
+        for n in 100..200u32 {
+            if display_taken(n) {
+                continue;
+            }
+            let display = format!(":{}", n);
+            let xauth = desk.join("Xauthority");
+            write_cookie(&xauth, n)?;
+            let child = match bring_up(&xvfb, n, &xauth) {
+                Ok(c) => c,
+                Err(e) => { last = e; continue; }
+            };
+            let state = desk.join("state.json");
+            write_state(&state, json!({"agent": name, "display": display, "pid": child.id(), "xauth": xauth.to_string_lossy()}));
+            LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)
+                .insert(display.clone(), desk.join("screenshots").join("live.png"));
+            let pid = child.id();
+            return Ok(VirtualDisplay { display, pid, child, state });
+        }
+        Err(last)
+    }
+}
+
+impl Drop for VirtualDisplay {
+    fn drop(&mut self) {
+        close_display(&self.display);
+        if let Ok(mut list) = LAUNCHED.lock() {
+            list.retain_mut(|(d, c)| {
+                if *d == self.display {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // SIGTERM lets Xvfb remove its socket and lock file; the kill is the fallback.
+        let _ = Command::new("kill").arg(self.pid.to_string()).status();
+        for _ in 0..30 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Ok(mut live) = LIVE.lock() {
+            if let Some(m) = live.as_mut() {
+                m.remove(&self.display);
+            }
+        }
+        write_state(&self.state, json!({"display": null, "pid": null, "xauth": null}));
+        if let Some(dir) = self.state.parent() {
+            let _ = std::fs::remove_file(dir.join("Xauthority"));
+        }
+    }
+}
+
+/// Writes `screenshots/live.png` of the agent's display, so the desktop app can show what the agent sees.
+fn live_capture(actor: &Actor) {
+    let Some(display) = &actor.display else { return };
+    let path = LIVE.lock().ok().and_then(|l| l.as_ref().and_then(|m| m.get(display).cloned()));
+    let Some(path) = path else { return };
+    let tmp = path.with_extension("tmp.png");
+    let mut cmd = Command::new("import");
+    cmd.args(["-display", display, "-window", "root"]).arg(&tmp);
+    crate::cursor::on_x_display(&mut cmd, display);
+    let ok = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The confirm channel: ScreenCodec writes what waits, the person (or the rule for an agent) answers in files.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What ScreenCodec wrote to `pending.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub code: String,
+    pub summary: String,
+    pub risk: String,
+    pub reason: String,
+}
+
+fn read_pending(dir: &Path) -> Option<Pending> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("pending.json")).ok()?).ok()?;
+    Some(Pending { code: v["code"].as_str()?.to_string(), summary: v["summary"].as_str().unwrap_or("").to_string(),
+                   risk: v["risk"].as_str().unwrap_or("").to_string(), reason: v["reason"].as_str().unwrap_or("").to_string() })
+}
+
+fn risk_word(p: &Pending) -> String {
+    p.reason.strip_prefix("risk word: ").unwrap_or("").trim().to_lowercase()
+}
+
+/// A payment or a transfer: a risk class of the click check, or a risk word of a click on a real screen.
+fn payment_like(p: &Pending) -> bool {
+    payment_like_risk(&p.risk, &p.reason)
+}
+
+/// The rule of `payment_like` on the plain fields, for an interface that shows the waiting click (the desktop app) and
+/// must refuse the same clicks: `reason` is ScreenCodec's `risk word: pay`.
+pub fn payment_like_risk(risk: &str, reason: &str) -> bool {
+    let r = risk.to_lowercase();
+    let word = reason.strip_prefix("risk word: ").unwrap_or("").trim().to_lowercase();
+    r.contains("payment") || r.contains("transfer")
+        || (r == "desktop click" && ["pay", "buy", "order", "purchase", "checkout", "transfer", "kaufen", "bezahlen", "zahlen", "bestellen"].contains(&word.as_str()))
+}
+
+fn send_like(p: &Pending) -> bool {
+    p.risk.to_lowercase() == "sending messages"
+        || (p.risk.to_lowercase() == "desktop click" && ["send", "submit", "post", "publish", "senden"].contains(&risk_word(p).as_str()))
+}
+
+fn write_answer(dir: &Path, name: &str, code: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(name), code);
+}
+
+/// The gate before `confirm` and before a `desktop_click` that carries a code. Only this function writes `approved` and
+/// `declined` for ScreenCodec, and only after the answer of `ask`: Some(yes), or None when nobody can answer. A file of
+/// that name that already exists was not written by this function (a model with a shell can write it), so it is removed
+/// first and decides nothing.
+pub fn confirm_gate_in(ctx: &Ctx, dir: &Path, actor: &Actor, code: &str, ask: &mut dyn FnMut(&Pending) -> Option<bool>) -> Result<(), String> {
+    let _ = std::fs::remove_file(dir.join("approved"));
+    let _ = std::fs::remove_file(dir.join("declined"));
+    let Some(p) = read_pending(dir) else { return Ok(()) };
+    if p.code != code.trim() {
+        return Ok(());          // ScreenCodec drops the waiting click on a wrong code
+    }
+    if actor.autonomous && payment_like(&p) {
+        write_answer(dir, "declined", &p.code);
+        return Err("NOT done. Agenten dürfen keine Käufe oder Überweisungen abschließen. Nothing was clicked. Tell the person and do not try another way.".to_string());
+    }
+    if actor.autonomous && actor.kind == "agent" && send_like(&p) && crate::agents::mail_access(ctx, &actor.name) == "allow" {
+        write_answer(dir, "approved", &p.code);
+        return Ok(());
+    }
+    match ask(&p) {
+        Some(true) => {
+            write_answer(dir, "approved", &p.code);
+            Ok(())
+        }
+        Some(false) => {
+            write_answer(dir, "declined", &p.code);
+            Err("NOT done. The person declined. Nothing was clicked. Tell the person and do not try again.".to_string())
+        }
+        None => Err("NOT done. This click needs the person's yes, and nobody can answer now. Nothing was clicked. Tell the person what you wanted to click.".to_string()),
+    }
+}
+
+/// How long the person has to answer a waiting click.
+const ANSWER_WAIT_SECS: u64 = 120;
+
+/// The person's answer: a question on the terminal of this very process first (only when no front end routes the question
+/// through files, which a model could answer), else the registry of the person's process (`decisions`), where the desktop
+/// app and the terminal interface show the waiting click and answer it.
+fn person_answer(actor: &Actor, p: &Pending) -> Option<bool> {
+    let routed_by_files = std::env::var("PENELOPE_APPROVE_DIR").is_ok() || std::env::var("PENELOPE_ASK_DIR").is_ok();
+    if !routed_by_files {
+        let text = format!("{} wants to click on a screen: {}", actor.label, p.summary.chars().take(300).collect::<String>());
+        if let Some(answer) = crate::tools::ask_person(&text, "", "command", "") {
+            return Some(answer);
+        }
+    }
+    let req = crate::decisions::Request { slug: actor.slug(), code: p.code.clone(), label: actor.label.clone(), risk: p.risk.clone(), reason: p.reason.clone(),
+                                          summary: p.summary.chars().take(300).collect() };
+    crate::decisions::ask(&req, ANSWER_WAIT_SECS)
+}
+
+fn confirm_gate(ctx: &Ctx, actor: &Actor, code: &str) -> Result<(), String> {
+    let dir = confirm_dir_of(actor);
+    let actor_for_ask = actor.clone();
+    confirm_gate_in(ctx, &dir, actor, code, &mut |p| person_answer(&actor_for_ask, p))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The app name that `allowed_apps` of an agent uses for a program.
+fn app_key(program: &str) -> String {
+    let base = program.rsplit('/').next().unwrap_or(program).to_lowercase();
+    match base.as_str() {
+        "chromium" | "chromium-browser" | "google-chrome" | "google-chrome-stable" | "chrome" | "firefox" => "browser_sandbox".to_string(),
+        "thunderbird" | "evolution" | "geary" | "kmail" => "mail".to_string(),
+        "xterm" | "alacritty" | "kitty" | "foot" | "konsole" | "gnome-terminal" | "xfce4-terminal" | "urxvt" => "terminal".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Starts a program. On the agent's own display only a program the agent may run; on the person's desktop only under
+/// the release and with the person's yes.
+fn launch(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<String, String> {
+    let line = args["program"].as_str().or_else(|| args["text"].as_str()).unwrap_or("").trim().to_string();
+    let mut words = line.split_whitespace();
+    let Some(program) = words.next() else { return Err("NOT started. launch needs program.".to_string()) };
+    let rest: Vec<&str> = words.collect();
+    let base = program.rsplit('/').next().unwrap_or(program).to_lowercase();
+    if actor.kind == "agent" {
+        let ok = crate::agents::app_allowed_for_agent(ctx, &actor.name, &base)? || crate::agents::app_allowed_for_agent(ctx, &actor.name, &app_key(program))?;
+        if !ok {
+            return Err(format!("NOT started. The agent {} may not run {}. Its allowed programs are set by the person (penelope agents policy).", actor.name, base));
+        }
+    }
+    let path = if program.contains('/') { Some(PathBuf::from(program)) } else { crate::config::which(program) };
+    let Some(path) = path.filter(|p| p.is_file()) else { return Err(format!("NOT started. {} is not installed.", program)) };
+    let mut cmd = Command::new(&path);
+    cmd.args(&rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(display) = &actor.display {
+        on_display(&mut cmd, display);
+        let child = cmd.spawn().map_err(|e| format!("NOT started. {}: {}", program, e))?;
+        let pid = child.id();
+        LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).push((display.clone(), child));
+        return Ok(format!("started {} on {} (process {})", base, display, pid));
+    }
+    crate::cursor::input_allowed(ctx, "Starting a program on the person's desktop")?;
+    match crate::tools::ask_person(&format!("{} wants to start the program: {}", actor.label, line), "", "command", "") {
+        Some(true) => {}
+        Some(false) => return Err("NOT started. The person declined.".to_string()),
+        None => return Err("NOT started. Starting a program on the person's desktop needs the person's yes, and nobody can answer now.".to_string()),
+    }
+    let child = cmd.spawn().map_err(|e| format!("NOT started. {}: {}", program, e))?;
+    Ok(format!("started {} on the person's desktop (process {})", base, child.id()))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Finding a control on the real screen by its text
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Lower case without accents: "Öffnen" and the OCR text "Offnen" give the same word.
+pub fn fold(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            'ß' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            c if c.is_alphanumeric() => {
+                let l = c.to_lowercase().next().unwrap_or(c);
+                out.push(match l {
+                    'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+                    'ç' | 'ć' | 'č' => 'c',
+                    'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ě' => 'e',
+                    'ì' | 'í' | 'î' | 'ï' => 'i',
+                    'ñ' | 'ń' => 'n',
+                    'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+                    'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+                    'ý' | 'ÿ' => 'y',
+                    'š' | 'ś' => 's',
+                    'ž' | 'ź' => 'z',
+                    other => other,
+                });
+            }
+            _ => out.push(' '),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut prev = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let cur = row[j];
+            row[j] = (prev + usize::from(a[i - 1] != b[j - 1])).min(row[j] + 1).min(row[j - 1] + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// An element of a desktop capture: the id for `desktop_click` and its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elem {
+    pub id: String,
+    pub text: String,
+}
+
+/// The elements of a desktop capture. The id is the word before the `@x,y` place; a capture without places (level
+/// lean) puts the id as the last word with letters and digits before the text.
+pub fn parse_elements(capture: &str) -> Vec<Elem> {
+    let mut out = Vec::new();
+    for line in capture.lines() {
+        let (left, text) = match line.split_once(": ") {
+            Some((l, t)) => (l, t.trim().trim_matches('"').to_string()),
+            None => (line, String::new()),
+        };
+        let words: Vec<&str> = left.split_whitespace().collect();
+        let id = match words.iter().position(|w| w.starts_with('@') && w.contains(',')) {
+            Some(at) if at > 0 => Some(words[at - 1].to_string()),
+            _ => words.iter().rev().find(|w| {
+                let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                w.len() >= 2 && w.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) && w.chars().any(|c| c.is_ascii_digit())
+                    && w.chars().all(|c| c.is_ascii_alphanumeric())
+            }).map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()),
+        };
+        if let Some(id) = id.filter(|i| i.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)) {
+            out.push(Elem { id, text });
+        }
+    }
+    out
+}
+
+/// The places of a capture: the id and its `@x,y` of 0 to 999 on both axes.
+pub fn parse_places(capture: &str) -> Vec<(String, i64, i64)> {
+    let mut out = Vec::new();
+    for line in capture.lines() {
+        let left = line.split_once(": ").map(|(l, _)| l).unwrap_or(line);
+        let words: Vec<&str> = left.split_whitespace().collect();
+        let Some(at) = words.iter().position(|w| w.starts_with('@') && w.contains(',')) else { continue };
+        if at == 0 {
+            continue;
+        }
+        let Some((x, y)) = words[at][1..].split_once(',') else { continue };
+        if let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>()) {
+            out.push((words[at - 1].to_string(), x, y));
+        }
+    }
+    out
+}
+
+/// Element places of the last screen text, per actor, so a click by id can put the cursor on the element.
+static PLACES: Mutex<Option<HashMap<String, HashMap<String, (i64, i64)>>>> = Mutex::new(None);
+
+fn remember_places(actor: &Actor, text: &str) {
+    let places = parse_places(text);
+    if places.is_empty() {
+        return;
+    }
+    let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
+}
+
+/// The pixel of an element on the agent's display (the place is 0 to 999 of the display size).
+fn place_of(actor: &Actor, id: &str) -> Option<(i64, i64)> {
+    let display = actor.display.as_ref()?;
+    let (x, y) = PLACES.lock().ok()?.as_ref()?.get(&actor.slug())?.get(id).copied()?;
+    let mut cmd = Command::new("xdotool");
+    cmd.arg("getdisplaygeometry");
+    crate::cursor::on_x_display(&mut cmd, display);
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
+    let (w, h) = (it.next()?, it.next()?);
+    Some((x * w / 1000, y * h / 1000))
+}
+
+fn token_limit(len: usize) -> usize {
+    match len { 0..=3 => 0, 4..=7 => 1, _ => 2 }
+}
+
+/// The element whose text best matches `find`: the same text after folding, then a text that holds it, then a text
+/// whose words differ from the searched words by one or two letters (OCR errors).
+pub fn best_match<'a>(elems: &'a [Elem], find: &str) -> Option<&'a Elem> {
+    let want = fold(find);
+    if want.is_empty() {
+        return None;
+    }
+    let want_tokens: Vec<&str> = want.split(' ').collect();
+    let mut best: Option<(usize, usize, &Elem)> = None;
+    for e in elems {
+        let have = fold(&e.text);
+        let score = if have == want {
+            Some(0)
+        } else if have.contains(&want) {
+            Some(1 + have.len().saturating_sub(want.len()).min(50) / 5)
+        } else {
+            let have_tokens: Vec<&str> = have.split(' ').collect();
+            let mut total = 0usize;
+            let all = want_tokens.iter().all(|w| {
+                have_tokens.iter().map(|h| edit_distance(w, h)).filter(|d| *d <= token_limit(w.chars().count())).min().map(|d| { total += d; true }).unwrap_or(false)
+            });
+            all.then(|| 20 + total)
+        };
+        if let Some(sc) = score {
+            let better = match best { None => true, Some((bs, bl, _)) => sc < bs || (sc == bs && have.len() < bl) };
+            if better {
+                best = Some((sc, have.len(), e));
+            }
+        }
+    }
+    best.map(|(_, _, e)| e)
+}
+
+/// Captures the real screen, clicks the control whose text matches `find`, captures again. One call, so the capture
+/// and the click share one ScreenCodec session. The match ignores accents and small OCR errors.
+pub fn desktop_click_text(ctx: &Ctx, find: &str) -> Result<String, String> {
+    let mut before = tool(ctx, &json!({"action": "desktop", "find": find, "level": "lean", "full": true}))?;
+    let mut elems = parse_elements(&before);
+    if best_match(&elems, find).is_none() {
+        // The server's own filter is exact; take the whole capture and match here.
+        before = tool(ctx, &json!({"action": "desktop", "level": "lean", "full": true}))?;
+        elems = parse_elements(&before);
+    }
+    let Some(hit) = best_match(&elems, find).cloned() else {
+        return Err(format!("no element with the text \"{}\" on the screen. The capture was:\n{}", find, before));
+    };
+    let click = tool(ctx, &json!({"action": "desktop_click", "id": hit.id}))?;
+    let after = tool(ctx, &json!({"action": "desktop", "level": "lean"}))?;
+    Ok(format!("element {} \"{}\" · {}\n{}\n--- after the click ---\n{}", hit.id, hit.text, find, click, after))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The tool
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The extra arguments of an input action. `look` says whether ScreenCodec sends a new screen at all; `level`
+/// defaults to compact, which is much shorter than the full screen that ScreenCodec sends by default.
+fn input_extra(args: &Value, mut body: Value) -> Value {
+    if let Some(look) = args["look"].as_bool() {
+        body["look"] = json!(look);
+    }
+    body["level"] = json!(args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("compact"));
+    body
+}
+
+/// The ScreenCodec tools that a raw `call` may use: they look and change nothing.
+const READ_ONLY_TOOLS: [&str; 3] = ["screen", "zoom", "image"];
+
 /// The tool `screen`. The actions map onto the real tools of ScreenCodec 0.8.1. `click`, `type` and `select` take the
 /// element id from the last snapshot, which is what the click check compares; x and y only move Penelope's cursor and
-/// never replace the id. A tool the server did not list is refused with the list it did send.
+/// never replace the id. A tool the server did not list is refused with the list it did send. An input on the person's
+/// desktop needs the person's release (`cursor::input_allowed`); an input on the agent's own display does not.
 pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    let out = tool_inner(ctx, args, &actor);
+    if actor.display.is_some() && args["action"].as_str() != Some("tools") {
+        live_capture(&actor);
+    }
+    out
+}
+
+fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
     let action = args["action"].as_str().unwrap_or("");
     let level = args["level"].as_str().filter(|l| !l.is_empty());
     let with_level = |mut v: Value| { if let Some(l) = level { v["level"] = json!(l); } v };
@@ -208,10 +802,12 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
             }
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
+            remember_places(actor, &said);
             Ok(if said.trim().is_empty() { format!("opened {}", url) } else { said })
         }
         "snapshot" => {
             let said = call(ctx, "screen", with_level(json!({})))?;
+            remember_places(actor, &said);
             let mut out = if said.trim().is_empty() { "the snapshot is empty".to_string() } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
                 out.push_str(&format!("\n(question to answer from this text: {})", q));
@@ -220,11 +816,15 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
         }
         "click" => {
             let id = need_id("click")?;
-            let moved = match (args["x"].as_i64(), args["y"].as_i64()) {
-                (Some(x), Some(y)) => crate::cursor::move_to(ctx, x, y, "click"),
+            let given = match (args["x"].as_i64(), args["y"].as_i64()) {
+                (Some(x), Some(y)) => Some((x, y)),
                 _ => None,
             };
-            let said = call(ctx, "click", json!({"id": id}))?;
+            let moved = given.and_then(|(x, y)| crate::cursor::move_to(ctx, x, y, "click"));
+            let spot = given.or_else(|| place_of(actor, &id));
+            let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
+            remember_places(actor, &said);
+            crate::cursor::note_click(spot);
             Ok(format!("{}{}", moved.map(|m| format!("{} · ", m)).unwrap_or_default(), said))
         }
         "type" => {
@@ -233,7 +833,7 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
             if text.is_empty() {
                 return Err("NOT done. type needs text.".to_string());
             }
-            call(ctx, "type", json!({"id": id, "text": text}))
+            call(ctx, "type", input_extra(args, json!({"id": id, "text": text})))
         }
         "select" => {
             let id = need_id("select")?;
@@ -241,16 +841,16 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
             if let Some(option) = args["option"].as_str().filter(|o| !o.is_empty()) {
                 body["option"] = json!(option);
             }
-            call(ctx, "select", body)
+            call(ctx, "select", input_extra(args, body))
         }
         "key" => {
             let key = args["key"].as_str().unwrap_or("");
             if key.is_empty() {
                 return Err("NOT done. key needs a key name such as Tab, Escape or PageDown.".to_string());
             }
-            call(ctx, "key", json!({"name": key}))
+            call(ctx, "key", input_extra(args, json!({"name": key})))
         }
-        "scroll" => call(ctx, "scroll", json!({"dy": args["amount"].as_i64().unwrap_or(300)})),
+        "scroll" => call(ctx, "scroll", input_extra(args, json!({"dy": args["amount"].as_i64().unwrap_or(300)}))),
         "zoom" => {
             let n = |k: &str| args[k].as_i64().unwrap_or(0);
             call(ctx, "zoom", json!({"x0": n("x0"), "y0": n("y0"), "x1": n("x1"), "y1": n("y1")}))
@@ -263,17 +863,29 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
             call(ctx, "image", with_level(json!({"path": path})))
         }
         "desktop" => {
+            // A capture of the real screen with input switched on is the first step of a click: it needs the release.
+            let input_on = actor.display.is_none() && ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") != "off";
+            if input_on {
+                crate::cursor::input_allowed(ctx, "A desktop capture with input")?;
+            }
             let mut body = with_level(json!({}));
-            for key in ["scope", "find", "code"] {
+            for key in ["scope", "find", "code", "ids"] {
                 if let Some(v) = args[key].as_str().filter(|v| !v.is_empty()) { body[key] = json!(v); }
             }
+            if args["full"].as_bool() == Some(true) { body["full"] = json!(true); }
             call(ctx, "desktop", body)
         }
         "desktop_click" => {
+            crate::cursor::input_allowed(ctx, "A click on the desktop")?;
             let id = need_id("desktop_click")?;
             let mut body = json!({"id": id});
-            if let Some(code) = args["code"].as_str().filter(|c| !c.is_empty()) { body["code"] = json!(code); }
-            call(ctx, "desktop_click", body)
+            if let Some(code) = args["code"].as_str().filter(|c| !c.is_empty()) {
+                confirm_gate(ctx, actor, code)?;
+                body["code"] = json!(code);
+            }
+            let said = call(ctx, "desktop_click", body)?;
+            crate::cursor::note_click(None);
+            Ok(said)
         }
         "confirm" => {
             let code = args["code"].as_str().unwrap_or("");
@@ -281,14 +893,24 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
             if code.is_empty() || summary.is_empty() {
                 return Err("NOT done. confirm needs the code and the summary that ScreenCodec returned.".to_string());
             }
-            call(ctx, "confirm", json!({"code": code, "summary": summary}))
+            confirm_gate(ctx, actor, code)?;
+            let said = call(ctx, "confirm", input_extra(args, json!({"code": code, "summary": summary})))?;
+            crate::cursor::note_click(None);
+            Ok(said)
         }
+        "launch" => launch(ctx, actor, args),
         "call" => {
             let tool = args["tool"].as_str().unwrap_or("");
+            // Every tool that acts (open, click, type, select, key, scroll, desktop, desktop_click, confirm) has a typed
+            // action that carries the release and the confirm gate. The raw call reads only.
+            if !READ_ONLY_TOOLS.contains(&tool) {
+                return Err(format!("NOT done. A raw call may use only the read-only tools {}. Use the action {} of the screen tool, not a raw call: \
+                                    the release of the cursor and the confirm gate apply there.", READ_ONLY_TOOLS.join(", "), tool));
+            }
             let arguments = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
             call(ctx, tool, arguments)
         }
-        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, select, key, scroll, zoom, image, desktop, desktop_click, confirm, call, tools.", if other.is_empty() { "(none)" } else { other })),
+        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, select, key, scroll, zoom, image, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
     }
 }
 
@@ -299,6 +921,7 @@ mod tests {
 
     #[test]
     fn a_fake_screencodec_keeps_its_page_across_calls_and_checks_tool_names() {
+        let _state = crate::cursor::test_state("screenfake");
         reset();
         let dir = std::env::temp_dir().join(format!("penelope-screen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -340,7 +963,10 @@ for line in sys.stdin:
         let seen = tool(&ctx, &json!({"action": "snapshot", "question": "what is on the page?", "level": "lean"})).unwrap();
         assert!(seen.starts_with("screen:{\"level\": \"lean\"}") && seen.contains("question to answer"));
         let clicked = tool(&ctx, &json!({"action": "click", "id": "button1", "x": 12, "y": 34})).unwrap();
-        assert_eq!(clicked, "click:{\"id\": \"button1\"}");
+        // after an input the screen is compact by default
+        assert_eq!(clicked, "click:{\"id\": \"button1\", \"level\": \"compact\"}");
+        let quick = tool(&ctx, &json!({"action": "type", "id": "f1", "text": "hi", "look": false, "level": "lean"})).unwrap();
+        assert_eq!(quick, "type:{\"id\": \"f1\", \"level\": \"lean\", \"look\": false, \"text\": \"hi\"}");
         assert!(tool(&ctx, &json!({"action": "click", "x": 12, "y": 34})).unwrap_err().contains("needs the element id"));
         let names = tool(&ctx, &json!({"action": "tools"})).unwrap();
         assert!(names.contains("open: open a page") && names.contains("screen"));
@@ -354,6 +980,7 @@ for line in sys.stdin:
 
     #[test]
     fn without_screencodec_the_refusal_names_the_setting() {
+        let _state = crate::cursor::test_state("screennone");
         reset();
         let dir = std::env::temp_dir().join(format!("penelope-screen-none-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -362,6 +989,334 @@ for line in sys.stdin:
         let said = tool(&ctx, &json!({"action": "open", "url": "https://example.org"})).unwrap_err();
         assert!(said.contains("could not start") && said.contains("/nonexistent"), "{}", said);
         reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fake_env_screencodec(dir: &Path) -> PathBuf {
+        let script = dir.join("fake-env");
+        fs::write(&script, r#"#!/usr/bin/env python3
+import sys, json, os
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    method = m.get("method")
+    if method == "initialize":
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}}
+    elif method == "tools/list":
+        r = {"tools": [{"name": n, "description": n} for n in ["open", "screen", "click", "desktop", "desktop_click", "confirm"]]}
+    elif method == "tools/call":
+        keys = ["DISPLAY", "WAYLAND_DISPLAY", "SDL_MCP_CONFIRM_DIR", "SDL_MCP_INPUT_CMD", "SDL_MCP_SHOW", "SDL_MCP_DESKTOP", "SDL_MCP_DESKTOP_INPUT"]
+        r = {"content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "tool": m["params"]["name"], "env": {k: os.environ.get(k) for k in keys}})}], "isError": False}
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#).unwrap();
+        script
+    }
+
+    fn env_ctx(dir: &Path) -> Ctx {
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        ctx.cfg["screencodec"] = json!({"command": python, "args": fake_env_screencodec(dir).display().to_string(), "hosts": "", "images": "", "input_cmd": "/usr/bin/uinput-helper"});
+        ctx.cfg["cursor"] = json!({"enabled": false});
+        ctx
+    }
+
+    #[test]
+    fn two_agents_on_two_displays_keep_their_own_screencodec_with_its_own_environment() {
+        let state = crate::cursor::test_state("bridges");
+        reset();
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
+        let dir = std::env::temp_dir().join(format!("penelope-screen-bridges-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        let ask = |ctx: &Ctx| -> Value { serde_json::from_str(&tool(ctx, &json!({"action": "snapshot"})).unwrap()).unwrap() };
+        let one = { let _a = crate::cursor::enter(Actor::agent("one", Some(":201".into()))); ask(&ctx) };
+        let two = { let _a = crate::cursor::enter(Actor::agent("two", Some(":202".into()))); ask(&ctx) };
+        let one_again = { let _a = crate::cursor::enter(Actor::agent("one", Some(":201".into()))); ask(&ctx) };
+        let person = ask(&ctx);
+        assert_ne!(one["pid"], two["pid"], "two displays, two processes");
+        assert_eq!(one["pid"], one_again["pid"], "the process of one agent lives on");
+        assert_ne!(one["pid"], person["pid"]);
+        // the agent's ScreenCodec sees only its display, no Wayland, no uinput helper, a visible browser, desktop on
+        assert_eq!(one["env"]["DISPLAY"], ":201");
+        assert_eq!(two["env"]["DISPLAY"], ":202");
+        assert!(one["env"]["WAYLAND_DISPLAY"].is_null());
+        assert_eq!(one["env"]["SDL_MCP_INPUT_CMD"], "");
+        assert_eq!(one["env"]["SDL_MCP_SHOW"], "1");
+        assert_eq!((one["env"]["SDL_MCP_DESKTOP"].as_str(), one["env"]["SDL_MCP_DESKTOP_INPUT"].as_str()), (Some("on"), Some("on")));
+        // the person's session keeps the settings and the real display
+        assert_eq!(person["env"]["WAYLAND_DISPLAY"], "wayland-test");
+        assert_eq!(person["env"]["SDL_MCP_INPUT_CMD"], "/usr/bin/uinput-helper");
+        // every actor has its own confirm folder under the state folder
+        let confirm = |v: &Value| v["env"]["SDL_MCP_CONFIRM_DIR"].as_str().unwrap().to_string();
+        assert_eq!(confirm(&one), state.dir.join("screen-confirm").join("agent-one").display().to_string());
+        assert_eq!(confirm(&person), state.dir.join("screen-confirm").join("session").display().to_string());
+        assert_ne!(confirm(&one), confirm(&two));
+        // closing one display ends only its process
+        close_display(":201");
+        let two_again = { let _a = crate::cursor::enter(Actor::agent("two", Some(":202".into()))); ask(&ctx) };
+        assert_eq!(two["pid"], two_again["pid"]);
+        std::env::remove_var("WAYLAND_DISPLAY");
+        reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_on_the_real_desktop_needs_the_release_and_a_raw_call_cannot_go_around_it() {
+        let state = crate::cursor::test_state("desktopclick");
+        reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-desk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = env_ctx(&dir);
+        let refused = tool(&ctx, &json!({"action": "desktop_click", "id": "b1"})).unwrap_err();
+        assert!(refused.contains("has not released it"), "{}", refused);
+        let raw = tool(&ctx, &json!({"action": "call", "tool": "desktop_click", "arguments": {"id": "b1"}})).unwrap_err();
+        assert!(raw.contains("not a raw call"), "{}", raw);
+        assert!(tool(&ctx, &json!({"action": "call", "tool": "confirm", "arguments": {}})).unwrap_err().contains("not a raw call"));
+        // every tool that acts goes through its typed action, not through a raw call
+        for acting in ["click", "type", "select", "key", "scroll", "desktop", "open", "confirm", "desktop_click"] {
+            let said = tool(&ctx, &json!({"action": "call", "tool": acting, "arguments": {"id": "b1", "code": "1"}})).unwrap_err();
+            assert!(said.contains("read-only") && said.contains("not a raw call"), "{} -> {}", acting, said);
+        }
+        assert!(tool(&ctx, &json!({"action": "call", "tool": "screen", "arguments": {}})).is_ok(), "a raw call can still read");
+        // desktop capture with input switched on is the first step of a click
+        let mut with_input = ctx.clone();
+        with_input.cfg["screencodec"]["desktop_input"] = json!("ask");
+        assert!(tool(&with_input, &json!({"action": "desktop"})).unwrap_err().contains("has not released it"));
+        crate::cursor::grant(5, "Penelope");
+        let said = tool(&ctx, &json!({"action": "desktop_click", "id": "b1"})).unwrap();
+        assert!(said.contains("\"tool\": \"desktop_click\""), "{}", said);
+        // the click wrote the cursor file
+        let v: Value = serde_json::from_str(&fs::read_to_string(state.dir.join("cursor.json")).unwrap()).unwrap();
+        assert_eq!(v["click"], json!(true));
+        // launch on the person's desktop needs the yes of a person, and nobody can answer here
+        let launched = tool(&ctx, &json!({"action": "launch", "program": "sleep 30"})).unwrap_err();
+        assert!(launched.contains("needs the person's yes"), "{}", launched);
+        reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_on_an_agents_display_runs_only_allowed_programs() {
+        let _state = crate::cursor::test_state("launch");
+        let dir = std::env::temp_dir().join(format!("penelope-screen-launch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        crate::agents::save(&ctx, &crate::agents::parse("$worker1(role=worker,goal=\"check\")").unwrap()).unwrap();
+        crate::agents::set_policy(&ctx, "worker1", "", "none", "local", &["sleep".to_string()]).unwrap();
+        let _a = crate::cursor::enter(Actor::agent("worker1", Some(":203".into())));
+        assert_eq!(app_key("/usr/bin/chromium"), "browser_sandbox");
+        assert_eq!(app_key("thunderbird"), "mail");
+        let refused = tool(&ctx, &json!({"action": "launch", "program": "touch /tmp/never-made-by-penelope"})).unwrap_err();
+        assert!(refused.contains("may not run touch"), "{}", refused);
+        assert!(tool(&ctx, &json!({"action": "launch"})).unwrap_err().contains("needs program"));
+        let said = tool(&ctx, &json!({"action": "launch", "program": "sleep 30"})).unwrap();
+        assert!(said.starts_with("started sleep on :203"), "{}", said);
+        {
+            let mut list = LAUNCHED.lock().unwrap();
+            assert!(list.iter().any(|(d, _)| d == ":203"));
+            list.retain_mut(|(d, c)| if d == ":203" { let _ = c.kill(); let _ = c.wait(); false } else { true });
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pending_in(dir: &Path, risk: &str, reason: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("pending.json"), json!({"code": "123456", "summary": "Click Pay now", "risk": risk, "reason": reason, "id": "b3"}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_confirm_channel_declines_purchases_of_agents_and_lets_the_person_decide_the_rest() {
+        let _state = crate::cursor::test_state("confirm");
+        let dir = std::env::temp_dir().join(format!("penelope-screen-confirm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        crate::agents::save(&ctx, &crate::agents::parse("$mailer(role=worker,goal=\"check\")").unwrap()).unwrap();
+        crate::agents::set_policy(&ctx, "mailer", "", "allow", "local", &[]).unwrap();
+        crate::agents::save(&ctx, &crate::agents::parse("$nomail(role=worker,goal=\"check\")").unwrap()).unwrap();
+        let confirm = dir.join("confirm");
+        let never = &mut |_: &Pending| -> Option<bool> { panic!("nobody may be asked") };
+        let agent = |n: &str| Actor::agent(n, Some(":210".into()));
+        // payment and transfer: an autonomous actor is declined, whatever the person could say
+        for risk in ["payment", "transfer"] {
+            pending_in(&confirm, risk, "x");
+            let said = confirm_gate_in(&ctx, &confirm, &agent("mailer"), "123456", never).unwrap_err();
+            assert!(said.contains("Agenten dürfen keine Käufe oder Überweisungen abschließen"), "{}", said);
+            assert_eq!(fs::read_to_string(confirm.join("declined")).unwrap(), "123456");
+            assert!(!confirm.join("approved").exists());
+            fs::remove_file(confirm.join("declined")).unwrap();
+        }
+        // a click on a real screen with the risk word pay is a purchase too
+        pending_in(&confirm, "desktop click", "risk word: buy");
+        assert!(confirm_gate_in(&ctx, &confirm, &Actor::factory("nightly"), "123456", never).unwrap_err().contains("keine Käufe"));
+        fs::remove_file(confirm.join("declined")).unwrap();
+        // sending messages: an agent with mail access allow is approved without a question
+        pending_in(&confirm, "sending messages", "x");
+        confirm_gate_in(&ctx, &confirm, &agent("mailer"), "123456", never).unwrap();
+        assert_eq!(fs::read_to_string(confirm.join("approved")).unwrap(), "123456");
+        fs::remove_file(confirm.join("approved")).unwrap();
+        // without mail access, and with nobody to ask: refused, nothing written
+        let nobody = &mut |_: &Pending| -> Option<bool> { None };
+        let said = confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", nobody).unwrap_err();
+        assert!(said.contains("needs the person's yes"), "{}", said);
+        assert!(!confirm.join("approved").exists() && !confirm.join("declined").exists());
+        // the person's yes and no
+        assert!(confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", &mut |p| { assert_eq!(p.summary, "Click Pay now"); Some(true) }).is_ok());
+        assert_eq!(fs::read_to_string(confirm.join("approved")).unwrap(), "123456");
+        fs::remove_file(confirm.join("approved")).unwrap();
+        let said = confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", &mut |_| Some(false)).unwrap_err();
+        assert!(said.contains("declined"), "{}", said);
+        assert_eq!(fs::read_to_string(confirm.join("declined")).unwrap(), "123456");
+        fs::remove_file(confirm.join("declined")).unwrap();
+        // a person's purchase is the person's call
+        pending_in(&confirm, "payment", "x");
+        assert!(confirm_gate_in(&ctx, &confirm, &Actor::session("Plan"), "123456", &mut |_| Some(true)).is_ok());
+        // a wrong code or no pending click goes on to ScreenCodec, which refuses it itself
+        assert!(confirm_gate_in(&ctx, &confirm, &agent("mailer"), "000000", never).is_ok());
+        fs::remove_file(confirm.join("pending.json")).unwrap();
+        assert!(confirm_gate_in(&ctx, &confirm, &agent("mailer"), "123456", never).is_ok());
+        // a file that a model wrote is no answer: `approved` is removed before the gate decides, and nobody was asked
+        pending_in(&confirm, "clicking", "x");
+        fs::write(confirm.join("approved"), "123456").unwrap();
+        let said = confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", nobody).unwrap_err();
+        assert!(said.contains("needs the person's yes"), "{}", said);
+        assert!(!confirm.join("approved").exists(), "the stray file is gone, ScreenCodec cannot read it");
+        // a stray `approved` of a click that has no pending entry is removed too
+        fs::remove_file(confirm.join("pending.json")).unwrap();
+        fs::write(confirm.join("approved"), "123456").unwrap();
+        assert!(confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", never).is_ok());
+        assert!(!confirm.join("approved").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_answer_to_a_waiting_click_comes_from_the_registry_of_the_person_and_not_from_a_file() {
+        let state = crate::cursor::test_state("answers");
+        crate::decisions::reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-answers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let actor = Actor::agent("nomail", Some(":211".into()));
+        let confirm = confirm_dir_of(&actor);
+        pending_in(&confirm, "clicking", "x");
+        assert!(confirm.starts_with(&state.dir));
+        // a shell writes the file the old design trusted: nothing is clicked, and nobody is asked twice
+        fs::write(confirm.join("approved"), "123456").unwrap();
+        let req = crate::decisions::Request { slug: actor.slug(), code: "123456".into(), label: "nomail".into(), risk: "clicking".into(), reason: String::new(), summary: "Click Pay now".into() };
+        let waiting = std::thread::spawn({ let req = req.clone(); move || crate::decisions::ask(&req, 1) });
+        let nothing = waiting.join().unwrap();
+        assert_eq!(nothing, None, "one second, no answer of the person");
+        assert!(!crate::decisions::answer(&actor.slug(), "123456", true), "the wait ended and took its request away");
+        // the person's yes, in process, while the gate waits
+        let asking = std::thread::spawn({ let req = req.clone(); move || crate::decisions::ask(&req, 5) });
+        for _ in 0..40 {
+            if crate::decisions::pending().iter().any(|r| r.code == "123456") { break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(crate::decisions::answer(&actor.slug(), "123456", true));
+        assert_eq!(asking.join().unwrap(), Some(true));
+        // the gate writes `approved` after that yes only
+        let p = read_pending(&confirm).unwrap();
+        assert!(confirm_gate_in(&ctx, &confirm, &actor, "123456", &mut |_| Some(true)).is_ok());
+        assert_eq!(fs::read_to_string(confirm.join("approved")).unwrap(), p.code);
+        crate::decisions::reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_payment_rule_is_one_function_for_the_core_and_the_interfaces() {
+        assert!(payment_like_risk("payment", "") && payment_like_risk("Transfer of money", ""));
+        assert!(payment_like_risk("desktop click", "risk word: Pay") && payment_like_risk("desktop click", "risk word: kaufen"));
+        assert!(!payment_like_risk("desktop click", "risk word: send") && !payment_like_risk("sending messages", ""));
+    }
+
+    #[test]
+    fn the_places_of_a_screen_text_are_read_for_the_cursor() {
+        let text = "k.dom button4 @47,92: \"Speichern\"\nk.dom icon1 @58,34 darkgray sym1\nk.mcp screen 1, level full, cursor @500,500.\nk.dom text4 @427,286 for=field1: \"Suche\"";
+        assert_eq!(parse_places(text), vec![("button4".to_string(), 47, 92), ("icon1".to_string(), 58, 34), ("text4".to_string(), 427, 286)]);
+        let actor = Actor::agent("p1", None);
+        remember_places(&actor, text);
+        assert!(place_of(&actor, "button4").is_none(), "only an agent display has a size to scale to");
+    }
+
+    #[test]
+    fn the_matcher_finds_oeffnen_in_the_ocr_text_offnen() {
+        assert_eq!(fold("Öffnen"), "offnen");
+        assert_eq!(fold("Straße  schließen!"), "strasse schliessen");
+        let capture = "k7.mcp | real screen 1920x1080, level lean\n\
+                       k7.pix | b12 @104,88 button: \"Offnen\"\n\
+                       k7.pix | b13 @300,88 button: \"Abbrechen\"\n\
+                       k7.pix |  t4 @500,90: \"Datei offnen mit einem anderen Programm\"\n\
+                       k7.pix | b14 @120,400 button: \"Speichern unter\"";
+        let elems = parse_elements(capture);
+        assert_eq!(elems.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["b12", "b13", "t4", "b14"]);
+        assert_eq!(best_match(&elems, "Öffnen").unwrap().id, "b12", "the exact folded text beats the longer one");
+        assert_eq!(best_match(&elems, "abbrechn").unwrap().id, "b13", "one letter off");
+        assert_eq!(best_match(&elems, "speichern").unwrap().id, "b14", "a part of the text");
+        assert_eq!(best_match(&elems, "Speichren unter").unwrap().id, "b14", "fuzzy on every word");
+        assert!(best_match(&elems, "Löschen").is_none());
+        assert!(best_match(&elems, "zz").is_none());
+        // lean has no places: the id is the last word with letters and digits before the text
+        let lean = parse_elements("k7.pix | b12 button: \"Hilfe\"");
+        assert_eq!(lean, vec![Elem { id: "b12".into(), text: "Hilfe".into() }]);
+    }
+
+    #[test]
+    fn a_virtual_display_starts_records_itself_and_stops_with_its_state() {
+        let _state = crate::cursor::test_state("xvfb");
+        if crate::config::which("Xvfb").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("penelope-screen-xvfb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let display = VirtualDisplay::start(&ctx, "xvfbtest").unwrap();
+        let n: u32 = display.display.trim_start_matches(':').parse().unwrap();
+        assert!(n >= 100 && Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists());
+        let state: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("agents/desktops/xvfbtest/state.json")).unwrap()).unwrap();
+        assert_eq!((state["display"].as_str(), state["pid"].as_u64()), (Some(display.display.as_str()), Some(display.pid as u64)));
+        // a second display takes the next free number
+        let second = VirtualDisplay::start(&ctx, "xvfbtest2").unwrap();
+        assert_ne!(second.display, display.display);
+        // live.png of the display
+        let actor = Actor::agent("xvfbtest", Some(display.display.clone()));
+        live_capture(&actor);
+        if crate::config::which("import").is_some() {
+            let png = ctx.root.join("agents/desktops/xvfbtest/screenshots/live.png");
+            assert!(fs::metadata(&png).map(|m| m.len() > 100).unwrap_or(false), "live.png missing");
+        }
+        // the server of the display wants the cookie: a client without it is refused, a client with it is served
+        if crate::config::which("xdotool").is_some() {
+            assert!(ctx.root.join("agents/desktops/xvfbtest/Xauthority").is_file());
+            let bare = Command::new("xdotool").arg("getdisplaygeometry").env("DISPLAY", &display.display).env_remove("WAYLAND_DISPLAY")
+                .env("XAUTHORITY", "/nonexistent").output().unwrap();
+            assert!(!bare.status.success(), "a client without the cookie must be refused");
+            let mut ok = Command::new("xdotool");
+            ok.arg("getdisplaygeometry");
+            crate::cursor::on_x_display(&mut ok, &display.display);
+            let said = ok.output().unwrap();
+            assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+        }
+        // a second Xvfb on a number that a live server holds does not count as up, although the socket exists
+        let n: u32 = display.display.trim_start_matches(':').parse().unwrap();
+        let cookie = ctx.root.join("agents/desktops/xvfbtest/other-cookie");
+        write_cookie(&cookie, n).unwrap();
+        let clash = bring_up(&crate::config::which("Xvfb").unwrap(), n, &cookie);
+        assert!(clash.is_err(), "the socket of the first server must not pass for the second");
+        assert!(Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists(), "the first server is untouched");
+        let name = display.display.clone();
+        drop(display);
+        drop(second);
+        assert!(!Path::new(&format!("/tmp/.X11-unix/X{}", name.trim_start_matches(':'))).exists(), "the socket of {} is still there", name);
+        let state: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("agents/desktops/xvfbtest/state.json")).unwrap()).unwrap();
+        assert!(state["display"].is_null() && state["pid"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 }

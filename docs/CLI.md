@@ -106,6 +106,12 @@ penelope screen demo URL      open a page and read it as text in one process
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
+penelope screen grant         refused: the release is made in the desktop app or with /screen grant [MINUTES]
+                              in the terminal interface, and it lives in the memory of that process
+penelope screen status        released or not, and who acts
+penelope screen launch PROGRAM
+                              start a program (the person's desktop: needs the release and a yes)
+penelope agents user-desktop  refused: set it in the terminal interface (/agents user-desktop NAME on|off) or the desktop app
 penelope cursor X Y [--click] move Penelope's own cursor, or click there
 ```
 
@@ -299,7 +305,7 @@ The `$` in an agent call needs quotes in a shell: `penelope orchestrate '$name(g
 | `f12` | save the screen as an SVG picture under `.penelope/screens/` |
 | `ctrl+c` | empty the input, leave when it is empty |
 
-Slash commands: `/new` (or F5), `/model` (`r` role models, `e` effort), `/providers` (connect a provider), `/sessions`, `/setup`, `/undo`, `/jobs`, `/scout [auto|web|offer|off]`, `/crew`, `/map`, `/go TEXT`, `/note TEXT`, `/btw TEXT`, `/rules [session|global] TEXT`, `/forge TOPIC`, `/new plugin|mod|factory|app DESCRIPTION`, `/unravel`, `/forget TEXT`, `/stats`, `/cost`, `/context TEXT`, `/route [auto|fixed]`, `/escalate`, `/tools`, `/agents`, `/orchestrate GOAL`, `/cluster GOAL [--profile NAME]`, `/clusters`, `/brain [write]`, `/mcp [probe|add NAME COMMAND|remove NAME|allow NAME|deny NAME|call SERVER TOOL JSON]`, `/screen tools|open URL|see|click ID|desktop`, `/cursor X Y [click]`, `/export`, `/price MODEL IN OUT`, `/auto`, `/learn`, `/skills`, `/consolidate`, `/mode [NAME]`, `/send MODE TASK`, `/back`, `/login [NAME]`, `/logout NAME`, `/auth [verify]`, `/rewind N`, `/budget [EUR]`, `/sandbox on|off`, `/permissions`, `/input [install|enable]`, `/audit`, `/update`, `/plugins`, `/plugin:command ARGS`, `/search fanout on|off`, `/doctor`, `/copy`, `/shot`, `/sidebar`, `/help`, `/quit`.
+Slash commands: `/new` (or F5), `/model` (`r` role models, `e` effort), `/providers` (connect a provider), `/sessions`, `/setup`, `/undo`, `/jobs`, `/scout [auto|web|offer|off]`, `/crew`, `/map`, `/go TEXT`, `/note TEXT`, `/btw TEXT`, `/rules [session|global] TEXT`, `/forge TOPIC`, `/new plugin|mod|factory|app DESCRIPTION`, `/unravel`, `/forget TEXT`, `/stats`, `/cost`, `/context TEXT`, `/route [auto|fixed]`, `/escalate`, `/tools`, `/agents`, `/orchestrate GOAL`, `/cluster GOAL [--profile NAME]`, `/clusters`, `/brain [write]`, `/mcp [probe|add NAME COMMAND|remove NAME|allow NAME|deny NAME|call SERVER TOOL JSON]`, `/screen tools|open URL|see|click ID|desktop|desktop-click TEXT|grant [MINUTES]|revoke|status|launch PROGRAM`, `/cursor X Y [click]`, `/export`, `/price MODEL IN OUT`, `/auto`, `/learn`, `/skills`, `/consolidate`, `/mode [NAME]`, `/send MODE TASK`, `/back`, `/login [NAME]`, `/logout NAME`, `/auth [verify]`, `/rewind N`, `/budget [EUR]`, `/sandbox on|off`, `/permissions`, `/input [install|enable]`, `/audit`, `/update`, `/plugins`, `/plugin:command ARGS`, `/search fanout on|off`, `/doctor`, `/copy`, `/shot`, `/sidebar`, `/help`, `/quit`.
 
 One prompt may hold several commands, separated by a newline or `;;`:
 

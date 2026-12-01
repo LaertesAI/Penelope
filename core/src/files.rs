@@ -526,16 +526,26 @@ pub fn extract_zip(archive: &Path, target: &Path) -> Result<Unpacked, String> {
 /// is joined again. The base is canonical too, so on macOS (/var is /private/var) and Windows (\\?\C:\) both
 /// sides have the same form.
 pub(crate) fn real_target(target: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut at = target;
+    // The longest prefix that exists is canonicalized. The rest, which does not exist yet, is joined lexically: a `..` in
+    // it removes the part before it, so `new/../../x` is `x` and not a path that looks like it is below `new`.
+    let parts: Vec<Component> = target.components().collect();
+    let mut n = parts.len();
     loop {
-        if let Ok(real) = std::fs::canonicalize(at) {
-            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        let prefix: PathBuf = parts[..n].iter().collect();
+        if let Ok(real) = std::fs::canonicalize(&prefix) {
+            return parts[n..].iter().fold(real, |mut p, part| {
+                match part {
+                    Component::ParentDir => { p.pop(); }
+                    Component::CurDir => {}
+                    other => p.push(other.as_os_str()),
+                }
+                p
+            });
         }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => { rest.push(name.to_os_string()); at = parent; }
-            _ => return target.to_path_buf(),
+        if n == 0 {
+            return target.to_path_buf();
         }
+        n -= 1;
     }
 }
 
@@ -607,6 +617,9 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
     }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &p) {
+        return refusal;
     }
     if p.is_dir() {
         return format!("{} is a folder", show(&p));
@@ -753,6 +766,9 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &p) {
+        return refusal;
     }
     let raw = match fs::read_to_string(&p) {
         Ok(t) => t,

@@ -76,6 +76,7 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
                 json!({"id": id, "title": title, "dir": dir, "started": now()})
             }
         };
+        crate::cursor::set_session_label(entry["title"].as_str().unwrap_or(""));
         entry["last"] = json!(now());
         entry["turns"] = json!(turns);
         entry["in"] = json!(tokens.0);

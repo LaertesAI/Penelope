@@ -171,7 +171,9 @@ pub fn state_dir() -> std::path::PathBuf {
 
 /// True for a path inside the state directory. `write` and `edit` refuse it.
 pub fn is_state_path(p: &std::path::Path) -> bool {
-    p.starts_with(state_dir())
+    // Both sides are resolved through every existing folder: `~/.penelope/x/../state/f` and a symlink into the folder
+    // are the folder.
+    crate::files::real_target(p).starts_with(crate::files::real_target(&state_dir()))
 }
 
 fn events_dir(ctx: &Ctx, id: &str) -> std::path::PathBuf {
