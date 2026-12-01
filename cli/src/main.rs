@@ -751,6 +751,26 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "agents" if args.get(1).map(String::as_str) == Some("capacity") => {
+            let cap = agents::probe_desktop_capacity(&ctx);
+            println!("{}", cap["reason"].as_str().unwrap_or(""));
+            println!("tier: {} · max_virtual_desktops: {} · active: {}",
+                cap["tier"].as_str().unwrap_or("?"),
+                cap["max_virtual_desktops"].as_u64().unwrap_or(0),
+                cap["active_virtual_desktops"].as_u64().unwrap_or(0));
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("desktop") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("");
+            let on = args.get(3).map(String::as_str).unwrap_or("");
+            if name.is_empty() || !matches!(on, "on" | "off") {
+                loom::warn("usage: penelope agents desktop NAME on|off");
+                std::process::exit(2);
+            }
+            match agents::set_virtual_desktop(&ctx, name, on == "on") {
+                Ok(res) => println!("${} virtual_desktop={}\n{}", name, on, res["capacity"]["reason"].as_str().unwrap_or("")),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "agents" if args.get(1).map(String::as_str) == Some("remove") => {
             let name = args.get(2).map(String::as_str).unwrap_or("");
             if name.is_empty() { loom::warn("usage: penelope agents remove NAME"); std::process::exit(2); }

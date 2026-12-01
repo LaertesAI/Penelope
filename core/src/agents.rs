@@ -205,24 +205,209 @@ fn registry(ctx: &Ctx) -> std::path::PathBuf {
 /// Stores the settings of an agent under its name. The goal is left out: it can hold private text.
 pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let was_archived = all.iter().find(|a| a["name"].as_str() == Some(spec.name.as_str())).and_then(|a| a["archived"].as_bool()).unwrap_or(false);
+    let prev = all.iter().find(|a| a["name"].as_str() == Some(spec.name.as_str()));
+    let was_archived = prev.and_then(|a| a["archived"].as_bool()).unwrap_or(false);
+    let had_desktop = prev.and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false);
     all.retain(|a| a["name"].as_str() != Some(spec.name.as_str()));
     all.push(json!({"name": spec.name, "role": spec.role, "thinking": spec.thinking, "max_sub_agents": spec.max_sub_agents,
                     "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
                     "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
-                    "archived": was_archived}));
+                    "archived": was_archived, "virtual_desktop": had_desktop}));
     all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
 }
 
-/// Archives or restores a stored agent in `.penelope/agents.json`.
+/// Archives or restores a stored agent in `.penelope/agents.json`. Archiving releases its virtual desktop slot.
 pub fn set_archived(ctx: &Ctx, name: &str, archived: bool) -> Result<(), String> {
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(name)) else {
         return Err(format!("no stored agent '{}'", name));
     };
     entry["archived"] = json!(archived);
+    if archived {
+        entry["virtual_desktop"] = json!(false);
+    }
     fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
+}
+
+#[cfg(windows)]
+fn memory_gb() -> (f64, f64) {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0, ull_total_phys: 0, ull_avail_phys: 0,
+        ull_total_page_file: 0, ull_avail_page_file: 0,
+        ull_total_virtual: 0, ull_avail_virtual: 0, ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
+    if ok != 0 {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        (ms.ull_total_phys as f64 / gib, ms.ull_avail_phys as f64 / gib)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn memory_gb() -> (f64, f64) {
+    let raw = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
+    }
+    (total_kb as f64 / (1024.0 * 1024.0), avail_kb as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn memory_gb() -> (f64, f64) {
+    let out = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok();
+    let total = out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+    (total, (total * 0.5).max(0.0))
+}
+
+fn detect_desktop_backends() -> Vec<String> {
+    let mut list = Vec::new();
+    #[cfg(windows)]
+    {
+        list.push("win_desktop".to_string());
+        let browsers = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ];
+        if browsers.iter().any(|p| std::path::Path::new(p).is_file()) {
+            list.push("browser_sandbox".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for bin in ["Xvfb", "xvfb-run"] {
+            if std::process::Command::new("which").arg(bin).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+                list.push("xvfb".to_string());
+                break;
+            }
+        }
+        for bin in ["chromium", "google-chrome", "chromium-browser"] {
+            if std::process::Command::new("which").arg(bin).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+                list.push("browser_sandbox".to_string());
+                break;
+            }
+        }
+    }
+    let docker_cmd = if cfg!(windows) { "docker.exe" } else { "docker" };
+    if std::process::Command::new(docker_cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+        list.push("docker".to_string());
+    }
+    list
+}
+
+/// Pure capacity evaluator so both live hardware checks and unit tests share the exact same gate.
+pub fn evaluate_desktop_capacity(cpu_cores: usize, ram_total_gb: f64, ram_free_gb: f64, backends: &[String]) -> Value {
+    let cap = if ram_total_gb >= 32.0 { 6 } else { 4 };
+    let (max_desktops, tier, reason) = if backends.is_empty() {
+        (0usize, "unsupported", "Kein Virtual-Desktop-Backend gefunden (z. B. Browser-Sandbox, Docker oder Xvfb).".to_string())
+    } else if cpu_cores < 4 || ram_total_gb < 8.0 {
+        (0usize, "unsupported", format!("System unter Mindestgrenze ({} Kerne, {:.1} GB RAM; benötigt mind. 4 Kerne und 8 GB RAM).", cpu_cores, ram_total_gb))
+    } else if ram_free_gb < 3.0 {
+        (0usize, "unsupported", format!("Zu wenig freier RAM ({:.1} GB frei; benötigt mind. 3.0 GB frei für einen virtuellen Agent-Desktop).", ram_free_gb))
+    } else {
+        let by_ram = ((ram_free_gb - 2.0) / 2.0).floor().max(1.0) as usize;
+        let by_cpu = ((cpu_cores.saturating_sub(2)) / 2).max(1);
+        let max_d = by_ram.min(by_cpu).min(cap);
+        let tier = if max_d >= 4 { "workstation" } else if max_d >= 2 { "standard" } else { "light" };
+        let reason = format!(
+            "{} Kerne, {:.1} GB RAM ({:.1} GB frei), Backends: {} → bis zu {} virtuelle{} Agent-Desktop{} tragbar.",
+            cpu_cores, ram_total_gb, ram_free_gb, backends.join(", "), max_d,
+            if max_d == 1 { "r" } else { "" }, if max_d == 1 { "" } else { "s" }
+        );
+        (max_d, tier, reason)
+    };
+    json!({
+        "cpu_cores": cpu_cores,
+        "ram_total_gb": (ram_total_gb * 10.0).round() / 10.0,
+        "ram_free_gb": (ram_free_gb * 10.0).round() / 10.0,
+        "backends": backends,
+        "max_virtual_desktops": max_desktops,
+        "can_host": max_desktops > 0,
+        "tier": tier,
+        "reason": reason,
+    })
+}
+
+/// Runs a real hardware & backend capacity test and stores the snapshot in `.penelope/desktop-capacity.json`.
+pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
+    let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (ram_total_gb, ram_free_gb) = memory_gb();
+    let backends = detect_desktop_backends();
+    let mut res = evaluate_desktop_capacity(cpu_cores, ram_total_gb, ram_free_gb, &backends);
+    let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
+    let active_desktops = all.iter().filter(|a| !a["archived"].as_bool().unwrap_or(false) && a["virtual_desktop"].as_bool().unwrap_or(false)).count();
+    let checked_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    res["active_virtual_desktops"] = json!(active_desktops);
+    res["checked_at"] = json!(checked_at);
+    let _ = fs::create_dir_all(&ctx.root);
+    let _ = fs::write(ctx.root.join("desktop-capacity.json"), serde_json::to_string_pretty(&res).unwrap());
+    res
+}
+
+/// Enables or disables a dedicated isolated virtual desktop for one agent — gated by a live system capacity test.
+pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value, String> {
+    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let idx = all.iter().position(|a| a["name"].as_str() == Some(name)).ok_or_else(|| format!("no stored agent '{}'", name))?;
+    if all[idx]["archived"].as_bool().unwrap_or(false) && enabled {
+        return Err(format!("Agent '{}' ist archiviert. Bitte zuerst wiederherstellen.", name));
+    }
+    let cap = probe_desktop_capacity(ctx);
+    if enabled {
+        if !cap["can_host"].as_bool().unwrap_or(false) {
+            return Err(format!("System-Test nicht bestanden: {}", cap["reason"].as_str().unwrap_or("zu wenig Ressourcen")));
+        }
+        let max_d = cap["max_virtual_desktops"].as_u64().unwrap_or(0) as usize;
+        let already = all[idx]["virtual_desktop"].as_bool().unwrap_or(false);
+        let active_other = all.iter().enumerate()
+            .filter(|(i, a)| *i != idx && !a["archived"].as_bool().unwrap_or(false) && a["virtual_desktop"].as_bool().unwrap_or(false))
+            .count();
+        if !already && active_other >= max_d {
+            return Err(format!("Kapazitätslimit erreicht: bereits {}/{} virtuelle Agent-Desktops aktiv.", active_other, max_d));
+        }
+        let desk_dir = ctx.root.join("agents").join("desktops").join(name);
+        fs::create_dir_all(desk_dir.join("profile")).map_err(|e| format!("cannot create desktop profile: {}", e))?;
+        fs::create_dir_all(desk_dir.join("screenshots")).map_err(|e| format!("cannot create desktop screenshots: {}", e))?;
+        let state = json!({
+            "agent": name,
+            "backend": cap["backends"][0].as_str().unwrap_or("browser_sandbox"),
+            "profile_dir": desk_dir.join("profile").to_string_lossy(),
+            "screenshots_dir": desk_dir.join("screenshots").to_string_lossy(),
+            "capacity_tier": cap["tier"],
+        });
+        fs::write(desk_dir.join("state.json"), serde_json::to_string_pretty(&state).unwrap())
+            .map_err(|e| format!("cannot write desktop state: {}", e))?;
+    }
+    all[idx]["virtual_desktop"] = json!(enabled);
+    fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))?;
+    let mut rows = rows_json(ctx);
+    rows["capacity"] = probe_desktop_capacity(ctx);
+    Ok(rows)
 }
 
 /// Removes a stored agent from `.penelope/agents.json`.
@@ -277,6 +462,10 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
             "archived": is_archived,
+            "virtual_desktop": a["virtual_desktop"].as_bool().unwrap_or(false),
+            "desktop_dir": if a["virtual_desktop"].as_bool().unwrap_or(false) {
+                ctx.root.join("agents").join("desktops").join(&name).to_string_lossy().to_string()
+            } else { String::new() },
             "runs": counts.get(&name).copied().unwrap_or(0),
         });
         if is_archived {
@@ -734,6 +923,42 @@ mod tests {
         assert_eq!(rows_json(&ctx)["archived"].as_array().unwrap().len(), 0);
         remove(&ctx, "reviewer").unwrap();
         assert_eq!(rows_json(&ctx)["agents"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_capacity_gate_blocks_underpowered_systems_and_caps_strong_ones() {
+        let low = evaluate_desktop_capacity(2, 4.0, 1.5, &["win_desktop".into()]);
+        assert_eq!(low["can_host"], false);
+        assert_eq!(low["max_virtual_desktops"], 0);
+        let low_free = evaluate_desktop_capacity(8, 16.0, 2.0, &["win_desktop".into()]);
+        assert_eq!(low_free["can_host"], false);
+        let std_box = evaluate_desktop_capacity(8, 16.0, 9.0, &["win_desktop".into(), "browser_sandbox".into()]);
+        assert_eq!(std_box["can_host"], true);
+        assert_eq!(std_box["max_virtual_desktops"], 3);
+        assert_eq!(std_box["tier"], "standard");
+        let ws = evaluate_desktop_capacity(24, 64.0, 40.0, &["win_desktop".into(), "docker".into()]);
+        assert_eq!(ws["max_virtual_desktops"], 6);
+        assert_eq!(ws["tier"], "workstation");
+    }
+
+    #[test]
+    fn live_system_probe_returns_real_metrics_and_gates_virtual_desktop() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-desk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let cap = probe_desktop_capacity(&ctx);
+        assert!(cap["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+        assert!(cap["ram_total_gb"].as_f64().unwrap_or(0.0) > 0.0);
+        let spec = parse("$worker1(role=worker,goal=\"test\")").unwrap();
+        save(&ctx, &spec).unwrap();
+        if cap["can_host"].as_bool().unwrap_or(false) {
+            let rows = set_virtual_desktop(&ctx, "worker1", true).unwrap();
+            assert_eq!(rows["active"][0]["virtual_desktop"], true);
+            assert!(dir.join(".penelope/agents/desktops/worker1/state.json").is_file());
+            set_archived(&ctx, "worker1", true).unwrap();
+            assert_eq!(rows_json(&ctx)["archived"][0]["virtual_desktop"], false);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
