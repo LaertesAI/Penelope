@@ -11,6 +11,7 @@
 // The default settings are one json! literal with more keys than the default macro recursion allows.
 #![recursion_limit = "256"]
 
+pub mod access;
 pub mod acp;
 pub mod advise;
 pub mod agents;
@@ -26,6 +27,7 @@ pub mod brain;
 pub mod brief;
 pub mod calibrate;
 pub mod clarify;
+pub mod cloud;
 pub mod clusters;
 pub mod compact;
 pub mod histconv;
@@ -51,6 +53,7 @@ pub mod files;
 pub mod forge;
 pub mod fslock;
 pub mod gates;
+pub mod git;
 pub mod graph;
 pub mod inbox;
 pub mod jobs;

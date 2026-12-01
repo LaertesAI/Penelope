@@ -50,6 +50,31 @@ pub enum Event {
     /// or the workflow name of a `workflow_run` (the `title` of its background card). Empty for scouts and agents.
     Run { id: String, kind: String, title: String, phase: String, done: u32, total: u32, eur: f64, state: String,
           #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String> },
+    /// The whole result of a shell tool call (`run`, `job_start`, `job_read`, `run_detail`), at most 20,000 characters,
+    /// right after its `ToolEnd`. An interface shows the command with its output under it.
+    ToolOutput { id: String, text: String },
+    /// The state of the tool servers when the claude command begins a turn. `state` is the state of Penelope's own
+    /// server: `connected`, `failed`, `pending`, or `restarting` while a new claude process starts it once more.
+    /// `failed` names the other servers that did not start (ScreenCodec, a plugin server).
+    Tools { state: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] failed: Vec<String> },
+    /// The history was summarized before this turn (`compact.rs`). `note` is the node id of the summary in the
+    /// Wissenskarte and `path` its note file under `.penelope`; both are empty when it could not be stored. `before`
+    /// and `after` are the estimated tokens of the history.
+    Compact { note: String, path: String, before: u64, after: u64 },
+}
+
+/// The shell tools whose result goes out as `ToolOutput`.
+pub const OUTPUT_TOOLS: [&str; 4] = ["run", "job_start", "job_read", "run_detail"];
+const OUTPUT_MAX: usize = 20_000;
+
+/// The result text for `ToolOutput`: the edit mark left out, cut at `OUTPUT_MAX` characters with a note.
+fn output_text(text: &str) -> String {
+    let (text, _) = crate::tools::split_edit_marker(text);
+    if text.chars().count() <= OUTPUT_MAX {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(OUTPUT_MAX).collect();
+    format!("{}\n[cut at {} characters]", cut, OUTPUT_MAX)
 }
 
 /// The background runs a finished tool call started, read from its first result line: `N clusters started: a, b` for
@@ -63,6 +88,14 @@ pub fn run_targets(tool: &str, detail: &str, summary: &str) -> Vec<String> {
         "workflow_run" => detail.split_whitespace().next().map(|n| vec![n.to_string()]).unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// Keeps a summary in the memory (`compact::remember`) and reports it. A chat without a session id, or a store that
+/// fails, still reports the compaction, with an empty note.
+fn compact_event(ctx: &Ctx, session: Option<&str>, summary: &str, before: u64, after: u64) -> Event {
+    let stored = session.ok_or_else(|| "no session".to_string()).and_then(|id| crate::compact::remember(ctx, id, summary));
+    let (note, path) = stored.map(|s| (s.node, s.path)).unwrap_or_default();
+    Event::Compact { note, path, before, after }
 }
 
 /// The run-card kind of a tool, or None when the tool is no helper.
@@ -216,6 +249,10 @@ struct Parse {
     tool_at: Vec<(String, std::time::Instant)>,
     /// Line counts of the file changes the claude command announced, by tool call id.
     edits: Vec<(String, crate::files::EditStat)>,
+    /// The short tool name of each call of this turn, by id: a shell tool's result goes out whole (`ToolOutput`).
+    names: Vec<(String, String)>,
+    /// The state of Penelope's own MCP server in the `init` line of this turn, as the claude command reports it.
+    penelope_tools: Option<String>,
 }
 
 /// The counts of a file change that the claude command announces in a tool call: its own Edit, MultiEdit and Write.
@@ -271,6 +308,7 @@ impl Parse {
                         "tool_use" => {
                             if c["name"].as_str().unwrap_or("").starts_with("mcp__screencodec__") { self.screen_calls += 1; }
                             let name = short_name(c["name"].as_str().unwrap_or(""));
+                            self.names.push((c["id"].as_str().unwrap_or("").to_string(), name.clone()));
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
                                 self.edits.push((c["id"].as_str().unwrap_or("").to_string(), stat));
@@ -302,7 +340,11 @@ impl Parse {
                             (None, Some((p, a, r))) if ok => (Some(p), Some(a), Some(r), None),
                             _ => (None, None, None, None),
                         };
-                        on(Event::ToolEnd { id, ok, summary: first_line(&text), path, added, removed, diff });
+                        let shell = self.names.iter().any(|(nid, n)| *nid == id && OUTPUT_TOOLS.contains(&n.as_str()));
+                        on(Event::ToolEnd { id: id.clone(), ok, summary: first_line(&text), path, added, removed, diff });
+                        if shell {
+                            on(Event::ToolOutput { id, text: output_text(&text) });
+                        }
                     }
                 }
             }
@@ -320,10 +362,37 @@ impl Parse {
                 }
             }
             "result" if self.started || !self.stream_mode => self.result = Some(v.clone()),
+            "system" if v["subtype"] == "init" => {
+                let servers = v["mcp_servers"].as_array().cloned().unwrap_or_default();
+                let state = servers.iter().find(|s| s["name"] == "penelope").and_then(|s| s["status"].as_str()).unwrap_or("missing").to_string();
+                let failed = servers.iter().filter(|s| s["name"] != "penelope" && s["status"] == "failed")
+                    .filter_map(|s| s["name"].as_str().map(String::from)).collect();
+                on(Event::Tools { state: state.clone(), failed });
+                self.penelope_tools = Some(state);
+            }
             _ => {}
         }
     }
+
+    /// True when the claude command could not start Penelope's own tools for this turn. A model without them answers
+    /// that it has no tools, so the turn stops before the answer.
+    fn tools_down(&self) -> bool {
+        matches!(self.penelope_tools.as_deref(), Some("failed" | "missing"))
+    }
 }
+
+/// True when the MCP server of a claude process wrote its id and that process no longer lives. A missing file says
+/// nothing: the server may not have started yet, and the init line of the next turn reports it.
+fn mcp_server_gone(pidfile: &std::path::Path) -> bool {
+    match std::fs::read_to_string(pidfile).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+        Some(pid) => !crate::platform::process_alive(pid, "mcp"),
+        None => false,
+    }
+}
+
+/// The error of a turn whose tools did not start twice in a row.
+const TOOLS_DOWN: &str = "Penelope's tools did not start: the claude command reports the MCP server penelope as failed, also in a new process. \
+The turn was stopped before the model answered without them. Restart Penelope; if it happens again, run `penelope doctor`.";
 
 /// True when the request needs the screen tools. Without it the ScreenCodec server is not started: a process per
 /// turn that costs about a second. A turn that used the screen keeps it for the rest of the session. Config
@@ -422,6 +491,9 @@ pub struct Chat {
     /// The long-lived claude process of this session (transport sdk-stream), and the count of turns it was told about.
     stream: Option<crate::claudecli::Stream>,
     live_seq: u64,
+    /// The file in which the MCP server of the long-lived claude process writes its process id. Before a turn reuses
+    /// the process, a server that is gone ends the process, and a new one starts the tools again.
+    mcp_pidfile: Option<std::path::PathBuf>,
     /// Set by a turn that called a ScreenCodec tool that was not started.
     screen_missing: bool,
     /// True once a turn of this session used the screen tools: the ScreenCodec server stays on.
@@ -508,7 +580,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, compacted: None }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -561,6 +633,24 @@ impl Chat {
     /// turn runs on the weak or the main model (see `autoroute.rs`); a trigger during a weak turn adds one follow-up
     /// turn on the main model.
     pub fn turn_with(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        // The stored state of the session: running now, then done, stopped or failed (`sessions::set_state`). A first
+        // turn gets its session id during the turn, so only its end is stored.
+        if let Some(id) = &self.session {
+            crate::sessions::set_state(ctx, id, "running");
+        }
+        let out = self.turn_with_inner(ctx, user, memory, on);
+        if let Some(id) = &self.session {
+            let state = match &out {
+                Ok(_) => "done",
+                Err(e) if e == "stopped" || self.cancel.load(Ordering::SeqCst) => "stopped",
+                Err(_) => "failed",
+            };
+            crate::sessions::set_state(ctx, id, state);
+        }
+        out
+    }
+
+    fn turn_with_inner(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         // The third identical request of a person gets one line that offers a factory (`repeats.rs`). A turn of a
         // scout, a cluster part or a subagent is no request of the person.
         self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
@@ -803,8 +893,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         out
     }
 
+    /// Ends the claude process of this chat, so the next turn starts a new one with its MCP server: the "Neu verbinden"
+    /// of the interfaces after Penelope's tools did not start. The session goes on (`--resume`).
+    pub fn reconnect(&mut self) {
+        self.stream = None;
+        self.mcp_pidfile = None;
+    }
+
     fn turn_claude(&mut self, ctx: &Ctx, user: &str, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         crate::claudecli::configure(&ctx.cfg);
+        self.compact_claude(ctx, on);
         self.screen_missing = false;
         let first = self.claude_attempt(ctx, user, stable, dynamic, on, "");
         if self.screen_missing && !self.cancel.load(Ordering::SeqCst) {
@@ -815,6 +913,35 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             return self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
         }
         first
+    }
+
+    /// The claude command keeps the history of its session itself and compacts it only near the end of its window. Above
+    /// `compact_at` Penelope summarizes the stored transcript of the session (what the front end showed) and keeps the
+    /// summary like an endpoint session does. The summary and the last 4 turns become the history of this chat, so
+    /// `claude_attempt` carries them as text into a new claude session. A session whose front end saved no transcript
+    /// keeps going as it is, and the claude command compacts it on its own.
+    fn compact_claude(&mut self, ctx: &Ctx, on: &mut dyn FnMut(Event)) {
+        let Some(id) = self.session.clone().filter(|_| self.history.is_empty()) else { return };
+        if !crate::compact::due(ctx, &[], self.context_tokens) {
+            return;
+        }
+        let seeded = crate::histconv::from_transcript(&crate::sessions::load_transcript(ctx, &id));
+        if seeded.iter().filter(|m| crate::compact::starts_turn(m)).count() <= crate::compact::KEEP_TURNS {
+            return;
+        }
+        on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns of the claude session into a summary".to_string() });
+        match crate::compact::compact(ctx, &seeded) {
+            Ok((shorter, summary)) => {
+                let (before, after) = (self.context_tokens, crate::compact::estimate_tokens(&shorter));
+                on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}; a new claude session goes on from the summary", seeded.len(), shorter.len()), path: None, added: None, removed: None, diff: None });
+                on(compact_event(ctx, Some(&id), &summary, before, after));
+                self.history = shorter;
+                self.history_kind = "openai".to_string();
+                self.stream = None;                  // the long-lived process holds the old session
+                self.context_tokens = after;
+            }
+            Err(e) => on(Event::ToolEnd { id: "compact".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
+        }
     }
 
     fn claude_attempt(&mut self, ctx: &Ctx, user: &str, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event), note: &str) -> Result<String, String> {
@@ -835,7 +962,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let _setup = crate::timing::span("claude setup (servers, allow list)");
         let stream = crate::claudecli::streaming(&ctx.cfg);
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::platform::self_exe()?;
         let mut servers = json!({"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()]}});
         let task_cwd = crate::eval::task_cwd();
         if !task_cwd.is_empty() {
@@ -885,13 +1012,28 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             flags.extend(["--effort".to_string(), level.to_string()]);
         }
         drop(_setup);
-        let mut parse = Parse { stream_mode: stream, ..Parse::default() };
         let has_screen = servers.get("screencodec").is_some();
-        let result = if stream {
-            self.run_stream(ctx, (user, dynamic, note), servers, flags, &mut parse, on)
-        } else {
-            self.run_per_turn(ctx, (user, note), servers, flags, &mut parse, on)
+        // The claude command reports in its first line whether Penelope's tools started. When they did not, the process
+        // ends before the model answers, and a new one tries once more.
+        let mut retried = false;
+        let (result, mut parse) = loop {
+            let mut parse = Parse { stream_mode: stream, ..Parse::default() };
+            let result = if stream {
+                self.run_stream(ctx, (user, dynamic, note), servers.clone(), flags.clone(), &mut parse, on)
+            } else {
+                self.run_per_turn(ctx, (user, note), servers.clone(), flags.clone(), &mut parse, on)
+            };
+            if !parse.tools_down() || retried || result.is_err() || self.cancel.load(Ordering::SeqCst) {
+                break (result, parse);
+            }
+            retried = true;
+            self.stream = None;
+            on(Event::Tools { state: "restarting".to_string(), failed: Vec::new() });
         };
+        if parse.tools_down() && !self.cancel.load(Ordering::SeqCst) {
+            self.stream = None;
+            return Err(TOOLS_DOWN.to_string());
+        }
         self.screen_used |= parse.screen_used;
         self.screen_missing = parse.screen_calls > 0 && !has_screen && note.is_empty();
         result?;
@@ -950,6 +1092,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let line = match line { Ok(l) => l, Err(_) => break };
             let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(_) => { parse.seen = line; continue } };
             parse.feed(&v, on);
+            if parse.tools_down() {
+                let _ = child.kill();          // no answer without Penelope's tools
+                break;
+            }
         }
         crate::timing::mark("claude result received", "");
         let _ = child.wait();
@@ -972,13 +1118,22 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         parts.push(servers.to_string());
         parts.push(settings.to_string());
         let key = crate::claudecli::fingerprint(&parts);
-        let reuse = self.stream.as_mut().map(|s| s.key == key && s.alive()).unwrap_or(false);
+        // Penelope's tools must reach every turn: a process whose MCP server died is not reused.
+        let server_gone = self.stream.is_some() && self.mcp_pidfile.as_deref().map(mcp_server_gone).unwrap_or(false);
+        if server_gone {
+            on(Event::Tools { state: "restarting".to_string(), failed: Vec::new() });
+        }
+        let reuse = !server_gone && self.stream.as_mut().map(|s| s.key == key && s.alive()).unwrap_or(false);
         if !reuse {
             self.stream = None;                       // drops the old process
             let live = crate::gates::live_path(ctx).ok_or("cannot prepare the gates file for the claude process. The turn is refused.")?;
             let nonce = crate::claudecli::nonce();
             servers["penelope"]["env"]["PENELOPE_GATES_LIVE"] = json!(live.to_string_lossy());
             servers["penelope"]["env"]["PENELOPE_GATES_NONCE"] = json!(nonce);
+            let pidfile = live.with_extension("mcp.pid");
+            let _ = std::fs::remove_file(&pidfile);
+            servers["penelope"]["env"]["PENELOPE_MCP_PIDFILE"] = json!(pidfile.to_string_lossy());
+            self.mcp_pidfile = Some(pidfile);
             let mut args = vec!["--mcp-config".to_string(), json!({"mcpServers": servers}).to_string()];
             args.extend(flags);
             if let Some(s) = &self.session {
@@ -1010,6 +1165,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             match stream.recv(idle) {
                 crate::claudecli::Next::Line(v) => {
                     parse.feed(&v, on);
+                    if parse.tools_down() {
+                        break;                        // no answer without Penelope's tools: the process ends below
+                    }
                     ended = v["type"] == "result" && parse.result.is_some();
                 }
                 crate::claudecli::Next::TimedOut => failed = Some(format!("the claude command sent nothing for {} seconds. It was stopped.", idle.as_secs())),
@@ -1062,13 +1220,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) };
         if plan == crate::compact::Plan::Compact {
-            // Over 85 % of route_context_limit: the older turns become one summary before the request goes out.
+            // Over `compact_at` percent of route_context_limit: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
             match crate::compact::compact(ctx, &self.history) {
-                Ok((shorter, _)) => {
+                Ok((shorter, summary)) => {
                     let (was, now) = (self.history.len(), shorter.len());
+                    let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
                     self.history = shorter;
                     on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
+                    on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
                 }
                 // Four turns or fewer cannot be summarized; that is no failure, the clipping below makes the room.
                 Err(e) if e.starts_with("nothing to compact") => on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: "the last 4 turns stay as they are".to_string(), path: None, added: None, removed: None, diff: None }),
@@ -1133,6 +1293,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     None => (None, None, None, None),
                 };
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0), path, added, removed, diff });
+                if OUTPUT_TOOLS.contains(&call.name.as_str()) {
+                    (*events.borrow_mut())(Event::ToolOutput { id: call.id.clone(), text: output_text(&called.0) });
+                }
                 called
             },
             &mut |text| { drawn.set(false); (*events.borrow_mut())(Event::Text(text.to_string())) },
@@ -1251,6 +1414,40 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
 
     #[cfg(unix)]
     #[test]
+    fn a_claude_session_over_compact_at_is_summarized_by_penelope_and_goes_on_in_a_new_session() {
+        std::env::set_var("PENELOPE_TEST_KEY_CLCOMPACT", "test-key-clcompact-0123456789");
+        let (mut ctx, dir) = fake_claude("compact-claude");
+        let (address, seen) = crate::llm::fake::serve(vec![answer("Decisions: CLAUDE-SUMMARY keep the parser.", 40)]);
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "weak-1", "api_key_env": "PENELOPE_TEST_KEY_CLCOMPACT"});
+        ctx.cfg["route_context_limit"] = json!(10_000);
+        ctx.cfg["compact_at"] = json!(50);
+        // the transcript the window saved for the claude session: 6 turns
+        let items: Vec<Value> = (1..=6).flat_map(|n| vec![json!({"k": "user", "t": format!("request {}", n)}), json!({"k": "reply", "t": format!("reply {}", n)})]).collect();
+        crate::sessions::save_transcript(&ctx, "S0", &items);
+        let mut chat = Chat::new();
+        chat.session = Some("S0".to_string());
+        chat.turns = 6;
+        chat.context_tokens = 4_000;                                   // 40 percent: under compact_at
+        chat.turn_with(&ctx, "seventh request please answer", "", &mut |_| {}).unwrap();
+        assert!(seen.lock().unwrap().is_empty(), "no summary under compact_at");
+        assert_eq!(chat.session.as_deref(), Some("S1"));
+        // the next turn starts above 50 percent: Penelope summarizes the transcript of S1 and starts a new claude session
+        crate::sessions::save_transcript(&ctx, "S1", &items);
+        chat.context_tokens = 6_000;
+        let mut events = Vec::new();
+        chat.turn_with(&ctx, "eighth request please answer", "", &mut |e| events.push(e)).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "one summary call");
+        let sent = lines(&dir, "in.log").join("\n");
+        assert!(sent.contains("CLAUDE-SUMMARY") && sent.contains("eighth request"), "{}", sent);
+        let path = events.iter().find_map(|e| match e { Event::Compact { path, before, .. } if *before == 6_000 => Some(path.clone()), _ => None }).expect("no compact event");
+        assert_eq!(path, "summaries/zusammenfassung-S1.md");
+        assert!(std::fs::read_to_string(ctx.root.join(&path)).unwrap().contains("CLAUDE-SUMMARY"));
+        assert!(chat.history.is_empty(), "the summary went along as text to the new claude session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_chat_moves_from_an_endpoint_model_to_the_claude_command_and_back_with_its_words() {
         std::env::set_var("PENELOPE_TEST_KEY_CARRY", "test-key-carry-0123456789");
         let (mut ctx, dir) = fake_claude("carry");
@@ -1328,6 +1525,27 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         let last = spawns(&dir).pop().unwrap();
         assert!(last.contains("-p [Messages from other sessions") && last.contains("- from api-other: second note") && last.contains("[The person's request]\nThird request"), "{}", last);
         assert!(!last.contains("--append-system-prompt [Messages") && !last.split("--append-system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_stores_its_state_after_each_turn() {
+        let body = format!("{}{}", HEAD, r#"while IFS= read -r line; do
+case "$line" in
+  *FAIL*) printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"x"}],"usage":{}}}' '{"type":"result","is_error":true,"result":"the model broke","session_id":"S1","usage":{},"num_turns":1}';;
+  *) printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{}}}' '{"type":"result","is_error":false,"result":"ok","session_id":"S1","usage":{"input_tokens":3,"output_tokens":1},"num_turns":1}';;
+esac
+done
+"#);
+        let (ctx, dir) = fake_claude_with("state", Some(&body));
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "First request please answer", "", &mut |_| {}).unwrap();
+        let state = |ctx: &Ctx| crate::sessions::list_json(ctx, true)["sessions"][0]["state"].as_str().unwrap_or("").to_string();
+        assert_eq!(state(&ctx), "done", "a first turn stores its end");
+        assert!(chat.turn_with(&ctx, "Second request FAIL", "", &mut |_| {}).is_err());
+        assert_eq!(state(&ctx), "failed");
+        assert!(crate::sessions::list(&ctx).contains("failed"), "{}", crate::sessions::list(&ctx));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1422,6 +1640,130 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         assert!(!started[0].contains("screencodec") && started[1].contains("screencodec") && started[1].contains("--resume S1"), "{:?}", started);
         assert!(lines(&dir, "in.log")[1].contains("screen tools were not available"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in whose first process reports Penelope's tools as `first`, every later one as `later`. After the init
+    /// line it answers like a model without tools, so a turn that reads on would return "NO TOOLS".
+    #[cfg(unix)]
+    fn tools_body(first: &str, later: &str) -> String {
+        format!("{}{}", HEAD, r#"n=$(grep -c '^SPAWN' "$D/args.log")
+if [ "$n" = 1 ]; then st=FIRST; else st=LATER; fi
+init() { printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"penelope","status":"'$st'"},{"name":"screencodec","status":"failed"}]}'; }
+answer() {
+  if [ "$st" = connected ]; then t=ok; else t="NO TOOLS"; fi
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$t"'"}],"usage":{}}}' '{"type":"result","is_error":false,"result":"'"$t"'","session_id":"S1","usage":{},"num_turns":1}'
+}
+case " $* " in *" -p "*) init; sleep 1; answer; exit 0;; esac
+while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; init; sleep 1; answer; done
+"#).replace("FIRST", first).replace("LATER", later)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tools_that_did_not_start_end_the_process_before_the_answer_and_a_new_one_starts_them() {
+        for transport in ["stream", "per-turn"] {
+            let (mut ctx, dir) = fake_claude_with(&format!("toolsback-{}", transport), Some(&tools_body("failed", "connected")));
+            ctx.cfg["claude"]["transport"] = json!(transport);
+            let mut chat = Chat::new();
+            let mut events = Vec::new();
+            let answer = chat.turn_with(&ctx, "Ask me which file to open", "", &mut collect(&mut events)).unwrap();
+            assert_eq!(answer, "ok", "{}: the answer of the process without tools is never taken", transport);
+            let tools: Vec<&String> = events.iter().filter(|e| e.starts_with("tools ")).collect();
+            assert_eq!(tools, ["tools failed", "tools restarting", "tools connected"], "{}: {:?}", transport, events);
+            assert!(!events.iter().any(|e| e.contains("NO TOOLS")), "{}: {:?}", transport, events);
+            assert_eq!(spawns(&dir).len(), 2, "{}", transport);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_mcp_server_that_dies_during_a_session_is_started_again_before_the_next_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let body = format!("{}{}", HEAD, r#"pf=$(printf '%s' "$*" | sed -n 's/.*"PENELOPE_MCP_PIDFILE":"\([^"]*\)".*/\1/p')
+"$D/fake-mcp" &
+printf '%s\n' "$!" > "$pf"
+printf '%s\n' "$!" >> "$D/servers.log"
+while IFS= read -r line; do
+printf '%s\n' "$line" >> "$D/in.log"
+printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"penelope","status":"connected"}]}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{}}}' '{"type":"result","is_error":false,"result":"ok","session_id":"S1","usage":{},"num_turns":1}'
+done
+"#);
+        let (ctx, dir) = fake_claude_with("mcpdies", Some(&body));
+        std::fs::write(dir.join("fake-mcp"), "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
+        std::fs::set_permissions(dir.join("fake-mcp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut chat = Chat::new();
+        let mut events = Vec::new();
+        assert_eq!(chat.turn_with(&ctx, "First request please answer", "", &mut collect(&mut events)).unwrap(), "ok");
+        assert_eq!(spawns(&dir).len(), 1);
+        let server: u64 = lines(&dir, "servers.log")[0].trim().parse().unwrap();
+        assert!(crate::platform::process_alive(server, "mcp"));
+        let _ = std::process::Command::new("kill").args(["-9", &server.to_string()]).status();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        events.clear();
+        assert_eq!(chat.turn_with(&ctx, "Second request please answer", "", &mut collect(&mut events)).unwrap(), "ok");
+        let started = spawns(&dir);
+        assert_eq!(started.len(), 2, "a new claude process with a new MCP server: {:?}", started);
+        assert!(started[1].contains("--resume S1"), "the session goes on: {}", started[1]);
+        let tools: Vec<&String> = events.iter().filter(|e| e.starts_with("tools ")).collect();
+        assert_eq!(tools, ["tools restarting", "tools connected"], "{:?}", events);
+        // a reconnect asked for by the person starts the process again as well
+        chat.reconnect();
+        chat.turn_with(&ctx, "Third request please answer", "", &mut |_| {}).unwrap();
+        assert_eq!(spawns(&dir).len(), 3);
+        for pid in lines(&dir, "servers.log") {
+            let _ = std::process::Command::new("kill").args(["-9", pid.trim()]).status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_whose_tools_fail_twice_stops_with_a_clear_error_and_no_answer() {
+        let (ctx, dir) = fake_claude_with("toolsdown", Some(&tools_body("failed", "failed")));
+        let mut chat = Chat::new();
+        let mut events = Vec::new();
+        let err = chat.turn_with(&ctx, "Ask me which file to open", "", &mut collect(&mut events)).unwrap_err();
+        assert!(err.contains("tools did not start") && err.contains("stopped before the model answered"), "{}", err);
+        assert!(!events.iter().any(|e| e.contains("NO TOOLS")), "{:?}", events);
+        assert_eq!(spawns(&dir).len(), 2, "one new try, then the error");
+        assert!(chat.stream.is_none(), "no process without tools stays for the next turn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_init_line_reports_the_state_of_the_tool_servers() {
+        let mut parse = Parse::default();
+        let mut seen = Vec::new();
+        parse.feed(&json!({"type": "system", "subtype": "init", "mcp_servers": [{"name": "penelope", "status": "connected"}, {"name": "screencodec", "status": "failed"}, {"name": "x", "status": "connected"}]}),
+                   &mut |e| seen.push(serde_json::to_value(e).unwrap()));
+        assert_eq!(seen, [json!({"type": "tools", "data": {"state": "connected", "failed": ["screencodec"]}})]);
+        assert!(!parse.tools_down());
+        let mut parse = Parse::default();
+        parse.feed(&json!({"type": "system", "subtype": "init", "mcp_servers": []}), &mut |_| {});
+        assert!(parse.tools_down(), "a claude command without the penelope server has no tools either");
+        let mut parse = Parse::default();
+        parse.feed(&json!({"type": "system", "subtype": "init", "mcp_servers": [{"name": "penelope", "status": "pending"}]}), &mut |_| {});
+        assert!(!parse.tools_down(), "a server that still connects is no failure");
+    }
+
+    #[test]
+    fn a_shell_tool_sends_its_whole_output_after_the_end_and_other_tools_do_not() {
+        let mut parse = Parse::default();
+        let mut seen = Vec::new();
+        let mut on = |e: Event| seen.push(serde_json::to_value(e).unwrap());
+        parse.feed(&json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__penelope__run", "input": {"command": "ls"}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__penelope__read", "input": {"path": "a"}}], "usage": {}}}), &mut on);
+        parse.feed(&json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "exit code 0\na.txt\nb.txt"},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "1  fn a() {}"}]}}), &mut on);
+        let kinds: Vec<&str> = seen.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["tool_start", "tool_start", "tool_end", "tool_output", "tool_end"]);
+        assert_eq!(seen[3]["data"], json!({"id": "t1", "text": "exit code 0\na.txt\nb.txt"}));
+        let long = "x".repeat(25_000);
+        assert!(output_text(&long).ends_with("[cut at 20000 characters]"));
     }
 
     #[test]
@@ -1575,6 +1917,9 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
             Event::ToolStart { name, detail, .. } => format!("start {} {}", name, detail),
             Event::ToolEnd { ok, summary, .. } => format!("end {} {}", ok, summary),
             Event::Run { id, kind, state, .. } => format!("run {} {} {}", id, kind, state),
+            Event::ToolOutput { id, text } => format!("output {} {}", id, text.lines().last().unwrap_or("")),
+            Event::Tools { state, .. } => format!("tools {}", state),
+            Event::Compact { note, before, after, .. } => format!("compact {} {} {}", note, before, after),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
     }
@@ -1872,7 +2217,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
     }
 
     #[test]
-    fn a_history_over_85_percent_of_the_limit_is_compacted_before_the_turn() {
+    fn a_history_over_compact_at_is_compacted_before_the_turn_and_kept_in_the_memory() {
         let summary = answer("Decisions: keep the old plan.", 50);
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("ok", 60)]);
         let (mut ctx, dir) = api_ctx("compact", &address);
@@ -1892,6 +2237,15 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         assert!(messages.contains("Summary of the earlier part") && messages.contains("keep the old plan"), "{}", messages);
         assert!(!messages.contains("old request 1 ") && messages.contains("old request 3 ") && messages.contains("new request"), "{}", messages);
         assert!(events.iter().any(|e| matches!(e, Event::ToolEnd { id, ok: true, .. } if id == "compact")));
+        // the summary is kept in the memory, linked to the session, and the event names its node and file
+        let id = chat.session.clone().unwrap();
+        let (note, path, before, after) = events.iter().find_map(|e| match e { Event::Compact { note, path, before, after } => Some((note.clone(), path.clone(), *before, *after)), _ => None }).expect("no compact event");
+        assert_eq!(path, format!("summaries/zusammenfassung-{}.md", id));
+        assert!(note.starts_with("p:zusammenfassungen/"), "{}", note);
+        assert!(before > after && after > 0, "{} to {}", before, after);
+        let stored = std::fs::read_to_string(ctx.root.join(&path)).unwrap();
+        assert!(stored.contains(&format!("source: session:{}", id)) && stored.contains("keep the old plan"), "{}", stored);
+        assert_eq!(crate::api::event_json(&events.iter().find(|e| matches!(e, Event::Compact { .. })).unwrap().clone())["type"], "compact");
         // the switch turns it off: the same history goes out as it is
         let (address, seen) = crate::llm::fake::serve(vec![answer("ok", 60)]);
         ctx.cfg["main"]["base_url"] = json!(format!("{}/v1", address));
@@ -1915,6 +2269,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; d
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("continued from the summary", 60), answer("second turn after compaction", 40)]);
         let (mut ctx, dir) = api_ctx("compact-long", &address);
         ctx.cfg["route_context_limit"] = json!(2000);
+        ctx.cfg["compact_at"] = json!(85);                             // the 4 kept turns of this fixture plus a summary fit under 85 percent
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
         for n in 1..=9 {

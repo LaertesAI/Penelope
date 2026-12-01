@@ -242,7 +242,7 @@ fn apply_policy_env(cfg: &mut Value) {
 
 fn apply_policy(cfg: &mut Value, run: Option<&str>, edit: Option<&str>) {
     for (key, value, allowed) in [
-        ("run_policy", run, &["safe", "all"][..]),
+        ("run_policy", run, &["safe", "all", "ask"][..]),
         ("edit_policy", edit, &["ask", "all", "never"][..]),
     ] {
         if let Some(value) = value.map(str::trim).filter(|v| allowed.contains(v)) {
