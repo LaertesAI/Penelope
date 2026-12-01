@@ -718,6 +718,72 @@ fn log(line: &str) {
     eprintln!("penelope cloud agent: {}", line);
 }
 
+/// Applies hosted cloud agents from `/api/v1/cloud/agent/sync` into `.penelope/agents.json` with `hosted` policy.
+pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
+    let mut applied = 0;
+    for a in remote {
+        let name = s(a, "name").trim().to_lowercase();
+        if name.is_empty() { continue; }
+        let desired = s(a, "desired");
+        if desired == "deleted" {
+            let _ = crate::agents::remove(ctx, &name);
+            applied += 1;
+            continue;
+        }
+        let spec = crate::agents::Spec {
+            name: name.clone(),
+            role: if s(a, "role").is_empty() { "orchestrator".into() } else { s(a, "role").into() },
+            thinking: if s(a, "thinking").is_empty() { "high".into() } else { s(a, "thinking").into() },
+            goal: String::new(),
+            max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0,
+            model: String::new(), verify: true, language: "de".into(), mcp: Vec::new(),
+        };
+        if crate::agents::save(ctx, &spec).is_ok() {
+            let email = s(a, "email");
+            let mail_raw = s(a, "mail_access");
+            let mail_policy = if mail_raw == "inbound" || mail_raw == "allow" { "allow" } else if mail_raw == "ask" { "ask" } else { "none" };
+            let _ = crate::agents::set_policy(ctx, &name, email, mail_policy, "hosted", &[]);
+            let _ = crate::agents::set_archived(ctx, &name, desired == "stopped");
+            if desired == "running" && a["virtual_desktop"].as_bool().unwrap_or(false) {
+                let desk_dir = ctx.root.join("agents").join("desktops").join(&name);
+                let _ = std::fs::create_dir_all(desk_dir.join("profile"));
+                let _ = std::fs::create_dir_all(desk_dir.join("screenshots"));
+            }
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Applies hosted cloud apps from `/api/v1/cloud/agent/sync` into `.penelope/apps/<name>/`.
+pub fn apply_apps(ctx: &Ctx, remote: &[Value]) -> usize {
+    let apps_dir = crate::apps::apps_dir(ctx);
+    let mut applied = 0;
+    for app in remote {
+        let name = s(app, "name").trim().to_lowercase();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") { continue; }
+        let dir = apps_dir.join(&name);
+        let desired = s(app, "desired");
+        if desired == "deleted" {
+            let _ = std::fs::remove_dir_all(&dir);
+            applied += 1;
+            continue;
+        }
+        if desired == "running" {
+            let _ = std::fs::create_dir_all(&dir);
+            let meta = json!({
+                "name": name,
+                "source": s(app, "source"),
+                "entry": if s(app, "entry").is_empty() { "index.html" } else { s(app, "entry") },
+                "hosted": true,
+            });
+            let _ = std::fs::write(dir.join(".penelope-hosted.json"), serde_json::to_string_pretty(&meta).unwrap());
+            applied += 1;
+        }
+    }
+    applied
+}
+
 /// One round: sync, apply, report. Returns the poll interval the backend asked for and the number of accepted entries.
 fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     let sync = get(base, "/cloud/agent/sync", Some(token))?;
@@ -725,6 +791,14 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     // An answer without the list is no answer: an empty default would make every factory an orphan.
     let remote = sync["factories"].as_array().cloned().ok_or_else(|| "the sync answer has no factories list".to_string())?;
     let entries = apply(ctx, &remote);
+    if let Some(remote_agents) = sync["agents"].as_array() {
+        let n = apply_agents(ctx, remote_agents);
+        if n > 0 { log(&format!("synced {} hosted agent(s)", n)); }
+    }
+    if let Some(remote_apps) = sync["apps"].as_array() {
+        let n = apply_apps(ctx, remote_apps);
+        if n > 0 { log(&format!("synced {} hosted app(s)", n)); }
+    }
     for e in entries.iter().filter(|e| e["state"] == "failed") {
         log(&format!("{} failed: {}", s(e, "name"), s(e, "message")));
     }
@@ -1024,5 +1098,30 @@ mod tests {
         assert!(slash(&ctx, "agent").unwrap().contains("hosted server"));
         assert!(slash(&ctx, "help").unwrap().contains("penelope cloud status"));
         assert!(cli(&ctx, &["bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn worker_sync_applies_hosted_agents_and_hosted_apps() {
+        let d = temp("ag-app");
+        let ctx = crate::config::load(&d.join(".penelope"));
+        let n_ag = apply_agents(&ctx, &[json!({
+            "name": "researcher", "role": "worker", "thinking": "high",
+            "virtual_desktop": true, "email": "researcher@agents.laertes.cloud",
+            "mail_access": "inbound", "desired": "running"
+        })]);
+        assert_eq!(n_ag, 1);
+        assert!(d.join(".penelope/agents/desktops/researcher/profile").is_dir());
+        assert_eq!(crate::agents::rows_json(&ctx)["active"][0]["execution_host"], "hosted");
+
+        let n_app = apply_apps(&ctx, &[json!({
+            "name": "project-pulse", "source": "https://example.com/pulse.git",
+            "entry": "index.html", "desired": "running"
+        })]);
+        assert_eq!(n_app, 1);
+        assert!(d.join(".penelope/apps/project-pulse/.penelope-hosted.json").is_file());
+
+        apply_apps(&ctx, &[json!({"name": "project-pulse", "desired": "deleted"})]);
+        assert!(!d.join(".penelope/apps/project-pulse").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
