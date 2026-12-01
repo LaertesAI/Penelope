@@ -2053,3 +2053,12 @@ with a systemd user timer, a factory created from a chat request, the approval o
 - **Every path keeps its tools.** The auto route runs its weak phase as a normal claude turn with the full MCP config.
   `weak.rs` stays without tools on purpose: it condenses command output, pages and summaries, text from outside that
   must not reach a tool.
+
+## 2026-11-30: Session states (branch `feat/session-state`)
+
+- `sessions::set_state` stores `running`, `done`, `stopped` or `failed` with the owning process id. `Chat::turn_with`
+  writes `running` before a turn and the end state after it, on every path (a first turn gets its id during the turn,
+  so only its end is stored).
+- `sessions::state_of` reads a `running` state whose process no longer lives as `stopped`; an entry from before the
+  states reads as `done`. `list_json` carries `state`, `penelope sessions` prints it after the time.
+- An open question is no stored state: the interface that asks knows it (the desktop shows "Frage offen").
