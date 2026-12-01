@@ -1383,7 +1383,11 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
         return format!("NOT committed. git add failed: {}", guard(ctx, &String::from_utf8_lossy(&add.stderr)).trim().chars().take(300).collect::<String>());
     }
     let mut commit = Command::new("git");
-    commit.arg("-C").arg(&dir).args(["commit", "-m", message, "--"]).args(&files);
+    commit.arg("-C").arg(&dir).args(["commit", "-m", message]);
+    if let Some(line) = crate::git::trailer(&ctx.cfg) {
+        commit.args(["-m", &line]);          // the co-author line of Penelope (config git.coauthor), as the hosts read it
+    }
+    commit.arg("--").args(&files);
     let out = match commit.output() {
         Ok(o) => o,
         Err(e) => return format!("NOT committed. git could not start: {}", e),

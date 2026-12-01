@@ -945,6 +945,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "web_search" | "research" | "deep_research" => holds_secret(&format!("{} {}", arg(args, "query"), arg(args, "question")))
             .then(|| Risk { class: "network_send", what: format!("{} with a secret in the query", name) }),
         "pr_create" => Some(Risk { class: "network_send", what: format!("open a pull request \"{}\" with its body", arg(args, "title")) }),
+        "pr_merge" => Some(Risk { class: "network_send", what: format!("merge the pull request {}", arg(args, "pr")) }),
         "memory_note" | "memory_forget" => Some(Risk { class: "memory", what: format!("{} \"{}\"", name, arg(args, "text").chars().take(80).collect::<String>()) }),
         // A pin sends a whiteboard entry into the long-term memory at the next consolidation, as memory_note does.
         // A pin of an entry of outside text (level 0) asks the person even in a clean session.

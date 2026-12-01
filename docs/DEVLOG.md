@@ -2074,3 +2074,17 @@ with a systemd user timer, a factory created from a chat request, the approval o
   commands. The question gate counts the run dialog as the dialog that asks, so nobody is asked twice.
 - **Settings API.** `settings_json` carries `access` (current level and the three rows); `save_settings` takes
   `access` and then ignores the policy fields of the same patch.
+
+## 2026-11-30: Git hosts (branch `feat/git-hosts`)
+
+- **No token of Penelope.** `git.rs` reads and merges pull requests through `gh` (GitHub) and merge requests through
+  `glab` (GitLab). The person signs in once with `gh auth login --web` or `glab auth login`; `penelope git hosts`
+  shows the state.
+- **Co-author.** `git_commit` adds `Co-authored-by: Laertes AI <noreply@laertes.ai>`; config `git.coauthor` names
+  another ("Name <mail>", for example the noreply address of a GitHub App so the host shows its avatar) or `false`.
+- **Tools.** `pr_view` (title, state open/draft/merged/closed, author, changed lines and files, checks, branches) and
+  `pr_merge` (merge, squash or rebase; asks the person unless `edit_policy` is `all`; permission group write, gate
+  class network_send, a right for mode hand-offs).
+- **Branch state.** `git::branch_state`: upstream, commits not pushed, pushed, and the newest pull request of the
+  branch. `sessions::record_full` stores the branch of the project folder after each turn, `list_json` returns it.
+- **CLI.** `penelope git hosts | branch [NAME] [--json]`, `penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes`.

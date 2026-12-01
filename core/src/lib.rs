@@ -52,6 +52,7 @@ pub mod files;
 pub mod forge;
 pub mod fslock;
 pub mod gates;
+pub mod git;
 pub mod graph;
 pub mod inbox;
 pub mod jobs;
