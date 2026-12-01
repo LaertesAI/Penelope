@@ -273,7 +273,15 @@ pub(crate) fn create_entry(ctx: &Ctx, spec: &Spec, created_by: &str, email: &str
         e["allowed_apps"] = json!(allowed_apps);
         e["user_desktop"] = json!(false);
         e["virtual_desktop"] = json!(false);
+        e["billing"] = crate::billing::normalize(&Value::Null);
     })
+}
+
+/// The person's billing source of one agent. No model tool calls this.
+pub fn set_billing(ctx: &Ctx, name: &str, source: &str, monthly_limit_eur: Option<f64>) -> Result<Value, String> {
+    let v = crate::billing::checked(source, monthly_limit_eur)?;
+    patch_entry(ctx, name, |e| { e["billing"] = v; })?;
+    Ok(rows_json(ctx))
 }
 
 /// Stores the settings of an agent under its name. The goal is left out: it can hold private text. The fields the
@@ -289,7 +297,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at"] {
+        for k in ["session", "created_by", "created_at", "billing"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -635,6 +643,46 @@ fn run_counts(ctx: &Ctx) -> std::collections::HashMap<String, usize> {
     counts
 }
 
+/// Seconds a hosted agent counts as online after the last sync from the cloud agent.
+pub const ONLINE_WINDOW_SECS: u64 = 120;
+
+/// The cloud state the sync round wrote: `{"plan": {name, slug, kind, paid}, "synced_at": secs}`. Null when absent.
+pub fn cloud_state(ctx: &Ctx) -> Value {
+    fs::read_to_string(ctx.root.join("cloud-state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+}
+
+fn kind_fields_at(ctx: &Ctx, a: &Value, name: &str, now: u64) -> Value {
+    let hosted = a["execution_host"].as_str() == Some("hosted");
+    let desktop = a["virtual_desktop"].as_bool().unwrap_or(false) || a["user_desktop"].as_bool().unwrap_or(false);
+    let teams = crate::teams::teams_of(ctx, name);
+    let by = a["created_by"].as_str().unwrap_or("");
+    let origin = if by.starts_with("factory:") { "factory" } else if by.starts_with("session:") { "session" } else { "person" };
+    let mut kinds: Vec<&str> = vec![if hosted { "hosted" } else { "local" }];
+    if desktop { kinds.push("desktop"); }
+    if !teams.is_empty() { kinds.push("team"); }
+    let state = cloud_state(ctx);
+    let (plan, paid) = if hosted {
+        let p = &state["plan"];
+        let n = p["name"].as_str().filter(|n| !n.is_empty());
+        let paid = n.is_some() && p["paid"].as_bool().unwrap_or_else(|| !matches!(p["slug"].as_str().unwrap_or(""), "" | "free"));
+        (n.map(|n| json!(n)).unwrap_or(Value::Null), paid)
+    } else { (Value::Null, false) };
+    let last_sync = a["last_sync"].as_u64().or_else(|| state["synced_at"].as_u64()).unwrap_or(0);
+    let busy = crate::agentchat::is_busy(ctx, name)
+        || crate::agentchat::lock_alive(&ctx.root.join("agents").join(name).join("service.lock"));
+    let online = if hosted { last_sync > 0 && now.saturating_sub(last_sync) <= ONLINE_WINDOW_SECS } else { busy };
+    let last_seen = if hosted { last_sync } else { crate::agentchat::activity_of_agent(ctx, name)["ts"].as_u64().unwrap_or(0) };
+    json!({"kind": if hosted { "hosted" } else if desktop { "desktop" } else { "local" }, "kinds": kinds, "origin": origin,
+           "plan": plan, "online": online, "premium": hosted && paid, "last_seen": last_seen})
+}
+
+/// Derived read-only marks of one stored agent: `kind` (hosted, desktop, local), `kinds` (all that apply, plus team),
+/// `origin` (factory, session, person), `plan`, `online`, `premium`, `last_seen`. Nothing here is a stored switch.
+pub fn kind_fields(ctx: &Ctx, a: &Value, name: &str) -> Value {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    kind_fields_at(ctx, a, name, now)
+}
+
 /// Structured list of all stored agents, split into active and archived, for Desktop and CLI views.
 pub fn rows_json(ctx: &Ctx) -> Value {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
@@ -674,6 +722,18 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "activity": crate::agentchat::activity_of_agent(ctx, &name),
             "busy": crate::agentchat::is_busy(ctx, &name),
         });
+        let mut row = row;
+        let always_on = row["execution_host"] == "hosted" || row["virtual_desktop"] == true
+            || crate::agentchat::lock_alive(&ctx.root.join("agents").join(&name).join("service.lock"));
+        let mut bill = crate::billing::normalize(&a["billing"]);
+        let f = crate::billing::flags(bill["source"].as_str().unwrap_or("plan"), always_on);
+        bill["recommend"] = f["recommend"].clone();
+        bill["warn"] = f["warn"].clone();
+        row["billing"] = bill;
+        row["always_on"] = json!(always_on);
+        if let (Some(o), Some(k)) = (row.as_object_mut(), kind_fields(ctx, &a, &name).as_object().cloned()) {
+            o.extend(k);
+        }
         if is_archived {
             archived.push(row.clone());
         } else {
@@ -1034,6 +1094,97 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds_ctx(tag: &str) -> Ctx {
+        let root = std::env::temp_dir().join(format!("penelope-kinds-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Ctx { root, cfg: serde_json::json!({}) }
+    }
+
+    fn row<'a>(rows: &'a Value, name: &str) -> &'a Value {
+        rows["agents"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()
+    }
+
+    #[test]
+    fn a_local_agent_is_local_offline_and_not_premium_and_a_desktop_agent_says_so() {
+        let ctx = kinds_ctx("local");
+        for n in ["plain", "deskie"] { save(&ctx, &parse(&format!("${}(role=worker)", n)).unwrap()).unwrap(); }
+        patch_entry(&ctx, "deskie", |e| { e["virtual_desktop"] = json!(true); e["created_by"] = json!("factory:nightly"); }).unwrap();
+        patch_entry(&ctx, "plain", |e| { e["created_by"] = json!("session:api-1"); }).unwrap();
+        let rows = rows_json(&ctx);
+        let (p, d) = (row(&rows, "plain"), row(&rows, "deskie"));
+        assert_eq!((p["kind"].as_str(), p["online"].as_bool(), p["premium"].as_bool(), p["origin"].as_str()), (Some("local"), Some(false), Some(false), Some("session")));
+        assert!(p["plan"].is_null());
+        assert_eq!((d["kind"].as_str(), d["origin"].as_str()), (Some("desktop"), Some("factory")));
+        assert_eq!(d["kinds"], json!(["local", "desktop"]));
+    }
+
+    #[test]
+    fn a_local_agent_is_online_while_its_turn_lock_names_a_live_process() {
+        let ctx = kinds_ctx("busy");
+        save(&ctx, &parse("$busy(role=worker)").unwrap()).unwrap();
+        let dir = ctx.root.join("agents").join("busy");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("turn.lock"), format!("{}:1", std::process::id())).unwrap();
+        assert_eq!(row(&rows_json(&ctx), "busy")["online"], true);
+        fs::remove_file(dir.join("turn.lock")).unwrap();
+        assert_eq!(row(&rows_json(&ctx), "busy")["online"], false);
+    }
+
+    #[test]
+    fn a_team_member_has_the_team_kind_next_to_its_own() {
+        let ctx = kinds_ctx("team");
+        for n in ["a1", "b1"] { save(&ctx, &parse(&format!("${}(role=worker)", n)).unwrap()).unwrap(); }
+        crate::teams::create(&ctx, "duo", &["a1".to_string(), "b1".to_string()], "person").unwrap();
+        let rows = rows_json(&ctx);
+        assert_eq!(row(&rows, "a1")["kinds"], json!(["local", "team"]));
+        assert_eq!(row(&rows, "a1")["kind"], "local");
+    }
+
+    #[test]
+    fn a_hosted_agent_on_a_paid_plan_is_premium_and_online_for_two_minutes_after_the_sync() {
+        let ctx = kinds_ctx("hosted");
+        save(&ctx, &parse("$cloudy(role=lead)").unwrap()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        patch_entry(&ctx, "cloudy", |e| { e["execution_host"] = json!("hosted"); e["last_sync"] = json!(now - 30); }).unwrap();
+        fs::write(ctx.root.join("cloud-state.json"), json!({"plan": {"name": "Cloud S", "slug": "cloud-s", "kind": "hosted"}, "synced_at": now - 30}).to_string()).unwrap();
+        let rows = rows_json(&ctx);
+        let c = row(&rows, "cloudy");
+        assert_eq!((c["kind"].as_str(), c["plan"].as_str(), c["online"].as_bool(), c["premium"].as_bool()), (Some("hosted"), Some("Cloud S"), Some(true), Some(true)));
+        assert_eq!(c["last_seen"], now - 30);
+        patch_entry(&ctx, "cloudy", |e| { e["last_sync"] = json!(now - 300); }).unwrap();
+        let rows = rows_json(&ctx);
+        assert_eq!(row(&rows, "cloudy")["online"], false, "the last sync is older than 2 minutes");
+        assert_eq!(row(&rows, "cloudy")["premium"], true);
+    }
+
+    #[test]
+    fn a_hosted_agent_on_the_free_plan_or_without_cloud_state_is_not_premium() {
+        let ctx = kinds_ctx("free");
+        save(&ctx, &parse("$freebie(role=lead)").unwrap()).unwrap();
+        patch_entry(&ctx, "freebie", |e| { e["execution_host"] = json!("hosted"); }).unwrap();
+        let rows = rows_json(&ctx);
+        assert_eq!((row(&rows, "freebie")["premium"].as_bool(), row(&rows, "freebie")["plan"].is_null(), row(&rows, "freebie")["online"].as_bool()), (Some(false), true, Some(false)));
+        fs::write(ctx.root.join("cloud-state.json"), json!({"plan": {"name": "Free", "slug": "free"}, "synced_at": 1}).to_string()).unwrap();
+        assert_eq!(row(&rows_json(&ctx), "freebie")["premium"], false);
+    }
+
+    #[test]
+    fn billing_defaults_to_plan_survives_save_and_flags_always_on_plan_agents() {
+        let ctx = kinds_ctx("bill");
+        let spec = parse("$bot(role=worker)").unwrap();
+        create_entry(&ctx, &spec, "session:s1", "", "none", &["browser_sandbox".to_string()]).unwrap();
+        assert_eq!(row(&rows_json(&ctx), "bot")["billing"]["source"], "plan");
+        patch_entry(&ctx, "bot", |e| { e["virtual_desktop"] = json!(true); }).unwrap();
+        let b = row(&rows_json(&ctx), "bot")["billing"].clone();
+        assert_eq!(b["recommend"], "use payg or a separate budget");
+        set_billing(&ctx, "bot", "payg", Some(15.0)).unwrap();
+        save(&ctx, &spec).unwrap();
+        let b = row(&rows_json(&ctx), "bot")["billing"].clone();
+        assert_eq!((b["source"].as_str(), b["monthly_limit_eur"].as_f64(), b["recommend"].as_str()), (Some("payg"), Some(15.0), Some("")));
+        assert!(set_billing(&ctx, "bot", "gold", None).is_err());
+    }
 
     #[test]
     fn a_stored_agent_loads_without_its_goal_and_an_unknown_one_does_not() {

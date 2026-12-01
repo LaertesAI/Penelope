@@ -156,6 +156,9 @@ fn lock_live(path: &std::path::Path) -> bool {
 }
 
 /// True while a turn of this agent runs in some process.
+/// Whether a lock file names a live process.
+pub(crate) fn lock_alive(path: &std::path::Path) -> bool { lock_live(path) }
+
 pub fn is_busy(ctx: &Ctx, name: &str) -> bool {
     lock_live(&agent_dir(ctx, name).join("turn.lock"))
 }
@@ -823,6 +826,9 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
     if !["none", "ask"].contains(&mail.as_str()) {
         return Err("NOT created. mail_access is none or ask. Only the person sets allow.".to_string());
     }
+    if !a["billing"].is_null() {
+        return Err("NOT created. billing is a choice of the person. A new agent bills the plan.".to_string());
+    }
     if a["user_desktop"].as_bool().unwrap_or(false) || a["virtual_desktop"].as_bool().unwrap_or(false) {
         return Err("NOT created. user_desktop and virtual_desktop are switches of the person. They stay off.".to_string());
     }
@@ -1103,6 +1109,9 @@ mod tests {
         assert_eq!(e["user_desktop"], false);
         assert_eq!(e["virtual_desktop"], false);
         assert_eq!(e["execution_host"], "local");
+        assert_eq!(e["billing"]["source"], "plan");
+        let e2 = tool_create(&ctx, &json!({"name": "rich", "role": "worker", "billing": {"source": "own_key"}})).unwrap_err();
+        assert!(e2.contains("billing is a choice of the person"), "{}", e2);
         assert!(!e.to_string().contains("tidy the docs"), "the goal is not stored");
         for (args, want) in [
             (json!({"name": "kit", "role": "worker"}), "exists"),
