@@ -1059,10 +1059,28 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
 
 /// Switches the timer off and keeps the unit files: `factory resume` switches it on again without a new install.
 pub fn pause(ctx: &Ctx, name: &str) -> Result<String, String> {
+    pause_with(ctx, name, &scheduler_disable, &timer_active)
+}
+
+/// `pause` with the scheduler calls as arguments, so a test can make the scheduler fail. The state `paused` is stored
+/// only when the timer is really off: a failed disable that leaves the timer active is an error, and the registry stays
+/// as it was, because a factory marked paused with a running timer keeps firing while every list says it is off.
+fn pause_with(ctx: &Ctx, name: &str, disable: &dyn Fn(&Ctx, &Factory) -> Result<String, String>,
+              active: &dyn Fn(&Factory) -> Option<bool>) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     if f.paused { return Ok(format!("factory {} is paused already. `penelope factory resume {}` arms it again.", name, name)); }
     if !f.armed { return Err(format!("factory {} is not armed, so there is no timer to pause. `penelope factory install {} --yes` arms it.", name, name)); }
-    let said = scheduler_disable(ctx, &f).unwrap_or_else(|e| format!("the scheduler said: {}", e));
+    let disabled = disable(ctx, &f);
+    // Ask the scheduler. Where it cannot be asked (macOS, Windows) the answer of the disable command stands.
+    let still_on = match active(&f) {
+        Some(on) => on,
+        None => disabled.is_err(),
+    };
+    if still_on {
+        let why = match &disabled { Err(e) => e.clone(), Ok(t) => format!("the disable command said: {}", if t.is_empty() { "ok" } else { t }) };
+        return Err(format!("factory {} is NOT paused: the timer is still active, so it keeps firing. {} Run `penelope factory stop {}` or switch the timer off in the scheduler, then try again.", name, why, name));
+    }
+    let said = match disabled { Ok(t) => t, Err(e) => format!("the scheduler said: {} (the timer is off anyway)", e) };
     f.armed = false;
     f.paused = true;
     store_state(ctx, &f)?;
@@ -1648,6 +1666,32 @@ mod tests {
         assert!(shown.contains("failed · 36s · exit 0 · line 6") && shown.contains("ok · 34s · exit 0 · line 4") && !shown.contains("line 1\n"), "{}", shown);
         let rows = rows_json(&ctx);
         assert_eq!((rows["factories"][0]["last_ok"].clone(), rows["factories"][0]["last_result"].clone()), (json!(false), json!("exit 0 · line 6")));
+    }
+
+    #[test]
+    fn a_pause_is_stored_only_when_the_timer_is_really_off() {
+        let (ctx, _dir) = ctx();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        update(&ctx, |all| { all[0].armed = true; all[0].installed = "linux".into(); }).unwrap();
+        let state = |ctx: &Ctx| { let f = find(ctx, "mailer").unwrap(); (f.armed, f.paused) };
+        // the disable command fails and the timer is still active: an error, the registry is unchanged
+        let said = pause_with(&ctx, "mailer", &|_, _| Err("systemctl ended with 1: no bus".to_string()), &|_| Some(true)).unwrap_err();
+        assert!(said.contains("NOT paused") && said.contains("still active") && said.contains("no bus"), "{}", said);
+        assert_eq!(state(&ctx), (true, false));
+        // the command says ok but the scheduler still shows the timer on
+        assert!(pause_with(&ctx, "mailer", &|_, _| Ok(String::new()), &|_| Some(true)).unwrap_err().contains("NOT paused"));
+        assert_eq!(state(&ctx), (true, false));
+        // a scheduler that cannot be asked (macOS, Windows): the failed command is the answer
+        assert!(pause_with(&ctx, "mailer", &|_, _| Err("schtasks failed".to_string()), &|_| None).is_err());
+        assert_eq!(state(&ctx), (true, false));
+        // the command fails because the timer was off already: paused, with the note
+        let said = pause_with(&ctx, "mailer", &|_, _| Err("unit not loaded".to_string()), &|_| Some(false)).unwrap();
+        assert!(said.contains("paused") && said.contains("unit not loaded"), "{}", said);
+        assert_eq!(state(&ctx), (false, true));
+        // the plain case
+        update(&ctx, |all| { all[0].armed = true; all[0].paused = false; }).unwrap();
+        assert!(pause_with(&ctx, "mailer", &|_, _| Ok("disabled".to_string()), &|_| Some(false)).unwrap().contains("disabled"));
+        assert_eq!(state(&ctx), (false, true));
     }
 
     #[test]
