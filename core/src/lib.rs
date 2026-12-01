@@ -27,6 +27,7 @@ pub mod brain;
 pub mod brief;
 pub mod calibrate;
 pub mod clarify;
+pub mod cloud;
 pub mod clusters;
 pub mod compact;
 pub mod histconv;

@@ -2028,6 +2028,41 @@ with a systemd user timer, a factory created from a chat request, the approval o
 - **Not done.** The desktop app does not print the line itself; it appears in its inbox. A factory with a worktree
   profile merges untracked build files such as a new `Cargo.lock` and can end blocked; the run now says so.
 
+## 2026-11-30: Penelope's tools after an update of the running app
+
+- **Cause.** An update replaced `~/.local/bin/penelope-desktop` while the app ran. Linux then reports the program as
+  `/home/.../penelope-desktop (deleted)`, and `current_exe()` returned that name. Every claude process started after the
+  update got it as the command of the MCP server `penelope`; the claude command marked the server `failed`, and the
+  model answered without `ask_user`, `run`, `scout` or `app_new`. A claude process from before the update kept working,
+  so the tools disappeared "after a few turns", when a change of model or settings started a new process.
+- **Fix.** `platform::self_exe()` gives children a program that starts: `/proc/PID/exe` (the running build) when the
+  file was replaced, else the file now at the old path. All children use it: the MCP server, scouts, agent steps,
+  cluster parts, workflow runs, calibration turns. A factory schedule uses `platform::installed_exe()`, the path
+  without the suffix.
+- **Guard.** The `init` line of every claude turn reports the state of each MCP server. When `penelope` is `failed` or
+  missing, the process ends before the model answers, a new one starts once, and a second failure ends the turn with
+  an error. The new event `tools` (`state`, `failed`) carries the state to the interfaces: the TUI notes a restart or a
+  failure, `penelope ask --json` prints a `tools` line, ACP logs it.
+- **Checked.** The claude command starts a stdio server again by itself when it dies during a session (a server that
+  exits after its first call answered the next turn), so only a server that cannot start needs the guard.
+- **A server that dies.** The MCP server writes its process id into `PENELOPE_MCP_PIDFILE` (set when the chat starts
+  the long-lived claude process). Before a turn reuses that process, a server whose process is gone ends it; the event
+  `tools` says `restarting` and a new process with a new server resumes the session. `Chat::reconnect` does the same
+  on request: the "Neu verbinden" of the desktop. Test: the server is killed between two turns, the second turn runs on
+  a new process and reports `connected`.
+- **Every path keeps its tools.** The auto route runs its weak phase as a normal claude turn with the full MCP config.
+  `weak.rs` stays without tools on purpose: it condenses command output, pages and summaries, text from outside that
+  must not reach a tool.
+
+## 2026-11-30: Session states (branch `feat/session-state`)
+
+- `sessions::set_state` stores `running`, `done`, `stopped` or `failed` with the owning process id. `Chat::turn_with`
+  writes `running` before a turn and the end state after it, on every path (a first turn gets its id during the turn,
+  so only its end is stored).
+- `sessions::state_of` reads a `running` state whose process no longer lives as `stopped`; an entry from before the
+  states reads as `done`. `list_json` carries `state`, `penelope sessions` prints it after the time.
+- An open question is no stored state: the interface that asks knows it (the desktop shows "Frage offen").
+
 ## 2026-11-30: Access levels (branch `feat/access-levels`)
 
 - **Three levels.** `access.rs` names the two policies a person sets most often: `full` (`run_policy` all,

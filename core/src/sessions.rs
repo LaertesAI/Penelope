@@ -118,8 +118,8 @@ pub fn list_with(ctx: &Ctx, include_archived: bool) -> String {
             continue;
         }
         let marks = format!("{}{}", if s["pinned"] == json!(true) { " [pinned]" } else { "" }, if s["archived"] == json!(true) { " [archived]" } else { "" });
-        out.push_str(&format!("{:>3}  {} UTC  {:>3} turns  {:>8} tokens in  {}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
-                              s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), s["title"].as_str().unwrap_or(""), marks));
+        out.push_str(&format!("{:>3}  {} UTC  {:<7}  {:>3} turns  {:>8} tokens in  {}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
+                              state_of(s), s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), s["title"].as_str().unwrap_or(""), marks));
     }
     out.push_str("\npenelope chat --resume N goes on with session N.\n");
     if hidden > 0 {
@@ -208,6 +208,36 @@ fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String>
         None => false,
     })?;
     if found { Ok(()) } else { Err(format!("no session {}. penelope sessions lists them.", id)) }
+}
+
+/// The states of a session as the interfaces show them: a turn runs, the last turn ended, the person stopped it, it
+/// failed. `stopped` also stands for a turn whose process is gone (the window closed, the process was killed).
+pub const STATES: [&str; 4] = ["running", "done", "stopped", "failed"];
+
+/// Stores the state of one session with this process as its owner. A session that is not stored yet (its first turn
+/// still runs) is left alone; nothing fails because of a state.
+pub fn set_state(ctx: &Ctx, id: &str, state: &str) {
+    if id.is_empty() || !STATES.contains(&state) {
+        return;
+    }
+    let _ = change(ctx, id, |s| {
+        s["state"] = json!(state);
+        s["state_pid"] = json!(std::process::id());
+        s["state_at"] = json!(now());
+    });
+}
+
+/// The state to show: a `running` turn whose process no longer lives counts as `stopped`. An entry from before the
+/// states existed counts as `done`.
+pub fn state_of(entry: &Value) -> &'static str {
+    let state = STATES.iter().find(|s| entry["state"].as_str() == Some(**s)).copied().unwrap_or("done");
+    if state == "running" {
+        let pid = entry["state_pid"].as_u64().unwrap_or(0);
+        if pid != u64::from(std::process::id()) && !crate::platform::process_alive(pid, "penelope") {
+            return "stopped";
+        }
+    }
+    state
 }
 
 /// Gives a session a new name, at most 120 characters on one line. An empty name is refused.
@@ -348,7 +378,7 @@ pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
         "created": s["started"].as_u64().unwrap_or(0), "updated": s["last"].as_u64().unwrap_or(0),
         "turns": s["turns"].as_u64().unwrap_or(0), "cost_eur": s["eur"].as_f64().unwrap_or(0.0),
         "archived": s["archived"].as_bool().unwrap_or(false), "pinned": s["pinned"].as_bool().unwrap_or(false),
-        "mode": s["mode"].as_str().unwrap_or(""),
+        "mode": s["mode"].as_str().unwrap_or(""), "state": state_of(s),
     })).collect();
     rows.sort_by(|a, b| b["pinned"].as_bool().cmp(&a["pinned"].as_bool()).then(b["updated"].as_u64().cmp(&a["updated"].as_u64())));
     json!({"sessions": rows, "archived": archived})
@@ -674,5 +704,15 @@ mod tests {
         assert!(cli(&ctx, &args("rename")).unwrap_err().contains("usage") && cli(&ctx, &args("pin zzz")).unwrap_err().contains("no session zzz"));
         assert!(cli(&ctx, &args("explode")).unwrap_err().contains("unknown sessions command"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_running_state_of_a_gone_process_shows_as_stopped() {
+        let alive = json!({"state": "running", "state_pid": std::process::id()});
+        assert_eq!(state_of(&alive), "running");
+        let gone = json!({"state": "running", "state_pid": 999_999_999u64});
+        assert_eq!(state_of(&gone), "stopped");
+        assert_eq!(state_of(&json!({})), "done", "an old entry");
+        assert_eq!(state_of(&json!({"state": "failed"})), "failed");
     }
 }

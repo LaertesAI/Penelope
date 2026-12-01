@@ -1,6 +1,6 @@
 # Executable checker for code tasks
 
-Eurykleia checks the shape of a tool call. The checker runs code. In the lab's SWE-bench run, 20 of 28 patches failed and none of the 20 was flagged, because nothing executed the patch before the final answer.
+Eurykleia checks the shape of a tool call. The checker runs code. In the lab's SWE-bench run, 20 of 28 tasks failed and none of the 20 was flagged, because nothing executed the patch before the final answer.
 
 ## What it does
 
