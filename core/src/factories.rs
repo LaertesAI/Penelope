@@ -9,6 +9,7 @@
 //! `.penelope/clusters/profiles/NAME.json`, with the schedule fields `every` or `at` and the one `purpose`.
 
 use crate::config::Ctx;
+use crate::i18n::{pick, Lang};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -274,15 +275,29 @@ pub fn default_profile(goal: &str) -> &'static str {
 
 /// The schedule in plain words: `every 3 hours`, `daily at 08:00`, `Mon to Fri at 09:00`.
 pub fn schedule_words(f: &Factory) -> String {
+    schedule_words_in(f, Lang::En)
+}
+
+/// The same in English, German or Spanish: `alle 3 Stunden`, `cada día a las 08:00`, `Mo bis Fr um 09:00`.
+pub fn schedule_words_in(f: &Factory, lang: Lang) -> String {
     match (&f.every, &f.at, &f.cron) {
         (Some(every), _, _) => {
             let (digits, unit): (String, String) = (every.chars().take_while(|c| c.is_ascii_digit()).collect(), every.chars().skip_while(|c| c.is_ascii_digit()).collect());
-            let (word, n) = match unit.as_str() { "s" => ("second", &digits), "m" => ("minute", &digits), "h" => ("hour", &digits), "d" => ("day", &digits), _ => return format!("every {}", every) };
-            if n == "1" { format!("every {}", word) } else { format!("every {} {}s", n, word) }
+            // singular and plural of the unit, and the word for "every one": jede Stunde, jeden Tag, cada hora
+            let (_, many, each) = match (unit.as_str(), lang) {
+                ("s", Lang::En) => ("second", "seconds", "every second"), ("m", Lang::En) => ("minute", "minutes", "every minute"),
+                ("h", Lang::En) => ("hour", "hours", "every hour"), ("d", Lang::En) => ("day", "days", "every day"),
+                ("s", Lang::De) => ("Sekunde", "Sekunden", "jede Sekunde"), ("m", Lang::De) => ("Minute", "Minuten", "jede Minute"),
+                ("h", Lang::De) => ("Stunde", "Stunden", "jede Stunde"), ("d", Lang::De) => ("Tag", "Tage", "jeden Tag"),
+                ("s", Lang::Es) => ("segundo", "segundos", "cada segundo"), ("m", Lang::Es) => ("minuto", "minutos", "cada minuto"),
+                ("h", Lang::Es) => ("hora", "horas", "cada hora"), ("d", Lang::Es) => ("d\u{ed}a", "d\u{ed}as", "cada d\u{ed}a"),
+                _ => return format!("{} {}", pick(lang, "every", "alle", "cada"), every),
+            };
+            if digits == "1" { each.to_string() } else { format!("{} {} {}", pick(lang, "every", "alle", "cada"), digits, many) }
         }
-        (_, Some(at), _) => format!("daily at {}", at),
-        (_, _, Some(cron)) => crate::cron::parse(cron).map(|c| c.describe()).unwrap_or_else(|_| format!("cron {}", cron)),
-        _ => "no schedule".to_string(),
+        (_, Some(at), _) => pick(lang, format!("daily at {}", at), format!("t\u{e4}glich um {}", at), format!("cada d\u{ed}a a las {}", at)),
+        (_, _, Some(cron)) => crate::cron::parse(cron).map(|c| c.describe_in(lang)).unwrap_or_else(|_| format!("cron {}", cron)),
+        _ => pick(lang, "no schedule", "kein Zeitplan", "sin horario").to_string(),
     }
 }
 
@@ -368,7 +383,7 @@ pub fn show(ctx: &Ctx, name: &str) -> Result<String, String> {
         _ => "stopped (no timer)".to_string(),
     };
     let mut out = format!("factory {}\n  purpose: {}\n  schedule: {} ({})\n  state: {}\n  next run: {}\n  profile: {}{}\n  permissions: {}\n",
-        f.name, one_line(&f.goal), schedule_words(&f), schedule_text(&f), live,
+        f.name, one_line(&f.goal), schedule_words_in(&f, crate::i18n::of(&ctx.cfg)), schedule_text(&f), live,
         match next_run(&f) { Some(t) => format!("{} · in {}", local_stamp(t), duration_text(Some(t.saturating_sub(now())))), None => "none, the timer is off".to_string() },
         f.profile, if f.base.is_empty() || f.base == f.profile { String::new() } else { format!(" (copied from {})", f.base) },
         crate::permissions::line(&permissions_of(ctx, &f)));
@@ -726,7 +741,7 @@ fn report(ctx: &Ctx, f: &Factory) -> String {
     let dir = unit_dir(ctx, f);
     let mut out = format!(
         "factory {}\n  profile: {} (copied from {})\n  purpose: {}\n  schedule: {} · {}\n  state: {}\n  runs: {}{}\n  runner: {}\n  scheduler: {} · {}\n",
-        f.name, f.profile, if f.base.is_empty() { "?" } else { &f.base }, one_line(&f.goal), schedule_text(f), schedule_words(f),
+        f.name, f.profile, if f.base.is_empty() { "?" } else { &f.base }, one_line(&f.goal), schedule_text(f), schedule_words_in(f, crate::i18n::of(&ctx.cfg)),
         if f.armed { "armed" } else if f.paused { "paused" } else { "not armed" }, f.runs,
         if f.last_run > 0 { format!(" · last {} · {}", crate::sessions::stamp(f.last_run), f.last_result) } else { " · never run".to_string() },
         runner_text(ctx, f), platform_name(), dir.display());
@@ -984,7 +999,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "name": f.name, "base": f.base, "goal": f.goal, "every": f.every, "at": f.at, "cron": f.cron, "schedule": schedule_text(f),
             "armed": f.armed, "paused": f.paused, "installed": f.installed, "runs": f.runs, "last_run": f.last_run,
             "last_result": recent_runs(ctx, f, 1).last().and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| f.last_result.clone()),
-            "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words(f),
+            "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words_in(f, crate::i18n::of(&ctx.cfg)),
             "permissions": permissions_of(ctx, f),
             "billing": crate::billing::row(ctx, "factories", &f.name, f.armed && !f.paused),
         })).collect::<Vec<_>>(),
@@ -1619,6 +1634,40 @@ mod tests {
         assert!(cli(&ctx, &["new".into(), "mail".into(), "--template".into(), "mail-check".into()]).unwrap().contains("every hour"));
         assert!(cli(&ctx, &["new".into(), "x".into(), "--template".into(), "nope".into()]).unwrap_err().contains("no template nope"));
         assert!(cli(&ctx, &["templates".into()]).unwrap().contains("daily-report"));
+    }
+
+    fn timer(every: Option<&str>, at: Option<&str>, cron: Option<&str>) -> Factory {
+        Factory {
+            name: "n".into(), base: String::new(), profile: "n".into(), goal: String::new(), every: every.map(Into::into), at: at.map(Into::into),
+            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new() }
+    }
+
+    #[test]
+    fn the_schedule_is_told_in_english_german_and_spanish() {
+        let cases: [(Factory, [&str; 3]); 11] = [
+            (timer(Some("3h"), None, None), ["every 3 hours", "alle 3 Stunden", "cada 3 horas"]),
+            (timer(Some("1h"), None, None), ["every hour", "jede Stunde", "cada hora"]),
+            (timer(Some("1d"), None, None), ["every day", "jeden Tag", "cada d\u{ed}a"]),
+            (timer(Some("30m"), None, None), ["every 30 minutes", "alle 30 Minuten", "cada 30 minutos"]),
+            (timer(None, Some("08:00"), None), ["daily at 08:00", "t\u{e4}glich um 08:00", "cada d\u{ed}a a las 08:00"]),
+            (timer(None, None, Some("0 9 * * 1-5")), ["Mon to Fri at 09:00", "Mo bis Fr um 09:00", "lun a vie a las 09:00"]),
+            (timer(None, None, Some("*/15 * * * *")), ["every 15 minutes", "alle 15 Minuten", "cada 15 minutos"]),
+            (timer(None, None, Some("30 6,18 * * *")), ["daily at 06:30, 18:30", "t\u{e4}glich um 06:30, 18:30", "cada d\u{ed}a a las 06:30, 18:30"]),
+            (timer(None, None, Some("5 */2 * * sun")), ["Sun every 2 hours at minute 05", "So alle 2 Stunden zur Minute 05", "dom cada 2 horas en el minuto 05"]),
+            (timer(None, None, Some("0 8 1,15 * *")), ["days 1, 15 at 08:00", "Tage 1, 15 um 08:00", "d\u{ed}as 1, 15 a las 08:00"]),
+            (timer(None, None, None), ["no schedule", "kein Zeitplan", "sin horario"]),
+        ];
+        for (f, want) in &cases {
+            for (lang, want) in [Lang::En, Lang::De, Lang::Es].into_iter().zip(want) {
+                assert_eq!(schedule_words_in(f, lang), *want, "{:?} {:?}", f.every.as_ref().or(f.at.as_ref()).or(f.cron.as_ref()), lang);
+            }
+        }
+        // the config key picks the language of `show`
+        let (mut ctx, _dir) = (crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-lang-{}", std::process::id()))), ());
+        ctx.cfg["language"] = json!("de");
+        assert_eq!(schedule_words_in(&timer(Some("3h"), None, None), crate::i18n::of(&ctx.cfg)), "alle 3 Stunden");
+        ctx.cfg["language"] = json!("es");
+        assert_eq!(schedule_words_in(&timer(Some("3h"), None, None), crate::i18n::of(&ctx.cfg)), "cada 3 horas");
     }
 
     #[test]

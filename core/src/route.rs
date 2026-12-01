@@ -249,7 +249,16 @@ pub fn dispatch_as(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Result<St
     validate(ctx, name, args)?;
     // `ask` asks only for a call that would run: role, mode and schema have passed.
     crate::permissions::gate(ctx, name, args)?;
-    crate::mcp::call_raw(ctx, name, args)
+    // The privacy policy sits on both sides of every tool, whatever model or backend called it: a path rule refuses the
+    // call before the file is read, and the result passes the blocking and rewriting rules before any model reads it.
+    crate::policy::check_call(ctx, name, args)?;
+    match crate::mcp::call_raw(ctx, name, args) {
+        Ok(text) => crate::policy::check_result(ctx, name, &text),
+        Err(e) => match crate::policy::check_result(ctx, name, &e) {
+            Ok(rewritten) => Err(rewritten),
+            Err(refusal) => Err(refusal),
+        },
+    }
 }
 
 /// Every tool with the roles that may call it, and the arguments of its schema.

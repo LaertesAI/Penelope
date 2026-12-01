@@ -19,6 +19,7 @@
 //! one cannot start a risky call without the person's yes.
 
 use crate::config::Ctx;
+use crate::i18n::{pick, Lang};
 use crate::proof::{escape, split_fields};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -336,11 +337,24 @@ fn clean_text(text: &str) -> Result<String, String> {
 
 /// Adds one line to the chat of a team and renders it into `chat.md`. `from` is a member or a `session-` label.
 pub fn post(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str) -> Result<u64, String> {
+    post_from(ctx, team, from, to, kind, text, false)
+}
+
+/// The sender of the lines the harness writes itself, such as the `block` line of a failed member turn. No agent can
+/// post under this name: `post` accepts members and sessions only.
+pub const HARNESS: &str = "penelope";
+
+/// One line from Penelope itself to the members (`*`) or to one of them.
+pub fn post_harness(ctx: &Ctx, team: &str, to: &str, kind: &str, text: &str) -> Result<u64, String> {
+    post_from(ctx, team, HARNESS, to, kind, text, true)
+}
+
+fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str, harness: bool) -> Result<u64, String> {
     let list = members(ctx, team);
     if list.is_empty() {
         return Err(format!("NOT posted. No team '{}'.", team));
     }
-    if !list.iter().any(|m| m == from) && !from.starts_with("session-") {
+    if !harness && (from == HARNESS || (!list.iter().any(|m| m == from) && !from.starts_with("session-"))) {
         return Err(format!("NOT posted. '{}' is not in team '{}'.", from, team));
     }
     let to = to.trim();
@@ -393,9 +407,10 @@ fn addressed(l: &Line, reader: &str) -> bool {
     l.from != reader && (l.to == "*" || l.to == reader)
 }
 
-/// The lines for `reader` that came after its last read, at most `max`. The cursor moves past the lines it returned
-/// (and past lines not meant for the reader), so a second call returns the rest or nothing.
-pub fn read_for(ctx: &Ctx, team: &str, reader: &str, max: usize) -> Result<Vec<Line>, String> {
+/// The lines for `reader` that came after its last read, at most `max`, and the cursor value that marks them read. The
+/// cursor is not written: `read_for` writes it at once, the pump writes it (`set_cursor`) only after the turn that got
+/// the lines has succeeded.
+pub fn peek_for(ctx: &Ctx, team: &str, reader: &str, max: usize) -> Result<(Vec<Line>, u64), String> {
     if !exists(ctx, team) {
         return Err(format!("NOT read. No team '{}'.", team));
     }
@@ -422,11 +437,27 @@ pub fn read_for(ctx: &Ctx, team: &str, reader: &str, max: usize) -> Result<Vec<L
         moved = l.id;
         out.push(l.clone());
     }
-    if moved != from {
-        let mut v: Value = fs::read_to_string(cursors_path(ctx, team)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-        v[reader] = json!(moved);
-        write_json(&cursors_path(ctx, team), &v)?;
+    Ok((out, moved))
+}
+
+/// Moves the cursor of `reader` to `to`. It never moves back, so a second reader call that already went further wins.
+pub fn set_cursor(ctx: &Ctx, team: &str, reader: &str, to: u64) -> Result<(), String> {
+    let dir = team_dir(ctx, team);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _l = crate::fslock::Lock::take(&dir, "chat.lock")?;
+    if to <= cursor_of(ctx, team, reader) {
+        return Ok(());
     }
+    let mut v: Value = fs::read_to_string(cursors_path(ctx, team)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    v[reader] = json!(to);
+    write_json(&cursors_path(ctx, team), &v)
+}
+
+/// The lines for `reader` that came after its last read, at most `max`. The cursor moves past the lines it returned
+/// (and past lines not meant for the reader), so a second call returns the rest or nothing.
+pub fn read_for(ctx: &Ctx, team: &str, reader: &str, max: usize) -> Result<Vec<Line>, String> {
+    let (out, moved) = peek_for(ctx, team, reader, max)?;
+    set_cursor(ctx, team, reader, moved)?;
     Ok(out)
 }
 
@@ -517,14 +548,14 @@ pub fn tool_send(ctx: &Ctx, a: &Value) -> Result<String, String> {
 // The decoder: chat.krk to chat.md, no model
 // ---------------------------------------------------------------------------------------------------------------
 
-pub fn kind_word(kind: &str) -> &'static str {
-    match kind {
-        "ask" => "Frage",
-        "ans" => "Antwort",
-        "info" => "Info",
-        "done" => "Fertig",
-        "block" => "Blockiert",
-        _ => "Nachricht",
+pub fn kind_word(kind: &str, lang: Lang) -> &'static str {
+    match (kind, lang) {
+        ("ask", Lang::En) => "Question", ("ask", Lang::De) => "Frage", ("ask", Lang::Es) => "Pregunta",
+        ("ans", Lang::En) => "Answer", ("ans", Lang::De) => "Antwort", ("ans", Lang::Es) => "Respuesta",
+        ("info", _) => "Info",
+        ("done", Lang::En) => "Done", ("done", Lang::De) => "Fertig", ("done", Lang::Es) => "Hecho",
+        ("block", Lang::En) => "Blocked", ("block", Lang::De) => "Blockiert", ("block", Lang::Es) => "Bloqueado",
+        (_, Lang::En) => "Message", (_, Lang::De) => "Nachricht", (_, Lang::Es) => "Mensaje",
     }
 }
 
@@ -539,6 +570,58 @@ pub const ABBREVIATIONS: &[(&str, &str)] = &[
     ("ret", "return"), ("src", "source"), ("tbd", "to be decided"), ("thx", "thanks"), ("tmp", "temporary"), ("upd", "update"),
     ("wip", "work in progress"), ("wrt", "with respect to"),
 ];
+
+/// The same abbreviations with German expansions. The short forms are the ones the models write in every language.
+pub const ABBREVIATIONS_DE: &[(&str, &str)] = &[
+    ("ack", "best\u{e4}tigt"), ("asap", "so schnell wie m\u{f6}glich"), ("blk", "blockiert"), ("cb", "Callback"), ("cfg", "Konfiguration"),
+    ("chk", "pr\u{fc}fen"), ("ci", "kontinuierliche Integration"), ("cmd", "Befehl"), ("ctx", "Kontext"), ("dbg", "Debug"),
+    ("dep", "Abh\u{e4}ngigkeit"), ("deps", "Abh\u{e4}ngigkeiten"), ("dir", "Verzeichnis"), ("env", "Umgebung"), ("eta", "gesch\u{e4}tzte Dauer"),
+    ("err", "Fehler"), ("fn", "Funktion"), ("impl", "Implementierung"), ("init", "initialisieren"), ("lgtm", "sieht gut aus"),
+    ("msg", "Nachricht"), ("nack", "nicht best\u{e4}tigt"), ("params", "Parameter"), ("pls", "bitte"), ("pr", "Pull Request"),
+    ("ptr", "Zeiger"), ("rdy", "bereit"), ("ref", "Referenz"), ("repo", "Repository"), ("req", "Anfrage"), ("res", "Antwort"),
+    ("ret", "R\u{fc}ckgabe"), ("src", "Quelle"), ("tbd", "noch offen"), ("thx", "danke"), ("tmp", "tempor\u{e4}r"), ("upd", "Aktualisierung"),
+    ("wip", "in Arbeit"), ("wrt", "bez\u{fc}glich"),
+];
+
+/// The same abbreviations with Spanish expansions.
+pub const ABBREVIATIONS_ES: &[(&str, &str)] = &[
+    ("ack", "recibido"), ("asap", "lo antes posible"), ("blk", "bloqueado"), ("cb", "callback"), ("cfg", "configuraci\u{f3}n"),
+    ("chk", "comprobar"), ("ci", "integraci\u{f3}n continua"), ("cmd", "comando"), ("ctx", "contexto"), ("dbg", "depuraci\u{f3}n"),
+    ("dep", "dependencia"), ("deps", "dependencias"), ("dir", "directorio"), ("env", "entorno"), ("eta", "tiempo estimado"),
+    ("err", "error"), ("fn", "funci\u{f3}n"), ("impl", "implementaci\u{f3}n"), ("init", "inicializar"), ("lgtm", "se ve bien"),
+    ("msg", "mensaje"), ("nack", "no recibido"), ("params", "par\u{e1}metros"), ("pls", "por favor"), ("pr", "pull request"),
+    ("ptr", "puntero"), ("rdy", "listo"), ("ref", "referencia"), ("repo", "repositorio"), ("req", "solicitud"), ("res", "respuesta"),
+    ("ret", "retorno"), ("src", "origen"), ("tbd", "por decidir"), ("thx", "gracias"), ("tmp", "temporal"), ("upd", "actualizaci\u{f3}n"),
+    ("wip", "en curso"), ("wrt", "respecto a"),
+];
+
+pub fn abbreviations(lang: Lang) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        Lang::En => ABBREVIATIONS,
+        Lang::De => ABBREVIATIONS_DE,
+        Lang::Es => ABBREVIATIONS_ES,
+    }
+}
+
+const WORDS_DE: &str = "ich habe den dem der die das des und oder nicht ist sind wurde wurden fertig frage antwort bitte danke datei dateien fehler \
+lauf l\u{e4}uft lesen schreiben pr\u{fc}fen test tests teste \u{e4}ndern \u{e4}nderung neue neuer neues alten alle jetzt sp\u{e4}ter heute morgen bereit blockiert warte wartet \
+erledigt gemacht gefunden suche suchen starte start stopp ende ordner pfad zeile zeilen funktion klasse modul wert werte name namen liste eintrag \
+schl\u{fc}ssel karte text wort worte nachricht team mitglied aufgabe ziel plan schritt ergebnis bericht status zustand offen geschlossen hinzu entfernt \
+gel\u{f6}scht erstellt aktualisiert ge\u{e4}ndert pr\u{fc}fung genehmigt abgelehnt zusammengef\u{fc}hrt zweig projekt einstellung option befehl werkzeug modell eingabe \
+ausgabe absturz h\u{e4}ngt langsam schnell klein gro\u{df} lang kurz einfach schwer klar sauber gut schlecht richtig falsch wahr leer voll fehlt vorhanden \
+unbekannt bekannt vielleicht wahrscheinlich noch schon bald immer nie oft manchmal wirklich fast zwischen durch ohne innerhalb weil seit w\u{e4}hrend \
+bis mit von zu aus bei nach vor \u{fc}ber unter auf in an um f\u{fc}r gegen ein eine einen einem einer eines kein keine ja nein ok sie wir ihr er es mein dein \
+sein haben hat hatte war waren wird werden kann k\u{f6}nnen muss m\u{fc}ssen soll sollen will wollen repariert gr\u{fc}n rot parser lauf";
+
+const WORDS_ES: &str = "he arreglado el la los las un una unos unas y o no es son fue fueron listo pregunta respuesta por favor gracias archivo archivos \
+error ejecuci\u{f3}n ejecuta leer escribir revisar comprobar prueba pruebas cambiar cambio nuevo nueva nuevos viejo todo todos ahora luego hoy ma\u{f1}ana \
+bloqueado espera esperando hecho hecha encontrado buscar busca inicio empezar parar fin carpeta ruta l\u{ed}nea l\u{ed}neas funci\u{f3}n clase m\u{f3}dulo valor \
+valores nombre lista entrada clave mapa texto palabra mensaje equipo miembro tarea objetivo plan paso resultado informe estado abierto cerrado \
+a\u{f1}adir eliminado borrado creado actualizado cambiado revisi\u{f3}n aprobado rechazado fusionado rama proyecto ajuste opci\u{f3}n comando herramienta \
+modelo salida fallo cuelga lento r\u{e1}pido peque\u{f1}o grande largo corto simple dif\u{ed}cil claro limpio bueno malo correcto falso verdadero vac\u{ed}o \
+lleno falta presente desconocido conocido quiz\u{e1} probablemente todav\u{ed}a ya pronto siempre nunca realmente casi entre sin dentro porque desde \
+mientras hasta con de a en por para sobre bajo contra s\u{ed} me te se nos yo t\u{fa} \u{e9}l ella nosotros mi tu su tengo tiene ten\u{ed}a ser era eran ser\u{e1} \
+puede pueden debe deben quiere quieren verde rojo parser";
 
 const WORDS: &str = "a i am an and are as at be by do go if in is it me my no of ok on or so to up us we you the for not but can all any \
 one two three four five six ten new old now how why who what when where which this that then than them they there their these those with from into onto \
@@ -568,9 +651,18 @@ session sessions page pages screen button click clicked type typed press pressed
 table tables row rows column columns field fields record records index indexes search searched query queries filter filtered sort sorted \
 count counted total sum average min max first last head tail left right top bottom up down in out on off yes no only both alone together";
 
-fn dictionary() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| WORDS.split_whitespace().collect())
+/// The words the decoder knows: the English ones always (code and tool names are English in every chat) and the words
+/// of the chat language.
+fn dictionary(lang: Lang) -> &'static HashSet<&'static str> {
+    static EN: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    static DE: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    static ES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let en = || -> HashSet<&'static str> { WORDS.split_whitespace().collect() };
+    match lang {
+        Lang::En => EN.get_or_init(en),
+        Lang::De => DE.get_or_init(|| en().into_iter().chain(WORDS_DE.split_whitespace()).collect()),
+        Lang::Es => ES.get_or_init(|| en().into_iter().chain(WORDS_ES.split_whitespace()).collect()),
+    }
 }
 
 /// What the decoder made of one message text.
@@ -630,13 +722,12 @@ fn split_camel(tok: &str) -> Option<Vec<String>> {
 }
 
 /// Splits a lower case run of letters into dictionary words with the fewest words; None when it does not fit.
-fn segment(run: &str) -> Option<Vec<String>> {
+fn segment(run: &str, dict: &HashSet<&str>) -> Option<Vec<String>> {
     let chars: Vec<char> = run.chars().collect();
     let n = chars.len();
     if n == 0 || n > 120 {
         return None;
     }
-    let dict = dictionary();
     // best[i] = (words, singles) for the prefix of length i
     let mut best: Vec<Option<(usize, usize, usize)>> = vec![None; n + 1];
     best[0] = Some((0, 0, 0));
@@ -664,14 +755,14 @@ fn segment(run: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn expand_abbreviations(words: &mut [String]) -> bool {
+fn expand_abbreviations(words: &mut [String], lang: Lang) -> bool {
     let mut changed = false;
     for w in words.iter_mut() {
         let (core, tail): (String, String) = {
             let t = w.trim_end_matches(|c: char| ".,;:!?".contains(c));
             (t.to_string(), w[t.len()..].to_string())
         };
-        if let Some((_, long)) = ABBREVIATIONS.iter().find(|(s, _)| core.eq_ignore_ascii_case(s)) {
+        if let Some((_, long)) = abbreviations(lang).iter().find(|(s, _)| core.eq_ignore_ascii_case(s)) {
             *w = format!("{}{}", long, tail);
             changed = true;
         }
@@ -687,8 +778,14 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// The decoder. Deterministic, no model, no network.
+/// The decoder with English abbreviations and words.
 pub fn decode_text(raw: &str) -> Decoded {
+    decode_text_in(raw, Lang::En)
+}
+
+/// The decoder. Deterministic, no model, no network. `lang` picks the expansions of the abbreviations and the words
+/// that a run of letters without spaces may be cut into.
+pub fn decode_text_in(raw: &str, lang: Lang) -> Decoded {
     let raw_trim = raw.trim();
     let unreadable = |changes: Vec<&'static str>| Decoded { text: raw_trim.to_string(), readable: false, changes };
     if raw_trim.is_empty() {
@@ -712,7 +809,7 @@ pub fn decode_text(raw: &str) -> Decoded {
             changes.push("camel");
             tokens = w;
         } else if tok.chars().all(|c| c.is_alphabetic()) {
-            match segment(&tok.to_lowercase()) {
+            match segment(&tok.to_lowercase(), dictionary(lang)) {
                 Some(w) => {
                     changes.push("joined");
                     tokens = w;
@@ -723,10 +820,10 @@ pub fn decode_text(raw: &str) -> Decoded {
             tokens = vec![tok.to_string()];
         }
         // A piece that is neither a word of the dictionary, nor a number, nor short is a code the decoder cannot read.
-        let dict = dictionary();
+        let dict = dictionary(lang);
         let junk = tokens.iter().filter(|t| {
             let l = t.to_lowercase();
-            !(dict.contains(l.as_str()) || l.chars().all(|c| c.is_ascii_digit()) || ABBREVIATIONS.iter().any(|(s, _)| *s == l))
+            !(dict.contains(l.as_str()) || l.chars().all(|c| c.is_ascii_digit()) || abbreviations(lang).iter().any(|(s, _)| *s == l))
         }).count();
         if junk * 2 >= tokens.len() {
             return unreadable(Vec::new());
@@ -752,7 +849,7 @@ pub fn decode_text(raw: &str) -> Decoded {
             }
         }
     }
-    if expand_abbreviations(&mut tokens) {
+    if expand_abbreviations(&mut tokens, lang) {
         changes.push("abbreviations");
     }
     let mut text = tokens.join(" ");
@@ -765,23 +862,27 @@ pub fn decode_text(raw: &str) -> Decoded {
     Decoded { text, readable: true, changes }
 }
 
-/// One markdown line of the readable chat.
-pub fn render_line(l: &Line, translation: Option<&str>) -> String {
-    let who = |n: &str| if n == "*" { "alle".to_string() } else { n.to_string() };
+/// One markdown line of the readable chat, in the language of the config.
+pub fn render_line(l: &Line, translation: Option<&str>, lang: Lang) -> String {
+    let who = |n: &str| if n == "*" { pick(lang, "all", "alle", "todos").to_string() } else { n.to_string() };
     let when = crate::sessions::stamp(l.t);
-    let head = format!("**{}** · {} → {} · {}", when, who(&l.from), who(&l.to), kind_word(&l.kind));
-    let d = decode_text(&l.text);
+    let head = format!("**{}** · {} → {} · {}", when, who(&l.from), who(&l.to), kind_word(&l.kind, lang));
+    let d = decode_text_in(&l.text, lang);
     let body = match (d.readable, translation) {
         (true, _) => d.text,
-        (false, Some(t)) => format!("{} *(übersetzt)*", t.split_whitespace().collect::<Vec<_>>().join(" ")),
-        (false, None) => format!("⚠ nicht lesbar, Rohtext: `{}`", l.text.replace('`', "'")),
+        (false, Some(t)) => format!("{} *({})*", t.split_whitespace().collect::<Vec<_>>().join(" "), pick(lang, "translated", "übersetzt", "traducido")),
+        (false, None) => format!("⚠ {}: `{}`", pick(lang, "unreadable, raw text", "nicht lesbar, Rohtext", "ilegible, texto original"), l.text.replace('`', "'")),
     };
     format!("{} · {}", head, body)
 }
 
 fn header(ctx: &Ctx, team: &str) -> String {
-    format!("# Team-Chat {}\n\nMitglieder: {}. Rohdatei: chat.krk. Diese Datei entsteht nach jeder Nachricht ohne Modell. Eine Zeile mit ⚠ konnte nicht gelesen werden; `penelope teams translate {}` kann sie übersetzen.\n\n",
-            team, members(ctx, team).join(", "), team)
+    let members = members(ctx, team).join(", ");
+    match crate::i18n::of(&ctx.cfg) {
+        Lang::En => format!("# Team chat {}\n\nMembers: {}. Raw file: chat.krk. This file is made after every message without a model. A line with ⚠ could not be read; `penelope teams translate {}` can translate it.\n\n", team, members, team),
+        Lang::De => format!("# Team-Chat {}\n\nMitglieder: {}. Rohdatei: chat.krk. Diese Datei entsteht nach jeder Nachricht ohne Modell. Eine Zeile mit ⚠ konnte nicht gelesen werden; `penelope teams translate {}` kann sie übersetzen.\n\n", team, members, team),
+        Lang::Es => format!("# Chat del equipo {}\n\nMiembros: {}. Archivo original: chat.krk. Este archivo se crea tras cada mensaje sin modelo. Una línea con ⚠ no se pudo leer; `penelope teams translate {}` puede traducirla.\n\n", team, members, team),
+    }
 }
 
 fn translations(ctx: &Ctx, team: &str) -> Value {
@@ -794,7 +895,7 @@ fn append_readable(ctx: &Ctx, team: &str, l: &Line) {
     if text.is_empty() {
         text = header(ctx, team);
     }
-    text.push_str(&render_line(l, None));
+    text.push_str(&render_line(l, None, crate::i18n::of(&ctx.cfg)));
     text.push_str("\n\n");
     let _ = crate::fslock::write_atomic(&path, text.as_bytes());
 }
@@ -807,10 +908,15 @@ pub fn render_all(ctx: &Ctx, team: &str) -> Result<String, String> {
     let tr = translations(ctx, team);
     let raw = fs::read_to_string(chat_path(ctx, team)).unwrap_or_default();
     let mut out = header(ctx, team);
+    let lang = crate::i18n::of(&ctx.cfg);
     for (i, raw_line) in raw.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         match parse_line(raw_line) {
-            Ok(l) => out.push_str(&render_line(&l, tr[l.id.to_string()].as_str())),
-            Err(e) => out.push_str(&format!("⚠ Zeile {} nicht lesbar ({}), Rohtext: `{}`", i + 1, e, raw_line.replace('`', "'"))),
+            Ok(l) => out.push_str(&render_line(&l, tr[l.id.to_string()].as_str(), lang)),
+            Err(e) => out.push_str(&match lang {
+                Lang::En => format!("⚠ Line {} unreadable ({}), raw text: `{}`", i + 1, e, raw_line.replace('`', "'")),
+                Lang::De => format!("⚠ Zeile {} nicht lesbar ({}), Rohtext: `{}`", i + 1, e, raw_line.replace('`', "'")),
+                Lang::Es => format!("⚠ Línea {} ilegible ({}), texto original: `{}`", i + 1, e, raw_line.replace('`', "'")),
+            }),
         }
         out.push_str("\n\n");
     }
@@ -825,7 +931,8 @@ pub fn render_all(ctx: &Ctx, team: &str) -> Result<String, String> {
 /// The lines the decoder could not read and no translation holds.
 pub fn marked_lines(ctx: &Ctx, team: &str) -> Vec<Line> {
     let tr = translations(ctx, team);
-    read_lines(ctx, team).into_iter().filter(|l| !decode_text(&l.text).readable && tr[l.id.to_string()].is_null()).collect()
+    let lang = crate::i18n::of(&ctx.cfg);
+    read_lines(ctx, team).into_iter().filter(|l| !decode_text_in(&l.text, lang).readable && tr[l.id.to_string()].is_null()).collect()
 }
 
 /// What `penelope teams translate NAME` would cost: the number of marked lines and a token estimate.
@@ -1056,7 +1163,8 @@ mod tests {
 
     #[test]
     fn chat_md_is_written_after_every_append_and_marks_what_it_cannot_read() {
-        let ctx = ctx("md");
+        let mut ctx = ctx("md");
+        ctx.cfg["language"] = json!("de");
         create(&ctx, "duo", &["alice".into(), "bob".into()], "person").unwrap();
         post(&ctx, "duo", "alice", "bob", "ask", "fix.parser.tests.pass").unwrap();
         let md = fs::read_to_string(readable_path(&ctx, "duo")).unwrap();
@@ -1074,6 +1182,49 @@ mod tests {
         let md = render_all(&ctx, "duo").unwrap();
         assert!(md.contains("the build is blocked *(übersetzt)*") && !md.contains("⚠ nicht lesbar"), "{}", md);
         assert!(marked_lines(&ctx, "duo").is_empty());
+    }
+
+    #[test]
+    fn chat_md_and_the_decoder_speak_english_german_and_spanish() {
+        // kind words, "everyone", the mark of an unreadable line and the translation note, per language
+        let want = [
+            ("en", "# Team chat duo", "alice → bob · Question · Fix parser tests pass.", "bob → all · Blocked · ⚠ unreadable, raw text: `t7x9q2k8m4zz`", "*(translated)*"),
+            ("de", "# Team-Chat duo", "alice → bob · Frage · Fix parser tests pass.", "bob → alle · Blockiert · ⚠ nicht lesbar, Rohtext: `t7x9q2k8m4zz`", "*(übersetzt)*"),
+            ("es", "# Chat del equipo duo", "alice → bob · Pregunta · Fix parser tests pass.", "bob → todos · Bloqueado · ⚠ ilegible, texto original: `t7x9q2k8m4zz`", "*(traducido)*"),
+        ];
+        for (code, head, first, second, translated) in want {
+            let mut ctx = ctx(&format!("lang-{}", code));
+            ctx.cfg["language"] = json!(code);
+            create(&ctx, "duo", &["alice".into(), "bob".into()], "person").unwrap();
+            post(&ctx, "duo", "alice", "bob", "ask", "fix.parser.tests.pass").unwrap();
+            post(&ctx, "duo", "bob", "*", "block", "t7x9q2k8m4zz").unwrap();
+            let md = fs::read_to_string(readable_path(&ctx, "duo")).unwrap();
+            assert!(md.contains(head) && md.contains(first) && md.contains(second), "{}: {}", code, md);
+            assert_eq!(md, render_all(&ctx, "duo").unwrap(), "{}: the appended view equals the full rebuild", code);
+            write_json(&team_dir(&ctx, "duo").join("translations.json"), &json!({"2": "x"})).unwrap();
+            assert!(render_all(&ctx, "duo").unwrap().contains(translated), "{}", code);
+        }
+        assert_eq!(kind_word("done", Lang::En), "Done");
+        assert_eq!(kind_word("done", Lang::Es), "Hecho");
+        assert_eq!(kind_word("ans", Lang::De), "Antwort");
+        assert_eq!(kind_word("info", Lang::Es), "Info");
+    }
+
+    #[test]
+    fn abbreviations_expand_in_the_language_of_the_chat() {
+        let line = "pls chk the cfg in src/main.rs and lgtm";
+        assert_eq!(decode_text_in(line, Lang::En).text, "please check the configuration in src/main.rs and looks good to me");
+        assert_eq!(decode_text_in(line, Lang::De).text, "bitte prüfen the Konfiguration in src/main.rs and sieht gut aus");
+        assert_eq!(decode_text_in(line, Lang::Es).text, "por favor comprobar the configuración in src/main.rs and se ve bien");
+        assert!(decode_text_in("rdy wip", Lang::De).changes.contains(&"abbreviations"));
+        // a run of German or Spanish words without spaces is cut into words only in that language
+        let de = decode_text_in("ichhabedenparserrepariert", Lang::De);
+        assert_eq!((de.text.as_str(), de.readable), ("Ich habe den parser repariert.", true));
+        let es = decode_text_in("hearregladoelparser", Lang::Es);
+        assert_eq!((es.text.as_str(), es.readable), ("He arreglado el parser.", true));
+        assert!(!decode_text_in("ichhabedenparserrepariert", Lang::En).readable, "English has no German words");
+        // both tables list the same short forms in the same order
+        assert!(ABBREVIATIONS.iter().zip(ABBREVIATIONS_DE).zip(ABBREVIATIONS_ES).all(|((a, b), c)| a.0 == b.0 && a.0 == c.0) && ABBREVIATIONS.len() == ABBREVIATIONS_DE.len() && ABBREVIATIONS.len() == ABBREVIATIONS_ES.len());
     }
 
     #[test]

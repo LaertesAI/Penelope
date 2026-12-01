@@ -11,6 +11,8 @@
 //! launchd and Task Scheduler cannot express every schedule; they return an error that names the schedule and says
 //! what to use instead.
 
+use crate::i18n::{pick, Lang};
+
 /// One item of a field.
 #[derive(Clone, Debug, PartialEq)]
 struct Item {
@@ -76,8 +78,18 @@ pub struct Cron {
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /// Day names in the order of the week, Monday first, for the text of a schedule.
-const WEEK: [(u32, &str); 7] = [(1, "Mon"), (2, "Tue"), (3, "Wed"), (4, "Thu"), (5, "Fri"), (6, "Sat"), (0, "Sun")];
-const MONTH_NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEK: [u32; 7] = [1, 2, 3, 4, 5, 6, 0];
+
+/// Day names in the order of the week, Monday first. systemd takes the English ones.
+fn week_names(lang: Lang) -> [&'static str; 7] {
+    pick(lang, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"], ["lun", "mar", "mi\u{e9}", "jue", "vie", "s\u{e1}b", "dom"])
+}
+
+fn month_names(lang: Lang) -> [&'static str; 12] {
+    pick(lang, ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+         ["Jan", "Feb", "M\u{e4}r", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
+         ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"])
+}
 
 fn number(word: &str, name: &str, kind: Kind) -> Result<u32, String> {
     let lower = word.to_ascii_lowercase();
@@ -233,36 +245,49 @@ impl Cron {
 
     /// A short text for the person: `Mon to Fri at 09:00`, `every 15 minutes`, `daily at 06:30, 18:30`.
     pub fn describe(&self) -> String {
+        self.describe_in(Lang::En)
+    }
+
+    /// The same text in English, German or Spanish.
+    pub fn describe_in(&self, lang: Lang) -> String {
         let (minutes, hours) = (self.minute.values(), self.hour.values());
-        let time = if self.hour.is_star() {
-            match (&self.minute.lone_step(), minutes.len()) {
-                _ if self.minute.is_star() => "every minute".to_string(),
-                (Some((_, n)), _) => format!("every {} minutes", n),
-                (None, 1) if minutes[0] == 0 => "every hour on the hour".to_string(),
-                (None, 1) => format!("every hour at minute {:02}", minutes[0]),
-                _ => format!("every hour at minutes {}", join(&minutes)),
-            }
+        let at = |t: &str| pick(lang, format!("at {}", t), format!("um {}", t), format!("a las {}", t));
+        let (time, every) = if self.hour.is_star() {
+            let t = match (&self.minute.lone_step(), minutes.len()) {
+                _ if self.minute.is_star() => pick(lang, "every minute".to_string(), "jede Minute".into(), "cada minuto".into()),
+                (Some((_, n)), _) => pick(lang, format!("every {} minutes", n), format!("alle {} Minuten", n), format!("cada {} minutos", n)),
+                (None, 1) if minutes[0] == 0 => pick(lang, "every hour on the hour".to_string(), "jede volle Stunde".into(), "cada hora en punto".into()),
+                (None, 1) => pick(lang, format!("every hour at minute {:02}", minutes[0]), format!("jede Stunde zur Minute {:02}", minutes[0]), format!("cada hora en el minuto {:02}", minutes[0])),
+                _ => pick(lang, format!("every hour at minutes {}", join(&minutes)), format!("jede Stunde zu den Minuten {}", join(&minutes)), format!("cada hora en los minutos {}", join(&minutes))),
+            };
+            (t, true)
         } else if minutes.len() == 1 {
             match self.hour.lone_step() {
-                Some((_, n)) if self.hour.items[0].star => format!("every {} hours at minute {:02}", n, minutes[0]),
-                _ if hours.len() <= 4 => format!("at {}", hours.iter().map(|h| format!("{:02}:{:02}", h, minutes[0])).collect::<Vec<_>>().join(", ")),
-                _ => format!("{} times a day at minute {:02}", hours.len(), minutes[0]),
+                Some((_, n)) if self.hour.items[0].star => (pick(lang, format!("every {} hours at minute {:02}", n, minutes[0]), format!("alle {} Stunden zur Minute {:02}", n, minutes[0]),
+                                                                  format!("cada {} horas en el minuto {:02}", n, minutes[0])), true),
+                _ if hours.len() <= 4 => (at(&hours.iter().map(|h| format!("{:02}:{:02}", h, minutes[0])).collect::<Vec<_>>().join(", ")), false),
+                _ => (pick(lang, format!("{} times a day at minute {:02}", hours.len(), minutes[0]), format!("{} Mal am Tag zur Minute {:02}", hours.len(), minutes[0]),
+                           format!("{} veces al d\u{ed}a en el minuto {:02}", hours.len(), minutes[0])), false),
             }
         } else {
-            format!("at minutes {} of hours {}", join(&minutes), join(&hours))
+            (pick(lang, format!("at minutes {} of hours {}", join(&minutes), join(&hours)), format!("zu den Minuten {} der Stunden {}", join(&minutes), join(&hours)),
+                  format!("en los minutos {} de las horas {}", join(&minutes), join(&hours))), false)
         };
         let mut days = String::new();
         if !self.dow.is_star() {
-            days = week_text(&self.dow.values(), " to ", ", ");
+            days = week_text(&self.dow.values(), pick(lang, " to ", " bis ", " a "), ", ", &week_names(lang));
         } else if !self.dom.is_star() {
             let d = self.dom.values();
-            days = format!("{} {}", if d.len() > 1 { "days" } else { "day" }, join(&d));
+            days = format!("{} {}", match (lang, d.len() > 1) {
+                (Lang::En, true) => "days", (Lang::En, false) => "day", (Lang::De, true) => "Tage", (Lang::De, false) => "Tag",
+                (Lang::Es, true) => "d\u{ed}as", (Lang::Es, false) => "d\u{ed}a",
+            }, join(&d));
         }
         let months = if self.month.is_star() { String::new() } else {
-            format!(" in {}", self.month.values().iter().map(|m| MONTH_NAMES[*m as usize - 1]).collect::<Vec<_>>().join(", "))
+            let names = month_names(lang);
+            format!(" {} {}", pick(lang, "in", "in", "en"), self.month.values().iter().map(|m| names[*m as usize - 1]).collect::<Vec<_>>().join(", "))
         };
-        let every = time.starts_with("every");
-        let lead = if !days.is_empty() { format!("{} ", days) } else if every { String::new() } else { "daily ".to_string() };
+        let lead = if !days.is_empty() { format!("{} ", days) } else if every { String::new() } else { pick(lang, "daily ".to_string(), "t\u{e4}glich ".into(), "cada d\u{ed}a ".into()) };
         format!("{}{}{}", lead, time, months)
     }
 
@@ -277,7 +302,7 @@ impl Cron {
             }
             f.values().iter().map(|v| format!("{:02}", v)).collect::<Vec<_>>().join(",")
         };
-        let dow = if self.dow.is_star() { String::new() } else { format!("{} ", week_text(&self.dow.values(), "..", ",")) };
+        let dow = if self.dow.is_star() { String::new() } else { format!("{} ", week_text(&self.dow.values(), "..", ",", &week_names(Lang::En))) };
         format!("{}*-{}-{} {}:{}:00", dow, part(&self.month), part(&self.dom), part(&self.hour), part(&self.minute))
     }
 
@@ -361,8 +386,8 @@ fn join(values: &[u32]) -> String {
 }
 
 /// Day numbers as names, Monday first. Three or more days in a row are one range: `Mon to Fri` or `Mon..Fri`.
-fn week_text(days: &[u32], range: &str, list: &str) -> String {
-    let order: Vec<(usize, &str)> = WEEK.iter().enumerate().filter(|(_, (n, _))| days.contains(n)).map(|(i, (_, name))| (i, *name)).collect();
+fn week_text(days: &[u32], range: &str, list: &str, names: &[&str; 7]) -> String {
+    let order: Vec<(usize, &str)> = WEEK.iter().enumerate().filter(|(_, n)| days.contains(n)).map(|(i, _)| (i, names[i])).collect();
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < order.len() {
