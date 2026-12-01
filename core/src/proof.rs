@@ -21,7 +21,7 @@ pub struct Report {
     pub v: Option<String>,
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -35,7 +35,7 @@ fn escape(value: &str) -> String {
 }
 
 /// Splits a line at every `|` that is not escaped and resolves the escapes in each piece.
-fn split_fields(line: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_fields(line: &str) -> Result<Vec<String>, String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars();
