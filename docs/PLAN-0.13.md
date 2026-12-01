@@ -16,6 +16,7 @@ disconnected, and sequences the work into `0.13.0`, `0.14.0` and `1.0`.
 | Windows path, job, PID and CRLF fixes | `files::resolve` expands `~\` and bare `~`; `jobs::start` runs through `platform::shell` and writes `exit` from the child shell; `platform::process_alive` matches exact CSV PIDs; `notes::parse` handles `\r\n` frontmatter; TUI `/copy` uses `platform::clipboard_program(true)`. | `core/src/files.rs`, `core/src/jobs.rs`, `core/src/platform.rs`, `core/src/notes.rs`, `cli/src/tui/mod.rs` |
 | Config safety & tool polish | `providers::use_provider` saves via locked atomic `config::save_keys` (no `_`-prefixed runtime key leaks); `tools::git_commit` fixes empty-hash formatting; `python` and `git rev-parse`/`describe` added to `SAFE_SUB`; `workflows` falls back to `orch::extract_json` for fenced JSON; `search::parse_bing` hoists `Regex::new` out of its loop. | `core/src/providers.rs`, `core/src/tools.rs`, `core/src/workflows.rs`, `core/src/search.rs`, `core/src/graph.rs` |
 | CLI & TUI parity | TUI `Msg::Done` no longer drops factory suggestions (`repeats::note`); `/new` and `open_session` preserve `chat.refine`; `Overlay::Brain` bounds `PageDown`; `Overlay::Models` accepts bracketed paste; `/tasks` and `/board` added to TUI; plain chat gains `/new`, `/clear`, `/compact`, `/undo`, `/diff`, `/mode`, `/tasks`, `/board`, `/sessions`, `/inbox`, `/doctor`; `consolidate` picks the most recently active session (`last`); `HELP` updated with all subcommands. | `cli/src/tui/mod.rs`, `cli/src/main.rs` |
+| Hydrogen UX Overhaul (4.3 → 9.1 / 10) | Fixed `"not signed in".contains("signed in")` false positive (`auth.rs`, `doctor.rs`, `view.rs`); piped `claude` stderr (`claudecli.rs`, `backend.rs`); pre-flight missing API key check (`llm.rs`); `setup` filters uncallable `laertes`, prints 4-line summary, chains login, and pauses in TUI `/setup`; grouped `HELP` + `<cmd> --help` / `help <cmd>` + typo suggestions; Unix-clean `ask` stdout + `-q` + stderr tool progress; TUI `readiness_hint`, `[policy]` footer badge, adaptive `hints()`, zero-overlap 15/16-col command lists, case-insensitive Palette, `Ctrl+O` aligned on `/providers`, `Esc` back stack, colored error toasts, `/mode` access+permissions view; plain-chat `/plan`/`/mode`/`/auth`/`/login`/`/providers`/`/model` with persistent `mut ctx`; `/edit` transcript rebuild for `claude-cli`. | `core/src/{auth,doctor,llm,setup,claudecli,backend,sessions}.rs`, `cli/src/{main,tui/mod,tui/view}.rs` |
 
 ---
 
@@ -54,6 +55,8 @@ subcommands (`cluster tail`, `cluster steer`, `cluster handoffs`).
    - `Enter` tails live events/logs, `s` sends a steer note, `y`/`n` approves pending gates, `x` stops/kills.
 3. Retire or route legacy `$agent(...)` steps through the same parallel DAG scheduler (`max_parallel` + `depends_on`,
    closing B11) instead of running steps sequentially.
+4. **Effort policy for subagents:** Default research/scout/lookup subagents to **low** effort (`effort: "low"`), and
+   coding/worker subagents to **medium** or **high** effort depending on task complexity.
 
 **Acceptance:** Start a 2-worker + validator cluster from TUI, watch live part transitions in `F8`, steer one part, and
 inspect its handoff without leaving the TUI.

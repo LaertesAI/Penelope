@@ -26,17 +26,20 @@ pub fn text(ctx: &Ctx) -> String {
     let needs_claude = ["main", "weak"]
         .iter()
         .any(|r| !llm::is_api(llm::kind_of(&ctx.cfg[*r])));
-    line(
-        "claude command (login of the user)",
-        claude.is_some() || !needs_claude,
-        claude.map(|p| p.display().to_string()).unwrap_or_else(|| {
-            if needs_claude {
-                "not on the PATH".into()
+    let (claude_ok, claude_detail) = match claude {
+        Some(p) if needs_claude => {
+            let status = crate::auth::claude_status();
+            if !status.starts_with("claude: signed in") {
+                (false, format!("{} — {} (run: claude auth login, or switch via: penelope setup)", p.display(), status.trim_start_matches("claude: ")))
             } else {
-                "not on the PATH, no model setting needs it".into()
+                (true, format!("{} ({})", p.display(), status.trim_start_matches("claude: ")))
             }
-        }),
-    );
+        }
+        Some(p) => (true, p.display().to_string()),
+        None if needs_claude => (false, "not on the PATH (install Claude Code, or switch via: penelope setup)".into()),
+        None => (true, "not on the PATH, no model setting needs it".into()),
+    };
+    line("claude command (login of the user)", claude_ok, claude_detail);
     for role in ["main", "weak", "scout"] {
         let m = &ctx.cfg[role];
         if !m["model"].is_string() {
@@ -51,21 +54,32 @@ pub fn text(ctx: &Ctx) -> String {
         let state = table
             .map(providers::state_of)
             .unwrap_or_else(|| providers::key_state(env, optional));
+        let pname = table.map(|p| p.name).unwrap_or("an address outside the table");
+        let fix_hint = if state == "no key" {
+            if let Some(p) = table {
+                format!(" — run: penelope login {} (or set {})", p.name, env)
+            } else if !env.is_empty() {
+                format!(" — set {}", env)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         line(
             &format!("{} model", role),
             state != "no key",
             format!(
-                "{} on {}, {}{}",
+                "{} on {}, {}{}{}",
                 m["model"].as_str().unwrap_or("?"),
-                table
-                    .map(|p| p.name)
-                    .unwrap_or("an address outside the table"),
+                pname,
                 state,
                 if env.is_empty() {
                     String::new()
                 } else {
                     format!(" in {}", env)
-                }
+                },
+                fix_hint
             ),
         );
     }
@@ -114,10 +128,15 @@ pub fn text(ctx: &Ctx) -> String {
             .map(|u| u.to_string())
             .unwrap_or_else(|| "not set; static HTML and local PDF only".to_string()),
     );
+    let pdftotext = config::which("pdftotext");
     line(
-        "pdftotext (local PDF)",
-        config::which("pdftotext").is_some(),
-        "a scanned PDF still needs OCR or the reader API".to_string(),
+        "pdftotext (local PDF, optional)",
+        true,
+        if let Some(p) = pdftotext {
+            format!("{} (scanned PDFs still need OCR or the reader API)", p.display())
+        } else {
+            "not installed (optional; install poppler-utils for local PDF text)".to_string()
+        },
     );
     line(
         "memory map",

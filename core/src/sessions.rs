@@ -435,11 +435,25 @@ pub fn edit_last_user(ctx: &Ctx, id: &str, new_text: &str) -> Result<(), String>
     if !load(ctx).iter().any(|s| s["id"].as_str() == Some(id)) {
         return Err(format!("no session {}. penelope sessions lists them.", id));
     }
-    let Some((kind, mut messages)) = load_history(ctx, id) else {
-        return Err("NOT edited. This session runs in the claude command, which keeps the messages itself and cannot be cut. Fork it or start a new session.".to_string());
-    };
     let mut items = load_transcript(ctx, id);
     let last_item = items.iter().rposition(is_user_item);
+    let Some((kind, mut messages)) = load_history(ctx, id) else {
+        let Some(last) = last_item else {
+            return Err("NOT edited. This session has no transcript messages to edit. Start a new session.".to_string());
+        };
+        let prior_items = items[..last].to_vec();
+        let rebuilt = history_from_transcript(&prior_items);
+        save_history(ctx, id, "openai", "", &rebuilt);
+        items.truncate(last + 1);
+        let field = text_field(&items[last]);
+        items[last][field] = json!(new_text);
+        save_transcript(ctx, id, &items);
+        change(ctx, id, |e| {
+            e["from_transcript"] = json!(true);
+            e["turns"] = json!(e["turns"].as_u64().unwrap_or(0).saturating_sub(1));
+        })?;
+        return Ok(());
+    };
     let last_history = messages.iter().rposition(crate::compact::starts_turn);
     if last_item.is_none() && last_history.is_none() {
         return Err("NOT edited. The session holds no message of the person.".to_string());
@@ -826,7 +840,7 @@ mod tests {
         assert_eq!(pick(&ctx, "api-a").unwrap()["turns"], 1);
         assert!(edit_last_user(&ctx, "api-a", " ").is_err() && edit_last_user(&ctx, "nope", "x").unwrap_err().contains("no session nope"));
         let err = edit_last_user(&ctx, "api-b", "x").unwrap_err();
-        assert!(err.contains("claude command") && err.contains("Fork"), "{}", err);
+        assert!(err.contains("no transcript messages"), "{}", err);
         let _ = fs::remove_dir_all(&root);
     }
 

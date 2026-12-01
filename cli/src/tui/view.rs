@@ -151,9 +151,15 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
     // The model and its effort sit left of the version, so an effort change shows at once.
     let model = app.footer_label();
-    let at = area.right().saturating_sub((width(&right) + width(&model) + 6) as u16);
+    let policy = penelope_core::mode::current(&app.ctx);
+    let badge = if policy != "auto" && !policy.is_empty() { format!("[{}] ", policy) } else { String::new() };
+    let full = format!("{}{}", badge, model);
+    let at = area.right().saturating_sub((width(&right) + width(&full) + 6) as u16);
     if at > area.x + 2 + width(&cwd).min(12) as u16 {
-        put(f, area, at, area.y, &model, fg(SEA));
+        if !badge.is_empty() {
+            put(f, area, at, area.y, &badge, bold(CLAY));
+        }
+        put(f, area, at + width(&badge) as u16, area.y, &model, fg(SEA));
     }
     if !mark.is_empty() {
         put(f, area, area.x + 2 + width(&shown) as u16 + 2, area.y, &mark, bold(CLAY).bg(col(NIGHT)));
@@ -235,7 +241,15 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
         // no status line: the toast, the spinner and the learning line stay out
     } else if let Some(text) = toast {
         let text = clip(text, (area.width as usize).saturating_sub(4));
-        put(f, area, area.x + 2, area.y, &text, fg(ASH));
+        let lower = text.to_lowercase();
+        let colour = if lower.starts_with("not ") || lower.contains("failed") || lower.contains("error") || lower.contains("missing ") {
+            RED
+        } else if lower.contains("warning") || lower.contains("not configured") {
+            CLAY
+        } else {
+            ASH
+        };
+        put(f, area, area.x + 2, area.y, &text, fg(colour));
         used = width(&text) + 4;
     } else if let Some(since) = app.busy {
         let working = app.mood() == Mood::Working;
@@ -251,13 +265,22 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
     if app.ui.hidden("hints") {
         return;
     }
-    let parts = [("enter", "send"), ("alt+enter", "new line"), ("/", "commands"), ("ctrl+p", "palette"), ("f5", "new"), ("f6", "delete"), ("f1", "help")];
-    let total: usize = parts.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() - 2;
-    if used + total + 2 > area.width as usize {
+    let parts = [("enter", "send"), ("alt+enter", "new line"), ("/", "commands"), ("ctrl+p", "palette"), ("f1", "help"), ("f5", "new"), ("f6", "delete")];
+    let avail = (area.width as usize).saturating_sub(used + 2);
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    let mut total = 0usize;
+    for (k, v) in parts {
+        let piece = k.len() + v.len() + 1 + if kept.is_empty() { 0 } else { 3 };
+        if total + piece <= avail {
+            total += piece;
+            kept.push((k, v));
+        }
+    }
+    if kept.is_empty() {
         return;
     }
-    let mut x = area.right() - total as u16 - 1;
-    for (k, v) in parts {
+    let mut x = area.right().saturating_sub(total as u16 + 1);
+    for (k, v) in kept {
         put(f, area, x, area.y, k, fg(ASH));
         put(f, area, x + k.len() as u16 + 1, area.y, v, fg(DIM));
         x += (k.len() + v.len() + 4) as u16;
@@ -281,8 +304,10 @@ fn slash_popup(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit:
         fill(f, rect, if chosen { CLAY } else { RAISED });
         let (name, help) = if chosen { (on(INK, CLAY).add_modifier(Modifier::BOLD), on(INK, CLAY)) } else { (on(CLAY, RAISED), on(ASH, RAISED)) };
         put(f, rect, x + 2, y, cmd.name, name);
-        put(f, rect, x + 14, y, cmd.help, help);
-        if !cmd.key.is_empty() && w as usize > 30 + cmd.help.len() + cmd.key.len() {
+        let key_w = if cmd.key.is_empty() { 0 } else { cmd.key.len() + 3 };
+        let help_w = (w as usize).saturating_sub(17 + key_w);
+        put(f, rect, x + 16, y, &clip(cmd.help, help_w), help);
+        if !cmd.key.is_empty() && w as usize > 24 + cmd.key.len() {
             put(f, rect, rect.right() - cmd.key.len() as u16 - 2, y, cmd.key, help);
         }
     }
@@ -333,6 +358,12 @@ fn home(f: &mut Frame, app: &App, area: Rect) {
     let bottom = (y + 4 + (input_rows(&app.input, app.cursor, (w as usize).saturating_sub(4)).0.len().min(8) as u16 - 1)).min(area.bottom() - 1);
     let top = input_box(f, app, x, bottom, w, area.y, !show_side);
     hints(f, app, Rect::new(x, bottom, w, 1));
+    if !app.ui.hidden("status") && bottom + 1 < area.bottom() {
+        if let Some(warn) = app.readiness_hint() {
+            let line = clip(&warn, (w as usize).saturating_sub(4));
+            put(f, area, x + w.saturating_sub(width(&line) as u16) / 2, bottom + 1, &line, fg(CLAY));
+        }
+    }
     slash_popup(f, app, x, top, w, area.y);
 }
 
@@ -834,7 +865,7 @@ fn provider_state(p: &penelope_core::providers::Provider, claude: &str) -> (&'st
         return ("in training", GOLD);
     }
     if p.name == "claude-cli" {
-        let signed = claude.contains("signed in");
+        let signed = claude.starts_with("claude: signed in");
         return (if signed { "signed in" } else { "no login" }, if signed { SEA } else { CLAY });
     }
     if p.key_optional {
@@ -1149,7 +1180,8 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 let row = Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1);
                 fill(f, row, bg);
                 put(f, row, inner.x, y, cmd.name, on(name, bg).add_modifier(Modifier::BOLD));
-                put(f, row, inner.x + 11, y, &clip(cmd.help, (inner.width as usize).saturating_sub(13 + cmd.key.len())), on(help, bg));
+                let key_w = if cmd.key.is_empty() { 0 } else { cmd.key.len() + 2 };
+                put(f, row, inner.x + 15, y, &clip(cmd.help, (inner.width as usize).saturating_sub(16 + key_w)), on(help, bg));
                 put(f, row, inner.right().saturating_sub(cmd.key.len() as u16), y, cmd.key, on(if chosen { INK } else { DIM }, bg));
             }
         }

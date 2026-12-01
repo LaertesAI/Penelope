@@ -370,6 +370,15 @@ impl Parse {
                 on(Event::Tools { state: state.clone(), failed });
                 self.penelope_tools = Some(state);
             }
+            "stderr" => {
+                if let Some(t) = v["text"].as_str().filter(|t| !t.is_empty()) {
+                    if !self.seen.is_empty() { self.seen.push_str(" | "); }
+                    self.seen.push_str(t);
+                    if self.seen.chars().count() > 400 {
+                        self.seen = self.seen.chars().take(400).collect();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1055,7 +1064,14 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if self.cancel.load(Ordering::SeqCst) {
             return Err("stopped".to_string());
         }
-        let v = parse.result.take().ok_or_else(|| format!("the claude command ended without a result: {}", parse.seen.chars().take(200).collect::<String>()))?;
+        let v = parse.result.take().ok_or_else(|| {
+            let tail: String = parse.seen.chars().take(200).collect();
+            if tail.is_empty() {
+                "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
+            } else {
+                format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+            }
+        })?;
         if let Some(s) = v["session_id"].as_str() {
             self.session = Some(s.to_string());
         }
@@ -1094,13 +1110,27 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Some(s) = &self.session {
             cmd.args(["--resume", s]);
         }
-        let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
             Ok(child) => child,
             Err(e) => {
                 if let Some(path) = &turn_file { let _ = std::fs::remove_file(path); }
-                return Err(format!("cannot start the claude command: {}", e));
+                return Err(format!("cannot start the claude command: {}. Install Claude Code or switch to an API key with 'penelope setup' or '/providers'.", e));
             }
         };
+        let err_tail = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                for line in BufReader::new(err).lines().flatten() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        if !buf.is_empty() { buf.push_str(" | "); }
+                        buf.push_str(t);
+                        if buf.len() > 400 { break; }
+                    }
+                }
+                buf
+            })
+        });
         self.pid.store(child.id(), Ordering::SeqCst);
         crate::timing::mark("claude spawned (per turn)", "");
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
@@ -1110,6 +1140,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if parse.tools_down() {
                 let _ = child.kill();          // no answer without Penelope's tools
                 break;
+            }
+        }
+        if let Some(handle) = err_tail {
+            if let Ok(err_text) = handle.join() {
+                if !err_text.is_empty() && parse.seen.is_empty() {
+                    parse.seen = err_text;
+                }
             }
         }
         crate::timing::mark("claude result received", "");

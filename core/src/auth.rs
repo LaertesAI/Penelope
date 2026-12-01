@@ -219,7 +219,7 @@ fn verify_one(ctx: &Ctx, role: &str) -> String {
     let started = std::time::Instant::now();
     if kind == "claude-cli" {
         let status = claude_status();
-        let ok = status.contains("signed in");
+        let ok = status.starts_with("claude: signed in");
         return format!("{}: {} — {} · {}", role, if ok { "ok" } else { "FAIL" }, status, elapsed(started));
     }
     if kind == "laertes" {

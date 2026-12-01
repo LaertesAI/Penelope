@@ -222,7 +222,7 @@ pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
     let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
         .unwrap_or_else(|| text.split_whitespace().collect::<Vec<_>>().join(" "));
     let hint = match code {
-        401 | 403 => ". Check the environment variable with the key (penelope providers shows whether it is set)",
+        401 | 403 => ". Check the API key: run 'penelope login <provider>' (or /providers in TUI; 'penelope providers' shows key status)",
         404 => ". Check the address and the model name in config.json",
         _ => "",
     };
@@ -266,6 +266,21 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
 pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                    on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
     let key = crate::providers::key(model);
+    let base_check = model["base_url"].as_str().unwrap_or("");
+    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().any(|h| base_check.starts_with(h));
+    if key.is_empty() && !local {
+        let table = crate::providers::of(model);
+        let env = model["api_key_env"].as_str().unwrap_or("");
+        let optional = table.map(|p| p.key_optional).unwrap_or(env.is_empty());
+        if !optional {
+            if let Some(p) = table {
+                let env_note = if env.is_empty() { String::new() } else { format!(" ({})", env) };
+                return Err(format!("missing API key for {}{}. Run: penelope login {} (or /providers in TUI)", p.name, env_note, p.name));
+            } else {
+                return Err(format!("missing API key in environment variable {}. Set {} before running.", env, env));
+            }
+        }
+    }
     let name = model["model"].as_str().unwrap_or("");
     let seconds = model["timeout"].as_u64().unwrap_or(300);
     if kind_of(model) == "anthropic" {

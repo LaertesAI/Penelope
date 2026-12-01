@@ -8,16 +8,18 @@ use penelope_core::*;
 
 use std::io::{BufRead, IsTerminal, Write};
 
-const HELP: &str = "penelope                      chat with Penelope in the full screen interface
+const HELP: &str = "Start & Chat (run 'penelope help <command>' or 'penelope <command> --help' for one topic)
+penelope                      chat with Penelope in the full screen interface
 penelope chat --plain         chat line by line, without the full screen interface
 penelope chat --resume N      go on with session N of the list
-penelope ask \"TEXT\"           one question, one answer
+penelope ask \"TEXT\"           one question, one answer (piped stdin is added as a fenced block)
 penelope ask --json \"TEXT\"    the same turn as newline-delimited JSON events
-penelope ask --mode NAME \"TEXT\"
+penelope ask -q|--quiet \"TEXT\"  print only the answer on stdout, silence status lines on stderr
+penelope ask --mode NAME \"TEXT\"  one question in a work mode: chat, work, agents or code
 penelope ask --continue \"TEXT\"   go on with the last session; --resume ID goes on with another
-(piped stdin is added to the question as a fenced block)
-                              one question in a work mode: chat, work, agents or code
 penelope chat --mode NAME     start the chat in a work mode (shift+tab and /mode switch it)
+
+Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
 penelope setup [--here]       answer seven questions: models, who searches, privacy, policies, web search
 penelope providers            list the provider table and say per entry whether its key is set
@@ -36,6 +38,8 @@ penelope replay ID --model MODEL
                               re-run the stored prompts of an eval run read-only; no file changed, no command or check run
 penelope input [install|enable|status]
                               a native Wayland pointer for ScreenCodec, without ydotool
+
+Clusters, Factories, Tasks & Workflows
 penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] [--sequential]
                               ask the orchestrator for clusters and run them; a shadow profile runs beside the first
                               cluster on the same task, in its own worktree, and its files are never merged; --dry
@@ -77,11 +81,13 @@ penelope cloud factory stop|start|rm NAME
                               stop, start or delete a hosted factory
 penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
+
+Permissions, Git, Apps & Sessions
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+                              switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope git hosts | branch [NAME] [--json]        GitHub (gh) and GitLab (glab) sign-in, the state of a branch
 penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes
 penelope access [full|dangerous|every] [--json]   full access, ask before dangerous commands, ask before every command
-                              switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
                               copy, clone or unpack an app, check the scripts, show the rights, install after a yes; --yes needs apps.allow_install
@@ -118,6 +124,8 @@ penelope runs [--json]        the clusters, workflows and factories that run now
 penelope crew                 the eight model families and what does each job today
 penelope check [TEST [--run CMD] [--module CMD]] | check best TEST [N] [--files a,b] -- ISSUE | check gate|report|off
                               run a reproduction test on the original code and on the change; best-of-N tries your change first, then the smallest passing model fix
+
+Memory, Whiteboard & Search
 penelope memory map           show the memory map
 penelope memory go QUERY      follow the map to a waypoint and print the notes on the way
 penelope memory note [--path a/b] TEXT
@@ -147,6 +155,8 @@ penelope allow [list|clear]   confirmed shell commands for this project (values 
 penelope jobs                 list the background jobs of this folder
 penelope jobs read N          read the output of background job N
 penelope jobs stop N          end background job N
+
+Tools, Plugins, MCP & Diagnostics
 penelope plugin add DIR       register a plugin folder after a local check of its scripts (skills and MCP servers)
 penelope plugin new NAME [--skill] [--mcp]
                               write a plugin skeleton (manifest and one example file) into .penelope/plugins/NAME and check it
@@ -284,7 +294,15 @@ fn main() {
     }
     let cmd = args.first().map(String::as_str).unwrap_or("chat");
     if cmd == "-h" || cmd == "--help" || cmd == "help" {
-        println!("{}", HELP);
+        if let Some(topic) = args.get(1).filter(|a| !a.starts_with('-')) {
+            print_subcommand_help(topic);
+        } else {
+            println!("{}", HELP);
+        }
+        return;
+    }
+    if args.iter().skip(1).take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") && cmd != "ask" {
+        print_subcommand_help(cmd);
         return;
     }
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
@@ -300,6 +318,7 @@ fn main() {
         }
         memory::Memory::open(&ctx.root);
         loom::say(&format!("ready: {}", root.display()));
+        loom::say("next: run 'penelope setup' to pick a model, or 'penelope' to start");
         return;
     }
     if cmd == "setup" {
@@ -308,8 +327,33 @@ fn main() {
         config::seed_from_home(&root);
         let mut ctx = config::load(&root);
         ctx.cfg = setup::wizard(&mut std::io::stdin().lock(), &mut std::io::stdout(), ctx.cfg.clone());
-        let _ = std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap());
-        loom::say(&format!("saved: {}", root.join("config.json").display()));
+        match config::save_persistent(&ctx) {
+            Ok(()) => loom::say(&format!("saved: {}", root.join("config.json").display())),
+            Err(e) => { loom::warn(&e); std::process::exit(1); }
+        }
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let m = &ctx.cfg["main"];
+            let needs_login = if llm::kind_of(m) == "claude-cli" {
+                config::which("claude").is_some() && !auth::claude_status().starts_with("claude: signed in")
+            } else {
+                providers::of(m).map(|p| providers::state_of(p) == "no key").unwrap_or(false)
+            };
+            if needs_login {
+                let pname = providers::of(m).map(|p| p.name).unwrap_or("claude-cli");
+                print!("Log in / enter API key for {} now? [Y/n] ", pname);
+                let _ = std::io::stdout().flush();
+                let mut ans = String::new();
+                if std::io::stdin().read_line(&mut ans).is_ok()
+                    && !matches!(ans.trim().to_ascii_lowercase().as_str(), "n" | "no")
+                {
+                    let target = if pname == "claude-cli" { "claude" } else { pname };
+                    match auth::login(target) {
+                        Ok(msg) => loom::say(&msg),
+                        Err(e) => loom::warn(&e),
+                    }
+                }
+            }
+        }
         return;
     }
     let mut ctx = {
@@ -1018,24 +1062,47 @@ fn main() {
             println!("{}", tools::run(&ctx, &rest.join(" "), &question, ""));
         }
         "ask" => {
-            let (mut json, mut cont) = (false, false);
+            let (mut json, mut cont, mut quiet, mut after_dash) = (false, false, false, false);
             let mut words = Vec::new();
             let (mut work_mode, mut resume_key) = (String::new(), None::<String>);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
-                if arg == "--json" { json = true; }
-                else if arg == "--continue" { cont = true; }
-                else if arg == "--resume" { resume_key = Some(rest.next().cloned().unwrap_or_default()); }
-                else if arg == "--mode" { work_mode = rest.next().cloned().unwrap_or_default(); }
+                if !after_dash && (arg == "-h" || arg == "--help") {
+                    println!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"", modes::NAMES.join("|"));
+                    println!("Piped stdin is added to TEXT as a fenced block. Use -- before a prompt starting with '-'.");
+                    return;
+                } else if !after_dash && arg == "--" { after_dash = true; }
+                else if !after_dash && arg == "--json" { json = true; }
+                else if !after_dash && (arg == "-q" || arg == "--quiet") { quiet = true; }
+                else if !after_dash && arg == "--continue" { cont = true; }
+                else if !after_dash && arg == "--resume" { resume_key = Some(rest.next().cloned().unwrap_or_default()); }
+                else if !after_dash && arg == "--mode" { work_mode = rest.next().cloned().unwrap_or_default(); }
+                else if !after_dash && arg.starts_with('-') {
+                    loom::warn(&format!("unknown option for ask: {}. Run 'penelope ask --help' (or pass '--' before text starting with '-').", arg));
+                    std::process::exit(2);
+                }
                 else { words.push(arg.clone()); }
             }
             let piped = read_piped_stdin();
             let text = ask_prompt(&words.join(" "), piped.as_deref());
             // A plugin command typed as the text, `/PLUGIN:COMMAND ARGS`, runs as its prompt.
             let text = plugins::expand_slash(&ctx, &text).unwrap_or(text);
-            let bad_resume = resume_key.as_deref().map(|k| k.is_empty() || k.starts_with("--")).unwrap_or(false) || (cont && resume_key.is_some());
-            if text.trim().is_empty() || bad_resume || (args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode)) {
-                loom::warn(&format!("usage: penelope ask [--json] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
+            if let Some(ref k) = resume_key {
+                if k.is_empty() || k.starts_with("--") {
+                    loom::warn("--resume requires a session ID (run 'penelope sessions' to list IDs).");
+                    std::process::exit(2);
+                }
+                if cont {
+                    loom::warn("use either --continue or --resume ID, not both.");
+                    std::process::exit(2);
+                }
+            }
+            if args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode) {
+                loom::warn(&format!("unknown mode '{}'; expected one of: {}", work_mode, modes::NAMES.join(", ")));
+                std::process::exit(2);
+            }
+            if text.trim().is_empty() {
+                loom::warn(&format!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
@@ -1051,7 +1118,7 @@ fn main() {
                 None => backend::Chat::new(),
             };
             chat.mode = work_mode;
-            let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer(&ctx, &mut chat, &text) };
+            let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer_opts(&ctx, &mut chat, &text, quiet) };
             if !ok { std::process::exit(1); }
         }
         // Hidden: N turns in one chat the way the TUI runs them, one line with the wall time of each. For timing runs.
@@ -1260,18 +1327,34 @@ fn main() {
                 }
                 ctx.cfg["_start_mode"] = serde_json::json!(name);
             }
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--plain" | "--no-animation" => i += 1,
+                    "--resume" | "--mode" => i += 2,
+                    other if other.starts_with('-') => {
+                        loom::warn(&format!("unknown option for chat: {}. Usage: penelope chat [--plain] [--resume N] [--mode {}]", other, modes::NAMES.join("|")));
+                        std::process::exit(2);
+                    }
+                    _ => i += 1,
+                }
+            }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
             if plain {
                 ask::mark_terminal();
-                repl(&ctx, resume.map(|entry| backend::Chat::resume(&ctx, &entry)));
+                let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
+                repl(ctx, resumed);
             } else if let Err(e) = tui::run(ctx, resume) {
                 loom::warn(&e);
                 std::process::exit(1);
             }
         }
         other => {
-            loom::warn(&format!("unknown command: {}", other));
-            println!("{}", HELP);
+            if let Some(best) = suggest_command(other) {
+                loom::warn(&format!("unknown command: '{}'. Did you mean '{}'?\nRun 'penelope --help' for all commands.", other, best));
+            } else {
+                loom::warn(&format!("unknown command: '{}'. Run 'penelope --help' for all commands.", other));
+            }
             std::process::exit(2);
         }
     }
@@ -1476,12 +1559,17 @@ struct PlainStream {
     /// The block that was finished last with no tool after it: what the screen shows as the end of the turn.
     closed: Option<(String, String)>,
     first: bool,
+    quiet: bool,
     began: std::time::Instant,
 }
 
 impl PlainStream {
     fn new() -> PlainStream {
-        PlainStream { drawn: String::new(), closed: None, first: true, began: std::time::Instant::now() }
+        Self::new_with_quiet(false)
+    }
+
+    fn new_with_quiet(quiet: bool) -> PlainStream {
+        PlainStream { drawn: String::new(), closed: None, first: true, quiet, began: std::time::Instant::now() }
     }
 
     fn event(&mut self, e: backend::Event, out: &mut dyn Write) {
@@ -1501,12 +1589,31 @@ impl PlainStream {
                     self.closed = Some((std::mem::take(&mut self.drawn), text));
                 }
             }
-            backend::Event::ToolStart { .. } => {
+            backend::Event::ToolStart { name, detail, .. } => {
                 if !self.drawn.is_empty() {
                     let _ = writeln!(out);
                     self.drawn.clear();
                 }
                 self.closed = None;
+                if !self.quiet {
+                    if detail.is_empty() {
+                        eprintln!("penelope: > {}", name);
+                    } else {
+                        let short: String = detail.chars().take(72).collect();
+                        eprintln!("penelope: > {} ({})", name, short);
+                    }
+                }
+            }
+            backend::Event::ToolEnd { ok, summary, .. } => {
+                if !self.quiet && !ok {
+                    let short: String = summary.chars().take(80).collect();
+                    eprintln!("penelope: ! {}", short);
+                }
+            }
+            backend::Event::Compact { .. } => {
+                if !self.quiet {
+                    eprintln!("penelope: compacting conversation history...");
+                }
             }
             _ => {}
         }
@@ -1550,20 +1657,29 @@ impl PlainStream {
 
 /// One turn in plain text. False when the model failed: `penelope ask` then exits 1.
 fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
+    answer_opts(ctx, chat, text, false)
+}
+
+fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: bool) -> bool {
+    let note = |msg: &str| {
+        if !quiet {
+            eprintln!("penelope: {}", msg);
+        }
+    };
     let expanded = context::expand(ctx, text);
-    for note in &expanded.notes {
-        loom::warn(note);
+    for w in &expanded.notes {
+        loom::warn(w);
     }
     if !expanded.refs.is_empty() {
-        loom::say(&format!("context: {}", expanded.refs.iter().map(|r| format!("{} ({} bytes)", r.token, r.bytes)).collect::<Vec<_>>().join(", ")));
+        note(&format!("context: {}", expanded.refs.iter().map(|r| format!("{} ({} bytes)", r.token, r.bytes)).collect::<Vec<_>>().join(", ")));
     }
     let (notes, trail, cached) = { let _t = timing::span("memory recall"); tools::recall_all(ctx, &expanded.text, 1600) };
     if !trail.is_empty() {
-        loom::say(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
+        note(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
     }
     let mut masked = 0;
-    // Pieces of the answer go to the terminal while the model writes; `PlainStream` keeps track of what is there.
-    let mut screen = PlainStream::new();
+    // Pieces of the answer go to stdout while the model writes; `PlainStream` keeps track of what is there.
+    let mut screen = PlainStream::new_with_quiet(quiet);
     timing::mark("ask: request prepared", "");
     let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| {
         if let backend::Event::MaskedAnswer(n) = &e {
@@ -1580,30 +1696,32 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
             }
             screen.finish(&a, &mut std::io::stdout());
             if let Some(hint) = chat.take_hint() {
-                loom::say(&hint);
+                note(&hint);
             }
             if masked > 0 {
-                loom::say(&format!("utis: {} items masked in the answer", masked));
+                note(&format!("privacy: {} items masked in the answer", masked));
             }
-            loom::say(&format!("tokens so far: {} in, {} out", chat.input_tokens, chat.output_tokens));
+            note(&format!("tokens so far: {} in, {} out", chat.input_tokens, chat.output_tokens));
             if let Some(id) = &chat.session {
-                loom::say(&format!("session: {} (penelope ask --resume {} goes on with it)", id, id));
+                note(&format!("session: {} (penelope ask --resume {} goes on with it)", id, id));
             }
-            loom::say(&format!("tool calls of this turn: {}, {} of them failed or refused", chat.trace.len(), chat.trace.iter().filter(|c| tools::in_trouble(c)).count()));
+            if !chat.trace.is_empty() {
+                note(&format!("tool calls of this turn: {}, {} of them failed or refused", chat.trace.len(), chat.trace.iter().filter(|c| tools::in_trouble(c)).count()));
+            }
             if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) {
                 let _t = timing::span("post-turn: learn (weak model)");
                 for id in tools::learn(ctx, text, &a) {
-                    loom::say(&format!("learned: {}", id));
+                    note(&format!("learned: {}", id));
                 }
                 let _t2 = timing::span("post-turn: learn_tools");
                 for id in tools::learn_tools(ctx, text, &chat.trace) {
-                    loom::say(&format!("lesson from the tool calls: {}", id));
+                    note(&format!("lesson from the tool calls: {}", id));
                 }
                 for id in tools::consolidate(ctx, &[text.to_string()]) {
-                    loom::say(&format!("kept for every project: {}", id));
+                    note(&format!("kept for every project: {}", id));
                 }
                 if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace, chat.taint()) {
-                    loom::say(&format!("skill: {}", line));
+                    note(&format!("skill: {}", line));
                 }
             }
             true
@@ -1612,23 +1730,16 @@ fn answer(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
     }
 }
 
-fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
-    for line in plugins::import_known(ctx) {
-        loom::say(&format!("plugin taken over: {}", line));
+fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {
+    for line in plugins::import_known(&ctx) {
+        eprintln!("penelope: plugin taken over: {}", line);
     }
-    startup::play(&format!("main model: {} ({})   weaker model: {} ({})",
-        if ctx.cfg["main"]["kind"].as_str() != Some("claude-cli") {
-            ctx.cfg["main"]["model"].as_str().unwrap_or("?").to_string()
-        } else {
-            format!("{} via claude", ctx.cfg["main"]["model"].as_str().unwrap_or("?"))
-        },
-        "ready", ctx.cfg["weak"]["model"].as_str().unwrap_or("?"), "condenser"), !std::env::args().any(|a| a == "--no-animation"));
     loom::banner(&format!("main model: {} ({})   weaker model: {} ({})",
         ctx.cfg["main"]["model"].as_str().unwrap_or("?"), ctx.cfg["main"]["kind"].as_str().unwrap_or("?"),
         ctx.cfg["weak"]["model"].as_str().unwrap_or("?"), ctx.cfg["weak"]["kind"].as_str().unwrap_or("?")));
-    println!("Type a request. /map shows the memory map, /quit ends.");
+    println!("Type a request. /help lists plain-chat commands, /quit ends.");
     let mut chat = resume.unwrap_or_else(backend::Chat::new);
-    chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| modes::valid(m)).map(String::from).unwrap_or_else(|| modes::default_mode(ctx));
+    chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| modes::valid(m)).map(String::from).unwrap_or_else(|| modes::default_mode(&ctx));
     let stdin = std::io::stdin();
     loop {
         print!("you> ");
@@ -1645,16 +1756,16 @@ fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
         for action in context::parse(line) {
             match action {
                 context::Action::Command(command) => {
-                    if !repl_command(ctx, &mut chat, &command) {
+                    if !repl_command(&mut ctx, &mut chat, &command) {
                         leave = true;
                         break;
                     }
                 }
-                context::Action::Turn(text) => { answer(ctx, &mut chat, &text); }
+                context::Action::Turn(text) => { answer(&ctx, &mut chat, &text); }
                 context::Action::Agent(call) => match agents::parse(&call) {
                     Ok(spec) => {
-                        let _ = agents::save(ctx, &spec);
-                        match agents::run(ctx, &spec) {
+                        let _ = agents::save(&ctx, &spec);
+                        match agents::run(&ctx, &spec) {
                             Ok(text) => println!("{}", text),
                             Err(e) => loom::warn(&e),
                         }
@@ -1671,7 +1782,7 @@ fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
 }
 
 /// One slash command of the plain chat. False ends the session.
-fn repl_command(ctx: &config::Ctx, chat: &mut backend::Chat, line: &str) -> bool {
+fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> bool {
     let (name, rest) = line.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
     match name {
         "quit" | "q" | "exit" => return false,
@@ -1701,7 +1812,36 @@ fn repl_command(ctx: &config::Ctx, chat: &mut backend::Chat, line: &str) -> bool
             chat.mode = rest.to_lowercase();
             loom::say(&format!("mode: {}", chat.mode));
         }
-        "mode" => println!("mode: {} (chat, work, agents, code)", chat.mode),
+        "mode" if !rest.is_empty() => {
+            match mode::apply(ctx, rest) {
+                Ok(msg) => loom::say(&msg),
+                Err(e) => loom::warn(&e),
+            }
+        }
+        "mode" => println!("work mode: {} (chat, work, agents, code) · policy: {}", chat.mode, mode::current(ctx)),
+        "plan" => {
+            let target = match rest {
+                "off" => "auto",
+                "" | "on" => "plan",
+                other => other,
+            };
+            match mode::apply(ctx, target) {
+                Ok(msg) => loom::say(&msg),
+                Err(e) => loom::warn(&e),
+            }
+        }
+        "auth" => println!("{}", auth::status(ctx)),
+        "providers" => print!("{}", providers::list(ctx)),
+        "model" => println!("main: {} ({}) · weak: {} ({})\nUse 'penelope provider use NAME [--model M]' to change.",
+                            ctx.cfg["main"]["model"].as_str().unwrap_or("?"), ctx.cfg["main"]["kind"].as_str().unwrap_or("?"),
+                            ctx.cfg["weak"]["model"].as_str().unwrap_or("?"), ctx.cfg["weak"]["kind"].as_str().unwrap_or("?")),
+        "login" => {
+            let target = if rest.is_empty() { "claude" } else { rest };
+            match auth::login(target) {
+                Ok(msg) => loom::say(&msg),
+                Err(e) => loom::warn(&e),
+            }
+        }
         "sessions" => {
             let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
             match sessions::cli(ctx, &args) {
@@ -1763,7 +1903,22 @@ fn repl_command(ctx: &config::Ctx, chat: &mut backend::Chat, line: &str) -> bool
                 Err(e) => loom::warn(&e),
             }
         }
-        "help" => println!("{}", HELP),
+        "help" => println!(
+            "Plain-chat commands:\n\
+             /new, /clear        start a fresh session\n\
+             /compact            summarize older turns\n\
+             /mode [NAME]        switch work mode (chat|work|agents|code) or policy preset (safe|plan|...)\n\
+             /plan [on|off]      toggle read-only plan mode\n\
+             /model, /providers  show active models or provider table (/auth, /login [NAME])\n\
+             /undo, /diff        undo last file edit, or show git diff\n\
+             /sessions, /inbox   list stored sessions or inbox events\n\
+             /tasks, /board      durable task board or shared whiteboard\n\
+             /map, /brain, /note memory map, graph, or store a project note\n\
+             /rules, /cost       shared rules or token/euro cost report\n\
+             /tools, /route      tool table or role routing\n\
+             /agents, /plugins   registered agents or plugins\n\
+             /doctor, /quit      diagnostics or exit (run 'penelope --help' for CLI commands)"
+        ),
         other => loom::warn(&format!("no command /{} in the plain chat (use the full screen interface)", other)),
     }
     true
@@ -1801,6 +1956,69 @@ fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
 fn doctor(ctx: &config::Ctx) {
     loom::banner("doctor");
     print!("{}", doctor::text(ctx));
+}
+
+const KNOWN_COMMANDS: &[&str] = &[
+    "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
+    "audit", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
+    "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
+    "agents", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
+    "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
+    "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
+    "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
+    "doctor", "help", "version",
+];
+
+fn print_subcommand_help(topic: &str) {
+    let prefix = format!("penelope {}", topic);
+    let mut matched = Vec::new();
+    let mut keep_cont = false;
+    for line in HELP.lines() {
+        if line.starts_with(&prefix) && line.as_bytes().get(prefix.len()).map(|b| b.is_ascii_whitespace()).unwrap_or(true) {
+            matched.push(line);
+            keep_cont = true;
+        } else if keep_cont && line.starts_with("  ") {
+            matched.push(line);
+        } else {
+            keep_cont = false;
+        }
+    }
+    if matched.is_empty() {
+        if let Some(best) = suggest_command(topic) {
+            loom::warn(&format!("no help entry for '{}'. Did you mean '{}'?\nRun 'penelope --help' for all commands.", topic, best));
+        } else {
+            loom::warn(&format!("no help entry for '{}'. Run 'penelope --help' for all commands.", topic));
+        }
+    } else {
+        for line in matched {
+            println!("{}", line);
+        }
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn suggest_command(input: &str) -> Option<&'static str> {
+    let needle = input.to_lowercase();
+    let max_dist = if needle.len() <= 3 { 1 } else { 2 };
+    KNOWN_COMMANDS.iter().copied()
+        .map(|cmd| (edit_distance(&needle, cmd), cmd))
+        .filter(|(d, _)| *d <= max_dist)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, cmd)| cmd)
 }
 
 #[cfg(test)]

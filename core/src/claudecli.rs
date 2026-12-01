@@ -134,11 +134,24 @@ impl Stream {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);                 // the MCP servers of the process share the group and leave with it
         }
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-            .map_err(|e| format!("cannot start the claude command: {}", e))?;
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .map_err(|e| format!("cannot start the claude command: {}. Install Claude Code or switch to an API key with 'penelope setup' or '/providers'.", e))?;
         let stdin = child.stdin.take();
         let out = child.stdout.take().ok_or("the claude command has no output")?;
+        let err = child.stderr.take();
         let (tx, rx) = channel();
+        if let Some(err) = err {
+            let tx_err = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(err).lines() {
+                    let Ok(line) = line else { break };
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && tx_err.send(json!({"type": "stderr", "text": trimmed})).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines() {
                 let Ok(line) = line else { break };

@@ -34,8 +34,9 @@ fn text(input: &mut dyn BufRead, out: &mut dyn Write, question: &str, current: &
 fn model(input: &mut dyn BufRead, out: &mut dyn Write, title: &str, cfg: &Value, names: &[(&str, &str)]) -> Value {
     use crate::providers::{self, TABLE};
     let now = providers::of(cfg).map(|p| p.name).unwrap_or("custom");
-    let help: Vec<String> = TABLE.iter().map(|p| format!("{} ({}, {})", p.label, p.kind, providers::state_of(p))).collect();
-    let mut options: Vec<(&str, &str)> = TABLE.iter().zip(help.iter()).map(|(p, h)| (p.name, h.as_str())).collect();
+    let callable: Vec<&providers::Provider> = TABLE.iter().filter(|p| p.kind != "laertes").collect();
+    let help: Vec<String> = callable.iter().map(|p| format!("{} ({}, {})", p.label, p.kind, providers::state_of(p))).collect();
+    let mut options: Vec<(&str, &str)> = callable.iter().zip(help.iter()).map(|(p, h)| (p.name, h.as_str())).collect();
     options.push(("custom", "another address in the format of OpenAI"));
     let chosen = choose(input, out, &format!("{}: where does it run?", title), &options, now);
     if chosen == "claude-cli" {
@@ -62,7 +63,11 @@ fn model(input: &mut dyn BufRead, out: &mut dyn Write, title: &str, cfg: &Value,
     };
     let same = now == p.name;
     let name = text(input, out, "name of the model", if same { cfg["model"].as_str().unwrap_or(p.model) } else { p.model });
-    let _ = writeln!(out, "  key: {}{}", providers::state_of(p), if p.key_env.is_empty() { String::new() } else { format!(" in {}", p.key_env) });
+    let state = providers::state_of(p);
+    let _ = writeln!(out, "  key: {}{}", state, if p.key_env.is_empty() { String::new() } else { format!(" in {}", p.key_env) });
+    if state == "no key" {
+        let _ = writeln!(out, "  hint: run 'penelope login {}' or set {} before starting", p.name, p.key_env);
+    }
     if same {          // the same provider keeps its other fields, such as max_tokens
         let mut kept = cfg.clone();
         kept["model"] = json!(name);
@@ -110,7 +115,14 @@ pub fn wizard(input: &mut dyn BufRead, out: &mut dyn Write, mut cfg: Value) -> V
         _ => {}
     }
     cfg["search"] = search_cfg;
-    let _ = writeln!(out, "\nSettings:\n{}", serde_json::to_string_pretty(&cfg).unwrap());
+    let _ = writeln!(out, "\nSummary:");
+    let _ = writeln!(out, "  main      {} ({})", cfg["main"]["model"].as_str().unwrap_or("?"), cfg["main"]["kind"].as_str().unwrap_or("?"));
+    let _ = writeln!(out, "  weak      {} ({})", cfg["weak"]["model"].as_str().unwrap_or("?"), cfg["weak"]["kind"].as_str().unwrap_or("?"));
+    let _ = writeln!(out, "  policies  run={}, edit={}, privacy={}, delegate={}, search={}",
+                     cfg["run_policy"].as_str().unwrap_or("safe"), cfg["edit_policy"].as_str().unwrap_or("ask"),
+                     cfg["privacy"].as_str().unwrap_or("rules"), cfg["delegate"].as_str().unwrap_or("auto"),
+                     cfg["search"]["kind"].as_str().unwrap_or("auto"));
+    let _ = writeln!(out, "  next      run 'penelope' to start (or 'penelope doctor' to verify)");
     cfg
 }
 
