@@ -371,20 +371,105 @@ pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, a
     create_remote(&base_url()?, &need_key()?, &body)
 }
 
+pub fn agents_list(_ctx: &Ctx) -> Result<String, String> {
+    let v = get(&base_url()?, "/cloud/agents", Some(&need_key()?))?;
+    let list = v["agents"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return Ok("no hosted agents yet. `penelope cloud agent-new NAME [--desktop] [--email E]` creates one.\n".to_string());
+    }
+    let mut out = String::new();
+    for a in list {
+        out.push_str(&format!(
+            "${}  role={}  state={}  desktop={}  privacy={}  email={}\n",
+            a["name"].as_str().unwrap_or("?"),
+            a["role"].as_str().unwrap_or("orchestrator"),
+            a["state"].as_str().unwrap_or("pending"),
+            if a["virtual_desktop"].as_bool().unwrap_or(false) { "on" } else { "off" },
+            if a["privacy_shield"].as_bool().unwrap_or(true) { "pii+safety" } else { "off" },
+            a["email"].as_str().unwrap_or("-"),
+        ));
+    }
+    Ok(out)
+}
+
+pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &str) -> Result<String, String> {
+    let body = json!({
+        "name": name, "role": role, "virtual_desktop": desktop, "email": email,
+        "privacy_shield": true, "pii_redaction": true, "safety_gate": "strict",
+    });
+    let v = call("POST", &format!("{}/api/v1/cloud/agents", base_url()?), Some(&need_key()?), Some(&body)).map_err(|e| explain(&e))?;
+    Ok(format!("hosted agent ${} queued (desktop={}, privacy=pii+safety, state={})\n",
+        v["name"].as_str().unwrap_or(name),
+        if v["virtual_desktop"].as_bool().unwrap_or(desktop) { "on" } else { "off" },
+        v["state"].as_str().unwrap_or("pending")))
+}
+
+pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    let (method, path) = match verb {
+        "stop" => ("POST", format!("/api/v1/cloud/agents/{}/stop", name)),
+        "start" => ("POST", format!("/api/v1/cloud/agents/{}/start", name)),
+        "rm" | "delete" => ("DELETE", format!("/api/v1/cloud/agents/{}", name)),
+        _ => return Err("usage: penelope cloud agent-stop|agent-start|agent-rm NAME".to_string()),
+    };
+    let v = call(method, &format!("{}{}", base_url()?, path), Some(&need_key()?), None).map_err(|e| explain(&e))?;
+    Ok(format!("hosted agent ${}: desired={}\n", v["name"].as_str().unwrap_or(name), v["desired"].as_str().unwrap_or(verb)))
+}
+
+pub fn apps_list(_ctx: &Ctx) -> Result<String, String> {
+    let v = get(&base_url()?, "/cloud/apps", Some(&need_key()?))?;
+    let list = v["apps"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return Ok("no hosted apps yet. `penelope cloud app-deploy NAME --source URL_OR_DIR` deploys one.\n".to_string());
+    }
+    let mut out = String::new();
+    for a in list {
+        out.push_str(&format!(
+            "{}  state={}  source={}  url={}\n",
+            a["name"].as_str().unwrap_or("?"),
+            a["state"].as_str().unwrap_or("pending"),
+            a["source"].as_str().unwrap_or("-"),
+            a["app_url"].as_str().unwrap_or("-"),
+        ));
+    }
+    Ok(out)
+}
+
+pub fn app_deploy(_ctx: &Ctx, name: &str, source: &str) -> Result<String, String> {
+    let body = json!({"name": name, "source": source, "entry": "index.html"});
+    let v = call("POST", &format!("{}/api/v1/cloud/apps", base_url()?), Some(&need_key()?), Some(&body)).map_err(|e| explain(&e))?;
+    Ok(format!("hosted app {} queued (state={})\n", v["name"].as_str().unwrap_or(name), v["state"].as_str().unwrap_or("pending")))
+}
+
+pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    let (method, path) = match verb {
+        "stop" => ("POST", format!("/api/v1/cloud/apps/{}/stop", name)),
+        "start" => ("POST", format!("/api/v1/cloud/apps/{}/start", name)),
+        "rm" | "delete" => ("DELETE", format!("/api/v1/cloud/apps/{}", name)),
+        _ => return Err("usage: penelope cloud app-stop|app-start|app-rm NAME".to_string()),
+    };
+    let v = call(method, &format!("{}{}", base_url()?, path), Some(&need_key()?), None).map_err(|e| explain(&e))?;
+    Ok(format!("hosted app {}: desired={}\n", v["name"].as_str().unwrap_or(name), v["desired"].as_str().unwrap_or(verb)))
+}
+
 pub fn help_text() -> String {
-    "Laertes cloud: hosted factories\n\n\
+    "Laertes cloud: hosted factories, agents (with virtual desktop + PII/Privacy shield) and apps\n\n\
      penelope cloud login                  read a key lae_... from stdin, check it and save it (0600)\n\
      penelope cloud logout                 delete the saved key\n\
-     penelope cloud status                 plan, tokens of the month, instances and factories\n\
+     penelope cloud status                 plan, tokens of the month, instances, factories, agents and apps\n\
      penelope cloud plans                  the hosted plans and prices\n\
      penelope cloud factories              the hosted factories with state, runs and last run\n\
      penelope cloud factory stop|start|rm NAME\n\
-                                           stop, start or delete a hosted factory\n\
+     penelope cloud agents                 list hosted cloud agents (desktop + PII/Privacy shield)\n\
+     penelope cloud agent-new NAME [--role R] [--desktop] [--email E]\n\
+     penelope cloud agent-stop|agent-start|agent-rm NAME\n\
+     penelope cloud apps                   list hosted cloud apps\n\
+     penelope cloud app-deploy NAME [--source URL_OR_DIR]\n\
+     penelope cloud app-stop|app-start|app-rm NAME\n\
      penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]\n\
                                            create a hosted factory; the server agent starts its timer\n\
-     penelope cloud agent [--once]         on the hosted server: poll the backend and run the factories\n\n\
-     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (else the field url of ~/.config/penelope/cloud.json, default https://laertes.ai; https only, http for localhost),\n\
-     LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|factory ...\n"
+     penelope cloud agent [--once]         on the hosted server: poll the backend and run factories/agents/apps\n\n\
+     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (else ~/.config/penelope/cloud.json, default https://laertes.ai),\n\
+     LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|agents|apps ...\n"
         .to_string()
 }
 
@@ -401,8 +486,30 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             [verb, name] => factory_verb(ctx, verb, name),
             _ => Err("usage: penelope cloud factory stop|start|rm NAME".to_string()),
         },
+        "agents" => agents_list(ctx),
+        "agent-new" => {
+            let name = rest.first().copied().unwrap_or("");
+            if name.is_empty() { return Err("usage: penelope cloud agent-new NAME [--role R] [--desktop] [--email E]".to_string()); }
+            let desktop = rest.contains(&"--desktop");
+            let role = rest.iter().position(|a| *a == "--role").and_then(|i| rest.get(i + 1)).copied().unwrap_or("orchestrator");
+            let email = rest.iter().position(|a| *a == "--email").and_then(|i| rest.get(i + 1)).copied().unwrap_or("");
+            agent_create(ctx, name, role, desktop, email)
+        }
+        "agent-stop" => match rest.as_slice() { [name] => agent_verb(ctx, "stop", name), _ => Err("usage: penelope cloud agent-stop NAME".to_string()) },
+        "agent-start" => match rest.as_slice() { [name] => agent_verb(ctx, "start", name), _ => Err("usage: penelope cloud agent-start NAME".to_string()) },
+        "agent-rm" => match rest.as_slice() { [name] => agent_verb(ctx, "rm", name), _ => Err("usage: penelope cloud agent-rm NAME".to_string()) },
+        "apps" => apps_list(ctx),
+        "app-deploy" => {
+            let name = rest.first().copied().unwrap_or("");
+            if name.is_empty() { return Err("usage: penelope cloud app-deploy NAME [--source URL_OR_DIR]".to_string()); }
+            let source = rest.iter().position(|a| *a == "--source").and_then(|i| rest.get(i + 1)).copied().unwrap_or("");
+            app_deploy(ctx, name, source)
+        }
+        "app-stop" => match rest.as_slice() { [name] => app_verb(ctx, "stop", name), _ => Err("usage: penelope cloud app-stop NAME".to_string()) },
+        "app-start" => match rest.as_slice() { [name] => app_verb(ctx, "start", name), _ => Err("usage: penelope cloud app-start NAME".to_string()) },
+        "app-rm" => match rest.as_slice() { [name] => app_verb(ctx, "rm", name), _ => Err("usage: penelope cloud app-rm NAME".to_string()) },
         "agent" => agent(ctx, rest.contains(&"--once")),
-        other => Err(format!("unknown cloud command {}. The commands are login, logout, status, plans, factories, factory and agent.", other)),
+        other => Err(format!("unknown cloud command {}. The commands are login, logout, status, plans, factories, factory, agents, agent-new, apps, app-deploy and agent.", other)),
     }
 }
 

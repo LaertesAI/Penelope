@@ -1,0 +1,17 @@
+services:
+  penelope-worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+    restart: unless-stopped
+    environment:
+      LAERTES_AGENT_TOKEN: ${LAERTES_AGENT_TOKEN:?set LAERTES_AGENT_TOKEN from control plane}
+      LAERTES_CONTROL_URL: ${LAERTES_CONTROL_URL:-https://cloud.laertes.ai}
+      PENELOPE_ROOT: /var/lib/penelope/.penelope
+    volumes:
+      - penelope_state:/var/lib/penelope/.penelope
+    ports:
+      - "127.0.0.1:8090:8090"
+
+volumes:
+  penelope_state:

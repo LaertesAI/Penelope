@@ -1,0 +1,27 @@
+FROM rust:1.86-slim AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev git && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --locked --bin penelope
+
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:99 \
+    PENELOPE_ROOT=/var/lib/penelope/.penelope
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git xvfb x11-utils chromium-browser python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -d /var/lib/penelope -s /bin/bash penelope \
+    && mkdir -p /var/lib/penelope/.penelope/apps /var/lib/penelope/.penelope/agents/desktops \
+    && chown -R penelope:penelope /var/lib/penelope
+
+COPY --from=builder /src/target/release/penelope /usr/local/bin/penelope
+COPY deploy/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
+RUN chmod +x /usr/local/bin/worker-entrypoint.sh
+
+USER penelope
+WORKDIR /var/lib/penelope
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/worker-entrypoint.sh"]
