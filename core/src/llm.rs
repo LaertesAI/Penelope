@@ -80,7 +80,12 @@ pub fn result_messages(kind: &str, results: &[(String, String, bool)]) -> Vec<Va
 
 /// A text from a provider with the key taken out. A provider can repeat a key in an error message.
 pub(crate) fn scrub(text: &str, key: &str) -> String {
-    if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") }
+    let text = if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") };
+    // The own provider key of the person travels to the Messages API only; no error text carries it back.
+    match crate::cloud::provider_key() {
+        Some(own) if own.len() >= 6 => text.replace(&own, "[key]"),
+        _ => text,
+    }
 }
 
 /// One raw HTTP answer. The body stays text until the key is scrubbed out of it.
@@ -88,6 +93,8 @@ struct RawReply {
     status: u16,
     location: Option<String>,
     retry_after: Option<u64>,
+    /// `x-laertes-quota-reason` of an answer from the Messages API, else `None`.
+    reason: Option<String>,
     body: String,
 }
 
@@ -100,8 +107,9 @@ fn send_raw(url: &str, headers: &[(String, String)], body: &Value, seconds: u64)
         let status = resp.status();
         let location = resp.header("location").map(str::to_string);
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
+        let reason = crate::cloud::observe(url, &|n| resp.header(n).map(str::to_string));
         let body = resp.into_string().map_err(|e| format!("the answer of {} could not be read: {}", url, e))?;
-        Ok(RawReply { status, location, retry_after, body })
+        Ok(RawReply { status, location, retry_after, reason, body })
     };
     match req.send_json(body.clone()) {
         Ok(resp) => read(resp),
@@ -166,6 +174,11 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
             return serde_json::from_str(&text).map_err(|_| format!("{} answered with text that is no JSON", url));
         }
         let code = raw.status;
+        // A refusal by quota, spending limit or company policy stays the same on every try: the message of the server is
+        // the error, nothing is sent again.
+        if let Some(said) = crate::cloud::hard_refusal(url, code, raw.reason.as_deref(), &text) {
+            return Err(said);
+        }
         if (code == 429 || code >= 500) && attempt < 2 && !quota_used_up(code, &text) {
             let pause = raw.retry_after.unwrap_or(wait).min(20);
             if !sleep_cancel(pause, cancel) {
@@ -376,6 +389,19 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     // provider catalog added it have none, so the header is filled in here.
     if needs_opencode_session(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session")) {
         headers.push(("x-opencode-session", "penelope".to_string()));
+    }
+    // The Messages API of Laertes counts a request once per Idempotency-Key. `send` and `post` reuse these headers on
+    // every retry and on the plain request after a refused stream, so one logical request carries one key.
+    if crate::providers::is_gateway(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("idempotency-key")) {
+        headers.push(("Idempotency-Key", crate::cloud::idempotency_key()));
+    }
+    if crate::providers::is_gateway(model) {
+        crate::cloud::note_model(name);
+        if let Some(own) = crate::cloud::provider_key() {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case("x-laertes-provider-key") && !n.eq_ignore_ascii_case("x-laertes-billing"));
+            headers.push(("X-Laertes-Provider-Key", own));
+            headers.push(("X-Laertes-Billing", "own_key".to_string()));
+        }
     }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
@@ -855,26 +881,294 @@ mod tests {
         assert!(quota_used_up(429, r#"{"error":{"code":"quota_exceeded"}}"#) && !quota_used_up(429, r#"{"error":{"code":"rate_limited"}}"#));
     }
 
+    const GW_KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+
+    fn gateway_model() -> Value {
+        // The stored address is the one a cloned repository could plant; the request must not go there.
+        json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
+               "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}})
+    }
+
     #[test]
-    fn a_gateway_setting_goes_to_the_laertes_address_with_the_laertes_key() {
+    fn a_gateway_setting_goes_to_the_messages_api_with_the_laertes_key_and_an_idempotency_key() {
         let (address, seen) = fake::serve(vec![
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
                         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string()),
         ]);
-        std::env::set_var("LAERTES_API", &address);
-        std::env::set_var("LAERTES_API_KEY", "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst");
-        // The stored address is the one a cloned repository could plant; the request must not go there.
-        let model = json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
-                           "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}});
-        let reply = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]);
-        std::env::remove_var("LAERTES_API");
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
         std::env::remove_var("LAERTES_API_KEY");
         assert!(reply.is_ok(), "{:?}", reply.err());
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].path, "/api/v1/gateway/chat/completions");
-        assert!(seen[0].headers.iter().any(|h| h == "authorization: bearer lae_abcdefghijabcdefghij0123456789klmnopqrst"), "{:?}", seen[0].headers);
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())), "{:?}", seen[0].headers);
         assert!(seen[0].headers.iter().any(|h| h == "x-laertes-role: main"));
+        let ids: Vec<&String> = seen[0].headers.iter().filter(|h| h.starts_with("idempotency-key: ")).collect();
+        assert_eq!(ids.len(), 1, "{:?}", seen[0].headers);
+        assert_eq!(ids[0].len(), "idempotency-key: ".len() + 36);
         assert_eq!(seen[0].body["model"], "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn a_retried_gateway_request_carries_the_same_idempotency_key() {
+        let busy = json!({"error": {"message": "slow down", "type": "rate_limited", "code": "rate_limited"}}).to_string();
+        let (address, seen) = fake::serve(vec![
+            (429, busy),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}).to_string()),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap().text, "ok");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
+        assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
+    }
+
+    #[test]
+    fn a_gateway_stream_through_the_messages_api_yields_the_same_pieces() {
+        let ev = |v: Value| format!("data: {}\n\n", v);
+        let delta = |s: &str| json!({"choices": [{"delta": {"content": s}}]});
+        let (address, seen) = fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, ev(delta("Hel"))), (0, ev(delta("lo"))),
+            (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))),
+            (0, ev(json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let mut pieces: Vec<String> = Vec::new();
+        let reply = chat_stream(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[], None,
+                                Some(&mut |p: Piece| if let Piece::Text(s) = p { pieces.push(s.to_string()) }));
+        std::env::remove_var("LAERTES_API_KEY");
+        let reply = reply.unwrap();
+        assert_eq!(pieces, vec!["Hel", "lo"]);
+        assert_eq!((reply.text.as_str(), reply.tokens_in, reply.tokens_out), ("Hello", 5, 2));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert_eq!(seen[0].body["stream"], json!(true));
+        assert!(seen[0].headers.iter().any(|h| h.starts_with("idempotency-key: ")));
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())));
+    }
+
+    /// The quota headers of the Messages API for a fake answer.
+    fn quota_headers(state: &'static str, reason: Option<&'static str>) -> Vec<(&'static str, String)> {
+        let mut h = vec![("x-laertes-quota-state", state.to_string()), ("x-laertes-credits-5h-remaining", "1200".to_string()),
+                         ("x-laertes-credits-7d-remaining", "unlimited".to_string()), ("x-laertes-credits-month-remaining", "90000".to_string()),
+                         ("x-laertes-reset-5h", "1900000000".to_string()), ("x-laertes-reset-7d", "0".to_string()), ("x-laertes-reset-month", "1900500000".to_string()),
+                         ("x-laertes-payg-spent", "40".to_string()), ("x-laertes-payg-limit", "500".to_string()),
+                         ("x-laertes-region", "eu".to_string()), ("x-laertes-request-id", "req_abc".to_string())];
+        if let Some(r) = reason { h.push(("x-laertes-quota-reason", r.to_string())); }
+        h
+    }
+
+    fn refusal_body(message: &str, code: &str) -> String {
+        json!({"error": {"message": message, "type": "quota", "code": code}}).to_string()
+    }
+
+    fn ok_body(text: &str) -> String {
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}).to_string()
+    }
+
+    fn ask(model: &Value) -> Result<String, String> {
+        chat(model, "", &[json!({"role": "user", "content": "hi"})], &[]).map(|r| r.text)
+    }
+
+    fn ask_stream(model: &Value) -> Result<String, String> {
+        chat_stream(model, "", &[json!({"role": "user", "content": "hi"})], &[], None, Some(&mut |_p: Piece| {})).map(|r| r.text)
+    }
+
+    #[test]
+    fn the_quota_headers_of_a_messages_api_answer_are_kept_for_the_client() {
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("warn", None), ok_body("ok"))]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = ask(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "ok");
+        let q = crate::cloud::quota_info().expect("no quota info");
+        assert_eq!((q.state.as_str(), q.region.as_str(), q.request_id.as_str(), q.model.as_str()), ("warn", "eu", "req_abc", "deepseek-v4.1-flash"));
+        assert_eq!((q.left_5h, q.left_7d, q.left_month), (Some(crate::cloud::Credits::Count(1200)), Some(crate::cloud::Credits::Unlimited), Some(crate::cloud::Credits::Count(90000))));
+        assert_eq!((q.reset_5h, q.reset_7d, q.reset_month, q.payg_spent, q.payg_limit), (1_900_000_000, 0, 1_900_500_000, 40, 500));
+        assert_eq!(q.reason, "");
+    }
+
+    #[test]
+    fn a_streamed_answer_keeps_the_quota_headers_too() {
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("critical", None), ok_body("ok"))]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = ask_stream(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "ok");
+        assert_eq!(crate::cloud::quota_info().unwrap().state, "critical");
+    }
+
+    #[test]
+    fn a_402_or_429_with_a_quota_reason_is_not_sent_again_and_the_next_turn_works() {
+        for (status, reason, streamed) in [(402, "quota_exhausted", false), (429, "window_5h_exhausted", false), (402, "payg_limit_reached", true), (429, "window_7d_exhausted", true)] {
+            let said = format!("The 5h window is used up. It frees credits at 14:35 ({}).", reason);
+            let (address, seen) = fake::serve_with_headers(vec![
+                (status, quota_headers("stopped", Some(reason)), refusal_body(&said, reason)),
+                (200, quota_headers("ok", None), ok_body("back again")),
+            ]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            let started = std::time::Instant::now();
+            let first = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) };
+            assert_eq!(first.unwrap_err(), said, "{} {}", status, reason);
+            assert!(started.elapsed() < Duration::from_secs(2), "the client waited like for a retry");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{} {}: the refusal was sent again", status, reason);
+            let q = crate::cloud::quota_info().unwrap();
+            assert_eq!((q.state.as_str(), q.reason.as_str()), ("stopped", reason));
+            // the cause is fixed: the next turn goes through
+            let second = ask(&gateway_model());
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(second.unwrap(), "back again");
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_403_policy_blocked_is_not_sent_again_and_shows_the_message_without_a_key_hint() {
+        for streamed in [false, true] {
+            let said = "Company policy blocks this request: rule no-customer-data.";
+            let (address, seen) = fake::serve_with_headers(vec![
+                (403, quota_headers("ok", None), refusal_body(said, "policy_blocked")),
+                (200, quota_headers("ok", None), ok_body("unused")),
+            ]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            let err = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) }.unwrap_err();
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(err, said);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn too_many_concurrent_waits_for_retry_after_and_goes_through_on_the_second_try() {
+        let busy = {
+            let mut h = quota_headers("ok", Some("too_many_concurrent"));
+            h.push(("Retry-After", "1".to_string()));
+            h
+        };
+        let (address, seen) = fake::serve_with_headers(vec![
+            (429, busy, refusal_body("Too many requests at once.", "too_many_concurrent")),
+            (200, quota_headers("ok", None), ok_body("second try")),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let started = std::time::Instant::now();
+        let reply = ask(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "second try");
+        assert!(started.elapsed() >= Duration::from_millis(900) && started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
+        assert!(key(0).is_some() && key(0) == key(1));
+    }
+
+    #[test]
+    fn with_the_switch_off_the_quota_headers_and_reasons_change_nothing() {
+        // A model that is no gateway setting, an address that is no Messages API: its headers are none of the client's business.
+        let said = refusal_body("rate limited", "rate_limited");
+        let (address, seen) = fake::serve_with_headers(vec![
+            (200, quota_headers("critical", None), ok_body("plain")),
+            (402, quota_headers("stopped", Some("quota_exhausted")), said),
+        ]);
+        let other = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m"});
+        {
+            let _g = crate::cloud::switch_test::set(false, None);
+            assert_eq!(ask(&other).unwrap(), "plain");
+            let err = ask(&other).unwrap_err();
+            assert!(err.contains("status 402") && err.contains("rate limited"), "{}", err);
+            assert!(crate::cloud::quota_info().is_none());
+            assert!(crate::cloud::take_notice().is_none());
+            assert!(ask(&gateway_model()).unwrap_err().contains(crate::cloud::NOT_ACTIVE));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // The switch on, but the request goes to another address: the same.
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("critical", None), ok_body("plain"))]);
+        let _g = crate::cloud::switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let other = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m"});
+        assert_eq!(ask(&other).unwrap(), "plain");
+        assert!(crate::cloud::quota_info().is_none());
+    }
+
+    const OWN: &str = "sk-own-SecretProviderKey-0123456789";
+
+    #[test]
+    fn the_own_provider_key_goes_out_as_a_header_only_with_the_switch_on_and_the_variable_set() {
+        let (address, seen) = fake::serve_with_headers(vec![(200, quota_headers("ok", None), ok_body("a")), (200, quota_headers("ok", None), ok_body("b"))]);
+        let base = format!("{}/api/v1/messages", address);
+        let sent = |i: usize, name: &str| seen.lock().unwrap()[i].headers.iter().find(|h| h.starts_with(name)).cloned();
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        {
+            // variable set: both headers
+            let _g = crate::cloud::switch_test::set(true, Some(&base));
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert_eq!(ask(&gateway_model()).unwrap(), "a");
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert_eq!(sent(0, "x-laertes-provider-key:"), Some(format!("x-laertes-provider-key: {}", OWN.to_lowercase())));
+            assert_eq!(sent(0, "x-laertes-billing:"), Some("x-laertes-billing: own_key".to_string()));
+            // variable not set: neither
+            assert_eq!(ask(&gateway_model()).unwrap(), "b");
+            assert_eq!((sent(1, "x-laertes-provider-key:"), sent(1, "x-laertes-billing:")), (None, None));
+        }
+        // switch off: the gateway request does not go out at all, so the key goes nowhere
+        {
+            let _g = crate::cloud::switch_test::set(false, None);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert!(crate::cloud::provider_key().is_none());
+            let err = ask(&gateway_model()).unwrap_err();
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert!(err.contains(crate::cloud::NOT_ACTIVE) && !err.contains(OWN), "{}", err);
+        }
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_401_byok_key_rejected_is_not_sent_again_and_the_provider_key_appears_nowhere() {
+        for streamed in [false, true] {
+            // the server message even echoes the key; it must not come out
+            let said = format!("The provider refused your key {}.", OWN);
+            let mut h = quota_headers("ok", Some("byok_key_rejected"));
+            h.push(("x-laertes-billing", "own_key".to_string()));
+            h.push(("x-laertes-fee", "0.042".to_string()));
+            let (address, seen) = fake::serve_with_headers(vec![(401, h, refusal_body(&said, "byok_key_rejected")), (200, quota_headers("ok", None), ok_body("unused"))]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            let err = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) }.unwrap_err();
+            let q = crate::cloud::quota_info().unwrap();
+            let status = q.status_text(1_900_000_000);
+            let stored = q.to_json().to_string();
+            let notice = QuotaInfoNotice::of(&q);
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(err, "The provider refused your key [key].");
+            assert_eq!(seen.lock().unwrap().len(), 1, "a rejected key is not sent again");
+            assert_eq!((q.billing.as_str(), q.fee.as_str(), q.reason.as_str()), ("own_key", "0.042", "byok_key_rejected"));
+            for (what, text) in [("error", &err), ("status", &status), ("stored quota", &stored), ("notice", &notice.0)] {
+                assert!(!text.to_lowercase().contains(&OWN.to_lowercase()), "{} leaks the key: {}", what, text);
+            }
+        }
+    }
+
+    /// The notice a warn would give, so the leak scan covers it too.
+    struct QuotaInfoNotice(String);
+    impl QuotaInfoNotice {
+        fn of(q: &crate::cloud::QuotaInfo) -> QuotaInfoNotice {
+            let mut warn = q.clone();
+            warn.state = "warn".to_string();
+            QuotaInfoNotice(warn.notice(1_900_000_000))
+        }
     }
 
     #[test]
@@ -951,12 +1245,17 @@ pub mod fake {
 
     /// Starts the server on a free port. Returns its address and the list of received requests.
     pub fn serve(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        serve_with_headers(replies.into_iter().map(|(status, body)| (status, Vec::new(), body)).collect())
+    }
+
+    /// Like `serve`, with response headers (name, value) per reply.
+    pub fn serve_with_headers(replies: Vec<(u16, Vec<(&'static str, String)>, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for (status, reply) in replies {
+            for (status, extra, reply) in replies {
                 let Ok((stream, _)) = listener.accept() else { return };
                 let mut reader = BufReader::new(stream);
                 let (mut first, mut headers, mut length) = (String::new(), Vec::new(), 0usize);
@@ -977,7 +1276,8 @@ pub mod fake {
                 log.lock().unwrap().push(Seen { path: first.split_whitespace().nth(1).unwrap_or("").to_string(), headers,
                                                 body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null) });
                 let mut stream = reader.into_inner();
-                let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reply.len(), reply);
+                let more: String = extra.iter().map(|(n, v)| format!("{}: {}\r\n", n, v)).collect();
+                let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}", status, more, reply.len(), reply);
                 let _ = stream.flush();
             }
         });

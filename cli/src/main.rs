@@ -84,6 +84,7 @@ penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR D
                               create a hosted factory at the Laertes account backend instead of a local timer
 penelope cloud login|logout|status|plans|factories
                               the Laertes account: the key is read from stdin, never from the command line
+                              all cloud commands, factory new --cloud and provider use laertes answer \"Laertes servers are not active yet\" until laertes_server.enabled is true
 penelope cloud factory stop|start|rm NAME
                               stop, start or delete a hosted factory
 penelope cloud agent [--once]
@@ -110,7 +111,7 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
                               `workflow status ID` shows one run, `workflow stop ID` ends it
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-                              write one model setting from the table to config.json
+                              write one model setting from the table to config.json (NAME laertes needs laertes_server.enabled)
 penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
                               manage a session; ID is a full id, an id prefix that only one session has, or #N for
@@ -1087,7 +1088,7 @@ fn main() {
             Some("use") => {
                 let report = providers::use_provider(&mut ctx, &args[2..]);
                 println!("{}", report);
-                if report.starts_with("NOT") {
+                if report.starts_with("NOT") || report == penelope_core::cloud::NOT_ACTIVE {
                     std::process::exit(2);
                 }
             }
@@ -1701,6 +1702,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
         backend::Event::Compact { note, path, before, after } =>
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
+        backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
@@ -1784,6 +1786,11 @@ impl PlainStream {
             backend::Event::Compact { .. } => {
                 if !self.quiet {
                     eprintln!("penelope: compacting conversation history...");
+                }
+            }
+            backend::Event::Notice(text) => {
+                if !self.quiet {
+                    for line in text.lines() { eprintln!("penelope: {}", line); }
                 }
             }
             _ => {}

@@ -61,6 +61,8 @@ pub enum Event {
     /// Wissenskarte and `path` its note file under `.penelope`; both are empty when it could not be stored. `before`
     /// and `after` are the estimated tokens of the history.
     Compact { note: String, path: String, before: u64, after: u64 },
+    /// A short hint for the person, for example the credits of the Laertes server running low. Never part of the answer.
+    Notice(String),
 }
 
 /// The shell tools whose result goes out as `ToolOutput`.
@@ -1368,6 +1370,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
             }));
+        // The Messages API reported that the credits run low: one hint per change of state, also when the turn failed.
+        if let Some(note) = crate::cloud::take_notice() {
+            (*events.borrow_mut())(Event::Notice(note));
+        }
         // The last answer came in pieces: the finished text replaces them, after the privacy filter, so the screen and the transcript agree.
         if let (Ok(answer), true) = (&out, drawn.get()) {
             (*events.borrow_mut())(Event::Text(answer.clone()));
@@ -1985,6 +1991,7 @@ done
             Event::ToolOutput { id, text } => format!("output {} {}", id, text.lines().last().unwrap_or("")),
             Event::Tools { state, .. } => format!("tools {}", state),
             Event::Compact { note, before, after, .. } => format!("compact {} {} {}", note, before, after),
+            Event::Notice(t) => format!("notice {}", t),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
     }
@@ -2278,6 +2285,47 @@ done
         assert!(err.starts_with("BUDGET: the session budget") && err.contains("session_budget_eur"), "{}", err);
         assert_eq!(seen.lock().unwrap().len(), 1, "the loop went on after the budget was crossed");
         assert!(chat.history().is_empty(), "a stopped turn leaves no half exchange");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_through_the_messages_api_announces_a_warn_once_and_a_refusal_ends_it_cleanly() {
+        const KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+        let quota = |state: &'static str, reason: Option<&'static str>| {
+            let mut h = vec![("x-laertes-quota-state", state.to_string()), ("x-laertes-credits-5h-remaining", "300".to_string()),
+                             ("x-laertes-credits-7d-remaining", "9000".to_string()), ("x-laertes-credits-month-remaining", "90000".to_string()),
+                             ("x-laertes-reset-5h", "4102444800".to_string()), ("x-laertes-reset-7d", "0".to_string()), ("x-laertes-reset-month", "4102444800".to_string()),
+                             ("x-laertes-payg-spent", "0".to_string()), ("x-laertes-payg-limit", "0".to_string()), ("x-laertes-region", "eu".to_string())];
+            if let Some(r) = reason { h.push(("x-laertes-quota-reason", r.to_string())); }
+            h
+        };
+        let ok = |t: &str| json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": t}}]}).to_string();
+        let (address, seen) = crate::llm::fake::serve_with_headers(vec![
+            (200, quota("warn", None), ok("one")),
+            (200, quota("warn", None), ok("two")),
+            (429, quota("stopped", Some("window_5h_exhausted")), json!({"error": {"message": "The 5h window is used up.", "type": "quota", "code": "window_5h_exhausted"}}).to_string()),
+            (200, quota("ok", None), ok("three")),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", KEY);
+        let (mut ctx, dir) = api_ctx("quota-notice", &address);
+        let model = json!({"kind": "openai", "gateway": "laertes", "base_url": "x", "model": "deepseek-v4.1-flash", "api_key_env": "LAERTES_API_KEY"});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["weak"] = model;
+        let mut chat = Chat::new();
+        let (mut e1, mut e2, mut e3) = (Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(chat.turn_with(&ctx, "first request please answer", "", &mut collect(&mut e1)).unwrap(), "one");
+        assert_eq!(chat.turn_with(&ctx, "second request please answer", "", &mut collect(&mut e2)).unwrap(), "two");
+        let err = chat.turn_with(&ctx, "third request please answer", "", &mut collect(&mut e3)).unwrap_err();
+        assert_eq!(err, "The 5h window is used up.");
+        assert_eq!(seen.lock().unwrap().len(), 3, "the refusal was sent again");
+        let notices = |e: &Vec<String>| e.iter().filter(|l| l.starts_with("notice ")).count();
+        assert_eq!((notices(&e1), notices(&e2), notices(&e3)), (1, 0, 0), "{:?} {:?} {:?}", e1, e2, e3);
+        assert!(e1.iter().any(|l| l.contains("Wait until") && l.contains("cheaper model")), "{:?}", e1);
+        // the failed turn left no half exchange; the cause is fixed and the same session goes on
+        assert_eq!(chat.history().len(), 4, "{:?}", chat.history());
+        assert_eq!(chat.turn_with(&ctx, "fourth request please answer", "", &mut |_| {}).unwrap(), "three");
+        std::env::remove_var("LAERTES_API_KEY");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

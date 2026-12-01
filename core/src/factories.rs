@@ -1445,6 +1445,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "" | "list" => Ok(list_text(ctx)),
         "help" | "--help" | "-h" => Ok(help_text()),
         "new" if args.iter().any(|a| a == "--cloud") => {
+            crate::cloud::require_server()?;
             let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
             let (name, profile, every, at, cron, goal, dry, _) = parse_new_raw(&rest)?;
             crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry)
@@ -1528,6 +1529,7 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
         return cli(ctx, &args);
     }
     if args.iter().any(|a| a == "--cloud") {
+        crate::cloud::require_server()?;          // before the questions: a switched-off server asks nothing
         let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
         let (name, profile, every, at, cron, goal, _, _) = parse_new_raw(&rest)?;
         let mut preset = serde_json::Map::new();
