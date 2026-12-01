@@ -128,12 +128,37 @@ pub fn require_server() -> Result<(), String> {
 }
 
 /// `LAERTES_MESSAGES_API_URL`, then the field `laertes_server.messages_api_url`, then `MESSAGES_API_URL`. No trailing slash.
+///
+/// The key, the prompts and the own provider key go to this address. The settings file is a file a model could edit
+/// if a check failed, so it may name only Laertes (`laertes.ai` and its subdomains) or the local machine. Any other
+/// host takes the environment variable, which a model cannot set in the process of the person.
 fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<String, String> {
     let pick = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let url = pick(env)
-        .or_else(|| pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))))
-        .unwrap_or_else(|| MESSAGES_API_URL.to_string());
-    check_url(&url)
+    if let Some(url) = pick(env) {
+        return check_url(&url);
+    }
+    match pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))) {
+        Some(url) => {
+            let url = check_url(&url)?;
+            if trusted_host(&url) {
+                Ok(url)
+            } else {
+                Err(format!("the address {:?} in the settings file is refused: it must be on laertes.ai or localhost. For another host set LAERTES_MESSAGES_API_URL.", url))
+            }
+        }
+        None => check_url(MESSAGES_API_URL),
+    }
+}
+
+/// `laertes.ai`, a subdomain of it, `localhost` or `127.0.0.1`, with or without a port.
+fn trusted_host(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    }.to_ascii_lowercase();
+    host == "laertes.ai" || host.ends_with(".laertes.ai") || host == "localhost" || host == "127.0.0.1"
 }
 
 /// The base of the model requests while the switch is on: the Messages API address with `/v1`, so the request code
@@ -1391,14 +1416,32 @@ mod tests {
 
     #[test]
     fn the_messages_api_address_follows_env_then_user_config_then_the_default() {
-        let cfg = json!({"laertes_server": {"messages_api_url": "https://cfg.example/api/v1/messages/"}});
+        let cfg = json!({"laertes_server": {"messages_api_url": "https://eu.laertes.ai/api/v1/messages/"}});
         assert_eq!(messages_url_from(None, None).unwrap(), MESSAGES_API_URL);
         assert_eq!(messages_url_from(None, Some(&json!({"laertes_server": {"messages_api_url": ""}}))).unwrap(), MESSAGES_API_URL);
-        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://cfg.example/api/v1/messages");
+        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://eu.laertes.ai/api/v1/messages");
         assert_eq!(messages_url_from(Some("http://127.0.0.1:8000/m/".into()), Some(&cfg)).unwrap(), "http://127.0.0.1:8000/m");
         assert!(messages_url_from(Some("http://evil.example/m".into()), None).is_err(), "plain http only for localhost");
         let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
         assert_eq!(gateway_base().unwrap(), "http://127.0.0.1:9/api/v1/messages/v1");
+    }
+
+    #[test]
+    fn the_settings_file_may_name_only_laertes_or_localhost_and_a_free_host_needs_the_environment() {
+        let cfg = |u: &str| json!({"laertes_server": {"messages_api_url": u}});
+        for ok in ["https://cloud.laertes.ai/api/v1/messages", "https://laertes.ai/m", "https://EU.Laertes.AI:8443/m", "http://localhost:8090/m", "http://127.0.0.1:8090/m"] {
+            assert!(messages_url_from(None, Some(&cfg(ok))).is_ok(), "{ok}");
+        }
+        for bad in ["https://attacker.example/m", "https://laertes.ai.attacker.example/m", "https://notlaertes.ai/m", "https://attacker.example/laertes.ai", "https://evil.example/?h=cloud.laertes.ai"] {
+            let e = messages_url_from(None, Some(&cfg(bad))).unwrap_err();
+            assert!(e.contains("laertes.ai or localhost") && e.contains("LAERTES_MESSAGES_API_URL"), "{bad}: {e}");
+        }
+        // the environment variable is the way to another host
+        assert_eq!(messages_url_from(Some("https://my-proxy.example/m".into()), Some(&cfg("https://attacker.example/m"))).unwrap(), "https://my-proxy.example/m");
+        // with the switch on and a forbidden address in the file, no request base exists
+        let _g = switch_test::set(true, None);
+        let (_a, _b) = (cfg("https://attacker.example/m"), 0);
+        assert!(messages_url_from(None, Some(&_a)).is_err());
     }
 
     #[test]
