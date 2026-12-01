@@ -149,10 +149,10 @@ pub fn detect() {
 #[cfg(test)]
 pub fn detect() {}
 
-/// Overrides the switch for the current test thread only. A process-wide write here raced with layout tests:
-/// a picture test could flip `ON` between the two renders of `a_mod_renames_orders_and_compacts` and change the
-/// number of spacer lines. Each Rust test runs on its own thread, so a thread-local override reaches the view of
-/// that test and no other test.
+// Overrides the switch for the current test thread only. A process-wide write here raced with layout tests:
+// a picture test could flip `ON` between the two renders of `a_mod_renames_orders_and_compacts` and change the
+// number of spacer lines. Each Rust test runs on its own thread, so a thread-local override reaches the view of
+// that test and no other test.
 #[cfg(test)]
 thread_local! {
     static TEST_FORCE: Cell<Option<bool>> = const { Cell::new(None) };

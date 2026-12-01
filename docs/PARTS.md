@@ -1,6 +1,6 @@
 # Parts and tools
 
-Every part of Penelope with the version that added it and what real use it has. The state of 2026-11-30, version 0.12.0. The tool count (73) comes from `spec::TOOLS` in `core/src/spec.rs`.
+Every part of Penelope with the version that added it and what real use it has. The state of 2026-12-01, version 0.12.0. The tool count (83) comes from `spec::TOOLS` in `core/src/spec.rs`.
 
 "Since" names the version that added the part. "Real use" counts runs with a real model.
 
@@ -9,7 +9,7 @@ Every part of Penelope with the version that added it and what real use it has. 
 | Routed tool output | `run` executes a shell command. Output over 40 lines goes to the weaker model and comes back as at most 12 lines. The raw output stays on disk under a run id. | 0.1 | yes |
 | Web pages | `fetch` loads a page and the weaker model answers one question from it. The page text never enters the main model. | 0.1 | 1 page |
 | Memory map | Notes live at waypoints under `.penelope/memory/`. A lookup follows signposts one level at a time and never searches all notes. A finished walk is stored, so the same request jumps to its waypoint. | 0.1 | 3 runs |
-| MCP server | `penelope mcp` offers all 73 tools to any MCP client. | 0.1 | every turn |
+| MCP server | `penelope mcp` offers all 83 tools to any MCP client. | 0.1 | every turn |
 | MCP management | `penelope mcp add/remove/allow/deny/list/call` manages standalone servers next to the plugin servers. | 0.11 | 1 test, live echo server |
 | Local HTTP API | `penelope serve` answers `/search`, `/read`, `/embed`, `/rerank`, `/redact` and `/whoami` on loopback, with a bearer token for a remote bind and 120 requests per minute. | 0.11 | 6 tests, live curl |
 | Worktrees | `penelope work new/list/diff/apply/remove` keeps a task on its own branch; the live tree changes only on `apply`. | 0.12 | 1 test, live git worktree |

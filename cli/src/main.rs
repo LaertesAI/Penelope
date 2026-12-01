@@ -52,6 +52,10 @@ penelope cluster advise [NAME] [--apply]
                               --apply writes the suggested model into the profile for the next run and refuses a running cluster
 penelope cluster profile NAME [JSON]
                               create or change a profile under .penelope/clusters/profiles
+penelope cluster steer ID TEXT | resume ID [NOTE] | tail ID [N] | handoffs ID | handoff ID FILE | events ID [N]
+                              steer, resume, inspect logs/events/handoffs of a cluster
+penelope cluster cards | send TO TEXT | veto ID | switch [N]
+                              inspect cluster board cards, message a part, veto a card or switch cluster focus
 penelope factory new NAME --profile P (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") [--goal TEXT] [--dry] [--yes]
                               copy a cluster profile into a factory and show its operating-system timer; a cron schedule
                               takes numbers, lists 1,3, ranges 1-5, steps */15 and the names mon-fri and jan-dec
@@ -131,7 +135,7 @@ penelope search [--engine E] [--fresh] WORDS
                               search several engines, cache, rank, print up to 8 results
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]
-                              the last call of each engine
+                              the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs)
 penelope research QUESTION    search, read the best pages and print a cited report
 penelope research --deep [--max-rounds N] [--budget EUR] QUESTION
                               deep research: plan, parallel researchers, gap loop, cited report, re-check, assumptions
@@ -141,6 +145,7 @@ penelope run [--ask QUESTION] COMMAND
 penelope undo                 take back the last change that the tools write or edit made to a file
 penelope allow [list|clear]   confirmed shell commands for this project (values are masked)
 penelope jobs                 list the background jobs of this folder
+penelope jobs read N          read the output of background job N
 penelope jobs stop N          end background job N
 penelope plugin add DIR       register a plugin folder after a local check of its scripts (skills and MCP servers)
 penelope plugin new NAME [--skill] [--mcp]
@@ -151,7 +156,8 @@ penelope mod components       the interface components a mod can hide, rename or
 penelope mod show             the ui block of the active mod
 penelope app new NAME         write an app skeleton into .penelope/apps/NAME and check it
 penelope plugin list          show the registered plugins and whether the tools of their MCP servers are allowed
-penelope plugin allow NAME    put the tools of a plugin's MCP servers on the allow list of the main model
+penelope plugin allow NAME|--all
+                              put the tools of a plugin's MCP servers on the allow list of the main model
 penelope plugin deny NAME     take them off the allow list (the state of a new plugin)
 penelope plugin update NAME   pull a git plugin, or re-read a local or ZIP plugin
 penelope plugin remove NAME   take a plugin out of the registry; the folder stays
@@ -172,6 +178,8 @@ penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
 penelope cursor X Y [--click] move Penelope's own cursor, or click there
 penelope mcp list [--probe]   the MCP servers of the plugins, optionally with their tools
+penelope mcp login|logout|status [NAME]
+                              OAuth sign-in, sign-out and token status for remote HTTP MCP servers
 penelope tool list            the tools Penelope wrote for this project
 penelope tool call NAME JSON  call one tool through the same gate a model uses
 penelope route                the roles, their tools and their models
@@ -182,7 +190,8 @@ penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|re
                               recall and precision of the privacy filter per kind of personal data
 penelope privacy scan FILE... masks the privacy filter would set in any file, per 1,000 lines
 penelope agents               the agents written with $name(...)
-penelope skills               the skills Penelope wrote for this project
+penelope skills [list|show NAME|why NAME|pin NAME|unpin NAME|lock NAME|archive NAME|restore NAME|care [--dry-run]]
+                              inspect and manage the skills Penelope wrote for this project
 penelope run-agent NAME --goal TEXT
                               run one stored agent
 penelope orchestrate TEXT      run an agent from a $name(...) call or from a plain goal
@@ -1636,7 +1645,7 @@ fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
         for action in context::parse(line) {
             match action {
                 context::Action::Command(command) => {
-                    if !repl_command(ctx, &command) {
+                    if !repl_command(ctx, &mut chat, &command) {
                         leave = true;
                         break;
                     }
@@ -1662,10 +1671,69 @@ fn repl(ctx: &config::Ctx, resume: Option<backend::Chat>) {
 }
 
 /// One slash command of the plain chat. False ends the session.
-fn repl_command(ctx: &config::Ctx, line: &str) -> bool {
+fn repl_command(ctx: &config::Ctx, chat: &mut backend::Chat, line: &str) -> bool {
     let (name, rest) = line.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
     match name {
         "quit" | "q" | "exit" => return false,
+        "new" | "clear" => {
+            let mode = chat.mode.clone();
+            *chat = backend::Chat::new();
+            chat.mode = mode;
+            loom::say("new session started");
+        }
+        "compact" => {
+            if chat.history().is_empty() {
+                loom::warn("nothing to compact in this chat");
+            } else {
+                match compact::compact(ctx, chat.history()) {
+                    Ok((shorter, _)) => {
+                        let (was, now) = (chat.history().len(), shorter.len());
+                        chat.set_history(ctx, shorter);
+                        loom::say(&format!("compacted: {} -> {} messages", was, now));
+                    }
+                    Err(e) => loom::warn(&e),
+                }
+            }
+        }
+        "undo" => println!("{}", files::undo(ctx)),
+        "diff" => println!("{}", files::git_diff(ctx)),
+        "mode" if !rest.is_empty() && modes::valid(&rest.to_lowercase()) => {
+            chat.mode = rest.to_lowercase();
+            loom::say(&format!("mode: {}", chat.mode));
+        }
+        "mode" => println!("mode: {} (chat, work, agents, code)", chat.mode),
+        "sessions" => {
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            match sessions::cli(ctx, &args) {
+                Ok(text) => print!("{}", text),
+                Err(e) => loom::warn(&e),
+            }
+        }
+        "inbox" => {
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            match inbox::cli(ctx, &args) {
+                Ok(text) => print!("{}", text),
+                Err(e) => loom::warn(&e),
+            }
+        }
+        "tasks" | "task" => {
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            match tasks::cli(ctx, &args) {
+                Ok(text) => print!("{}", text),
+                Err(e) => loom::warn(&e),
+            }
+        }
+        "board" => {
+            if let Some(id) = rest.strip_prefix("show ").map(str::trim).filter(|s| !s.is_empty()) {
+                match board::show(ctx, id) {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => loom::warn(&e),
+                }
+            } else {
+                println!("{}", board::index_text(ctx, board::settings(ctx).max_entries));
+            }
+        }
+        "doctor" => doctor(ctx),
         "map" => print!("{}", tools::memory_map(ctx)),
         "brain" => {
             if rest == "write" {
@@ -1724,7 +1792,8 @@ fn skills_list(ctx: &config::Ctx) -> String {
 }
 
 fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
-    let Some(entry) = sessions::all(ctx).pop() else { return Vec::new() };
+    let Some(entry) = sessions::all(ctx).into_iter()
+        .max_by_key(|e| e["last"].as_u64().or_else(|| e["started"].as_u64()).unwrap_or(0)) else { return Vec::new() };
     let Some(id) = entry["id"].as_str() else { return Vec::new() };
     sessions::load_transcript(ctx, id).iter().filter(|i| i["k"].as_str() == Some("user")).filter_map(|i| i["t"].as_str().map(str::to_string)).collect()
 }

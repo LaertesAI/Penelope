@@ -43,9 +43,18 @@ pub fn placeholders(command: &str) -> Vec<String> {
     out
 }
 
-/// One value as one shell word. A single quote ends the quoted run, is escaped, and the run opens again.
+/// One value as one shell word. On Unix a single quote ends the quoted run, is escaped, and the run opens again.
+/// On Windows `cmd.exe` does not quote metacharacters inside single quotes, so double quotes are used with `"` and `%` escaped.
 pub fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'\''"#))
+    #[cfg(windows)]
+    {
+        let clean = value.replace(['\r', '\n'], " ").replace('"', "\"\"").replace('%', "%%");
+        format!("\"{}\"", clean)
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", value.replace('\'', r#"'\''"#))
+    }
 }
 
 fn scalar(schema: &Value) -> bool {
@@ -218,12 +227,14 @@ mod tests {
     fn a_forged_tool_quotes_every_argument_and_runs_through_the_policy() {
         let (ctx, dir) = ctx("call", "all");
         let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]});
-        let made = create(&ctx, "say_it", "Print one argument through the shell", "printf '%s' {text}", &schema).unwrap();
+        let cmd = if cfg!(windows) { "echo {text}" } else { "printf '%s' {text}" };
+        let payload = if cfg!(windows) { "a & type nul > pwned" } else { "a; touch pwned" };
+        let made = create(&ctx, "say_it", "Print one argument through the shell", cmd, &schema).unwrap();
         assert!(made.contains("tool say_it written") && list(&ctx).contains("say_it [text]"), "{}", made);
-        let out = call(&ctx, "say_it", &json!({"text": "a; touch pwned"})).unwrap();
-        assert!(out.contains("a; touch pwned") && !dir.join("pwned").exists(), "{}", out);
+        let out = call(&ctx, "say_it", &json!({"text": payload})).unwrap();
+        assert!(out.contains(payload) && !dir.join("pwned").exists(), "{}", out);
         assert!(call(&ctx, "say_it", &json!({})).unwrap_err().contains("text is required"));
-        assert!(create(&ctx, "say_it", "Print one argument through the shell", "printf '%s' {text}", &schema).is_err());
+        assert!(create(&ctx, "say_it", "Print one argument through the shell", cmd, &schema).is_err());
         // The gate of route knows the forged tool for the lead and the worker, not for a scout.
         assert!(crate::route::dispatch_as(&ctx, "lead", "say_it", &json!({"text": "hello"})).unwrap().contains("hello"));
         assert!(crate::route::dispatch_as(&ctx, "worker", "say_it", &json!({"text": "hello"})).unwrap().contains("hello"));

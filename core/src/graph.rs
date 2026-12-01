@@ -1472,7 +1472,6 @@ fn save_snapshot(graph: &Graph, path: &Path, sig: u64) -> std::io::Result<()> {
     for p in &ix.path {
         w.s(p);
     }
-    let tb: usize = w.table.iter().map(|s| 4 + s.len()).sum();
     let bytes = w.finish();
     fs::write(path, bytes)
 }

@@ -142,8 +142,16 @@ fn a_dry_factory_prints_the_unit_and_writes_neither_profile_nor_registry() {
 fn three_manual_factory_runs_write_three_lines_with_a_fake_local_model() {
     let d = temp("run");
     let ticks = d.join("ticks.txt");
-    let append = format!("printf 'tick\\n' >> {}", ticks.display());
-    let read = format!("cat {}", ticks.display());
+    let append = if cfg!(windows) {
+        format!("echo tick>>\"{}\"", ticks.display())
+    } else {
+        format!("printf 'tick\\n' >> {}", ticks.display())
+    };
+    let read = if cfg!(windows) {
+        format!("type \"{}\"", ticks.display())
+    } else {
+        format!("cat {}", ticks.display())
+    };
     let mut replies = Vec::new();
     for _ in 0..3 {
         replies.push(tool("run", json!({"command": append})));

@@ -145,8 +145,9 @@ pub fn process_alive(pid: u64, marker: &str) -> bool {
     #[cfg(windows)]
     {
         let _ = marker;
-        Command::new("tasklist").args(["/FI", &format!("PID eq {}", pid), "/NH"]).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false)
+        let needle = format!(",\"{}\",", pid);
+        Command::new("tasklist").args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&needle)).unwrap_or(false)
     }
     #[cfg(target_os = "linux")]
     {

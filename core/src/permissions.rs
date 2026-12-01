@@ -269,8 +269,10 @@ fn always_target(ctx: &Ctx, tool: &str) -> String {
 /// Only the interactive main turn asks: a scout, a cluster part, a factory run or a detached workflow gets a refusal
 /// for `ask`, so no dialog from the background holds the main chat.
 pub fn gate(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), String> {
-    gate_with(ctx, tool, args, crate::ask::main_turn_here() && crate::ask::available(),
-              &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
+    match crate::ask::confirm_here(ctx) {
+        Some(ask) => gate_with(ctx, tool, args, true, ask.as_ref()),
+        None => gate_with(ctx, tool, args, false, &|_| crate::ask::Reply::Nobody),
+    }
 }
 
 pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> Result<(), String> {

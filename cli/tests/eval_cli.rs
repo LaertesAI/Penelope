@@ -106,11 +106,12 @@ fn eval_prints_a_table_writes_runs_and_replay_refuses_a_write() {
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("README.md"), "# task repo\n").unwrap();
     let tasks = d.join("tasks.jsonl");
+    let check = if cfg!(windows) { "findstr /c:\"hello\" answer.txt" } else { "grep -qx hello answer.txt" };
     std::fs::write(&tasks, format!("{}\n", json!({
         "id": "write-answer",
         "prompt": "Create answer.txt with the single word hello.",
         "setup": {"repo": repo.to_string_lossy()},
-        "check": "grep -qx hello answer.txt"
+        "check": check
     }))).unwrap();
 
     let (address, seen) = fake(vec![
@@ -155,11 +156,12 @@ fn the_hide_check_flag_keeps_the_check_command_out_of_the_task_text() {
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("README.md"), "# task repo\n").unwrap();
     let tasks = d.join("tasks.jsonl");
+    let check = if cfg!(windows) { "findstr /c:\"hello\" answer.txt && rem visible-check-marker" } else { "grep -qx hello answer.txt # visible-check-marker" };
     std::fs::write(&tasks, format!("{}\n", json!({
         "id": "write-answer",
         "prompt": "Create answer.txt with the single word hello.",
         "setup": {"repo": repo.to_string_lossy()},
-        "check": "grep -qx hello answer.txt # visible-check-marker"
+        "check": check
     }))).unwrap();
     for (flag, shown) in [(true, false), (false, true)] {
         let (address, seen) = fake(vec![

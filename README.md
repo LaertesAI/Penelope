@@ -3,7 +3,7 @@
 <p align="center">
   <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.12.0-C4623E?style=flat-square&labelColor=1C1A17" alt="version 0.12.0"></a>
   <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-C4623E?style=flat-square&labelColor=1C1A17" alt="35 providers"></a>
-  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-73-C4623E?style=flat-square&labelColor=1C1A17" alt="73 MCP tools"></a>
+  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-C4623E?style=flat-square&labelColor=1C1A17" alt="83 MCP tools"></a>
   <a href="docs/ROADMAP.md"><img src="https://img.shields.io/badge/status-alpha-C4623E?style=flat-square&labelColor=1C1A17" alt="status alpha"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-C4623E?style=flat-square&labelColor=1C1A17" alt="licence MIT"></a>
 </p>
@@ -81,7 +81,7 @@ of the backend into local factories. Payment and the real hoster are not built y
 | [`docs/CLOUD.md`](docs/CLOUD.md) | hosted factories through a Laertes account and the server agent |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | measured results with dates, and the runs that failed |
 | [`docs/SETTINGS.md`](docs/SETTINGS.md) | every key of `config.json` |
-| [`docs/PARTS.md`](docs/PARTS.md) | every part with its version and real use, and the 73 tools |
+| [`docs/PARTS.md`](docs/PARTS.md) | every part with its version and real use, and the 83 tools |
 | [`docs/AGENTS.md`](docs/AGENTS.md) | agents written with `$name(...)` and the eight model families |
 | [`docs/SEARCH.md`](docs/SEARCH.md) | web search engines, ranking, the scraper and research |
 | [`docs/SERVER.md`](docs/SERVER.md) | the local HTTP API: search, read, embed, rerank, redact |
@@ -112,7 +112,7 @@ of the backend into local factories. Payment and the real hoster are not built y
 | [`docs/DESIGN.md`](docs/DESIGN.md) | draft of the Design feature |
 | [`docs/CLUSTER-IDEAS.md`](docs/CLUSTER-IDEAS.md) | building blocks for the cluster layer |
 | [`docs/FEATURES-BUGS.md`](docs/FEATURES-BUGS.md) | features, bugs and open goals |
-| [`docs/PLAN.md`](docs/PLAN.md), [`docs/PLAN-0.12.md`](docs/PLAN-0.12.md), [`docs/PLAN-DEEPSEEK.md`](docs/PLAN-DEEPSEEK.md), [`docs/NEXT.md`](docs/NEXT.md) | plans, in order of age |
+| [`docs/PLAN.md`](docs/PLAN.md), [`docs/PLAN-0.12.md`](docs/PLAN-0.12.md), [`docs/PLAN-0.13.md`](docs/PLAN-0.13.md), [`docs/PLAN-DEEPSEEK.md`](docs/PLAN-DEEPSEEK.md), [`docs/NEXT.md`](docs/NEXT.md) | plans, in order of age |
 | [`docs/DEVLOG.md`](docs/DEVLOG.md), [`docs/Penelope 0.11.0 Devlog.pdf`](docs/Penelope%200.11.0%20Devlog.pdf) | the devlog of 0.11.0 and what came after |
 
 Pictures: [`docs/screens/`](docs/screens) holds the screens, [`docs/charts/`](docs/charts) the two charts of the measurements. [`brand/`](brand) holds the mark and the lockup, see [`BRAND.md`](brand/BRAND.md). The workspace has the library [`core/`](core), the command [`cli/`](cli) and two sample apps in [`apps/`](apps).

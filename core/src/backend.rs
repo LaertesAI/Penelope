@@ -1265,8 +1265,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 self.compacted = Some(crate::compact::mark(&self.history));
             }
         }
-        let mine = mcp::main_tools(ctx);
-        let full: Vec<Value> = mcp::tool_specs().as_array().unwrap().iter().filter(|t| mine.contains(&t["name"].as_str().unwrap_or(""))).cloned().collect();
+        let full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
+        let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
         let system = system.as_str();
         let before = self.history.len();
@@ -1296,7 +1296,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::files::clear_edit_stat();
                 let called = if call.name == crate::calibrate::DESCRIBE && m["tool_list"].as_str() == Some("index") {
                     crate::calibrate::describe(&full, &call.args)
-                } else if mine.contains(&call.name.as_str()) {
+                } else if allowed_names.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)

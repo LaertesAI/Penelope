@@ -249,8 +249,12 @@ pub fn set_root_given(given: bool) {
     ROOT_GIVEN.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Tools that take a file or folder in `path`, `dir` or `cwd`.
-const PATH_TOOLS: &[&str] = &["read", "find", "grep", "tree", "outline", "lsp", "json_query", "git_diff", "write", "edit", "unzip"];
+/// Tools that take a file or folder in `path`, `dir`, `cwd`, `test` or `files`.
+const PATH_TOOLS: &[&str] = &[
+    "read", "find", "grep", "tree", "outline", "lsp", "json_query", "git_diff", "git_commit",
+    "write", "edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
+    "scout", "scouts",
+];
 
 fn settle(path: &std::path::Path) -> std::path::PathBuf {
     // Lexical `..` first, then the real path of the deepest part that exists, so a symlink cannot lead out.
@@ -311,12 +315,20 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
         }
     }
     let cwd = args["cwd"].as_str().unwrap_or("");
-    for field in ["path", "dir", "cwd", "archive", "into"] {
+    for field in ["path", "dir", "cwd", "archive", "into", "test"] {
         let Some(text) = args[field].as_str().filter(|t| !t.is_empty()) else { continue };
         let base = if field == "cwd" { "" } else { cwd };
         let resolved = settle(&crate::files::resolve(text, base));
         if !allowed.iter().any(|a| resolved.starts_with(a)) {
             return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
+        }
+    }
+    if let Some(files) = args["files"].as_array() {
+        for text in files.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()) {
+            let resolved = settle(&crate::files::resolve(text, cwd));
+            if !allowed.iter().any(|a| resolved.starts_with(a)) {
+                return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
+            }
         }
     }
     None
@@ -565,5 +577,20 @@ mod tests {
         })).unwrap();
         assert!(out.contains("5 bytes") && out.contains("a.txt"), "{}", out);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_sandbox_covers_run_git_commit_and_verify_fix() {
+        let dir = temp("root-sandbox");
+        let outside = std::env::temp_dir().join(format!("penelope-outside-{}", std::process::id()));
+        let _ = fs::create_dir_all(&outside);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let out_str = outside.to_string_lossy().to_string();
+        assert!(outside_root_refusal(&ctx, "run", &json!({"command": "echo hi", "cwd": out_str}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "git_commit", &json!({"files": [outside.join("a.txt").to_string_lossy()]}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "verify_fix", &json!({"test": outside.join("t.rs").to_string_lossy()}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "run", &json!({"command": "echo hi", "cwd": dir.to_string_lossy()}), true).is_none());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

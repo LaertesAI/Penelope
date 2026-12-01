@@ -12,9 +12,14 @@ const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__py
 
 pub fn resolve(path: &str, cwd: &str) -> PathBuf {
     let home = crate::platform::home_str();
-    let p = match path.strip_prefix("~/") {
-        Some(rest) if !home.is_empty() => Path::new(&home).join(rest),
-        _ => PathBuf::from(path),
+    let p = if home.is_empty() {
+        PathBuf::from(path)
+    } else if path == "~" {
+        PathBuf::from(&home)
+    } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Path::new(&home).join(rest)
+    } else {
+        PathBuf::from(path)
     };
     if p.is_absolute() {
         p
@@ -703,10 +708,10 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
     let Some(&s) = hits.first() else { return Near::None };
     let pairs: Vec<(&str, &str)> = (0..want.len()).filter(|&j| !want[j].trim().is_empty()).map(|j| (indent_of(lines[s + j].1), indent_of(want[j]))).collect();
     let (file0, old0) = pairs[0];
-    let (adds, offset) = if file0.ends_with(old0) {
-        (true, &file0[..file0.len() - old0.len()])
-    } else if old0.ends_with(file0) {
-        (false, &old0[..old0.len() - file0.len()])
+    let (adds, offset) = if let Some(stripped) = file0.strip_suffix(old0) {
+        (true, stripped)
+    } else if let Some(stripped) = old0.strip_suffix(file0) {
+        (false, stripped)
     } else {
         return Near::None;
     };
@@ -1692,5 +1697,15 @@ mod tests {
         let text = git_diff(&ctx);
         assert!(text.starts_with("?? fresh.txt") && text.contains("+brand new") && !text.contains("notes.txt"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_expands_tilde_with_slash_backslash_or_bare() {
+        let home = crate::platform::home_str();
+        if !home.is_empty() {
+            assert_eq!(resolve("~", ""), PathBuf::from(&home));
+            assert_eq!(resolve("~/sub/a.txt", ""), Path::new(&home).join("sub/a.txt"));
+            assert_eq!(resolve("~\\sub\\a.txt", ""), Path::new(&home).join("sub\\a.txt"));
+        }
     }
 }

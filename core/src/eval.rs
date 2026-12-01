@@ -1159,7 +1159,7 @@ mod tests {
     fn the_task_schema_is_read_and_a_broken_line_is_refused() {
         let d = dir("schema");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Read the project.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Read the project.");
         let parsed = parse_tasks(&file).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "one");
@@ -1246,7 +1246,8 @@ mod tests {
     fn the_large_setup_runs_a_task_on_a_fake_endpoint_and_the_table_is_written() {
         let (mut ctx, d) = ctx("large");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "grep -qx hello answer.txt", "Create answer.txt with the single word hello.");
+        let check = if cfg!(windows) { "findstr /c:\"hello\" answer.txt" } else { "grep -qx hello answer.txt" };
+        let file = tasks(&d, &repo, check, "Create answer.txt with the single word hello.");
         let (address, _seen) = crate::llm::fake::serve(vec![
             tool_call("write", json!({"path": "answer.txt", "text": "hello\n"}), 100, 10),
             reply("created answer.txt", 120, 5),
@@ -1272,7 +1273,7 @@ mod tests {
     fn subagents_run_one_worker_and_one_judge_on_the_same_strong_model() {
         let (mut ctx, d) = ctx("subagents");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
             reply("plan: read the README", 10, 1),
             reply("worker read the README", 20, 2),
@@ -1336,7 +1337,7 @@ mod tests {
     fn the_cluster_setup_runs_the_weak_model() {
         let (mut ctx, d) = ctx("cluster-weak");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![reply("the task is done", 30, 3), reply("PASS: done", 10, 1),
                                                           reply("PASS: done", 10, 1)]);
         endpoint(&mut ctx, &address, "main");
@@ -1364,7 +1365,7 @@ mod tests {
     fn the_cascade_setup_keeps_the_validator_and_escalates_to_the_main_model() {
         let (mut ctx, d) = ctx("cluster-cascade");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         // The small worker answers, the validator says FAIL, the main model redoes the part, the validator passes.
         let (address, seen) = crate::llm::fake::serve(vec![
             reply("a first try", 30, 3),
@@ -1398,7 +1399,7 @@ mod tests {
     fn the_eval_reports_escalation_per_task_in_the_table_and_in_runs_md() {
         let (mut ctx, d) = ctx("cascade-report");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, _seen) = crate::llm::fake::serve(vec![
             reply("a first try", 30, 3),
             reply("FAIL: coder named no file", 10, 1),
@@ -1519,7 +1520,8 @@ mod tests {
     fn the_hide_check_flag_hides_the_command_for_every_task_and_runs_md_says_so() {
         let (mut ctx, d) = ctx("hide-flag");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "grep -qx hello answer.txt # marker-of-the-check", "Create answer.txt with the single word hello.");
+        let check = if cfg!(windows) { "findstr /c:\"hello\" answer.txt && rem marker-of-the-check" } else { "grep -qx hello answer.txt # marker-of-the-check" };
+        let file = tasks(&d, &repo, check, "Create answer.txt with the single word hello.");
         let replies = || vec![tool_call("write", json!({"path": "answer.txt", "text": "hello\n"}), 10, 1), reply("created answer.txt", 10, 1)];
         let (address, seen) = crate::llm::fake::serve(replies());
         endpoint(&mut ctx, &address, "main");
@@ -1662,7 +1664,7 @@ mod tests {
     fn the_agent_subagents_setup_lets_the_main_model_call_agent_and_counts_the_run() {
         let (mut ctx, d) = ctx("agent-subagents");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
             tool_call("agent", json!({"name": "helper", "goal": "Read README.md and report what it says.", "verify": false, "max_steps": 3}), 100, 10),
             reply("no plan in JSON", 10, 1),             // the router, which is the main model in this setup; its answer is no plan, so the fixed plan runs
@@ -1696,7 +1698,7 @@ mod tests {
     fn the_orchestrator_setup_lets_the_weak_model_start_a_cluster_and_counts_it() {
         let (mut ctx, d) = ctx("orchestrator");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
             tool_call("cluster_start", json!({"goal": "Read README.md and say what the project is.", "profile": "eval-checked"}), 100, 10),
             reply("the coder read the README", 20, 2),
@@ -1778,7 +1780,8 @@ mod tests {
     fn a_hidden_check_is_left_out_of_the_run_record_and_the_record_path_is_closed_to_the_model() {
         let (mut ctx, d) = ctx("record-hidden");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "grep -qx hello answer.txt # marker-of-the-check", "Create answer.txt with the single word hello.");
+        let check = if cfg!(windows) { "findstr /c:\"hello\" answer.txt && rem marker-of-the-check" } else { "grep -qx hello answer.txt # marker-of-the-check" };
+        let file = tasks(&d, &repo, check, "Create answer.txt with the single word hello.");
         let (address, _seen) = crate::llm::fake::serve(vec![tool_call("write", json!({"path": "answer.txt", "text": "hello\n"}), 10, 1), reply("done", 10, 1)]);
         endpoint(&mut ctx, &address, "main");
         let mut parsed = parse_tasks(&file).unwrap();
@@ -1841,7 +1844,7 @@ mod tests {
     fn both_delegating_setups_count_both_kinds_and_a_failed_scout_counts() {
         let (mut ctx, d) = ctx("both-counts");
         let repo = repo(&d);
-        let file = tasks(&d, &repo, "test -f README.md", "Say what the project is.");
+        let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         // The Sonnet arm starts a cluster; the built-in solo profile has a worker and a validator.
         let (address, _seen) = crate::llm::fake::serve(vec![
             tool_call("cluster_start", json!({"goal": "Read README.md.", "profile": "solo"}), 10, 1),

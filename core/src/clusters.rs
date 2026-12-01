@@ -4683,10 +4683,10 @@ mod tests {
                 "{\"clusters\":[{\"name\":\"one\",\"profile\":\"solo\",\"task\":\"first\"},{\"name\":\"two\",\"profile\":\"solo\",\"task\":\"second\",\"after\":[\"one\"]}]}"}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20}}).to_string()),
             (200, text_reply("one done")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: one is done")),
             (200, text_reply("two done")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: two is done")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4706,7 +4706,7 @@ mod tests {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, text_reply("backend done")),
             (200, text_reply("frontend done")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: both parts are in the memory")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4733,7 +4733,7 @@ mod tests {
     fn two_clusters_keep_their_edits_apart_and_kill_removes_one_worktree() {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, text_reply("done")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: hello.txt is in the worktree")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4769,7 +4769,7 @@ mod tests {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, tool_reply("write", json!({"path": "part.txt", "text": "made by the part\n"}))),
             (200, text_reply("wrote part.txt")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: the part wrote its file")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4826,7 +4826,7 @@ mod tests {
     fn a_merge_conflict_is_reported_and_the_live_file_is_untouched() {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, text_reply("done")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: the worktree holds the edit")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4926,7 +4926,7 @@ mod tests {
     fn a_one_worker_profile_without_retry_skips_the_final_validator() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, tool_reply("write", json!({"path": "hello.txt", "text": "hello\n"}))),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("created hello.txt")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4943,7 +4943,8 @@ mod tests {
         assert!(out.contains("done"), "{}", out);
         let c = load(&ctx, &c.id).unwrap();
         assert_eq!((c.state.as_str(), c.done, c.total), ("done", 1, 1));
-        assert_eq!(c.evidence, "cat hello.txt ok");
+        let expected = if cfg!(windows) { "type hello.txt ok" } else { "cat hello.txt ok" };
+        assert_eq!(c.evidence, expected);
         assert_eq!(seen.lock().unwrap().len(), 3, "the validator must not run");
         let line = fs::read_to_string(cluster_dir(&ctx, &c.id).join("report.txt")).unwrap();
         assert!(line.contains("P:1/1"), "{}", line);
@@ -4955,7 +4956,7 @@ mod tests {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, tool_reply("write", json!({"path": "hello.txt", "text": "hello\n"}))),
             (200, text_reply("created hello.txt")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: hello.txt holds the expected line")),
         ]);
         let (mut ctx, dir) = ctx();
@@ -4965,12 +4966,13 @@ mod tests {
         let out = run_cluster(&ctx, &c.id).unwrap();
         assert!(out.contains("done"), "{}", out);
         let c = load(&ctx, &c.id).unwrap();
-        assert_eq!((c.state.as_str(), c.evidence.as_str()), ("done", "cat hello.txt ok"));
+        let expected = if cfg!(windows) { "type hello.txt ok" } else { "cat hello.txt ok" };
+        assert_eq!((c.state.as_str(), c.evidence.as_str()), ("done", expected));
         assert_eq!(fs::read_to_string(dir.join("hello.txt")).unwrap(), "hello\n");
         let line = fs::read_to_string(cluster_dir(&ctx, &c.id).join("report.txt")).unwrap();
         let r = crate::proof::parse(&line).unwrap();
         assert_eq!(r.s, "done");
-        assert_eq!(r.v.as_deref(), Some("cat hello.txt ok"));
+        assert_eq!(r.v.as_deref(), Some(expected));
         assert!(crate::proof::accept(&r).is_ok());
         let krk = fs::read_to_string(cluster_dir(&ctx, &c.id).join("report.krk")).unwrap();
         let k = crate::proof::parse_kerkis(&krk).unwrap();
@@ -4978,7 +4980,7 @@ mod tests {
         assert!(k.v.starts_with('e') && k.v != "-", "{}", krk);
         assert!(crate::proof::accept_kerkis(&k).is_ok());
         let memory = fs::read_to_string(memory_path(&ctx, &c.id)).unwrap();
-        assert!(memory.contains("evidence: cat hello.txt ok"), "{}", memory);
+        assert!(memory.contains(&format!("evidence: {}", expected)), "{}", memory);
         let log = fs::read_to_string(memory_log_path(&ctx, &c.id)).unwrap();
         assert!(log.lines().all(|line| serde_json::from_str::<Value>(line).unwrap()["L"].as_u64() == Some(1)), "{}", log);
         let _ = fs::remove_dir_all(&dir);
@@ -5609,11 +5611,11 @@ mod tests {
         let (address, _seen) = crate::llm::fake::serve(vec![
             (200, tool_reply("write", json!({"path": "hello.txt", "text": "main\n"}))),
             (200, text_reply("main wrote hello.txt")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: main wrote the file")),
             (200, tool_reply("write", json!({"path": "hello.txt", "text": "shadow\n"}))),
             (200, text_reply("shadow wrote hello.txt")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: shadow wrote the file")),
         ]);
         fake_models(&mut ctx, &address);
@@ -6929,7 +6931,7 @@ mod tests {
     fn a_finished_part_resumes_from_its_stored_history_and_a_running_cluster_refuses() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, text_reply("first result")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("PASS: ok")),
             (200, text_reply("second result with the comment")),
         ]);
@@ -7111,7 +7113,7 @@ mod tests {
     fn the_gegenprobe_breaks_a_result_and_the_worker_fixes_it_once() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, text_reply("version one")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("BROKEN: an empty file makes it crash. I ran cat hello.txt and it printed base.")),
             (200, text_reply("version two, handles empty input")),
         ]);
@@ -7135,7 +7137,7 @@ mod tests {
     fn a_gegenprobe_that_holds_or_claims_without_a_tool_call_changes_nothing() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, text_reply("result one")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("HOLDS: tried an empty file, still fine")),
             (200, text_reply("result two")),
             (200, text_reply("BROKEN: I think it fails, no test run")),
@@ -7206,7 +7208,7 @@ mod tests {
     fn a_gegenprobe_fix_that_breaks_the_schema_fails_the_part_and_a_fix_extends_the_stored_history() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, text_reply("{\"ok\": true}")),
-            (200, tool_reply("run", json!({"command": "cat hello.txt"}))),
+            (200, tool_reply("run", json!({"command": if cfg!(windows) { "type hello.txt" } else { "cat hello.txt" }}))),
             (200, text_reply("BROKEN: fails on empty input, I ran cat hello.txt")),
             (200, text_reply("fixed, prose now instead of JSON")),
         ]);

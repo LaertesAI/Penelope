@@ -197,7 +197,14 @@ fn tty_open() -> Option<(std::fs::File, std::fs::File)> {
     Some((read, write))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn tty_open() -> Option<(std::fs::File, std::fs::File)> {
+    let read = std::fs::OpenOptions::new().read(true).open("CONIN$").ok()?;
+    let write = std::fs::OpenOptions::new().write(true).open("CONOUT$").ok()?;
+    Some((read, write))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn tty_open() -> Option<(std::fs::File, std::fs::File)> {
     None
 }

@@ -20,6 +20,9 @@ const BUSY_WAIT: Duration = Duration::from_secs(300);
 /// A folder that refuses the lock file for this many tries is read-only. A Windows file that another thread deletes
 /// answers `PermissionDenied` for a moment, so a few tries are normal. The pause between them is fixed and short, so
 /// the error comes in about 10 ms on every system.
+#[cfg(windows)]
+const DENIED_TRIES: u32 = 50;
+#[cfg(not(windows))]
 const DENIED_TRIES: u32 = 5;
 
 /// A held lock. The file holds a token `PID-COUNTER-NANOS`; only the holder of that token removes it.

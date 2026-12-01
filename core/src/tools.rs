@@ -8,15 +8,16 @@ use std::fs;
 use std::process::Command;
 
 const SAFE: &[&str] = &["ls", "cat", "head", "tail", "grep", "rg", "find", "wc", "du", "df", "pwd", "echo", "date", "tree", "file", "stat",
-                        "which", "git", "cargo", "npm", "pytest", "rustc", "node", "python3", "uname"];
+                        "which", "git", "cargo", "npm", "pytest", "rustc", "node", "python3", "python", "uname"];
 /// Programs of a Windows read-only list. The Unix names do not exist there, and `cmd` built-ins have no folder.
 const WINDOWS_SAFE: &[&str] = &["dir", "type", "findstr", "where", "more", "tree", "ver", "systeminfo", "tasklist", "whoami"];
 const SAFE_SUB: &[(&str, &[&str])] = &[
-    ("git", &["status", "log", "diff", "show", "branch", "ls-files", "remote", "blame"]),
+    ("git", &["status", "log", "diff", "show", "branch", "ls-files", "remote", "blame", "rev-parse", "describe"]),
     ("cargo", &["check", "build", "test", "clippy", "tree", "metadata", "--version"]),
     ("npm", &["test", "run", "ls", "--version"]),
     ("node", &["--version"]),
     ("python3", &["--version"]),
+    ("python", &["--version", "-V"]),
     ("rustc", &["--version"]),
 ];
 /// Programs that never appear in a safe command, matched as a whole word (`skill` is not `kill`).
@@ -261,23 +262,62 @@ fn next_run_id(ctx: &Ctx) -> u64 {
 /// folder in PENELOPE_APPROVE_DIR. The question is a file `ID.req` there, the answer a file `ID.ans` with `yes` or `no`.
 /// Without that folder nobody can answer: None. No answer within 120 seconds counts as no.
 pub fn ask_person(command: &str, cwd: &str, kind: &str, diff: &str) -> Option<bool> {
-    let dir = std::path::PathBuf::from(std::env::var("PENELOPE_APPROVE_DIR").ok().filter(|d| !d.is_empty())?);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let id = format!("{}-{}", std::process::id(), nanos);
-    let (req, ans) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)));
-    let tmp = dir.join(format!("{}.tmp", id));
-    fs::write(&tmp, serde_json::json!({"command": command, "cwd": cwd, "kind": kind, "diff": diff}).to_string()).ok()?;
-    fs::rename(&tmp, &req).ok()?;
-    for _ in 0..600 {
-        if let Ok(answer) = fs::read_to_string(&ans) {
-            let _ = fs::remove_file(&ans);
-            let _ = fs::remove_file(&req);
-            return Some(answer.trim() == "yes");
+    if let Some(dir) = std::env::var("PENELOPE_APPROVE_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let id = format!("{}-{}", std::process::id(), nanos);
+        let (req, ans) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)));
+        let tmp = dir.join(format!("{}.tmp", id));
+        fs::write(&tmp, serde_json::json!({"command": command, "cwd": cwd, "kind": kind, "diff": diff}).to_string()).ok()?;
+        fs::rename(&tmp, &req).ok()?;
+        for _ in 0..600 {
+            if let Ok(answer) = fs::read_to_string(&ans) {
+                let _ = fs::remove_file(&ans);
+                let _ = fs::remove_file(&req);
+                return Some(answer.trim() == "yes");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = fs::remove_file(&req);
+        return Some(false);
     }
-    let _ = fs::remove_file(&req);
-    Some(false)
+    // Outside the TUI (ACP editors with PENELOPE_ASK_DIR, or interactive plain CLI with PENELOPE_TERMINAL=1),
+    // route the confirmation through `ask::` so write/edit/run/git_commit still ask instead of refusing.
+    let target = crate::ask::where_to_ask(crate::ask::main_turn_here(), crate::ask::available(), crate::ask::terminal_here());
+    if target == crate::ask::Where::Nowhere {
+        return None;
+    }
+    let header = if kind == "file" { "File" } else { "Command" };
+    let mut prompt = if cwd.is_empty() {
+        format!("{}: {}", header, command)
+    } else {
+        format!("{}: {} (in {})", header, command, cwd)
+    };
+    if !diff.is_empty() {
+        let preview: String = diff.lines().take(24).collect::<Vec<_>>().join("\n");
+        prompt.push_str("\n\n");
+        prompt.push_str(&preview);
+    }
+    let q = crate::ask::Question {
+        header: header.to_string(),
+        question: prompt,
+        options: vec![
+            crate::ask::Opt { label: "No".to_string(), description: "Refuse this action.".to_string() },
+            crate::ask::Opt { label: "Yes".to_string(), description: "Allow this action once.".to_string() },
+        ],
+        multi_select: false,
+        allow_text: false,
+    };
+    let reply = match target {
+        crate::ask::Where::Dialog => crate::ask::ask_confirm(&[q], 120),
+        crate::ask::Where::Terminal => crate::ask::ask_terminal(&[q]),
+        crate::ask::Where::Nowhere => return None,
+    };
+    match reply {
+        crate::ask::Reply::Answers(a) => Some(a.first().and_then(|x| x.labels.first()).map(String::as_str) == Some("Yes")),
+        crate::ask::Reply::Text(t) => Some(matches!(t.trim().to_ascii_lowercase().as_str(), "y" | "yes")),
+        crate::ask::Reply::Closed | crate::ask::Reply::TimedOut(_) => Some(false),
+        crate::ask::Reply::Nobody => None,
+    }
 }
 
 /// Puts a question with fixed answers to the person at the interface. Returns the chosen answer, an empty text if the
@@ -1398,7 +1438,11 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
     }
     let hash = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--short", "HEAD"]).output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    format!("committed {} files as {}{}. Not pushed.\n{}", files.len(), hash, if hash.is_empty() { "" } else { "" }, shown)
+    if hash.is_empty() {
+        format!("committed {} files. Not pushed.\n{}", files.len(), shown)
+    } else {
+        format!("committed {} files as {}. Not pushed.\n{}", files.len(), hash, shown)
+    }
 }
 
 /// Hands a claim and its evidence to the judge role. The answer starts with PASS or FAIL and one sentence of reason.
@@ -1554,7 +1598,11 @@ mod tests {
         assert!(session_search(&ctx, "flaky", 5).contains("flaky test in the parser"));
         assert!(session_search(&ctx, "nothing-here", 5).starts_with("no stored line"));
         let clip = dir.join("clip.txt");
-        ctx.cfg["clipboard"] = serde_json::json!({"write": format!("cat > {}", clip.display()), "read": format!("cat {}", clip.display())});
+        ctx.cfg["clipboard"] = if cfg!(windows) {
+            serde_json::json!({"write": format!("findstr \"^\" > \"{}\"", clip.display()), "read": format!("type \"{}\"", clip.display())})
+        } else {
+            serde_json::json!({"write": format!("cat > {}", clip.display()), "read": format!("cat {}", clip.display())})
+        };
         assert!(clipboard(&ctx, "write", "hello clip").starts_with("10 characters copied"));
         assert!(clipboard(&ctx, "read", "").contains("hello clip"));
         let (address, seen) = crate::llm::fake::serve(vec![(200, r#"{"ok":true,"items":[1,2]}"#.to_string())]);
@@ -1694,9 +1742,15 @@ mod tests {
 
     #[test]
     fn a_test_command_that_fails_twice_then_passes_runs_after_every_edit() {
-        let (ctx, dir) = test_ctx("retry", "sh tests.sh", 3);
-        fs::write(dir.join("tests.sh"),
-                  "n=$(cat count 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" > count\nif [ \"$n\" -lt 3 ]; then\n  echo \"failure run $n\"\n  exit 1\nfi\necho \"test-output-ok\"\n").unwrap();
+        let (cmd, script_name, script_body) = if cfg!(windows) {
+            ("cmd /c tests.cmd", "tests.cmd",
+             "@echo off\r\nset n=0\r\nif exist count set /p n=<count\r\nset /a n=%n%+1\r\n>count echo %n%\r\nif %n% LSS 3 (\r\n  echo failure run %n%\r\n  exit /b 1\r\n)\r\necho test-output-ok\r\n")
+        } else {
+            ("sh tests.sh", "tests.sh",
+             "n=$(cat count 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" > count\nif [ \"$n\" -lt 3 ]; then\n  echo \"failure run $n\"\n  exit 1\nfi\necho \"test-output-ok\"\n")
+        };
+        let (ctx, dir) = test_ctx("retry", cmd, 3);
+        fs::write(dir.join(script_name), script_body).unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let write = |text: &str| dispatch_retry(&ctx, "lead", "write", &serde_json::json!({"path": "a.txt", "text": text, "cwd": &cwd}));
         let first = write("one\n");
@@ -1736,8 +1790,15 @@ mod tests {
 
     #[test]
     fn a_failing_run_shows_only_the_last_twenty_lines() {
-        let (ctx, dir) = test_ctx("tail", "sh many.sh", 3);
-        fs::write(dir.join("many.sh"), "i=1\nwhile [ $i -le 25 ]; do echo \"line $i\"; i=$((i+1)); done\nexit 1\n").unwrap();
+        let (cmd, script_name, script_body) = if cfg!(windows) {
+            ("cmd /c many.cmd", "many.cmd",
+             "@echo off\r\nfor /L %%i in (1,1,25) do echo line %%i\r\nexit /b 1\r\n")
+        } else {
+            ("sh many.sh", "many.sh",
+             "i=1\nwhile [ $i -le 25 ]; do echo \"line $i\"; i=$((i+1)); done\nexit 1\n")
+        };
+        let (ctx, dir) = test_ctx("tail", cmd, 3);
+        fs::write(dir.join(script_name), script_body).unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let said = dispatch_retry(&ctx, "lead", "write", &serde_json::json!({"path": "a.txt", "text": "one\n", "cwd": &cwd})).0;
         assert!(said.contains("line 6") && said.contains("line 25"), "{}", said);

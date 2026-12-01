@@ -324,7 +324,8 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
             ctx.cfg["prices"][key] = json!([input, output]);
         }
     }
-    if let Err(e) = std::fs::write(ctx.root.join("config.json"), serde_json::to_string_pretty(&ctx.cfg).unwrap()) {
+    let top_key = if slot.starts_with("roles.") { "roles" } else { slot.as_str() };
+    if let Err(e) = crate::config::save_keys(ctx, &[top_key, "prices"]) {
         return format!("NOT set. cannot write config.json: {}", e);
     }
     let chosen = value["model"].as_str().unwrap_or("?");

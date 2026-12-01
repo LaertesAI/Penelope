@@ -315,8 +315,10 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     st.spent_tokens += after_tokens.saturating_sub(before_tokens);
     let value = match schema {
         Some(schema) => {
-            let v: Value = serde_json::from_str(&text).map_err(|e| fail(format!("answer is not JSON: {}", e)))?;
-            validate(&schema, &v).map_err(|e| fail(e))?;
+            let v: Value = serde_json::from_str(&text)
+                .or_else(|e| crate::orch::extract_json(&text).ok_or(e))
+                .map_err(|e| fail(format!("answer is not JSON: {}", e)))?;
+            validate(&schema, &v).map_err(fail)?;
             v
         }
         None => Value::String(text),

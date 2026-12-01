@@ -83,12 +83,16 @@ pub fn parse(name: &str, text: &str) -> Result<Note, String> {
     let (mut level, mut hash) = (1u8, String::new());
     let mut body = text;
     if text.starts_with("---") {
-        let mut lines = text.lines();
-        lines.next();
-        let mut consumed = text.lines().next().map(|l| l.len() + 1).unwrap_or(0);
+        let mut consumed = 0usize;
+        let mut first = true;
         let mut closed = false;
-        for line in lines {
-            consumed += line.len() + 1;
+        for raw in text.split_inclusive('\n') {
+            consumed += raw.len();
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if first {
+                first = false;
+                continue;
+            }
             if line.trim() == "---" {
                 closed = true;
                 break;
@@ -471,5 +475,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(notes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["one", "two"]);
         assert_eq!(within(&notes, "one", 1), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn parse_handles_windows_crlf_headers() {
+        let note = parse("win", "---\r\nsource: test\r\ndate: 2026-12-01\r\nstatus: confirmed\r\n---\r\nBody with [[link]]\r\n").unwrap();
+        assert_eq!(note.source, "test");
+        assert_eq!(note.status, Status::Confirmed);
+        assert_eq!(note.body, "Body with [[link]]\r\n");
+        assert_eq!(note.links, vec!["link"]);
     }
 }
