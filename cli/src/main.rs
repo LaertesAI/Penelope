@@ -8,16 +8,23 @@ use penelope_core::*;
 
 use std::io::{BufRead, IsTerminal, Write};
 
-const HELP: &str = "Start & Chat (run 'penelope help <command>' or 'penelope <command> --help' for one topic)
-penelope                      chat with Penelope in the full screen interface
-penelope chat --plain         chat line by line, without the full screen interface
+const CLI_MODES: &[&str] = &["code", "agents"];
+
+fn cli_mode_allowed(name: &str) -> bool {
+    CLI_MODES.contains(&name)
+}
+
+const HELP: &str = "Start & Environments (run 'penelope help <command>' or 'penelope <command> --help' for one topic)
+penelope                      start the Code environment in the full screen interface
+penelope agents               start the Agents environment (or: list | archive NAME | unarchive NAME | import)
+penelope chat --plain         line-by-line Code REPL, without the full screen interface
 penelope chat --resume N      go on with session N of the list
 penelope ask \"TEXT\"           one question, one answer (piped stdin is added as a fenced block)
 penelope ask --json \"TEXT\"    the same turn as newline-delimited JSON events
 penelope ask -q|--quiet \"TEXT\"  print only the answer on stdout, silence status lines on stderr
-penelope ask --mode NAME \"TEXT\"  one question in a work mode: chat, work, agents or code
+penelope ask --mode NAME \"TEXT\"  one question in a CLI environment: code (default) or agents (chat & work live in Desktop)
 penelope ask --continue \"TEXT\"   go on with the last session; --resume ID goes on with another
-penelope chat --mode NAME     start the chat in a work mode (shift+tab and /mode switch it)
+penelope chat --mode NAME     start in a CLI environment: code or agents (shift+tab and /agents switch it)
 
 Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
@@ -727,7 +734,42 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
-        "agents" => print!("{}", agents::list(&ctx)),
+        "agents" if args.get(1).map(String::as_str) == Some("list") => print!("{}", agents::list(&ctx)),
+        "agents" if args.get(1).map(String::as_str) == Some("archive") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("");
+            if name.is_empty() { loom::warn("usage: penelope agents archive NAME"); std::process::exit(2); }
+            match agents::set_archived(&ctx, name, true) {
+                Ok(()) => println!("archived ${}", name),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("unarchive") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("");
+            if name.is_empty() { loom::warn("usage: penelope agents unarchive NAME"); std::process::exit(2); }
+            match agents::set_archived(&ctx, name, false) {
+                Ok(()) => println!("restored ${}", name),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("remove") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("");
+            if name.is_empty() { loom::warn("usage: penelope agents remove NAME"); std::process::exit(2); }
+            match agents::remove(&ctx, name) {
+                Ok(()) => println!("removed ${}", name),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "agents" => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !args.iter().any(|a| a == "--list") {
+                ctx.cfg["_start_mode"] = serde_json::json!("agents");
+                if let Err(e) = tui::run(ctx, None) {
+                    loom::warn(&e);
+                    std::process::exit(1);
+                }
+            } else {
+                print!("{}", agents::list(&ctx));
+            }
+        }
         "skills" if args.len() > 1 => match penelope_core::skillcare::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -1097,9 +1139,17 @@ fn main() {
                     std::process::exit(2);
                 }
             }
-            if args.iter().any(|a| a == "--mode") && !modes::valid(&work_mode) {
-                loom::warn(&format!("unknown mode '{}'; expected one of: {}", work_mode, modes::NAMES.join(", ")));
-                std::process::exit(2);
+            if args.iter().any(|a| a == "--mode") {
+                if matches!(work_mode.as_str(), "chat" | "work") {
+                    loom::warn(&format!("mode '{}' belongs to Penelope Desktop; the CLI supports: {} (or run 'penelope agents').", work_mode, CLI_MODES.join(", ")));
+                    std::process::exit(2);
+                }
+                if !cli_mode_allowed(&work_mode) {
+                    loom::warn(&format!("unknown mode '{}'; expected one of: {}", work_mode, CLI_MODES.join(", ")));
+                    std::process::exit(2);
+                }
+            } else {
+                work_mode = "code".to_string();
             }
             if text.trim().is_empty() {
                 loom::warn(&format!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
@@ -1320,9 +1370,13 @@ fn main() {
                 }
             }
             if let Some(i) = args.iter().position(|a| a == "--mode") {
-                let name = args.get(i + 1).cloned().unwrap_or_default();
-                if !modes::valid(&name) {
-                    loom::warn(&format!("usage: penelope chat --mode {}", modes::NAMES.join("|")));
+                let name = args.get(i + 1).cloned().unwrap_or_default().to_lowercase();
+                if matches!(name.as_str(), "chat" | "work") {
+                    loom::warn(&format!("mode '{}' belongs to Penelope Desktop; the CLI supports: {} (or run 'penelope agents').", name, CLI_MODES.join(", ")));
+                    std::process::exit(2);
+                }
+                if !cli_mode_allowed(&name) {
+                    loom::warn(&format!("usage: penelope chat --mode {}", CLI_MODES.join("|")));
                     std::process::exit(2);
                 }
                 ctx.cfg["_start_mode"] = serde_json::json!(name);
@@ -1739,7 +1793,7 @@ fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {
         ctx.cfg["weak"]["model"].as_str().unwrap_or("?"), ctx.cfg["weak"]["kind"].as_str().unwrap_or("?")));
     println!("Type a request. /help lists plain-chat commands, /quit ends.");
     let mut chat = resume.unwrap_or_else(backend::Chat::new);
-    chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| modes::valid(m)).map(String::from).unwrap_or_else(|| modes::default_mode(&ctx));
+    chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| cli_mode_allowed(m)).map(String::from).unwrap_or_else(|| "code".to_string());
     let stdin = std::io::stdin();
     loop {
         print!("you> ");
@@ -1809,8 +1863,13 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         "undo" => println!("{}", files::undo(ctx)),
         "diff" => println!("{}", files::git_diff(ctx)),
         "mode" if !rest.is_empty() && modes::valid(&rest.to_lowercase()) => {
-            chat.mode = rest.to_lowercase();
-            loom::say(&format!("mode: {}", chat.mode));
+            let m = rest.to_lowercase();
+            if !cli_mode_allowed(&m) {
+                loom::warn(&format!("mode '{}' belongs to Penelope Desktop; CLI modes: {}", m, CLI_MODES.join(", ")));
+            } else {
+                chat.mode = m;
+                loom::say(&format!("mode: {}", chat.mode));
+            }
         }
         "mode" if !rest.is_empty() => {
             match mode::apply(ctx, rest) {

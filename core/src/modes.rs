@@ -27,8 +27,8 @@ pub const NAMES: &[&str] = &["chat", "work", "agents", "code"];
 /// A hand-off may start at most this many nested sub-sessions. The sub-session at the limit has no hand_off.
 pub const MAX_DEPTH: u32 = 2;
 
-/// Characters of `context` that a hand-off carries.
-const CONTEXT_MAX: usize = 1500;
+/// Characters of `context` that a hand-off carries (kept intentionally compact to minimize token overhead).
+const CONTEXT_MAX: usize = 480;
 
 /// Characters of the compacted history a forked hand-off carries instead of the short context.
 const FORK_MAX: usize = 12_000;

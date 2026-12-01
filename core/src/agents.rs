@@ -205,12 +205,93 @@ fn registry(ctx: &Ctx) -> std::path::PathBuf {
 /// Stores the settings of an agent under its name. The goal is left out: it can hold private text.
 pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let was_archived = all.iter().find(|a| a["name"].as_str() == Some(spec.name.as_str())).and_then(|a| a["archived"].as_bool()).unwrap_or(false);
     all.retain(|a| a["name"].as_str() != Some(spec.name.as_str()));
     all.push(json!({"name": spec.name, "role": spec.role, "thinking": spec.thinking, "max_sub_agents": spec.max_sub_agents,
                     "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
-                    "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp}));
+                    "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
+                    "archived": was_archived}));
     all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
+}
+
+/// Archives or restores a stored agent in `.penelope/agents.json`.
+pub fn set_archived(ctx: &Ctx, name: &str, archived: bool) -> Result<(), String> {
+    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(name)) else {
+        return Err(format!("no stored agent '{}'", name));
+    };
+    entry["archived"] = json!(archived);
+    fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
+}
+
+/// Removes a stored agent from `.penelope/agents.json`.
+pub fn remove(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let before = all.len();
+    all.retain(|a| a["name"].as_str() != Some(name));
+    if all.len() == before {
+        return Err(format!("no stored agent '{}'", name));
+    }
+    fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
+}
+
+fn run_counts(ctx: &Ctx) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    let dir = ctx.root.join("agents").join("runs");
+    let Ok(rd) = fs::read_dir(&dir) else { return counts; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(name) = v["agent"].as_str() {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Structured list of all stored agents, split into active and archived, for Desktop and CLI views.
+pub fn rows_json(ctx: &Ctx) -> Value {
+    let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
+    let counts = run_counts(ctx);
+    let mut agents = Vec::new();
+    let mut active = Vec::new();
+    let mut archived = Vec::new();
+    for a in all {
+        let name = a["name"].as_str().unwrap_or("").to_string();
+        let is_archived = a["archived"].as_bool().unwrap_or(false);
+        let row = json!({
+            "name": name,
+            "role": a["role"].as_str().unwrap_or("orchestrator"),
+            "thinking": a["thinking"].as_str().unwrap_or("high"),
+            "max_sub_agents": a["max_sub_agents"].as_u64().unwrap_or(3),
+            "max_parallel": a["max_parallel"].as_u64().unwrap_or(2),
+            "max_steps": a["max_steps"].as_u64().unwrap_or(12),
+            "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
+            "model": a["model"].as_str().unwrap_or(""),
+            "verify": a["verify"].as_bool().unwrap_or(true),
+            "language": a["language"].as_str().unwrap_or("en"),
+            "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
+            "archived": is_archived,
+            "runs": counts.get(&name).copied().unwrap_or(0),
+        });
+        if is_archived {
+            archived.push(row.clone());
+        } else {
+            active.push(row.clone());
+        }
+        agents.push(row);
+    }
+    json!({
+        "agents": agents,
+        "active": active,
+        "archived": archived,
+        "file": registry(ctx).to_string_lossy(),
+    })
 }
 
 /// The stored settings of one agent, without a goal. None when no agent of that name was stored.
@@ -238,13 +319,26 @@ pub fn list(ctx: &Ctx) -> String {
     if all.is_empty() {
         return "no agent yet. $name(role=orchestrator,goal=\"...\") writes one; $name(...) later runs it.\n".to_string();
     }
+    let fmt = |a: &Value| {
+        let mcp = a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{})\n",
+                a["name"].as_str().unwrap_or("?"), a["role"].as_str().unwrap_or("?"), a["thinking"].as_str().unwrap_or("?"),
+                a["max_sub_agents"].as_u64().unwrap_or(0), a["max_parallel"].as_u64().unwrap_or(0), a["budget_eur"].as_f64().unwrap_or(0.0),
+                if a["verify"].as_bool().unwrap_or(true) { ", verify=true" } else { ", verify=false" },
+                if mcp.is_empty() { String::new() } else { format!(", mcp={}", mcp) })
+    };
+    let active: Vec<&Value> = all.iter().filter(|a| !a["archived"].as_bool().unwrap_or(false)).collect();
+    let archived: Vec<&Value> = all.iter().filter(|a| a["archived"].as_bool().unwrap_or(false)).collect();
     let mut out = String::new();
-    for a in all {
-        out.push_str(&format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{})\n",
-                              a["name"].as_str().unwrap_or("?"), a["role"].as_str().unwrap_or("?"), a["thinking"].as_str().unwrap_or("?"),
-                              a["max_sub_agents"].as_u64().unwrap_or(0), a["max_parallel"].as_u64().unwrap_or(0), a["budget_eur"].as_f64().unwrap_or(0.0),
-                              if a["verify"].as_bool().unwrap_or(true) { ", verify=true" } else { ", verify=false" },
-                              a["mcp"].as_array().map(|m| format!(", mcp={}", m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))).unwrap_or_default()));
+    for a in &active {
+        out.push_str(&fmt(a));
+    }
+    if !archived.is_empty() {
+        if !active.is_empty() { out.push('\n'); }
+        out.push_str("Archived:\n");
+        for a in &archived {
+            out.push_str(&fmt(a));
+        }
     }
     out.push_str("\nThe goal is not stored. Write it again when you run the agent.\n");
     out
@@ -616,6 +710,30 @@ mod tests {
         assert!(text.contains("$claude(role=orchestrator, thinking=max") && !text.contains("Privates Ziel"), "{}", text);
         let stored = fs::read_to_string(dir.join(".penelope/agents.json")).unwrap();
         assert!(!stored.contains("Privates Ziel") && stored.contains("max_sub_agents"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_can_be_archived_restored_listed_and_removed() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-arch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let a = parse("$builder(role=orchestrator,goal=\"build app\")").unwrap();
+        let b = parse("$reviewer(role=judge,goal=\"check app\")").unwrap();
+        save(&ctx, &a).unwrap();
+        save(&ctx, &b).unwrap();
+        set_archived(&ctx, "reviewer", true).unwrap();
+        let rows = rows_json(&ctx);
+        assert_eq!(rows["active"].as_array().unwrap().len(), 1);
+        assert_eq!(rows["archived"].as_array().unwrap().len(), 1);
+        assert_eq!(rows["active"][0]["name"], "builder");
+        assert_eq!(rows["archived"][0]["name"], "reviewer");
+        let text = list(&ctx);
+        assert!(text.contains("$builder(") && text.contains("Archived:\n$reviewer("), "{}", text);
+        set_archived(&ctx, "reviewer", false).unwrap();
+        assert_eq!(rows_json(&ctx)["archived"].as_array().unwrap().len(), 0);
+        remove(&ctx, "reviewer").unwrap();
+        assert_eq!(rows_json(&ctx)["agents"].as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
