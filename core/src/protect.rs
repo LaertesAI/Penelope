@@ -94,7 +94,7 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
     let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
                                   ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json",
-                                  "privacy-policy.json", "privacy-policy.org.json"].iter().map(|s| s.to_string()).collect();
+                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
     for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
@@ -144,6 +144,10 @@ pub fn self_call_refusal(command: &str) -> Option<String> {
             sub = Some(n.clone());
             break;
         }
+        // `penelope privacy policy ...` reads files and prints what the policy hides from the model: for the person only
+        if sub.as_deref() == Some("privacy") && rest.clone().any(|n| n == "policy") {
+            return Some("NOT run. `penelope privacy policy` shows and tests the rules that keep text from the model. The person runs it, a model does not.".to_string());
+        }
         if let Some(sub) = sub.filter(|s| matches!(s.as_str(), "agents" | "agent" | "teams" | "team")) {
             let action = rest.find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
             if !LOOKING.contains(&action.as_str()) {
@@ -191,6 +195,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn a_model_cannot_run_the_policy_commands_of_the_program() {
+        for c in ["penelope privacy policy show", "/usr/bin/penelope --root x privacy policy test hello", "cd p && penelope privacy policy check f.json"] {
+            assert!(self_call_refusal(c).is_some(), "{}", c);
+        }
+        assert!(self_call_refusal("penelope privacy scan notes.txt").is_none(), "the other privacy commands stay");
     }
 
     #[test]

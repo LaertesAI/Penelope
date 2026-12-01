@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const USER_FILE: &str = "privacy-policy.json";
 pub const ORG_FILE: &str = "privacy-policy.org.json";
 /// The file names that no tool of Penelope reads: the rules name what must stay secret, the vault holds the originals.
+/// A policy file is at most this large; a bigger one is a mistake or an attack on the loader.
+pub const FILE_MAX: u64 = 5 * 1024 * 1024;
 const SECRET_FILES: [&str; 2] = [USER_FILE, ORG_FILE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +78,7 @@ impl Layer {
 enum Matcher {
     /// term, regex and marker rules compile to one regex
     Text(Regex),
-    Cidr(Vec<(u32, u32)>),
+    Cidr(Vec<Net>),
     Paths { globs: Vec<Regex>, anywhere: bool, except: Option<Regex> },
     PrivateKey,
     EnvContent,
@@ -91,6 +93,29 @@ pub struct Rule {
     /// How many values or globs the rule lists (1 for a regex).
     size: usize,
     m: Matcher,
+}
+
+/// An IPv4 or IPv6 range: network and mask.
+#[derive(Clone, Copy, Debug)]
+enum Net {
+    V4(u32, u32),
+    V6(u128, u128),
+}
+
+#[derive(Clone, Copy)]
+enum Ip {
+    V4(u32),
+    V6(u128),
+}
+
+impl Net {
+    fn holds(&self, ip: Ip) -> bool {
+        match (self, ip) {
+            (Net::V4(n, m), Ip::V4(i)) => i & m == *n,
+            (Net::V6(n, m), Ip::V6(i)) => i & m == *n,
+            _ => false,
+        }
+    }
 }
 
 /// What one rule changed: its id, action and the number of matches.
@@ -119,6 +144,14 @@ fn glob_re(g: &str) -> Result<Regex, String> {
     RegexBuilder::new(&out).case_insensitive(true).size_limit(1 << 20).build().map_err(|e| format!("glob {g:?}: {e}"))
 }
 
+/// The reason a pattern does not compile, without the pattern: the message can end up in a refusal that a model reads.
+fn regex_error(e: &regex::Error) -> String {
+    match e {
+        regex::Error::Syntax(m) => format!("the pattern does not compile ({})", m.lines().last().unwrap_or("syntax error").trim_start_matches("error: ")),
+        _ => "the pattern is too large to compile".to_string(),
+    }
+}
+
 fn word_alt(values: &[String], ci: bool) -> Result<Regex, String> {
     let parts: Vec<String> = values.iter().filter(|v| !v.is_empty()).map(|v| {
         let b = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -128,18 +161,26 @@ fn word_alt(values: &[String], ci: bool) -> Result<Regex, String> {
     if parts.is_empty() {
         return Err("a rule needs at least one value".into());
     }
-    RegexBuilder::new(&parts.join("|")).case_insensitive(ci).size_limit(2 << 20).build().map_err(|e| e.to_string())
+    RegexBuilder::new(&parts.join("|")).case_insensitive(ci).size_limit(256 << 20).dfa_size_limit(256 << 20).build().map_err(|e| regex_error(&e))
 }
 
-fn cidr(s: &str) -> Result<(u32, u32), String> {
-    let (ip, bits) = s.split_once('/').unwrap_or((s, "32"));
-    let ip: std::net::Ipv4Addr = ip.trim().parse().map_err(|_| format!("bad IPv4 range {s:?}"))?;
+fn cidr(s: &str) -> Result<Net, String> {
+    let (ip, bits) = s.split_once('/').unwrap_or((s, if s.contains(':') { "128" } else { "32" }));
     let bits: u32 = bits.trim().parse().map_err(|_| format!("bad prefix in {s:?}"))?;
+    if ip.contains(':') {
+        let ip: std::net::Ipv6Addr = ip.trim().parse().map_err(|_| format!("bad IPv6 range {s:?}"))?;
+        if bits > 128 {
+            return Err(format!("bad prefix in {s:?}"));
+        }
+        let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+        return Ok(Net::V6(u128::from(ip) & mask, mask));
+    }
+    let ip: std::net::Ipv4Addr = ip.trim().parse().map_err(|_| format!("bad IPv4 range {s:?}"))?;
     if bits > 32 {
         return Err(format!("bad prefix in {s:?}"));
     }
     let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
-    Ok((u32::from(ip) & mask, mask))
+    Ok(Net::V4(u32::from(ip) & mask, mask))
 }
 
 fn strings(v: &Value, key: &str) -> Result<Vec<String>, String> {
@@ -167,7 +208,7 @@ impl Rule {
             "marker" => { let vals = strings(v, "values").map_err(&err)?; (Matcher::Text(word_alt(&vals, false).map_err(&err)?), action, "marker", vals.len()) }
             "regex" => {
                 let p = v.get("pattern").and_then(|p| p.as_str()).ok_or_else(|| err("missing `pattern`".into()))?;
-                (Matcher::Text(RegexBuilder::new(p).size_limit(2 << 20).build().map_err(|e| err(e.to_string()))?), action, "regex", 1)
+                (Matcher::Text(RegexBuilder::new(p).size_limit(32 << 20).build().map_err(|e| err(regex_error(&e)))?), action, "regex", 1)
             }
             "cidr" => {
                 let vals = strings(v, "values").map_err(&err)?;
@@ -196,18 +237,24 @@ fn block_marker_re() -> &'static Regex {
 
 fn env_line_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r#"(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z][A-Za-z0-9_]{2,})[ \t]*=[ \t]*["']?([^\s"'#]{1,200})"#).unwrap())
+    R.get_or_init(|| Regex::new(r#"(?m)^[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]{2,})[ \t]*=[ \t]*["']?([^\s"'#]{1,200})"#).unwrap())
 }
 
-/// `.env`-style content: three or more `KEY=value` lines, one of them a secret-looking key with a real value.
+/// `.env`-style content: three or more `UPPER_CASE_KEY=literal` lines, one of them a secret-looking key with a real
+/// value. A value that is code (`os.environ[...]`, a call, a path with `$`) is no literal, so Python and TOML pass.
 fn env_content(text: &str) -> bool {
     static SECRET_KEY: OnceLock<Regex> = OnceLock::new();
+    static LITERAL: OnceLock<Regex> = OnceLock::new();
     let key = SECRET_KEY.get_or_init(|| Regex::new(r"(?i)password|passwd|secret|token|api_?key|private_?key|access_?key|database_url|dsn|credential").unwrap());
+    let literal = LITERAL.get_or_init(|| Regex::new(r"^[A-Za-z0-9+/=_.:@%~!^*,-]+$").unwrap());
     let (mut lines, mut real) = (0, false);
     for c in env_line_re().captures_iter(text) {
+        if !literal.is_match(&c[2]) {
+            continue;
+        }
         lines += 1;
         let (k, v) = (&c[1], c[2].to_ascii_lowercase());
-        let dummy = v.len() < 6 || ["changeme", "your", "xxx", "example", "placeholder", "<", "${", "$(", "todo"].iter().any(|d| v.starts_with(d) || v.contains(d)) || v.chars().all(|ch| ch == '*');
+        let dummy = v.len() < 6 || ["changeme", "your", "xxx", "example", "placeholder", "todo"].iter().any(|d| v.starts_with(d) || v.contains(d)) || v.chars().all(|ch| ch == '*');
         if key.is_match(k) && !dummy {
             real = true;
         }
@@ -218,9 +265,7 @@ fn env_content(text: &str) -> bool {
 fn normalize_path(p: &str) -> String {
     let p = p.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'));
     let p = p.strip_prefix("file://").unwrap_or(p).replace('\\', "/");
-    let p = p.trim_start_matches("./");
-    let p = if p.starts_with("a/") || p.starts_with("b/") { &p[2..] } else { p };
-    p.to_string()
+    p.trim_start_matches("./").to_string()
 }
 
 fn path_like(w: &str) -> bool {
@@ -231,7 +276,7 @@ fn path_like(w: &str) -> bool {
 pub fn output_paths(text: &str) -> Vec<String> {
     static GREP: OnceLock<Regex> = OnceLock::new();
     static DIFF: OnceLock<Regex> = OnceLock::new();
-    let grep = GREP.get_or_init(|| Regex::new(r"(?m)^([^\s:]{1,300}):\d+[:-]").unwrap());
+    let grep = GREP.get_or_init(|| Regex::new(r"(?m)^((?:[A-Za-z]:)?[^\s:]{1,300}):\d+[:-]").unwrap());
     let diff = DIFF.get_or_init(|| Regex::new(r"(?m)^(?:diff --git a/(\S+)|\+\+\+ b/(\S+)|--- a/(\S+))").unwrap());
     let mut v: Vec<String> = Vec::new();
     for c in grep.captures_iter(text) {
@@ -268,9 +313,39 @@ fn path_match(globs: &[Regex], except: &Option<Regex>, p: &str) -> bool {
     !p.is_empty() && globs.iter().any(|g| g.is_match(p)) && !except.as_ref().is_some_and(|e| e.is_match(p))
 }
 
-fn ip_spans(text: &str) -> impl Iterator<Item = (usize, usize, u32)> + '_ {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap()).find_iter(text).filter_map(|m| m.as_str().parse::<std::net::Ipv4Addr>().ok().map(|ip| (m.start(), m.end(), u32::from(ip))))
+/// The IP addresses of a text: IPv4 also inside words (`ip10.0.0.5`, `host=10.0.0.5`) but not inside a longer number
+/// or dotted version (`1.10.0.0.5`), and IPv6 in any of its written forms.
+fn ip_spans(text: &str) -> Vec<(usize, usize, Ip)> {
+    static V4: OnceLock<Regex> = OnceLock::new();
+    static V6: OnceLock<Regex> = OnceLock::new();
+    let v4 = V4.get_or_init(|| Regex::new(r"\d{1,3}(?:\.\d{1,3}){3}").unwrap());
+    let v6 = V6.get_or_init(|| Regex::new(r"[0-9A-Fa-f:.]{3,}").unwrap());
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    for m in v4.find_iter(text) {
+        let (s, e) = (m.start(), m.end());
+        let before_digit = s > 0 && b[s - 1].is_ascii_digit();
+        let before_dotted = s > 1 && b[s - 1] == b'.' && b[s - 2].is_ascii_digit();
+        let after_digit = e < b.len() && b[e].is_ascii_digit();
+        let after_dotted = e + 1 < b.len() && b[e] == b'.' && b[e + 1].is_ascii_digit();
+        if before_digit || before_dotted || after_digit || after_dotted {
+            continue;
+        }
+        if let Ok(ip) = m.as_str().parse::<std::net::Ipv4Addr>() {
+            out.push((s, e, Ip::V4(u32::from(ip))));
+        }
+    }
+    for m in v6.find_iter(text) {
+        let t = m.as_str();
+        if t.matches(':').count() < 2 {
+            continue;
+        }
+        let trimmed = t.trim_end_matches('.');
+        if let Ok(ip) = trimmed.parse::<std::net::Ipv6Addr>() {
+            out.push((m.start(), m.start() + trimmed.len(), Ip::V6(u128::from(ip))));
+        }
+    }
+    out
 }
 
 /// A rule that fired.
@@ -289,9 +364,18 @@ pub struct Policy {
     pub files: Vec<(Layer, PathBuf)>,
 }
 
+/// What a file says about the built-in rules: nothing, all off, or some off by id.
+#[derive(Clone, Debug, PartialEq)]
+enum DefaultsSpec {
+    Keep,
+    AllOff,
+    Off(Vec<String>),
+}
+
+#[derive(Debug)]
 struct Raw {
     rules: Vec<Rule>,
-    defaults: Option<bool>,
+    defaults: DefaultsSpec,
 }
 
 fn parse_raw(v: &Value, layer: Layer) -> Result<Raw, String> {
@@ -308,7 +392,20 @@ fn parse_raw(v: &Value, layer: Layer) -> Result<Raw, String> {
             return Err(format!("rule id {:?} is used twice", r.id));
         }
     }
-    Ok(Raw { rules, defaults: v.get("defaults").and_then(|d| d.as_bool()) })
+    let defaults = match v.get("defaults") {
+        None | Some(Value::Bool(true)) => DefaultsSpec::Keep,
+        Some(Value::Bool(false)) => DefaultsSpec::AllOff,
+        Some(Value::Array(a)) => {
+            let ids: Vec<String> = a.iter().map(|x| x.as_str().map(String::from).ok_or("`defaults` holds a non-string")).collect::<Result<_, _>>()?;
+            let known: Vec<String> = defaults().into_iter().map(|r| r.id).collect();
+            if let Some(bad) = ids.iter().find(|i| !known.contains(i)) {
+                return Err(format!("`defaults` names {:?}, which is no built-in rule ({})", bad, known.join(", ")));
+            }
+            DefaultsSpec::Off(ids)
+        }
+        Some(_) => return Err("`defaults` is true, false or a list of built-in rule ids to switch off".to_string()),
+    };
+    Ok(Raw { rules, defaults })
 }
 
 fn defaults() -> Vec<Rule> {
@@ -345,15 +442,25 @@ impl Policy {
     fn assemble(parts: Vec<(Layer, Option<Raw>)>) -> Policy {
         let mut problems = Vec::new();
         let org_present = parts.iter().any(|(l, r)| *l == Layer::Org && r.is_some());
-        let mut defaults_on = true;
+        let mut off: Vec<String> = Vec::new();
+        let all: Vec<String> = defaults().into_iter().map(|r| r.id).collect();
         for (layer, raw) in &parts {
             let Some(raw) = raw else { continue };
-            if raw.defaults == Some(false) {
-                match layer {
-                    Layer::Org => defaults_on = false,
-                    Layer::User if !org_present => defaults_on = false,
-                    _ => problems.push(format!("{} file: \"defaults\": false is ignored, the built-in rules stay on (a later file only adds rules)", layer.name())),
+            if raw.defaults == DefaultsSpec::Keep {
+                continue;
+            }
+            match layer {
+                Layer::Org => {}
+                Layer::User if !org_present => {}
+                _ => {
+                    problems.push(format!("{} file: \"defaults\" is ignored, the built-in rules stay on (a later file only adds rules)", layer.name()));
+                    continue;
                 }
+            }
+            match &raw.defaults {
+                DefaultsSpec::AllOff => off = all.clone(),
+                DefaultsSpec::Off(ids) => off.extend(ids.iter().cloned()),
+                DefaultsSpec::Keep => {}
             }
         }
         let mut rules: Vec<Rule> = Vec::new();
@@ -366,9 +473,7 @@ impl Policy {
                 }
             }
         }
-        if defaults_on {
-            rules.extend(defaults());
-        }
+        rules.extend(defaults().into_iter().filter(|r| !off.contains(&r.id)));
         Policy { rules, problems, files: Vec::new() }
     }
 
@@ -389,7 +494,7 @@ impl Policy {
             }
             let hit = match &r.m {
                 Matcher::Text(re) => re.is_match(text),
-                Matcher::Cidr(nets) => ip_spans(text).any(|(_, _, ip)| nets.iter().any(|(n, m)| ip & m == *n)),
+                Matcher::Cidr(nets) => ip_spans(text).into_iter().any(|(_, _, ip)| nets.iter().any(|n| n.holds(ip))),
                 Matcher::PrivateKey => private_key_re().is_match(text),
                 Matcher::EnvContent => env_content(text),
                 Matcher::Paths { globs, anywhere: true, except } => text.split_whitespace().map(normalize_path).any(|w| path_like(&w) && path_match(globs, except, &w)),
@@ -424,14 +529,15 @@ impl Policy {
             }
             match &r.m {
                 Matcher::Text(re) => spans.extend(re.find_iter(text).map(|m| (m.start(), m.end(), i))),
-                Matcher::Cidr(nets) => spans.extend(ip_spans(text).filter(|(_, _, ip)| nets.iter().any(|(n, m)| ip & m == *n)).map(|(s, e, _)| (s, e, i))),
+                Matcher::Cidr(nets) => spans.extend(ip_spans(text).into_iter().filter(|(_, _, ip)| nets.iter().any(|n| n.holds(*ip))).map(|(s, e, _)| (s, e, i))),
                 _ => {}
             }
         }
         if spans.is_empty() {
             return text.to_string();
         }
-        spans.sort();
+        // by start, the longest first: "Acme Holding GmbH" is not cut by "Acme"
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
         for (s, e, i) in spans {
@@ -469,7 +575,13 @@ impl Policy {
 
 /// The folder of the user and organization files. `~/.penelope`, unless a test names another one.
 fn home(ctx: &Ctx) -> PathBuf {
-    ctx.cfg["_policy_home"].as_str().filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(crate::platform::penelope_home)
+    // Only a test names another folder. A config file never does: a project could use it to hide the user policy.
+    #[cfg(test)]
+    if let Some(h) = ctx.cfg["_policy_home"].as_str().filter(|h| !h.is_empty()) {
+        return PathBuf::from(h);
+    }
+    let _ = ctx;
+    crate::platform::penelope_home()
 }
 
 /// The three files of a context: organization, user, project. The project file is left out when it is the user file
@@ -486,12 +598,19 @@ pub fn paths(ctx: &Ctx) -> Vec<(Layer, PathBuf)> {
 }
 
 fn read_layer(layer: Layer, path: &Path) -> Result<Option<Raw>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: cannot read: {}", path.display(), e)),
     };
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: not valid JSON: {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > FILE_MAX {
+        return Err(format!("{}: {} bytes, the limit is {}", path.display(), meta.len(), FILE_MAX));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: cannot read: {}", path.display(), e))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: not valid JSON ({} at line {})", path.display(), match e.classify() { serde_json::error::Category::Eof => "ends early", serde_json::error::Category::Syntax => "syntax error", _ => "wrong value" }, e.line()))?;
     parse_raw(&v, layer).map(Some).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
@@ -555,6 +674,48 @@ pub fn check(ctx: &Ctx, text: &str) -> Result<(), String> {
     }
 }
 
+/// Like `check`, for a text with a known origin: the refusal names it (`AGENTS.md`, the memory lines).
+pub fn check_labeled(ctx: &Ctx, text: &str, source: &str) -> Result<(), String> {
+    let policy = load(ctx).map_err(|e| broken(&e))?;
+    match policy.block_text(text) {
+        Some(hit) => Err(format!("NOT sent. Privacy policy rule {} blocks {}. Nothing of it went to a model; change that text or the rule. (penelope privacy policy show)", hit.rule, source)),
+        None => Ok(()),
+    }
+}
+
+/// The project instructions as `context::project_instructions_at` writes them: sections that start with
+/// `From <file>:`. The refusal names the file whose text a rule blocks.
+pub fn check_instructions(ctx: &Ctx, text: &str) -> Result<(), String> {
+    let mut source = "the project instructions".to_string();
+    let mut section = String::new();
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("From ").filter(|r| r.trim_end().ends_with(':')) {
+            parts.push((std::mem::replace(&mut source, rest.trim_end().trim_end_matches(':').to_string()), std::mem::take(&mut section)));
+            continue;
+        }
+        section.push_str(line);
+        section.push('\n');
+    }
+    parts.push((source, section));
+    for (source, body) in parts {
+        check_labeled(ctx, &body, &source)?;
+    }
+    Ok(())
+}
+
+/// A text of a known origin on its way to a model: refused with the origin named, else rewritten.
+pub fn outbound_labeled(ctx: &Ctx, text: &str, source: &str) -> Result<String, String> {
+    check_labeled(ctx, text, source)?;
+    rewrite(ctx, text).map(|(t, _)| t)
+}
+
+/// True when no policy file exists: only then a server may attach straight to the claude command, whose results
+/// Penelope cannot read. With a policy the model reaches those tools through Penelope (`mcp_call`, `screen`).
+pub fn direct_servers_ok(ctx: &Ctx) -> bool {
+    load(ctx).map(|p| p.files.is_empty()).unwrap_or(false)
+}
+
 /// The `redact` and `replace` rules over a text, and the number of matches.
 pub fn rewrite(ctx: &Ctx, text: &str) -> Result<(String, usize), String> {
     let policy = load(ctx).map_err(|e| broken(&e))?;
@@ -581,6 +742,14 @@ pub fn refuse_turn(ctx: &Ctx, prompt: &str) -> Option<String> {
     check(ctx, prompt).err()
 }
 
+/// True for a path that names a policy file or the folder of the placeholder tables. Names are compared in lower case,
+/// as macOS and Windows treat `Privacy-Policy.json` as the same file.
+fn secret_path(p: &str) -> bool {
+    let n = normalize_path(p).to_lowercase();
+    let base = n.rsplit('/').next().unwrap_or("");
+    SECRET_FILES.contains(&base) || n.split('/').any(|part| part == "policy-vault")
+}
+
 /// The paths of a tool call against the path rules, before the tool runs. The policy files and the placeholder table
 /// are never readable by a tool, whatever the rules say.
 pub fn check_call(ctx: &Ctx, name: &str, args: &Value) -> Result<(), String> {
@@ -589,10 +758,7 @@ pub fn check_call(ctx: &Ctx, name: &str, args: &Value) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
-    if paths.iter().any(|p| {
-        let base = normalize_path(p).rsplit('/').next().unwrap_or("").to_string();
-        SECRET_FILES.contains(&base.as_str()) || base.starts_with("penelope-policy-vault-")
-    }) {
+    if paths.iter().any(|p| secret_path(p)) {
         return Err(format!("NOT called. {} would read a privacy policy file or the placeholder table. No tool opens them.", name));
     }
     let policy = load(ctx).map_err(|e| broken(&e))?;
@@ -610,7 +776,11 @@ pub fn check_result(ctx: &Ctx, name: &str, text: &str) -> Result<String, String>
     if let Some(hit) = policy.block_text(text) {
         return Err(refuse(&hit.rule));
     }
-    if let Some(hit) = policy.block_paths(&output_paths(text)) {
+    let named = output_paths(text);
+    if named.iter().any(|p| secret_path(p)) || text.lines().any(|l| secret_path(l.split_whitespace().next().unwrap_or(""))) {
+        return Err(format!("NOT returned. The result of {} names a privacy policy file or the placeholder table. No tool shows them. (penelope privacy policy show)", name));
+    }
+    if let Some(hit) = policy.block_paths(&named) {
         return Err(refuse(&hit.rule));
     }
     Ok(rewrite_with(&policy, text).0)
@@ -637,14 +807,72 @@ pub fn vault_env() -> String {
     vault_path()
 }
 
+/// The folder of the table files: `policy-vault` in the state folder, which no tool reads or writes (`protect.rs`).
+fn vault_dir() -> PathBuf {
+    // A test run keeps its tables out of the home of the person who runs the tests.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("penelope-policy-vault-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    vault_dir_in(&crate::autoroute::state_dir())
+}
+
+pub fn vault_dir_in(state: &Path) -> PathBuf {
+    state.join("policy-vault")
+}
+
 /// The file that carries the table to the process that shows the answer. The MCP server of the claude command is a
-/// child process: it redacts, the parent restores. The path holds a random part that the model never sees.
+/// child process: it redacts, the parent restores. The name holds the process id and a random part that the model
+/// never sees. A file of a process that is gone is removed when the next process picks its name.
 pub fn vault_path() -> String {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
-        std::env::var("PENELOPE_POLICY_VAULT").ok().filter(|p| !p.is_empty())
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("penelope-policy-vault-{}.json", crate::claudecli::nonce())).to_string_lossy().to_string())
+        if let Some(p) = std::env::var("PENELOPE_POLICY_VAULT").ok().filter(|p| !p.is_empty()) {
+            return p;
+        }
+        remove_stale_vaults();
+        vault_dir().join(format!("{}-{}.json", std::process::id(), crate::claudecli::nonce())).to_string_lossy().to_string()
     }).clone()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        Path::new(&format!("/proc/{}", pid)).exists()
+    } else {
+        true
+    }
+}
+
+/// Removes the table files of processes that are gone, and any file older than two days.
+fn remove_stale_vaults() {
+    remove_stale_in(&vault_dir());
+}
+
+fn remove_stale_in(dir: &Path) {
+    let Ok(dir) = std::fs::read_dir(dir) else { return };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let pid = name.split('-').next().and_then(|p| p.parse::<u32>().ok());
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 2 * 86_400).unwrap_or(false);
+        if old || pid.is_some_and(|p| p != std::process::id() && !pid_alive(p)) || pid.is_none() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Removes this process's table file. `ExitGuard` calls it when the program ends.
+pub fn remove_vault() {
+    if std::env::var_os("PENELOPE_POLICY_VAULT").is_none() && SHARED.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = std::fs::remove_file(vault_path());
+    }
+}
+
+/// Held by `main`: the table file goes with the program.
+pub struct ExitGuard;
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        remove_vault();
+    }
 }
 
 /// The placeholder of a value: the same value gives the same text for the whole run, so a cached prompt stays valid.
@@ -655,25 +883,51 @@ pub fn placeholder_of(value: &str) -> String {
 }
 
 fn read_vault_file() -> Vec<(String, String)> {
-    std::fs::read_to_string(vault_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    read_vault_from(Path::new(&vault_path()))
+}
+
+fn read_vault_from(path: &Path) -> Vec<(String, String)> {
+    // a link in place of the file is not followed
+    if std::fs::symlink_metadata(path).map(|m| !m.is_file()).unwrap_or(true) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())).unwrap_or_default()
 }
 
+/// Writes the table to a new file (`create_new`, mode 0600, so a planted link or file is never opened) and moves it
+/// over the old one.
 fn write_vault_file(entries: &[(String, String)]) {
-    let path = vault_path();
+    write_vault_to(Path::new(&vault_path()), entries);
+}
+
+fn write_vault_to(path: &Path, entries: &[(String, String)]) {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let map: serde_json::Map<String, Value> = entries.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
     #[cfg(unix)]
     {
-        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path) {
-            let _ = f.write_all(Value::Object(map).to_string().as_bytes());
+        open.mode(0o600);
+    }
+    if let Ok(mut f) = open.open(&tmp) {
+        use std::io::Write;
+        if f.write_all(Value::Object(map).to_string().as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            return;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(&path, Value::Object(map).to_string());
-    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 /// Stores a value under its placeholder (in memory and in the table file) and returns the placeholder.
@@ -724,21 +978,40 @@ pub fn restore(text: &str) -> String {
 // The net under every HTTP request
 // ---------------------------------------------------------------------------------------------------------------
 
-static PROCESS: Mutex<Option<Result<Arc<Policy>, String>>> = Mutex::new(None);
+/// The context of the last loaded config of this process: the fallback of `net` on a thread that no turn entered.
+static PROCESS: Mutex<Option<Ctx>> = Mutex::new(None);
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Ctx>> = const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 thread_local! {
     static TEST_NET: std::cell::RefCell<Option<Arc<Policy>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Remembers the policy of a loaded config for the code that holds no config: the request layer of the HTTP models.
-/// `config::load` calls it. A test run keeps its own thread-local policy instead (`set_test_net`).
+/// Remembers the last loaded config for threads that no turn entered. `config::load` calls it. A test run leaves it
+/// alone, so tests do not see each other's policy.
 pub fn configure(ctx: &Ctx) {
     if cfg!(test) {
         return;
     }
     if let Ok(mut p) = PROCESS.lock() {
-        *p = Some(load(ctx));
+        *p = Some(ctx.clone());
+    }
+}
+
+/// Puts the project of a turn in charge of the requests this thread sends, until the guard is dropped: several
+/// projects in one process each get their own policy, and the files are read again when they change.
+pub struct Entered(Option<Ctx>);
+
+pub fn enter(ctx: &Ctx) -> Entered {
+    Entered(CURRENT.with(|c| c.replace(Some(ctx.clone()))))
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        CURRENT.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -749,21 +1022,27 @@ pub fn set_test_net(policy: Option<Policy>) {
 
 fn net_policy() -> Option<Result<Arc<Policy>, String>> {
     #[cfg(test)]
-    {
-        TEST_NET.with(|t| t.borrow().clone()).map(Ok::<_, String>)
+    if let Some(p) = TEST_NET.with(|t| t.borrow().clone()) {
+        return Some(Ok(p));
     }
-    #[cfg(not(test))]
-    {
-        PROCESS.lock().ok().and_then(|p| p.clone())
-    }
+    let ctx = CURRENT.with(|c| c.borrow().clone()).or_else(|| PROCESS.lock().ok().and_then(|p| p.clone()))?;
+    Some(load(&ctx))
 }
 
-/// Keys whose strings are structure, not text: they never carry the policy's subject.
-const STRUCTURE_KEYS: [&str; 12] = ["type", "role", "id", "name", "tool_call_id", "tool_use_id", "model", "media_type", "data", "url", "signature", "finish_reason"];
+/// Keys whose strings are structure, not text.
+const STRUCTURE_KEYS: [&str; 7] = ["type", "role", "id", "tool_call_id", "tool_use_id", "model", "finish_reason"];
+
+fn is_binary(o: &serde_json::Map<String, Value>) -> bool {
+    o.contains_key("media_type") || o.contains_key("mime_type") || o.contains_key("mimeType")
+        || matches!(o.get("type").and_then(|t| t.as_str()), Some("base64" | "image" | "input_image" | "image_url" | "audio" | "input_audio"))
+}
 
 fn walk(v: &mut Value, policy: &Policy, hit: &mut Option<Hit>) {
     match v {
         Value::String(s) => {
+            if s.starts_with("data:") && s.len() > 256 {
+                return;          // an inline picture or sound: no text to read (the policy cannot read pictures)
+            }
             if hit.is_none() {
                 *hit = policy.block_text(s);
             }
@@ -773,9 +1052,28 @@ fn walk(v: &mut Value, policy: &Policy, hit: &mut Option<Hit>) {
         }
         Value::Array(a) => a.iter_mut().for_each(|x| walk(x, policy, hit)),
         Value::Object(o) => {
+            let binary = is_binary(o);
             for (k, x) in o.iter_mut() {
-                if !STRUCTURE_KEYS.contains(&k.as_str()) {
+                if STRUCTURE_KEYS.contains(&k.as_str()) || (binary && matches!(k.as_str(), "data" | "bytes")) {
+                    continue;
+                }
+                walk(x, policy, hit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `description` strings of a tool list: they go to the model too.
+fn walk_descriptions(v: &mut Value, policy: &Policy, hit: &mut Option<Hit>) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| walk_descriptions(x, policy, hit)),
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if k == "description" {
                     walk(x, policy, hit);
+                } else {
+                    walk_descriptions(x, policy, hit);
                 }
             }
         }
@@ -783,17 +1081,20 @@ fn walk(v: &mut Value, policy: &Policy, hit: &mut Option<Hit>) {
     }
 }
 
-/// The last check before a request leaves for an HTTP model: the messages, the system prompt and the input of the
-/// body go through the policy, whatever put them there (an older transcript, a skill, a path of Penelope that does
-/// not use the guard). Err when a rule blocks or the policy cannot be read.
+/// The last check before a request leaves for an HTTP model: the messages, the system prompt, the input and the tool
+/// descriptions of the body go through the policy, whatever put them there (an older transcript, a skill, a path of
+/// Penelope that does not use the guard). Err when a rule blocks or the policy cannot be read. Pictures are not read.
 pub fn net(body: &mut Value) -> Result<(), String> {
     let Some(policy) = net_policy() else { return Ok(()) };
     let policy = policy.map_err(|e| broken(&e))?;
     let mut hit = None;
-    for key in ["messages", "system", "input", "prompt", "contents", "instructions"] {
+    for key in ["messages", "system", "input", "prompt", "contents", "instructions", "system_instruction", "systemInstruction"] {
         if let Some(part) = body.get_mut(key) {
             walk(part, &policy, &mut hit);
         }
+    }
+    if let Some(tools) = body.get_mut("tools") {
+        walk_descriptions(tools, &policy, &mut hit);
     }
     match hit {
         Some(h) => Err(refusal(&h.rule)),
@@ -849,8 +1150,10 @@ fn check_file(file: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: not valid JSON: {}", file, e))?;
     let raw = parse_raw(&v, Layer::User).map_err(|e| format!("{}: {}", file, e))?;
     let mut out = format!("{}: ok, {} rule{}", file, raw.rules.len(), if raw.rules.len() == 1 { "" } else { "s" });
-    if raw.defaults == Some(false) {
-        out.push_str(", built-in rules off (a project file cannot switch them off)");
+    match &raw.defaults {
+        DefaultsSpec::AllOff => out.push_str(", built-in rules off (a project file cannot switch them off)"),
+        DefaultsSpec::Off(ids) => out.push_str(&format!(", built-in rules off: {} (a project file cannot switch them off)", ids.join(", "))),
+        DefaultsSpec::Keep => {}
     }
     out.push('\n');
     for r in &raw.rules {
@@ -1063,7 +1366,7 @@ mod tests {
         assert!(check_call(&ctx, "run", &json!({"command": "cat .env | head"})).unwrap_err().contains("default.env-file"));
         assert!(check_call(&ctx, "read", &json!({"path": "src/main.rs"})).is_ok());
         assert!(check_call(&ctx, "read", &json!({"path": "/home/u/.penelope/privacy-policy.json"})).unwrap_err().contains("policy file"));
-        assert!(check_call(&ctx, "grep", &json!({"path": "/tmp/penelope-policy-vault-ab12.json"})).unwrap_err().contains("placeholder table"));
+        assert!(check_call(&ctx, "grep", &json!({"path": "/home/u/.penelope/state/policy-vault/1-ab12.json"})).unwrap_err().contains("placeholder table"));
         assert!(check_result(&ctx, "grep", "internal/plan.md:4: budget").unwrap_err().contains("paths"));
         assert!(check_result(&ctx, "git_diff", "diff --git a/web/.env b/web/.env\n+X=1").unwrap_err().contains("default.env-file"));
         let out = check_result(&ctx, "read", "Offer for Acme Holding").unwrap();
@@ -1123,5 +1426,176 @@ mod tests {
                     json!({"rules": [{"id": "a", "type": "term", "values": ["x"], "action": "mask"}]}), json!([1, 2])] {
             assert!(parse_raw(&bad, Layer::User).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn overlapping_matches_are_cut_by_the_longest_one_first() {
+        let p = pol(json!({"defaults": false, "rules": [
+            {"id": "short", "type": "term", "values": ["Acme"], "action": "redact"},
+            {"id": "long", "type": "term", "values": ["Acme Holding GmbH"], "action": "replace"}]}));
+        let mut c = Vec::new();
+        let out = p.rewrite("Offer for Acme Holding GmbH and Acme", &mut |_| "<P>".to_string(), &mut c);
+        assert_eq!(out, "Offer for [masked:policy:long] and <P>");
+    }
+
+    #[test]
+    fn the_policy_files_and_the_table_folder_are_never_in_a_result_and_names_are_compared_in_lower_case() {
+        let d = dir("secretfiles");
+        let ctx = ctx_in(&d);
+        user(&d, json!({"rules": []}));
+        for line in ["/home/u/.penelope/privacy-policy.json:3:  \"values\": [\"x\"]", "C:\\Users\\u\\.penelope\\Privacy-Policy.JSON:3: x", "privacy-policy.org.json\nother"] {
+            assert!(check_result(&ctx, "grep", line).unwrap_err().contains("policy file"), "{}", line);
+        }
+        assert!(check_call(&ctx, "read", &json!({"path": "C:\\x\\Privacy-Policy.json"})).is_err());
+        assert!(check_call(&ctx, "read", &json!({"path": "~/.penelope/state/policy-vault/9-a.json"})).is_err());
+        assert!(check_result(&ctx, "grep", "src/main.rs:3: fn main()").is_ok());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_table_file_is_written_new_with_mode_0600_and_a_link_in_its_place_is_never_followed() {
+        let d = dir("vaultfile");
+        let path = d.join("v").join("1-abc.json");
+        write_vault_to(&path, &[("[[POLICY_RULE_0000000001]]".into(), "Acme".into())]);
+        assert_eq!(read_vault_from(&path), vec![("[[POLICY_RULE_0000000001]]".to_string(), "Acme".to_string())]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            let victim = d.join("victim.txt");
+            fs::write(&victim, "keep").unwrap();
+            let linked = d.join("v").join("2-link.json");
+            std::os::unix::fs::symlink(&victim, &linked).unwrap();
+            assert!(read_vault_from(&linked).is_empty(), "a link is not read");
+            write_vault_to(&linked, &[("k".into(), "v".into())]);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep", "a link is not written through");
+        }
+        assert!(fs::read_dir(path.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")), "no temporary file stays");
+        // the files of a process that is gone are removed, the files of this one stay
+        let stale = d.join("v").join("4000000-old.json");
+        let mine = d.join("v").join(format!("{}-mine.json", std::process::id()));
+        fs::write(&stale, "{}").unwrap();
+        fs::write(&mine, "{}").unwrap();
+        remove_stale_in(&d.join("v"));
+        assert!(!stale.exists() && mine.exists());
+        // the folder is in the state folder, which the protect module covers
+        let ctx = ctx_in(&d);
+        assert!(crate::protect::is_protected_path(&ctx, &vault_dir_in(&crate::autoroute::state_dir()).join("1-x.json")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_request_layer_follows_the_project_and_reads_a_fixed_file_without_a_restart() {
+        let (a, b) = (dir("net-a"), dir("net-b"));
+        let (ca, cb) = (ctx_in(&a), ctx_in(&b));
+        user(&a, json!({"rules": [{"id": "only-a", "type": "term", "values": ["Blue Falcon"]}]}));
+        user(&b, json!({"rules": []}));
+        let body = || json!({"messages": [{"role": "user", "content": "plan Blue Falcon"}]});
+        {
+            let _in_a = enter(&ca);
+            assert!(net(&mut body()).unwrap_err().contains("only-a"));
+        }
+        {
+            let _in_b = enter(&cb);
+            assert!(net(&mut body()).is_ok(), "project b has no such rule");
+        }
+        let _in_a = enter(&ca);
+        fs::write(a.join("home").join(USER_FILE), "{broken").unwrap();
+        assert!(net(&mut body()).unwrap_err().contains("cannot be read"));
+        user(&a, json!({"rules": []}));
+        assert!(net(&mut body()).is_ok(), "the fixed file works at once");
+        drop(_in_a);
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn the_request_layer_reads_tool_descriptions_gemini_system_text_urls_and_names_but_not_pictures() {
+        set_test_net(Some(pol(json!({"defaults": false, "rules": [{"id": "codenames", "type": "term", "values": ["Odysseus"]}]}))));
+        let blocked = |mut b: Value| net(&mut b).is_err();
+        assert!(blocked(json!({"tools": [{"type": "function", "function": {"name": "t", "description": "use for Odysseus", "parameters": {"type": "object"}}}], "messages": []})));
+        assert!(blocked(json!({"system_instruction": {"parts": [{"text": "About Odysseus"}]}, "contents": []})));
+        assert!(blocked(json!({"contents": [{"role": "user", "parts": [{"text": "x"}, {"fileData": {"name": "Odysseus", "url": "u"}}]}]})));
+        assert!(blocked(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "see", "url": "https://x.example/Odysseus"}]}]})));
+        let picture = json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Odysseus"}},
+                                                                       {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}Odysseus", "A".repeat(300))}}]}]});
+        assert!(!blocked(picture), "a picture is not text: this is a known gap");
+        set_test_net(None);
+    }
+
+    #[test]
+    fn the_env_rule_leaves_python_and_toml_alone_and_defaults_can_be_switched_off_one_by_one() {
+        let d = Policy::defaults_only();
+        let python = "import os\nAPI_KEY = os.environ[\"API_KEY\"]\nSECRET_TOKEN = get_secret(\"x\")\nDEBUG_LEVEL = compute(1)\n";
+        let toml = "[auth]\npassword = \"hunter2hunter\"\ntoken = \"abcdefghij\"\nsecret = \"zzzzzzzzzz\"\n";
+        assert!(d.block_text(python).is_none() && d.block_text(toml).is_none());
+        assert_eq!(d.block_text("DB_HOST=db.internal\nDB_PASSWORD=hunter2hunter\nPORT=8080\n").unwrap().rule, "default.env-content");
+        assert!(d.block_text("db_host=db.internal\ndb_password=hunter2hunter\nport=8080\n").is_none(), "lower-case keys are no .env file");
+        let off = pol(json!({"defaults": ["default.env-content"], "rules": []}));
+        assert!(off.block_text("DB_HOST=db.internal\nDB_PASSWORD=hunter2hunter\nPORT=8080\n").is_none());
+        assert!(off.block_text("-----BEGIN RSA PRIVATE KEY-----\n").is_some(), "the others stay on");
+        assert!(parse_raw(&json!({"defaults": ["default.nope"]}), Layer::User).unwrap_err().contains("no built-in rule"));
+        let project = Policy::assemble(vec![(Layer::User, Some(parse_raw(&json!({"rules": []}), Layer::User).unwrap())),
+                                            (Layer::Project, Some(parse_raw(&json!({"defaults": ["default.private-key"]}), Layer::Project).unwrap()))]);
+        assert!(project.block_text("-----BEGIN RSA PRIVATE KEY-----\n").is_some() && !project.problems.is_empty(), "a project file cannot switch one off");
+    }
+
+    #[test]
+    fn a_block_names_the_file_of_the_instructions_and_a_bad_pattern_is_never_printed() {
+        let d = dir("named");
+        let ctx = ctx_in(&d);
+        user(&d, json!({"rules": [{"id": "codenames", "type": "term", "values": ["Odysseus"]}]}));
+        let text = "Project instructions.\n\nFrom ~/.penelope/AGENTS.md:\nbe brief\n\nFrom AGENTS.md:\nthe Odysseus plan\n";
+        let said = check_instructions(&ctx, text).unwrap_err();
+        assert!(said.contains("codenames") && said.contains("AGENTS.md") && !said.contains(".penelope/AGENTS.md") && !said.contains("Odysseus"), "{}", said);
+        assert!(check_labeled(&ctx, "the Odysseus note", "the memory lines").unwrap_err().contains("the memory lines"));
+        user(&d, json!({"rules": [{"id": "r", "type": "regex", "pattern": "(sekretmuster"}]}));
+        let said = check(&ctx, "hello").unwrap_err();
+        assert!(said.contains("cannot be read") && !said.contains("sekretmuster"), "{}", said);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_long_term_list_compiles_and_a_huge_or_odd_file_is_refused() {
+        let d = dir("size");
+        let ctx = ctx_in(&d);
+        let terms: Vec<String> = (0..6000).map(|i| format!("Customer Number {} GmbH", i)).collect();
+        user(&d, json!({"defaults": false, "rules": [{"id": "customers", "type": "term", "values": terms}]}));
+        assert!(check(&ctx, "invoice for customer number 5999 gmbh").unwrap_err().contains("customers"));
+        assert!(check(&ctx, "invoice for customer number 6000 gmbh").is_ok());
+        fs::write(d.join("home").join(USER_FILE), vec![b' '; (FILE_MAX + 1) as usize]).unwrap();
+        assert!(check(&ctx, "x").unwrap_err().contains("the limit is"));
+        fs::remove_file(d.join("home").join(USER_FILE)).unwrap();
+        fs::create_dir(d.join("home").join(USER_FILE)).unwrap();
+        assert!(check(&ctx, "x").unwrap_err().contains("not a regular file"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn path_rules_keep_a_and_b_prefixes_read_windows_grep_lines_and_diff_headers_lose_theirs() {
+        let p = pol(json!({"defaults": false, "rules": [{"id": "ab", "type": "path", "globs": ["a/internal/**"]}, {"id": "win", "type": "path", "globs": ["internal/**"]}]}));
+        assert!(p.block_paths(&["a/internal/x.md"]).is_some(), "a real folder `a` is not a diff prefix");
+        assert!(output_paths("diff --git a/internal/x b/internal/x\n+++ b/internal/x").contains(&"internal/x".to_string()));
+        assert!(output_paths("C:\\proj\\internal\\plan.md:12: text").contains(&"C:\\proj\\internal\\plan.md".to_string()));
+        let d = dir("winpaths");
+        let ctx = ctx_in(&d);
+        user(&d, json!({"defaults": false, "rules": [{"id": "win", "type": "path", "globs": ["internal/**"]}]}));
+        assert!(check_result(&ctx, "grep", "C:\\proj\\internal\\plan.md:12: budget").unwrap_err().contains("win"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cidr_rules_cover_ipv6_and_addresses_inside_words_but_not_versions() {
+        let p = pol(json!({"defaults": false, "rules": [{"id": "net", "type": "cidr", "values": ["10.0.0.0/8", "fd00::/8", "2001:db8::/32"]}]}));
+        for hit in ["host ip10.0.0.5 up", "addr=10.1.2.3;", "fd00::1 is the router", "[2001:db8:abcd::7]:443", "(10.9.9.9)"] {
+            assert!(p.block_text(hit).is_some(), "{hit}");
+        }
+        for ok in ["version 1.10.0.0.5 of it", "port 110.0.0.5x", "2002:db8::1", "fe80::1", "build 3.10.0.1234"] {
+            assert!(p.block_text(ok).is_none(), "{ok}");
+        }
+        assert!(cidr("fd00::/129").is_err() && cidr("::1").is_ok());
+        let redact = pol(json!({"defaults": false, "rules": [{"id": "n6", "type": "cidr", "values": ["fd00::/8"], "action": "replace"}]}));
+        let mut c = Vec::new();
+        assert_eq!(redact.rewrite("via fd00::2 now", &mut |_| unreachable!(), &mut c), "via [masked:policy:n6] now");
     }
 }

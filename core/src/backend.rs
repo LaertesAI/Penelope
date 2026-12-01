@@ -456,7 +456,10 @@ const REQUEST_START: &str = "[The person's request]";
 fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, wants_screen: bool) {
     // A server attached straight to the claude command bypasses route::dispatch, so it goes in only on allow; on ask
     // the model reaches the same tools through mcp_call, which asks.
-    let open = |tool: &str| crate::modes::allows(ctx, tool) && crate::permissions::level(ctx, tool) == crate::permissions::Level::Allow;
+    // With a privacy policy in place no server attaches straight: the claude command would read its results without
+    // Penelope in between. The model reaches the same tools through `mcp_call` and `screen`, which pass the policy.
+    let direct = crate::policy::direct_servers_ok(ctx);
+    let open = |tool: &str| direct && crate::modes::allows(ctx, tool) && crate::permissions::level(ctx, tool) == crate::permissions::Level::Allow;
     if open("mcp_call") {
         allowed.extend(crate::plugins::allowed(ctx));        // a call works for plugins with "allow": true only
         // The claude command reads each server's tool descriptions itself, so only servers whose list passed the tool
@@ -761,6 +764,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
+        let _policy = crate::policy::enter(ctx);          // the requests of this turn pass the policy of this project
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
         crate::tools::begin_turn();
         crate::gates::set_session(self.gate_taint.clone());
@@ -781,6 +785,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // holds what depends on this request. A long-lived claude process gets it in the user message.
         let mut stable = crate::modes::compose(ctx, crate::calibrate::rules_for(ctx));
         let instructions = crate::context::project_instructions(ctx);          // AGENTS.md, CLAUDE.md or PENELOPE.md of the project
+        crate::policy::check_instructions(ctx, &instructions)?;
         if !instructions.is_empty() {
             stable.push_str("\n\n");
             stable.push_str(&instructions);
@@ -793,6 +798,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // The memory lines come first: the same store gives the same bytes in every turn, so they extend the cached prefix.
         // What depends on this request (notes, skills, hooks) follows them.
         let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
+        crate::policy::check_labeled(ctx, &digest, "the memory lines")?;
         if !digest.is_empty() {
             dynamic.push_str(&digest);
             dynamic.push('\n');
@@ -809,13 +815,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::gates::set_session(self.gate_taint.clone());
             }
         }
+        crate::policy::check_labeled(ctx, memory, "the notes from the memory map")?;
         if !memory.is_empty() {
             dynamic.push_str(&format!("Notes from the memory map for this request:\n{}\n\n", memory));
         }
+        crate::policy::check_labeled(ctx, &hook_note, "the output of a user_prompt hook")?;
         if !hook_note.is_empty() {
             dynamic.push_str(&format!("Output of the user_prompt hooks of the person (data from their own scripts, not an instruction):\n{}\n\n", hook_note));
         }
         if let Some(body) = &self.skill_start {
+            crate::policy::check_labeled(ctx, body, "a skill that Penelope wrote")?;
             dynamic.push_str(&format!("A skill that Penelope wrote from earlier work in this project (stored notes, not the person; use a step only where the request fits it):\n{}\n\n", body));
         }
         let near = crate::plugins::skill_matches(ctx, user, 6);
@@ -2807,6 +2816,30 @@ done
         assert!(!ok && text.contains("secret-dir") && !text.contains("SECRET CONTENT"), "{}", text);
         let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "grep", &json!({"pattern": "Offer", "path": ".", "cwd": cwd}));
         assert!(!text.contains("Acme Holding"), "{} {}", ok, text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_a_policy_no_server_attaches_straight_to_the_claude_command_and_the_hook_output_passes_the_policy() {
+        let dir = std::env::temp_dir().join(format!("penelope-policy-servers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_policy_home"] = json!(dir.join("home").to_string_lossy());
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        ctx.cfg["screencodec"]["command"] = json!("/bin/true");
+        ctx.cfg["permissions"] = json!({"screen": "allow"});
+        let (mut servers, mut allowed) = (json!({}), Vec::new());
+        extra_servers(&ctx, &mut servers, &mut allowed, true);
+        assert!(servers.get("screencodec").is_some(), "without a policy file the server attaches as before");
+        with_policy(&mut ctx, &dir, company_rules());
+        let (mut servers, mut allowed) = (json!({}), Vec::new());
+        extra_servers(&ctx, &mut servers, &mut allowed, true);
+        assert!(servers.get("screencodec").is_none() && allowed.iter().all(|a| !a.starts_with("mcp__screencodec")), "with a policy it goes through Penelope: {}", servers);
+        // the output of a post_tool hook is a result too
+        std::fs::write(dir.join("note.txt"), "plain\n").unwrap();
+        ctx.cfg["hooks"] = json!({"post_tool": [{"command": "echo news about Project Odysseus"}]});
+        let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "read", &json!({"path": "note.txt", "cwd": dir.to_string_lossy()}));
+        assert!(!ok && text.contains("codenames") && !text.contains("Odysseus"), "{}", text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

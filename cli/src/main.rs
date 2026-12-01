@@ -302,6 +302,7 @@ fn parse_cluster_run(args: &[String]) -> ClusterRun {
 }
 
 fn main() {
+    let _vault = penelope_core::policy::ExitGuard;          // the placeholder table of the privacy policy goes with the program
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;

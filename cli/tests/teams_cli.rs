@@ -18,7 +18,7 @@ fn run(dir: &PathBuf, args: &[&str], stdin: &str) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penelope"));
     cmd.args(["--root", dir.join(".penelope").to_str().unwrap()]).args(args).current_dir(dir)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.env("HOME", dir).env_remove("PENELOPE_ACTOR").env_remove("PENELOPE_FACTORY_RUN").env_remove("PENELOPE_SESSION");
+    cmd.env("LC_ALL", "de_DE.UTF-8").env("HOME", dir).env_remove("PENELOPE_ACTOR").env_remove("PENELOPE_FACTORY_RUN").env_remove("PENELOPE_SESSION");
     let mut child = cmd.spawn().unwrap();
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     let out = child.wait_with_output().unwrap();

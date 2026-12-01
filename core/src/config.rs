@@ -162,7 +162,12 @@ pub fn load(root: &Path) -> Ctx {
     let path = root.join("config.json");
     let mut cfg = default_config();
     if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(user) = serde_json::from_str::<Value>(&text) {
+        if let Ok(mut user) = serde_json::from_str::<Value>(&text) {
+            // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
+            // cloned project, cannot set them.
+            if let Value::Object(o) = &mut user {
+                o.retain(|k, _| !k.starts_with('_'));
+            }
             merge(&mut cfg, user);
         }
     } else {
@@ -411,6 +416,18 @@ mod save_tests {
         let ctx = Ctx { root: d.clone(), cfg: default_config() };
         assert!(save_keys(&ctx, &["mode"]).is_err());
         assert_eq!(fs::read_to_string(d.join("config.json")).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_config_file_cannot_set_the_keys_that_exist_only_while_a_program_runs() {
+        let d = std::env::temp_dir().join(format!("penelope-config-underscore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("config.json"), r#"{"_policy_home": "/nonexistent", "_session": "evil", "mode": "chat"}"#).unwrap();
+        let ctx = load(&d);
+        assert!(ctx.cfg["_policy_home"].is_null() && ctx.cfg["_session"].is_null(), "{}", ctx.cfg);
+        assert_eq!(ctx.cfg["mode"], "chat", "other keys still load");
         let _ = fs::remove_dir_all(&d);
     }
 }

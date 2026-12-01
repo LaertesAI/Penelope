@@ -742,6 +742,11 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
     let text = if hooked.is_empty() { text } else { format!("{}\n{}", text.trim_end(), hooked) };
+    // The test output of a change and the output of a hook of the person are results too.
+    let (text, ok) = match crate::policy::check_result(ctx, name, &text) {
+        Ok(t) => (t, ok),
+        Err(refusal) => (refusal, false),
+    };
     let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
     (marked, ok)
 }
