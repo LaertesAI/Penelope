@@ -381,6 +381,13 @@ penelope mitos bridge [--shared NAME] [--pool N] -- COMMAND   # Mitos in front o
 penelope doctor
 ```
 
+## Hosted factories
+
+`penelope factory new NAME --cloud --every 3h --goal "..."` creates a factory on a Laertes server through your account
+instead of a local timer. `penelope cloud login|status|plans|factories` and `penelope cloud factory stop|start|rm NAME`
+manage them; the key is read from stdin and saved with mode 0600. On the server, `penelope cloud agent` turns the wishes
+of the backend into local factories. Payment and the real hoster are not built yet. See [`docs/CLOUD.md`](docs/CLOUD.md).
+
 ## Settings
 
 `.penelope/config.json` with its defaults. `penelope init` and `penelope setup --here` start a new project from `~/.penelope/config.json` when it exists, so the main model and privacy level chosen once carry over:
