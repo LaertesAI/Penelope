@@ -1516,9 +1516,117 @@ fn plugin_dirs(ctx: &Ctx) -> Vec<PathBuf> {
         return list.iter().filter_map(|v| v.as_str()).map(PathBuf::from).collect();
     }
     let home = crate::platform::home();
-    vec![home.join(".claude/plugins"), home.join(".claude/skills"), home.join(".config/opencode/skills"),
+    let mut dirs = vec![home.join(".claude/plugins"), home.join(".claude/skills"), home.join(".config/opencode/skills"),
          home.join(".config/opencode/plugin"), home.join(".codex/skills"), home.join(".cursor/skills"), home.join(".agents/skills"),
-         home.join(".penelope/plugins")]
+         home.join(".penelope/plugins")];
+    dirs.extend(claude_desktop_roots());
+    dirs
+}
+
+/// The settings folder of the Claude desktop app on this system.
+fn claude_desktop_home() -> PathBuf {
+    let home = crate::platform::home();
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Claude")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming")).join("Claude")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("Claude")
+    }
+}
+
+/// The plugin folders of the Claude desktop app: `local-agent-mode-sessions/ACCOUNT/ORG/rpm`, one `plugin_*` folder
+/// per plugin in the format of Claude Code.
+fn claude_desktop_roots() -> Vec<PathBuf> {
+    let base = claude_desktop_home().join("local-agent-mode-sessions");
+    let mut out = Vec::new();
+    for account in fs::read_dir(&base).into_iter().flatten().flatten() {
+        for org in fs::read_dir(account.path()).into_iter().flatten().flatten() {
+            let rpm = org.path().join("rpm");
+            if rpm.is_dir() { out.push(rpm); }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The harness a plugin root belongs to, for the import dialog: claude-code, claude-desktop, opencode, codex, cursor,
+/// skills (the shared folder of `npx skills`) or penelope.
+pub fn harness_of(root: &Path) -> &'static str {
+    let p = root.to_string_lossy().replace('\\', "/");
+    if p.contains("local-agent-mode-sessions") { "claude-desktop" }
+    else if p.contains("/.claude/") || p.ends_with("/.claude") { "claude-code" }
+    else if p.contains("/opencode/") { "opencode" }
+    else if p.contains("/.codex/") { "codex" }
+    else if p.contains("/.cursor/") { "cursor" }
+    else if p.contains("/.agents/") { "skills" }
+    else if p.contains("/.penelope/") { "penelope" }
+    else { "other" }
+}
+
+/// The name a person reads for a harness.
+pub fn harness_label(h: &str) -> &'static str {
+    match h {
+        "claude-code" => "Claude Code",
+        "claude-desktop" => "Claude Desktop",
+        "opencode" => "OpenCode",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "skills" => "Skills (npx skills)",
+        "penelope" => "Penelope",
+        _ => "Andere Ordner",
+    }
+}
+
+/// What each harness on this PC has installed, for the import dialog: plugin names per harness, and for Claude Code the
+/// MCP servers of `~/.claude.json`. Nothing is registered.
+pub fn sources_json(ctx: &Ctx) -> Value {
+    let mut by: Vec<(String, Vec<String>)> = Vec::new();
+    for s in discover(ctx) {
+        let h = harness_of(Path::new(&s.key)).to_string();
+        if h == "penelope" { continue; }
+        match by.iter_mut().find(|(k, _)| *k == h) {
+            Some((_, names)) => { if !names.contains(&s.name) { names.push(s.name); } }
+            None => by.push((h, vec![s.name])),
+        }
+    }
+    let servers = claude_server_names(ctx);
+    if !servers.is_empty() && !by.iter().any(|(k, _)| k == "claude-code") {
+        by.push(("claude-code".to_string(), Vec::new()));
+    }
+    Value::Array(by.into_iter().map(|(h, names)| json!({
+        "harness": h, "label": harness_label(&h), "plugins": names,
+        "servers": if h == "claude-code" { json!(servers) } else { json!([]) },
+    })).collect())
+}
+
+fn claude_server_names(ctx: &Ctx) -> Vec<String> {
+    let Some(root) = fs::read_to_string(claude_json(ctx)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new() };
+    let mut names: Vec<String> = root["mcpServers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    if let Some(projects) = root["projects"].as_object() {
+        for p in projects.values() {
+            for k in p["mcpServers"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                if !names.contains(&k) { names.push(k); }
+            }
+        }
+    }
+    names
+}
+
+/// `penelope plugin import --from claude-code,claude-desktop`: registers the plugins of the named harnesses again (an
+/// already registered plugin keeps its allow state), and for claude-code the MCP servers with their tools denied.
+pub fn import_from(ctx: &Ctx, wanted: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if wanted.iter().any(|w| w == "claude-code") {
+        out.extend(import_claude_servers(ctx, true));
+    }
+    for source in discover(ctx) {
+        let h = harness_of(Path::new(&source.key));
+        if !wanted.iter().any(|w| w == h) { continue; }
+        let report = register_source(ctx, &source.dir);
+        out.push(format!("{} ({}): {}", source.name, harness_label(h), report));
+    }
+    out
 }
 
 pub(crate) fn looks_like_plugin(dir: &Path) -> bool {
@@ -2281,6 +2389,43 @@ pub fn servers(ctx: &Ctx) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn plugin_roots_name_their_harness() {
+        let h = |p: &str| harness_of(Path::new(p));
+        assert_eq!(h("/home/a/.claude/plugins"), "claude-code");
+        assert_eq!(h("/home/a/.claude/skills"), "claude-code");
+        assert_eq!(h("/home/a/.config/Claude/local-agent-mode-sessions/x/y/rpm"), "claude-desktop");
+        assert_eq!(h("/home/a/.config/opencode/skills"), "opencode");
+        assert_eq!(h("/home/a/.agents/skills"), "skills");
+        assert_eq!(h("/home/a/.codex/skills"), "codex");
+        assert_eq!(harness_label("skills"), "Skills (npx skills)");
+    }
+
+    #[test]
+    fn the_import_dialog_lists_each_harness_and_imports_only_the_chosen_one() {
+        let dir = std::env::temp_dir().join(format!("penelope-import-from-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let agents = dir.join("home/.agents/skills/tidy");
+        let desk = dir.join("home/.config/Claude/local-agent-mode-sessions/acc/org/rpm/plugin_1/.claude-plugin");
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&desk).unwrap();
+        fs::write(agents.join("SKILL.md"), "---\nname: tidy\ndescription: tidy up\n---\nbody\n").unwrap();
+        fs::write(desk.join("plugin.json"), r#"{"name": "video-maker", "description": "makes videos"}"#).unwrap();
+        let mut ctx = crate::config::load(&dir.join("proj/.penelope"));
+        let rpm = dir.join("home/.config/Claude/local-agent-mode-sessions/acc/org/rpm");
+        ctx.cfg["plugin_dirs"] = json!([dir.join("home/.agents/skills").to_string_lossy(), rpm.to_string_lossy()]);
+        ctx.cfg["claude_json"] = json!(dir.join("none.json").to_string_lossy());
+        let list = sources_json(&ctx);
+        let names: Vec<(String, Vec<String>)> = list.as_array().unwrap().iter()
+            .map(|r| (r["harness"].as_str().unwrap().to_string(), r["plugins"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect())).collect();
+        assert_eq!(names, [("skills".to_string(), vec!["tidy".to_string()]), ("claude-desktop".to_string(), vec!["video-maker".to_string()])]);
+        let lines = import_from(&ctx, &["claude-desktop".to_string()]);
+        assert_eq!(lines.len(), 1, "{:?}", lines);
+        assert!(lines[0].starts_with("video-maker (Claude Desktop)"), "{:?}", lines);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

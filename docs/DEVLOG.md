@@ -2028,6 +2028,88 @@ with a systemd user timer, a factory created from a chat request, the approval o
 - **Not done.** The desktop app does not print the line itself; it appears in its inbox. A factory with a worktree
   profile merges untracked build files such as a new `Cargo.lock` and can end blocked; the run now says so.
 
+## 2026-11-30: Penelope's tools after an update of the running app
+
+- **Cause.** An update replaced `~/.local/bin/penelope-desktop` while the app ran. Linux then reports the program as
+  `/home/.../penelope-desktop (deleted)`, and `current_exe()` returned that name. Every claude process started after the
+  update got it as the command of the MCP server `penelope`; the claude command marked the server `failed`, and the
+  model answered without `ask_user`, `run`, `scout` or `app_new`. A claude process from before the update kept working,
+  so the tools disappeared "after a few turns", when a change of model or settings started a new process.
+- **Fix.** `platform::self_exe()` gives children a program that starts: `/proc/PID/exe` (the running build) when the
+  file was replaced, else the file now at the old path. All children use it: the MCP server, scouts, agent steps,
+  cluster parts, workflow runs, calibration turns. A factory schedule uses `platform::installed_exe()`, the path
+  without the suffix.
+- **Guard.** The `init` line of every claude turn reports the state of each MCP server. When `penelope` is `failed` or
+  missing, the process ends before the model answers, a new one starts once, and a second failure ends the turn with
+  an error. The new event `tools` (`state`, `failed`) carries the state to the interfaces: the TUI notes a restart or a
+  failure, `penelope ask --json` prints a `tools` line, ACP logs it.
+- **Checked.** The claude command starts a stdio server again by itself when it dies during a session (a server that
+  exits after its first call answered the next turn), so only a server that cannot start needs the guard.
+- **A server that dies.** The MCP server writes its process id into `PENELOPE_MCP_PIDFILE` (set when the chat starts
+  the long-lived claude process). Before a turn reuses that process, a server whose process is gone ends it; the event
+  `tools` says `restarting` and a new process with a new server resumes the session. `Chat::reconnect` does the same
+  on request: the "Neu verbinden" of the desktop. Test: the server is killed between two turns, the second turn runs on
+  a new process and reports `connected`.
+- **Every path keeps its tools.** The auto route runs its weak phase as a normal claude turn with the full MCP config.
+  `weak.rs` stays without tools on purpose: it condenses command output, pages and summaries, text from outside that
+  must not reach a tool.
+
+## 2026-11-30: Session states (branch `feat/session-state`)
+
+- `sessions::set_state` stores `running`, `done`, `stopped` or `failed` with the owning process id. `Chat::turn_with`
+  writes `running` before a turn and the end state after it, on every path (a first turn gets its id during the turn,
+  so only its end is stored).
+- `sessions::state_of` reads a `running` state whose process no longer lives as `stopped`; an entry from before the
+  states reads as `done`. `list_json` carries `state`, `penelope sessions` prints it after the time.
+- An open question is no stored state: the interface that asks knows it (the desktop shows "Frage offen").
+
+## 2026-11-30: Access levels (branch `feat/access-levels`)
+
+- **Three levels.** `access.rs` names the two policies a person sets most often: `full` (`run_policy` all,
+  `edit_policy` all), `dangerous` (safe, all) and `every` (ask, ask). `penelope access [LEVEL] [--json]`, `/access` in
+  the TUI and the composer of the desktop set them; the TUI side panel shows the level in place of the run policy.
+  The run policy decides which level a config shows, so an old config (safe, ask) shows as `dangerous`.
+- **`run_policy: ask`.** Each command of the lead asks, also one of the safe list and one the person allowed earlier;
+  a yes counts for that call only. Without a person the command is refused. A scout keeps running its read-only
+  commands. The question gate counts the run dialog as the dialog that asks, so nobody is asked twice.
+- **Settings API.** `settings_json` carries `access` (current level and the three rows); `save_settings` takes
+  `access` and then ignores the policy fields of the same patch.
+
+## 2026-11-30: Git hosts (branch `feat/git-hosts`)
+
+- **No token of Penelope.** `git.rs` reads and merges pull requests through `gh` (GitHub) and merge requests through
+  `glab` (GitLab). The person signs in once with `gh auth login --web` or `glab auth login`; `penelope git hosts`
+  shows the state.
+- **Co-author.** `git_commit` adds `Co-authored-by: Laertes AI <noreply@laertes.ai>`; config `git.coauthor` names
+  another ("Name <mail>", for example the noreply address of a GitHub App so the host shows its avatar) or `false`.
+- **Tools.** `pr_view` (title, state open/draft/merged/closed, author, changed lines and files, checks, branches) and
+  `pr_merge` (merge, squash or rebase; asks the person unless `edit_policy` is `all`; permission group write, gate
+  class network_send, a right for mode hand-offs).
+- **Branch state.** `git::branch_state`: upstream, commits not pushed, pushed, and the newest pull request of the
+  branch. `sessions::record_full` stores the branch of the project folder after each turn, `list_json` returns it.
+- **CLI.** `penelope git hosts | branch [NAME] [--json]`, `penelope pr view REF [--json] | merge REF [--squash|--rebase] --yes`.
+
+## 2026-11-30: Clarifying questions for vague requests (branch `feat/refine-vague`)
+
+- **What.** `refine.rs`: the first request of a new chat that looks vague (3 to 24 words, no path, file name, link or
+  code, no question mark) goes to the weaker model first. It answers in JSON whether the request is specific enough and,
+  if not, with up to 4 questions of 2 to 4 suggested answers, the most likely marked (Recommended). The person clicks
+  through them in the question dialog (the chat card of the desktop, the TUI dialog); the answers go along with the
+  request to the main model as a block "[The person answered clarifying questions before the work]".
+- **Where.** Only in front ends that show the questions: `Chat::refine` is true in the desktop and the TUI, false in
+  ACP and `penelope ask`. Config `ask.refine`: `auto` (default), `always`, `off`. The weaker model reads only the
+  request and has no tools.
+
+## 2026-11-30: Import per harness (branch `feat/plugin-import`)
+
+- **Claude Desktop.** The plugin folders of the Claude desktop app (`local-agent-mode-sessions/ACCOUNT/ORG/rpm`,
+  `~/.config/Claude` on Linux, `~/Library/Application Support/Claude` on macOS, `%APPDATA%\Claude` on Windows) are
+  plugin roots now: the owner's 27 plugins there were not found before.
+- **Per harness.** `plugins::harness_of` names the harness of a root (claude-code, claude-desktop, opencode, codex,
+  cursor, skills for the shared folder of `npx skills`), `plugins::sources_json` lists what each one installed (and
+  the MCP servers of `~/.claude.json`), `plugins::import_from` registers the chosen ones, tools denied.
+- **CLI.** `penelope plugin import --list`, `penelope plugin import --from claude-desktop,skills`.
+
 ## Skill care, worth-it rule, lookup and Beleg (branch `feat/skill-care`, 2026-11-30)
 
 Owner request: build a skill only when it pays off, find a fitting skill at the start of a session, archive what nobody
