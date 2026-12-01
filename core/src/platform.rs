@@ -337,7 +337,9 @@ mod tests {
         let proc_exe = format!("/proc/{}/exe", child.id());
         let picked = launchable(reported, &proc_exe, |p| p.exists());
         assert_eq!(picked, PathBuf::from(&proc_exe));
-        assert!(Command::new(&picked).arg("0").status().unwrap().success(), "the old build starts from /proc");
+        // argv[0] would be "/proc/N/exe"; a multicall coreutils (uutils on newer Ubuntu runners) then finds no applet "exe".
+        use std::os::unix::process::CommandExt;
+        assert!(Command::new(&picked).arg0("sleep").arg("0").status().unwrap().success(), "the old build starts from /proc");
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
