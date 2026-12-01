@@ -132,7 +132,7 @@ impl Answers {
 }
 
 /// `mcp__penelope__run` becomes `run`, `mcp__screencodec__open` becomes `screen open`.
-fn short_name(name: &str) -> String {
+pub(crate) fn short_name(name: &str) -> String {
     let rest = name.strip_prefix("mcp__").unwrap_or(name);
     match rest.split_once("__") {
         Some(("penelope", tool)) => tool.to_string(),
@@ -143,7 +143,7 @@ fn short_name(name: &str) -> String {
 }
 
 /// The one argument of a tool call a person wants to read: the command, the address, the query.
-fn tool_detail(input: &Value) -> String {
+pub(crate) fn tool_detail(input: &Value) -> String {
     if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
@@ -163,7 +163,7 @@ fn tool_detail(input: &Value) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect()
 }
 
@@ -784,6 +784,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
         }
         let mut dynamic = String::new();
+        // The memory lines come first: the same store gives the same bytes in every turn, so they extend the cached prefix.
+        // What depends on this request (notes, skills, hooks) follows them.
+        let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
+        if !digest.is_empty() {
+            dynamic.push_str(&digest);
+            dynamic.push('\n');
+        }
         // Messages other sessions left for this one (`session_message`, `penelope message`). They are text from another
         // session, so they go to the user side inside a frame that names them data, never into the system prompt. A
         // message counts as delivered when the turn succeeded; a failed turn leaves it for the next one.
@@ -808,15 +815,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let near = crate::plugins::skill_matches(ctx, user, 6);
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
-        }
-        let lessons = { let _t = crate::timing::span("memory lessons"); crate::memory::Memory::open(&ctx.root).branch("tools", 900) };
-        if !lessons.is_empty() {
-            dynamic.push_str(&format!("Lessons from earlier tool use, learned in this folder:\n{}\n\n", lessons));
-        }
-        // Only the names of the waypoints, not their notes: a lookup pulls the text when it is needed.
-        let index = { let _t = crate::timing::span("memory index"); crate::context::memory_index(ctx, 14) };
-        if !index.is_empty() {
-            dynamic.push_str(&format!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}\n", index));
         }
         let dynamic = dynamic.trim().to_string();
         let system = if dynamic.is_empty() { stable.clone() } else { format!("{}\n\n{}", stable, dynamic) };

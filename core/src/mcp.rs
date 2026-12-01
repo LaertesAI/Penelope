@@ -42,6 +42,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
         (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
+            && crate::agentchat::tool_visible(ctx, role, name)
     }).collect())
 }
 
@@ -133,6 +134,13 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
+        "agent_send" => crate::agentchat::tool_send(ctx, a),
+        "agent_replies" => crate::agentchat::tool_replies(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "agent_create" => crate::agentchat::tool_create(ctx, a),
+        "agent_note" => crate::agentchat::tool_note(ctx, a),
+        "team_post" => crate::teams::tool_post(ctx, a),
+        "team_read" => crate::teams::tool_read(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "team_send" => crate::teams::tool_send(ctx, a),
         "task_add" => crate::tasks::tool_add(ctx, a),
         "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),
@@ -169,6 +177,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "memory_note" => Ok(tools::memory_note_scope(ctx, &s("path"), &s("text"), &s("scope"))),
         "memory_forget" => Ok(tools::guard(ctx, &tools::memory_forget(ctx, &s("text"), &s("scope")))),
         "memory_map" => Ok(tools::guard(ctx, &tools::memory_map(ctx))),
+        "memory_lookup" => Ok(tools::guard(ctx, &tools::memory_lookup(ctx, &s("query"), a["budget"].as_u64().map(|b| b as usize), &a["open"]))),
         "memory_find" => Ok(tools::guard(ctx, &crate::graph::find_text(ctx, &s("query"), a["limit"].as_u64().unwrap_or(8) as usize))),
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),

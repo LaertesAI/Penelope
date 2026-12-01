@@ -986,6 +986,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "last_result": recent_runs(ctx, f, 1).last().and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| f.last_result.clone()),
             "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words(f),
             "permissions": permissions_of(ctx, f),
+            "billing": crate::billing::row(ctx, "factories", &f.name, f.armed && !f.paused),
         })).collect::<Vec<_>>(),
         "file": registry_path(ctx).display().to_string(),
         "scheduler": platform_name(),

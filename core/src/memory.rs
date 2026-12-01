@@ -376,7 +376,9 @@ impl Memory {
     fn save(&mut self) -> Result<(), String> {
         self.write("map.json", serde_json::to_string_pretty(&self.map).unwrap().as_bytes())?;
         self.map_stamp = stamp_of(&self.dir.join("map.json"));
-        self.save_paths()
+        let saved = self.save_paths();
+        crate::mapdb::refresh(&self.dir); // the lookup map follows every write; a failure only delays it to the next lookup
+        saved
     }
 
     fn save_paths(&mut self) -> Result<(), String> {

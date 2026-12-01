@@ -1,0 +1,14 @@
+{
+  "name": "screen-tester",
+  "description": "Opens a page in its own virtual desktop and clicks through it with ScreenCodec.",
+  "role": "lead",
+  "thinking": "medium",
+  "goal": "Test the page the person names. Open it with the screen tool, list the buttons with snapshot, click each one, and report which clicks changed the page.",
+  "max_steps": 12,
+  "budget_eur": 0.5,
+  "verify": false,
+  "language": "en",
+  "virtual_desktop": true,
+  "allowed_apps": ["browser_sandbox"],
+  "mail_access": "none"
+}

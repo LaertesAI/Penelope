@@ -41,7 +41,7 @@ fn the_mcp_server_offers_the_tools_of_the_mode_in_its_environment_and_refuses_th
     assert_eq!(code, 0);
     let mut names = tool_names(&out);
     names.sort();
-    assert_eq!(names, vec!["ask_user", "memory_find"], "{}", out);
+    assert_eq!(names, vec!["agent_create", "agent_replies", "agent_send", "ask_user", "memory_find", "team_read", "team_send"], "chat also talks to agents and teams: {}", out);
     assert!(out.contains("NOT called. Mode chat has no tool run"), "{}", out);
     // Without the variable the lead keeps every tool, hand_off included.
     let (_, plain, _) = run(&dir, &[], &["mcp"], list);

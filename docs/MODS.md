@@ -172,3 +172,7 @@ The terminal side panel is a list of collapsible sections: `subagents`, `cluster
 A successful `write`, `edit` or `undo` card shows `path +A −R` with the real line counts. Alt+d opens or closes the diff of the newest change. A turn that changed files ends with one line `N files changed +A −R`.
 
 The core event carries the counts: `ToolEnd { id, ok, summary, path?, added?, removed?, diff? }`. The fields are left out of the JSON when the call changed no file. In `penelope ask --json` the line `{"event": "tool_end", ...}` gets the same `path`, `added`, `removed`, `diff` keys. With the claude command as backend the counts come from its own `Edit`, `MultiEdit` and `Write` calls.
+
+## Sample mod and the sample test
+
+`mods/midnight-loom` is the example mod (theme, compact layout, one label, a CSS file). `cli/tests/samples_cli.rs` copies it into a temporary project and runs `penelope mod list`, `on`, `show`, `off`. The same test file installs the example apps in `apps/`, runs the factory profile in `factories/repo-health-check` once with a fake model and adds the three example agents in `agents/`, all without network and without a timer.

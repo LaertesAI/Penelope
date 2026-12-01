@@ -808,6 +808,15 @@ fn log(line: &str) {
     eprintln!("penelope cloud agent: {}", line);
 }
 
+/// Keeps the plan of the last sync in `cloud-state.json`, so the agent rows can show Premium and the plan name.
+fn save_cloud_state(ctx: &Ctx, plan: &Value) {
+    let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut state = json!({"synced_at": seen});
+    if plan.is_object() { state["plan"] = json!({"name": s(plan, "name"), "slug": s(plan, "slug"), "kind": s(plan, "kind"), "paid": plan["paid"]}); }
+    let _ = std::fs::create_dir_all(&ctx.root);
+    let _ = std::fs::write(ctx.root.join("cloud-state.json"), state.to_string());
+}
+
 /// Applies hosted cloud agents from `/api/v1/cloud/agent/sync` into `.penelope/agents.json` with `hosted` policy.
 pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
     let mut applied = 0;
@@ -834,6 +843,8 @@ pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
             let mail_policy = if mail_raw == "inbound" || mail_raw == "allow" { "allow" } else if mail_raw == "ask" { "ask" } else { "none" };
             let _ = crate::agents::set_policy(ctx, &name, email, mail_policy, "hosted", &[]);
             let _ = crate::agents::set_archived(ctx, &name, desired == "stopped");
+            let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = crate::agents::patch_entry(ctx, &name, |e| { e["last_sync"] = json!(seen); });
             if desired == "running" && a["virtual_desktop"].as_bool().unwrap_or(false) {
                 let desk_dir = ctx.root.join("agents").join("desktops").join(&name);
                 let _ = std::fs::create_dir_all(desk_dir.join("profile"));
@@ -881,6 +892,7 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     // An answer without the list is no answer: an empty default would make every factory an orphan.
     let remote = sync["factories"].as_array().cloned().ok_or_else(|| "the sync answer has no factories list".to_string())?;
     let entries = apply(ctx, &remote);
+    save_cloud_state(ctx, &sync["plan"]);
     if let Some(remote_agents) = sync["agents"].as_array() {
         let n = apply_agents(ctx, remote_agents);
         if n > 0 { log(&format!("synced {} hosted agent(s)", n)); }

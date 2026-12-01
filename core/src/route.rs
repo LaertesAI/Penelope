@@ -30,6 +30,30 @@ thread_local! {
     static ACTIVE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// True while an agent that needs the screen runs on this thread (see `agents::needs_screen`).
+    static SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The two tools of the computer. A worker or a judge has them only while the agent has a virtual desktop or lists
+/// `screen` in `agents.tools`.
+pub const SCREEN_TOOLS: [&str; 2] = ["screen", "cursor"];
+
+/// Runs `f` with the screen grant on or off for this thread. The grant adds `screen` and `cursor` to the worker and the
+/// judge; the lead has them anyway. Nested calls restore the earlier value.
+pub fn with_screen<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = SCREEN.with(|s| s.replace(on));
+    let out = f();
+    SCREEN.with(|s| s.set(before));
+    out
+}
+
+/// True when this thread runs under the screen grant, or when this process is the MCP server of such a run
+/// (`PENELOPE_SCREEN=1`, set by `agents::claude_task`).
+pub fn screen_granted() -> bool {
+    SCREEN.with(|s| s.get()) || std::env::var("PENELOPE_SCREEN").map(|v| v == "1").unwrap_or(false)
+}
+
 /// Runs a block of tool calls under one role on this thread. The env var stays the fallback for the MCP server process.
 pub fn with_role<T>(role: &str, f: impl FnOnce() -> T) -> T {
     let before = ACTIVE.with(|r| r.replace(Some(role.to_string())));
@@ -62,16 +86,20 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         "lead" => return all,
         // A scout changes nothing outside its own reading: no screen action that clicks or types, no HTTP method
         // beyond GET, no MCP call.
-        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "run", "run_detail", "memory_go", "memory_find", "board_read", "session_search", "json_query"],
-        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "lsp", "memory_go", "memory_find",
-                      "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done"],
-        "judge" => &["read", "grep", "tree", "outline", "lsp", "run", "run_detail", "json_query", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim"],
+        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query"],
+        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "lsp", "memory_go", "memory_find", "memory_lookup",
+                      "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done",
+                      "team_read", "team_post", "agent_note", "agent_create"],
+        "judge" => &["read", "grep", "tree", "outline", "lsp", "run", "run_detail", "json_query", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note"],
         "tool" => &["screen", "cursor", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree"],
         _ => &[],
     };
     // Every role that reads results may read an attachment of a result.
     let mut tools = only.to_vec();
     if !tools.is_empty() { tools.push("attachment_read"); }
+    if matches!(role, "worker" | "judge") && screen_granted() {
+        tools.extend(SCREEN_TOOLS);
+    }
     tools
 }
 

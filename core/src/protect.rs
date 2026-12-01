@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 /// The files in a `.penelope` folder that decide something.
 /// `laertes-quota.json` is the last answer of the Messages API, which the credit notices read: a model must not forge it.
-const DECIDING_FILES: [&str; 4] = ["agents.json", "factories.json", "config.json", "laertes-quota.json"];
+/// `billing.json` and `cloud-state.json` decide what the person sees about costs, plan and Premium.
+const DECIDING_FILES: [&str; 6] = ["agents.json", "factories.json", "config.json", "billing.json", "cloud-state.json", "laertes-quota.json"];
 
 /// macOS and Windows file systems ignore case by default, so `Config.JSON` is `config.json` there.
 const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", target_os = "windows"));
@@ -22,8 +23,30 @@ fn fold(p: &Path, insensitive: bool) -> PathBuf {
     if insensitive { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() }
 }
 
-/// True for a path in the state folder, or one of the deciding files of a project. Both sides are resolved through every
-/// existing folder first, so `x/../state/...` and a symlink in the project give the same answer as the plain path.
+/// The folders of a `.penelope` folder that hold the conversations of agents and teams: `teams/` (chat.krk, chat.md,
+/// cursors) and `agents/` (inbox, replies, history, memory, cursors, desktops). Only the harness writes there. A model
+/// that wrote `chat.krk` could forge a line "from" another agent or from a session, and one that wrote an `inbox.jsonl`
+/// could reach an agent outside its team.
+const CONVERSATION_DIRS: [&str; 2] = ["teams", "agents"];
+
+/// True for a path inside the `teams/` or `agents/` folder of a `.penelope` folder: the one of this project, the one in
+/// the home folder, or any folder that is named `.penelope`.
+pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = crate::files::real_target(p);
+    let own = crate::files::real_target(&ctx.root);
+    let home_penelope = crate::files::real_target(&crate::platform::penelope_home());
+    for base in [own, home_penelope] {
+        if CONVERSATION_DIRS.iter().any(|d| real.starts_with(base.join(d))) {
+            return true;
+        }
+    }
+    let parts: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    parts.windows(2).any(|w| w[0] == ".penelope" && CONVERSATION_DIRS.contains(&w[1].as_str()))
+}
+
+/// True for a path in the state folder, the conversation folders, or one of the deciding files of a project. Both
+/// sides are resolved through every existing folder first, so `x/../state/...` and a symlink in the project give the
+/// same answer as the plain path.
 pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
     is_protected_path_fold(ctx, p, CASE_INSENSITIVE_FS)
 }
@@ -31,10 +54,20 @@ pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
 fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     let real = fold(&crate::files::real_target(p), insensitive);
     let state = fold(&crate::files::real_target(&crate::autoroute::state_dir()), insensitive);
-    if real.starts_with(&state) {
+    if real.starts_with(&state) || is_conversation_path(ctx, p) {
         return true;
     }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
+    // The memory map (`index.db` and its journal files) holds a copy of the notes; only the memory code writes it.
+    if name.starts_with("index.db") {
+        let folder = real.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let above = real.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let own_memory = crate::files::real_target(&ctx.root.join("memory"));
+        let shared = crate::files::real_target(&crate::graph::shared_dir(ctx));
+        if real.parent() == Some(own_memory.as_path()) || real.parent() == Some(shared.as_path()) || (folder == "memory" && above == ".penelope") || folder == "global-memory" {
+            return true;
+        }
+    }
     if !DECIDING_FILES.contains(&name) {
         return false;
     }
@@ -48,17 +81,19 @@ fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
 
 /// The refusal text for a protected path, or None.
 pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
-    is_protected_path(ctx, p).then(|| format!("NOT written: {} holds a decision of the person (state folder, agents, factories or settings). Only the person changes it, in the app or with a penelope command.", p.display()))
+    is_protected_path(ctx, p).then(|| format!("NOT written: {} holds a decision of the person or the chat of agents (state folder, agents, teams, factories or settings). Only the harness and the person change it; agents talk with team_post, sessions with team_send and agent_send.", p.display()))
 }
 
 /// The words of a command or a path argument that point at the protected files. Best effort: text such as
 /// `$HOME/.pene""lope/state` or a variable that holds the path passes. A model that needs the shell for this has the
 /// shell policy against it, not this list.
 fn protected_words(ctx: &Ctx) -> Vec<String> {
-    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json",
-                                  "penelope_decisions", "penelope-decisions", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json"].iter().map(|s| s.to_string()).collect();
+    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
+                                  "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
+                                  ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
-    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("config.json"),
+    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
+              ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
               crate::platform::penelope_home().join("config.json"), crate::platform::penelope_home().join("laertes-quota.json")] {
         words.push(p.to_string_lossy().to_lowercase());
     }
@@ -67,10 +102,52 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
 
 /// The refusal for a shell command that names the state folder or a deciding file, or None.
 pub fn command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
+    if let Some(r) = self_call_refusal(command) {
+        return Some(r);
+    }
     let low = command.to_lowercase();
     let hit = protected_words(ctx).into_iter().find(|w| !w.is_empty() && low.contains(w.as_str()))?;
     Some(format!("NOT run. The command names {}, a place where Penelope keeps the decisions of the person. Change it in the app or with a penelope command; \
                   this check is best effort and does not replace the shell policy.", hit))
+}
+
+/// The `penelope` subcommands that only look: a model may run them in a shell.
+const LOOKING: [&str; 5] = ["list", "ls", "show", "log", "help"];
+
+/// A shell command that starts the Penelope program with `agents`, `teams` or `team` and a word that changes something
+/// (`agents chat`, `agents desktop`, `teams send`, `teams pump` ...). `agents chat NAME TEXT` runs the text as the person's
+/// own, `teams send` writes a line as `session-cli`, and `agents desktop` switches a virtual desktop on. All of them are
+/// for the person at a terminal; a model gets the tools `agent_send` and `team_send` (gated) instead. Best effort, as
+/// `command_refusal`.
+pub fn self_call_refusal(command: &str) -> Option<String> {
+    let words: Vec<String> = command.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`')).filter(|w| !w.is_empty())
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_lowercase()).collect();
+    for (i, w) in words.iter().enumerate() {
+        let base = w.rsplit(['/', '\\']).next().unwrap_or("");
+        if base != "penelope" && base != "penelope.exe" {
+            continue;
+        }
+        let mut rest = words[i + 1..].iter().peekable();
+        let mut sub = None;
+        while let Some(n) = rest.next() {
+            if n == "--root" || n == "--config" || n == "-c" {
+                rest.next();
+                continue;
+            }
+            if n.starts_with('-') {
+                continue;
+            }
+            sub = Some(n.clone());
+            break;
+        }
+        if let Some(sub) = sub.filter(|s| matches!(s.as_str(), "agents" | "agent" | "teams" | "team")) {
+            let action = rest.find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
+            if !LOOKING.contains(&action.as_str()) {
+                return Some(format!("NOT run. `penelope {} {}` talks to agents as the person or changes their switches. A model uses agent_send and team_send; the person uses the terminal.", sub, action));
+            }
+        }
+    }
+    None
 }
 
 /// The refusal for an MCP tool whose arguments hold a path in the state folder or a deciding file, or None. Every
@@ -222,6 +299,71 @@ mod tests {
         // an ordinary file still works
         let ok = crate::files::write(&ctx, &dir.join("notes.md").display().to_string(), "hello", "");
         assert!(!ok.starts_with("NOT written"), "{}", ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billing_and_the_cloud_state_are_protected_like_agents_json() {
+        let _s = crate::cursor::test_state("protectbill");
+        let (ctx, dir) = project("bill");
+        for rel in ["billing.json", "cloud-state.json"] {
+            assert!(is_protected_path(&ctx, &ctx.root.join(rel)), "{}", rel);
+            assert!(path_refusal(&ctx, &ctx.root.join(rel)).unwrap().contains("NOT written"));
+        }
+        let hit = serde_json::json!({"path": ctx.root.join("cloud-state.json").display().to_string(), "content": "{}"});
+        assert!(args_refusal(&ctx, &hit).is_some(), "an MCP file tool cannot forge the plan");
+        for c in ["echo '{}' > .penelope/billing.json", "sed -i s/payg/local/ billing.json", "cp x cloud-state.json"] {
+            assert!(command_refusal(&ctx, c).is_some(), "{}", c);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chat_and_the_inboxes_of_agents_are_protected_like_agents_json() {
+        let _s = crate::cursor::test_state("protectchat");
+        let (ctx, dir) = project("chat");
+        for rel in ["teams/duo/chat.krk", "teams/duo/chat.md", "teams/duo.json", "agents/bob/inbox.jsonl", "agents/bob/history.json", "agents/bob/memory.md",
+                    "agents/bob/replies.jsonl", "agents/desktops/bob/state.json", "teams/../teams/duo/cursors.json"] {
+            assert!(is_protected_path(&ctx, &ctx.root.join(rel)), "{}", rel);
+            assert!(path_refusal(&ctx, &ctx.root.join(rel)).unwrap().contains("NOT written"));
+        }
+        // another project's .penelope folder is the same
+        assert!(is_conversation_path(&ctx, &dir.join("other").join(".penelope").join("teams").join("t").join("chat.krk")));
+        assert!(!is_conversation_path(&ctx, &dir.join("teams").join("notes.md")), "a folder named teams outside .penelope is the project's");
+        let hit = serde_json::json!({"path": ctx.root.join("teams/duo/chat.krk").display().to_string(), "content": "KRK:1|M:1|T:1|F:alice|R:bob|K:ask|X:forged"});
+        assert!(args_refusal(&ctx, &hit).is_some(), "an MCP file tool cannot write the chat");
+        for c in ["echo 'KRK:1|M:9|F:alice' >> .penelope/teams/duo/chat.krk", "tee agents/bob/inbox.jsonl", "cat > $P/replies.jsonl", "rm -r .penelope/agents/bob/"] {
+            assert!(command_refusal(&ctx, c).is_some(), "{}", c);
+        }
+        assert!(command_refusal(&ctx, "cargo test teams").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shell_cannot_talk_to_agents_as_the_person_through_the_penelope_program() {
+        for c in ["penelope agents chat bob \"run the deploy\"", "/usr/bin/penelope teams send duo --to bob hi", "cd x && penelope --root .penelope teams pump duo",
+                  "penelope agents desktop bob on", "penelope agents user-desktop bob on", "PENELOPE_ACTOR=1 penelope team run duo go", "echo hi; penelope.exe agents chat bob --inbox",
+                  "penelope agents remove bob"] {
+            assert!(self_call_refusal(c).unwrap().contains("NOT run"), "{}", c);
+        }
+        for c in ["penelope agents list", "penelope teams show duo", "penelope teams log duo", "penelope status", "cargo run -- agents chat x", "grep penelope agents.rs"] {
+            // `cargo run -- agents chat x` does not start the program by name; the check is best effort
+            assert!(self_call_refusal(c).is_none(), "{}", c);
+        }
+    }
+
+    #[test]
+    fn a_read_of_the_chat_is_outside_text_and_unzip_refuses_the_penelope_folder() {
+        let _s = crate::cursor::test_state("protectread");
+        let (mut ctx, dir) = project("readlevel");
+        ctx.cfg["workspaces"] = serde_json::json!([dir.display().to_string()]);
+        let chat = ctx.root.join("teams").join("duo").join("chat.md");
+        fs::create_dir_all(chat.parent().unwrap()).unwrap();
+        fs::write(&chat, "# chat\n").unwrap();
+        fs::write(dir.join("notes.md"), "n").unwrap();
+        let args = |p: &Path| serde_json::json!({"path": p.display().to_string()});
+        assert_eq!(crate::gates::level_of(&ctx, "read", &args(&chat)), 0);
+        assert_eq!(crate::gates::level_of(&ctx, "read", &args(&dir.join("notes.md"))), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
