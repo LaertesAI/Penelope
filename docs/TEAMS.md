@@ -35,7 +35,7 @@ KRK:1|M:12|T:1796154905|F:alice|R:bob|K:ask|X:run the tests first?
 
 A `|` or `\` inside `X` is written `\|` or `\\` (the rule of `proof.rs`); a line break cannot occur. The model never writes this line. `team_post` takes receiver, kind and text, and the harness adds `KRK`, `M`, `T` and `F`. The file holds at most 5,000 lines; then a post fails until the person archives it.
 
-`done` sent to `*` or to a session ends a `teams run`. `block` says the sender cannot go on.
+`done` sent to `*` or to a session ends a `teams run`. `block` says the sender cannot go on; sent to `*` or to a session it ends the run too (`"blocked": true` in the report), because waking the other members for it costs a full turn each and changes nothing.
 
 ## Tools
 
@@ -70,7 +70,14 @@ Nothing polls. A line wakes the members it names:
 - The harness reads the unread lines for the member and puts them in its message (`Team NAME, new lines for you: ...`), so the member needs no tool call to read them. `team_read` stays for lines beyond the first 12.
 - `penelope teams run NAME TEXT` posts the task as `session-cli` and runs the pump in the foreground; it prints the tokens and the cost of every turn.
 
-Setting `agents.wake: false` stops every background wake; messages then wait for `teams pump` or `agents chat NAME --inbox`. A turn waits for the running turn of the same agent (one live turn per agent, a lock in `agents/NAME/turn.lock`).
+Setting `agents.wake: false` stops every background wake; messages then wait for `teams pump` or `agents chat NAME --inbox`. A turn waits for the running turn of the same agent (one live turn per agent, a lock in `agents/NAME/turn.lock`). One pump runs per team (`teams/NAME/pump.lock`): a second `pump` returns `"busy": true` at once, and the running pump looks for new lines once more before it ends, so a line written meanwhile is not lost. `teams run` waits for a running pump (up to 10 minutes). Both locks are taken under a short file lock, so two processes that find a stale lock cannot both take it; a dead holder is found by its process id on Linux, macOS (`kill -0`) and Windows (`tasklist`).
+
+## What a model cannot do to a chat
+
+- `.penelope/teams/` and `.penelope/agents/` (chat.krk, chat.md, cursors, inbox, replies, history, memory) are protected like `agents.json`: `write`, `edit`, `unzip` and the file tools of an MCP server refuse them, and `run` and `job_start` refuse a command that names them. A model cannot write a line "from" another agent or a session.
+- `penelope agents chat|desktop|remove|...` and `penelope teams send|run|pump|...` are refused in a command of a model (only `list`, `show` and `log` pass): `agents chat` runs its text as the person's own, `teams send` writes as `session-cli`. The check is best effort like the others; the shell policy is the border.
+- A `read`, `outline`, `json_query` or `grep` of these folders has origin level 0: chat.md is decoder output of model text, not project text.
+- The wake children (`teams pump`, `agents chat --inbox`) start without `PENELOPE_ACTOR`, `PENELOPE_SESSION`, `PENELOPE_FACTORY_RUN` and the other actor variables, as plain sessions. Each member turn then enters its own agent actor. The environment can lower an actor (to an agent or a factory) and never names a person.
 
 ## Origin level and the gates
 
@@ -118,7 +125,7 @@ Measured with `penelope teams measure --real` on `deepseek-v4.1-flash` through O
 
 The first design cost 28 tokens per message because every key and every `|` is a token. The reader therefore gets the short form, and only `chat.krk` keeps the keys. The short form needs 2.3 times fewer tokens than prose on this sample; the saving comes from leaving out greetings and filler (the text is written telegraphic by instruction) and from leaving out numbers, times and receivers.
 
-A team costs far more than its chat lines. Every model request of a turn carries the system prompt and the schema of every tool: about 13,500 input tokens for the full tool list of the lead role. In the end-to-end run below the chat lines were about 100 of 46,500 tokens (0.2 %). `agents.tools` (a list of tool names in `config.json`) cuts the schemas; with 8 tools the same task cost 45,144 input tokens instead of 189,226.
+A team costs far more than its chat lines. Every model request of a turn carries the system prompt and the schema of every tool: about 13,500 input tokens for the full tool list of the lead role. In the end-to-end run below the chat lines were about 100 of 46,500 tokens (0.2 %). A turn that a message starts (a team pump or the inbox) therefore gets a lean tool set by default (`agentchat::LEAN_TOOLS`: read, grep, edit, write, run, team_post, team_read, agent_note); the turn the person types keeps every tool. `agents.tools` (a list of tool names in `config.json`) replaces the set for every turn, and `["*"]` gives message turns the full list again.
 
 End-to-end run, 1 December 2026, two agents (role lead, `deepseek-v4.1-flash` via OpenCode Go, effort low) fix two bugs in `calc.py` through the team chat, `penelope teams run duo "..."`:
 
@@ -126,6 +133,15 @@ End-to-end run, 1 December 2026, two agents (role lead, `deepseek-v4.1-flash` vi
 |---|---|---|---|
 | full tool list | alice 105,160 / 800, bob 84,066 / 883 | 189,226 / 1,683 | 0.0270 EUR |
 | `agents.tools` with 8 tools | alice 21,354 / 567, bob 23,790 / 788 | 45,144 / 1,355 | 0.0070 EUR |
+
+The same task after the lean default became the default (1 December 2026, `deepseek-v4.1-flash` via OpenCode Go, `max_steps` 8, `penelope cost` of the project; alice used all 8 rounds in both runs, bob answered and posted `done`):
+
+| Setup | Requests | Tokens in / out | List price |
+|---|---|---|---|
+| `agents.tools: ["*"]` (the old default) | 2 turns | 229,275 / 2,038 | 0.0328 EUR |
+| lean default | 2 turns | 27,105 / 1,328 | 0.0045 EUR |
+
+That is 8.5 times fewer input tokens. The earlier table was one run of another day; the model answers differ from run to run, the schema share does not.
 
 The EUR figure is a list price computed from the price table, not a payment. Both agents read the lines in their message, edited or read `calc.py`, and posted `done`. Both reported that `run` was refused: the lines they had read tainted them, and nobody could answer a yes. That is the gate working as designed.
 

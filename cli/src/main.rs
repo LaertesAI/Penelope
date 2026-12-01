@@ -2122,7 +2122,7 @@ fn teams_command(ctx: &config::Ctx, args: &[String]) {
             let rounds = flag("--rounds").and_then(|r| r.parse().ok()).unwrap_or(8usize);
             let text = args[2..].iter().enumerate().filter(|(i, a)| !(a.starts_with("--") || (*i > 0 && args[2 + i - 1] == "--rounds"))).map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(" ");
             if let Err(e) = teams::post(ctx, &name, "session-cli", "*", "ask", &text) { fail(&e); }
-            match agentchat::pump_team(ctx, &name, rounds, None, &mut |l| eprintln!("{}", l)) {
+            match agentchat::pump_team_wait(ctx, &name, rounds, None, &mut |l| eprintln!("{}", l)) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     for l in teams::read_for(ctx, &name, "session-cli", 30).unwrap_or_default() { println!("{}", teams::view_line(&l)); }

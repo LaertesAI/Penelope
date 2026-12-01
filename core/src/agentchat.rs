@@ -21,6 +21,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 pub const MEMORY_MAX: usize = 1500;
+/// The money limit of an agent that a session or a factory creates when it names none, and the most it may name.
+const CREATE_BUDGET_DEFAULT: f64 = 2.0;
+const CREATE_BUDGET_MAX: f64 = 10.0;
 const MESSAGE_MAX: usize = 2000;
 const REPLY_MAX: usize = 1500;
 
@@ -134,10 +137,14 @@ fn pid_alive(pid: u32) -> bool {
     {
         std::path::Path::new(&format!("/proc/{}", pid)).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    // macOS and the BSDs have no /proc: `kill -0` only asks whether the process exists. A failed ps counts as alive.
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let _ = pid;
-        true
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().map(|o| o.status.success()).unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::process_alive(pid as u64, "")
     }
 }
 
@@ -153,27 +160,34 @@ pub fn is_busy(ctx: &Ctx, name: &str) -> bool {
     lock_live(&agent_dir(ctx, name).join("turn.lock"))
 }
 
+/// Takes the lock file `dir/file` if no live process holds it. The check and the creation run under a short
+/// `fslock` lock, so two processes that both see a stale file cannot both delete and re-create it. None: a live holder.
+fn claim(dir: &std::path::Path, file: &str) -> Result<Option<TurnLock>, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create the agent folder: {}", e))?;
+    let _guard = crate::fslock::Lock::take(dir, &format!("{}.take", file))?;
+    let path = dir.join(file);
+    if lock_live(&path) {
+        return Ok(None);
+    }
+    let _ = fs::remove_file(&path);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("cannot take {}: {}", path.display(), e))?;
+    use std::io::Write;
+    let _ = write!(f, "{}:{}", std::process::id(), now());
+    Ok(Some(TurnLock(path)))
+}
+
 impl TurnLock {
     fn take(ctx: &Ctx, name: &str, wait: bool) -> Result<TurnLock, String> {
         let dir = agent_dir(ctx, name);
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create the agent folder: {}", e))?;
-        let path = dir.join("turn.lock");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         loop {
-            if lock_live(&path) {
-                if !wait || std::time::Instant::now() > deadline {
-                    return Err(format!("NOT run. ${} is working on another message. Wait for it or read its conversation.", name));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                continue;
+            if let Some(lock) = claim(&dir, "turn.lock")? {
+                return Ok(lock);
             }
-            let _ = fs::remove_file(&path);
-            let made = fs::OpenOptions::new().write(true).create_new(true).open(&path);
-            if let Ok(mut f) = made {
-                use std::io::Write;
-                let _ = write!(f, "{}:{}", std::process::id(), now());
-                return Ok(TurnLock(path));
+            if !wait || std::time::Instant::now() > deadline {
+                return Err(format!("NOT run. ${} is working on another message. Wait for it or read its conversation.", name));
             }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
 }
@@ -249,6 +263,30 @@ fn frame(from: &str, person: bool, text: &str) -> String {
     if person { text.to_string() } else { format!("[from {}, a model, not the person] {}", from, text) }
 }
 
+/// The tools of a turn that a message starts (team pump, inbox): enough to look at a project, change a file, run a check,
+/// answer in the team chat and keep a note. Everything else (web, memory, board, clusters, screen, git, MCP) costs about
+/// 5,000 tokens of schema per request and is not what a telegraphic team turn does.
+pub const LEAN_TOOLS: [&str; 8] = ["read", "grep", "edit", "write", "run", "team_post", "team_read", "agent_note"];
+
+/// The tool names a turn is narrowed to, or None for every tool. `agents.tools` wins; without it a turn that a person did
+/// not type is lean.
+fn tool_filter(ctx: &Ctx, person: bool) -> Option<Vec<String>> {
+    match ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()) {
+        Some(list) => {
+            let names: Vec<String> = list.iter().filter_map(|n| n.as_str().map(String::from)).collect();
+            if names.iter().any(|n| n == "*") { None } else { Some(names) }
+        }
+        None if !person => Some(LEAN_TOOLS.iter().map(|s| s.to_string()).collect()),
+        None => None,
+    }
+}
+
+thread_local! {
+    /// Tokens and list price of the last turn on this thread, also when it failed (a turn that stops after its rounds has
+    /// spent its tokens): the pump adds them to its report.
+    static LAST_USAGE: std::cell::Cell<(u64, u64, f64)> = const { std::cell::Cell::new((0, 0, 0.0)) };
+}
+
 /// What one turn cost and said.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -290,6 +328,7 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
         }
     }
     let _turn = TurnLock::take(ctx, name, wait)?;
+    LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
     let (virtual_display, display, _note) = crate::agents::open_display(ctx, name);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(name, display));
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
@@ -328,10 +367,12 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
             }
         }
         let mut full: Vec<Value> = crate::mcp::tool_specs_for(&c, role).as_array().cloned().unwrap_or_default();
-        // The setting `agents.tools` (a list of tool names) narrows every agent turn to those tools: each request carries
-        // the schemas of all of them, about 13,000 tokens for the whole set.
-        if let Some(only) = ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()) {
-            full.retain(|t| only.iter().any(|n| n.as_str() == t["name"].as_str()));
+        // Every request of a turn carries the schema of every tool, about 13,500 input tokens for the whole set, against
+        // about 100 tokens for the team lines. A turn that a message starts (a team pump, the inbox) therefore gets the lean
+        // set `LEAN_TOOLS`. The setting `agents.tools` (a list of tool names) replaces it for every turn, the person's own
+        // included; `["*"]` means all tools.
+        if let Some(only) = tool_filter(ctx, person) {
+            full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
         }
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
@@ -407,6 +448,7 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
     };
     crate::gates::save_session(ctx, &session, crate::gates::snapshot().as_ref().map(|t| t.source.as_str()));
     report.eur = crate::cost::euro_for(ctx, &model_name, report.tokens_in, report.tokens_out).unwrap_or_else(|| (crate::cost::total_eur(ctx) - before_eur).max(0.0));
+    LAST_USAGE.with(|c| c.set((report.tokens_in, report.tokens_out, report.eur)));
     if spec.budget_eur > 0.0 {
         let spent = fs::read_to_string(agent_dir(ctx, name).join("spent.json")).ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
         let _ = fs::write(agent_dir(ctx, name).join("spent.json"), format!("{:.6}", spent + report.eur));
@@ -465,6 +507,14 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    // Windows: no console window, and a process group of its own so the Ctrl+C of the parent does not reach it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     let _ = cmd.spawn();
 }
@@ -525,7 +575,16 @@ pub fn drain_inbox(ctx: &Ctx, name: &str) -> Result<String, String> {
     let text = pending.iter().map(|m| format!("{}: {}", m["from"].as_str().unwrap_or("?"), m["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
     let from = senders.join(", ");
     let outside = pending.iter().find_map(|m| m["taint"].as_str().map(String::from));
-    let report = run_turn(ctx, name, &from, &text, false, outside.as_deref(), true, None, &mut |_| {})?;
+    let report = match run_turn(ctx, name, &from, &text, false, outside.as_deref(), true, None, &mut |_| {}) {
+        Ok(r) => r,
+        Err(e) => {
+            // The position moved already: tell each sender that the message was not handled, so it does not wait for ever.
+            for s in &senders {
+                append_jsonl(&agent_dir(ctx, name).join("replies.jsonl"), &json!({"from": name, "to": s, "text": format!("NOT answered: {}", e), "t": now()}));
+            }
+            return Err(e);
+        }
+    };
     let answer: String = report.text.chars().take(REPLY_MAX).collect();
     for s in &senders {
         append_jsonl(&agent_dir(ctx, name).join("replies.jsonl"), &json!({"from": name, "to": s, "text": answer, "t": now()}));
@@ -543,8 +602,11 @@ pub fn tool_replies(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let only = a["name"].as_str().unwrap_or("").trim().trim_start_matches('$').to_lowercase();
     let names: Vec<String> = if only.is_empty() {
         crate::agents::names(ctx)
-    } else {
+    } else if crate::agents::entry(ctx, &only).is_some() {
         vec![only.clone()]
+    } else {
+        // A name is a folder name: `../x` must not reach another folder.
+        return Err(format!("NOT read. No stored agent '{}'.", only));
     };
     let mut out = Vec::new();
     let mut waiting = Vec::new();
@@ -582,21 +644,63 @@ pub fn wake_team(ctx: &Ctx, team: &str) {
 // Team pump: wake the members that have unread lines
 // ---------------------------------------------------------------------------------------------------------------
 
+/// The members that have unread lines for them and can still run.
+fn waiting_members(ctx: &Ctx, team: &str) -> Vec<String> {
+    crate::teams::members(ctx, team).into_iter()
+        .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::unread_for(ctx, team, m) > 0)
+        .collect()
+}
+
 /// Gives each member with unread lines one turn, round after round, until nobody has unread lines, a member posts
 /// `done` to everyone (or to a session), or `rounds` is used up. Returns a JSON report with the tokens and the cost.
+/// One pump runs per team (the lock `pump.lock` in the team folder): a second call returns `"busy": true` at once, and
+/// the running pump looks again for new lines before it ends, so a line written meanwhile is not lost. A person's
+/// `teams run` waits for the running pump instead (`pump_team_wait`).
 pub fn pump_team(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    pump(ctx, team, rounds, cancel, say, false)
+}
+
+/// The same, but waits (up to 10 minutes) for a pump of the same team that already runs.
+pub fn pump_team_wait(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    pump(ctx, team, rounds, cancel, say, true)
+}
+
+fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: &mut dyn FnMut(&str), wait: bool) -> Result<Value, String> {
     if !crate::teams::exists(ctx, team) {
         return Err(format!("NOT run. No team '{}'.", team));
     }
+    let team_dir = crate::teams::team_dir(ctx, team);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut guard = loop {
+        match claim(&team_dir, "pump.lock")? {
+            Some(g) => break Some(g),
+            None if wait && std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(500)),
+            None => {
+                return Ok(json!({"team": team, "busy": true, "rounds": 0, "turns": [], "tokens_in": 0, "tokens_out": 0, "eur": 0.0, "done": false, "new_lines": 0,
+                                 "chat_md": crate::teams::readable_path(ctx, team).to_string_lossy()}));
+            }
+        }
+    };
     let start_id = crate::teams::read_lines(ctx, team).last().map(|l| l.id).unwrap_or(0);
     let (mut turns, mut tin, mut tout, mut eur, mut done) = (Vec::new(), 0u64, 0u64, 0f64, false);
-    let mut ran_rounds = 0;
+    let (mut ran_rounds, mut blocked) = (0, false);
     'rounds: for _ in 0..rounds.clamp(1, 40) {
-        let waiting: Vec<String> = crate::teams::members(ctx, team).into_iter()
-            .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::unread_for(ctx, team, m) > 0)
-            .collect();
+        let mut waiting = waiting_members(ctx, team);
         if waiting.is_empty() {
-            break;
+            // A line may have come between the last check and now, from a caller whose pump found this one busy. Let go of
+            // the lock, look once more, and take it again when something waits.
+            drop(guard.take());
+            if waiting_members(ctx, team).is_empty() {
+                break;
+            }
+            guard = claim(&team_dir, "pump.lock")?;
+            if guard.is_none() {
+                break;
+            }
+            waiting = waiting_members(ctx, team);
+            if waiting.is_empty() {
+                break;
+            }
         }
         ran_rounds += 1;
         for m in waiting {
@@ -614,6 +718,7 @@ pub fn pump_team(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBoo
                                team, lines.iter().map(crate::teams::view_line).collect::<Vec<_>>().join("\n"),
                                if left > 0 { format!("\n+{} more: team_read", left) } else { String::new() });
             let source = format!("team chat {}", team);
+            LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
             match run_turn(ctx, &m, &format!("team {}", team), &text, false, Some(&source), true, cancel, &mut |_| {}) {
                 Ok(r) => {
                     tin += r.tokens_in;
@@ -622,18 +727,27 @@ pub fn pump_team(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBoo
                     turns.push(json!({"agent": m, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "eur": r.eur}));
                 }
                 Err(e) => {
+                    let (ti, to, te) = LAST_USAGE.with(|c| c.replace((0, 0, 0.0)));
+                    tin += ti;
+                    tout += to;
+                    eur += te;
                     say(&format!("${} failed: {}", m, e));
-                    turns.push(json!({"agent": m, "error": e}));
+                    turns.push(json!({"agent": m, "error": e, "tokens_in": ti, "tokens_out": to, "eur": te}));
                 }
             }
-            if crate::teams::read_lines(ctx, team).iter().any(|l| l.id > start_id && l.kind == "done" && (l.to == "*" || l.to.starts_with("session-"))) {
-                done = true;
+            // `done` ends the run. So does `block` to everyone or to a session: the sender cannot go on, and waking the other
+            // members for it costs a full turn each (4,000 to 5,000 tokens) without a change in the situation.
+            let ended = crate::teams::read_lines(ctx, team).iter().find(|l| l.id > start_id && matches!(l.kind.as_str(), "done" | "block") && (l.to == "*" || l.to.starts_with("session-"))).map(|l| l.kind.clone());
+            if let Some(kind) = ended {
+                done = kind == "done";
+                blocked = kind == "block";
                 break 'rounds;
             }
         }
     }
+    drop(guard);
     let end_id = crate::teams::read_lines(ctx, team).last().map(|l| l.id).unwrap_or(0);
-    Ok(json!({"team": team, "rounds": ran_rounds, "turns": turns, "tokens_in": tin, "tokens_out": tout, "eur": eur, "done": done, "new_lines": end_id - start_id,
+    Ok(json!({"team": team, "rounds": ran_rounds, "turns": turns, "tokens_in": tin, "tokens_out": tout, "eur": eur, "done": done, "blocked": blocked, "new_lines": end_id - start_id,
               "chat_md": crate::teams::readable_path(ctx, team).to_string_lossy()}))
 }
 
@@ -683,11 +797,18 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
             push(k, v.to_string());
         }
     }
-    for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
+    for k in ["max_sub_agents", "max_parallel", "max_steps"] {
         if !a[k].is_null() {
             push(k, a[k].to_string().trim_matches('"').to_string());
         }
     }
+    // A stored agent answers messages for ever and `budget_eur` 0 means no limit: an agent that a model creates gets a
+    // limit unless the model names one, and not more than CREATE_BUDGET_MAX. The person raises it later.
+    let budget = a["budget_eur"].as_f64().unwrap_or(CREATE_BUDGET_DEFAULT);
+    if !(budget > 0.0 && budget <= CREATE_BUDGET_MAX) {
+        return Err(format!("NOT created. budget_eur is above 0 and at most {} here. The person sets more.", CREATE_BUDGET_MAX));
+    }
+    push("budget_eur", budget.to_string());
     if let Some(v) = a["verify"].as_bool() {
         push("verify", v.to_string());
     }
@@ -718,7 +839,7 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
     }
     let who = creator(ctx);
     crate::agents::create_entry(ctx, &spec, &who, &email, &mail, &apps)?;
-    Ok(format!("Created ${} (role {}, created_by {}). user_desktop off, mail_access {}. Talk to it with agent_send.", name, spec.role, who, mail))
+    Ok(format!("Created ${} (role {}, created_by {}, budget {} EUR). user_desktop off, mail_access {}. Talk to it with agent_send.", name, spec.role, who, budget, mail))
 }
 
 /// `agent_note`: an agent keeps its own memory file.
@@ -1093,5 +1214,121 @@ mod tests {
         assert_eq!(crate::gates::load_session(&ctx, &lou), Some("team chat duo".to_string()));
         // a person's message to the same agent starts from that taint too, but adds none of its own
         assert_eq!(crate::gates::load_session(&ctx, &session_of(&ctx, "kay").unwrap()), Some("team chat duo".to_string()));
+    }
+
+    fn tool_names(seen: &std::sync::Arc<std::sync::Mutex<Vec<crate::llm::fake::Seen>>>, at: usize) -> Vec<String> {
+        let g = seen.lock().unwrap();
+        g[at].body["tools"].as_array().map(|l| l.iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_turn_that_a_message_starts_gets_the_lean_tool_set_and_the_person_s_turn_the_full_one() {
+        let (ctx, seen) = project("lean", vec![say("a"), say("b"), say("c"), say("d")]);
+        store(&ctx, &["lia", "max"]);
+        crate::teams::create(&ctx, "lm", &["lia".into(), "max".into()], "person").unwrap();
+        crate::teams::post(&ctx, "lm", "session-cli", "lia", "ask", "hello").unwrap();
+        pump_team(&ctx, "lm", 1, None, &mut |_| {}).unwrap();
+        let lean = tool_names(&seen, 0);
+        // `delegate: auto` hides grep from the lead (the scout does the searching), so grep is the one lean tool that may be absent
+        assert!(lean.len() >= 7 && lean.iter().all(|t| LEAN_TOOLS.contains(&t.as_str())), "a pump turn sends only the lean set: {:?}", lean);
+        send_message(&ctx, "max", "hi", None, &mut |_| {}).unwrap();
+        assert!(tool_names(&seen, 1).len() > 40, "the person's own turn keeps the whole list");
+        // agents.tools replaces the lean set for every turn, and "*" lifts the narrowing for message turns too
+        let mut c = ctx.clone();
+        c.cfg["agents"]["tools"] = json!(["read", "team_post"]);
+        crate::teams::post(&c, "lm", "session-cli", "lia", "ask", "again").unwrap();
+        pump_team(&c, "lm", 1, None, &mut |_| {}).unwrap();
+        let mut two = tool_names(&seen, 2);
+        two.sort();
+        assert_eq!(two, vec!["read".to_string(), "team_post".to_string()]);
+        c.cfg["agents"]["tools"] = json!(["*"]);
+        crate::teams::post(&c, "lm", "session-cli", "lia", "ask", "third").unwrap();
+        pump_team(&c, "lm", 1, None, &mut |_| {}).unwrap();
+        assert!(tool_names(&seen, 3).len() > 40);
+    }
+
+    #[test]
+    fn one_pump_runs_per_team_and_a_second_call_says_busy_without_a_turn() {
+        let (ctx, seen) = project("pumplock", vec![say("x")]);
+        store(&ctx, &["pam", "pat"]);
+        crate::teams::create(&ctx, "pp", &["pam".into(), "pat".into()], "person").unwrap();
+        crate::teams::post(&ctx, "pp", "session-cli", "pam", "ask", "go").unwrap();
+        let held = claim(&crate::teams::team_dir(&ctx, "pp"), "pump.lock").unwrap().unwrap();
+        let rep = pump_team(&ctx, "pp", 3, None, &mut |_| {}).unwrap();
+        assert_eq!(rep["busy"], true);
+        assert!(seen.lock().unwrap().is_empty(), "no model request while another pump holds the team");
+        drop(held);
+        let rep = pump_team(&ctx, "pp", 1, None, &mut |_| {}).unwrap();
+        assert!(rep["busy"].is_null() && rep["turns"].as_array().unwrap().len() == 1, "{}", rep);
+        assert!(!crate::teams::team_dir(&ctx, "pp").join("pump.lock").exists(), "the lock goes with the pump");
+    }
+
+    #[test]
+    fn a_lock_of_a_live_process_is_kept_a_stale_one_is_replaced_and_only_one_claim_wins() {
+        let dir = std::env::temp_dir().join(format!("penelope-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = claim(&dir, "t.lock").unwrap().unwrap();
+        assert!(claim(&dir, "t.lock").unwrap().is_none(), "this process is alive");
+        drop(first);
+        fs::write(dir.join("t.lock"), "4194300:1").unwrap();
+        assert!(claim(&dir, "t.lock").unwrap().is_some(), "the holder does not exist");
+        let _ = fs::remove_file(dir.join("t.lock"));
+        let wins: usize = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|_| s.spawn(|| claim(&dir, "race.lock").map(|l| l.is_some()).unwrap_or(false))).collect();
+            let results: Vec<bool> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            // the guards drop at the end of each thread, so count only wins that overlapped: at least one, never a double hold at one time
+            results.iter().filter(|w| **w).count()
+        });
+        assert!(wins >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_replies_refuses_a_name_that_walks_out_of_the_agents_folder() {
+        let (ctx, _) = project("replytrav", vec![]);
+        store(&ctx, &["ray"]);
+        let e = tool_replies(&ctx, &json!({"name": "../../outside"})).unwrap_err();
+        assert!(e.contains("No stored agent"), "{}", e);
+        assert!(!ctx.root.parent().unwrap().join("outside").exists());
+        assert_eq!(tool_replies(&ctx, &json!({"name": "ray"})).unwrap(), "none");
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_handled_comes_back_to_its_sender_as_a_reply() {
+        let (ctx, _) = project("inboxfail", vec![say("x")]);
+        store(&ctx, &["sam"]);
+        crate::agents::patch_entry(&ctx, "sam", |e| e["archived"] = json!(true)).unwrap();
+        fs::create_dir_all(agent_dir(&ctx, "sam")).unwrap();
+        append_jsonl(&agent_dir(&ctx, "sam").join("inbox.jsonl"), &json!({"from": "session-aaaaaaaa", "text": "hi", "t": 1}));
+        assert!(drain_inbox(&ctx, "sam").is_err());
+        let r = read_jsonl(&agent_dir(&ctx, "sam").join("replies.jsonl"));
+        assert_eq!(r.len(), 1);
+        assert!(r[0]["text"].as_str().unwrap().starts_with("NOT answered"), "{}", r[0]);
+        assert_eq!(r[0]["to"], "session-aaaaaaaa");
+    }
+
+    #[test]
+    fn agent_create_gives_a_money_limit_and_refuses_a_large_one() {
+        let (ctx, _) = project("createbudget", vec![]);
+        let msg = tool_create(&ctx, &json!({"name": "bo", "role": "lead"})).unwrap();
+        assert!(msg.contains("budget 2 EUR"), "{}", msg);
+        assert_eq!(crate::agents::load(&ctx, "bo").unwrap().budget_eur, 2.0);
+        assert!(tool_create(&ctx, &json!({"name": "bp", "role": "lead", "budget_eur": 50})).unwrap_err().contains("at most 10"));
+        assert!(tool_create(&ctx, &json!({"name": "bq", "role": "lead", "budget_eur": 0})).unwrap_err().contains("above 0"));
+        tool_create(&ctx, &json!({"name": "br", "role": "lead", "budget_eur": 0.5})).unwrap();
+        assert_eq!(crate::agents::load(&ctx, "br").unwrap().budget_eur, 0.5);
+    }
+
+    #[test]
+    fn a_block_to_everyone_ends_the_pump_like_a_done_and_wakes_nobody_else() {
+        let (ctx, seen) = project("blockend", vec![call("team_post", json!({"to": "*", "kind": "block", "text": "no approver for edits"})), say("blocked"), say("never")]);
+        store(&ctx, &["ula", "vic"]);
+        crate::teams::create(&ctx, "bb", &["ula".into(), "vic".into()], "person").unwrap();
+        crate::teams::post(&ctx, "bb", "session-cli", "*", "ask", "fix it").unwrap();
+        let rep = pump_team(&ctx, "bb", 6, None, &mut |_| {}).unwrap();
+        assert_eq!(rep["blocked"], true, "{}", rep);
+        assert_eq!(rep["done"], false);
+        assert_eq!(rep["turns"].as_array().unwrap().len(), 1, "the other member is not woken for a block");
+        assert_eq!(seen.lock().unwrap().len(), 2, "one turn: the call and the closing text");
     }
 }

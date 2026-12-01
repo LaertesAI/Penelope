@@ -1042,7 +1042,9 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
     match name {
         "read" | "outline" | "json_query" => {
             let p = target(args, "path");
-            if inside(ctx, &p).is_none() {
+            if inside(ctx, &p).is_none() || crate::protect::is_conversation_path(ctx, &p) {
+                // chat.md, chat.krk, conversation.jsonl and history.json hold model output: a read of them is outside text,
+                // not project text, whatever the file's own level says.
                 return 0;
             }
             match crate::clusters::file_level(ctx, &p) {
@@ -1050,7 +1052,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
                 _ => 1,
             }
         }
-        "grep" | "git_diff" => if level0_files(ctx).is_empty() { 1 } else { 0 },
+        "grep" | "git_diff" => if level0_files(ctx).is_empty() && !(name == "grep" && crate::protect::is_conversation_path(ctx, &target(args, "path"))) { 1 } else { 0 },
         "run" => if (crate::tools::is_safe(&arg(args, "command")) || in_sandbox(ctx)) && level0_files(ctx).is_empty() { 1 } else { 0 },
         "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
