@@ -82,12 +82,20 @@ pub fn tokens(text: &str) -> Vec<String> {
         .map(String::from).collect()
 }
 
+/// The BM25 weight of one term in one document: `n` documents, `df` of them hold the term, it occurs `tf` times in a
+/// document of `len` words, the average length is `avg`. `bm25` and the session index (`sessindex.rs`) share it.
+pub fn bm25_term(n: f64, df: f64, tf: f64, len: f64, avg: f64) -> f64 {
+    let (k1, b) = (1.5, 0.75);
+    if tf == 0.0 { return 0.0; }
+    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+    idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * len / avg))
+}
+
 /// BM25 over small documents. Returns one score per document, in order.
 pub fn bm25(query: &[String], docs: &[Vec<String>]) -> Vec<f64> {
     let n = docs.len() as f64;
     if docs.is_empty() { return Vec::new(); }
     let avg = (docs.iter().map(|d| d.len()).sum::<usize>() as f64 / n).max(1.0);
-    let (k1, b) = (1.5, 0.75);
     let uniq: HashSet<&String> = query.iter().collect();
     let mut df: HashMap<&String, f64> = HashMap::new();
     for q in &uniq {
@@ -95,13 +103,7 @@ pub fn bm25(query: &[String], docs: &[Vec<String>]) -> Vec<f64> {
     }
     docs.iter().map(|d| {
         let len = d.len() as f64;
-        uniq.iter().map(|q| {
-            let tf = d.iter().filter(|t| t == q).count() as f64;
-            if tf == 0.0 { return 0.0; }
-            let f = df[q];
-            let idf = ((n - f + 0.5) / (f + 0.5) + 1.0).ln();
-            idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * len / avg))
-        }).sum()
+        uniq.iter().map(|q| bm25_term(n, df[q], d.iter().filter(|t| t == q).count() as f64, len, avg)).sum()
     }).collect()
 }
 

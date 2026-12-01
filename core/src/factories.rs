@@ -58,7 +58,7 @@ fn safe(name: &str) -> String {
 }
 
 /// A factory name is a profile name: lower case letters, digits, `_` or `-`, at most 32.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && name.len() <= 32
@@ -161,7 +161,7 @@ fn to_value(f: &Factory) -> Value {
 }
 
 /// Every factory, sorted by name. A broken registry is reported by the caller, never silently replaced.
-fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
+pub(crate) fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
     let path = registry_path(ctx);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -210,7 +210,7 @@ fn log_dir(ctx: &Ctx, name: &str) -> PathBuf {
     ctx.root.join("factories").join(safe(name))
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1000).collect()
 }
 
@@ -318,7 +318,7 @@ fn spec_line(spec: &Value) -> String {
 /// The command every timer starts: the normal cluster command, or `factory run NAME` when the spec asks for a yes
 /// before each run. The outer `factory run` asks and only then starts the cluster.
 fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
     if needs_approval_each_run(ctx, &f.profile) {
         return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
                     "factory".to_string(), "run".to_string(), f.name.clone(), "--require-approval".to_string()];
@@ -327,10 +327,15 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 }
 
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
+/// The goal comes after `--`, so a goal such as `--dry` or `--profile x` is read as the goal and never as a flag.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
+    // The timer of the task board has no profile: it runs one pass of the dispatcher.
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(), "task".to_string(), "tick".to_string()];
+    }
     vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
-         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), f.goal.clone()]
+         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), "--".to_string(), f.goal.clone()]
 }
 
 fn runner_text(ctx: &Ctx, f: &Factory) -> String {
@@ -730,10 +735,31 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     Ok(out)
 }
 
+/// The timer of the task board: a factory entry without a profile whose runner is `penelope task tick`. It is created
+/// once; with `yes` the unit is installed into the scheduler of this machine, without it the unit files are only shown.
+pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, String> {
+    let every = normalize_every(every)?;
+    let mut all = load(ctx)?;
+    if all.iter().any(|f| f.name == crate::tasks::TICK_FACTORY) {
+        let existing = find(ctx, crate::tasks::TICK_FACTORY)?;
+        return if yes { install(ctx, &existing.name, false, true) } else { install(ctx, &existing.name, true, false) };
+    }
+    all.push(Factory {
+        name: crate::tasks::TICK_FACTORY.to_string(), base: String::new(), profile: crate::tasks::TICK_PROFILE.to_string(),
+        goal: "Run one pass of the task board dispatcher.".to_string(), every: Some(every), at: None, cron: None, armed: false,
+        installed: String::new(), created: now(), runs: 0, last_run: 0, last_result: String::new(),
+    });
+    save(ctx, &all)?;
+    install(ctx, crate::tasks::TICK_FACTORY, !yes, yes)
+}
+
 /// Sets the permissions of a factory: they narrow every tool call of its runs (`permissions.rs`). An empty object
 /// removes the narrowing, so the runs follow the settings.
 pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, String> {
     let f = find(ctx, name)?;
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return Err(format!("factory {} runs `penelope task tick`, not a cluster, so it has no permissions to set. The cards it starts follow the settings.", name));
+    }
     let clean = crate::permissions::validate(ctx, perms)?;
     let path = ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile));
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read the profile of factory {}: {}", name, e))?;
@@ -767,7 +793,10 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     }
     let all: Vec<Factory> = load(ctx)?.into_iter().filter(|x| x.name != name).collect();
     save(ctx, &all)?;
-    let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    // The task timer has no profile file; a cluster profile that happens to be called `tasks` is not its file.
+    if f.profile != crate::tasks::TICK_PROFILE {
+        let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    }
     Ok(format!("factory {} removed", name))
 }
 
@@ -795,7 +824,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
 pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     // A factory profile that disappeared is reported before a timer would start a broken command.
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if dry && yes {
         return Err("choose --dry (show the units, change nothing) or --yes (install), not both.".to_string());
     }
@@ -873,7 +902,7 @@ pub fn run_with_approval(ctx: &Ctx, name: &str, require: bool) -> Result<String,
 
 fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64) -> Result<String, String> {
     let mut f = find(ctx, name)?;
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if require || needs_approval_each_run(ctx, &f.profile) {
         match approval_with(ctx, &f, timeout) {
             Approval::Yes => {}
@@ -1083,6 +1112,13 @@ fn cron_value(args: &[String], i: &mut usize, inline: Option<String>) -> Result<
 type NewArgs = (String, String, Option<String>, Option<String>, Option<String>, String, bool, bool);
 
 fn parse_new_args(args: &[String]) -> Result<NewArgs, String> {
+    let parsed = parse_new_raw(args)?;
+    if parsed.1.is_empty() { return Err("NOT created. --profile names the cluster profile the factory is copied from.".to_string()); }
+    Ok(parsed)
+}
+
+/// `parse_new_args` without the check for `--profile`: a hosted factory may leave the profile to the server.
+pub(crate) fn parse_new_raw(args: &[String]) -> Result<NewArgs, String> {
     let (mut name, mut profile) = (String::new(), String::new());
     let (mut every, mut at, mut cron, mut goal) = (None, None, None, String::new());
     let (mut dry, mut yes) = (false, false);
@@ -1110,7 +1146,6 @@ fn parse_new_args(args: &[String]) -> Result<NewArgs, String> {
     }
     if goal.trim().is_empty() && !goal_words.is_empty() { goal = goal_words.join(" "); }
     if name.is_empty() { return Err("NOT created. usage: factory new NAME --profile P --every 3h|--at HH:MM|--cron \"MIN HOUR DOM MON DOW\"".to_string()); }
-    if profile.is_empty() { return Err("NOT created. --profile names the cluster profile the factory is copied from.".to_string()); }
     Ok((name, profile, every, at, cron, goal, dry, yes))
 }
 
@@ -1119,6 +1154,11 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     match verb {
         "" | "list" => Ok(list_text(ctx)),
         "help" | "--help" | "-h" => Ok(help_text()),
+        "new" if args.iter().any(|a| a == "--cloud") => {
+            let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
+            let (name, profile, every, at, cron, goal, dry, _) = parse_new_raw(&rest)?;
+            crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry)
+        }
         "new" => {
             let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
             new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry, yes)
@@ -1186,6 +1226,23 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
     if args.first().map(String::as_str) != Some("new") || args.iter().any(|a| a == "--dry") || !crate::clarify::can_ask() {
         return cli(ctx, &args);
     }
+    if args.iter().any(|a| a == "--cloud") {
+        let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
+        let (name, profile, every, at, cron, goal, _, _) = parse_new_raw(&rest)?;
+        let mut preset = serde_json::Map::new();
+        if let Some(e) = &every { preset.insert("schedule".to_string(), json!(format!("every {}", normalize_every(e)?))); }
+        if let Some(a) = &at { preset.insert("schedule".to_string(), json!(format!("at {}", normalize_at(a)?))); }
+        if let Some(c) = &cron { preset.insert("schedule".to_string(), json!(format!("cron {}", normalize_cron(c)?))); }
+        if !profile.is_empty() { preset.insert("models".to_string(), json!(format!("{} profile", profile))); }
+        let done = crate::clarify::clarify(ctx, crate::clarify::Kind::Factory, &goal, &preset)?;
+        let schedule = done.spec.get("schedule").unwrap_or("").to_string();
+        let (every, at, cron) = match (every, at, cron) {
+            (None, None, None) => (schedule.strip_prefix("every ").map(str::to_string), schedule.strip_prefix("at ").map(str::to_string),
+                                   schedule.strip_prefix("cron ").map(str::to_string)),
+            other => other,
+        };
+        return crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, false);
+    }
     let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
     let mut preset = serde_json::Map::new();
     if let Some(e) = &every { preset.insert("schedule".to_string(), json!(format!("every {}", normalize_every(e)?))); }
@@ -1224,6 +1281,21 @@ mod tests {
             "max_models": 2, "max_steps": 3, "retries": 0, "worktree": false
         }"#).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn the_task_timer_never_touches_a_cluster_profile_named_tasks() {
+        let (ctx, dir) = ctx();
+        fs::write(dir.join(".penelope/clusters/profiles/tasks.json"), r#"{"name":"tasks","workers":[{"name":"w","role":"worker","task":"mine"}]}"#).unwrap();
+        let said = new_task_timer(&ctx, "1m", false).unwrap();
+        assert!(said.contains("task\" tick") || said.contains("task tick") || said.contains("tick"), "{}", said);
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).unwrap().profile == crate::tasks::TICK_PROFILE);
+        assert!(crate::tasks::TICK_PROFILE.contains('@'), "no profile name can hold an @");
+        let err = set_permissions(&ctx, crate::tasks::TICK_FACTORY, &json!({"web": "deny"})).unwrap_err();
+        assert!(err.contains("no permissions to set"), "{}", err);
+        remove(&ctx, crate::tasks::TICK_FACTORY).unwrap();
+        assert!(dir.join(".penelope/clusters/profiles/tasks.json").is_file(), "the real profile survives");
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).is_err());
     }
 
     #[test]

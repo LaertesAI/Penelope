@@ -596,7 +596,7 @@ pub fn prepare(base: &Value, model: &Value, out: &Path, task: &crate::eval::Task
 
 /// The turn in a child process: `penelope calibrate-one --root ROOT`, working folder and task cwd set to the copy.
 pub fn child_turn(run: &TaskRun) -> Turn {
-    let exe = match std::env::current_exe() {
+    let exe = match crate::platform::self_exe() {
         Ok(e) => e,
         Err(e) => return Turn { error: format!("no executable: {}", e), ..Default::default() },
     };

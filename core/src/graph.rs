@@ -1130,14 +1130,19 @@ pub fn cached_for_query(ctx: &Ctx, query: &str) -> std::sync::Arc<Graph> {
 
 pub fn find_text(ctx: &Ctx, query: &str, limit: usize) -> String {
     let graph = cached_for_query(ctx, query);
-    let pointers = graph.find(query, limit.clamp(1, 20), true);
-    if pointers.is_empty() {
+    let limit = limit.clamp(1, 20);
+    let pointers = graph.find(query, limit, true);
+    // The stored conversations are a fourth kind of node: `session`, level 3 like the notes of the person.
+    let (sessions, _) = crate::sessindex::pointer_lines(ctx, query, limit, true, pointers.len());
+    if pointers.is_empty() && sessions.is_empty() {
         return format!("unknown: nothing stored about \"{}\"; note it after the session with memory_add or /note", one_line(query, 80));
     }
-    pointers.iter().enumerate().map(|(i, p)| {
+    let mut rows: Vec<String> = pointers.iter().enumerate().map(|(i, p)| {
         format!("{}. {} · {} · \"{}\" · {} · L{} {} · score {:.2}{}", i + 1, p.id, p.title, p.line, p.path, p.level, p.scope, p.score,
                 match read_hint(&p.id) { h if h.is_empty() => String::new(), h => format!(" · read: {}", h) })
-    }).collect::<Vec<_>>().join("\n")
+    }).collect();
+    rows.extend(sessions);
+    rows.join("\n")
 }
 
 // ---------------------------------------------------------------- export

@@ -1,5 +1,21 @@
 # Penelope as a cluster framework
 
+## At a glance
+
+Penelope does not start one model that calls other models. An **orchestrator** model splits a goal and creates 1 to 4 **clusters**. A cluster is a group of parts (workers, an optional validator) with one job, one shared `memory.md` and its own budget. The pieces, with where each one is described:
+
+| Piece | What it is | Command | Details |
+|---|---|---|---|
+| Orchestrator | the model that plans, creates and kills clusters and reads their reports; a hanging cluster is killed and respawned with a prompt that names where it got stuck | `/cluster GOAL`, `penelope cluster run GOAL` | [Parts](#parts), [Lifecycle](#lifecycle) |
+| Profile | the parts of a cluster: names, roles, models, validator, retries, depth; built-ins `coding`, `backend`, `frontend`, `live-test`, `research`, `solo` | `penelope cluster profiles` | [Cluster profile](#cluster-profile) |
+| Cascade | a small model works first, a stronger model reruns only the parts that failed after the validator's final FAIL | profile field `escalate_model` | [Cascade](#cascade) |
+| Factory | a profile with a schedule and one purpose, run by an operating-system timer, with an approval per run if the spec asks for it | `penelope factory new/list/install/run/stop/approve` | [Factories](#factories) |
+| Workflow | a small script that steers several agents in fixed steps, run in a sandbox without network | `penelope workflow run` | [`WORKFLOWS.md`](WORKFLOWS.md) |
+| App | a small HTML page with data from `.penelope/`, installed after a check of its scripts and a yes; built-in examples `token-budget` and `cluster-view` | `penelope app list/install/open/new` | [`MODS.md`](MODS.md), `apps/` |
+| Mod | a folder with a manifest that changes the interface (theme, labels, hidden panels); it runs no code | `/mod on NAME`, `penelope mod list` | [`MODS.md`](MODS.md) |
+
+Measured so far: a first test with 50 tasks where a Haiku cluster solved 39 and Sonnet alone 35 (p = 0.125, no proven lead), and SWE-bench 50 where the cascade solved 2 tasks fewer than Sonnet alone at 2.2 times the cost. See [`RESEARCH.md`](RESEARCH.md).
+
 Written on 2026-11-25 from the user's description. Status: the first working layer is built in `cli/src/clusters.rs`
 (profiles, parts, reports, one memory file, validator retry, dependencies, parallel execution and the cluster tools).
 `PLAN.md` and `ROADMAP.md` still describe the older agent layer; the cluster layer is the target architecture for the

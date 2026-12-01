@@ -24,10 +24,10 @@ use std::sync::{Arc, Mutex};
 
 /// The kinds of event. `question_waiting` has no producer yet; the kind is reserved for the front ends.
 pub const KINDS: &[&str] = &["factory_done", "factory_failed", "cluster_done", "workflow_done", "memory_updated", "skill_learned",
-                             "question_waiting", "message", "factory_suggestion", "factory_refused"];
+                             "question_waiting", "message", "factory_suggestion", "factory_refused", "task_done", "task_blocked"];
 
 /// The kinds that show a desktop notification when `notify.kinds` is not set.
-pub const NOTIFY_KINDS: &[&str] = &["factory_done", "factory_failed", "cluster_done", "workflow_done", "message"];
+pub const NOTIFY_KINDS: &[&str] = &["factory_done", "factory_failed", "cluster_done", "workflow_done", "message", "task_blocked"];
 
 /// Above this many lines the file is cut to `KEEP`.
 const MAX_LINES: usize = 2000;
@@ -999,10 +999,13 @@ mod tests {
         assert!(said.starts_with("forgotten at"), "{}", said);
         assert!(crate::tools::memory_forget(&ctx, "no such text anywhere", "project").starts_with("no note holds"));
         let trace: Vec<crate::tools::Call> = (1..=6).map(|i| ("run".to_string(), format!("cargo test --test {}", i), true, "output".to_string())).collect();
-        let name = crate::skills::from_trace(&ctx, "Run the six test files and report failures", &trace).unwrap();
+        crate::skillworth::seed_seen(&ctx);
+        let rs: Vec<crate::tools::Call> = trace.iter().take(3).map(|(t, d, o, r)| (t.clone(), format!("{} src/lib.rs", d), *o, r.clone())).collect();
+        assert!(crate::skillworth::observe(&ctx, "inbox-session", "Run the six test files and report failures", &rs, None).is_some());
+        let name = crate::skills::list(&ctx)[0].0.clone();
         let events = list(&ctx, false, None, 10);
         assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["skill_learned", "memory_updated", "memory_updated"]);
-        assert_eq!((events[0]["ref"].as_str(), events[0]["title"].as_str()), (Some(name.as_str()), Some("Skill run-six-test-files learned")));
+        assert_eq!((events[0]["ref"].as_str(), events[0]["title"].as_str()), (Some(name.as_str()), Some(format!("Skill {} learned", name).as_str())));
         assert!(events[2]["text"].as_str().unwrap().starts_with("note at ") && events[1]["text"].as_str().unwrap().contains("taken back"));
         assert!(!json(&ctx).to_string().contains("plum"), "the inbox holds no note text");
         let _ = fs::remove_dir_all(&dir);

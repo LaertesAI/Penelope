@@ -24,6 +24,7 @@ pub fn default_config() -> Value {
         "eurykleia": "on",
         "check": {"mode": "gate", "module_tests": "", "run": "", "candidates": 3, "models": ["weak"], "timeout": 300, "budget": 1200, "nudges": 1},
         "delegate": "auto",
+        "tasks": {"max_in_progress": 1, "retries": 2, "stale_secs": 120, "heartbeat_secs": 10, "timeout_secs": 3600, "cluster_stale_secs": 900},
         "search": {"kind": "auto", "url": "", "api_key_env": "BRAVE_API_KEY", "tavily_api_key_env": "TAVILY_API_KEY",
                    "exa_api_key_env": "EXA_API_KEY", "firecrawl_api_key_env": "FIRECRAWL_API_KEY", "fanout": true,
                    "cache": true, "cache_ttl": 3600, "limit": 8, "language": "en", "safe": true,
@@ -36,6 +37,7 @@ pub fn default_config() -> Value {
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
+        "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},
@@ -60,7 +62,7 @@ pub fn default_config() -> Value {
         "global_memory": null,
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "ask": {"timeout_secs": 900, "clarify": "often", "refine": "auto"},
         "permissions": {},
         "hooks": {},
         "hooks_enabled": true,
@@ -242,7 +244,7 @@ fn apply_policy_env(cfg: &mut Value) {
 
 fn apply_policy(cfg: &mut Value, run: Option<&str>, edit: Option<&str>) {
     for (key, value, allowed) in [
-        ("run_policy", run, &["safe", "all"][..]),
+        ("run_policy", run, &["safe", "all", "ask"][..]),
         ("edit_policy", edit, &["ask", "all", "never"][..]),
     ] {
         if let Some(value) = value.map(str::trim).filter(|v| allowed.contains(v)) {

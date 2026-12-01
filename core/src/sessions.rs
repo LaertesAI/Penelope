@@ -86,6 +86,10 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         if !mode.is_empty() {
             entry["mode"] = json!(mode);
         }
+        // The branch of the project folder after the turn: the list shows whether it is pushed and its pull request.
+        if let Some(branch) = crate::git::current_branch(&crate::git::project_dir(ctx)) {
+            entry["branch"] = json!(branch);
+        }
         all.push(entry);                 // the list is ordered by the last turn, newest at the end
         while all.len() > 200 {          // the oldest entry goes; a pinned one stays while any other can go
             let at = all.iter().position(|s| s["pinned"] != json!(true)).unwrap_or(0);
@@ -118,8 +122,8 @@ pub fn list_with(ctx: &Ctx, include_archived: bool) -> String {
             continue;
         }
         let marks = format!("{}{}", if s["pinned"] == json!(true) { " [pinned]" } else { "" }, if s["archived"] == json!(true) { " [archived]" } else { "" });
-        out.push_str(&format!("{:>3}  {} UTC  {:>3} turns  {:>8} tokens in  {}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
-                              s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), s["title"].as_str().unwrap_or(""), marks));
+        out.push_str(&format!("{:>3}  {} UTC  {:<7}  {:>3} turns  {:>8} tokens in  {}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
+                              state_of(s), s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), s["title"].as_str().unwrap_or(""), marks));
     }
     out.push_str("\npenelope chat --resume N goes on with session N.\n");
     if hidden > 0 {
@@ -144,6 +148,8 @@ fn transcript_path(ctx: &Ctx, id: &str) -> std::path::PathBuf {
 pub fn save_transcript(ctx: &Ctx, id: &str, items: &[Value]) {
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
     let _ = fs::write(transcript_path(ctx, id), serde_json::to_string(items).unwrap());
+    // The search index follows the transcript: the words of this session are replaced after each recorded turn.
+    crate::sessindex::update(ctx, id, items);
 }
 
 pub fn load_transcript(ctx: &Ctx, id: &str) -> Vec<Value> {
@@ -192,6 +198,7 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
         let _ = fs::remove_file(history_path(ctx, id));
         crate::files::drop_session_undo(ctx, id);
         crate::gates::save_session(ctx, id, None);
+        crate::sessindex::remove(ctx, id);
     }
     found && done.is_ok()
 }
@@ -208,6 +215,36 @@ fn change(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Value)) -> Result<(), String>
         None => false,
     })?;
     if found { Ok(()) } else { Err(format!("no session {}. penelope sessions lists them.", id)) }
+}
+
+/// The states of a session as the interfaces show them: a turn runs, the last turn ended, the person stopped it, it
+/// failed. `stopped` also stands for a turn whose process is gone (the window closed, the process was killed).
+pub const STATES: [&str; 4] = ["running", "done", "stopped", "failed"];
+
+/// Stores the state of one session with this process as its owner. A session that is not stored yet (its first turn
+/// still runs) is left alone; nothing fails because of a state.
+pub fn set_state(ctx: &Ctx, id: &str, state: &str) {
+    if id.is_empty() || !STATES.contains(&state) {
+        return;
+    }
+    let _ = change(ctx, id, |s| {
+        s["state"] = json!(state);
+        s["state_pid"] = json!(std::process::id());
+        s["state_at"] = json!(now());
+    });
+}
+
+/// The state to show: a `running` turn whose process no longer lives counts as `stopped`. An entry from before the
+/// states existed counts as `done`.
+pub fn state_of(entry: &Value) -> &'static str {
+    let state = STATES.iter().find(|s| entry["state"].as_str() == Some(**s)).copied().unwrap_or("done");
+    if state == "running" {
+        let pid = entry["state_pid"].as_u64().unwrap_or(0);
+        if pid != u64::from(std::process::id()) && !crate::platform::process_alive(pid, "penelope") {
+            return "stopped";
+        }
+    }
+    state
 }
 
 /// Gives a session a new name, at most 120 characters on one line. An empty name is refused.
@@ -237,9 +274,18 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
     if !load(ctx).iter().any(|s| s["id"].as_str() == Some(id)) {
         return Err(format!("no session {}. penelope sessions lists them.", id));
     }
-    if load_history(ctx, id).is_none() {
-        return Err("NOT forked. This session runs in the claude command, which keeps the messages itself and cannot be copied. Start a new session and bring the context over.".to_string());
-    }
+    // A session of the claude command keeps its messages in the claude command. Its fork goes on from the transcript:
+    // the requests and answers become the history, and the next turn carries them as text into a new claude session.
+    let rebuilt = match load_history(ctx, id) {
+        Some(_) => None,
+        None => {
+            let h = history_from_transcript(&load_transcript(ctx, id));
+            if h.is_empty() {
+                return Err("NOT forked. This session runs in the claude command and its transcript holds no answered request to go on from. Start a new session.".to_string());
+            }
+            Some(h)
+        }
+    };
     let new = new_id();
     let mut created = false;
     update(ctx, |all| {
@@ -254,6 +300,9 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
         entry["archived"] = json!(false);
         entry["pinned"] = json!(false);
         entry["eur"] = json!(0.0);
+        if rebuilt.is_some() {
+            entry["from_transcript"] = json!(true);
+        }
         all.push(entry);
         created = true;
         true
@@ -263,9 +312,94 @@ pub fn fork(ctx: &Ctx, id: &str) -> Result<String, String> {
     }
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
     let _ = fs::copy(transcript_path(ctx, id), transcript_path(ctx, &new));
-    let _ = fs::copy(history_path(ctx, id), history_path(ctx, &new));
+    match &rebuilt {
+        Some(h) => save_history(ctx, &new, "openai", "", h),
+        None => { let _ = fs::copy(history_path(ctx, id), history_path(ctx, &new)); }
+    }
     crate::gates::copy_session(ctx, id, &new);
     Ok(new)
+}
+
+/// A fork that keeps the session only up to its `n`-th message of the person (0 is the first): the copy is cut there
+/// (see `cut_before`), the original stays as it was. A cut that fails removes the copy again.
+pub fn fork_at(ctx: &Ctx, id: &str, n: usize) -> Result<String, String> {
+    let new = fork(ctx, id)?;
+    if let Err(e) = cut_before(ctx, &new, n) {
+        delete(ctx, &new);
+        return Err(e.replacen("NOT cut.", "NOT forked.", 1));
+    }
+    Ok(new)
+}
+
+/// The history a session of the claude command goes on from after a fork or a cut: the requests and answers of its
+/// transcript as chat-completions messages, tool cards as one line. Transcript items come as `{k, t}` (the window) or
+/// as `{role, text}` (the terminal).
+fn history_from_transcript(items: &[Value]) -> Vec<Value> {
+    let kt: Vec<Value> = items.iter().map(|i| {
+        if i["k"].is_string() {
+            return i.clone();
+        }
+        let k = if is_user_item(i) { "user" } else if is_answer_item(i) { "reply" } else { "" };
+        json!({"k": k, "t": i[text_field(i)].as_str().unwrap_or("")})
+    }).collect();
+    crate::histconv::from_transcript(&kt)
+}
+
+/// True for an item of the transcript that holds an answer of the agent.
+fn is_answer_item(i: &Value) -> bool {
+    i["k"].as_str() == Some("reply") || i["role"].as_str() == Some("assistant") || i["type"].as_str() == Some("assistant")
+}
+
+/// Cuts a session before its `n`-th message of the person (0 is the first): that message and everything after it
+/// leave the transcript, and the history loses the turns of the answered ones among them (a failed turn left no
+/// exchange in the history). When the history holds fewer turns than that, because a summary replaced older turns, it is
+/// built again from the kept transcript. A session of the claude command has no history Penelope can cut; it gets one
+/// from the kept transcript and is marked `from_transcript`, so its next turn carries that text into a new claude
+/// session. A front end may then drop the old entry. A claude session with no answered turn left is refused: there is
+/// nothing to go on from. Returns how many messages of the person were dropped.
+pub fn cut_before(ctx: &Ctx, id: &str, n: usize) -> Result<usize, String> {
+    if !load(ctx).iter().any(|s| s["id"].as_str() == Some(id)) {
+        return Err(format!("no session {}. penelope sessions lists them.", id));
+    }
+    let mut items = load_transcript(ctx, id);
+    let users: Vec<usize> = items.iter().enumerate().filter(|(_, i)| is_user_item(i)).map(|(k, _)| k).collect();
+    let Some(&at) = users.get(n) else {
+        return Err(format!("NOT cut. Session {} holds {} messages of the person; there is none at position {}.", id, users.len(), n + 1));
+    };
+    // A request counts as a turn of the history when an answer follows it before the next request.
+    let answered = |k: usize| {
+        let end = users.iter().find(|&&u| u > users[k]).copied().unwrap_or(items.len());
+        items[users[k] + 1..end].iter().any(is_answer_item)
+    };
+    let dropped_turns = (n..users.len()).filter(|&k| answered(k)).count();
+    let dropped = users.len() - n;
+    items.truncate(at);
+    // A history built from a transcript before (a cut or forked claude session) is built again from the kept part.
+    let from_transcript = load(ctx).iter().any(|s| s["id"].as_str() == Some(id) && s["from_transcript"].as_bool() == Some(true));
+    match load_history(ctx, id).filter(|_| !from_transcript) {
+        Some((kind, mut messages)) => {
+            let starts: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(k, _)| k).collect();
+            let model = fs::read_to_string(history_path(ctx, id)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+            if dropped_turns > 0 && starts.len() >= dropped_turns {
+                messages.truncate(starts[starts.len() - dropped_turns]);
+                save_history(ctx, id, &kind, &model, &messages);
+            } else if dropped_turns > 0 {
+                save_history(ctx, id, "openai", &model, &history_from_transcript(&items));
+            }
+        }
+        None => {
+            let h = history_from_transcript(&items);
+            if h.is_empty() {
+                return Err("NOT cut. This session runs in the claude command, and no answered request would stay to go on from. Start a new session.".to_string());
+            }
+            save_history(ctx, id, "openai", "", &h);
+            change(ctx, id, |e| e["from_transcript"] = json!(true))?;
+        }
+    }
+    save_transcript(ctx, id, &items);
+    change(ctx, id, |e| e["turns"] = json!(e["turns"].as_u64().unwrap_or(0).saturating_sub(dropped_turns as u64)))?;
+    Ok(dropped)
 }
 
 /// The text of a message of a stored history, in any wire format.
@@ -348,7 +482,7 @@ pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
         "created": s["started"].as_u64().unwrap_or(0), "updated": s["last"].as_u64().unwrap_or(0),
         "turns": s["turns"].as_u64().unwrap_or(0), "cost_eur": s["eur"].as_f64().unwrap_or(0.0),
         "archived": s["archived"].as_bool().unwrap_or(false), "pinned": s["pinned"].as_bool().unwrap_or(false),
-        "mode": s["mode"].as_str().unwrap_or(""),
+        "mode": s["mode"].as_str().unwrap_or(""), "branch": s["branch"].as_str().unwrap_or(""), "state": state_of(s),
     })).collect();
     rows.sort_by(|a, b| b["pinned"].as_bool().cmp(&a["pinned"].as_bool()).then(b["updated"].as_u64().cmp(&a["updated"].as_u64())));
     json!({"sessions": rows, "archived": archived})
@@ -386,7 +520,23 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         "fork" => {
             let id = id_of()?;
-            Ok(format!("session {} forked as {}\n", id, fork(ctx, &id)?))
+            // --at N keeps the session up to its N-th request (1 is the first): the copy ends before that request.
+            match args.iter().position(|a| a == "--at").and_then(|k| args.get(k + 1)) {
+                Some(n) => {
+                    let n: usize = n.parse().ok().filter(|n| *n >= 1).ok_or("NOT forked. --at takes the number of a request, 1 is the first.")?;
+                    Ok(format!("session {} forked as {} before request {}\n", id, fork_at(ctx, &id, n - 1)?, n))
+                }
+                None => Ok(format!("session {} forked as {}\n", id, fork(ctx, &id)?)),
+            }
+        }
+        "cut" => {
+            let id = id_of()?;
+            let n: usize = args.get(2).and_then(|n| n.parse().ok()).filter(|n| *n >= 1).ok_or("NOT cut. sessions cut ID N drops request N (1 is the first) and everything after it.")?;
+            if !args.iter().any(|a| a == "--yes") {
+                return Err(format!("NOT cut. This drops request {} of session {} and everything after it from the transcript and the history. Add --yes.", n, id));
+            }
+            let dropped = cut_before(ctx, &id, n - 1)?;
+            Ok(format!("session {} cut before request {}: {} requests dropped\n", id, n, dropped))
         }
         "delete" => {
             let id = id_of()?;
@@ -395,7 +545,12 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             if delete(ctx, &id) { Ok(format!("session {} deleted\n", id)) } else { Err(format!("no session {}", id)) }
         }
-        other => Err(format!("unknown sessions command {}. The commands are list, --all, rename, archive, unarchive, pin, unpin, fork and delete.", other)),
+        "search" => {
+            let query = args[1..].join(" ");
+            if query.trim().is_empty() { return Err("usage: penelope sessions search WORDS".to_string()); }
+            Ok(crate::sessindex::text(ctx, &query, 10))
+        }
+        other => Err(format!("unknown sessions command {}. The commands are list, --all, search, rename, archive, unarchive, pin, unpin, fork, cut and delete.", other)),
     }
 }
 
@@ -569,6 +724,55 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_drops_the_request_and_what_follows_from_transcript_and_history() {
+        let (ctx, root) = two_sessions("cut");
+        // request 3 failed: it is in the transcript, the history holds no exchange for it
+        let mut items = load_transcript(&ctx, "api-a");
+        items.push(json!({"role": "user", "text": "q3 that failed"}));
+        save_transcript(&ctx, "api-a", &items);
+        assert!(cut_before(&ctx, "api-a", 3).unwrap_err().contains("holds 3 messages of the person"));
+        assert_eq!(cut_before(&ctx, "api-a", 1).unwrap(), 2, "q2 and q3 leave");
+        let (_, messages) = load_history(&ctx, "api-a").unwrap();
+        assert_eq!((messages.len(), messages[1]["content"].as_str()), (2, Some("a1")), "only the answered turn 2 leaves the history");
+        assert_eq!(load_transcript(&ctx, "api-a").len(), 2);
+        assert_eq!(pick(&ctx, "api-a").unwrap()["turns"], 1);
+        assert!(pick(&ctx, "api-a").unwrap().get("from_transcript").is_none(), "an endpoint session keeps its own history");
+        assert!(cut_before(&ctx, "nope", 0).unwrap_err().contains("no session nope"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claude_session_is_cut_and_forked_from_its_transcript() {
+        let (ctx, root) = two_sessions("cutclaude");
+        record(&ctx, "c0ffee-11", "read the plan", 2, (1, 1)).unwrap();
+        let items = vec![json!({"k": "user", "t": "read the plan"}), json!({"k": "tool", "name": "read", "detail": "plan.md"}),
+                         json!({"k": "reply", "t": "the plan has 3 steps"}), json!({"k": "user", "t": "do step 1"}), json!({"k": "reply", "t": "done"})];
+        save_transcript(&ctx, "c0ffee-11", &items);
+        // nothing answered would stay: refused, and the transcript is untouched
+        assert!(cut_before(&ctx, "c0ffee-11", 0).unwrap_err().starts_with("NOT cut."));
+        assert_eq!(load_transcript(&ctx, "c0ffee-11").len(), 5);
+        // a fork before request 2 keeps request 1 with its answer; the original stays whole
+        let copy = fork_at(&ctx, "c0ffee-11", 1).unwrap();
+        assert_eq!((load_transcript(&ctx, &copy).len(), load_transcript(&ctx, "c0ffee-11").len()), (3, 5));
+        let (kind, h) = load_history(&ctx, &copy).unwrap();
+        assert_eq!((kind.as_str(), h.len(), h[0]["content"].as_str()), ("openai", 2, Some("read the plan")));
+        assert!(h[1]["content"].as_str().unwrap().contains("read(plan.md)") && h[1]["content"].as_str().unwrap().ends_with("the plan has 3 steps"));
+        let entry = pick(&ctx, &copy).unwrap();
+        assert_eq!((entry["from_transcript"].as_bool(), entry["turns"].as_u64()), (Some(true), Some(1)));
+        // the next turn carries the history: the resumed chat holds it
+        assert_eq!(crate::backend::Chat::resume(&ctx, &entry).history().len(), 2);
+        assert!(fork_at(&ctx, "c0ffee-11", 0).unwrap_err().starts_with("NOT forked."));
+        assert_eq!(all(&ctx).iter().filter(|s| s["fork_of"].as_str() == Some("c0ffee-11")).count(), 1, "the failed fork left no entry");
+        // in place: the session itself gets the history and the mark
+        assert_eq!(cut_before(&ctx, "c0ffee-11", 1).unwrap(), 1);
+        assert_eq!(load_history(&ctx, "c0ffee-11").unwrap().1.len(), 2);
+        assert_eq!(pick(&ctx, "c0ffee-11").unwrap()["from_transcript"].as_bool(), Some(true));
+        let refused = cli(&ctx, &["cut".into(), "api-a".into(), "1".into()]).unwrap_err();
+        assert!(refused.starts_with("NOT cut.") && refused.contains("--yes"), "{}", refused);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_fork_of_a_tainted_session_stays_tainted() {
         let (ctx, root) = two_sessions("forktaint");
         crate::gates::save_session(&ctx, "api-a", Some("fetch http://x.example"));
@@ -674,5 +878,15 @@ mod tests {
         assert!(cli(&ctx, &args("rename")).unwrap_err().contains("usage") && cli(&ctx, &args("pin zzz")).unwrap_err().contains("no session zzz"));
         assert!(cli(&ctx, &args("explode")).unwrap_err().contains("unknown sessions command"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_running_state_of_a_gone_process_shows_as_stopped() {
+        let alive = json!({"state": "running", "state_pid": std::process::id()});
+        assert_eq!(state_of(&alive), "running");
+        let gone = json!({"state": "running", "state_pid": 999_999_999u64});
+        assert_eq!(state_of(&gone), "stopped");
+        assert_eq!(state_of(&json!({})), "done", "an old entry");
+        assert_eq!(state_of(&json!({"state": "failed"})), "failed");
     }
 }

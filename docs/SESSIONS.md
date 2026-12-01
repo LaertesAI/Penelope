@@ -15,6 +15,12 @@ an HTTP endpoint lie in `sessions/ID.history.json`. The claude command keeps the
 cost, measured as the change of the euro total of the folder during the turn (a cluster running at the same time
 counts too). `mode` is the work mode of the chat. `fork_of` is set on a fork only.
 
+## Search
+
+`penelope sessions search WORDS` ranks the stored conversations with BM25 over an inverted index
+(`.penelope/session-index.json`). Only what the person typed and what Penelope answered is indexed. `memory_find` shows
+the best sessions after the notes, as pointers with the id `s:SESSION`, level 3. Details: [`TASKS.md`](TASKS.md).
+
 ## For a front end
 
 ```

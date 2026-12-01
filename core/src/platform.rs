@@ -39,6 +39,44 @@ pub fn input_binary() -> PathBuf {
     home().join(".local").join("bin").join("penelope-uinput")
 }
 
+/// The suffix Linux adds to the path of a running program whose file was replaced or removed.
+const DELETED: &str = " (deleted)";
+
+/// This program, for a child process to start: the MCP server of a turn, a scout, an agent step, a workflow run.
+/// An update that replaces the file while Penelope runs makes Linux report the old path with " (deleted)", and no
+/// program of that name exists, so the claude command could not start Penelope's tools. The child then runs the
+/// build of this process through `/proc/PID/exe`, which stays executable while this process lives; without it, the
+/// file now installed at the old path.
+pub fn self_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {}", e))?;
+    Ok(launchable(exe, &format!("/proc/{}/exe", std::process::id()), |p| p.exists()))
+}
+
+/// The installed path of this program, for a command line that outlives this process (the schedule of a factory).
+pub fn installed_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| strip_deleted(&p))
+}
+
+fn strip_deleted(p: &std::path::Path) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_suffix(DELETED)) {
+        Some(s) => PathBuf::from(s),
+        None => p.to_path_buf(),
+    }
+}
+
+/// The path a child can start, for `exe` as the system reported it. `proc_exe` is `/proc/PID/exe` of this process.
+fn launchable(exe: PathBuf, proc_exe: &str, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
+    if !exe.to_string_lossy().ends_with(DELETED) || exists(&exe) {
+        return exe;
+    }
+    let running = PathBuf::from(proc_exe);
+    if cfg!(target_os = "linux") && exists(&running) {
+        return running;
+    }
+    let installed = strip_deleted(&exe);
+    if exists(&installed) { installed } else { exe }
+}
+
 /// A shell command that runs one line. Unix uses `sh -c`, Windows `cmd /S /C "line"`.
 ///
 /// On Windows the line goes to cmd unchanged. `Command::arg` would escape inner quotes as `\"`, which cmd does not
@@ -254,6 +292,55 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_program_starts_its_children_from_the_running_build_or_the_installed_file() {
+        let gone = PathBuf::from("/opt/bin/penelope-desktop (deleted)");
+        let proc_exe = "/proc/42/exe";
+        // a normal path stays as it is
+        assert_eq!(launchable(PathBuf::from("/opt/bin/penelope"), proc_exe, |_| false), PathBuf::from("/opt/bin/penelope"));
+        // the file was replaced by an update: the running build through /proc on Linux, else the new file
+        let both = launchable(gone.clone(), proc_exe, |p| p == std::path::Path::new(proc_exe) || p == std::path::Path::new("/opt/bin/penelope-desktop"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(both, PathBuf::from(proc_exe));
+        } else {
+            assert_eq!(both, PathBuf::from("/opt/bin/penelope-desktop"));
+        }
+        assert_eq!(launchable(gone.clone(), proc_exe, |p| p == std::path::Path::new("/opt/bin/penelope-desktop")), PathBuf::from("/opt/bin/penelope-desktop"));
+        // nothing to start: the reported path goes on, and the start fails with its name
+        assert_eq!(launchable(gone.clone(), proc_exe, |_| false), gone);
+        assert_eq!(strip_deleted(&gone), PathBuf::from("/opt/bin/penelope-desktop"));
+        assert!(!self_exe().unwrap().to_string_lossy().ends_with(DELETED));
+    }
+
+    /// The real case: a program copied to a folder runs, an update replaces its file, and its /proc entry still starts it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_proc_entry_of_a_replaced_program_still_exists_and_starts() {
+        let dir = tmp_dir().join(format!("replaced-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("sleeper");
+        std::fs::copy("/bin/sleep", &prog).unwrap();
+        let mut child = Command::new(&prog).arg("20").spawn().unwrap();
+        // Under a loaded parallel test run the entry may still name the test program for a moment: wait for the exec.
+        let proc_link = format!("/proc/{}/exe", child.id());
+        for _ in 0..200 {
+            if std::fs::read_link(&proc_link).map(|l| l == prog).unwrap_or(false) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::copy("/bin/sleep", dir.join("sleeper.new")).unwrap();
+        std::fs::rename(dir.join("sleeper.new"), &prog).unwrap();          // what an installer does
+        let reported = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+        assert!(reported.to_string_lossy().ends_with(DELETED), "{}", reported.display());
+        let proc_exe = format!("/proc/{}/exe", child.id());
+        let picked = launchable(reported, &proc_exe, |p| p.exists());
+        assert_eq!(picked, PathBuf::from(&proc_exe));
+        assert!(Command::new(&picked).arg("0").status().unwrap().success(), "the old build starts from /proc");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scratch_files_go_to_the_penelope_folder() {

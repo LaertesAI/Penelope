@@ -1862,7 +1862,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     if kind != "claude-cli" {
         return Err(format!("the cluster cannot call the model kind {}", kind));
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::platform::self_exe()?;
     // The log keeps every earlier attempt; this attempt reads its checks from the current end on.
     let log = tool_log_path(ctx, c, part);
     let log_start = tool_log_len(&log);
