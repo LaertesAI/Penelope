@@ -58,6 +58,8 @@ fn a_bad_mode_name_is_a_usage_error_for_ask_and_chat() {
     for args in [&["ask", "--mode", "kitchen", "hello"][..], &["chat", "--mode", "kitchen", "--plain"], &["ask", "--mode"]] {
         let (code, out, err) = run(&dir, &[], args, "");
         assert_eq!(code, 2, "{:?} {} {}", args, out, err);
-        assert!(err.contains("usage: penelope") && err.contains("chat|work|agents|code"), "{:?} {}", args, err);
+        // The CLI knows the environments code and agents; chat and work live in Desktop (since ce150eb).
+        assert!(err.contains("usage: penelope") || err.contains("unknown mode"), "{:?} {}", args, err);
+        assert!(err.contains("code") && err.contains("agents"), "{:?} {}", args, err);
     }
 }

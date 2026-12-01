@@ -470,6 +470,10 @@ pub fn clear_allowed(ctx: &Ctx) -> String {
 }
 
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
+    // Best effort: the state folder and the files that hold the person's decisions are not for a command of a model.
+    if let Some(refusal) = crate::protect::command_refusal(ctx, command) {
+        return Some(refusal);
+    }
     // A role that has no `run` tool (a tool or filter part of a cluster) gets that reason, not the safe list.
     let role = crate::route::current_role();
     if !crate::route::may_call(&role, "run") {

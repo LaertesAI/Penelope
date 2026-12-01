@@ -210,6 +210,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
     let had_desktop = prev.and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false);
     let email = prev.and_then(|a| a["email"].as_str()).unwrap_or("").to_string();
     let mail_access = prev.and_then(|a| a["mail_access"].as_str()).unwrap_or("none").to_string();
+    let user_desktop = prev.and_then(|a| a["user_desktop"].as_bool()).unwrap_or(false);
     let execution_host = prev.and_then(|a| a["execution_host"].as_str()).unwrap_or("local").to_string();
     let allowed_apps: Vec<Value> = prev
         .and_then(|a| a["allowed_apps"].as_array())
@@ -220,7 +221,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                     "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
                     "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
                     "archived": was_archived, "virtual_desktop": had_desktop,
-                    "email": email, "mail_access": mail_access,
+                    "email": email, "mail_access": mail_access, "user_desktop": user_desktop,
                     "execution_host": execution_host, "allowed_apps": allowed_apps}));
     all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
@@ -417,6 +418,57 @@ pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value
     let mut rows = rows_json(ctx);
     rows["capacity"] = probe_desktop_capacity(ctx);
     Ok(rows)
+}
+
+fn entry_of(ctx: &Ctx, name: &str) -> Option<Value> {
+    let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    all.into_iter().find(|a| a["name"].as_str() == Some(name))
+}
+
+/// True when the person switched `user_desktop` on for this agent: it may use the person's own desktop without a
+/// fresh release of the cursor.
+pub fn user_desktop(ctx: &Ctx, name: &str) -> bool {
+    entry_of(ctx, name).and_then(|a| a["user_desktop"].as_bool()).unwrap_or(false)
+}
+
+/// The `mail_access` of a stored agent: `none`, `ask` or `allow`.
+pub fn mail_access(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name).and_then(|a| a["mail_access"].as_str().map(str::to_string)).unwrap_or_else(|| "none".to_string())
+}
+
+/// True when the agent in the `agents.json` of this root runs on a hosted machine.
+pub fn is_hosted_at(root: &std::path::Path, name: &str) -> bool {
+    let all: Vec<Value> = fs::read_to_string(root.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    all.iter().any(|a| a["name"].as_str() == Some(name) && a["execution_host"].as_str() == Some("hosted"))
+}
+
+/// The display a hosted agent works on: the one of the machine it runs on (`DISPLAY` of the worker), when that machine
+/// has one. The agent has the whole machine, so this display is its sandbox and needs no release.
+fn hosted_display(ctx: &Ctx, name: &str) -> Option<String> {
+    if !is_hosted_at(&ctx.root, name) {
+        return None;
+    }
+    std::env::var("DISPLAY").ok().filter(|d| !d.trim().is_empty())
+}
+
+#[cfg(test)]
+pub fn hosted_display_for_test(ctx: &Ctx, name: &str) -> Option<String> {
+    hosted_display(ctx, name)
+}
+
+/// True when a stored agent has a virtual desktop and runs on this PC (a hosted agent has the whole machine).
+pub fn wants_virtual_display(ctx: &Ctx, name: &str) -> bool {
+    entry_of(ctx, name).map(|a| a["virtual_desktop"].as_bool().unwrap_or(false) && a["execution_host"].as_str() != Some("hosted")).unwrap_or(false)
+}
+
+/// The person's toggle: the agent may use the person's own desktop.
+pub fn set_user_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<(), String> {
+    let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(name)) else {
+        return Err(format!("no stored agent '{}'", name));
+    };
+    entry["user_desktop"] = json!(enabled);
+    fs::write(registry(ctx), serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("cannot write agents.json: {}", e))
 }
 
 /// Configures an agent's default registration email, mail client access, and host policy (`local` vs `hosted`).
@@ -732,6 +784,9 @@ fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &st
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);
     }
+    for (k, v) in crate::cursor::child_env() {
+        env[k] = json!(v);
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\
@@ -795,6 +850,19 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
     DEPTH.with(|d| d.set(d.get() + 1));
     let _depth = DepthGuard;
     crate::crew::clear(ctx);
+    // The agent's own virtual display, when it has one and this PC runs it. It stops when the run ends. Without Xvfb
+    // the run goes on without a display, and the cursor then needs the person's release.
+    let mut display_note = String::new();
+    let virtual_display = if wants_virtual_display(ctx, &spec.name) {
+        match crate::screen::VirtualDisplay::start(ctx, &spec.name) {
+            Ok(d) => Some(d),
+            Err(e) => { display_note = format!("\nNo virtual desktop: {}\n", e); None }
+        }
+    } else {
+        None
+    };
+    let display = virtual_display.as_ref().map(|d| d.display.clone()).or_else(|| hosted_display(ctx, &spec.name));
+    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display));
     let servers = spec.mcp.clone();
     let _mcp = McpGuard::new(&servers);
     let (steps, routing) = routed_plan(ctx, spec);
@@ -802,6 +870,10 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
                           spec.name, spec.role, spec.thinking, spec.goal, steps.len(), spec.max_sub_agents, spec.max_parallel, spec.max_steps,
                           routing.map(|r| format!(" {}", r)).unwrap_or_default(),
                           if spec.mcp.is_empty() { String::new() } else { format!(" MCP: {}.", spec.mcp.join(", ")) });
+    out.push_str(&display_note);
+    if let Some(d) = &virtual_display {
+        out.push_str(&format!("Virtual desktop {} for this run.\n", d.display));
+    }
     let before = crate::cost::total_eur(ctx);
     let mut previous = String::new();
     let mut log = Vec::new();
@@ -1050,6 +1122,26 @@ mod tests {
         set_policy(&ctx, "scout1", "scout1@example.com", "allow", "hosted", &[]).unwrap();
         assert_eq!(app_allowed_for_agent(&ctx, "scout1", "terminal").unwrap(), true);
         assert_eq!(app_allowed_for_agent(&ctx, "scout1", "anything").unwrap(), true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_gets_a_virtual_display_only_when_it_has_one_and_runs_here() {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-vd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        save(&ctx, &parse("$vd1(role=worker,goal=\"check\")").unwrap()).unwrap();
+        assert!(!wants_virtual_display(&ctx, "vd1") && !wants_virtual_display(&ctx, "nobody"));
+        assert_eq!(mail_access(&ctx, "vd1"), "none");
+        let mut all: Vec<Value> = serde_json::from_str(&fs::read_to_string(registry(&ctx)).unwrap()).unwrap();
+        all[0]["virtual_desktop"] = json!(true);
+        fs::write(registry(&ctx), serde_json::to_string(&all).unwrap()).unwrap();
+        assert!(wants_virtual_display(&ctx, "vd1"));
+        set_policy(&ctx, "vd1", "", "allow", "hosted", &[]).unwrap();
+        assert!(!wants_virtual_display(&ctx, "vd1"), "a hosted agent has the whole machine");
+        assert_eq!(mail_access(&ctx, "vd1"), "allow");
+        assert!(!user_desktop(&ctx, "vd1"));
+        assert!(set_user_desktop(&ctx, "nobody", true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

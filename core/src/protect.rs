@@ -1,0 +1,192 @@
+//! Files and commands that Penelope's own tools keep away from a model.
+//!
+//! Penelope trusts a few files for its decisions: the settings (`config.json`), the agents (`agents.json`, with
+//! `user_desktop` and `mail_access`), the factories (`factories.json`) and the state folder. A model must not write them
+//! with `write`, `edit` or the file tools of an MCP server, and must not name them in a command it starts with `run` or
+//! `job_start`. The command check is best effort: a shell can build a path in many ways, and a model with an
+//! unrestricted shell can always run `xdotool` itself. That is the job of the shell policy. What this module settles is
+//! that no tool of Penelope offers the way around the person.
+
+use crate::config::Ctx;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// The files in a `.penelope` folder that decide something.
+const DECIDING_FILES: [&str; 3] = ["agents.json", "factories.json", "config.json"];
+
+/// True for a path in the state folder, or one of the deciding files of a project. Both sides are resolved through every
+/// existing folder first, so `x/../state/...` and a symlink in the project give the same answer as the plain path.
+pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = crate::files::real_target(p);
+    let state = crate::files::real_target(&crate::autoroute::state_dir());
+    if real.starts_with(&state) {
+        return true;
+    }
+    let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
+    if !DECIDING_FILES.contains(&name) {
+        return false;
+    }
+    let own = crate::files::real_target(&ctx.root);
+    let home_penelope = crate::files::real_target(&crate::platform::penelope_home());
+    match real.parent() {
+        Some(dir) => dir == own || dir == home_penelope || dir.file_name().map(|n| n == ".penelope").unwrap_or(false),
+        None => false,
+    }
+}
+
+/// The refusal text for a protected path, or None.
+pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
+    is_protected_path(ctx, p).then(|| format!("NOT written: {} holds a decision of the person (state folder, agents, factories or settings). Only the person changes it, in the app or with a penelope command.", p.display()))
+}
+
+/// The words of a command or a path argument that point at the protected files. Best effort: text such as
+/// `$HOME/.pene""lope/state` or a variable that holds the path passes. A model that needs the shell for this has the
+/// shell policy against it, not this list.
+fn protected_words(ctx: &Ctx) -> Vec<String> {
+    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json",
+                                  "penelope_decisions", "penelope-decisions"].iter().map(|s| s.to_string()).collect();
+    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json")] {
+        words.push(p.to_string_lossy().to_lowercase());
+    }
+    words
+}
+
+/// The refusal for a shell command that names the state folder or a deciding file, or None.
+pub fn command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
+    let low = command.to_lowercase();
+    let hit = protected_words(ctx).into_iter().find(|w| !w.is_empty() && low.contains(w.as_str()))?;
+    Some(format!("NOT run. The command names {}, a place where Penelope keeps the decisions of the person. Change it in the app or with a penelope command; \
+                  this check is best effort and does not replace the shell policy.", hit))
+}
+
+/// The refusal for an MCP tool whose arguments hold a path in the state folder or a deciding file, or None. Every
+/// string of the arguments is tested, resolved against the project folder.
+pub fn args_refusal(ctx: &Ctx, args: &Value) -> Option<String> {
+    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    strings(args, &mut all);
+    let base: PathBuf = ctx.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    for s in all {
+        if s.len() > 4096 || s.contains('\n') {
+            continue;
+        }
+        let path = if let Some(rest) = s.strip_prefix("file://") { PathBuf::from(rest) } else { PathBuf::from(s) };
+        let full = if path.is_absolute() { path } else { base.join(path) };
+        if is_protected_path(ctx, &full) {
+            return Some(format!("NOT called. The argument {} points at a place where Penelope keeps the decisions of the person.", s));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn project(tag: &str) -> (Ctx, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("penelope-protect-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn dotdot_and_symlinks_do_not_hide_the_state_folder_or_the_deciding_files() {
+        let s = crate::cursor::test_state("protect");
+        let (ctx, dir) = project("paths");
+        let approved = s.dir.join("screen-confirm").join("agent-x").join("approved");
+        assert!(is_protected_path(&ctx, &approved));
+        // a path that goes down into another folder and back up
+        let back = s.dir.join("sub").join("..").join("screen-grant.json");
+        assert!(is_protected_path(&ctx, &back), "{}", back.display());
+        // a symlink in the project that leads into the state folder
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&s.dir, dir.join("link")).unwrap();
+            assert!(is_protected_path(&ctx, &dir.join("link").join("screen-confirm").join("agent-x").join("approved")));
+        }
+        for name in ["agents.json", "factories.json", "config.json"] {
+            assert!(is_protected_path(&ctx, &ctx.root.join(name)), "{}", name);
+            assert!(is_protected_path(&ctx, &dir.join(".penelope").join("sub").join("..").join(name)), "{}", name);
+        }
+        assert!(!is_protected_path(&ctx, &dir.join("notes.md")));
+        assert!(!is_protected_path(&ctx, &dir.join("agents.json")), "only the files of a .penelope folder decide");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_names_a_protected_place_is_refused_and_a_plain_one_is_not() {
+        let s = crate::cursor::test_state("protectcmd");
+        let (ctx, dir) = project("cmd");
+        for c in ["echo CODE > ~/.penelope/state/screen-confirm/agent-x/approved", "cat screen-grant.json", "sed -i s/none/allow/ .penelope/agents.json",
+                  "echo {} > .penelope/factories.json", &format!("touch {}/x", s.dir.display())] {
+            assert!(command_refusal(&ctx, c).unwrap().contains("NOT run"), "{}", c);
+        }
+        assert!(command_refusal(&ctx, "cargo test && ls -la").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_arguments_of_an_mcp_tool_are_searched_for_protected_paths() {
+        let s = crate::cursor::test_state("protectargs");
+        let (ctx, dir) = project("args");
+        let hit = serde_json::json!({"path": s.dir.join("screen-confirm/a/approved").display().to_string(), "content": "x"});
+        assert!(args_refusal(&ctx, &hit).is_some());
+        let relative = serde_json::json!({"files": [{"target": ".penelope/agents.json"}]});
+        assert!(args_refusal(&ctx, &relative).is_some());
+        assert!(args_refusal(&ctx, &serde_json::json!({"path": "src/main.rs", "text": "hello"})).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_edit_run_job_and_mcp_refuse_the_places_where_the_person_decides() {
+        let s = crate::cursor::test_state("protectall");
+        let (ctx, dir) = project("all");
+        let approved = s.dir.join("screen-confirm").join("agent-x").join("approved");
+        let plain = approved.display().to_string();
+        let dotdot = format!("{}/x/../screen-confirm/agent-x/approved", s.dir.display());
+        let mut tries = vec![plain.clone(), dotdot, format!("{}/../{}/screen-confirm/agent-x/approved", dir.display(), s.dir.file_name().unwrap().to_string_lossy())];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&s.dir, dir.join("sl")).unwrap();
+            tries.push(dir.join("sl/screen-confirm/agent-x/approved").display().to_string());
+        }
+        for t in &tries {
+            let out = crate::files::write(&ctx, t, "CODE", "");
+            assert!(out.starts_with("NOT written"), "{} -> {}", t, out);
+        }
+        assert!(!approved.exists());
+        // the settings and the person's lists
+        fs::write(ctx.root.join("agents.json"), r#"[{"name":"a","user_desktop":false,"mail_access":"none"}]"#).unwrap();
+        for name in ["agents.json", "factories.json", "config.json"] {
+            let target = ctx.root.join(name).display().to_string();
+            assert!(crate::files::write(&ctx, &target, "[]", "").starts_with("NOT written"), "{}", name);
+        }
+        let via_dots = format!("{}/.penelope/other/../agents.json", dir.display());
+        assert!(crate::files::write(&ctx, &via_dots, "[]", "").starts_with("NOT written"));
+        let edit = crate::files::edit(&ctx, &ctx.root.join("agents.json").display().to_string(),
+                                      &[("\"user_desktop\":false".to_string(), "\"user_desktop\":true".to_string(), false)], "");
+        assert!(edit.starts_with("NOT written"), "{}", edit);
+        assert!(fs::read_to_string(ctx.root.join("agents.json")).unwrap().contains("\"user_desktop\":false"));
+        // run and job_start
+        let echo = format!("echo CODE > {}", plain);
+        assert!(crate::tools::run(&ctx, &echo, "", "").starts_with("NOT run"));
+        assert!(crate::jobs::start(&ctx, &echo, "").starts_with("NOT started"));
+        assert!(!approved.exists());
+        // a file tool of an MCP server
+        let said = crate::mcpclient::call(&ctx, "files", "write_file", &serde_json::json!({"path": plain, "content": "CODE"})).unwrap_err();
+        assert!(said.contains("NOT called") && said.contains("decisions of the person"), "{}", said);
+        // an ordinary file still works
+        let ok = crate::files::write(&ctx, &dir.join("notes.md").display().to_string(), "hello", "");
+        assert!(!ok.starts_with("NOT written"), "{}", ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -114,8 +114,9 @@ impl Client {
     }
 
     /// One message from stdout. Every line must be a JSON-RPC 2.0 message: stdout is protocol only.
+    /// Windows runners start the child and its fake model slower; 15 s ran out there on 1 Dec 2026.
     fn recv(&self) -> Value {
-        let line = self.rx.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| panic!("no message from penelope acp"));
+        let line = self.rx.recv_timeout(Duration::from_secs(if cfg!(windows) { 60 } else { 15 })).unwrap_or_else(|_| panic!("no message from penelope acp"));
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("stdout holds no JSON: {:?} ({})", line, e));
         assert_eq!(value["jsonrpc"], "2.0", "stdout holds no JSON-RPC message: {}", line);
         value

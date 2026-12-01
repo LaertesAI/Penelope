@@ -1884,6 +1884,9 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") { env["PENELOPE_APPROVE_DIR"] = json!(dir); }
     // The validator's MCP server writes every tool call to this file; the cluster reads it after the command ends.
     env["PENELOPE_TOOL_LOG"] = json!(log.to_string_lossy());
+    for (k, v) in crate::cursor::child_env() {
+        env[k] = json!(v);
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);

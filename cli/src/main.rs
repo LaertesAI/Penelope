@@ -459,13 +459,30 @@ fn main() {
         }
         "screen" => {
             let action = args.get(1).cloned().unwrap_or_else(|| "tools".to_string());
-            if action == "desktop-click" {
+            if action == "grant" {
+                // The release is a decision of the person and lives in the memory of the process the person talks to:
+                // the desktop app, or /screen grant in the terminal interface. A command of this process could not hand
+                // it to another process, and a model could run any command here.
+                loom::warn("NOT released. The person releases the cursor in the desktop app or with /screen grant in the terminal interface (penelope).");
+                std::process::exit(2);
+            } else if action == "revoke" {
+                loom::warn("The release lives in the app or the terminal interface. Take it back there: /screen revoke.");
+                std::process::exit(2);
+            } else if action == "status" {
+                println!("{}", cursor::status_text());
+            } else if action == "launch" {
+                let program = args[2..].join(" ");
+                match screen::tool(&ctx, &serde_json::json!({"action": "launch", "program": program})) {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            } else if action == "desktop-click" {
                 let find = args[2..].join(" ");
                 if find.trim().is_empty() {
                     loom::warn("usage: penelope screen desktop-click TEXT (screencodec.desktop must be on)");
                     std::process::exit(2);
                 }
-                match screen_desktop_click(&ctx, &find) {
+                match screen::desktop_click_text(&ctx, &find) {
                     Ok(text) => println!("{}", text),
                     Err(e) => { loom::warn(&e); std::process::exit(2); }
                 }
@@ -766,6 +783,19 @@ fn main() {
                 Ok(res) => println!("${} virtual_desktop={}\n{}", name, on, res["capacity"]["reason"].as_str().unwrap_or("")),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("user-desktop") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("");
+            let on = args.get(3).map(String::as_str).unwrap_or("");
+            if name.is_empty() || !matches!(on, "on" | "off") {
+                loom::warn("usage: penelope agents user-desktop NAME on|off");
+                std::process::exit(2);
+            }
+            // The toggle lets an agent use the person's own desktop without a fresh release. It is a decision of the
+            // person, so it is set in the terminal interface (/agents user-desktop NAME on|off) or the desktop app, in
+            // process. A command of the plain CLI could be run by a model in a shell, with or without a terminal.
+            loom::warn("NOT changed. Switch user-desktop in the terminal interface with /agents user-desktop NAME on|off, or in the desktop app.");
+            std::process::exit(2);
         }
         "agents" if args.get(1).map(String::as_str) == Some("remove") => {
             let name = args.get(2).map(String::as_str).unwrap_or("");
@@ -1430,29 +1460,6 @@ fn main() {
     }
     // A server that lives between calls gets a clean stop when Penelope leaves.
     mcpclient::shutdown();
-}
-
-/// Captures the real screen, clicks the first element whose text holds `find`, captures again. One process, so the
-/// desktop capture and the click share the ScreenCodec session.
-fn screen_desktop_click(ctx: &config::Ctx, find: &str) -> Result<String, String> {
-    let before = screen::tool(ctx, &serde_json::json!({"action": "desktop", "find": find, "level": "lean"}))?;
-    let mut id = None;
-    for line in before.lines() {
-        if !line.to_lowercase().contains(&find.to_lowercase()) {
-            continue;
-        }
-        if let Some(word) = line.split_whitespace().find(|w| {
-            let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            w.len() > 3 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-        }) {
-            id = Some(word.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string());
-            break;
-        }
-    }
-    let Some(id) = id else { return Err(format!("no element with the text \"{}\" on the screen. The capture was:\n{}", find, before)); };
-    let click = screen::tool(ctx, &serde_json::json!({"action": "desktop_click", "id": id}))?;
-    let after = screen::tool(ctx, &serde_json::json!({"action": "desktop", "level": "lean"}))?;
-    Ok(format!("element {} · {}\n{}\n--- after the click ---\n{}", id, find, click, after))
 }
 
 /// Prints a result text. A refusal ("NOT ..." or "no X named ...") exits 2, so a script sees the failure.
