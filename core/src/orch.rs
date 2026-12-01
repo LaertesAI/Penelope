@@ -97,15 +97,36 @@ fn history_path(ctx: &Ctx, cluster: &str, part: &str) -> PathBuf {
     crate::clusters::cluster_dir(ctx, cluster).join(format!("history-{}.json", crate::clusters::safe(part)))
 }
 
-/// Stores the message history of a part under its part id, with the model it was written for. A history over
-/// 1.5 MB is dropped instead of stored.
+/// Drops trailing assistant messages that end on tool calls without their results. A provider refuses a history that
+/// continues after such a message (an error or a stop in the middle of a round leaves one).
+pub fn trim_dangling(messages: &[Value]) -> Vec<Value> {
+    let mut list = messages.to_vec();
+    while let Some(last) = list.last() {
+        let calls = last["role"] == "assistant" && (last["tool_calls"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+            || last["content"].as_array().map(|a| a.iter().any(|b| b["type"] == "tool_use")).unwrap_or(false));
+        if !calls { break; }
+        list.pop();
+    }
+    list
+}
+
+/// Stores the message history of a part under its part id, with the model it was written for. Trailing tool calls
+/// without results are cut. A history over 1.5 MB is dropped instead of stored. A shorter history of the same model does
+/// not replace a longer stored one: a run that started from scratch must not erase the conversation a resume goes on from
+/// (a correction or fix round extends the stored history instead, see `clusters::followup`).
 pub fn save_history(ctx: &Ctx, cluster: &str, part: &str, model: &str, messages: &[Value]) {
+    let messages = trim_dangling(messages);
     let body = json!({"model": model, "messages": messages}).to_string();
     if body.len() > HISTORY_MAX_BYTES {
         let _ = fs::remove_file(history_path(ctx, cluster, part));
         return;
     }
     let path = history_path(ctx, cluster, part);
+    if let Some(old) = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if old["model"].as_str() == Some(model) && old["messages"].as_array().map(|a| a.len()).unwrap_or(0) > messages.len() {
+            return;
+        }
+    }
     if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
     let _ = crate::fslock::write_atomic(&path, body.as_bytes());
 }
@@ -116,7 +137,7 @@ pub fn load_history(ctx: &Ctx, cluster: &str, part: &str, model: &str) -> Option
     if v["model"].as_str() != Some(model) {
         return None;
     }
-    let list = v["messages"].as_array()?.clone();
+    let list = trim_dangling(v["messages"].as_array()?);
     (!list.is_empty()).then_some(list)
 }
 
@@ -239,5 +260,24 @@ mod tests {
         assert!(check_schema(&schema, "{\"files\": [\"a.rs\"]}").unwrap_err().contains("result.ok is required"));
         assert!(check_schema(&schema, "{\"files\": [3], \"ok\": true}").unwrap_err().contains("result.files[0] must be string"));
         assert!(check_schema(&schema, "{\"files\": [], \"ok\": true, \"level\": \"mid\"}").unwrap_err().contains("must be one of: low, high"));
+    }
+
+    #[test]
+    fn a_history_ending_on_unanswered_tool_calls_is_trimmed_and_a_shorter_one_does_not_replace_a_longer_one() {
+        let c = ctx("trim");
+        let ask = json!({"role": "user", "content": "go"});
+        let answer = json!({"role": "assistant", "content": "ok"});
+        let dangling_openai = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]});
+        let dangling_anthropic = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "run", "input": {}}]});
+        assert_eq!(trim_dangling(&[ask.clone(), answer.clone(), ask.clone(), dangling_openai.clone()]).len(), 3);
+        assert_eq!(trim_dangling(&[ask.clone(), dangling_anthropic.clone()]).len(), 1);
+        assert_eq!(trim_dangling(&[ask.clone(), answer.clone()]).len(), 2);
+        save_history(&c, "c4", "w", "m", &[ask.clone(), answer.clone(), ask.clone(), dangling_openai]);
+        assert_eq!(load_history(&c, "c4", "w", "m").unwrap().len(), 3);
+        // a stored history that already ends on tool calls (an older file) is trimmed on load too
+        save_history(&c, "c4", "w", "m", &[ask.clone()]);
+        assert_eq!(load_history(&c, "c4", "w", "m").unwrap().len(), 3, "a shorter history of the same model does not replace it");
+        save_history(&c, "c4", "w", "other", &[ask.clone()]);
+        assert_eq!(load_history(&c, "c4", "w", "other").unwrap().len(), 1, "another model starts its own");
     }
 }

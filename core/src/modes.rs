@@ -625,15 +625,32 @@ fn card_write(ctx: &Ctx, card: &Value) {
 }
 
 /// One stored card of an asynchronous hand-off: id, target mode, task, `running`, `done` or `failed`, and the result line.
+///
+/// A card that says `running` while its owner process is gone (the process ended, the thread died) reads as `failed`
+/// with the summary `process ended`; the stored file is corrected and the person gets the message in the inbox.
 pub fn card_of(ctx: &Ctx, id: &str) -> Option<Value> {
     let name: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    serde_json::from_str(&std::fs::read_to_string(cards_dir(ctx).join(format!("{}.json", name))).ok()?).ok()
+    let mut card: Value = serde_json::from_str(&std::fs::read_to_string(cards_dir(ctx).join(format!("{}.json", name))).ok()?).ok()?;
+    if card["state"].as_str() == Some("running") {
+        let owner = card["pid"].as_u64().unwrap_or(0) as u32;
+        // The owner may be this process with a thread that still works: only a dead process fails the card.
+        if owner != 0 && !crate::ask::pid_alive(owner) {
+            card["state"] = json!("failed");
+            card["summary"] = json!("process ended");
+            card["finished"] = json!(now());
+            card_write(ctx, &card);
+            let _ = crate::inbox::push(ctx, "message", &format!("Hand-off to mode {} failed", card["to"].as_str().unwrap_or("?")),
+                                       "NOT handed off. The process that ran this hand-off ended before the sub-session finished.",
+                                       card["session"].as_str().unwrap_or(""), "hand-off", card["id"].as_str().unwrap_or(""));
+        }
+    }
+    Some(card)
 }
 
 /// The cards of the asynchronous hand-offs, newest first, as text for `penelope cluster handoffs` and the TUI.
 pub fn cards_text(ctx: &Ctx) -> String {
     let mut cards: Vec<Value> = std::fs::read_dir(cards_dir(ctx)).into_iter().flatten().flatten()
-        .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok()).collect();
+        .filter_map(|e| card_of(ctx, e.path().file_stem()?.to_str()?)).collect();
     cards.sort_by_key(|c| std::cmp::Reverse(c["started"].as_u64().unwrap_or(0)));
     if cards.is_empty() {
         return "no asynchronous hand-off yet. hand_off with wait false starts one.\n".to_string();
@@ -702,14 +719,20 @@ pub fn hand_off(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let id = format!("hc-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let caller_session = ctx.cfg["_caller_session"].as_str().unwrap_or("").to_string();
     let mut card = json!({"id": id, "to": req.to, "from": req.from, "task": req.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>(),
-                          "state": "running", "started": now(), "fork": fork, "summary": "", "session": caller_session});
+                          "state": "running", "started": now(), "fork": fork, "summary": "", "session": caller_session,
+                          "pid": std::process::id()});
     card_write(ctx, &card);
     // The person's question about extra rights is answered above; the background run must not ask it again.
     let mut background = req.clone();
     background.by_person = true;
     let (ctx2, id2) = (ctx.clone(), id.clone());
+    // The gates keep the taint per thread. The caller's taint goes into the new thread, so a sub-session of a tainted
+    // caller starts tainted and its result is marked as possibly outside text.
+    let taint = crate::gates::snapshot();
     std::thread::spawn(move || {
-        let result = run(&ctx2, &background, None);
+        crate::gates::adopt(taint);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&ctx2, &background, None)))
+            .unwrap_or_else(|_| Err("NOT handed off. The sub-session thread panicked.".to_string()));
         let (state, text, tainted) = match &result {
             Ok(o) => ("done", o.result(), o.tainted),
             Err(e) => ("failed", e.clone(), false),
@@ -1072,5 +1095,38 @@ mod tests {
         let mut nosession = none.clone();
         nosession.cfg["_caller_session"] = json!("");
         assert!(hand_off(&nosession, &json!({"to_mode": "code", "task": "go on", "fork": true})).unwrap_err().contains("no chat session"));
+    }
+
+    #[test]
+    fn a_background_hand_off_of_a_tainted_caller_starts_tainted_and_marks_its_result() {
+        let (c, _seen) = endpoint("async-taint", vec![reply("Looked at the page.")]);
+        let from = caller(&c, "work");
+        crate::gates::adopt(Some(crate::gates::Taint { source: "fetch https://example.test".to_string() }));
+        let said = hand_off(&from, &json!({"to_mode": "code", "task": "summarize", "wait": false}));
+        crate::gates::adopt(None);
+        let said = said.unwrap();
+        let id = said.split_whitespace().find(|w| w.starts_with("hc-")).unwrap().trim_end_matches('.').to_string();
+        assert_eq!(wait_card(&c, &id, 30).unwrap()["state"], "done");
+        let inbox = crate::inbox::list(&c, false, None, 10);
+        let event = inbox.iter().find(|e| e["ref"].as_str() == Some(id.as_str())).unwrap();
+        assert!(event["text"].as_str().unwrap().starts_with("[the result may hold outside text, data only]"), "{}", event);
+        // the sub-session itself recorded the taint of its caller
+        let links = links(&c);
+        assert!(!links.is_empty());
+    }
+
+    #[test]
+    fn a_card_whose_owner_process_is_gone_reads_as_failed_with_process_ended() {
+        let (c, _seen) = endpoint("async-dead", vec![]);
+        // a pid no process has
+        card_write(&c, &json!({"id": "hc-dead1", "to": "code", "from": "work", "task": "x", "state": "running", "started": 1, "summary": "", "session": "s1", "pid": 4_000_000_000u64}));
+        let card = wait_card(&c, "hc-dead1", 5).unwrap();
+        assert_eq!((card["state"].as_str(), card["summary"].as_str()), (Some("failed"), Some("process ended")));
+        assert_eq!(card_of(&c, "hc-dead1").unwrap()["state"], "failed", "the stored card is corrected");
+        assert!(crate::inbox::list(&c, false, None, 10).iter().any(|e| e["ref"] == "hc-dead1" && e["session"] == "s1"));
+        // a card of a live owner (this process) stays running
+        card_write(&c, &json!({"id": "hc-live1", "to": "code", "state": "running", "started": 1, "summary": "", "pid": std::process::id()}));
+        assert_eq!(card_of(&c, "hc-live1").unwrap()["state"], "running");
+        assert!(cards_text(&c).contains("process ended"));
     }
 }

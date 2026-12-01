@@ -814,10 +814,19 @@ pub fn send_as(ctx: &Ctx, to: &str, text: &str, blocked_by: &[String], refs: &[S
     })
 }
 
-/// The ids in `blocked_by` that are not done yet. A card that left the board counts as done, so a cap eviction never
-/// blocks a card for good.
+/// The ids in `blocked_by` that still hold the card back: blockers that are `open` or `claimed`. A blocker that ended
+/// `done`, `failed` or `vetoed` releases the dependent: a card must not wait for ever on work that will not happen. The
+/// claimer sees which blockers did not end `done` (`failed_blockers`) and decides. A card that left the board counts as
+/// done, so a cap eviction never blocks a card for good.
 fn open_blockers(state: &State, e: &Entry) -> Vec<String> {
-    e.blocked_by.iter().filter(|id| state.get(id).map(|b| b.state != "done").unwrap_or(false)).cloned().collect()
+    e.blocked_by.iter().filter(|id| state.get(id).map(|b| matches!(b.state.as_str(), "open" | "claimed")).unwrap_or(false)).cloned().collect()
+}
+
+/// The blockers of a card that ended `failed` or `vetoed`, with their state, for the message of a claim.
+pub fn failed_blockers(ctx: &Ctx, id: &str) -> Vec<String> {
+    let state = load(ctx);
+    let Some(e) = state.get(id) else { return Vec::new() };
+    e.blocked_by.iter().filter_map(|b| state.get(b).filter(|x| matches!(x.state.as_str(), "failed" | "vetoed")).map(|x| format!("{} ({})", x.id, x.state))).collect()
 }
 
 /// Takes a card. Under `board.lock`, so of two parts that claim at the same moment exactly one wins: the other reads who
@@ -950,7 +959,9 @@ pub fn tool_claim(ctx: &Ctx, a: &Value) -> Result<String, String> {
     match a["state"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         None => {
             let e = claim_as(ctx, id, &actor(), now())?;
-            Ok(format!("claimed {}: {}", e.id, e.text))
+            let failed = failed_blockers(ctx, &e.id);
+            Ok(format!("claimed {}: {}{}", e.id, e.text,
+                       if failed.is_empty() { String::new() } else { format!("\nNote: blockers that did not end done: {}. Check what is missing before you build on them.", failed.join(", ")) }))
         }
         Some(state) => {
             let e = set_state_as(ctx, id, state, &actor(), crate::clusters::current_part().is_none(), now())?;
@@ -1860,5 +1871,20 @@ mod tests {
         let masked = tool_send(&c, &json!({"text": "use key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"})).unwrap();
         assert!(masked.starts_with("sent b-"), "{}", masked);
         assert!(!load(&c).entries.iter().any(|e| e.text.contains("abcdefghijklmnopqrstuvwxyz0123456789")), "a secret never reaches a card");
+    }
+
+    #[test]
+    fn a_failed_or_vetoed_blocker_releases_the_dependent_and_the_claim_names_it() {
+        let c = ctx("released");
+        let a = card(&c, "", "build the base", &[], "session", 10);
+        let b = card(&c, "", "build the base too", &[], "session", 11);
+        let dep = card(&c, "", "use both", &[&a.id, &b.id], "session", 12);
+        claim_as(&c, &a.id, "c1/w1", 13).unwrap();
+        assert!(claim_as(&c, &dep.id, "c1/w2", 14).unwrap_err().contains("waits for"), "a claimed blocker still holds the card");
+        set_state_as(&c, &a.id, "failed", "c1/w1", false, 15).unwrap();
+        assert!(claim_as(&c, &dep.id, "c1/w2", 16).unwrap_err().contains(&b.id), "the open blocker still holds it");
+        set_state_as(&c, &b.id, "vetoed", "session", true, 17).unwrap();
+        let said = tool_claim(&c, &json!({"id": dep.id})).unwrap();
+        assert!(said.starts_with("claimed ") && said.contains("did not end done") && said.contains(&format!("{} (failed)", a.id)) && said.contains(&format!("{} (vetoed)", b.id)), "{}", said);
     }
 }

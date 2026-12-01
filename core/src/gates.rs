@@ -976,6 +976,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "board_send" => Some(Risk { class: "delegate", what: format!("send a task card to {} with text from this session: {}",
                                                                    { let t = arg(args, "to"); if t.is_empty() { "any part".to_string() } else { t } },
                                                                    arg(args, "text").chars().take(80).collect::<String>()) }),
+        // A claim, an end or a veto changes the shared board that other parts act on.
+        "board_claim" => Some(Risk { class: "delegate", what: format!("{} card {} on the shared board", { let s = arg(args, "state"); if s.is_empty() { "claim".to_string() } else { format!("set {} on", s) } }, arg(args, "id")) }),
         "cluster_steer" => Some(Risk { class: "delegate", what: format!("steer part {} of cluster {} with text from this session", arg(args, "part"), arg(args, "id")) }),
         "cluster_resume" => Some(Risk { class: "delegate", what: format!("resume part {} of cluster {} with text from this session", arg(args, "part"), arg(args, "id")) }),
         "cluster_start" | "cluster_spawn" | "cluster_respawn" | "cluster_ask" => Some(Risk { class: "delegate", what: format!("{} with text from this session", name) }),
