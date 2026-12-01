@@ -1,14 +1,20 @@
 //! Context compaction. A long conversation through an HTTP endpoint grows with every tool result. `compact` keeps the
 //! last 4 turns as they are and lets the weaker model write one summary of everything before them: decisions, open
 //! tasks and the files touched. Tool results stay out of the summary, so it is short and holds no stale output.
+//!
+//! A turn compacts when the history passes `compact_at` percent of `route_context_limit` (default 80). `remember`
+//! keeps every summary: as a note in `.penelope/summaries/` (the format of `notes.rs`, linked to its session) and as one
+//! line at the waypoint `zusammenfassungen/...` of the memory map, so the Wissenskarte shows it and a recall finds it.
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
 
 /// Turns that stay word for word at the end of the history.
 pub const KEEP_TURNS: usize = 4;
-/// Share of `route_context_limit` at which a turn starts with a compaction, in percent.
-pub const THRESHOLD_PERCENT: u64 = 85;
+/// Share of `route_context_limit` at which a turn starts with a compaction, in percent, when `compact_at` is not set.
+pub const DEFAULT_COMPACT_AT: u64 = 80;
+/// Characters of a summary that go into the line of the memory map; the note file keeps all of it.
+const MEMORY_LINE_MAX: usize = 1_500;
 /// Characters of the transcript the weaker model reads at most.
 const TRANSCRIPT_MAX: usize = 120_000;
 /// Characters one message adds to the transcript at most.
@@ -120,13 +126,27 @@ pub fn estimate_tokens(history: &[Value]) -> u64 {
     history.iter().map(|m| m.to_string().chars().count() as u64).sum::<u64>() / 4
 }
 
-/// True when the history is above 85 % of `route_context_limit` and the config does not say `"auto_compact": false`.
+/// The config `compact_at`: the share of `route_context_limit` in percent at which a turn compacts, 1 to 99. Any
+/// other value counts as the default 80.
+pub fn threshold(ctx: &Ctx) -> u64 {
+    let v = &ctx.cfg["compact_at"];
+    v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f > 0.0).map(|f| f.round() as u64))
+        .filter(|p| (1..=99).contains(p)).unwrap_or(DEFAULT_COMPACT_AT)
+}
+
+/// True when `tokens` is above `compact_at` percent of `route_context_limit`.
+fn over(ctx: &Ctx, tokens: u64) -> bool {
+    tokens * 100 > crate::autoroute::limit(ctx) * threshold(ctx)
+}
+
+/// True when the history is above `compact_at` percent of `route_context_limit` and the config does not say
+/// `"auto_compact": false`. `last_context` is the context size of the last request; a session of the claude command
+/// has no history here and passes an empty one.
 pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {
     if !ctx.cfg["auto_compact"].as_bool().unwrap_or(true) {
         return false;
     }
-    let used = last_context.max(estimate_tokens(history));
-    used * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
+    over(ctx, last_context.max(estimate_tokens(history)))
 }
 
 /// What a summary adds to the history in tokens: about 350 words.
@@ -168,7 +188,7 @@ pub fn plan(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>)
     }
     let mut kept = history[starts[starts.len() - KEEP_TURNS]..].to_vec();
     clip_old_results(&mut kept, true);
-    if (estimate_tokens(&kept) + SUMMARY_TOKENS) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT {
+    if over(ctx, estimate_tokens(&kept) + SUMMARY_TOKENS) {
         return Plan::ClipOnly;
     }
     if let Some((tokens, turn)) = last {
@@ -259,7 +279,60 @@ pub fn clip_old_results(history: &mut [Value], all: bool) -> usize {
 
 /// True when the history alone, by the 4-characters-a-token estimate, is above the threshold.
 pub fn over_threshold(ctx: &Ctx, history: &[Value]) -> bool {
-    estimate_tokens(history) * 100 > crate::autoroute::limit(ctx) * THRESHOLD_PERCENT
+    over(ctx, estimate_tokens(history))
+}
+
+/// Where `remember` put a summary: the node id in the Wissenskarte (`p:` and the waypoint) and the note file under
+/// `.penelope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub node: String,
+    pub path: String,
+}
+
+/// The title of a stored session, or an empty text.
+fn session_title(ctx: &Ctx, session: &str) -> String {
+    crate::sessions::all(ctx).iter().find(|s| s["id"].as_str() == Some(session))
+        .and_then(|s| s["title"].as_str()).unwrap_or("").trim().to_string()
+}
+
+/// Keeps a summary in the memory. The note `summaries/zusammenfassung-<session>.md` holds all of it with the session
+/// as source and a `[[session-<id>]]` link; a later compaction of the same session writes over it, since its summary
+/// keeps every fact of the earlier one. One line at the waypoint `zusammenfassungen/<title>-<id>` of the project memory
+/// carries the first 1500 characters and the file name: the Wissenskarte draws that waypoint and `memory_go` finds it.
+pub fn remember(ctx: &Ctx, session: &str, summary: &str) -> Result<Stored, String> {
+    let id: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if id.is_empty() {
+        return Err("the session has no id, so the summary is not stored".to_string());
+    }
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err("the summary is empty".to_string());
+    }
+    let title = session_title(ctx, session);
+    let label = if title.is_empty() { id.clone() } else { title.clone() };
+    let today = crate::notes::today();
+    let name = format!("zusammenfassung-{}", id);
+    let link = format!("session-{}", id);
+    let note = crate::notes::Note {
+        name: name.clone(),
+        source: format!("session:{}", session),
+        date: today.clone(),
+        status: crate::notes::Status::Open,
+        body: format!("# Zusammenfassung: {}\n\nSitzung [[{}]], zusammengefasst am {}.\n\n{}\n", label, link, today, summary),
+        links: vec![link],
+        level: 1,
+        hash: String::new(),
+    };
+    crate::notes::save(&ctx.root.join("summaries"), &note)?;
+    let slug: String = title.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>()
+        .split_whitespace().collect::<Vec<_>>().join("-").chars().take(40).collect();
+    let short: String = id.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+    let waypoint = if slug.is_empty() { format!("zusammenfassungen/{}", id) } else { format!("zusammenfassungen/{}-{}", slug, short) };
+    let flat = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = format!("Zusammenfassung: {} ({}). {} · ganz in summaries/{}.md", label, today, cut(&flat, MEMORY_LINE_MAX), name);
+    let node = crate::memory::Memory::open(&ctx.root).try_note(&waypoint, &line)?;
+    Ok(Stored { node: format!("p:{}", node), path: format!("summaries/{}.md", name) })
 }
 
 #[cfg(test)]
@@ -362,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn a_history_over_85_percent_of_the_context_limit_is_due_and_the_switch_turns_it_off() {
+    fn a_history_over_the_default_80_percent_of_the_context_limit_is_due_and_the_switch_turns_it_off() {
         let dir = std::env::temp_dir().join(format!("penelope-compact-due-{}", std::process::id()));
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["route_context_limit"] = json!(1000);
@@ -373,6 +446,62 @@ mod tests {
         assert!(due(&ctx, &small, 900), "the context size of the last turn counts too");
         ctx.cfg["auto_compact"] = json!(false);
         assert!(!due(&ctx, &big, 0));
+    }
+
+    #[test]
+    fn compact_at_sets_the_threshold_and_a_value_outside_1_to_99_falls_back_to_80() {
+        let dir = std::env::temp_dir().join(format!("penelope-compact-at-{}", std::process::id()));
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["route_context_limit"] = json!(1000);
+        let small = vec![json!({"role": "user", "content": "x".repeat(3000)})];           // about 750 tokens
+        assert_eq!(threshold(&ctx), 80);
+        assert!(!due(&ctx, &small, 0));
+        ctx.cfg["compact_at"] = json!(60);
+        assert_eq!(threshold(&ctx), 60);
+        assert!(due(&ctx, &small, 0), "750 of 1000 tokens is over 60 percent");
+        assert!(due(&ctx, &[], 700), "a session of the claude command passes the size of its last request");
+        assert!(!due(&ctx, &[], 500));
+        ctx.cfg["compact_at"] = json!(95.4);
+        assert_eq!(threshold(&ctx), 95);
+        for bad in [json!(0), json!(100), json!(-5), json!("80"), json!(null)] {
+            ctx.cfg["compact_at"] = bad.clone();
+            assert_eq!(threshold(&ctx), 80, "{}", bad);
+        }
+        ctx.cfg["compact_at"] = json!(5);
+        assert!(over_threshold(&ctx, &[json!({"role": "user", "content": "x".repeat(400)})]), "100 of 1000 tokens is over 5 percent");
+    }
+
+    #[test]
+    fn a_summary_is_kept_as_a_note_linked_to_its_session_and_as_a_waypoint_of_the_memory() {
+        let dir = std::env::temp_dir().join(format!("penelope-compact-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        crate::sessions::record(&ctx, "api-abc123-7", "Parser für Datumswerte bauen", 6, (10, 10)).unwrap();
+        let summary = "Decisions: use chrono.\nOpen tasks: tests for leap years.\nFiles touched: src/date.rs.";
+        let stored = remember(&ctx, "api-abc123-7", summary).unwrap();
+        assert_eq!(stored.path, "summaries/zusammenfassung-api-abc123-7.md");
+        assert_eq!(stored.node, "p:zusammenfassungen/parser-für-datumswerte-bauen-abc123-7");
+        let notes = crate::notes::load_dir(&ctx.root.join("summaries")).unwrap();
+        assert_eq!(notes.len(), 1);
+        let n = &notes[0];
+        assert_eq!(n.source, "session:api-abc123-7");
+        assert_eq!(n.links, vec!["session-api-abc123-7".to_string()]);
+        assert_eq!(n.level, 1);
+        assert!(n.body.starts_with("# Zusammenfassung: Parser für Datumswerte bauen"), "{}", n.body);
+        assert!(n.body.contains("Open tasks: tests for leap years."), "{}", n.body);
+        let memory = crate::memory::Memory::open(&ctx.root);
+        let lines = memory.notes_at(stored.node.trim_start_matches("p:"));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("use chrono") && lines[0].contains("summaries/zusammenfassung-api-abc123-7.md"), "{:?}", lines);
+        let graph = crate::graph::Graph::build(&ctx);
+        assert!(graph.nodes.iter().any(|x| x.id == stored.node), "the Wissenskarte has no node {}", stored.node);
+        // the second compaction of the session replaces the note and adds one line to the waypoint
+        let again = remember(&ctx, "api-abc123-7", "Decisions: use chrono and time zones.").unwrap();
+        assert_eq!(again, stored);
+        assert_eq!(crate::notes::load_dir(&ctx.root.join("summaries")).unwrap().len(), 1);
+        assert!(remember(&ctx, "", summary).is_err());
+        assert!(remember(&ctx, "api-x", "  ").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn ctx_with_limit(limit: u64) -> Ctx {
@@ -392,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_summary_is_planned_only_when_it_can_get_the_history_under_the_threshold() {
-        let ctx = ctx_with_limit(3000);                         // 85 percent: 2550 tokens
+        let ctx = ctx_with_limit(3000);                         // 80 percent: 2400 tokens
         // Four kept turns of 2400 characters of words each already sit near the threshold: a summary frees nothing.
         let heavy: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 2400, 100)).collect();
         assert!(due(&ctx, &heavy, 0));
