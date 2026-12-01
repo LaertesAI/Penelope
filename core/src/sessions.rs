@@ -148,6 +148,8 @@ fn transcript_path(ctx: &Ctx, id: &str) -> std::path::PathBuf {
 pub fn save_transcript(ctx: &Ctx, id: &str, items: &[Value]) {
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
     let _ = fs::write(transcript_path(ctx, id), serde_json::to_string(items).unwrap());
+    // The search index follows the transcript: the words of this session are replaced after each recorded turn.
+    crate::sessindex::update(ctx, id, items);
 }
 
 pub fn load_transcript(ctx: &Ctx, id: &str) -> Vec<Value> {
@@ -196,6 +198,7 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
         let _ = fs::remove_file(history_path(ctx, id));
         crate::files::drop_session_undo(ctx, id);
         crate::gates::save_session(ctx, id, None);
+        crate::sessindex::remove(ctx, id);
     }
     found && done.is_ok()
 }
@@ -542,7 +545,12 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             if delete(ctx, &id) { Ok(format!("session {} deleted\n", id)) } else { Err(format!("no session {}", id)) }
         }
-        other => Err(format!("unknown sessions command {}. The commands are list, --all, rename, archive, unarchive, pin, unpin, fork, cut and delete.", other)),
+        "search" => {
+            let query = args[1..].join(" ");
+            if query.trim().is_empty() { return Err("usage: penelope sessions search WORDS".to_string()); }
+            Ok(crate::sessindex::text(ctx, &query, 10))
+        }
+        other => Err(format!("unknown sessions command {}. The commands are list, --all, search, rename, archive, unarchive, pin, unpin, fork, cut and delete.", other)),
     }
 }
 

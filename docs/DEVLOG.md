@@ -2134,3 +2134,34 @@ uses. Source: `Harness-Vergleich 30.11.md`, gaps 4 and 10, section 3. Details: [
 - **Not done.** 0.6 is a guess, no series measured. Eval run records hold tokens but no tool call count, so the CLI A/B
   compares tokens; the call count path exists in the library only. No automatic A/B run before a skill is kept. The
   desktop does not show the Beleg yet. A skill of a dormant project still ages out (the Hermes idea of "project was open" is not built).
+
+## Task board, session search, agent files, resume (branch `feat/tasks-search-agents`, 2026-11-30)
+
+Source: gaps 3, 8 and 11 of `intern/research/Harness-Vergleich 30.11.md`. Details: [`TASKS.md`](TASKS.md).
+
+- **Task board (`core/src/tasks.rs`).** One JSON file per card in `.penelope/tasks/`: title, body, state (`ready`,
+  `running`, `blocked`, `done`, `failed`), `depends_on`, attempts, heartbeat, last error. `tasks::tick` recovers cards whose
+  heartbeat is older than `tasks.stale_secs` (default 120) or whose runner process is gone, starts ready cards whose
+  dependencies are done up to `tasks.max_in_progress` (default 1), and writes a heartbeat every `tasks.heartbeat_secs`
+  while a card runs. A card runs as `penelope ask --json` or, with a profile, as `penelope cluster run`, in a child
+  process with a log in `.penelope/tasks/logs`. A failed card is tried again at the next tick, twice, and then blocked.
+  The cause of a recovery is appended to the card body. `penelope task timer --yes` makes a factory entry
+  `tasks-tick` with no profile whose runner is `penelope task tick`; no daemon. Tools `task_add`, `task_list`,
+  `task_done`; `task_add` is a delegate call for the taint gate and belongs to the `subagents` permission group. Inbox
+  kinds `task_done` and `task_blocked`.
+- **Plan graph.** `tasks::graph_json` (nodes, edges, level, blocked_by, cycle) and `penelope task graph [--json]`.
+- **Session search (`core/src/sessindex.rs`).** `.penelope/session-index.json` is an inverted index over the `user` and
+  `reply` items of the transcripts. `save_transcript` updates one session; a search compares the transcript stamps and
+  indexes what changed. BM25 comes from `toolsearch::bm25_term`, which `toolsearch::bm25` uses too. `memory_find` shows
+  sessions as level 3 pointers (`s:ID`); the Kerkis server lists no session without `--allow-person`.
+  `penelope sessions search WORDS`.
+- **Agent files (`core/src/agentfiles.rs`).** `penelope agents import --list|--from claude,codex,gemini` maps
+  `.claude/agents/*.md`, `.codex/agents/*.toml` and `.gemini/agents/*.md` to one-part cluster profiles. The reader knows
+  the YAML and TOML that these files use; it is not a full parser. Nothing in the files is run.
+- **Resume.** `penelope task resume [--list]`, `tasks::orphans_json`, `tasks::resume`. A cluster has no process id,
+  so it counts as orphaned after `tasks.cluster_stale_secs` (900) without an update; the restart goes through
+  `clusters::respawn` and names the finished parts in the prompt. It does not skip them inside the cluster runner.
+- **Not done.** The desktop view of the graph and of the resume list is not built; the functions return JSON for it. The
+  tick runs cards as child processes of the same binary, so a card that needs the desktop's own session is not possible.
+  A card of kind `turn` keeps no model session between attempts; the second attempt gets the error and the last step in
+  the prompt instead.

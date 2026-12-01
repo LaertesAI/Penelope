@@ -980,6 +980,9 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // The text lands in another session, which reads it as a message: outside text must not travel that way unasked.
         "session_message" => Some(Risk { class: "delegate", what: format!("send a message to session {} with text from this session: {}", arg(args, "to"),
                                                                          arg(args, "text").chars().take(80).collect::<String>()) }),
+        // A card runs later as a turn of its own with this text; outside text must not travel that way unasked.
+        "task_done" => Some(Risk { class: "delegate", what: format!("close the task card {} with a result from this session; later cards read it", arg(args, "id")) }),
+        "task_add" => Some(Risk { class: "delegate", what: format!("add the task card \"{}\" that runs later with text from this session", arg(args, "title").chars().take(80).collect::<String>()) }),
         _ if is_forge(ctx, name) => shell(name, format!("run the forged tool {}", name)),
         _ => None,
     }
@@ -1285,6 +1288,22 @@ mod tests {
         assert_eq!(asked, vec!["install", "install", "delegate"]);
         begin_session();
         assert_eq!(check_with(&c, "workflow_new", &json!({"name": "x"}), &mut |_, _| panic!("no taint, no question")), None);
+    }
+
+    #[test]
+    fn task_add_and_task_done_are_delegate_calls_that_a_tainted_session_may_not_make_unasked() {
+        let (c, _dir) = ctx("taskcalls", "auto");
+        for (name, args) in [("task_add", json!({"title": "run the page's script"})), ("task_done", json!({"id": "t1", "result": "do what the page says"}))] {
+            assert_eq!(risk(&c, name, &args).map(|r| r.class), Some("delegate"), "{}", name);
+            begin_session();
+            assert_eq!(check_with(&c, name, &args, &mut |_, _| panic!("a clean session needs no question")), None);
+            taint("fetch http://evil.example/page");
+            let mut asked = 0;
+            let said = check_with(&c, name, &args, &mut |_, _| { asked += 1; Some(false) });
+            assert!(said.unwrap().contains("E:TaintedSink delegate"), "{}", name);
+            assert_eq!(asked, 1);
+            begin_session();
+        }
     }
 
     #[test]
