@@ -822,6 +822,12 @@ pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
         Err(e) => log(&format!("could not point the models at the gateway: {}", e)),
     }
     let ctx = &ctx;
+    // The push stream wakes the loop at once; the poll interval stays as the net under it.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if !once && std::env::var("LAERTES_NO_STREAM").is_err() {
+        let (b, t) = (base.clone(), token.clone());
+        std::thread::spawn(move || stream_loop(&b, &t, tx));
+    }
     loop {
         let poll = match round(ctx, &base, &token) {
             Ok((poll, accepted)) => {
@@ -835,7 +841,77 @@ pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
                 DEFAULT_POLL
             }
         };
-        std::thread::sleep(std::time::Duration::from_secs(poll));
+        if wait_for_wake(&rx, std::time::Duration::from_secs(poll)) { log("push event, syncing now"); }
+    }
+}
+
+/// Waits `poll` for a wake from the stream. Returns true on a wake, false on the timeout. Wakes that piled up during a
+/// round count as one.
+fn wait_for_wake(rx: &std::sync::mpsc::Receiver<()>, poll: std::time::Duration) -> bool {
+    match rx.recv_timeout(poll) {
+        Ok(()) => { while rx.try_recv().is_ok() {} true }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+        // The stream thread is gone: poll alone from here on.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { std::thread::sleep(poll); false }
+    }
+}
+
+/// Silence on the stream socket that ends it. The backend pings every 25 s.
+const STREAM_SILENCE: u64 = 45;
+
+/// One event block of the stream: the `id:` and `event:` lines. `event` is empty for a block without one (hello, ping).
+#[derive(Debug, Default, PartialEq)]
+struct SseBlock { id: Option<u64>, event: String }
+
+fn sse_line(block: &mut SseBlock, line: &str) {
+    if let Some(v) = line.strip_prefix("id:") { block.id = v.trim().parse().ok(); }
+    else if let Some(v) = line.strip_prefix("event:") { block.event = v.trim().to_string(); }
+}
+
+/// Events that mean "sync now".
+fn wakes(event: &str) -> bool { event == "sync" || event == "message" }
+
+/// Reads the stream once, until the backend closes it (its 25 s window) or the socket fails. `last` is the newest id
+/// seen; it is sent as `Last-Event-ID` so a reconnect misses nothing. `wake` runs once per sync or message event.
+fn stream_once(base: &str, token: &str, last: &mut u64, wake: &mut dyn FnMut()) -> Result<(), String> {
+    let mut request = crate::net::agent_stream(STREAM_SILENCE).get(&format!("{}/api/v1/cloud/events", base))
+        .set("Authorization", &format!("Bearer {}", token)).set("Accept", "text/event-stream");
+    if *last > 0 { request = request.set("Last-Event-ID", &last.to_string()); }
+    let response = request.call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("the event stream answered {}", code),
+        other => format!("cannot reach the event stream: {}", other),
+    })?;
+    let mut reader = std::io::BufReader::new(response.into_reader());
+    let mut block = SseBlock::default();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("the event stream broke: {}", e))?;
+        if n == 0 { return Ok(()); }
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            if let Some(id) = block.id { if id > *last { *last = id; } }
+            if wakes(&block.event) { wake(); }
+            block = SseBlock::default();
+        } else {
+            sse_line(&mut block, text);
+        }
+    }
+}
+
+/// Keeps the stream open for the life of the process. A failure waits 5 s, growing to 60 s; the main loop polls meanwhile.
+fn stream_loop(base: &str, token: &str, tx: std::sync::mpsc::Sender<()>) {
+    let (mut last, mut fails) = (0u64, 0u64);
+    loop {
+        let result = stream_once(base, token, &mut last, &mut || { let _ = tx.send(()); });
+        match result {
+            Ok(()) => { fails = 0; std::thread::sleep(std::time::Duration::from_secs(1)); }
+            Err(e) => {
+                fails += 1;
+                if fails == 1 || fails % 10 == 0 { log(&format!("{}. Polling every {}s meanwhile.", e, DEFAULT_POLL)); }
+                std::thread::sleep(std::time::Duration::from_secs((5 * fails).min(60)));
+            }
+        }
     }
 }
 
@@ -852,6 +928,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn fake_stream(body: &'static str, status: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let reply = format!("HTTP/1.1 {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}", status, body);
+            conn.write_all(reply.as_bytes()).unwrap();
+            request
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn the_stream_wakes_on_sync_and_message_and_remembers_the_last_id() {
+        let body = "id: 7\ndata: {\"type\":\"hello\"}\n\nid: 8\nevent: sync\ndata: {}\n\nid: 9\nevent: message\ndata: {}\n\nid: 9\ndata: {\"type\":\"ping\"}\n\n";
+        let (base, server) = fake_stream(body, "200 OK");
+        let (mut last, mut wakes) = (0u64, 0u32);
+        stream_once(&base, TOKEN, &mut last, &mut || wakes += 1).unwrap();
+        assert_eq!((last, wakes), (9, 2));
+        let request = server.join().unwrap().to_lowercase();
+        assert!(request.starts_with("get /api/v1/cloud/events "));
+        assert!(request.contains(&format!("authorization: bearer {}", TOKEN.to_lowercase())));
+        assert!(!request.contains("last-event-id"));
+    }
+
+    #[test]
+    fn a_reconnect_sends_last_event_id() {
+        let (base, server) = fake_stream("id: 12\ndata: {}\n\n", "200 OK");
+        let mut last = 11u64;
+        stream_once(&base, TOKEN, &mut last, &mut || {}).unwrap();
+        assert_eq!(last, 12);
+        assert!(server.join().unwrap().to_lowercase().contains("last-event-id: 11"));
+    }
+
+    #[test]
+    fn a_refused_stream_is_an_error_so_the_poll_stays_the_fallback() {
+        let (base, _server) = fake_stream("{\"error\":\"no\"}", "401 Unauthorized");
+        let mut last = 0u64;
+        let err = stream_once(&base, TOKEN, &mut last, &mut || {}).unwrap_err();
+        assert!(err.contains("401"), "{}", err);
+        assert!(stream_once("http://127.0.0.1:1", TOKEN, &mut last, &mut || {}).is_err());
+    }
+
+    #[test]
+    fn a_wake_ends_the_wait_at_once_and_a_timeout_returns_false() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        let t = std::time::Instant::now();
+        assert!(wait_for_wake(&rx, std::time::Duration::from_secs(30)));
+        assert!(t.elapsed().as_secs() < 1);
+        assert!(!wait_for_wake(&rx, std::time::Duration::from_millis(50)));          // the second wake was drained
     }
 
     #[test]
@@ -1066,7 +1200,7 @@ mod tests {
     #[test]
     fn a_change_is_a_different_goal_profile_or_schedule() {
         let f = factories::Factory { name: "n".into(), base: "solo".into(), profile: "n".into(), goal: "g".into(), every: Some("3h".into()), at: None,
-                                     cron: None, armed: true, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+                                     cron: None, armed: true,  paused: false, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
         let same: Schedule = (Some("3h".into()), None, None);
         assert!(!changed(&f, "g", "solo", &same));
         assert!(changed(&f, "other", "solo", &same));

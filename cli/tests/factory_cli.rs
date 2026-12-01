@@ -214,3 +214,132 @@ fn permissions_and_stop_end_with_a_newline_and_an_empty_workflow_list_says_how_t
     assert!(ok && out.starts_with("no workflow yet") && out.contains("workflow_new") && out.ends_with('\n'), "{:?}", out);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn a_run_passes_while_other_processes_write_into_the_penelope_folder() {
+    let d = temp("concurrent");
+    let out_dir = temp("concurrent-out");
+    let seen = out_dir.join("seen.txt");
+    git_in(&d, &["init", "-q"]);
+    let command = format!("git status --porcelain --untracked-files=all > {}", seen.display());
+    let read = format!("cat {}", seen.display());
+    let replies = vec![tool("run", json!({"command": command})), text("status written"), tool("run", json!({"command": read})), text("PASS: status was read")];
+    let (address, _seen) = fake(replies);
+    let root = root_with_model(&d, &address);
+    base_profile(&root, "base");
+    let r = root.to_str().unwrap();
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "new", "tick", "--profile", "base", "--every", "1m", "--goal", "write the git status"]);
+    assert!(ok, "{} {}", out, err);
+    assert!(root.join(".gitignore").is_file() && std::fs::read_to_string(d.join(".git/info/exclude")).unwrap().contains("/.penelope/runs/"));
+
+    // Other processes write into the folder for the whole run: appends to the inbox and rewrites of the registry.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, root) = (stop.clone(), root.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("inbox.jsonl")) {
+                    let _ = f.write_all(format!("{}\n", json!({"id": format!("x{}", n), "at": n, "kind": "note", "title": "t", "text": "t", "read": true})).as_bytes());
+                }
+                if let Ok(text) = std::fs::read_to_string(root.join("factories.json")) {
+                    if !text.is_empty() { let _ = std::fs::write(root.join("factories.json"), text); }
+                }
+                n += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            n
+        })
+    };
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "run", "tick"]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let writes = writer.join().unwrap();
+    assert!(ok, "the run must pass while files are written ({} writes): {} {}", writes, out, err);
+    assert!(writes > 20, "the writer ran during the run: {}", writes);
+
+    // What the model saw during the run: its own files are not in the status.
+    let status = std::fs::read_to_string(&seen).unwrap();
+    for hidden in ["inbox.jsonl", "factories.json", "clusters/c", "runs", "usage.json", "stats.json", ".lock", "runs.log"] {
+        assert!(!status.contains(hidden), "{} must not show in git status during the run:\n{}", hidden, status);
+    }
+    assert!(status.contains(".penelope/config.json") && status.contains(".penelope/clusters/profiles/tick.json"), "{}", status);
+    // After the run the same holds, and the registry is intact with the run counted.
+    let after = git_in(&d, &["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(after.lines().count(), status.lines().count(), "{}\n{}", after, status);
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(root.join("factories.json")).unwrap()).unwrap();
+    assert_eq!(registry["factories"][0]["runs"], 1);
+    let inbox = std::fs::read_to_string(root.join("inbox.jsonl")).unwrap();
+    let bad: Vec<&str> = inbox.lines().filter(|l| serde_json::from_str::<Value>(l).is_err()).collect();
+    assert!(bad.is_empty(), "every inbox line is whole JSON: {:?}", bad.iter().take(3).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn a_first_factory_needs_no_profile_file_and_show_lists_its_run() {
+    let d = temp("practical");
+    let replies = vec![tool("run", json!({"command": "echo hi"})), text("said hi"), tool("run", json!({"command": "echo hi"})), text("PASS: hi")];
+    let (address, _seen) = fake(replies);
+    let root = root_with_model(&d, &address);
+    let r = root.to_str().unwrap();
+    let (ok, out, _) = run_bin(&["--root", r, "factory", "templates"]);
+    assert!(ok && out.contains("mail-check") && out.contains("repo-check") && out.contains("daily-report"), "{}", out);
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "new", "health", "--template", "repo-check"]);
+    assert!(ok, "{} {}", out, err);
+    assert!(out.contains("every day") && out.contains("Not installed yet"), "{}", out);
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "new", "free", "--every", "6h", "--goal", "Summarize the git log"]);
+    assert!(ok && out.contains("chosen from the goal"), "{} {}", out, err);
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "new", "x", "--template", "nope"]);
+    assert!(!ok && err.contains("no template nope"), "{} {}", out, err);
+    let (ok, out, err) = run_bin(&["--root", r, "factory", "run", "health"]);
+    assert!(ok, "{} {}", out, err);
+    let (ok, out, _) = run_bin(&["--root", r, "factory", "show", "health"]);
+    assert!(ok && out.contains("purpose: Read-only summary") && out.contains("every day") && out.contains("ok · ") && out.contains("runs: 1"), "{}", out);
+    let (ok, _, err) = run_bin(&["--root", r, "factory", "pause", "health"]);
+    assert!(!ok && err.contains("not armed"), "{}", err);
+    let (ok, out, _) = run_bin(&["--root", r, "factory", "list"]);
+    assert!(ok && out.contains("health") && out.contains("stopped"), "{}", out);
+    let (ok, _, err) = run_bin(&["--root", r, "factory", "frobnicate"]);
+    assert!(!ok && err.contains("pause, resume"), "{}", err);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mod_on_off_and_show_work_from_the_command_line_and_an_unknown_verb_is_an_error() {
+    let d = temp("modcli");
+    let root = d.join(".penelope");
+    std::fs::create_dir_all(root.join("mods/calm")).unwrap();
+    std::fs::write(root.join("mods/calm/mod.json"), r##"{"name": "calm", "version": "1", "description": "quiet", "theme": {"sea": "#88aa99"}, "layout": "top"}"##).unwrap();
+    std::fs::create_dir_all(root.join("mods/broken")).unwrap();
+    std::fs::write(root.join("mods/broken/mod.json"), r##"{"name": "broken", "theme": {"sea": "not-a-colour"}}"##).unwrap();
+    let r = root.to_str().unwrap();
+    let (ok, out, _) = run_bin(&["--root", r, "mod", "list"]);
+    assert!(ok && out.contains("calm") && out.contains("○"), "{}", out);
+    let (ok, out, err) = run_bin(&["--root", r, "mod", "on", "calm"]);
+    assert!(ok && out.contains("mod calm on"), "{} {}", out, err);
+    assert!(std::fs::read_to_string(root.join("mods.json")).unwrap().contains("\"calm\""));
+    let (ok, out, _) = run_bin(&["--root", r, "mod", "list"]);
+    assert!(ok && out.contains("● calm") && out.contains("active"), "{}", out);
+    let (ok, out, _) = run_bin(&["--root", r, "mod", "show"]);
+    assert!(ok && !out.is_empty(), "{}", out);
+    let (ok, _, err) = run_bin(&["--root", r, "mod", "on", "broken"]);
+    assert!(!ok && err.contains("was not turned on"), "{}", err);
+    assert!(std::fs::read_to_string(root.join("mods.json")).unwrap().contains("\"calm\""), "a broken mod leaves the active one");
+    let (ok, _, err) = run_bin(&["--root", r, "mod", "on", "ghost"]);
+    assert!(!ok && err.contains("ghost"), "{}", err);
+    let (ok, _, err) = run_bin(&["--root", r, "mod", "on"]);
+    assert!(!ok && err.contains("usage: penelope mod on NAME") && err.contains("calm"), "{}", err);
+    let (ok, out, _) = run_bin(&["--root", r, "mod", "off"]);
+    assert!(ok && out.contains("mod calm off"), "{}", out);
+    assert!(!std::fs::read_to_string(root.join("mods.json")).unwrap().contains("\"calm\""));
+    let (ok, out, _) = run_bin(&["--root", r, "mod", "off"]);
+    assert!(ok && out.contains("no mod is active"), "{}", out);
+    let (ok, _, err) = run_bin(&["--root", r, "mod", "frobnicate"]);
+    assert!(!ok && err.contains("unknown mod command frobnicate") && err.contains("on NAME") && err.contains("components"), "{}", err);
+    let _ = std::fs::remove_dir_all(&d);
+}
