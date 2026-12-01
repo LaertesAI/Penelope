@@ -300,7 +300,7 @@ fn cloud_factory_verbs_call_the_right_routes() {
 }
 
 fn sync(b: &Backend, factories: Value) {
-    b.route("GET", "/api/v1/cloud/agent/sync", 200, json!({"instance": {"id": "i-1"}, "poll_seconds": 60, "factories": factories}));
+    b.route("GET", "/api/v1/cloud/agent/sync", 200, json!({"instance": {"id": 1}, "poll_seconds": 60, "factories": factories}));
     b.route("POST", "/api/v1/cloud/agent/report", 200, json!({"accepted": 1}));
 }
 
@@ -416,7 +416,7 @@ fn the_agent_leaves_foreign_local_factories_alone_and_reports_collisions() {
     let r = last_report(&b);
     let by = |n: &str| r["factories"].as_array().unwrap().iter().find(|f| f["name"] == n).cloned().unwrap();
     assert_eq!(by("mine")["state"], "failed");
-    assert!(by("mine")["message"].as_str().unwrap().contains("did not create"), "{}", r);
+    assert!(by("mine")["message"].as_str().unwrap().contains("a local factory with this name exists"), "{}", r);
     assert_eq!(by("fresh")["state"], "failed");
     assert_eq!(by("ok")["state"], "armed");
     assert_eq!(entry(&e, "ok").unwrap()["at"], "09:30");
@@ -426,6 +426,101 @@ fn the_agent_leaves_foreign_local_factories_alone_and_reports_collisions() {
     assert!(ok, "{}", err);
     assert!(entry(&e, "mine").is_some());
     assert_eq!(last_report(&b)["factories"][0]["state"], "failed");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_agent_removes_orphans_and_ignores_a_broken_owner_file() {
+    let e = env("orphan");
+    base_profile(&e.root, "base");
+    let b = Backend::start();
+    let a = [("LAERTES_AGENT_TOKEN", TOKEN)];
+    let go = |b: &Backend| run(&e, Some(b), &a, None, &["cloud", "agent", "--once"]);
+    let names = |e: &Env| -> Value { serde_json::from_str::<Value>(&std::fs::read_to_string(e.root.join("cloud-agent.json")).unwrap()).unwrap()["names"].clone() };
+    let want = |name: &str| json!({"name": name, "goal": "work", "profile": "base", "every": "3h", "desired": "running"});
+
+    let (ok, out, err) = run(&e, None, &[], None, &["factory", "new", "mine", "--profile", "base", "--every", "1h", "--goal", "local work"]);
+    assert!(ok, "{} {}", out, err);
+    sync(&b, json!([want("news"), want("other")]));
+    let (ok, out, err) = go(&b);
+    assert!(ok, "{} {}", out, err);
+    assert_eq!(names(&e), json!(["news", "other"]));
+    let unit = e.home.join(".config/systemd/user/penelope-factory-news.timer");
+    assert!(unit.is_file());
+
+    // The backend no longer lists `news`: its factory, timer and profile go, the name leaves the list. `mine` stays.
+    sync(&b, json!([want("other")]));
+    let (ok, out, err) = go(&b);
+    assert!(ok, "{} {}", out, err);
+    assert!(entry(&e, "news").is_none() && !unit.exists() && !e.root.join("clusters/profiles/news.json").exists());
+    assert!(entry(&e, "other").is_some() && entry(&e, "mine").is_some());
+    assert_eq!(names(&e), json!(["other"]));
+
+    // An empty list removes the rest of the owned factories and still never touches a local one.
+    sync(&b, json!([]));
+    let (ok, _, err) = go(&b);
+    assert!(ok, "{}", err);
+    assert!(entry(&e, "other").is_none() && entry(&e, "mine").is_some());
+    assert_eq!(names(&e), json!([]));
+
+    // An answer without a list is no answer: nothing is removed and the round fails.
+    sync(&b, json!([want("keep")]));
+    assert!(go(&b).0);
+    b.route("GET", "/api/v1/cloud/agent/sync", 200, json!({"poll_seconds": 60}));
+    let (ok, _, err) = go(&b);
+    assert!(!ok && err.contains("no factories list"), "{}", err);
+    assert!(entry(&e, "keep").is_some());
+
+    // An unreadable owner file counts as empty and does not block a new factory.
+    std::fs::write(e.root.join("cloud-agent.json"), "{not json").unwrap();
+    sync(&b, json!([want("fresh")]));
+    let (ok, out, err) = go(&b);
+    assert!(ok, "{} {}", out, err);
+    assert_eq!(entry(&e, "fresh").unwrap()["armed"], true);
+    assert_eq!(names(&e), json!(["fresh"]));
+    std::fs::remove_file(e.root.join("cloud-agent.json")).unwrap();
+    sync(&b, json!([want("fresh2")]));
+    let (ok, _, err) = go(&b);
+    assert!(ok, "{}", err);
+    assert_eq!(entry(&e, "fresh2").unwrap()["armed"], true);
+
+    // A delete wish for a name that is not here is a removal. For a local factory of the user it is a failure.
+    sync(&b, json!([{"name": "ghost", "goal": "g", "desired": "deleted"}, {"name": "mine", "goal": "g", "desired": "deleted"}]));
+    let (ok, _, err) = go(&b);
+    assert!(ok, "{}", err);
+    let r = last_report(&b);
+    let by = |n: &str| r["factories"].as_array().unwrap().iter().find(|f| f["name"] == n).cloned().unwrap();
+    assert_eq!(by("ghost")["state"], "removed");
+    assert_eq!((by("mine")["state"].as_str(), by("mine")["message"].as_str().map(|m| m.contains("a local factory with this name exists"))), (Some("failed"), Some(true)));
+    assert!(entry(&e, "mine").is_some());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn the_address_comes_from_env_or_the_user_file_and_never_from_the_project() {
+    let e = env("url");
+    let (user_side, project_side) = (Backend::start(), Backend::start());
+    user_side.route("GET", "/api/v1/plans", 200, json!({"plans": [], "orderable": false}));
+    project_side.route("GET", "/api/v1/plans", 200, json!({"plans": [], "orderable": false}));
+    // The project config names a server. It is ignored.
+    std::fs::write(e.root.join("config.json"), json!({"cloud": {"url": project_side.address}}).to_string()).unwrap();
+    // The user file names the other one.
+    std::fs::create_dir_all(e.home.join(".config/penelope")).unwrap();
+    std::fs::write(e.home.join(".config/penelope/cloud.json"), json!({"url": user_side.address}).to_string()).unwrap();
+    let (ok, out, err) = run(&e, None, &[], None, &["cloud", "plans"]);
+    assert!(ok, "{} {}", out, err);
+    assert_eq!(user_side.requests("GET", "/api/v1/plans").len(), 1);
+    assert!(project_side.requests("GET", "/api/v1/plans").is_empty(), "the project config redirected the client");
+    // The environment wins over the file.
+    let (ok, _, err) = run(&e, Some(&project_side), &[], None, &["cloud", "plans"]);
+    assert!(ok, "{}", err);
+    assert_eq!(project_side.requests("GET", "/api/v1/plans").len(), 1);
+    // http to a foreign host is refused before any connection.
+    let (ok, _, err) = run(&e, None, &[("LAERTES_API", "http://evil.example")], None, &["cloud", "plans"]);
+    assert!(!ok && err.contains("https://"), "{}", err);
+    let (ok, _, err) = run(&e, None, &[("LAERTES_API", "http://localhost.evil.example")], None, &["cloud", "status"]);
+    assert!(!ok && err.contains("is refused"), "{}", err);
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 

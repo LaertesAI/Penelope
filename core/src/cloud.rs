@@ -38,20 +38,48 @@ pub fn mask(key: &str) -> String {
     format!("lae_{}...", head)
 }
 
-/// Order: environment `LAERTES_API`, then `cloud.url` of the config, then the default. No trailing slash.
-fn base_from(env: Option<String>, cfg: &Value) -> String {
+/// The address of the backend: environment `LAERTES_API`, then the field `url` of the user file
+/// `~/.config/penelope/cloud.json`, then the default. A project `.penelope/config.json` is never read for it, because
+/// a cloned repository could point the key of the user at a server of its own. No trailing slash.
+fn base_from(env: Option<String>, file_url: Option<String>) -> Result<String, String> {
     let url = env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        .or_else(|| cfg["cloud"]["url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| file_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| DEFAULT_URL.to_string());
-    url.trim_end_matches('/').to_string()
+    check_url(&url)
 }
 
-pub fn base_url(ctx: &Ctx) -> String {
-    base_from(std::env::var("LAERTES_API").ok(), &ctx.cfg)
+/// `https://` always; `http://` only for `localhost` and `127.0.0.1`, where the traffic never leaves the machine.
+fn check_url(url: &str) -> Result<String, String> {
+    let url = url.trim_end_matches('/');
+    let bad = || format!("the address {:?} is refused: it must start with https:// (http:// only for localhost and 127.0.0.1)", url);
+    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => return Err(bad()),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace) { return Err(bad()); }
+    if !secure {
+        let host = match authority.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => authority,
+        };
+        if host != "localhost" && host != "127.0.0.1" { return Err(bad()); }
+    }
+    Ok(url.to_string())
+}
+
+pub fn base_url() -> Result<String, String> {
+    base_from(std::env::var("LAERTES_API").ok(), read_file_url(&key_file()))
 }
 
 pub fn key_file() -> PathBuf {
     crate::platform::home().join(".config").join("penelope").join("cloud.json")
+}
+
+fn read_file_url(path: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v["url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn read_key_file(path: &Path) -> Option<String> {
@@ -63,7 +91,10 @@ fn write_key_file(path: &Path, key: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     }
-    let text = serde_json::to_string_pretty(&json!({"key": key})).unwrap();
+    // A saved `url` stays, so a login does not forget the address the user chose.
+    let mut body = json!({"key": key});
+    if let Some(url) = read_file_url(path) { body["url"] = json!(url); }
+    let text = serde_json::to_string_pretty(&body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -141,6 +172,15 @@ fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
 }
 
+/// A field that is a string or a number, as text. The backend sends the instance id as a number.
+fn text_of(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::String(t) => t.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn count(v: &Value, key: &str) -> String {
     number(&v[key]).map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
 }
@@ -192,7 +232,7 @@ fn status_text(base: &str, key: &str, v: &Value) -> String {
     out.push_str(&format!("\nInstances ({})\n", instances.len()));
     if instances.is_empty() { out.push_str("  none\n"); }
     for i in &instances {
-        out.push_str(&format!("  {:<10} {:<10} {:<24} {} vCPU · {} GB · {} · since {}\n", s(i, "id"), s(i, "status"), s(i, "host"),
+        out.push_str(&format!("  {:<10} {:<10} {:<24} {} vCPU · {} GB · {} · since {}\n", text_of(i, "id"), s(i, "status"), s(i, "host"),
                               count(i, "vcpu"), count(i, "ram_gb"), s(i, "region"), s(i, "created_at")));
     }
     let factories = v["factories"].as_array().cloned().unwrap_or_default();
@@ -241,10 +281,10 @@ fn login_with(base: &str, input: &mut dyn BufRead, path: &Path, prompt: bool) ->
     Ok(format!("logged in with key {} · plan {} · saved to {}\n", mask(&key), s(&account["plan"], "name"), path.display()))
 }
 
-pub fn login(ctx: &Ctx) -> Result<String, String> {
+pub fn login(_ctx: &Ctx) -> Result<String, String> {
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
-    login_with(&base_url(ctx), &mut stdin.lock(), &key_file(), terminal)
+    login_with(&base_url()?, &mut stdin.lock(), &key_file(), terminal)
 }
 
 pub fn logout() -> Result<String, String> {
@@ -256,18 +296,18 @@ pub fn logout() -> Result<String, String> {
     }
 }
 
-pub fn status(ctx: &Ctx) -> Result<String, String> {
-    let (base, key) = (base_url(ctx), need_key()?);
+pub fn status(_ctx: &Ctx) -> Result<String, String> {
+    let (base, key) = (base_url()?, need_key()?);
     Ok(status_text(&base, &key, &get(&base, "/cloud", Some(&key))?))
 }
 
-pub fn plans(ctx: &Ctx) -> Result<String, String> {
-    let base = base_url(ctx);
+pub fn plans(_ctx: &Ctx) -> Result<String, String> {
+    let base = base_url()?;
     Ok(plans_text(&base, &get(&base, "/plans", None)?))
 }
 
-pub fn factories(ctx: &Ctx) -> Result<String, String> {
-    let (base, key) = (base_url(ctx), need_key()?);
+pub fn factories(_ctx: &Ctx) -> Result<String, String> {
+    let (base, key) = (base_url()?, need_key()?);
     let v = get(&base, "/cloud/factories", Some(&key))?;
     let list = v["factories"].as_array().cloned().unwrap_or_default();
     if list.is_empty() { return Ok("no hosted factory yet. Start one with: penelope factory new NAME --cloud --every 3h --goal \"...\"\n".to_string()); }
@@ -275,8 +315,8 @@ pub fn factories(ctx: &Ctx) -> Result<String, String> {
 }
 
 /// `stop`, `start` or `rm` of one hosted factory.
-pub fn factory_verb(ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
-    let (base, key) = (base_url(ctx), need_key()?);
+pub fn factory_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
+    let (base, key) = (base_url()?, need_key()?);
     if name.is_empty() || name.contains('/') { return Err(format!("usage: penelope cloud factory {} NAME", verb)); }
     let url = format!("{}/api/v1/cloud/factories/{}", base, name);
     let (method, url, done) = match verb {
@@ -323,12 +363,12 @@ fn create_remote(base: &str, key: &str, body: &Value) -> Result<String, String> 
 
 /// `penelope factory new NAME --cloud ...`: posts the factory to the backend instead of writing a local timer.
 #[allow(clippy::too_many_arguments)]
-pub fn new_factory(ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str, dry: bool) -> Result<String, String> {
+pub fn new_factory(_ctx: &Ctx, name: &str, profile: &str, every: Option<&str>, at: Option<&str>, cron: Option<&str>, goal: &str, dry: bool) -> Result<String, String> {
     let body = new_body(name, profile, every, at, cron, goal)?;
     if dry {
-        return Ok(format!("Dry run · nothing sent. Would POST to {}/api/v1/cloud/factories:\n{}\n", base_url(ctx), serde_json::to_string_pretty(&body).unwrap()));
+        return Ok(format!("Dry run · nothing sent. Would POST to {}/api/v1/cloud/factories:\n{}\n", base_url()?, serde_json::to_string_pretty(&body).unwrap()));
     }
-    create_remote(&base_url(ctx), &need_key()?, &body)
+    create_remote(&base_url()?, &need_key()?, &body)
 }
 
 pub fn help_text() -> String {
@@ -343,7 +383,7 @@ pub fn help_text() -> String {
      penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]\n\
                                            create a hosted factory; the server agent starts its timer\n\
      penelope cloud agent [--once]         on the hosted server: poll the backend and run the factories\n\n\
-     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (config key cloud.url, default https://laertes.ai),\n\
+     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (else the field url of ~/.config/penelope/cloud.json, default https://laertes.ai; https only, http for localhost),\n\
      LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|factory ...\n"
         .to_string()
 }
@@ -422,7 +462,7 @@ fn apply_one(ctx: &Ctx, owned: &mut Vec<String>, r: &Value, name: &str) -> Resul
     let local = factories::load(ctx)?.into_iter().find(|f| f.name == name);
     let mine = owned.iter().any(|n| n == name);
     if local.is_some() && !mine {
-        return Err(format!("a local factory {} exists that this agent did not create. Rename the hosted factory or remove the local one.", name));
+        return Err("a local factory with this name exists. This agent did not create it. Rename the hosted factory or remove the local one.".to_string());
     }
     match s(r, "desired") {
         "deleted" => {
@@ -474,8 +514,28 @@ pub fn apply(ctx: &Ctx, remote: &[Value]) -> Vec<Value> {
         report.push(json!({"name": name, "state": state, "message": message, "runs": runs,
                            "last_run": if last_run > 0 { json!(last_run) } else { Value::Null }}));
     }
+    remove_orphans(ctx, &mut owned, remote);
     let _ = save_owned(ctx, &owned);
     report
+}
+
+/// A factory the agent created and the sync no longer lists is removed: the backend dropped it (for example with its
+/// account), and nothing else would ever stop its timer. A name the agent did not create is never touched. A removal
+/// that fails keeps the name in the list, so the next round tries again.
+fn remove_orphans(ctx: &Ctx, owned: &mut Vec<String>, remote: &[Value]) {
+    let listed: Vec<String> = remote.iter().map(|r| s(r, "name").trim().to_string()).collect();
+    let gone: Vec<String> = owned.iter().filter(|n| !listed.contains(n)).cloned().collect();
+    for name in gone {
+        let exists = factories::load(ctx).map(|all| all.iter().any(|f| f.name == name)).unwrap_or(false);
+        if exists {
+            if let Err(e) = factories::remove(ctx, &name) {
+                log(&format!("{} is no longer wanted, but removing it failed: {}", name, e));
+                continue;
+            }
+            log(&format!("{} is no longer listed by the backend: removed", name));
+        }
+        owned.retain(|n| *n != name);
+    }
 }
 
 fn log(line: &str) {
@@ -486,7 +546,8 @@ fn log(line: &str) {
 fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     let sync = get(base, "/cloud/agent/sync", Some(token))?;
     let poll = number(&sync["poll_seconds"]).unwrap_or(DEFAULT_POLL).clamp(MIN_POLL, MAX_POLL);
-    let remote = sync["factories"].as_array().cloned().unwrap_or_default();
+    // An answer without the list is no answer: an empty default would make every factory an orphan.
+    let remote = sync["factories"].as_array().cloned().ok_or_else(|| "the sync answer has no factories list".to_string())?;
     let entries = apply(ctx, &remote);
     for e in entries.iter().filter(|e| e["state"] == "failed") {
         log(&format!("{} failed: {}", s(e, "name"), s(e, "message")));
@@ -503,7 +564,7 @@ pub fn agent(ctx: &Ctx, once: bool) -> Result<String, String> {
     if !valid_agent_token(&token) {
         return Err("LAERTES_AGENT_TOKEN is missing or is not an agent token (lai_ and 40 letters or digits).".to_string());
     }
-    let base = base_url(ctx);
+    let base = base_url()?;
     loop {
         let poll = match round(ctx, &base, &token) {
             Ok((poll, accepted)) => {
@@ -552,11 +613,41 @@ mod tests {
     }
 
     #[test]
-    fn the_address_follows_env_then_config_then_default() {
-        let cfg = json!({"cloud": {"url": "https://cfg.example/"}});
-        assert_eq!(base_from(Some("http://env.example/".into()), &cfg), "http://env.example");
-        assert_eq!(base_from(None, &cfg), "https://cfg.example");
-        assert_eq!(base_from(Some("  ".into()), &json!({})), DEFAULT_URL);
+    fn the_address_follows_env_then_user_file_then_default() {
+        let file = Some("https://file.example/".to_string());
+        assert_eq!(base_from(Some("http://127.0.0.1:8000/".into()), file.clone()).unwrap(), "http://127.0.0.1:8000");
+        assert_eq!(base_from(None, file).unwrap(), "https://file.example");
+        assert_eq!(base_from(Some("  ".into()), None).unwrap(), DEFAULT_URL);
+        assert_eq!(base_from(None, Some("  ".into())).unwrap(), DEFAULT_URL);
+    }
+
+    #[test]
+    fn plain_http_is_allowed_for_localhost_only() {
+        for ok in ["https://laertes.ai", "https://laertes.ai/", "http://localhost", "http://localhost:8001/", "http://127.0.0.1:8000"] {
+            assert!(check_url(ok).is_ok(), "{}", ok);
+        }
+        for bad in ["http://laertes.ai", "http://evil.example:80", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+                    "http://localhost@evil.example", "http://evil.example/localhost", "ftp://laertes.ai", "laertes.ai", "https://", "http://",
+                    "https://user@host.example", "http://127.0.0.2"] {
+            assert!(check_url(bad).is_err(), "{} was accepted", bad);
+        }
+        let e = base_from(Some("http://evil.example".into()), None).unwrap_err();
+        assert!(e.contains("https://") && e.contains("localhost"), "{}", e);
+    }
+
+    #[test]
+    fn the_address_never_comes_from_the_project_config() {
+        // base_url takes no Ctx: a project `.penelope/config.json` with cloud.url has no way in.
+        let _: fn() -> Result<String, String> = base_url;
+        let d = temp("url-file");
+        let path = d.join("cloud.json");
+        std::fs::write(&path, r#"{"key": "x", "url": "https://file.example/"}"#).unwrap();
+        assert_eq!(read_file_url(&path).as_deref(), Some("https://file.example/"));
+        std::fs::write(&path, r#"{"key": "x"}"#).unwrap();
+        assert_eq!(read_file_url(&path), None);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_file_url(&path), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]
@@ -572,6 +663,10 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_key_file(&path, KEY).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // The address the user wrote into the file survives a new login.
+        std::fs::write(&path, r#"{"key": "old", "url": "https://file.example"}"#).unwrap();
+        write_key_file(&path, KEY).unwrap();
+        assert_eq!((read_key_file(&path).as_deref(), read_file_url(&path).as_deref()), (Some(KEY), Some("https://file.example")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -612,11 +707,11 @@ mod tests {
         let v = json!({
             "plan": {"slug": "cloud-s", "name": "Cloud S", "kind": "hosted", "max_factories": 5, "monthly_tokens": 2000000, "max_apps": 3},
             "usage": {"month": "2026-12", "laertes_tokens": 1200, "limit": 2000000, "remaining": 1998800},
-            "instances": [{"id": "i-1", "status": "running", "host": "h1.example", "vcpu": 2, "ram_gb": 4, "region": "fsn", "created_at": "2026-12-01"}],
+            "instances": [{"id": 17, "status": "running", "host": "h1.example", "vcpu": 2, "ram_gb": 4, "region": "fsn", "created_at": "2026-12-01"}],
             "factories": [{"name": "news", "profile": "research", "every": "3h", "desired": "running", "state": "armed", "runs": 4, "last_run": 0, "message": ""}]
         });
         let t = status_text("https://laertes.ai", KEY, &v);
-        for want in ["Cloud S", "apps: 3 planned", "used 1200 of 2000000", "1998800 left", "i-1", "2 vCPU", "news", "every 3h", "armed", "lae_abcdefgh..."] {
+        for want in ["Cloud S", "apps: 3 planned", "used 1200 of 2000000", "1998800 left", " 17 ", "2 vCPU", "news", "every 3h", "armed", "lae_abcdefgh..."] {
             assert!(t.contains(want), "{} missing in\n{}", want, t);
         }
         assert!(!t.contains(KEY));
