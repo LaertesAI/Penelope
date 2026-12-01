@@ -694,11 +694,6 @@ fn remember(value: &str) -> String {
     ph
 }
 
-/// True while this run holds placeholders (here or in the table of a child process).
-pub fn has_placeholders() -> bool {
-    VAULT.lock().map(|v| !v.is_empty()).unwrap_or(false) || (shared() && std::path::Path::new(&vault_path()).exists())
-}
-
 /// Puts the original values back. Only for what the person reads: never for a request to a model.
 pub fn restore(text: &str) -> String {
     if !text.contains(PREFIX) {
