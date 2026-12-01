@@ -7,6 +7,7 @@
 # /etc/penelope/agent.env holds LAERTES_AGENT_TOKEN=lai_... and, for the user timers of the factories,
 # XDG_RUNTIME_DIR=/run/user/UID and DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/UID/bus (UID of `id -u penelope`).
 # Optional: LAERTES_API=https://laertes.ai
+# This unit must match penelope-cloud-agent.service in backend/cloud/templates/cloud/cloud-init.yaml of the web repository.
 [Unit]
 Description=Penelope cloud agent (hosted factories)
 Wants=network-online.target
