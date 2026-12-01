@@ -201,7 +201,10 @@ pub fn login(provider: &str) -> Result<String, String> {
     let Some(p) = crate::providers::get(&name) else {
         return Err(format!("NOT logged in. No provider {} in the table and no search key. penelope providers lists the names.", name));
     };
-    if p.key_env.is_empty() || p.kind == "laertes" {
+    if p.kind == "laertes" {
+        return Err("laertes takes the Laertes key of `penelope cloud login` (or LAERTES_API_KEY).".to_string());
+    }
+    if p.key_env.is_empty() {
         return Err(format!("{} takes no API key.", p.name));
     }
     let key = read_secret(&format!("{}: paste the API key (it is not shown): ", p.name))?;
@@ -226,7 +229,15 @@ fn verify_one(ctx: &Ctx, role: &str) -> String {
         return format!("{}: FAIL — {} / {} · a Laertes family is in training and cannot answer yet", role, name, model);
     }
     let env = m["api_key_env"].as_str().filter(|s| !s.is_empty()).or_else(|| provider.map(|p| p.key_env)).unwrap_or("");
-    let key = std::env::var(env).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| get(name));
+    let resolved;
+    let m = if crate::providers::is_gateway(m) {
+        match crate::providers::gateway_setting(m) {
+            Ok(v) => { resolved = v; &resolved }
+            Err(e) => return format!("{}: FAIL — {} / {} · {}", role, name, model, e),
+        }
+    } else { m };
+    let key = if crate::providers::is_gateway(m) { crate::providers::key(m) }
+        else { std::env::var(env).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| get(name)) };
     if key.is_empty() && !(provider.map(|p| p.key_optional).unwrap_or(false) || model.starts_with("local")) {
         return format!("{}: FAIL — {} / {} · no key in {}", role, name, model, if env.is_empty() { "the environment" } else { env });
     }

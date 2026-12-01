@@ -49,10 +49,31 @@ costs one round: the agent logs one line and tries again after 60 s.
 
 ## Model usage
 
-Penelope keeps its token counts as totals per role, model and day in `.penelope/usage.json` (`cost.rs`). It records no
-single event with an id and a time, and it has no client that posts to `/api/v1/usage`. The backend route
-`POST /api/v1/cloud/agent/usage` (agent token, same event schema as `/api/v1/usage`) exists, but the agent does not call it.
-**Hosted runs are not metered until the Laertes model gateway exists.** The quota of a plan is reported, not enforced.
+The Laertes model gateway meters the tokens of the plan. It is an OpenAI-compatible endpoint at the backend address plus
+`/api/v1/gateway` (contract in `backend/docs/gateway.md` of the web repository). The backend writes one usage event per
+request and answers 429 `quota_exceeded` once the monthly quota is used up. Penelope shows that text and does not try
+the request again. Penelope itself posts no usage events; the backend refuses events with provider `laertes` from
+clients.
+
+The provider `laertes` sends a model to the gateway:
+
+```bash
+penelope cloud login                              # saves the key lae_... in ~/.config/penelope/cloud.json
+penelope provider use laertes                     # main model deepseek-v4.1-flash through the gateway
+penelope provider use laertes --role weak --model deepseek-v4.1-flash
+penelope models laertes                           # the models of the gateway catalog
+```
+
+The key comes from `LAERTES_API_KEY`, then the key file, then `LAERTES_AGENT_TOKEN`, then the line
+`LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. The address comes from `LAERTES_API`, then the field `url` of the key
+file, then the line `LAERTES_API=` of `/etc/penelope/agent.env`, then `https://laertes.ai`. Penelope puts the address in at
+every request and ignores the `base_url` stored in `config.json`, so a config of a cloned repository cannot send the key
+to another host. Each request sends `X-Laertes-Role` with the role it was set for.
+
+On a hosted server `penelope cloud agent` points main, weak and scout at the gateway when it starts (model
+`deepseek-v4.1-flash`, a slot that already names a gateway model keeps it). Factory runs of the user `penelope` read the
+agent token from `/etc/penelope/agent.env` (mode 0640, group `penelope`), so hosted runs count against the quota of the
+instance owner.
 
 ## Environment
 
@@ -81,7 +102,8 @@ the workflow runs once GitHub Actions is unblocked. The backend needs the URL of
 ## Not built yet
 
 - A release of Penelope on GitHub (see above) and the real hoster call, which is not tested against the real API.
-- Metering of hosted runs (see Model usage).
+- The model picker of the full screen interface lists no gateway models; `penelope models laertes` and
+  `penelope provider use laertes --model NAME` set them.
 - Payment: `orderable` stays false until it exists, and `penelope cloud plans` says so.
 - App hosting: `max_apps` is shown as `apps: N planned`, nothing hosts an app.
 - Spec answers of `/factory new --cloud` (rights, budget) are not part of the backend contract and are not sent.
