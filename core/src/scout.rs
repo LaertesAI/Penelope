@@ -34,7 +34,7 @@ struct Report {
 }
 
 fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::platform::self_exe()?;
     let mut env = json!({"PENELOPE_SCOUT": "1"});
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
