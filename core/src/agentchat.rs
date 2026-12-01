@@ -753,6 +753,9 @@ pub const AGENT_ONLY: [&str; 2] = ["team_post", "agent_note"];
 /// False for a tool of the agent and team family that the current caller must not see. An agent outside a team has no
 /// team tool and no tool that reaches another agent; a session has no `team_post`. Other tools are not touched.
 pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
+    if !matches!(tool, "agent_send" | "agent_replies" | "team_send" | "team_read" | "team_post" | "agent_note" | "agent_create") {
+        return true;
+    }
     let actor = crate::cursor::current();
     match tool {
         "agent_send" | "agent_replies" | "team_send" => actor.kind != "agent",
