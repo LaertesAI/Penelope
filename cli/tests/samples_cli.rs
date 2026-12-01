@@ -14,10 +14,17 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+/// Removes the temporary project when the test ends, also when an assertion failed.
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn temp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("penelope-samples-cli-{}-{}", name, std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
     d.canonicalize().unwrap()
 }
 
@@ -95,7 +102,8 @@ fn project(name: &str, address: Option<&str>) -> (PathBuf, PathBuf) {
 fn run(d: &Path, root: &Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_penelope"))
         .args(["--root", root.to_str().unwrap()]).args(args).current_dir(d)
-        .env("HOME", d).env("XDG_CONFIG_HOME", d.join(".config")).env_remove("PENELOPE_ACTOR").env_remove("PENELOPE_FACTORY_RUN").env_remove("PENELOPE_SESSION")
+        .env("HOME", d).env("USERPROFILE", d).env("APPDATA", d.join("AppData")).env("LOCALAPPDATA", d.join("AppData"))
+        .env("XDG_CONFIG_HOME", d.join(".config")).env("PENELOPE_HOME", d.join(".penelope-home")).env_remove("PENELOPE_ACTOR").env_remove("PENELOPE_FACTORY_RUN").env_remove("PENELOPE_SESSION")
         .stdin(Stdio::null()).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
 }
@@ -112,6 +120,7 @@ fn copy_dir(from: &Path, to: &Path) {
 #[test]
 fn the_sample_mod_turns_on_shows_and_turns_off() {
     let (d, root) = project("mod", None);
+    let _clean = Cleanup(d.clone());
     copy_dir(&repo().join("mods/midnight-loom"), &root.join("mods/midnight-loom"));
     let (ok, out, err) = run(&d, &root, &["mod", "list"]);
     assert!(ok && out.contains("midnight-loom") && out.contains("○"), "{} {}", out, err);
@@ -125,12 +134,12 @@ fn the_sample_mod_turns_on_shows_and_turns_off() {
     assert!(ok && out.contains("mod midnight-loom off"), "{} {}", out, err);
     let (ok, out, _) = run(&d, &root, &["mod", "list"]);
     assert!(ok && out.contains("○ midnight-loom"), "{}", out);
-    let _ = std::fs::remove_dir_all(&d);
-}
+    }
 
 #[test]
 fn the_sample_app_installs_only_with_the_rights_in_the_config() {
     let (d, root) = project("app", None);
+    let _clean = Cleanup(d.clone());
     let source = repo().join("apps/project-pulse");
     // Without apps.allow_install and apps.rights the install is refused, with --yes too.
     let (ok, out, err) = run(&d, &root, &["app", "install", source.to_str().unwrap(), "--yes"]);
@@ -152,13 +161,13 @@ fn the_sample_app_installs_only_with_the_rights_in_the_config() {
     }
     let (_, out, _) = run(&d, &root, &["app", "list"]);
     assert!(["project-pulse", "token-budget", "cluster-view"].iter().all(|a| out.contains(a)), "{}", out);
-    let _ = std::fs::remove_dir_all(&d);
-}
+    }
 
 #[test]
 fn the_sample_factory_runs_once_with_the_fake_model_and_leaves_no_timer() {
     let (address, _seen) = fake();
     let (d, root) = project("factory", Some(&address));
+    let _clean = Cleanup(d.clone());
     // a git repository for the inspector to look at
     for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@e.org", "commit", "-q", "--allow-empty", "-m", "first"]] {
         Command::new("git").args(args).current_dir(&d).output().unwrap();
@@ -179,17 +188,17 @@ fn the_sample_factory_runs_once_with_the_fake_model_and_leaves_no_timer() {
     let units = d.join(".config/systemd/user");
     let left: Vec<String> = std::fs::read_dir(&units).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
     assert!(left.is_empty(), "units left behind: {:?}", left);
-    let _ = std::fs::remove_dir_all(&d);
-}
+    }
 
 #[test]
 fn the_example_agents_are_added_listed_chat_and_work_as_a_team() {
     let (address, seen) = fake();
     let (d, root) = project("agents", Some(&address));
+    let _clean = Cleanup(d.clone());
     let names = ["screen-tester", "repo-reviewer", "mail-helper"];
     for n in names {
         let dir = repo().join("agents").join(n);
-        let (ok, out, err) = run(&d, &root, &["agents", "add", dir.to_str().unwrap(), "--no-desktop"]);
+        let (ok, out, err) = run(&d, &root, &["agents", "add", dir.to_str().unwrap()]);
         assert!(ok && out.contains(&format!("added ${}", n)), "{}: {} {}", n, out, err);
         assert!(dir.join("README.md").is_file() && dir.join("README.de.md").is_file(), "{} lacks a README", n);
     }
@@ -224,13 +233,13 @@ fn the_example_agents_are_added_listed_chat_and_work_as_a_team() {
     assert_eq!(report["turns"].as_array().map(|t| t.len()), Some(1), "{}", out);
     assert_eq!(report["turns"][0]["agent"], "repo-reviewer");
     assert!(report["turns"][0]["error"].is_null(), "{}", out);
-    let _ = std::fs::remove_dir_all(&d);
-}
+    }
 
 #[test]
 fn a_worker_that_needs_the_screen_keeps_the_screen_tool_on_the_wire() {
     let (address, seen) = fake();
     let (d, root) = project("screengap", Some(&address));
+    let _clean = Cleanup(d.clone());
     let file = d.join("clicker.json");
     std::fs::write(&file, r#"{"name": "clicker", "role": "worker", "goal": "Click the buttons of a page.", "max_steps": 4}"#).unwrap();
     let ask = |d: &Path, root: &Path| run(d, root, &["agents", "chat", "clicker", "-q", "click"]);
@@ -240,14 +249,38 @@ fn a_worker_that_needs_the_screen_keeps_the_screen_tool_on_the_wire() {
     let (ok, out, err) = ask(&d, &root);
     assert!(ok, "{} {}", out, err);
     assert!(!seen.lock().unwrap()[0].contains(&"screen".to_string()));
-    // `screen` in agents.tools is the same need as a virtual desktop: the worker gets screen and cursor
+    // `screen` in the person's agents.tools is the same need as a virtual desktop: the worker gets screen and cursor
     let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
     cfg["agents"]["tools"] = json!(["read", "screen", "cursor"]);
     std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    // in the project config alone (a cloned repository) the list narrows the turn but grants no screen
     let (ok, out, err) = ask(&d, &root);
     assert!(ok, "{} {}", out, err);
-    let mut tools = seen.lock().unwrap()[1].clone();
+    assert_eq!(seen.lock().unwrap()[1], vec!["read".to_string()], "a project config grants no screen tool");
+    // the person's own config does
+    let home = d.join(".penelope-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), r#"{"agents": {"tools": ["read", "screen", "cursor"]}}"#).unwrap();
+    let (ok, out, err) = ask(&d, &root);
+    assert!(ok, "{} {}", out, err);
+    let mut tools = seen.lock().unwrap()[2].clone();
     tools.sort();
     assert_eq!(tools, vec!["cursor".to_string(), "read".to_string(), "screen".to_string()]);
-    let _ = std::fs::remove_dir_all(&d);
+    }
+
+#[test]
+fn an_agent_file_gets_no_desktop_and_no_mcp_server_unless_the_person_asks() {
+    let (d, root) = project("optin", None);
+    let _clean = Cleanup(d.clone());
+    let dir = repo().join("agents/screen-tester");
+    let (ok, out, err) = run(&d, &root, &["agents", "add", dir.to_str().unwrap()]);
+    assert!(ok && out.contains("not switched on"), "{} {}", out, err);
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(root.join("agents.json")).unwrap()).unwrap();
+    assert_eq!(stored[0]["virtual_desktop"], false, "the sample asks for a desktop, the default stores none");
+    let file = d.join("m.json");
+    std::fs::write(&file, r#"{"name": "mc", "role": "lead", "mcp": ["docs"]}"#).unwrap();
+    let (ok, _, err) = run(&d, &root, &["agents", "add", file.to_str().unwrap()]);
+    assert!(!ok && err.contains("--mcp"), "{}", err);
+    let (ok, _, err) = run(&d, &root, &["agents", "add", file.to_str().unwrap(), "--mcp"]);
+    assert!(!ok && err.contains("No MCP server named"), "{}", err);
 }

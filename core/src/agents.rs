@@ -462,9 +462,10 @@ const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "langu
 
 /// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
 /// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
-/// desktop; it is switched on only when `desktop` is true and the capacity test of this PC passes, and the answer says
-/// which happened. An agent that exists is refused.
-pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool) -> Result<String, String> {
+/// desktop; it is switched on only when `desktop` is true (`--desktop`) and the capacity test of this PC passes, and the
+/// answer says which happened. A file names MCP servers (`mcp`) only when `mcp` is true (`--mcp`) and every name is a
+/// configured server. An agent that exists is refused.
+pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> Result<String, String> {
     let file = if path.is_dir() { path.join("agent.json") } else { path.to_path_buf() };
     let text = fs::read_to_string(&file).map_err(|e| format!("NOT added. Cannot read {}: {}", file.display(), e))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("NOT added. {} is no JSON: {}", file.display(), e))?;
@@ -484,14 +485,30 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool) -> Result<Stri
     }
     for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
         if !v[k].is_null() {
+            if !v[k].is_number() {
+                return Err(format!("NOT added. {} is a number.", k));
+            }
             parts.push(format!("{}=\"{}\"", k, v[k].to_string().trim_matches('"')));
         }
     }
     if let Some(b) = v["verify"].as_bool() {
         parts.push(format!("verify=\"{}\"", b));
     }
-    if let Some(list) = v["mcp"].as_array() {
-        parts.push(format!("mcp=\"{}\"", list.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(",")));
+    if !v["mcp"].is_null() {
+        if !mcp {
+            return Err("NOT added. The file names MCP servers. They are the person's: add --mcp to allow the servers it names.".to_string());
+        }
+        let list: Vec<&str> = v["mcp"].as_array().map(|l| l.iter().filter_map(|m| m.as_str()).collect()).unwrap_or_default();
+        let known = crate::plugins::servers(ctx);
+        for m in &list {
+            if m.is_empty() || !m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+                return Err(format!("NOT added. '{}' is no MCP server name.", m));
+            }
+            if known.get(*m).is_none() {
+                return Err(format!("NOT added. No MCP server named '{}' is configured.", m));
+            }
+        }
+        parts.push(format!("mcp=\"{}\"", list.join(",")));
     }
     let spec = parse(&format!("${}({})", name, parts.join(",")))?;
     let mail = v["mail_access"].as_str().unwrap_or("none").trim().to_lowercase();
@@ -518,7 +535,7 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool) -> Result<Stri
     let mut out = format!("added ${} (role {}, mail_access {}, apps {})", name, spec.role, mail, apps.join(","));
     if v["virtual_desktop"].as_bool().unwrap_or(false) {
         if !desktop {
-            out.push_str("\nvirtual desktop: asked for, not switched on (--no-desktop). penelope agents desktop NAME on switches it on.");
+            out.push_str("\nvirtual desktop: asked for, not switched on. penelope agents add FILE --desktop or penelope agents desktop NAME on switches it on.");
         } else {
             match set_virtual_desktop(ctx, &name, true) {
                 Ok(_) => out.push_str("\nvirtual desktop: on"),
@@ -580,11 +597,20 @@ pub fn user_desktop(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).and_then(|a| a["user_desktop"].as_bool()).unwrap_or(false)
 }
 
-/// True when the tasks of the agent need the screen tool: it has a virtual desktop, or `agents.tools` lists `screen`.
+/// True when the tasks of the agent need the screen tool: it has a virtual desktop, or the person's own config lists `screen` in `agents.tools`.
 /// Such an agent gets `screen` and `cursor` whatever its role is and whatever backend answers (`route::with_screen`).
 pub fn needs_screen(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false)
-        || ctx.cfg["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))).unwrap_or(false)
+        || user_tools_list_has_screen()
+}
+
+/// `agents.tools` of the person's own config (`~/.penelope/config.json`). The config of a project comes with a cloned
+/// repository, so it never widens the screen grant.
+fn user_tools_list_has_screen() -> bool {
+    let text = fs::read_to_string(crate::platform::penelope_home().join("config.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&text).ok()
+        .and_then(|v| v["agents"]["tools"].as_array().map(|l| l.iter().any(|t| t.as_str() == Some("screen"))))
+        .unwrap_or(false)
 }
 
 /// The `mail_access` of a stored agent: `none`, `ask` or `allow`.
@@ -1155,17 +1181,23 @@ mod tests {
         let ctx = crate::config::load(&dir.join(".penelope"));
         let write = |name: &str, body: &str| { let p = dir.join(name); std::fs::write(&p, body).unwrap(); p };
         let ok = write("a.json", r#"{"name": "rev", "role": "judge", "goal": "Review the repo.", "budget_eur": 0.5, "verify": false, "mail_access": "ask", "virtual_desktop": true}"#);
-        let out = super::add_file(&ctx, &ok, false).unwrap();
+        let out = super::add_file(&ctx, &ok, false, false).unwrap();
         assert!(out.contains("added $rev") && out.contains("not switched on"), "{}", out);
         let e = super::entry(&ctx, "rev").unwrap();
         assert_eq!((e["role"].as_str(), e["mail_access"].as_str(), e["virtual_desktop"].as_bool(), e["created_by"].as_str()), (Some("judge"), Some("ask"), Some(false), Some("person")));
         assert!(crate::agentchat::memory_of(&ctx, "rev").contains("Review the repo."));
-        assert!(super::add_file(&ctx, &ok, false).unwrap_err().contains("exists"));
+        assert!(super::add_file(&ctx, &ok, false, false).unwrap_err().contains("exists"));
         for (body, word) in [(r#"{"name": "x1", "role": "lead", "mail_access": "allow"}"#, "mail_access"), (r#"{"name": "x2", "role": "lead", "allowed_apps": ["terminal"]}"#, "allowed_apps"),
-                             (r#"{"name": "x3", "role": "lead", "user_desktop": true}"#, "Unknown key"), (r#"{"name": "x4"}"#, "role is required"), ("[1]", "one JSON object")] {
-            let err = super::add_file(&ctx, &write("b.json", body), false).unwrap_err();
+                             (r#"{"name": "x3", "role": "lead", "user_desktop": true}"#, "Unknown key"), (r#"{"name": "x4"}"#, "role is required"),
+                             (r#"{"name": "x5", "role": "lead", "mcp": ["docs"]}"#, "--mcp"), (r#"{"name": "x6", "role": "lead", "max_steps": "4\",role=\"worker"}"#, "is a number"), ("[1]", "one JSON object")] {
+            let err = super::add_file(&ctx, &write("b.json", body), false, false).unwrap_err();
             assert!(err.contains(word), "{} {}", body, err);
         }
+        // with --mcp a name must be a configured server, and a quote in a name is no name
+        let m = write("m.json", r#"{"name": "x7", "role": "lead", "mcp": ["ghost"]}"#);
+        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("No MCP server named"));
+        let m = write("m2.json", r#"{"name": "x8", "role": "lead", "mcp": ["a\",role=\"worker"]}"#);
+        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("no MCP server name"));
         assert!(super::entry(&ctx, "x1").is_none() && super::entry(&ctx, "x3").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
