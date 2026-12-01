@@ -122,7 +122,55 @@ The body is the body Penelope already builds, and streaming (SSE) works as befor
 id, so the server counts the request once) and `X-Laertes-Role` (set by `provider use laertes --role R` and by the
 hosted agent for main, weak and scout). The server answers errors as `{"error": {"message", "type", "code"}}`: 401
 `invalid_api_key`, 429 `quota_exceeded`, `rate_limited` or `too_many_concurrent` (with `Retry-After`), 400
-`invalid_request`, 404 `model_not_found`. A used-up quota is not retried.
+`invalid_request`, 404 `model_not_found`. A used-up quota is not retried (reasons below).
+
+## Credits, windows and pay-as-you-go
+
+Every answer of the Messages API, success or refusal, carries the state of the credits in response headers. Penelope
+reads them only while the switch is on and only for requests that went to the Messages API; another provider's headers
+are ignored.
+
+| Header | Value |
+|---|---|
+| `x-laertes-quota-state` | `ok`, `warn` (80 %), `critical` (95 %) or `stopped` |
+| `x-laertes-credits-5h-remaining`, `-7d-`, `-month-` | integer credits or `unlimited` |
+| `x-laertes-reset-5h`, `-7d`, `-month` | Unix seconds: when the oldest credits leave the window (0: the window is empty); the month: start of the next month |
+| `x-laertes-payg-spent`, `x-laertes-payg-limit` | pay-as-you-go credits spent this month, and your spending limit (0: pay-as-you-go is off) |
+| `x-laertes-region` | `eu`, `us` or `other`: where the model route runs. The value promises nothing beyond itself. |
+| `x-laertes-quota-reason` | only on a refusal, see below |
+| `x-laertes-request-id` | id of the request, for support |
+
+What Penelope does with them:
+
+- `penelope cloud status` (and `/cloud status`) prints a block with the state, the model and the region, the credits
+  left in the 5h window, the 7d window and the month, the reset times in local time, and pay-as-you-go spent against
+  the limit. The command line reads the last answer from `~/.penelope/laertes-quota.json`, which every request
+  refreshes. A region other than `eu` gets no extra text.
+- At `warn` and `critical` Penelope prints a hint of two lines at the end of the turn, once per state change: a second
+  turn in the same state says nothing, `warn` to `critical` says it again, and `warn` after a pass through `ok` is news
+  again. The `stopped` state prints no hint, because the refusal tells you. The hint names what is left and picks the
+  advice from the numbers. The limit with the fewest credits left is the tight one.
+  - A window is tight: wait until the reset time (local clock time and minutes).
+  - The month is tight and pay-as-you-go is off: set a spending limit or upgrade the plan. With room left it names
+    spent and limit; with the limit reached it says to raise it or upgrade.
+  - Always: switch to a cheaper model with `penelope provider use laertes --model NAME` (in the TUI: `/model`).
+- The hint is an event `notice` in `penelope ask --json`, a line on stderr in plain mode, and a note in the TUI.
+  It is English; the notices of Penelope are not translated yet.
+
+Refusals use the normal error body. The message names the reset time and is shown as the server wrote it.
+
+| Status | `x-laertes-quota-reason` | Meaning | Retried |
+|---|---|---|---|
+| 429 | `window_5h_exhausted` | the 5h window is used up | no |
+| 429 | `window_7d_exhausted` | the 7d window is used up | no |
+| 402 | `quota_exhausted` | the month is used up and pay-as-you-go is off | no |
+| 402 | `payg_limit_reached` | your pay-as-you-go spending limit is reached | no |
+| 429 | `too_many_concurrent` | too many requests at once | yes, after `Retry-After` |
+| 403 | (code `policy_blocked`) | a company policy refused the request; the message names the rule, never the text | no |
+
+A refusal that is not retried ends the turn at once with the message of the server as the error. The turn leaves no
+half-written exchange in the history, the session stays open, and the next turn works as soon as you have fixed the
+cause (waited for the reset, raised the limit, changed the plan or the request).
 
 ## Environment
 

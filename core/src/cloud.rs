@@ -417,7 +417,9 @@ pub fn logout() -> Result<String, String> {
 pub fn status(_ctx: &Ctx) -> Result<String, String> {
     require_server()?;
     let (base, key) = (base_url()?, need_key()?);
-    Ok(status_text(&base, &key, &get(&base, "/cloud", Some(&key))?))
+    let mut text = status_text(&base, &key, &get(&base, "/cloud", Some(&key))?);
+    text.push_str(&quota_block());
+    Ok(text)
 }
 
 pub fn plans(_ctx: &Ctx) -> Result<String, String> {
@@ -979,6 +981,275 @@ fn stream_loop(base: &str, token: &str, tx: std::sync::mpsc::Sender<()>) {
     }
 }
 
+// ---------------------------------------------------------------- credits, windows and pay-as-you-go
+
+/// Credits left in one window, or `unlimited`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Credits {
+    Count(u64),
+    Unlimited,
+}
+
+impl Credits {
+    fn parse(text: &str) -> Option<Credits> {
+        let t = text.trim();
+        if t.eq_ignore_ascii_case("unlimited") { Some(Credits::Unlimited) } else { t.parse().ok().map(Credits::Count) }
+    }
+    fn show(&self) -> String {
+        match self { Credits::Count(n) => n.to_string(), Credits::Unlimited => "unlimited".to_string() }
+    }
+}
+
+/// What the Messages API said about the quota in its last answer (the `x-laertes-*` response headers). A header the
+/// server did not send stays `None` or 0.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct QuotaInfo {
+    /// `ok`, `warn` (80 %), `critical` (95 %) or `stopped`.
+    pub state: String,
+    pub left_5h: Option<Credits>,
+    pub left_7d: Option<Credits>,
+    pub left_month: Option<Credits>,
+    /// Unix seconds when the oldest credits leave the window (0: the window is empty).
+    pub reset_5h: u64,
+    pub reset_7d: u64,
+    /// Unix seconds of the start of the next month.
+    pub reset_month: u64,
+    pub payg_spent: u64,
+    /// The spending limit of pay-as-you-go in credits. 0 means pay-as-you-go is off.
+    pub payg_limit: u64,
+    /// `eu`, `us` or `other`: where the model route runs. No promise beyond that value.
+    pub region: String,
+    /// Only on a refusal: `window_5h_exhausted`, `window_7d_exhausted`, `quota_exhausted`, `payg_limit_reached`,
+    /// `too_many_concurrent` or `policy_blocked`.
+    pub reason: String,
+    pub request_id: String,
+    /// The model of the request, as Penelope sent it.
+    pub model: String,
+    /// Unix seconds when Penelope read the answer.
+    pub seen_at: u64,
+}
+
+impl QuotaInfo {
+    /// Reads the headers through `get` (a case-insensitive lookup). `None` when the answer has no valid quota state.
+    pub fn from_headers(get: &dyn Fn(&str) -> Option<String>) -> Option<QuotaInfo> {
+        let state = get("x-laertes-quota-state")?.trim().to_lowercase();
+        if !matches!(state.as_str(), "ok" | "warn" | "critical" | "stopped") {
+            return None;
+        }
+        let num = |name: &str| get(name).and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+        let credits = |name: &str| get(name).and_then(|t| Credits::parse(&t));
+        Some(QuotaInfo {
+            state,
+            left_5h: credits("x-laertes-credits-5h-remaining"),
+            left_7d: credits("x-laertes-credits-7d-remaining"),
+            left_month: credits("x-laertes-credits-month-remaining"),
+            reset_5h: num("x-laertes-reset-5h"), reset_7d: num("x-laertes-reset-7d"), reset_month: num("x-laertes-reset-month"),
+            payg_spent: num("x-laertes-payg-spent"), payg_limit: num("x-laertes-payg-limit"),
+            region: get("x-laertes-region").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
+            reason: get("x-laertes-quota-reason").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
+            request_id: get("x-laertes-request-id").map(|r| r.trim().to_string()).unwrap_or_default(),
+            model: String::new(), seen_at: now_secs(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let c = |c: &Option<Credits>| match c { Some(Credits::Count(n)) => json!(n), Some(Credits::Unlimited) => json!("unlimited"), None => Value::Null };
+        json!({"state": self.state, "left_5h": c(&self.left_5h), "left_7d": c(&self.left_7d), "left_month": c(&self.left_month),
+               "reset_5h": self.reset_5h, "reset_7d": self.reset_7d, "reset_month": self.reset_month,
+               "payg_spent": self.payg_spent, "payg_limit": self.payg_limit, "region": self.region, "reason": self.reason,
+               "request_id": self.request_id, "model": self.model, "seen_at": self.seen_at})
+    }
+
+    fn from_json(v: &Value) -> Option<QuotaInfo> {
+        let state = v["state"].as_str()?.to_string();
+        let c = |k: &str| match &v[k] { Value::Number(n) => n.as_u64().map(Credits::Count), Value::String(s) => Credits::parse(s), _ => None };
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        let t = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        Some(QuotaInfo { state, left_5h: c("left_5h"), left_7d: c("left_7d"), left_month: c("left_month"),
+                         reset_5h: n("reset_5h"), reset_7d: n("reset_7d"), reset_month: n("reset_month"),
+                         payg_spent: n("payg_spent"), payg_limit: n("payg_limit"), region: t("region"), reason: t("reason"),
+                         request_id: t("request_id"), model: t("model"), seen_at: n("seen_at") })
+    }
+
+    /// The limit that runs out first: the one with the fewest credits left (an `unlimited` one never binds; on a tie the
+    /// month wins). The name is `5h`, `7d` or `month`; the number is its reset time.
+    fn tight(&self) -> Option<(&'static str, u64)> {
+        let mut best: Option<(&'static str, u64, u64)> = None;
+        for (name, left, reset) in [("month", self.left_month, self.reset_month), ("7d", self.left_7d, self.reset_7d), ("5h", self.left_5h, self.reset_5h)] {
+            if let Some(Credits::Count(n)) = left {
+                if best.map(|b| n < b.1).unwrap_or(true) { best = Some((name, n, reset)); }
+            }
+        }
+        best.map(|(name, _, reset)| (name, reset))
+    }
+
+    fn left_line(&self) -> String {
+        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
+        format!("5h {}, 7d {}, month {}", show(&self.left_5h), show(&self.left_7d), show(&self.left_month))
+    }
+
+    /// The two lines shown at `warn` and `critical`: what is left, then what to do, chosen from the numbers.
+    pub fn notice(&self, now: u64) -> String {
+        let used = if self.state == "critical" { "95 %" } else { "80 %" };
+        let mut out = format!("Laertes credits {}: {} or more of a limit is used. Left: {}.", self.state, used, self.left_line());
+        let mut steps: Vec<String> = Vec::new();
+        match self.tight() {
+            Some((window, reset)) if window != "month" => {
+                if reset > now {
+                    steps.push(format!("Wait until {} ({} min) for the {} window to free credits.", local_time(reset, now), (reset - now).div_ceil(60), window));
+                }
+            }
+            Some(_) => {
+                if self.payg_limit == 0 {
+                    steps.push("The month is nearly used: set a pay-as-you-go spending limit or upgrade the plan (penelope cloud plans).".to_string());
+                } else if self.payg_spent < self.payg_limit {
+                    steps.push(format!("The month is nearly used: pay-as-you-go has room ({} of {} credits spent); raise the limit or upgrade the plan to go further.", self.payg_spent, self.payg_limit));
+                } else {
+                    steps.push(format!("The month is nearly used and the pay-as-you-go limit is reached ({} of {} credits): raise the limit or upgrade the plan.", self.payg_spent, self.payg_limit));
+                }
+            }
+            None => {}
+        }
+        steps.push("Or switch to a cheaper model: penelope provider use laertes --model NAME (in the TUI: /model).".to_string());
+        out.push('\n');
+        out.push_str(&steps.join(" "));
+        out
+    }
+
+    /// The block of `cloud status`.
+    pub fn status_text(&self, now: u64) -> String {
+        let reset = |at: u64| if at == 0 { "window is empty".to_string() } else if at > now { format!("oldest credits leave at {} (in {} min)", local_time(at, now), (at - now).div_ceil(60)) } else { "oldest credits have left".to_string() };
+        let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
+        let mut out = format!("\nCredits (Messages API) · state {} · model {} · region {}\n", if self.state.is_empty() { "unknown" } else { &self.state },
+                              if self.model.is_empty() { "unknown" } else { &self.model }, if self.region.is_empty() { "unknown" } else { &self.region });
+        out.push_str(&format!("  5h window  {:>10} left · {}\n", show(&self.left_5h), reset(self.reset_5h)));
+        out.push_str(&format!("  7d window  {:>10} left · {}\n", show(&self.left_7d), reset(self.reset_7d)));
+        out.push_str(&format!("  month      {:>10} left · next month starts {}\n", show(&self.left_month), if self.reset_month == 0 { "unknown".to_string() } else { local_time(self.reset_month, now) }));
+        if self.payg_limit == 0 {
+            out.push_str("  pay-as-you-go  off (limit 0)\n");
+        } else {
+            out.push_str(&format!("  pay-as-you-go  {} of {} credits spent this month\n", self.payg_spent, self.payg_limit));
+        }
+        if !self.reason.is_empty() { out.push_str(&format!("  last refusal   {}\n", self.reason)); }
+        if self.seen_at > 0 { out.push_str(&format!("  read {} min ago{}\n", now.saturating_sub(self.seen_at) / 60, if self.request_id.is_empty() { String::new() } else { format!(" · request {}", self.request_id) })); }
+        out
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A Unix time as local time: `HH:MM` on the day of `now`, else `YYYY-MM-DD HH:MM`. Asks the system `date` for the
+/// zone; without it the UTC stamp with a `UTC` mark.
+fn local_time(secs: u64, now: u64) -> String {
+    let ask = |at: u64, fmt: &str| -> Option<String> {
+        for args in [vec!["-d".to_string(), format!("@{}", at), format!("+{}", fmt)], vec!["-r".to_string(), at.to_string(), format!("+{}", fmt)]] {
+            if let Ok(o) = std::process::Command::new("date").args(&args).output() {
+                if o.status.success() {
+                    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if !t.is_empty() { return Some(t); }
+                }
+            }
+        }
+        None
+    };
+    match (ask(secs, "%Y-%m-%d %H:%M"), ask(now, "%Y-%m-%d")) {
+        (Some(full), Some(today)) => if full.starts_with(&today) { full[11..].to_string() } else { full },
+        _ => format!("{} UTC", crate::sessions::stamp(secs)),
+    }
+}
+
+static QUOTA: std::sync::Mutex<Option<QuotaInfo>> = std::sync::Mutex::new(None);
+/// The state the person was last told about (or saw as fine). A notice comes only when the state differs from it.
+static NOTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LAST_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The model of the request that is about to go to the Messages API. `cloud status` prints it next to the region.
+pub fn note_model(name: &str) {
+    if let Ok(mut m) = LAST_MODEL.lock() { *m = name.to_string(); }
+}
+
+fn quota_file() -> PathBuf {
+    crate::platform::penelope_home().join("laertes-quota.json")
+}
+
+fn read_quota_file(path: &Path) -> Option<QuotaInfo> {
+    QuotaInfo::from_json(&serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?)
+}
+
+/// True when `url` is under the Messages API address and the switch is on.
+fn is_messages_url(url: &str) -> bool {
+    gateway_base().map(|b| url.starts_with(&b)).unwrap_or(false)
+}
+
+/// Called for every answer of an HTTP request. For an answer from the Messages API (switch on, address matches) it
+/// stores the quota headers and returns the refusal reason of `x-laertes-quota-reason`. Any other answer is ignored.
+pub fn observe(url: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if !is_messages_url(url) { return None; }
+    let mut info = QuotaInfo::from_headers(get)?;
+    info.model = LAST_MODEL.lock().map(|m| m.clone()).unwrap_or_default();
+    let reason = Some(info.reason.clone()).filter(|r| !r.is_empty());
+    #[cfg(not(test))]
+    {
+        // The command line starts a new process for `cloud status`; the file lets it show the last answer. Best effort.
+        let path = quota_file();
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(&path, serde_json::to_string(&info.to_json()).unwrap_or_default());
+    }
+    if let Ok(mut q) = QUOTA.lock() { *q = Some(info); }
+    reason
+}
+
+/// The last quota answer of this process, else the one the last process stored.
+pub fn quota_info() -> Option<QuotaInfo> {
+    if let Some(q) = QUOTA.lock().ok().and_then(|q| q.clone()) { return Some(q); }
+    #[cfg(not(test))]
+    { read_quota_file(&quota_file()) }
+    #[cfg(test)]
+    { None }
+}
+
+/// The notice for a state change, else `None`: the state `warn` or `critical` that differs from the state the person
+/// was last told about. A change back to `ok` re-arms it, so a second `warn` later is announced again.
+pub fn take_notice() -> Option<String> {
+    if !server_enabled() { return None; }
+    let info = QUOTA.lock().ok().and_then(|q| q.clone())?;
+    let mut noted = NOTED.lock().ok()?;
+    if *noted == info.state { return None; }
+    *noted = info.state.clone();
+    if matches!(info.state.as_str(), "warn" | "critical") { Some(info.notice(now_secs())) } else { None }
+}
+
+/// The text of an answer the client must not repeat: a refusal by quota (402, 429 with a window or quota reason), by the
+/// spending limit, or by company policy (403 `policy_blocked`). It is the message of the server as it is. `too_many_concurrent`
+/// is not one: it may retry after `Retry-After`. Only for the Messages API.
+pub fn hard_refusal(url: &str, status: u16, reason: Option<&str>, body: &str) -> Option<String> {
+    if !matches!(status, 402 | 403 | 429) || !is_messages_url(url) { return None; }
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = v["error"]["code"].as_str().unwrap_or("");
+    let stop = |r: &str| matches!(r, "window_5h_exhausted" | "window_7d_exhausted" | "quota_exhausted" | "payg_limit_reached");
+    let hard = reason.map(stop).unwrap_or(false) || stop(code) || (status == 403 && code == "policy_blocked");
+    if !hard { return None; }
+    Some(v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
+        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// The credits block of `cloud status`, from the last answer of the Messages API.
+fn quota_block() -> String {
+    match quota_info() {
+        Some(q) => q.status_text(now_secs()),
+        None => "\nCredits (Messages API): no answer seen yet. They show after the first request through laertes.\n".to_string(),
+    }
+}
+
+#[cfg(test)]
+fn reset_quota() {
+    *QUOTA.lock().unwrap() = None;
+    NOTED.lock().unwrap().clear();
+    LAST_MODEL.lock().unwrap().clear();
+}
+
 /// Test helper: holds a process-wide lock and sets the switch and the Messages API address through the environment, so
 /// tests that touch the switch never run at the same time. The environment is cleared again on drop.
 #[cfg(test)]
@@ -987,6 +1258,7 @@ pub(crate) mod switch_test {
     pub struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     pub fn set(enabled: bool, url: Option<&str>) -> Guard {
         let guard = Guard(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        super::reset_quota();
         std::env::set_var("LAERTES_SERVER_ENABLED", if enabled { "1" } else { "0" });
         match url { Some(u) => std::env::set_var("LAERTES_MESSAGES_API_URL", u), None => std::env::remove_var("LAERTES_MESSAGES_API_URL") }
         guard
@@ -1158,6 +1430,134 @@ mod tests {
         assert!(cli(&ctx, &s(&["help"])).unwrap().contains("not active yet"));
         assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "a connection reached the server");
         assert!(!d.join("config.json").exists(), "the off switch wrote no gateway setting");
+    }
+
+    const NOW: u64 = 1_900_000_000;
+
+    /// Headers of an answer as a lookup, names in lower case.
+    fn headers(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+        move |name: &str| map.get(&name.to_lowercase()).cloned()
+    }
+
+    fn all(state: &'static str, five: &'static str, seven: &'static str, month: &'static str, reset_5h: &'static str, payg: (&'static str, &'static str)) -> Vec<(&'static str, &'static str)> {
+        vec![("x-laertes-quota-state", state), ("x-laertes-credits-5h-remaining", five), ("x-laertes-credits-7d-remaining", seven),
+             ("x-laertes-credits-month-remaining", month), ("x-laertes-reset-5h", reset_5h), ("x-laertes-reset-7d", "0"),
+             ("x-laertes-reset-month", "1902592000"), ("x-laertes-payg-spent", payg.0), ("x-laertes-payg-limit", payg.1),
+             ("x-laertes-region", "us"), ("x-laertes-request-id", "req_1")]
+    }
+
+    fn see(url: &str, pairs: &[(&str, &str)]) {
+        observe(&format!("{}/v1/chat/completions", url), &headers(pairs));
+    }
+
+    #[test]
+    fn quota_headers_become_a_quota_info_for_every_state_and_for_unlimited() {
+        for state in ["ok", "warn", "critical", "stopped"] {
+            let q = QuotaInfo::from_headers(&headers(&all(state, "100", "unlimited", "5000", "1900001000", ("0", "0")))).unwrap();
+            assert_eq!(q.state, state);
+            assert_eq!((q.left_5h, q.left_7d, q.left_month), (Some(Credits::Count(100)), Some(Credits::Unlimited), Some(Credits::Count(5000))));
+            assert_eq!((q.reset_5h, q.reset_7d, q.reset_month, q.region.as_str(), q.request_id.as_str()), (1_900_001_000, 0, 1_902_592_000, "us", "req_1"));
+        }
+        let mut refused = all("stopped", "0", "0", "0", "0", ("500", "500"));
+        refused.push(("X-Laertes-Quota-Reason", "payg_limit_reached"));
+        let q = QuotaInfo::from_headers(&headers(&refused)).unwrap();
+        assert_eq!((q.reason.as_str(), q.payg_spent, q.payg_limit), ("payg_limit_reached", 500, 500));
+        // no state, or a state the contract does not name: no info
+        assert!(QuotaInfo::from_headers(&headers(&[("x-laertes-region", "eu")])).is_none());
+        assert!(QuotaInfo::from_headers(&headers(&[("x-laertes-quota-state", "amber")])).is_none());
+        // a stored copy reads back the same
+        assert_eq!(QuotaInfo::from_json(&q.to_json()).unwrap(), q);
+        let path = temp("quota-file").join("laertes-quota.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, q.to_json().to_string()).unwrap();
+        assert_eq!(read_quota_file(&path).unwrap(), q);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_warn_notice_comes_once_and_again_only_after_the_state_changes() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let url = gateway_base().unwrap();
+        let url = url.trim_end_matches("/v1");
+        assert!(take_notice().is_none(), "nothing seen yet");
+        see(url, &all("ok", "5000", "9000", "90000", "0", ("0", "0")));
+        assert!(take_notice().is_none());
+        see(url, &all("warn", "100", "9000", "90000", "1900001500", ("0", "0")));
+        let first = take_notice().expect("the first warn is announced");
+        assert!(first.contains("warn") && first.contains("5h 100"), "{}", first);
+        for _ in 0..3 {
+            see(url, &all("warn", "90", "9000", "90000", "1900001500", ("0", "0")));
+            assert!(take_notice().is_none(), "the same state is not announced again");
+        }
+        see(url, &all("critical", "10", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().expect("critical is a new state").contains("critical"));
+        assert!(take_notice().is_none());
+        see(url, &all("stopped", "0", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().is_none(), "the refusal itself tells the person");
+        see(url, &all("ok", "5000", "9000", "90000", "0", ("0", "0")));
+        assert!(take_notice().is_none());
+        see(url, &all("warn", "100", "9000", "90000", "1900001500", ("0", "0")));
+        assert!(take_notice().is_some(), "after a pass through ok the warn is news again");
+    }
+
+    #[test]
+    fn the_notice_recommends_waiting_when_a_window_is_tight_and_money_options_when_the_month_is() {
+        let info = |pairs: Vec<(&str, &str)>| QuotaInfo::from_headers(&headers(&pairs)).unwrap();
+        // the 5h window has the fewest credits left: wait for its reset (42 minutes away)
+        let window = info(all("warn", "300", "9000", "90000", "1900002520", ("0", "0"))).notice(NOW);
+        assert!(window.contains("Wait until") && window.contains("(42 min)") && window.contains("5h window"), "{}", window);
+        assert!(!window.contains("spending limit"), "{}", window);
+        assert!(window.contains("cheaper model") && window.contains("penelope provider use laertes --model") && window.contains("/model"), "{}", window);
+        assert_eq!(window.lines().count(), 2, "{}", window);
+        // the month is tight, pay-as-you-go is off: a limit or an upgrade
+        let off = info(all("critical", "9000", "unlimited", "700", "1900002520", ("0", "0"))).notice(NOW);
+        assert!(off.contains("spending limit") && off.contains("upgrade the plan") && !off.contains("Wait until"), "{}", off);
+        // pay-as-you-go with room
+        let room = info(all("warn", "9000", "9000", "700", "1900002520", ("40", "500"))).notice(NOW);
+        assert!(room.contains("has room (40 of 500") && room.contains("cheaper model") && !room.contains("Wait until"), "{}", room);
+        // pay-as-you-go used up
+        let used = info(all("critical", "9000", "9000", "700", "1900002520", ("500", "500"))).notice(NOW);
+        assert!(used.contains("limit is reached (500 of 500") && used.contains("raise the limit"), "{}", used);
+        // all unlimited: no window, no money, only the cheaper model
+        let free = info(all("warn", "unlimited", "unlimited", "unlimited", "0", ("0", "0"))).notice(NOW);
+        assert!(!free.contains("Wait until") && !free.contains("spending limit") && free.contains("cheaper model"), "{}", free);
+    }
+
+    #[test]
+    fn cloud_status_lists_state_credits_windows_pay_as_you_go_region_and_the_reset_times() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        note_model("deepseek-v4.1-flash");
+        let base = gateway_base().unwrap();
+        see(base.trim_end_matches("/v1"), &all("warn", "300", "unlimited", "90000", "1900002520", ("40", "500")));
+        let text = quota_info().unwrap().status_text(NOW);
+        for want in ["state warn", "model deepseek-v4.1-flash", "region us", "5h window", "300 left", "7d window", "unlimited left", "month", "90000 left",
+                     "(in 42 min)", "window is empty", "next month starts", "40 of 500 credits spent", "request req_1"] {
+            assert!(text.contains(want), "{} not in\n{}", want, text);
+        }
+        assert!(!text.contains("EU") && !text.contains("stays"), "no claim about where data stays: {}", text);
+        let off = QuotaInfo::from_headers(&headers(&all("ok", "1", "1", "1", "0", ("0", "0")))).unwrap().status_text(NOW);
+        assert!(off.contains("pay-as-you-go  off"), "{}", off);
+        assert!(quota_block().contains("state warn"));
+    }
+
+    #[test]
+    fn only_quota_spending_and_policy_refusals_are_final() {
+        let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let url = format!("{}/chat/completions", gateway_base().unwrap());
+        let body = |m: &str, c: &str| json!({"error": {"message": m, "type": "t", "code": c}}).to_string();
+        assert_eq!(hard_refusal(&url, 402, None, &body("used up", "quota_exhausted")).as_deref(), Some("used up"));
+        assert_eq!(hard_refusal(&url, 429, Some("window_7d_exhausted"), "not even json").as_deref(), Some("not even json"));
+        assert_eq!(hard_refusal(&url, 402, Some("payg_limit_reached"), &body("limit", "payg_limit_reached")).as_deref(), Some("limit"));
+        assert_eq!(hard_refusal(&url, 403, None, &body("rule x", "policy_blocked")).as_deref(), Some("rule x"));
+        assert!(hard_refusal(&url, 429, Some("too_many_concurrent"), &body("busy", "too_many_concurrent")).is_none());
+        assert!(hard_refusal(&url, 429, None, &body("slow", "rate_limited")).is_none());
+        assert!(hard_refusal(&url, 403, None, &body("no", "forbidden")).is_none());
+        assert!(hard_refusal(&url, 500, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none());
+        assert!(hard_refusal("https://elsewhere.example/v1/chat/completions", 402, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none());
+        drop(_g);
+        let _off = switch_test::set(false, None);
+        assert!(hard_refusal(&url, 402, Some("quota_exhausted"), &body("x", "quota_exhausted")).is_none(), "off: not the client's business");
     }
 
     #[test]

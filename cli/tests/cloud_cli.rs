@@ -213,6 +213,28 @@ fn status_prints_plan_tokens_apps_instances_and_factories() {
 }
 
 #[test]
+fn status_prints_the_credits_of_the_last_messages_api_answer() {
+    let e = env("status-credits");
+    let b = Backend::start();
+    b.route("GET", "/api/v1/cloud", 200, account());
+    let (ok, out, err) = run(&e, Some(&b), &[("LAERTES_API_KEY", KEY)], None, &["cloud", "status"]);
+    assert!(ok && out.contains("Credits (Messages API): no answer seen yet"), "{} {}", out, err);
+    // the last process stored its last answer; the status of a new process shows it
+    let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::create_dir_all(e.home.join(".penelope")).unwrap();
+    std::fs::write(e.home.join(".penelope/laertes-quota.json"), json!({
+        "state": "warn", "left_5h": 300, "left_7d": "unlimited", "left_month": 90000, "reset_5h": seen + 3000, "reset_7d": 0,
+        "reset_month": seen + 900000, "payg_spent": 40, "payg_limit": 500, "region": "eu", "reason": "", "request_id": "req_9",
+        "model": "deepseek-v4.1-flash", "seen_at": seen}).to_string()).unwrap();
+    let (ok, out, err) = run(&e, Some(&b), &[("LAERTES_API_KEY", KEY)], None, &["cloud", "status"]);
+    assert!(ok, "{} {}", out, err);
+    for want in ["state warn", "model deepseek-v4.1-flash", "region eu", "300 left", "unlimited left", "90000 left", "(in 50 min)", "40 of 500 credits spent", "request req_9"] {
+        assert!(out.contains(want), "{} missing in\n{}", want, out);
+    }
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
 fn plans_need_no_key_and_show_apps() {
     let e = env("plans");
     let b = Backend::start();

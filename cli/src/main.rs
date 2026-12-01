@@ -1608,6 +1608,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
         backend::Event::Compact { note, path, before, after } =>
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
+        backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
@@ -1691,6 +1692,11 @@ impl PlainStream {
             backend::Event::Compact { .. } => {
                 if !self.quiet {
                     eprintln!("penelope: compacting conversation history...");
+                }
+            }
+            backend::Event::Notice(text) => {
+                if !self.quiet {
+                    for line in text.lines() { eprintln!("penelope: {}", line); }
                 }
             }
             _ => {}
