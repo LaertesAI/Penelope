@@ -65,6 +65,14 @@ penelope factory approve [NAME] yes|no
                               answer the runs that wait for a yes (the spec asks for approval of each run) without the interface
 penelope factory permissions NAME [GROUP=allow|ask|deny ...] [--clear]
                               what the runs of a factory may do; ask refuses in a timer run
+penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]
+                              create a hosted factory at the Laertes account backend instead of a local timer
+penelope cloud login|logout|status|plans|factories
+                              the Laertes account: the key is read from stdin, never from the command line
+penelope cloud factory stop|start|rm NAME
+                              stop, start or delete a hosted factory
+penelope cloud agent [--once]
+                              on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
                               switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
@@ -525,6 +533,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "factory" => match factories::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "cloud" => match penelope_core::cloud::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
