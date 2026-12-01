@@ -177,6 +177,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "memory_note" => Ok(tools::memory_note_scope(ctx, &s("path"), &s("text"), &s("scope"))),
         "memory_forget" => Ok(tools::guard(ctx, &tools::memory_forget(ctx, &s("text"), &s("scope")))),
         "memory_map" => Ok(tools::guard(ctx, &tools::memory_map(ctx))),
+        "memory_lookup" => Ok(tools::guard(ctx, &tools::memory_lookup(ctx, &s("query"), a["budget"].as_u64().map(|b| b as usize), &a["open"]))),
         "memory_find" => Ok(tools::guard(ctx, &crate::graph::find_text(ctx, &s("query"), a["limit"].as_u64().unwrap_or(8) as usize))),
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),

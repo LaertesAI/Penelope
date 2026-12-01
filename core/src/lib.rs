@@ -74,6 +74,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod mcpauth;
 pub mod mcpclient;
+pub mod mapdb;
 pub mod mcpmem;
 pub mod mcpserv;
 pub mod mcpvet;

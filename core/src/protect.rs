@@ -45,6 +45,16 @@ pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
         return true;
     }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
+    // The memory map (`index.db` and its journal files) holds a copy of the notes; only the memory code writes it.
+    if name.starts_with("index.db") {
+        let folder = real.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let above = real.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let own_memory = crate::files::real_target(&ctx.root.join("memory"));
+        let shared = crate::files::real_target(&crate::graph::shared_dir(ctx));
+        if real.parent() == Some(own_memory.as_path()) || real.parent() == Some(shared.as_path()) || (folder == "memory" && above == ".penelope") || folder == "global-memory" {
+            return true;
+        }
+    }
     if !DECIDING_FILES.contains(&name) {
         return false;
     }

@@ -1600,6 +1600,37 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
             println!("{}", report);
         }
         Some("unravel") => println!("{}", tools::unravel(ctx, args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1))),
+        Some("lookup") => {
+            let mut rest: Vec<String> = args[1..].to_vec();
+            let mut budget = None;
+            if rest.first().map(String::as_str) == Some("--budget") && rest.len() >= 2 {
+                budget = rest[1].parse().ok();
+                rest.drain(0..2);
+            }
+            println!("{}", tools::memory_lookup(ctx, &rest.join(" "), budget, &serde_json::Value::Null));
+        }
+        Some("open") => println!("{}", tools::memory_lookup(ctx, "", None, &serde_json::json!(args[1..]))),
+        Some("reindex") => match penelope_core::mapdb::reindex(ctx) {
+            Ok(rows) => println!("map rebuilt: {} rows", rows),
+            Err(e) => { loom::warn(&format!("NOT rebuilt. {}", e)); std::process::exit(1); }
+        },
+        // The memory text of one prompt, for measuring: the lean block by default, the walk and the full lists with --old.
+        Some("block") => {
+            let old = args.get(1).map(String::as_str) == Some("--old");
+            let query = args[1 + old as usize..].join(" ");
+            if old {
+                let lessons = penelope_core::memory::Memory::open(&ctx.root).branch("tools", 900);
+                let index = context::memory_index(ctx, 14);
+                let (notes, _, _) = tools::recall_all(ctx, &query, 1600);
+                if !lessons.is_empty() { println!("Lessons from earlier tool use, learned in this folder:\n{}\n", lessons); }
+                if !index.is_empty() { println!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}", index); }
+                if !notes.is_empty() { println!("Notes from the memory map for this request:\n{}", notes); }
+            } else {
+                let (notes, _, _) = tools::recall_prompt(ctx, &query, 200);
+                print!("{}", context::memory_digest(ctx));
+                if !notes.is_empty() { println!("\nNotes from the memory map for this request:\n{}", notes); }
+            }
+        }
         Some("find") => println!("{}", graph::find_text(ctx, &args[1..].join(" "), 8)),
         Some("export") => match graph::export_cmd(ctx, &args[1..]) {
             Ok(report) => println!("{}", report),
@@ -1634,7 +1665,7 @@ fn ask_prompt(words: &str, piped: Option<&str>) -> String {
 fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
     let spent_before = cost::total_eur(ctx);
     let expanded = context::expand(ctx, text);
-    let (notes, trail, _) = tools::recall_all(ctx, &expanded.text, 1600);
+    let (notes, trail, _) = tools::recall_prompt(ctx, &expanded.text, 200);
     let emit = |value: serde_json::Value| {
         println!("{}", serde_json::to_string(&value).unwrap());
     };
@@ -1801,7 +1832,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
     if !expanded.refs.is_empty() {
         note(&format!("context: {}", expanded.refs.iter().map(|r| format!("{} ({} bytes)", r.token, r.bytes)).collect::<Vec<_>>().join(", ")));
     }
-    let (notes, trail, cached) = { let _t = timing::span("memory recall"); tools::recall_all(ctx, &expanded.text, 1600) };
+    let (notes, trail, cached) = { let _t = timing::span("memory recall"); tools::recall_prompt(ctx, &expanded.text, 200) };
     if !trail.is_empty() {
         note(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
     }
