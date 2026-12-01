@@ -342,3 +342,7 @@ Below the mark: tokens and turns of the session, the crew, the way through the m
 - A finished block of text passes the privacy filter in `core/src/backend.rs` before the interface receives it.
 
 The settings behind these commands are in [`SETTINGS.md`](SETTINGS.md).
+
+## Samples
+
+`penelope agents add FILE|DIR [--no-desktop]` stores an agent from a JSON file; the samples are `agents/screen-tester`, `agents/repo-reviewer` and `agents/mail-helper`. The other samples are `mods/midnight-loom`, `apps/project-pulse` (needs `apps.allow_install` and `apps.rights.files` in the config), `apps/token-budget`, `apps/cluster-view` and `factories/repo-health-check`. `cargo test -p penelope-cli --test samples_cli` installs and runs all of them against a local fake model in about 0.2 s.
