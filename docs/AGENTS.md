@@ -30,7 +30,7 @@ in for the display with `penelope provider use laertes --role judge --model "Arg
 
 An agent with `virtual_desktop` on (`penelope agents desktop NAME on`) that runs on this PC gets its own X display for each run: `Xvfb :N -screen 0 1280x800x24 -nolisten tcp` on the first free display from `:100`. The display and the process id go into `.penelope/agents/desktops/NAME/state.json`; Xvfb stops with the run. Its ScreenCodec starts with `DISPLAY=:N`, without `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE`, with a visible browser window, no uinput helper and an empty `XDG_CONFIG_HOME` (so a `chromium-flags.conf` for Wayland does not apply). Its pointer is `xdotool` on `:N`, never the person's pointer. After each screen action `screenshots/live.png` holds the display.
 
-The agent works there without the person's release. It may only start programs from `allowed_apps` (`screen launch PROGRAM`). It cannot finish a purchase or a transfer, whatever the page says; it may send e-mail when `mail_access` is `allow`. A page of the person's desktop needs the release (`penelope screen grant`) or `penelope agents user-desktop NAME on`. See `PERMISSIONS.md`, section The cursor and the screen.
+The agent works there without the person's release. It may only start programs from `allowed_apps` (`screen launch PROGRAM`). It cannot finish a purchase or a transfer, whatever the page says; it may send e-mail when `mail_access` is `allow`. A page of the person's desktop needs the release (`/screen grant` in the terminal interface, or the desktop app) or `/agents user-desktop NAME on`. See `PERMISSIONS.md`, section The cursor and the screen.
 
 Without Xvfb the run goes on without a display and says so.
 

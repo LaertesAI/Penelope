@@ -106,14 +106,12 @@ penelope screen demo URL      open a page and read it as text in one process
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
-penelope screen grant [MINUTES]
-                              release the person's cursor for agents and sessions (default 15; needs a terminal)
-penelope screen revoke        take the release back
+penelope screen grant         refused: the release is made in the desktop app or with /screen grant [MINUTES]
+                              in the terminal interface, and it lives in the memory of that process
 penelope screen status        released or not, and who acts
 penelope screen launch PROGRAM
                               start a program (the person's desktop: needs the release and a yes)
-penelope agents user-desktop NAME on|off
-                              let an agent use the person's desktop without a fresh release (terminal only)
+penelope agents user-desktop  refused: set it in the terminal interface (/agents user-desktop NAME on|off) or the desktop app
 penelope cursor X Y [--click] move Penelope's own cursor, or click there
 ```
 
