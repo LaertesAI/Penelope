@@ -59,6 +59,13 @@ A graphical window on the same core is in development. It has no release and is 
 | Settings folder | `.penelope/` in the project, else `~/.penelope/` |
 | Measured | one run per arm so far, failures included: [`docs/RESEARCH.md`](docs/RESEARCH.md) |
 
+## Hosted factories
+
+`penelope factory new NAME --cloud --every 3h --goal "..."` creates a factory on a Laertes server through your account
+instead of a local timer. `penelope cloud login|status|plans|factories` and `penelope cloud factory stop|start|rm NAME`
+manage them; the key is read from stdin and saved with mode 0600. On the server, `penelope cloud agent` turns the wishes
+of the backend into local factories. Payment and the real hoster are not built yet. See [`docs/CLOUD.md`](docs/CLOUD.md).
+
 ## Documentation
 
 | Page | What it covers |
@@ -71,6 +78,7 @@ A graphical window on the same core is in development. It has no release and is 
 | [`docs/MITOS.md`](docs/MITOS.md) | the MCP extension with a tool index and attachments |
 | [`docs/CLI.md`](docs/CLI.md) | every command and flag, the keys and slash commands |
 | [`docs/DESKTOP.md`](docs/DESKTOP.md) | the desktop window, in development |
+| [`docs/CLOUD.md`](docs/CLOUD.md) | hosted factories through a Laertes account and the server agent |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | measured results with dates, and the runs that failed |
 | [`docs/SETTINGS.md`](docs/SETTINGS.md) | every key of `config.json` |
 | [`docs/PARTS.md`](docs/PARTS.md) | every part with its version and real use, and the 73 tools |

@@ -1,0 +1,33 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux x86_64 archive
+    # An older runner image links against an older glibc, so the binary also starts on older servers.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and pack
+        run: scripts/release-linux.sh dist
+      - name: The binary reports the version of the tag
+        run: |
+          mkdir check
+          tar -xzf dist/penelope-linux-x86_64.tar.gz -C check
+          test "$(check/penelope --version)" = "penelope ${GITHUB_REF_NAME#v}"
+      - name: Check the checksum file
+        run: cd dist && sha256sum -c penelope-linux-x86_64.tar.gz.sha256
+      - name: Attach both files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/penelope-linux-x86_64.tar.gz \
+            dist/penelope-linux-x86_64.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" --generate-notes
