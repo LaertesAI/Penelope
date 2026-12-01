@@ -436,6 +436,26 @@ pub fn mail_access(ctx: &Ctx, name: &str) -> String {
     entry_of(ctx, name).and_then(|a| a["mail_access"].as_str().map(str::to_string)).unwrap_or_else(|| "none".to_string())
 }
 
+/// True when the agent in the `agents.json` of this root runs on a hosted machine.
+pub fn is_hosted_at(root: &std::path::Path, name: &str) -> bool {
+    let all: Vec<Value> = fs::read_to_string(root.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    all.iter().any(|a| a["name"].as_str() == Some(name) && a["execution_host"].as_str() == Some("hosted"))
+}
+
+/// The display a hosted agent works on: the one of the machine it runs on (`DISPLAY` of the worker), when that machine
+/// has one. The agent has the whole machine, so this display is its sandbox and needs no release.
+fn hosted_display(ctx: &Ctx, name: &str) -> Option<String> {
+    if !is_hosted_at(&ctx.root, name) {
+        return None;
+    }
+    std::env::var("DISPLAY").ok().filter(|d| !d.trim().is_empty())
+}
+
+#[cfg(test)]
+pub fn hosted_display_for_test(ctx: &Ctx, name: &str) -> Option<String> {
+    hosted_display(ctx, name)
+}
+
 /// True when a stored agent has a virtual desktop and runs on this PC (a hosted agent has the whole machine).
 pub fn wants_virtual_display(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).map(|a| a["virtual_desktop"].as_bool().unwrap_or(false) && a["execution_host"].as_str() != Some("hosted")).unwrap_or(false)
@@ -764,6 +784,9 @@ fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &st
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);
     }
+    for (k, v) in crate::cursor::child_env() {
+        env[k] = json!(v);
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\
@@ -838,7 +861,8 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
     } else {
         None
     };
-    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, virtual_display.as_ref().map(|d| d.display.clone())));
+    let display = virtual_display.as_ref().map(|d| d.display.clone()).or_else(|| hosted_display(ctx, &spec.name));
+    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display));
     let servers = spec.mcp.clone();
     let _mcp = McpGuard::new(&servers);
     let (steps, routing) = routed_plan(ctx, spec);

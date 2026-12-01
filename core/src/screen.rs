@@ -83,8 +83,8 @@ fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
 fn on_display(cmd: &mut Command, display: &str) {
     let xdg = crate::autoroute::state_dir().join("virtual-xdg");
     let _ = std::fs::create_dir_all(&xdg);
-    cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-        .env("XDG_SESSION_TYPE", "x11").env("XDG_CONFIG_HOME", xdg);
+    crate::cursor::on_x_display(cmd, display);
+    cmd.env_remove("HYPRLAND_INSTANCE_SIGNATURE").env("XDG_SESSION_TYPE", "x11").env("XDG_CONFIG_HOME", xdg);
 }
 
 /// The folder of the second confirmation channel of one actor.
@@ -269,9 +269,76 @@ fn write_state(path: &Path, patch: Value) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
+/// The cookie file of one display, in the format of `~/.Xauthority`: a local entry for this host and display number,
+/// with 16 random bytes. Xvfb gets it with `-auth`, and every client of the display (ScreenCodec, xdotool, the programs
+/// the agent starts) gets it as `XAUTHORITY`. A client without it is refused by the server.
+fn write_cookie(path: &Path, number: u32) -> Result<(), String> {
+    use std::io::Read;
+    let mut cookie = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut cookie)).map_err(|e| format!("no random bytes for the display cookie: {}", e))?;
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "localhost".to_string());
+    let mut out = Vec::new();
+    out.extend_from_slice(&256u16.to_be_bytes());               // FamilyLocal
+    for field in [host.as_bytes(), number.to_string().as_bytes(), b"MIT-MAGIC-COOKIE-1".as_slice(), &cookie] {
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| format!("cookie file: {}", e))?;
+        std::io::Write::write_all(&mut f, &out).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &out).map_err(|e| format!("cookie file: {}", e))
+    }
+}
+
+/// The process id that Xvfb wrote into `/tmp/.XN-lock`: the proof that this very server owns the display.
+fn lock_pid(n: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/tmp/.X{}-lock", n)).ok()?.trim().parse().ok()
+}
+
+/// Starts Xvfb on display `n` and returns it only when it is up and owns the display: the lock file of the display
+/// names this process and the process still runs. A socket that exists says nothing, it may belong to another Penelope
+/// that took the same number a moment before; that server's lock names another process, and this Xvfb exits.
+fn bring_up(xvfb: &Path, n: u32, xauth: &Path) -> Result<Child, String> {
+    let display = format!(":{}", n);
+    let mut child = Command::new(xvfb).args([&display, "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-auth"]).arg(xauth)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Xvfb: {}", e))?;
+    let mut up = false;
+    for _ in 0..50 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists() && lock_pid(n) == Some(child.id()) {
+            // The server may still fail after it showed itself; one more look after a moment.
+            std::thread::sleep(Duration::from_millis(150));
+            up = !matches!(child.try_wait(), Ok(Some(_)));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if up {
+        Ok(child)
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(format!("Xvfb did not come up on {}", display))
+    }
+}
+
 impl VirtualDisplay {
-    /// Starts `Xvfb :N -screen 0 1280x800x24 -nolisten tcp` on the first free display from :100 up and records the
-    /// display and the process id in `desktops/NAME/state.json`.
+    /// Starts `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth COOKIE` on the first free display from :100 up and
+    /// records the display, the process id and the cookie file in `desktops/NAME/state.json`. A display counts as up
+    /// only when the lock file of the display names the process started here and that process still runs: a socket
+    /// that exists says nothing, it may belong to another Penelope that took the same number a moment before.
     pub fn start(ctx: &Ctx, name: &str) -> Result<VirtualDisplay, String> {
         let xvfb = crate::config::which("Xvfb").ok_or("Xvfb is not installed")?;
         let desk = ctx.root.join("agents").join("desktops").join(name);
@@ -283,27 +350,14 @@ impl VirtualDisplay {
                 continue;
             }
             let display = format!(":{}", n);
-            let mut child = Command::new(&xvfb).args([&display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Xvfb: {}", e))?;
-            let mut up = false;
-            for _ in 0..50 {
-                if Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists() {
-                    up = true;
-                    break;
-                }
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if !up {
-                let _ = child.kill();
-                let _ = child.wait();
-                last = format!("Xvfb did not come up on {}", display);
-                continue;
-            }
+            let xauth = desk.join("Xauthority");
+            write_cookie(&xauth, n)?;
+            let child = match bring_up(&xvfb, n, &xauth) {
+                Ok(c) => c,
+                Err(e) => { last = e; continue; }
+            };
             let state = desk.join("state.json");
-            write_state(&state, json!({"agent": name, "display": display, "pid": child.id()}));
+            write_state(&state, json!({"agent": name, "display": display, "pid": child.id(), "xauth": xauth.to_string_lossy()}));
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)
                 .insert(display.clone(), desk.join("screenshots").join("live.png"));
             let pid = child.id();
@@ -342,7 +396,10 @@ impl Drop for VirtualDisplay {
                 m.remove(&self.display);
             }
         }
-        write_state(&self.state, json!({"display": null, "pid": null}));
+        write_state(&self.state, json!({"display": null, "pid": null, "xauth": null}));
+        if let Some(dir) = self.state.parent() {
+            let _ = std::fs::remove_file(dir.join("Xauthority"));
+        }
     }
 }
 
@@ -352,8 +409,10 @@ fn live_capture(actor: &Actor) {
     let path = LIVE.lock().ok().and_then(|l| l.as_ref().and_then(|m| m.get(display).cloned()));
     let Some(path) = path else { return };
     let tmp = path.with_extension("tmp.png");
-    let ok = Command::new("import").args(["-display", display, "-window", "root"]).arg(&tmp)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let mut cmd = Command::new("import");
+    cmd.args(["-display", display, "-window", "root"]).arg(&tmp);
+    crate::cursor::on_x_display(&mut cmd, display);
+    let ok = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     if ok {
         let _ = std::fs::rename(&tmp, &path);
     } else {
@@ -401,10 +460,13 @@ fn write_answer(dir: &Path, name: &str, code: &str) {
     let _ = std::fs::write(dir.join(name), code);
 }
 
-/// The gate before `confirm` and before a `desktop_click` that carries a code. Only this function and the person write
-/// `approved` and `declined`; the model has no tool that does. `ask` is the person's answer: Some(yes), or None when
-/// nobody can answer.
+/// The gate before `confirm` and before a `desktop_click` that carries a code. Only this function writes `approved` and
+/// `declined` for ScreenCodec, and only after the answer of `ask`: Some(yes), or None when nobody can answer. A file of
+/// that name that already exists was not written by this function (a model with a shell can write it), so it is removed
+/// first and decides nothing.
 pub fn confirm_gate_in(ctx: &Ctx, dir: &Path, actor: &Actor, code: &str, ask: &mut dyn FnMut(&Pending) -> Option<bool>) -> Result<(), String> {
+    let _ = std::fs::remove_file(dir.join("approved"));
+    let _ = std::fs::remove_file(dir.join("declined"));
     let Some(p) = read_pending(dir) else { return Ok(()) };
     if p.code != code.trim() {
         return Ok(());          // ScreenCodec drops the waiting click on a wrong code
@@ -430,42 +492,29 @@ pub fn confirm_gate_in(ctx: &Ctx, dir: &Path, actor: &Actor, code: &str, ask: &m
     }
 }
 
-/// How long the desktop app has to write `approved` or `declined`.
-const DESKTOP_WAIT_SECS: u64 = 120;
+/// How long the person has to answer a waiting click.
+const ANSWER_WAIT_SECS: u64 = 120;
 
-fn wait_for_files(dir: &Path, code: &str, seconds: u64) -> Option<bool> {
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).map(|t| t.trim().to_string()).unwrap_or_default();
-    let ticks = seconds * 4;
-    for _ in 0..ticks {
-        if read("approved") == code {
-            return Some(true);
+/// The person's answer: a question on the terminal of this very process first (only when no front end routes the question
+/// through files, which a model could answer), else the registry of the person's process (`decisions`), where the desktop
+/// app and the terminal interface show the waiting click and answer it.
+fn person_answer(actor: &Actor, p: &Pending) -> Option<bool> {
+    let routed_by_files = std::env::var("PENELOPE_APPROVE_DIR").is_ok() || std::env::var("PENELOPE_ASK_DIR").is_ok();
+    if !routed_by_files {
+        let text = format!("{} wants to click on a screen: {}", actor.label, p.summary.chars().take(300).collect::<String>());
+        if let Some(answer) = crate::tools::ask_person(&text, "", "command", "") {
+            return Some(answer);
         }
-        if read("declined") == code {
-            return Some(false);
-        }
-        std::thread::sleep(Duration::from_millis(250));
     }
-    None
-}
-
-/// The person's answer: the dialog of the terminal or the desktop app first; else, when the desktop app is running
-/// (`PENELOPE_DESKTOP=1`), the files in the confirm folder for up to 120 seconds.
-fn person_answer(dir: &Path, actor: &Actor, p: &Pending) -> Option<bool> {
-    let text = format!("{} wants to click on a screen: {}", actor.label, p.summary.chars().take(300).collect::<String>());
-    if let Some(answer) = crate::tools::ask_person(&text, "", "command", "") {
-        return Some(answer);
-    }
-    if std::env::var("PENELOPE_DESKTOP").map(|v| v == "1").unwrap_or(false) {
-        return wait_for_files(dir, &p.code, DESKTOP_WAIT_SECS);
-    }
-    None
+    let req = crate::decisions::Request { slug: actor.slug(), code: p.code.clone(), label: actor.label.clone(), risk: p.risk.clone(),
+                                          summary: p.summary.chars().take(300).collect() };
+    crate::decisions::ask(&req, ANSWER_WAIT_SECS)
 }
 
 fn confirm_gate(ctx: &Ctx, actor: &Actor, code: &str) -> Result<(), String> {
     let dir = confirm_dir_of(actor);
     let actor_for_ask = actor.clone();
-    let dir_for_ask = dir.clone();
-    confirm_gate_in(ctx, &dir, actor, code, &mut |p| person_answer(&dir_for_ask, &actor_for_ask, p))
+    confirm_gate_in(ctx, &dir, actor, code, &mut |p| person_answer(&actor_for_ask, p))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -633,7 +682,10 @@ fn remember_places(actor: &Actor, text: &str) {
 fn place_of(actor: &Actor, id: &str) -> Option<(i64, i64)> {
     let display = actor.display.as_ref()?;
     let (x, y) = PLACES.lock().ok()?.as_ref()?.get(&actor.slug())?.get(id).copied()?;
-    let out = Command::new("xdotool").arg("getdisplaygeometry").env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").output().ok()?;
+    let mut cmd = Command::new("xdotool");
+    cmd.arg("getdisplaygeometry");
+    crate::cursor::on_x_display(&mut cmd, display);
+    let out = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
     let (w, h) = (it.next()?, it.next()?);
@@ -708,6 +760,9 @@ fn input_extra(args: &Value, mut body: Value) -> Value {
     body["level"] = json!(args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("compact"));
     body
 }
+
+/// The ScreenCodec tools that a raw `call` may use: they look and change nothing.
+const READ_ONLY_TOOLS: [&str; 3] = ["screen", "zoom", "image"];
 
 /// The tool `screen`. The actions map onto the real tools of ScreenCodec 0.8.1. `click`, `type` and `select` take the
 /// element id from the last snapshot, which is what the click check compares; x and y only move Penelope's cursor and
@@ -839,9 +894,11 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         "launch" => launch(ctx, actor, args),
         "call" => {
             let tool = args["tool"].as_str().unwrap_or("");
-            // These two carry the release and the confirm gate; the raw call must not go around them.
-            if tool == "confirm" || tool == "desktop_click" {
-                return Err(format!("NOT done. Use the action {} of the screen tool, not a raw call.", tool));
+            // Every tool that acts (open, click, type, select, key, scroll, desktop, desktop_click, confirm) has a typed
+            // action that carries the release and the confirm gate. The raw call reads only.
+            if !READ_ONLY_TOOLS.contains(&tool) {
+                return Err(format!("NOT done. A raw call may use only the read-only tools {}. Use the action {} of the screen tool, not a raw call: \
+                                    the release of the cursor and the confirm gate apply there.", READ_ONLY_TOOLS.join(", "), tool));
             }
             let arguments = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
             call(ctx, tool, arguments)
@@ -1012,6 +1069,12 @@ for line in sys.stdin:
         let raw = tool(&ctx, &json!({"action": "call", "tool": "desktop_click", "arguments": {"id": "b1"}})).unwrap_err();
         assert!(raw.contains("not a raw call"), "{}", raw);
         assert!(tool(&ctx, &json!({"action": "call", "tool": "confirm", "arguments": {}})).unwrap_err().contains("not a raw call"));
+        // every tool that acts goes through its typed action, not through a raw call
+        for acting in ["click", "type", "select", "key", "scroll", "desktop", "open", "confirm", "desktop_click"] {
+            let said = tool(&ctx, &json!({"action": "call", "tool": acting, "arguments": {"id": "b1", "code": "1"}})).unwrap_err();
+            assert!(said.contains("read-only") && said.contains("not a raw call"), "{} -> {}", acting, said);
+        }
+        assert!(tool(&ctx, &json!({"action": "call", "tool": "screen", "arguments": {}})).is_ok(), "a raw call can still read");
         // desktop capture with input switched on is the first step of a click
         let mut with_input = ctx.clone();
         with_input.cfg["screencodec"]["desktop_input"] = json!("ask");
@@ -1110,14 +1173,52 @@ for line in sys.stdin:
         assert!(confirm_gate_in(&ctx, &confirm, &agent("mailer"), "000000", never).is_ok());
         fs::remove_file(confirm.join("pending.json")).unwrap();
         assert!(confirm_gate_in(&ctx, &confirm, &agent("mailer"), "123456", never).is_ok());
-        // the desktop app answers with the files; the wait ends at once when they are there
+        // a file that a model wrote is no answer: `approved` is removed before the gate decides, and nobody was asked
+        pending_in(&confirm, "clicking", "x");
         fs::write(confirm.join("approved"), "123456").unwrap();
-        assert_eq!(wait_for_files(&confirm, "123456", 1), Some(true));
-        fs::remove_file(confirm.join("approved")).unwrap();
-        fs::write(confirm.join("declined"), "123456").unwrap();
-        assert_eq!(wait_for_files(&confirm, "123456", 1), Some(false));
-        fs::remove_file(confirm.join("declined")).unwrap();
-        assert_eq!(wait_for_files(&confirm, "123456", 1), None);
+        let said = confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", nobody).unwrap_err();
+        assert!(said.contains("needs the person's yes"), "{}", said);
+        assert!(!confirm.join("approved").exists(), "the stray file is gone, ScreenCodec cannot read it");
+        // a stray `approved` of a click that has no pending entry is removed too
+        fs::remove_file(confirm.join("pending.json")).unwrap();
+        fs::write(confirm.join("approved"), "123456").unwrap();
+        assert!(confirm_gate_in(&ctx, &confirm, &agent("nomail"), "123456", never).is_ok());
+        assert!(!confirm.join("approved").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_answer_to_a_waiting_click_comes_from_the_registry_of_the_person_and_not_from_a_file() {
+        let state = crate::cursor::test_state("answers");
+        crate::decisions::reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-answers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let actor = Actor::agent("nomail", Some(":211".into()));
+        let confirm = confirm_dir_of(&actor);
+        pending_in(&confirm, "clicking", "x");
+        assert!(confirm.starts_with(&state.dir));
+        // a shell writes the file the old design trusted: nothing is clicked, and nobody is asked twice
+        fs::write(confirm.join("approved"), "123456").unwrap();
+        let req = crate::decisions::Request { slug: actor.slug(), code: "123456".into(), label: "nomail".into(), risk: "clicking".into(), summary: "Click Pay now".into() };
+        let waiting = std::thread::spawn({ let req = req.clone(); move || crate::decisions::ask(&req, 1) });
+        let nothing = waiting.join().unwrap();
+        assert_eq!(nothing, None, "one second, no answer of the person");
+        assert!(!crate::decisions::answer(&actor.slug(), "123456", true), "the wait ended and took its request away");
+        // the person's yes, in process, while the gate waits
+        let asking = std::thread::spawn({ let req = req.clone(); move || crate::decisions::ask(&req, 5) });
+        for _ in 0..40 {
+            if crate::decisions::pending().iter().any(|r| r.code == "123456") { break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(crate::decisions::answer(&actor.slug(), "123456", true));
+        assert_eq!(asking.join().unwrap(), Some(true));
+        // the gate writes `approved` after that yes only
+        let p = read_pending(&confirm).unwrap();
+        assert!(confirm_gate_in(&ctx, &confirm, &actor, "123456", &mut |_| Some(true)).is_ok());
+        assert_eq!(fs::read_to_string(confirm.join("approved")).unwrap(), p.code);
+        crate::decisions::reset();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1177,6 +1278,25 @@ for line in sys.stdin:
             let png = ctx.root.join("agents/desktops/xvfbtest/screenshots/live.png");
             assert!(fs::metadata(&png).map(|m| m.len() > 100).unwrap_or(false), "live.png missing");
         }
+        // the server of the display wants the cookie: a client without it is refused, a client with it is served
+        if crate::config::which("xdotool").is_some() {
+            assert!(ctx.root.join("agents/desktops/xvfbtest/Xauthority").is_file());
+            let bare = Command::new("xdotool").arg("getdisplaygeometry").env("DISPLAY", &display.display).env_remove("WAYLAND_DISPLAY")
+                .env("XAUTHORITY", "/nonexistent").output().unwrap();
+            assert!(!bare.status.success(), "a client without the cookie must be refused");
+            let mut ok = Command::new("xdotool");
+            ok.arg("getdisplaygeometry");
+            crate::cursor::on_x_display(&mut ok, &display.display);
+            let said = ok.output().unwrap();
+            assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+        }
+        // a second Xvfb on a number that a live server holds does not count as up, although the socket exists
+        let n: u32 = display.display.trim_start_matches(':').parse().unwrap();
+        let cookie = ctx.root.join("agents/desktops/xvfbtest/other-cookie");
+        write_cookie(&cookie, n).unwrap();
+        let clash = bring_up(&crate::config::which("Xvfb").unwrap(), n, &cookie);
+        assert!(clash.is_err(), "the socket of the first server must not pass for the second");
+        assert!(Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists(), "the first server is untouched");
         let name = display.display.clone();
         drop(display);
         drop(second);

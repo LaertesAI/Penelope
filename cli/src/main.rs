@@ -459,27 +459,23 @@ fn main() {
         "screen" => {
             let action = args.get(1).cloned().unwrap_or_else(|| "tools".to_string());
             if action == "grant" {
-                // Only a person at a terminal releases the cursor; a model that runs this in a shell has no terminal.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    let minutes = args.get(2).and_then(|m| m.parse::<u64>().ok()).unwrap_or(15);
-                    println!("{}", cursor::grant(minutes, "Penelope"));
-                } else {
-                    loom::warn("NOT released. Only a person at a terminal releases the cursor.");
-                    std::process::exit(2);
-                }
+                // The release is a decision of the person and lives in the memory of the process the person talks to:
+                // the desktop app, or /screen grant in the terminal interface. A command of this process could not hand
+                // it to another process, and a model could run any command here.
+                loom::warn("NOT released. The person releases the cursor in the desktop app or with /screen grant in the terminal interface (penelope).");
+                std::process::exit(2);
             } else if action == "revoke" {
-                println!("{}", cursor::revoke());
+                loom::warn("The release lives in the app or the terminal interface. Take it back there: /screen revoke.");
+                std::process::exit(2);
             } else if action == "status" {
                 println!("{}", cursor::status_text());
             } else if action == "launch" {
-                let _person = cursor::as_person();
                 let program = args[2..].join(" ");
                 match screen::tool(&ctx, &serde_json::json!({"action": "launch", "program": program})) {
                     Ok(text) => println!("{}", text),
                     Err(e) => { loom::warn(&e); std::process::exit(2); }
                 }
             } else if action == "desktop-click" {
-                let _person = cursor::as_person();
                 let find = args[2..].join(" ");
                 if find.trim().is_empty() {
                     loom::warn("usage: penelope screen desktop-click TEXT (screencodec.desktop must be on)");
@@ -523,7 +519,6 @@ fn main() {
                 (Err(e), _) | (_, Err(e)) => { loom::warn(&e); std::process::exit(2); }
             };
             let click = args.iter().any(|a| a == "--click");
-            let _person = cursor::as_person();
             match cursor::tool(&ctx, &serde_json::json!({"x": x, "y": y, "click": click})) {
                 Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -800,15 +795,11 @@ fn main() {
                 loom::warn("usage: penelope agents user-desktop NAME on|off");
                 std::process::exit(2);
             }
-            // The toggle lets an agent use the person's own desktop without a fresh release: only a person at a terminal sets it.
-            if !std::io::stdin().is_terminal() {
-                loom::warn("NOT changed. Only a person at a terminal switches user-desktop.");
-                std::process::exit(2);
-            }
-            match agents::set_user_desktop(&ctx, name, on == "on") {
-                Ok(()) => println!("${} user_desktop={}", name, on),
-                Err(e) => { loom::warn(&e); std::process::exit(2); }
-            }
+            // The toggle lets an agent use the person's own desktop without a fresh release. It is a decision of the
+            // person, so it is set in the terminal interface (/agents user-desktop NAME on|off) or the desktop app, in
+            // process. A command of the plain CLI could be run by a model in a shell, with or without a terminal.
+            loom::warn("NOT changed. Switch user-desktop in the terminal interface with /agents user-desktop NAME on|off, or in the desktop app.");
+            std::process::exit(2);
         }
         "agents" if args.get(1).map(String::as_str) == Some("remove") => {
             let name = args.get(2).map(String::as_str).unwrap_or("");

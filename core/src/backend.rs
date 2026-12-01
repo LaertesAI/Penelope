@@ -1014,6 +1014,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
             servers["penelope"]["env"]["PENELOPE_APPROVE_DIR"] = json!(dir);       // the interface answers questions about unsafe commands
         }
+        for (k, v) in crate::cursor::child_env() {
+            servers["penelope"]["env"][k] = json!(v);       // the actor of an agent run, and the socket for the person's release and answers
+        }
         servers["penelope"]["env"]["PENELOPE_CHECK_SESSION"] = json!(crate::checker::session());   // the checker keys its record per session
         servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {

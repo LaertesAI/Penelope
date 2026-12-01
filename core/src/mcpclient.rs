@@ -666,6 +666,9 @@ pub fn call(ctx: &Ctx, server: &str, tool: &str, args: &Value) -> Result<String,
     if tool.is_empty() {
         return Err("NOT called. Name the tool of the server.".to_string());
     }
+    if let Some(refusal) = crate::protect::args_refusal(ctx, args) {
+        return Err(refusal);
+    }
     let (entry, allow) = crate::plugins::server_entry(ctx, server).ok_or_else(|| format!("NOT called. no MCP server named {}", server))?;
     if !crate::plugins::tool_allowed(&entry, allow, tool) {
         let hint = format!("/mcp allow-tool {} {} or penelope mcp allow-tool {} {}", server, tool, server, tool);

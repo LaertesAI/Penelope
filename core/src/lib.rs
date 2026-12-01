@@ -42,6 +42,8 @@ pub mod create;
 pub mod cost;
 pub mod crew;
 pub mod cursor;
+pub mod decisions;
+pub mod protect;
 pub mod datatable;
 pub mod doctor;
 pub mod eurykleia;
