@@ -25,7 +25,7 @@ impl StreamMask {
         // With the filter off, text still waits for its line break while this process holds an MCP token, so a token
         // that splits across two pieces is masked whole.
         (!ctx.cfg["privacy_answers"].as_bool().unwrap_or(true) || ctx.cfg["privacy"].as_str().unwrap_or("rules") == "off")
-            && !crate::mcpauth::has_secrets()
+            && !crate::mcpauth::has_secrets() && !crate::policy::has_placeholders()
     }
 
     /// Takes a piece. Returns the masked text that may be shown now, if any.

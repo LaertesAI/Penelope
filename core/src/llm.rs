@@ -202,6 +202,8 @@ static NO_STREAM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 #[allow(clippy::too_many_arguments)]
 fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>,
         anthropic: bool, on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Value, String> {
+    // The last check before the request leaves: the privacy policy over every message, whatever put it there.
+    crate::policy::net(&mut body)?;
     let name = format!("{}|{}", url, body["model"].as_str().unwrap_or(""));
     let wanted = model["stream"].as_bool().unwrap_or(true) && !NO_STREAM.lock().map(|l| l.contains(&name)).unwrap_or(false);
     let Some(on_piece) = on_piece.filter(|_| wanted) else {

@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 /// The files in a `.penelope` folder that decide something.
 /// `laertes-quota.json` is the last answer of the Messages API, which the credit notices read: a model must not forge it.
 /// `billing.json` and `cloud-state.json` decide what the person sees about costs, plan and Premium.
-const DECIDING_FILES: [&str; 6] = ["agents.json", "factories.json", "config.json", "billing.json", "cloud-state.json", "laertes-quota.json"];
+/// `privacy-policy.json` and `privacy-policy.org.json` hold the rules of the local privacy policy (`policy.rs`): a model
+/// that could write them could weaken what the policy keeps from it.
+const DECIDING_FILES: [&str; 8] = ["agents.json", "factories.json", "config.json", "billing.json", "cloud-state.json", "laertes-quota.json",
+                                   "privacy-policy.json", "privacy-policy.org.json"];
 
 /// macOS and Windows file systems ignore case by default, so `Config.JSON` is `config.json` there.
 const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", target_os = "windows"));
@@ -90,7 +93,8 @@ pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
 fn protected_words(ctx: &Ctx) -> Vec<String> {
     let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
-                                  ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json"].iter().map(|s| s.to_string()).collect();
+                                  ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json",
+                                  "privacy-policy.json", "privacy-policy.org.json"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
     for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
@@ -187,6 +191,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn the_privacy_policy_files_are_protected_in_the_project_and_in_the_home_folder() {
+        let (ctx, dir) = project("policy");
+        for p in [ctx.root.join("privacy-policy.json"), ctx.root.join("privacy-policy.org.json"), crate::platform::penelope_home().join("privacy-policy.json"),
+                  crate::platform::penelope_home().join("privacy-policy.org.json"), dir.join(".penelope").join("privacy-policy.json")] {
+            assert!(is_protected_path(&ctx, &p), "{}", p.display());
+            assert!(path_refusal(&ctx, &p).is_some());
+        }
+        assert!(!is_protected_path(&ctx, &dir.join("docs").join("privacy-policy.md")), "a file with another name is free");
+        assert!(command_refusal(&ctx, "echo '{}' > ~/.penelope/privacy-policy.json").is_some());
+        assert!(command_refusal(&ctx, "sed -i s/block/redact/ privacy-policy.org.json").is_some());
+        assert!(args_refusal(&ctx, &serde_json::json!({"path": ctx.root.join("privacy-policy.json").to_string_lossy()})).is_some());
     }
 
     #[test]

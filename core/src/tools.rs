@@ -150,13 +150,26 @@ pub(crate) fn count(ctx: &Ctx, tool: &str, raw: usize, sent: usize) {
     let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
 }
 
-/// Text on its way to a model: secrets are masked unless the config says "privacy": "off". The level "pii" also masks
-/// names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates. Returns the text and the number of masked items. The count goes to stats.json.
+/// Text on its way to a model: the privacy policy first (a blocking rule replaces the text with its refusal, see
+/// `policy.rs`), then secrets are masked unless the config says "privacy": "off". The level "pii" also masks
+/// names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates. Then the redact and replace
+/// rules of the policy run. Returns the text and the number of masked items. The count goes to stats.json.
 pub fn guard_count(ctx: &Ctx, text: &str) -> (String, usize) {
+    guard_count_in(ctx, text, true)
+}
+
+fn guard_count_in(ctx: &Ctx, text: &str, policy: bool) -> (String, usize) {
+    if policy {
+        // Block comes before anything else: a text that a rule blocks is never masked, rewritten or sent.
+        if let Err(refusal) = crate::policy::check(ctx, text) {
+            return (refusal, 1);
+        }
+    }
     let level = ctx.cfg["privacy"].as_str().unwrap_or("rules");
     if level == "off" {
         // Switching the filter off keeps the OAuth tokens of MCP servers out of the text all the same.
-        return crate::mcpauth::mask_known(text);
+        let (text, n) = crate::mcpauth::mask_known(text);
+        return finish_guard(ctx, text, n, policy, false);
     }
     let (mut masked, mut hits) = crate::privacy::mask(text);
     if level == "pii" {
@@ -174,7 +187,17 @@ pub fn guard_count(ctx: &Ctx, text: &str) -> (String, usize) {
             }
         }
     }
-    if hits > 0 {
+    finish_guard(ctx, masked, hits, policy, true)
+}
+
+fn finish_guard(ctx: &Ctx, mut masked: String, mut hits: usize, policy: bool, stats: bool) -> (String, usize) {
+    if policy {
+        match crate::policy::rewrite(ctx, &masked) {
+            Ok((text, n)) => { masked = text; hits += n; }
+            Err(refusal) => return (refusal, 1),
+        }
+    }
+    if hits > 0 && stats {
         let path = ctx.root.join("stats.json");
         let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
         v["privacy"] = serde_json::json!({"masked": v["privacy"]["masked"].as_u64().unwrap_or(0) + hits as u64});
@@ -189,11 +212,15 @@ pub fn guard(ctx: &Ctx, text: &str) -> String {
 
 /// A finished text block of a model on its way to the screen and to the transcript. It passes the same filter as a
 /// request, and its masked items go to the same count. With "privacy_answers": false the block passes unchanged.
+/// The policy does not run here (the person may read their own words), and its redact placeholders come back as the
+/// original values: what the person sees is real, what the model got never was.
 pub fn guard_answer(ctx: &Ctx, text: &str) -> (String, usize) {
     if !ctx.cfg["privacy_answers"].as_bool().unwrap_or(true) {
-        return crate::mcpauth::mask_known(text);
+        let (text, n) = crate::mcpauth::mask_known(text);
+        return (crate::policy::restore(&text), n);
     }
-    guard_count(ctx, text)
+    let (shown, hits) = guard_count_in(ctx, text, false);
+    (crate::policy::restore(&shown), hits)
 }
 
 /// The eight model families of Laertes and what does each job in Penelope today.

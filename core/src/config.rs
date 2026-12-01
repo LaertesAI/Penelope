@@ -170,7 +170,9 @@ pub fn load(root: &Path) -> Ctx {
     }
     apply_policy_env(&mut cfg);
     crate::i18n::configure(&cfg);
-    Ctx { root: root.to_path_buf(), cfg }
+    let ctx = Ctx { root: root.to_path_buf(), cfg };
+    crate::policy::configure(&ctx);
+    ctx
 }
 
 /// Writes the settings at `paths` (each a key path such as `["prices", "gpt-5"]`) from `ctx.cfg` into `config.json`

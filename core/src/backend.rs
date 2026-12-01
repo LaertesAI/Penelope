@@ -72,6 +72,7 @@ const OUTPUT_MAX: usize = 20_000;
 /// The result text for `ToolOutput`: the edit mark left out, cut at `OUTPUT_MAX` characters with a note.
 fn output_text(text: &str) -> String {
     let (text, _) = crate::tools::split_edit_marker(text);
+    let text = crate::policy::restore(&text);
     if text.chars().count() <= OUTPUT_MAX {
         return text.to_string();
     }
@@ -343,7 +344,7 @@ impl Parse {
                             _ => (None, None, None, None),
                         };
                         let shell = self.names.iter().any(|(nid, n)| *nid == id && OUTPUT_TOOLS.contains(&n.as_str()));
-                        on(Event::ToolEnd { id: id.clone(), ok, summary: first_line(&text), path, added, removed, diff });
+                        on(Event::ToolEnd { id: id.clone(), ok, summary: crate::policy::restore(&first_line(&text)), path, added, removed, diff });
                         if shell {
                             on(Event::ToolOutput { id, text: output_text(&text) });
                         }
@@ -764,6 +765,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::tools::begin_turn();
         crate::gates::set_session(self.gate_taint.clone());
         self.cancel.store(false, Ordering::SeqCst);
+        // The privacy policy refuses a prompt that a blocking rule matches: the turn ends here, nothing goes to a model,
+        // and the message names the rule, never the text.
+        if let Some(refusal) = crate::policy::refuse_turn(ctx, user) {
+            return Err(refusal);
+        }
         let (user, masked) = crate::tools::guard_count(ctx, user);
         let user = user.as_str();
         crate::gates::user_said(user);
@@ -816,7 +822,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
         }
-        let dynamic = dynamic.trim().to_string();
+        // The system prompt carries the project instructions, the memory lines and the notes: it passes the policy too.
+        let stable = crate::policy::outbound(ctx, &stable)?;
+        let dynamic = crate::policy::outbound(ctx, dynamic.trim())?;
         let system = if dynamic.is_empty() { stable.clone() } else { format!("{}\n\n{}", stable, dynamic) };
         drop(_prompt);
         crate::timing::mark("system prompt size", &format!("{} chars, about {} tokens", system.len(), crate::timing::tokens(&system)));
@@ -1018,6 +1026,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers["penelope"]["env"][k] = json!(v);       // the actor of an agent run, and the socket for the person's release and answers
         }
         servers["penelope"]["env"]["PENELOPE_CHECK_SESSION"] = json!(crate::checker::session());   // the checker keys its record per session
+        servers["penelope"]["env"]["PENELOPE_POLICY_VAULT"] = json!(crate::policy::vault_env());   // the table of the redact placeholders: this process restores what the MCP server redacted
         servers["penelope"]["env"]["PENELOPE_EDIT_MARK"] = json!("1");     // write, edit and undo end with a line of counts that the stream parser reads
         if let Ok(dir) = std::env::var("PENELOPE_ASK_DIR") {
             servers["penelope"]["env"]["PENELOPE_ASK_DIR"] = json!(dir);           // the ACP server answers the question dialog
@@ -1358,7 +1367,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     Some(s) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
                     None => (None, None, None, None),
                 };
-                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: first_line(&called.0), path, added, removed, diff });
+                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: crate::policy::restore(&first_line(&called.0)), path, added, removed, diff });
                 if OUTPUT_TOOLS.contains(&call.name.as_str()) {
                     (*events.borrow_mut())(Event::ToolOutput { id: call.id.clone(), text: output_text(&called.0) });
                 }
@@ -2705,6 +2714,99 @@ done
         assert!(crate::gates::load_session(&ctx, &id).is_some(), "the taint is stored with the session");
         let text = seen.lock().unwrap()[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(text.contains("the sender had read outside text: fetch http://evil.example"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a user policy into `<dir>/home` and points the context at it.
+    fn with_policy(ctx: &mut Ctx, dir: &std::path::Path, rules: Value) {
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::write(dir.join("home").join(crate::policy::USER_FILE), json!({"rules": rules}).to_string()).unwrap();
+        ctx.cfg["_policy_home"] = json!(dir.join("home").to_string_lossy());
+    }
+
+    fn company_rules() -> Value {
+        json!([{"id": "codenames", "type": "term", "values": ["Project Odysseus"], "action": "block"},
+               {"id": "customers", "type": "term", "values": ["Acme Holding"], "action": "redact"},
+               {"id": "hosts", "type": "regex", "pattern": "db[0-9]+\\.corp\\.example", "action": "replace"},
+               {"id": "secret-dir", "type": "path", "globs": ["secret/**"]}])
+    }
+
+    #[test]
+    fn an_http_model_never_gets_company_text_and_the_person_gets_the_real_words_back() {
+        std::env::set_var("PENELOPE_TEST_KEY_POLICY", "test-key-policy-0123456789");
+        let folder = std::env::temp_dir().join(format!("penelope-llm-policy-http-{}", std::process::id()));
+        let tool = |path: &str| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": json!({"path": path, "cwd": folder.to_string_lossy()}).to_string()}}]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20}}).to_string());
+        let say = |text: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 150, "completion_tokens": 8}}).to_string());
+        let placeholder = crate::policy::placeholder_of("Acme Holding");
+        let (address, seen) = crate::llm::fake::serve(vec![tool("note.txt"), say(&format!("{} owes us money.", placeholder)), tool("secret/plan.md"), say("I could not read it.")]);
+        let (mut ctx, dir) = endpoint("policy-http", "openai", &format!("{}/v1", address), "PENELOPE_TEST_KEY_POLICY");
+        with_policy(&mut ctx, &dir, company_rules());
+        std::fs::write(dir.join("note.txt"), "Offer for Acme Holding, ssh db7.corp.example\n").unwrap();
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        std::fs::write(dir.join("secret/plan.md"), "SECRET CONTENT of the plan\n").unwrap();
+        let mut chat = Chat::new();
+        // redact: the model reads a placeholder, the person reads the name
+        let answer = chat.turn_with(&ctx, "Who owes us money according to note.txt?", "", &mut |_| {}).unwrap();
+        assert_eq!(answer, "Acme Holding owes us money.", "the placeholder comes back for the person");
+        {
+            let seen = seen.lock().unwrap();
+            let tool_text = seen[1].body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+            assert!(tool_text.contains(&placeholder) && tool_text.contains("[masked:policy:hosts]"), "{}", tool_text);
+            assert!(!tool_text.contains("Acme") && !tool_text.contains("db7"), "{}", tool_text);
+        }
+        // block: the turn ends before any request, and the message names the rule only
+        let before = seen.lock().unwrap().len();
+        let err = chat.turn_with(&ctx, "What is the status of project odysseus?", "", &mut |_| {}).unwrap_err();
+        assert!(err.contains("codenames") && !err.to_lowercase().contains("odysseus"), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), before, "no request went out");
+        // a path rule: the file is not read, the model reads the refusal
+        chat.turn_with(&ctx, "Read secret/plan.md please.", "", &mut |_| {}).unwrap();
+        let all = seen.lock().unwrap().iter().map(|r| r.body.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(!all.contains("SECRET CONTENT") && all.contains("secret-dir"), "{}", all);
+        assert!(!all.contains("Acme Holding") && !all.contains("Project Odysseus") && !all.to_lowercase().contains("odysseus"), "no request holds a protected term");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_claude_command_gets_no_blocked_prompt_and_only_placeholders_for_redacted_text() {
+        // the stand-in answers with the placeholder of the customer name, as a model that read the placeholder would
+        let placeholder = crate::policy::placeholder_of("Acme Holding");
+        let body = format!("{}{}", HEAD, format!(r#"while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Noted: {p} pays."}}],"usage":{{}}}}}}' '{{"type":"result","is_error":false,"result":"Noted: {p} pays.","session_id":"S1","usage":{{"input_tokens":3,"output_tokens":1}},"num_turns":1}}'
+done
+"#, p = placeholder));
+        let (mut ctx, dir) = fake_claude_with("policy", Some(&body));
+        with_policy(&mut ctx, &dir, company_rules());
+        let mut chat = Chat::new();
+        // a blocked prompt: the turn fails, the process is never started, nothing is written to it
+        let err = chat.turn_with(&ctx, "Status of Project Odysseus?", "", &mut |_| {}).unwrap_err();
+        assert!(err.contains("codenames") && !err.contains("Odysseus"), "{}", err);
+        assert!(spawns(&dir).is_empty() && lines(&dir, "in.log").is_empty(), "the claude command saw nothing");
+        // a redacted prompt and note: the process gets placeholders, the person gets the name back
+        let answer = chat.turn_with(&ctx, "Invoice for Acme Holding on db3.corp.example please", "Acme Holding is a customer", &mut |_| {}).unwrap();
+        assert_eq!(answer, "Noted: Acme Holding pays.");
+        let sent = lines(&dir, "in.log").join("\n");
+        assert!(sent.contains(&placeholder) && sent.contains("[masked:policy:hosts]"), "{}", sent);
+        assert!(!sent.contains("Acme Holding") && !sent.contains("db3.corp"), "{}", sent);
+        let started = spawns(&dir);
+        assert_eq!(started.len(), 1);
+        assert!(!started[0].contains("Acme Holding"), "the arguments of the process hold no protected text");
+        assert!(started[0].contains("PENELOPE_POLICY_VAULT"), "the MCP server shares the table of the placeholders: {}", started[0]);
+        // the tools the process reaches go through the same policy: this is the call the MCP server makes
+        let note = dir.join("note.txt");
+        std::fs::write(&note, "Offer for Acme Holding\n").unwrap();
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        std::fs::write(dir.join("secret/plan.md"), "SECRET CONTENT\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "read", &json!({"path": "note.txt", "cwd": cwd}));
+        assert!(ok && text.contains(&placeholder) && !text.contains("Acme"), "{}", text);
+        let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "read", &json!({"path": "secret/plan.md", "cwd": cwd}));
+        assert!(!ok && text.contains("secret-dir") && !text.contains("SECRET CONTENT"), "{}", text);
+        let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "grep", &json!({"pattern": "Offer", "path": ".", "cwd": cwd}));
+        assert!(!text.contains("Acme Holding"), "{} {}", ok, text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -93,6 +93,7 @@ pub mod panel;
 pub mod permissions;
 pub mod i18n;
 pub mod pii;
+pub mod policy;
 pub mod marketplace;
 pub mod plugins;
 pub mod privacy_bench;
