@@ -80,7 +80,12 @@ pub fn result_messages(kind: &str, results: &[(String, String, bool)]) -> Vec<Va
 
 /// A text from a provider with the key taken out. A provider can repeat a key in an error message.
 pub(crate) fn scrub(text: &str, key: &str) -> String {
-    if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") }
+    let text = if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") };
+    // The own provider key of the person travels to the Messages API only; no error text carries it back.
+    match crate::cloud::provider_key() {
+        Some(own) if own.len() >= 6 => text.replace(&own, "[key]"),
+        _ => text,
+    }
 }
 
 /// One raw HTTP answer. The body stays text until the key is scrubbed out of it.
@@ -392,6 +397,11 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     }
     if crate::providers::is_gateway(model) {
         crate::cloud::note_model(name);
+        if let Some(own) = crate::cloud::provider_key() {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case("x-laertes-provider-key") && !n.eq_ignore_ascii_case("x-laertes-billing"));
+            headers.push(("X-Laertes-Provider-Key", own));
+            headers.push(("X-Laertes-Billing", "own_key".to_string()));
+        }
     }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
@@ -1088,6 +1098,77 @@ mod tests {
         let other = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m"});
         assert_eq!(ask(&other).unwrap(), "plain");
         assert!(crate::cloud::quota_info().is_none());
+    }
+
+    const OWN: &str = "sk-own-SecretProviderKey-0123456789";
+
+    #[test]
+    fn the_own_provider_key_goes_out_as_a_header_only_with_the_switch_on_and_the_variable_set() {
+        let (address, seen) = fake::serve_with_headers(vec![(200, quota_headers("ok", None), ok_body("a")), (200, quota_headers("ok", None), ok_body("b"))]);
+        let base = format!("{}/api/v1/messages", address);
+        let sent = |i: usize, name: &str| seen.lock().unwrap()[i].headers.iter().find(|h| h.starts_with(name)).cloned();
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        {
+            // variable set: both headers
+            let _g = crate::cloud::switch_test::set(true, Some(&base));
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert_eq!(ask(&gateway_model()).unwrap(), "a");
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert_eq!(sent(0, "x-laertes-provider-key:"), Some(format!("x-laertes-provider-key: {}", OWN.to_lowercase())));
+            assert_eq!(sent(0, "x-laertes-billing:"), Some("x-laertes-billing: own_key".to_string()));
+            // variable not set: neither
+            assert_eq!(ask(&gateway_model()).unwrap(), "b");
+            assert_eq!((sent(1, "x-laertes-provider-key:"), sent(1, "x-laertes-billing:")), (None, None));
+        }
+        // switch off: the gateway request does not go out at all, so the key goes nowhere
+        {
+            let _g = crate::cloud::switch_test::set(false, None);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert!(crate::cloud::provider_key().is_none());
+            let err = ask(&gateway_model()).unwrap_err();
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert!(err.contains(crate::cloud::NOT_ACTIVE) && !err.contains(OWN), "{}", err);
+        }
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_401_byok_key_rejected_is_not_sent_again_and_the_provider_key_appears_nowhere() {
+        for streamed in [false, true] {
+            // the server message even echoes the key; it must not come out
+            let said = format!("The provider refused your key {}.", OWN);
+            let mut h = quota_headers("ok", Some("byok_key_rejected"));
+            h.push(("x-laertes-billing", "own_key".to_string()));
+            h.push(("x-laertes-fee", "0.042".to_string()));
+            let (address, seen) = fake::serve_with_headers(vec![(401, h, refusal_body(&said, "byok_key_rejected")), (200, quota_headers("ok", None), ok_body("unused"))]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            let err = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) }.unwrap_err();
+            let q = crate::cloud::quota_info().unwrap();
+            let status = q.status_text(1_900_000_000);
+            let stored = q.to_json().to_string();
+            let notice = QuotaInfoNotice::of(&q);
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(err, "The provider refused your key [key].");
+            assert_eq!(seen.lock().unwrap().len(), 1, "a rejected key is not sent again");
+            assert_eq!((q.billing.as_str(), q.fee.as_str(), q.reason.as_str()), ("own_key", "0.042", "byok_key_rejected"));
+            for (what, text) in [("error", &err), ("status", &status), ("stored quota", &stored), ("notice", &notice.0)] {
+                assert!(!text.to_lowercase().contains(&OWN.to_lowercase()), "{} leaks the key: {}", what, text);
+            }
+        }
+    }
+
+    /// The notice a warn would give, so the leak scan covers it too.
+    struct QuotaInfoNotice(String);
+    impl QuotaInfoNotice {
+        fn of(q: &crate::cloud::QuotaInfo) -> QuotaInfoNotice {
+            let mut warn = q.clone();
+            warn.state = "warn".to_string();
+            QuotaInfoNotice(warn.notice(1_900_000_000))
+        }
     }
 
     #[test]

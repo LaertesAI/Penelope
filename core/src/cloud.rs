@@ -1023,6 +1023,10 @@ pub struct QuotaInfo {
     /// `too_many_concurrent` or `policy_blocked`.
     pub reason: String,
     pub request_id: String,
+    /// `platform` or `own_key`: who pays the model provider for the request.
+    pub billing: String,
+    /// The platform fee reserved for the request in credits, as the decimal string of the header (`0.042`; `0` under `platform`).
+    pub fee: String,
     /// The model of the request, as Penelope sent it.
     pub model: String,
     /// Unix seconds when Penelope read the answer.
@@ -1048,16 +1052,18 @@ impl QuotaInfo {
             region: get("x-laertes-region").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
             reason: get("x-laertes-quota-reason").map(|r| r.trim().to_lowercase()).unwrap_or_default(),
             request_id: get("x-laertes-request-id").map(|r| r.trim().to_string()).unwrap_or_default(),
+            billing: get("x-laertes-billing").map(|r| r.trim().to_lowercase()).filter(|b| matches!(b.as_str(), "platform" | "own_key")).unwrap_or_default(),
+            fee: get("x-laertes-fee").map(|f| f.trim().to_string()).filter(|f| !f.is_empty() && f.len() < 24 && f.chars().all(|c| c.is_ascii_digit() || c == '.')).unwrap_or_default(),
             model: String::new(), seen_at: now_secs(),
         })
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let c = |c: &Option<Credits>| match c { Some(Credits::Count(n)) => json!(n), Some(Credits::Unlimited) => json!("unlimited"), None => Value::Null };
         json!({"state": self.state, "left_5h": c(&self.left_5h), "left_7d": c(&self.left_7d), "left_month": c(&self.left_month),
                "reset_5h": self.reset_5h, "reset_7d": self.reset_7d, "reset_month": self.reset_month,
                "payg_spent": self.payg_spent, "payg_limit": self.payg_limit, "region": self.region, "reason": self.reason,
-               "request_id": self.request_id, "model": self.model, "seen_at": self.seen_at})
+               "request_id": self.request_id, "billing": self.billing, "fee": self.fee, "model": self.model, "seen_at": self.seen_at})
     }
 
     fn from_json(v: &Value) -> Option<QuotaInfo> {
@@ -1068,7 +1074,7 @@ impl QuotaInfo {
         Some(QuotaInfo { state, left_5h: c("left_5h"), left_7d: c("left_7d"), left_month: c("left_month"),
                          reset_5h: n("reset_5h"), reset_7d: n("reset_7d"), reset_month: n("reset_month"),
                          payg_spent: n("payg_spent"), payg_limit: n("payg_limit"), region: t("region"), reason: t("reason"),
-                         request_id: t("request_id"), model: t("model"), seen_at: n("seen_at") })
+                         request_id: t("request_id"), billing: t("billing"), fee: t("fee"), model: t("model"), seen_at: n("seen_at") })
     }
 
     /// The limit that runs out first: the one with the fewest credits left (an `unlimited` one never binds; on a tie the
@@ -1120,7 +1126,7 @@ impl QuotaInfo {
     pub fn status_text(&self, now: u64) -> String {
         let reset = |at: u64| if at == 0 { "window is empty".to_string() } else if at > now { format!("oldest credits leave at {} (in {} min)", local_time(at, now), (at - now).div_ceil(60)) } else { "oldest credits have left".to_string() };
         let show = |c: &Option<Credits>| c.map(|c| c.show()).unwrap_or_else(|| "unknown".to_string());
-        let mut out = format!("\nCredits (Messages API) · state {} · model {} · region {}\n", if self.state.is_empty() { "unknown" } else { &self.state },
+        let mut out = format!("\nCredits (Messages API; 1 credit = 1 cent) · state {} · model {} · region {}\n", if self.state.is_empty() { "unknown" } else { &self.state },
                               if self.model.is_empty() { "unknown" } else { &self.model }, if self.region.is_empty() { "unknown" } else { &self.region });
         out.push_str(&format!("  5h window  {:>10} left · {}\n", show(&self.left_5h), reset(self.reset_5h)));
         out.push_str(&format!("  7d window  {:>10} left · {}\n", show(&self.left_7d), reset(self.reset_7d)));
@@ -1129,6 +1135,11 @@ impl QuotaInfo {
             out.push_str("  pay-as-you-go  off (limit 0)\n");
         } else {
             out.push_str(&format!("  pay-as-you-go  {} of {} credits spent this month\n", self.payg_spent, self.payg_limit));
+        }
+        match self.billing.as_str() {
+            "own_key" => out.push_str(&format!("  billing: own_key (platform fee ~{} credits)\n", if self.fee.is_empty() { "0" } else { &self.fee })),
+            "platform" => out.push_str("  billing: platform\n"),
+            _ => {}
         }
         if !self.reason.is_empty() { out.push_str(&format!("  last refusal   {}\n", self.reason)); }
         if self.seen_at > 0 { out.push_str(&format!("  read {} min ago{}\n", now.saturating_sub(self.seen_at) / 60, if self.request_id.is_empty() { String::new() } else { format!(" · request {}", self.request_id) })); }
@@ -1221,18 +1232,30 @@ pub fn take_notice() -> Option<String> {
     if matches!(info.state.as_str(), "warn" | "critical") { Some(info.notice(now_secs())) } else { None }
 }
 
-/// The text of an answer the client must not repeat: a refusal by quota (402, 429 with a window or quota reason), by the
+/// The text of an answer the client must not repeat: a refusal by quota (402, 429 with a window or quota reason), a provider key the provider rejected (401 `byok_key_rejected`), by the
 /// spending limit, or by company policy (403 `policy_blocked`). It is the message of the server as it is. `too_many_concurrent`
 /// is not one: it may retry after `Retry-After`. Only for the Messages API.
 pub fn hard_refusal(url: &str, status: u16, reason: Option<&str>, body: &str) -> Option<String> {
-    if !matches!(status, 402 | 403 | 429) || !is_messages_url(url) { return None; }
+    if !matches!(status, 401 | 402 | 403 | 429) || !is_messages_url(url) { return None; }
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let code = v["error"]["code"].as_str().unwrap_or("");
-    let stop = |r: &str| matches!(r, "window_5h_exhausted" | "window_7d_exhausted" | "quota_exhausted" | "payg_limit_reached");
+    let stop = |r: &str| matches!(r, "window_5h_exhausted" | "window_7d_exhausted" | "quota_exhausted" | "payg_limit_reached" | "byok_key_rejected");
     let hard = reason.map(stop).unwrap_or(false) || stop(code) || (status == 403 && code == "policy_blocked");
     if !hard { return None; }
     Some(v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
         .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// The own provider key of the person (bring your own key). `LAERTES_PROVIDER_KEY`, else the variable that
+/// `laertes_server.provider_key_env` of the user config names. Only while the switch is on; empty, odd or multi-line values count as none.
+/// The value is sent as a request header to the Messages API and goes nowhere else: `llm::scrub` takes it out of every error text.
+pub fn provider_key() -> Option<String> {
+    if !server_enabled() { return None; }
+    let named = user_config().and_then(|c| c["laertes_server"]["provider_key_env"].as_str().map(str::to_string)).filter(|n| crate::providers::is_env_name(n));
+    let value = std::env::var("LAERTES_PROVIDER_KEY").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| named.and_then(|n| std::env::var(n).ok()))?;
+    let value = value.trim().to_string();
+    if value.is_empty() || value.chars().any(|c| c.is_control()) { None } else { Some(value) }
 }
 
 /// The credits block of `cloud status`, from the last answer of the Messages API.
@@ -1539,6 +1562,49 @@ mod tests {
         let off = QuotaInfo::from_headers(&headers(&all("ok", "1", "1", "1", "0", ("0", "0")))).unwrap().status_text(NOW);
         assert!(off.contains("pay-as-you-go  off"), "{}", off);
         assert!(quota_block().contains("state warn"));
+    }
+
+    #[test]
+    fn billing_and_fee_are_parsed_and_shown_in_cloud_status() {
+        let mut own = all("ok", "10", "10", "10", "0", ("0", "0"));
+        own.extend([("x-laertes-billing", "own_key"), ("x-laertes-fee", "0.042")]);
+        let q = QuotaInfo::from_headers(&headers(&own)).unwrap();
+        assert_eq!((q.billing.as_str(), q.fee.as_str()), ("own_key", "0.042"));
+        let text = q.status_text(NOW);
+        assert!(text.contains("billing: own_key (platform fee ~0.042 credits)") && text.contains("1 credit = 1 cent"), "{}", text);
+        assert_eq!(QuotaInfo::from_json(&q.to_json()).unwrap(), q);
+        let mut plat = all("ok", "10", "10", "10", "0", ("0", "0"));
+        plat.extend([("x-laertes-billing", "platform"), ("x-laertes-fee", "0")]);
+        let q = QuotaInfo::from_headers(&headers(&plat)).unwrap();
+        assert!(q.status_text(NOW).contains("billing: platform\n") && !q.status_text(NOW).contains("fee"));
+        // an unknown value or a fee with letters is dropped
+        let mut odd = all("ok", "10", "10", "10", "0", ("0", "0"));
+        odd.extend([("x-laertes-billing", "free"), ("x-laertes-fee", "12abc")]);
+        let q = QuotaInfo::from_headers(&headers(&odd)).unwrap();
+        assert_eq!((q.billing.as_str(), q.fee.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn the_provider_key_comes_from_the_variable_or_the_one_the_config_names_and_only_with_the_switch_on() {
+        let _g = switch_test::set(true, None);
+        let home = temp("provider-key-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), r#"{"laertes_server": {"provider_key_env": "MY_OWN_PROVIDER_KEY"}}"#).unwrap();
+        std::env::set_var("PENELOPE_HOME", &home);
+        assert!(provider_key().is_none(), "default none");
+        std::env::set_var("MY_OWN_PROVIDER_KEY", "  sk-named-0123456789  ");
+        assert_eq!(provider_key().as_deref(), Some("sk-named-0123456789"));
+        std::env::set_var("LAERTES_PROVIDER_KEY", "sk-direct-0123456789");
+        assert_eq!(provider_key().as_deref(), Some("sk-direct-0123456789"));
+        std::env::set_var("LAERTES_PROVIDER_KEY", "sk-bad\r\nX-Evil: 1");
+        assert!(provider_key().is_none(), "a value with a line break is no key");
+        std::env::remove_var("LAERTES_PROVIDER_KEY");
+        assert!(provider_key().is_some());
+        std::env::set_var("LAERTES_SERVER_ENABLED", "0");          // same guard: no other test sees the variables meanwhile
+        assert!(provider_key().is_none());
+        std::env::remove_var("MY_OWN_PROVIDER_KEY");
+        std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

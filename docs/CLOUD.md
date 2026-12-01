@@ -126,6 +126,9 @@ hosted agent for main, weak and scout). The server answers errors as `{"error": 
 
 ## Credits, windows and pay-as-you-go
 
+A credit is 1 cent (0.01 EUR). Every number Penelope shows for credits is in this unit; the server counts finer
+internally, and the headers carry integers (remaining credits rounded down, spent credits rounded up).
+
 Every answer of the Messages API, success or refusal, carries the state of the credits in response headers. Penelope
 reads them only while the switch is on and only for requests that went to the Messages API; another provider's headers
 are ignored.
@@ -138,6 +141,8 @@ are ignored.
 | `x-laertes-payg-spent`, `x-laertes-payg-limit` | pay-as-you-go credits spent this month, and your spending limit (0: pay-as-you-go is off) |
 | `x-laertes-region` | `eu`, `us` or `other`: where the model route runs. The value promises nothing beyond itself. |
 | `x-laertes-quota-reason` | only on a refusal, see below |
+| `x-laertes-billing` | `platform` or `own_key`: who pays the model provider |
+| `x-laertes-fee` | credits as a decimal string such as `0.042`: the platform fee reserved for the request under `own_key`, `0` under `platform` |
 | `x-laertes-request-id` | id of the request, for support |
 
 What Penelope does with them:
@@ -166,11 +171,30 @@ Refusals use the normal error body. The message names the reset time and is show
 | 402 | `quota_exhausted` | the month is used up and pay-as-you-go is off | no |
 | 402 | `payg_limit_reached` | your pay-as-you-go spending limit is reached | no |
 | 429 | `too_many_concurrent` | too many requests at once | yes, after `Retry-After` |
+| 401 | `byok_key_rejected` | the provider refused your own key (see "Own provider key") | no |
 | 403 | (code `policy_blocked`) | a company policy refused the request; the message names the rule, never the text | no |
 
 A refusal that is not retried ends the turn at once with the message of the server as the error. The turn leaves no
 half-written exchange in the history, the session stays open, and the next turn works as soon as you have fixed the
 cause (waited for the reset, raised the limit, changed the plan or the request).
+
+## Own provider key
+
+With your own key at the model provider, the provider bills you and the platform charges only a fee in credits.
+Set `LAERTES_PROVIDER_KEY` to the key, or name another variable in the user config:
+
+```json
+{"laertes_server": {"enabled": true, "provider_key_env": "MY_PROVIDER_KEY"}}
+```
+
+`LAERTES_PROVIDER_KEY` wins; `provider_key_env` is empty by default. Only while the switch is on, every request to the
+Messages API then carries `X-Laertes-Provider-Key: KEY` and `X-Laertes-Billing: own_key`. Nothing is sent when the
+variable is empty, holds a line break, or the switch is off, and no other host ever gets the key.
+
+`penelope cloud status` shows `billing: own_key (platform fee ~0.042 credits)` or `billing: platform`. The key is never
+printed, logged, stored in `laertes-quota.json`, or part of a notice. A provider key that appears in an error text of the
+server is replaced by `[key]`. If the provider refuses the key, the server answers 401 with reason `byok_key_rejected`;
+Penelope shows its message, does not retry, and the turn ends. Fix the key and ask again.
 
 ## Environment
 
@@ -178,6 +202,7 @@ cause (waited for the reset, raised the limit, changed the plan or the request).
 | --- | --- |
 | `LAERTES_API_KEY` | Customer key, wins over the saved file `~/.config/penelope/cloud.json` (mode 0600). |
 | `LAERTES_API` | Backend address. Else the field `url` of `~/.config/penelope/cloud.json`, else `https://laertes.ai`. It must start with `https://`; `http://` works only for `localhost` and `127.0.0.1`. A project `.penelope/config.json` is never read for it, so a cloned repository cannot send your key to another server. |
+| `LAERTES_PROVIDER_KEY` | Your own key at the model provider, sent to the Messages API only while the switch is on (section "Own provider key"). |
 | `LAERTES_AGENT_TOKEN` | Agent token `lai_` + 40 letters or digits, for `penelope cloud agent`. |
 
 ## The server unit
