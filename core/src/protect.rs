@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The files in a `.penelope` folder that decide something.
-const DECIDING_FILES: [&str; 3] = ["agents.json", "factories.json", "config.json"];
+const DECIDING_FILES: [&str; 5] = ["agents.json", "factories.json", "config.json", "billing.json", "cloud-state.json"];
 
 /// The folders of a `.penelope` folder that hold the conversations of agents and teams: `teams/` (chat.krk, chat.md,
 /// cursors) and `agents/` (inbox, replies, history, memory, cursors, desktops). Only the harness writes there. A model
@@ -75,10 +75,10 @@ pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
 /// `$HOME/.pene""lope/state` or a variable that holds the path passes. A model that needs the shell for this has the
 /// shell policy against it, not this list.
 fn protected_words(ctx: &Ctx) -> Vec<String> {
-    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json",
+    let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
                                   ".penelope/agents/", ".penelope\\agents\\"].iter().map(|s| s.to_string()).collect();
-    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("teams"), ctx.root.join("agents").join("")] {
+    for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"), ctx.root.join("teams"), ctx.root.join("agents").join("")] {
         words.push(p.to_string_lossy().to_lowercase());
     }
     words
@@ -262,6 +262,22 @@ mod tests {
         // an ordinary file still works
         let ok = crate::files::write(&ctx, &dir.join("notes.md").display().to_string(), "hello", "");
         assert!(!ok.starts_with("NOT written"), "{}", ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billing_and_the_cloud_state_are_protected_like_agents_json() {
+        let _s = crate::cursor::test_state("protectbill");
+        let (ctx, dir) = project("bill");
+        for rel in ["billing.json", "cloud-state.json"] {
+            assert!(is_protected_path(&ctx, &ctx.root.join(rel)), "{}", rel);
+            assert!(path_refusal(&ctx, &ctx.root.join(rel)).unwrap().contains("NOT written"));
+        }
+        let hit = serde_json::json!({"path": ctx.root.join("cloud-state.json").display().to_string(), "content": "{}"});
+        assert!(args_refusal(&ctx, &hit).is_some(), "an MCP file tool cannot forge the plan");
+        for c in ["echo '{}' > .penelope/billing.json", "sed -i s/payg/local/ billing.json", "cp x cloud-state.json"] {
+            assert!(command_refusal(&ctx, c).is_some(), "{}", c);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

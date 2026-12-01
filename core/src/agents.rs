@@ -651,16 +651,14 @@ pub fn cloud_state(ctx: &Ctx) -> Value {
     fs::read_to_string(ctx.root.join("cloud-state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
-fn kind_fields_at(ctx: &Ctx, a: &Value, name: &str, now: u64) -> Value {
+fn kind_fields_at(ctx: &Ctx, a: &Value, name: &str, now: u64, state: &Value, teams: &[String]) -> Value {
     let hosted = a["execution_host"].as_str() == Some("hosted");
     let desktop = a["virtual_desktop"].as_bool().unwrap_or(false) || a["user_desktop"].as_bool().unwrap_or(false);
-    let teams = crate::teams::teams_of(ctx, name);
     let by = a["created_by"].as_str().unwrap_or("");
     let origin = if by.starts_with("factory:") { "factory" } else if by.starts_with("session:") { "session" } else { "person" };
     let mut kinds: Vec<&str> = vec![if hosted { "hosted" } else { "local" }];
     if desktop { kinds.push("desktop"); }
     if !teams.is_empty() { kinds.push("team"); }
-    let state = cloud_state(ctx);
     let (plan, paid) = if hosted {
         let p = &state["plan"];
         let n = p["name"].as_str().filter(|n| !n.is_empty());
@@ -680,13 +678,15 @@ fn kind_fields_at(ctx: &Ctx, a: &Value, name: &str, now: u64) -> Value {
 /// `origin` (factory, session, person), `plan`, `online`, `premium`, `last_seen`. Nothing here is a stored switch.
 pub fn kind_fields(ctx: &Ctx, a: &Value, name: &str) -> Value {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    kind_fields_at(ctx, a, name, now)
+    kind_fields_at(ctx, a, name, now, &cloud_state(ctx), &crate::teams::teams_of(ctx, name))
 }
 
 /// Structured list of all stored agents, split into active and archived, for Desktop and CLI views.
 pub fn rows_json(ctx: &Ctx) -> Value {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
     let counts = run_counts(ctx);
+    let state = cloud_state(ctx);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut agents = Vec::new();
     let mut active = Vec::new();
     let mut archived = Vec::new();
@@ -731,7 +731,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
         bill["warn"] = f["warn"].clone();
         row["billing"] = bill;
         row["always_on"] = json!(always_on);
-        if let (Some(o), Some(k)) = (row.as_object_mut(), kind_fields(ctx, &a, &name).as_object().cloned()) {
+        let teams_now: Vec<String> = row["teams"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        if let (Some(o), Some(k)) = (row.as_object_mut(), kind_fields_at(ctx, &a, &name, now, &state, &teams_now).as_object().cloned()) {
             o.extend(k);
         }
         if is_archived {

@@ -155,10 +155,10 @@ fn lock_live(path: &std::path::Path) -> bool {
     pid != 0 && pid_alive(pid) && age < 6 * 3600
 }
 
-/// True while a turn of this agent runs in some process.
 /// Whether a lock file names a live process.
 pub(crate) fn lock_alive(path: &std::path::Path) -> bool { lock_live(path) }
 
+/// True while a turn of this agent runs in some process.
 pub fn is_busy(ctx: &Ctx, name: &str) -> bool {
     lock_live(&agent_dir(ctx, name).join("turn.lock"))
 }

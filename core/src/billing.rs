@@ -44,6 +44,15 @@ pub fn checked(source: &str, monthly_limit_eur: Option<f64>) -> Result<Value, St
 pub fn set(ctx: &Ctx, scope: &str, name: &str, source: &str, monthly_limit_eur: Option<f64>) -> Result<Value, String> {
     if !["factories", "apps"].contains(&scope) { return Err("scope is factories or apps here.".to_string()); }
     let v = checked(source, monthly_limit_eur)?;
+    let known = match scope {
+        "factories" => crate::factories::load(ctx).unwrap_or_default().iter().any(|f| f.name == name),
+        _ => crate::apps::installed(ctx).iter().any(|a| a.folder == name),
+    };
+    if !known { return Err(format!("no {} named '{}'.", if scope == "factories" { "factory" } else { "installed app" }, name)); }
+    store(ctx, scope, name, v)
+}
+
+fn store(ctx: &Ctx, scope: &str, name: &str, v: Value) -> Result<Value, String> {
     let _lock = crate::fslock::Lock::take(&ctx.root, "billing.lock")?;
     let mut all = load(ctx);
     if !all.is_object() { all = json!({}); }
@@ -66,6 +75,7 @@ pub fn row(ctx: &Ctx, scope: &str, name: &str, always_on: bool) -> Value {
     let f = flags(v["source"].as_str().unwrap_or("plan"), always_on);
     v["recommend"] = f["recommend"].clone();
     v["warn"] = f["warn"].clone();
+    v["always_on"] = json!(always_on);
     v
 }
 
@@ -84,18 +94,32 @@ mod tests {
     fn the_default_is_plan_and_a_set_value_is_kept_per_scope_and_name() {
         let c = ctx("a");
         assert_eq!(get(&c, "factories", "nightly")["source"], "plan");
-        set(&c, "factories", "nightly", "payg", Some(20.0)).unwrap();
-        set(&c, "apps", "nightly", "local", None).unwrap();
+        store(&c, "factories", "nightly", checked("payg", Some(20.0)).unwrap()).unwrap();
+        store(&c, "apps", "nightly", checked("local", None).unwrap()).unwrap();
         assert_eq!(get(&c, "factories", "nightly"), json!({"source": "payg", "monthly_limit_eur": 20.0}));
         assert_eq!(get(&c, "apps", "nightly")["source"], "local");
     }
 
     #[test]
+    fn only_an_installed_app_or_a_stored_factory_takes_a_billing_entry() {
+        let c = ctx("e");
+        assert!(set(&c, "factories", "ghost", "local", None).unwrap_err().contains("no factory named 'ghost'"));
+        assert!(set(&c, "apps", "ghost", "local", None).unwrap_err().contains("no installed app named 'ghost'"));
+        let dir = crate::apps::apps_dir(&c).join("real");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::apps::MANIFEST), json!({"name": "real", "version": "1.0.0", "entry": "index.html"}).to_string()).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>x</p>").unwrap();
+        assert_eq!(set(&c, "apps", "real", "payg", Some(5.0)).unwrap()["source"], "payg");
+        assert_eq!(get(&c, "apps", "real")["monthly_limit_eur"], 5.0);
+        assert!(!std::fs::read_to_string(path(&c)).unwrap().contains("ghost"), "no orphan entry");
+    }
+
+    #[test]
     fn a_bad_source_a_limit_on_the_wrong_source_and_a_wrong_scope_are_refused() {
         let c = ctx("b");
-        assert!(set(&c, "factories", "x", "credit_card", None).is_err());
-        assert!(set(&c, "factories", "x", "plan", Some(5.0)).is_err());
-        assert!(set(&c, "factories", "x", "payg", Some(-1.0)).is_err());
+        assert!(checked("credit_card", None).is_err());
+        assert!(checked("plan", Some(5.0)).is_err());
+        assert!(checked("payg", Some(-1.0)).is_err());
         assert!(set(&c, "agents", "x", "plan", None).is_err());
     }
 
@@ -103,8 +127,9 @@ mod tests {
     fn always_on_work_on_the_plan_is_recommended_payg_and_a_cli_subscription_is_warned() {
         let c = ctx("c");
         assert_eq!(row(&c, "apps", "a", true)["recommend"], "use payg or a separate budget");
+        assert_eq!(row(&c, "apps", "a", true)["always_on"], true);
         assert_eq!(row(&c, "apps", "a", false)["recommend"], "");
-        set(&c, "apps", "a", "cli_subscription", None).unwrap();
+        store(&c, "apps", "a", checked("cli_subscription", None).unwrap()).unwrap();
         let r = row(&c, "apps", "a", true);
         assert_eq!(r["recommend"], "");
         assert!(r["warn"].as_str().unwrap().contains("personal interactive use"));
