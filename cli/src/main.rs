@@ -74,6 +74,7 @@ penelope cloud factory stop|start|rm NAME
 penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
+penelope access [full|dangerous|every] [--json]   full access, ask before dangerous commands, ask before every command
                               switch tool groups: web, subagents, shell, write, computer, create, mcp, memory
 penelope app list            installed apps with version, view and rights
 penelope app install LINK|DIR|ZIP [--yes]
@@ -541,6 +542,10 @@ fn main() {
         }
         "privacy" => match privacy_bench::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "access" => match penelope_core::access::cli(&mut ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "permissions" => match penelope_core::permissions::cli(&ctx, &args[1..]) {

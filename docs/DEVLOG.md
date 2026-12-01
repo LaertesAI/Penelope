@@ -2062,3 +2062,15 @@ with a systemd user timer, a factory created from a chat request, the approval o
 - `sessions::state_of` reads a `running` state whose process no longer lives as `stopped`; an entry from before the
   states reads as `done`. `list_json` carries `state`, `penelope sessions` prints it after the time.
 - An open question is no stored state: the interface that asks knows it (the desktop shows "Frage offen").
+
+## 2026-11-30: Access levels (branch `feat/access-levels`)
+
+- **Three levels.** `access.rs` names the two policies a person sets most often: `full` (`run_policy` all,
+  `edit_policy` all), `dangerous` (safe, all) and `every` (ask, ask). `penelope access [LEVEL] [--json]`, `/access` in
+  the TUI and the composer of the desktop set them; the TUI side panel shows the level in place of the run policy.
+  The run policy decides which level a config shows, so an old config (safe, ask) shows as `dangerous`.
+- **`run_policy: ask`.** Each command of the lead asks, also one of the safe list and one the person allowed earlier;
+  a yes counts for that call only. Without a person the command is refused. A scout keeps running its read-only
+  commands. The question gate counts the run dialog as the dialog that asks, so nobody is asked twice.
+- **Settings API.** `settings_json` carries `access` (current level and the three rows); `save_settings` takes
+  `access` and then ignores the policy fields of the same patch.
