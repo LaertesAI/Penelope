@@ -219,9 +219,12 @@ pub fn dispatch_as(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Result<St
     if role == "lead" && !crate::modes::allows(ctx, name) {
         return Err(crate::modes::refusal(ctx, name));
     }
+    crate::tools::trace_stage("route: validate");
     validate(ctx, name, args)?;
+    crate::tools::trace_stage("route: permissions::gate");
     // `ask` asks only for a call that would run: role, mode and schema have passed.
     crate::permissions::gate(ctx, name, args)?;
+    crate::tools::trace_stage("route: call_raw");
     crate::mcp::call_raw(ctx, name, args)
 }
 

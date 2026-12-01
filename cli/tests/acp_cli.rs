@@ -83,7 +83,7 @@ struct Client {
 impl Client {
     fn start(root: &Path) -> Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_penelope"))
-            .args(["--root", root.to_str().unwrap(), "acp"])
+            .args(["--root", root.to_str().unwrap(), "acp"]).env("PENELOPE_TRACE_DISPATCH", "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
