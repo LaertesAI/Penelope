@@ -834,7 +834,7 @@ pub fn after_call(ctx: &Ctx, before: Option<Tree>) {
 
 /// True when a text or one of its URL parts holds a secret. `privacy::mask` reads `https://...?api_key=` with the
 /// scheme as the key name, so a key inside a URL passes; the parts are split at `/ ? & = # : @` first.
-fn holds_secret(text: &str) -> bool {
+pub(crate) fn holds_secret(text: &str) -> bool {
     let spaced: String = text.chars().map(|c| if "/?&=#:@".contains(c) { ' ' } else { c }).collect();
     crate::privacy::mask(text).1 > 0 || crate::privacy::mask(&spaced).1 > 0
 }
@@ -917,8 +917,15 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         }
         (!safe).then(|| Risk { class: "shell", what })
     };
+    // A network sink that carries a sealed value of the session (Hermes handles, H2): a short value has no secret
+    // pattern, so the pattern checks miss it. Headers a handle sink allowed are left out.
+    let sealed = |parts: Vec<String>| -> Option<String> {
+        crate::handles::sealed_hit(ctx, &parts).map(|who| format!("carries {}", who))
+    };
     let get = |url: &str, headers: &Value, verb: &str| -> Option<Risk> {
-        url_risk(url).or_else(|| budget_risk(url, headers)).map(|why| Risk { class: "network_send", what: format!("{} {} ({})", verb, url, why) })
+        let mut parts = vec![url.to_string()];
+        parts.extend(headers.as_object().into_iter().flatten().filter(|(k, _)| !crate::handles::header_exempt(k)).filter_map(|(_, v)| v.as_str().map(str::to_string)));
+        url_risk(url).or_else(|| budget_risk(url, headers)).or_else(|| sealed(parts)).map(|why| Risk { class: "network_send", what: format!("{} {} ({})", verb, url, why) })
     };
     match name {
         "run" | "job_start" => { let c = arg(args, "command"); shell(&c, format!("run `{}`", c)) }
@@ -934,7 +941,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
                 return Some(Risk { class: "network_send", what: format!("{} {} with a body", method, url) });
             }
             let headers = &args["headers"];
-            let secret = headers.as_object().into_iter().flatten()
+            let secret = headers.as_object().into_iter().flatten().filter(|(k, _)| !crate::handles::header_exempt(k))
                 .any(|(k, v)| holds_secret(&format!("{}: {}", k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))));
             if secret {
                 return Some(Risk { class: "network_send", what: format!("{} {} (a header carries a secret)", method, url) });
@@ -943,7 +950,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         }
         "fetch" => get(&arg(args, "url"), &Value::Null, "fetch"),
         "web_search" | "research" | "deep_research" => holds_secret(&format!("{} {}", arg(args, "query"), arg(args, "question")))
-            .then(|| Risk { class: "network_send", what: format!("{} with a secret in the query", name) }),
+            .then(|| Risk { class: "network_send", what: format!("{} with a secret in the query", name) })
+            .or_else(|| sealed(vec![arg(args, "query"), arg(args, "question")]).map(|why| Risk { class: "network_send", what: format!("{} \"{}\" ({})", name, { let q = arg(args, "query"); if q.is_empty() { arg(args, "question") } else { q } }, why) })),
         "pr_create" => Some(Risk { class: "network_send", what: format!("open a pull request \"{}\" with its body", arg(args, "title")) }),
         "pr_merge" => Some(Risk { class: "network_send", what: format!("merge the pull request {}", arg(args, "pr")) }),
         "memory_note" | "memory_forget" => Some(Risk { class: "memory", what: format!("{} \"{}\"", name, arg(args, "text").chars().take(80).collect::<String>()) }),
@@ -1054,6 +1062,8 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         }
         "grep" | "git_diff" => if level0_files(ctx).is_empty() && !(name == "grep" && crate::protect::is_conversation_path(ctx, &target(args, "path"))) { 1 } else { 0 },
         "run" => if (crate::tools::is_safe(&arg(args, "command")) || in_sandbox(ctx)) && level0_files(ctx).is_empty() { 1 } else { 0 },
+        // The text of a handle enters the context here, at the integrity the handle carries; a refused handle shows nothing.
+        "handle_show" => crate::handles::shown_level(ctx, args),
         "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
         // Messages of teams and answers of agents are model output: outside text for whoever reads them.
@@ -1070,20 +1080,15 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
 /// session was tainted count against the host budget. The first source stays named.
 pub fn observe(ctx: &Ctx, name: &str, args: &Value) {
     load_turn();
-    if snapshot().is_some() {
-        let sent = match (name, args["action"].as_str()) {
-            ("fetch", _) | ("http_request", _) | ("screen", Some("open")) => Some(sent_bytes(&arg(args, "url"), &args["headers"])),
-            _ => None,
-        };
-        if let Some((host, bytes)) = sent {
-            SENT.with(|s| *s.borrow_mut().entry(host).or_insert(0) += bytes);
-        }
+    if observe_handle(name, args) {
         return;
     }
     if level_of(ctx, name, args) > 0 {
         return;
     }
-    let main = ["url", "query", "command", "path", "tool", "name", "task", "id"].iter().map(|k| arg(args, k)).find(|v| !v.is_empty()).unwrap_or_default();
+    let main = if name == "handle_show" { crate::handles::describe(ctx, args) } else {
+        ["url", "query", "command", "path", "tool", "name", "task", "id"].iter().map(|k| arg(args, k)).find(|v| !v.is_empty()).unwrap_or_default()
+    };
     let source = format!("{} {}", name, main.chars().take(80).collect::<String>()).trim().to_string();
     TAINT.with(|t| *t.borrow_mut() = Some(Taint { source: source.clone() }));
     if let Some(Some(path)) = TURN_FILE.get() {
@@ -1093,6 +1098,31 @@ pub fn observe(ctx: &Ctx, name: &str, args: &Value) {
         let seq = LIVE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
         let session = live_session();
         write_private(path, &json!({"seq": seq, "user": "", "taint": source, "session": session, "sig": sign(nonce, seq, "", Some(&source), &session)}).to_string());
+    }
+}
+
+/// The call of a data tool that made a Hermes handle: its text did not enter the context, so it taints nothing. The
+/// bytes it sent still count against the host budget while the session is tainted. Returns true when the session is
+/// already tainted (`observe` then stops there).
+pub fn observe_handle(name: &str, args: &Value) -> bool {
+    if snapshot().is_none() {
+        return false;
+    }
+    let sent = match (name, args["action"].as_str()) {
+        ("fetch", _) | ("http_request", _) | ("screen", Some("open")) => Some(sent_bytes(&arg(args, "url"), &args["headers"])),
+        _ => None,
+    };
+    if let Some((host, bytes)) = sent {
+        SENT.with(|s| *s.borrow_mut().entry(host).or_insert(0) += bytes);
+    }
+    true
+}
+
+/// Records the level of a file a handle wrote into: `write` or `edit` with text of outside origin.
+pub(crate) fn note_target(ctx: &Ctx, args: &Value, level: u8) {
+    let p = target(args, "path");
+    if inside(ctx, &p).is_some() {
+        note(ctx, &p, level);
     }
 }
 

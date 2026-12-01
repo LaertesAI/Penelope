@@ -63,6 +63,7 @@ pub mod forge;
 pub mod fslock;
 pub mod runtime_ignore;
 pub mod gates;
+pub mod handles;
 pub mod git;
 pub mod graph;
 pub mod inbox;

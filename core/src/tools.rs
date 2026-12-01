@@ -730,6 +730,12 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     if let Some(refusal) = crate::eurykleia::guard(ctx, name, args) {
         return (refusal, false);
     }
+    // Hermes handles: tokens in the arguments become their text if the sink takes their label. The gate sees the result.
+    let expanded = match crate::handles::expand(ctx, name, args) {
+        Ok(e) => e,
+        Err(refusal) => return (refusal, false),
+    };
+    let args = &expanded.args;
     if let Some(refusal) = crate::gates::check(ctx, name, args) {
         return (refusal, false);
     }
@@ -739,6 +745,7 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let tree = crate::gates::before_call(ctx, name, args);
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
+    crate::handles::after_call(ctx, name, args, expanded.outside, ok);
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
     let text = if hooked.is_empty() { text } else { format!("{}\n{}", text.trim_end(), hooked) };

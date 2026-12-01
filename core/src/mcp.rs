@@ -70,9 +70,12 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     let result = call_raw_inner(ctx, name, a);
+    // `"as": "handle"` keeps the text out of the context (Hermes handles): the model gets a token line, and a call that
+    // made one taints nothing. The host budget still counts what the call sent.
+    let (result, handled) = crate::handles::seal_result(ctx, name, a, result);
     // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
     // call read taints the session in this one place, so no path can skip it.
-    crate::gates::observe(ctx, name, a);
+    if handled { crate::gates::observe_handle(name, a); } else { crate::gates::observe(ctx, name, a); }
     if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
         if !path.trim().is_empty() {
             let line = json!({"name": name, "args": a, "ok": result.is_ok(),
@@ -215,7 +218,12 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
         "http_request" => Ok(tools::http_request(ctx, a)),
+        "json_query" if a["handle"].as_str().is_some_and(|h| !h.is_empty()) => crate::handles::json_query(ctx, &s("handle"), &s("pointer")),
+        "json_query" if s("path").is_empty() => Err("json_query needs a path or a handle".to_string()),
         "json_query" => Ok(tools::json_query(ctx, &s("path"), &s("pointer"))),
+        "regex_extract" => crate::handles::regex_extract(ctx, a),
+        "diff_handles" => crate::handles::diff_handles(ctx, a),
+        "handle_show" => crate::handles::handle_show(ctx, a),
         "git_diff" => Ok(tools::git_diff(ctx, &s("path"), a["staged"].as_bool().unwrap_or(false), &s("cwd"))),
         "clipboard" => Ok(tools::clipboard(ctx, &s("action"), &s("text"))),
         "agent" => Ok(tools::agent(ctx, a)),
