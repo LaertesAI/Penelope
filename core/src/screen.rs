@@ -78,6 +78,15 @@ fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
             ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default(), actor.slug())
 }
 
+/// The environment of a program on an agent's display: that X display only, no Wayland, no Hyprland. An empty
+/// XDG_CONFIG_HOME keeps a `chromium-flags.conf` with `--ozone-platform=wayland` from sending Chromium to Wayland.
+fn on_display(cmd: &mut Command, display: &str) {
+    let xdg = crate::autoroute::state_dir().join("virtual-xdg");
+    let _ = std::fs::create_dir_all(&xdg);
+    cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env("XDG_SESSION_TYPE", "x11").env("XDG_CONFIG_HOME", xdg);
+}
+
 /// The folder of the second confirmation channel of one actor.
 pub fn confirm_dir_of(actor: &Actor) -> PathBuf {
     crate::autoroute::state_dir().join("screen-confirm").join(actor.slug())
@@ -109,8 +118,8 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         desktop = "on".to_string();
         desktop_input = "on".to_string();
         input_cmd = String::new();
-        cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-            .env("XDG_SESSION_TYPE", "x11").env("SDL_MCP_SHOW", "1");
+        on_display(&mut cmd, display);
+        cmd.env("SDL_MCP_SHOW", "1");
     }
     cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
         .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
@@ -493,7 +502,7 @@ fn launch(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<String, String> {
     let mut cmd = Command::new(&path);
     cmd.args(&rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(display) = &actor.display {
-        cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").env_remove("HYPRLAND_INSTANCE_SIGNATURE").env("XDG_SESSION_TYPE", "x11");
+        on_display(&mut cmd, display);
         let child = cmd.spawn().map_err(|e| format!("NOT started. {}: {}", program, e))?;
         let pid = child.id();
         LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).push((display.clone(), child));
@@ -583,12 +592,52 @@ pub fn parse_elements(capture: &str) -> Vec<Elem> {
                     && w.chars().all(|c| c.is_ascii_alphanumeric())
             }).map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()),
         };
-        if let Some(id) = id {
-            let text = if text.is_empty() { line.to_string() } else { text };
+        if let Some(id) = id.filter(|i| i.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)) {
             out.push(Elem { id, text });
         }
     }
     out
+}
+
+/// The places of a capture: the id and its `@x,y` of 0 to 999 on both axes.
+pub fn parse_places(capture: &str) -> Vec<(String, i64, i64)> {
+    let mut out = Vec::new();
+    for line in capture.lines() {
+        let left = line.split_once(": ").map(|(l, _)| l).unwrap_or(line);
+        let words: Vec<&str> = left.split_whitespace().collect();
+        let Some(at) = words.iter().position(|w| w.starts_with('@') && w.contains(',')) else { continue };
+        if at == 0 {
+            continue;
+        }
+        let Some((x, y)) = words[at][1..].split_once(',') else { continue };
+        if let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>()) {
+            out.push((words[at - 1].to_string(), x, y));
+        }
+    }
+    out
+}
+
+/// Element places of the last screen text, per actor, so a click by id can put the cursor on the element.
+static PLACES: Mutex<Option<HashMap<String, HashMap<String, (i64, i64)>>>> = Mutex::new(None);
+
+fn remember_places(actor: &Actor, text: &str) {
+    let places = parse_places(text);
+    if places.is_empty() {
+        return;
+    }
+    let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
+}
+
+/// The pixel of an element on the agent's display (the place is 0 to 999 of the display size).
+fn place_of(actor: &Actor, id: &str) -> Option<(i64, i64)> {
+    let display = actor.display.as_ref()?;
+    let (x, y) = PLACES.lock().ok()?.as_ref()?.get(&actor.slug())?.get(id).copied()?;
+    let out = Command::new("xdotool").arg("getdisplaygeometry").env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
+    let (w, h) = (it.next()?, it.next()?);
+    Some((x * w / 1000, y * h / 1000))
 }
 
 fn token_limit(len: usize) -> usize {
@@ -691,10 +740,12 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
+            remember_places(actor, &said);
             Ok(if said.trim().is_empty() { format!("opened {}", url) } else { said })
         }
         "snapshot" => {
             let said = call(ctx, "screen", with_level(json!({})))?;
+            remember_places(actor, &said);
             let mut out = if said.trim().is_empty() { "the snapshot is empty".to_string() } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
                 out.push_str(&format!("\n(question to answer from this text: {})", q));
@@ -708,8 +759,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 _ => None,
             };
             let moved = given.and_then(|(x, y)| crate::cursor::move_to(ctx, x, y, "click"));
+            let spot = given.or_else(|| place_of(actor, &id));
             let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
-            crate::cursor::note_click(given);
+            remember_places(actor, &said);
+            crate::cursor::note_click(spot);
             Ok(format!("{}{}", moved.map(|m| format!("{} · ", m)).unwrap_or_default(), said))
         }
         "type" => {
@@ -1066,6 +1119,15 @@ for line in sys.stdin:
         fs::remove_file(confirm.join("declined")).unwrap();
         assert_eq!(wait_for_files(&confirm, "123456", 1), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_places_of_a_screen_text_are_read_for_the_cursor() {
+        let text = "k.dom button4 @47,92: \"Speichern\"\nk.dom icon1 @58,34 darkgray sym1\nk.mcp screen 1, level full, cursor @500,500.\nk.dom text4 @427,286 for=field1: \"Suche\"";
+        assert_eq!(parse_places(text), vec![("button4".to_string(), 47, 92), ("icon1".to_string(), 58, 34), ("text4".to_string(), 427, 286)]);
+        let actor = Actor::agent("p1", None);
+        remember_places(&actor, text);
+        assert!(place_of(&actor, "button4").is_none(), "only an agent display has a size to scale to");
     }
 
     #[test]
