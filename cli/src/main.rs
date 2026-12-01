@@ -211,6 +211,36 @@ penelope work apply NAME      apply that patch to the live tree
 penelope work remove NAME     remove the worktree (--force discards changes)
 penelope doctor               check the programs and models Penelope needs";
 
+/// The settings of `penelope cluster run`.
+#[derive(Debug, PartialEq)]
+struct ClusterRun {
+    profile: Option<String>,
+    shadow: Option<String>,
+    parallel: bool,
+    dry: bool,
+    goal: String,
+}
+
+/// Reads the arguments after `cluster run`. A bare `--` ends the options: everything after it is the goal, so a goal
+/// that starts with `--` (for example `--dry`) is a goal and not a flag. Factory timers write the goal after `--`.
+fn parse_cluster_run(args: &[String]) -> ClusterRun {
+    let mut run = ClusterRun { profile: None, shadow: None, parallel: true, dry: false, goal: String::new() };
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => { words.extend(args[i + 1..].iter().cloned()); break; }
+            "--profile" => { run.profile = args.get(i + 1).cloned(); i += 2; }
+            "--shadow" => { run.shadow = args.get(i + 1).cloned(); i += 2; }
+            "--sequential" => { run.parallel = false; i += 1; }
+            "--dry" => { run.dry = true; i += 1; }
+            other => { words.push(other.to_string()); i += 1; }
+        }
+    }
+    run.goal = words.join(" ");
+    run
+}
+
 fn main() {
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -470,22 +500,7 @@ fn main() {
                     }
                 }
                 "run" => {
-                    let mut profile = None;
-                    let mut shadow = None;
-                    let mut parallel = true;
-                    let mut dry = false;
-                    let mut words = Vec::new();
-                    let mut i = 2;
-                    while i < args.len() {
-                        match args[i].as_str() {
-                            "--profile" => { profile = args.get(i + 1).cloned(); i += 2; }
-                            "--shadow" => { shadow = args.get(i + 1).cloned(); i += 2; }
-                            "--sequential" => { parallel = false; i += 1; }
-                            "--dry" => { dry = true; i += 1; }
-                            other => { words.push(other.to_string()); i += 1; }
-                        }
-                    }
-                    let goal = words.join(" ");
+                    let ClusterRun { profile, shadow, parallel, dry, goal } = parse_cluster_run(&args[2..]);
                     if dry {
                         if let Some(name) = shadow.as_deref().filter(|s| !s.trim().is_empty()) {
                             if let Err(e) = clusters::profile(&ctx, name) {
@@ -1643,6 +1658,23 @@ mod tests {
         assert_eq!(api::run_cards(&ctx), serde_json::json!({"runs": []}));
         assert!(api::runs_text(&ctx).contains("no run is going"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn words(text: &str) -> Vec<String> { text.split(' ').map(str::to_string).collect() }
+
+    #[test]
+    fn cluster_run_reads_a_goal_after_double_dash_verbatim() {
+        let plain = parse_cluster_run(&words("--profile research --sequential write the report"));
+        assert_eq!((plain.profile.as_deref(), plain.parallel, plain.dry, plain.goal.as_str()), (Some("research"), false, false, "write the report"));
+        // Without `--` a flag in the goal is a flag.
+        assert!(parse_cluster_run(&words("--dry fix it")).dry);
+        // After `--` it is a goal, whatever it looks like.
+        let run = parse_cluster_run(&words("--profile solo -- --dry"));
+        assert_eq!((run.profile.as_deref(), run.dry, run.goal.as_str()), (Some("solo"), false, "--dry"));
+        let run = parse_cluster_run(&words("--profile solo -- --profile x --shadow y --sequential -- tail"));
+        assert_eq!((run.profile.as_deref(), run.shadow.as_deref(), run.parallel, run.goal.as_str()), (Some("solo"), None, true, "--profile x --shadow y --sequential -- tail"));
+        // An empty goal after `--` stays empty, so the usual usage error follows.
+        assert_eq!(parse_cluster_run(&words("--profile solo --")).goal, "");
     }
 }
 

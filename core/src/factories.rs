@@ -327,10 +327,11 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 }
 
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
+/// The goal comes after `--`, so a goal such as `--dry` or `--profile x` is read as the goal and never as a flag.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
     vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
-         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), f.goal.clone()]
+         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), "--".to_string(), f.goal.clone()]
 }
 
 fn runner_text(ctx: &Ctx, f: &Factory) -> String {
