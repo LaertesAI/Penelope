@@ -79,8 +79,17 @@ impl App {
         self.sessions_rows.borrow_mut().clear();
         if sessions::delete(&self.ctx, id) {
             if self.session_id.as_deref() == Some(id) {
+                if self.busy.is_some() {
+                    self.stop_turn();
+                }
+                self.turn_gen = self.turn_gen.wrapping_add(1);
+                self.busy = None;
+                self.streaming = false;
+                self.thinking.clear();
                 self.items.clear();
-                self.chat = Some(Chat::new());
+                let mut fresh = super::person_chat();
+                fresh.mode = self.mode.clone();
+                self.chat = Some(fresh);
                 self.session_id = None;
                 self.tokens = (0, 0);
                 self.turns = 0;

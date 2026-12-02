@@ -101,7 +101,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// A path with the home folder written as `~`, so that no screen picture shows the name of the account.
 fn tilde(path: &str) -> String {
     let home = penelope_core::platform::home_str();
-    if !home.is_empty() && path.starts_with(&home) { format!("~{}", &path[home.len()..]) } else { path.to_string() }
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() { return path.to_string(); }
+    if path == home {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') { format!("~{}", rest) } else { path.to_string() }
+    } else {
+        path.to_string()
+    }
 }
 
 /// The stored sessions as tabs, oldest on the left. The open one is marked. A session without an answer yet shows as "new".
@@ -114,7 +122,8 @@ fn tabs(f: &mut Frame, app: &App, area: Rect) {
         labels.push((" + new ".to_string(), true));
     }
     let hint = "f2 list · f3 f4 change ";
-    let room = (area.width as usize).saturating_sub(hint.len() + 2);
+    let hint_w = width(hint);
+    let room = (area.width as usize).saturating_sub(hint_w + 2);
     let at = labels.iter().position(|(_, on)| *on).unwrap_or(0);
     let (mut first, mut last, mut used) = (at, at, width(&labels[at].0));
     loop {                                                   // grow the window to both sides while it fits
@@ -137,31 +146,33 @@ fn tabs(f: &mut Frame, app: &App, area: Rect) {
         put(f, area, x, area.y, label, if *on_tab { on(INK, CLAY).add_modifier(Modifier::BOLD) } else { on(ASH, NIGHT) });
         x += width(label) as u16;
     }
-    put(f, area, area.right().saturating_sub(hint.len() as u16), area.y, hint, on(DIM, NIGHT));
+    put(f, area, area.right().saturating_sub(hint_w as u16), area.y, hint, on(DIM, NIGHT));
 }
 
 /// The same for a text that holds a path somewhere inside.
 fn tilde_all(text: &str) -> String {
     let home = penelope_core::platform::home_str();
-    if home.len() > 1 { text.replace(&home, "~") } else { text.to_string() }
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.len() <= 1 { return text.to_string(); }
+    text.replace(&format!("{}/", home), "~/").replace(&format!("{}\\", home), "~\\")
 }
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
     let cwd = tilde(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
     let right = format!("penelope {}", env!("CARGO_PKG_VERSION"));
-    // The inbox counter sits right of the folder; the folder gives it room.
-    let mark = if app.inbox_unread > 0 { format!("✉ {}", app.inbox_unread) } else { String::new() };
-    let reserved = if mark.is_empty() { 0 } else { width(&mark) + 3 };
-    let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved));
-    put(f, area, area.x + 2, area.y, &shown, fg(DIM));
-    put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
-    // The model and its effort sit left of the version, so an effort change shows at once.
     let model = app.footer_label();
     let policy = penelope_core::mode::current(&app.ctx);
     let badge = if policy != "auto" && !policy.is_empty() { format!("[{}] ", policy) } else { String::new() };
     let full = format!("{}{}", badge, model);
+    // The inbox counter sits right of the folder; the folder reserves room for both it and the model badge.
+    let mark = if app.inbox_unread > 0 { format!("✉ {}", app.inbox_unread) } else { String::new() };
+    let reserved = (if mark.is_empty() { 0 } else { width(&mark) + 3 }) + width(&full) + 4;
+    let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved).max(12));
+    put(f, area, area.x + 2, area.y, &shown, fg(DIM));
+    put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
+    // The model and its effort sit left of the version, so an effort change shows at once.
     let at = area.right().saturating_sub((width(&right) + width(&full) + 6) as u16);
-    if at > area.x + 2 + width(&cwd).min(12) as u16 {
+    if at > area.x + 2 + width(&shown) as u16 + (if mark.is_empty() { 1 } else { width(&mark) as u16 + 4 }) {
         if !badge.is_empty() {
             put(f, area, at, area.y, &badge, bold(CLAY));
         }
@@ -992,12 +1003,14 @@ fn plugins_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, scroll: usiz
         let y = inner.y + 3 + i as u16;
         let chosen = first + i == sel.min(matches.len().saturating_sub(1));
         let bg = if chosen { NIGHT } else { RAISED };
-        fill(f, Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1), bg);
+        fill(f, Rect::new(inner.x.saturating_sub(1), y, list_w + 1, 1), bg);
         put(f, inner, inner.x, y, if entry.allow { "●" } else { "○" }, on(if entry.allow { SEA } else { CLAY }, bg));
         put(f, inner, inner.x + 2, y, &clip(&entry.name, 28), on(PAPER, bg).add_modifier(if chosen { Modifier::BOLD } else { Modifier::empty() }));
         let counts = format!("{}c {}s {}m", entry.commands.len(), entry.skills.len(), entry.servers.len());
         put(f, inner, inner.x + 32, y, &clip(&counts, list_w.saturating_sub(34) as usize), on(DIM, bg));
     }
+    put(f, inner, inner.x, inner.bottom().saturating_sub(1),
+        &clip("↑↓ · type filters · tab view · enter commands · A allow · U update · XX remove · esc", inner.width as usize), on(CLAY, RAISED));
     let Some(entry) = matches.get(sel.min(matches.len().saturating_sub(1))).and_then(|i| entries.get(*i)) else { return; };
     let x = inner.x + list_w + 2;
     let detail_w = inner.right().saturating_sub(x);
@@ -1032,8 +1045,6 @@ fn plugins_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, scroll: usiz
         line(&mut y, "MCP servers", CLAY);
         for name in entry.servers.iter().take(4) { line(&mut y, name, ASH); }
     }
-    put(f, inner, inner.x, inner.bottom().saturating_sub(1),
-        "↑↓ · type filters · tab view · enter commands · A allow · U update · XX remove · esc", on(CLAY, RAISED));
 }
 
 fn plugin_commands_dialog(f: &mut Frame, app: &App, area: Rect, plugin: &str, sel: usize, scroll: usize) {
@@ -1201,8 +1212,9 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 lines.push((None, provider, n));
                 for i in first..first + n { lines.push((Some(i), String::new(), 0)); }
             }
-            let shown = 20usize;
-            let inner = dialog(f, area, &format!("Models · {}", target_label(target)), 84, lines.len().min(shown) as u16 + 10);
+            let want = lines.len().min(20);
+            let inner = dialog(f, area, &format!("Models · {}", target_label(target)), 84, want as u16 + 10);
+            let shown = (inner.height as usize).saturating_sub(4).max(1);
             let current = target_value(app, target)["model"].as_str().unwrap_or("?").to_string();
             let current_levels = app.model_efforts(target, &current);
             let current_effort = if current_levels.is_empty() { "no effort".to_string() }
@@ -1236,7 +1248,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 let effort = app.provider_efforts(row_provider, name).join(" ");
                 put(f, inner, inner.x + 59, y, &clip(if effort.is_empty() { "no effort" } else { &effort }, 24), on(DIM, bg));
             }
-            let (selected_provider, selected) = rows.get(*sel).cloned().unwrap_or_default();
+            let (selected_provider, selected) = rows.get(at).cloned().unwrap_or_default();
             let selected_label = app.model_cache.get(&selected_provider).and_then(|list| list.iter().find(|m| m.id == selected)).map(|m| m.label.clone())
                 .or_else(|| penelope_core::providers::models(&selected_provider).iter().find(|m| m.id == selected).map(|m| m.label.to_string()))
                 .unwrap_or_else(|| selected.clone());

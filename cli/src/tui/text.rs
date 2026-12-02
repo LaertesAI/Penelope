@@ -11,6 +11,9 @@ pub fn width(s: &str) -> usize {
 
 /// The text cut to `max` columns, with a dot row at the end when something was cut.
 pub fn clip(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if width(s) <= max {
         return s.to_string();
     }
