@@ -449,7 +449,10 @@ pub fn serve(ctx: &Ctx) {
                 }
             },
             "tools/call" => {
-                crate::gates::refresh_live();
+                // A new live turn opens the turn line of the flight recorder: this child process has no `begin_turn` of its own.
+                if let Some(user) = crate::gates::refresh_live() {
+                    crate::recorder::begin_turn(ctx, &user);
+                }
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = &msg["params"]["arguments"];
                 let role = crate::route::current_role();
