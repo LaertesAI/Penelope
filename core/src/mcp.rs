@@ -109,6 +109,10 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
         return Err(refusal);
     }
+    // The tables of the handles (key, sealed values, text of C >= 2) are out of reach of the structured tools too.
+    if let Some(refusal) = crate::protect::handle_tables_refusal(ctx, name, a) {
+        return Err(refusal);
+    }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
         return Ok(refusal);
     }
@@ -450,7 +454,8 @@ pub fn serve(ctx: &Ctx) {
             },
             "tools/call" => {
                 // A new live turn opens the turn line of the flight recorder: this child process has no `begin_turn` of its own.
-                if let Some(user) = crate::gates::refresh_live() {
+                // A restarted or second child reads an emptied user text with a seq it has not seen: no second turn line.
+                if let Some(user) = crate::gates::refresh_live().filter(|u| !u.is_empty()) {
                     crate::recorder::begin_turn(ctx, &user);
                 }
                 let name = msg["params"]["name"].as_str().unwrap_or("");
@@ -458,7 +463,10 @@ pub fn serve(ctx: &Ctx) {
                 let role = crate::route::current_role();
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {
-                    Some(refusal) => (refusal, false),
+                    Some(refusal) => {
+                        crate::recorder::note(ctx, name, args, &refusal, false);          // a refusal before the dispatch is a step too
+                        (refusal, false)
+                    }
                     None => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
                 };
                 // A handle line or a projection holds no outside text: the level is the handle's, not the tool's.
