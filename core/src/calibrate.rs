@@ -41,11 +41,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The tool that returns full schemas in the `index` variant.
 pub const DESCRIBE: &str = "tool_describe";
-/// Tools used in at least 4 % of the 312 local agent runs (2026-12-02, `usage_logs.py`: run 99 %, read 84 %, write 67 %,
-/// edit 61 %, verify_fix 35 %, check 25 %, grep 20 %, tree 16 %, find 10 %, memory_go 9 %, job_start 8 %, undo 4.5 %,
-/// run_detail 4.5 %, http_request 4.2 %). The hybrid list keeps their full schemas; the config `main.core_tools` (a list
-/// of names) adds more.
-pub const CORE_TOOLS: &[&str] = &["run", "run_detail", "job_start", "read", "grep", "find", "write", "edit", "undo", "tree", "memory_go", "check", "http_request", "verify_fix"];
+/// Tools used in at least 4 % of 100 runs of the default list on `tasks50` and `holdout50` (2026-12-02, `usage_core.py`:
+/// run 100 %, write 20 %, edit 16 %, read 14 %, check 12 %, memory_go 6 %). These tasks overlap neither `hard_calib` nor
+/// `hard_holdout`. An earlier set of 14 tools came from 312 runs of the hard tasks and was tuned on the hold-out it was
+/// judged on. The hybrid list keeps full schemas for the tools below; the config `main.core_tools` (a list of names) adds more.
+pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "check", "memory_go"];
 
 /// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools.
 pub fn indexed_list(list: &str) -> bool {
@@ -408,6 +408,11 @@ pub struct RunResult {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub eur: f64,
+    /// The part of `tokens_in` the provider served from its prompt cache, the cache reads that `tokens_in` leaves out
+    /// (claude command), and the euro with the cache price for both (`cache_price_ratio` of the input price, 0.1 without a setting).
+    pub cached: u64,
+    pub cache_read: u64,
+    pub eur_cache: f64,
     pub wall_ms: u64,
     pub error: String,
     pub check: String,
@@ -416,13 +421,15 @@ pub struct RunResult {
 impl RunResult {
     fn to_json(&self) -> Value {
         json!({"variant": self.variant, "task": self.task, "passed": self.passed, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
-               "eur": self.eur, "wall_ms": self.wall_ms, "error": self.error, "check": self.check})
+               "eur": self.eur, "cached": self.cached, "cache_read": self.cache_read, "eur_cache": self.eur_cache,
+               "wall_ms": self.wall_ms, "error": self.error, "check": self.check})
     }
 
     fn from_json(v: &Value) -> RunResult {
         RunResult { variant: v["variant"].as_str().unwrap_or("").into(), task: v["task"].as_str().unwrap_or("").into(),
                     passed: v["passed"].as_bool().unwrap_or(false), tokens_in: v["tokens_in"].as_u64().unwrap_or(0),
                     tokens_out: v["tokens_out"].as_u64().unwrap_or(0), eur: v["eur"].as_f64().unwrap_or(0.0),
+                    cached: v["cached"].as_u64().unwrap_or(0), cache_read: v["cache_read"].as_u64().unwrap_or(0), eur_cache: v["eur_cache"].as_f64().unwrap_or(0.0),
                     wall_ms: v["wall_ms"].as_u64().unwrap_or(0), error: v["error"].as_str().unwrap_or("").into(),
                     check: v["check"].as_str().unwrap_or("").into() }
     }
@@ -680,6 +687,29 @@ pub fn usage_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
     total
 }
 
+/// Cache counts and the euro with the cache price of one run, from its `usage.json`: (cached, cache_read, euro).
+/// The euro prices `in - cached` tokens and the cache reads at the cache price `cache_price_ratio` x input price.
+/// The ratio is an assumption (default 0.1); Anthropic's 1.25x cache write price is not modelled.
+pub fn cache_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
+    let v: Value = fs::read_to_string(root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let ratio = prices.cfg["cache_price_ratio"].as_f64().unwrap_or(0.1);
+    let mut total = (0u64, 0u64, 0.0f64);
+    if let Some(models) = v["models"].as_object() {
+        for e in models.values() {
+            let (i, o) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
+            let (c, r) = (e["cached"].as_u64().unwrap_or(0).min(i), e["cache_read"].as_u64().unwrap_or(0));
+            total.0 += c;
+            total.1 += r;
+            let model = e["model"].as_str().unwrap_or("");
+            // Euro of the full-price tokens, plus the cached tokens at the cache price; the output stays as it was.
+            let full = crate::cost::euro_for(prices, model, i - c, o).unwrap_or(0.0);
+            let cache = crate::cost::euro_for(prices, model, c + r, 0).unwrap_or(0.0) * ratio;
+            total.2 += full + cache;
+        }
+    }
+    total
+}
+
 /// The bubblewrap command of a check: read-only root, the copy `work` writable, a private /tmp, no network.
 pub fn sandboxed(command: &str, work: &Path, dir: &Path) -> Command {
     let mut c = Command::new("bwrap");
@@ -831,7 +861,8 @@ pub fn run_all(plan: &Plan, tasks: &[crate::eval::Task], variants: &[Variant], e
                             let turn = exec(&run);
                             let (passed, text) = check(&run);
                             let (tin, tout, eur) = usage_of(&run.root, plan.prices);
-                            RunResult { variant: variant.name.clone(), task: task.id.clone(), passed, tokens_in: tin, tokens_out: tout, eur,
+                            let (cached, cache_read, eur_cache) = cache_of(&run.root, plan.prices);
+                            RunResult { variant: variant.name.clone(), task: task.id.clone(), passed, tokens_in: tin, tokens_out: tout, eur, cached, cache_read, eur_cache,
                                         wall_ms: start.elapsed().as_millis() as u64, error: turn.error.chars().take(400).collect(), check: text }
                         }
                         Err(e) => RunResult { variant: variant.name.clone(), task: task.id.clone(), error: e, wall_ms: start.elapsed().as_millis() as u64, ..Default::default() },
@@ -1000,6 +1031,8 @@ pub struct Options {
     pub turn_timeout: u64,
     /// Run without bubblewrap where it is missing: the model's commands and the checks then run on the host.
     pub no_sandbox: bool,
+    /// Measure only: the profile is not written to `models/` of the settings folder (`--out` moves the runs, not the profile).
+    pub no_save: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -1017,6 +1050,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--turn-timeout" => { o.turn_timeout = val(i)?.parse().map_err(|_| "--turn-timeout takes seconds".to_string())?; i += 2; }
             "--validate" => { o.validate = true; i += 1; }
             "--no-sandbox" => { o.no_sandbox = true; i += 1; }
+            "--no-save" => { o.no_save = true; i += 1; }
             other if other.starts_with("--") => return Err(format!("unknown option {}", other)),
             other => { o.model = other.to_string(); i += 1; }
         }
@@ -1134,6 +1168,10 @@ model wrote. Install bubblewrap, or pass --no-sandbox to run both on this machin
         "scores": scores.iter().map(|s| json!({"variant": s.variant, "passed": s.passed, "tasks": s.tasks, "tokens_in": s.tokens_in,
                                                "tokens_out": s.tokens_out, "eur": s.eur, "wall_ms": s.wall_ms})).collect::<Vec<_>>()
     });
+    if o.no_save {
+        text.push_str("profile: not saved (--no-save)\n");
+        return Ok(text);
+    }
     let path = save_profile(&ctx.root, &provider, &o.model, &profile)?;
     text.push_str(&format!("profile: {}\n", path.display()));
     Ok(text)
@@ -1292,6 +1330,23 @@ mod tests {
         assert!((mcnemar(6, 1) - 0.125).abs() < 1e-12);
         assert!((mcnemar(10, 2) - 0.0385742).abs() < 1e-6);
         assert_eq!(mcnemar(2, 2), 1.0);
+    }
+
+    #[test]
+    fn the_cache_counts_lower_the_euro_and_the_full_price_stays() {
+        let dir = temp("cache-of");
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"glm-5.3": [1.0, 2.0]}, "eur_per_usd": 1.0}) };
+        // 1000 in of which 800 cached, 100 out; the claude command adds 500 cache reads outside `in`.
+        crate::cost::record_cached(&ctx, "lead", "glm-5.3", 1000, 100, 800, 500);
+        let (tin, tout, eur) = usage_of(&dir, &ctx);
+        assert_eq!((tin, tout), (1000, 100));
+        assert!((eur - 0.0012).abs() < 1e-9, "full price: {}", eur);
+        let (cached, read, eur_cache) = cache_of(&dir, &ctx);
+        assert_eq!((cached, read), (800, 500));
+        // 200 full + 1300 at 0.1 = 330 tokens of input at 1 USD per million, plus 100 out at 2
+        assert!((eur_cache - 0.00053).abs() < 1e-9, "cache price: {}", eur_cache);
+        let back = RunResult::from_json(&RunResult { cached, cache_read: read, eur_cache, ..Default::default() }.to_json());
+        assert_eq!((back.cached, back.cache_read), (800, 500));
     }
 
     #[test]
@@ -1465,6 +1520,7 @@ mod tests {
         let v = |list: &str| parse_args(&["glm-5.3", "--validate", "--variants", list].iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(v("default").is_err() && v("calibrated").is_err() && v("default,calibrated").is_ok());
         assert!(parse_args(&["x".to_string(), "--no-sandbox".to_string()]).unwrap().no_sandbox);
+        assert!(parse_args(&["x".to_string(), "--no-save".to_string()]).unwrap().no_save);
         assert!(parse_args(&["--n".to_string()]).is_err());
         assert!(parse_args(&[]).is_err());
     }
@@ -1541,7 +1597,7 @@ mod tests {
 
     fn options(tasks: &Path, out: &Path, only: &[&str], validate: bool) -> Options {
         Options { model: "glm-5.3".into(), provider: "opencode".into(), tasks: tasks.to_string_lossy().into(), n: 0, jobs: 3,
-                  out: out.to_string_lossy().into(), validate, only: only.iter().map(|s| s.to_string()).collect(), turn_timeout: 30, no_sandbox: true }
+                  out: out.to_string_lossy().into(), validate, only: only.iter().map(|s| s.to_string()).collect(), turn_timeout: 30, no_sandbox: true, no_save: false }
     }
 
     #[test]

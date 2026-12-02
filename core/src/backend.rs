@@ -1125,7 +1125,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
             (tin + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout);
+        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }
@@ -1415,7 +1415,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.input_tokens += usage.tokens_in;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
-        crate::cost::record(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.tokens_in, usage.tokens_out);
+        crate::cost::record_cached(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.tokens_in, usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             if matches!(&out, Err(e) if e == "stopped") {

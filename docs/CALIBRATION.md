@@ -13,7 +13,7 @@ penelope calibrate glm-5.3 --provider opencode --tasks cli/tests/data/eval/hard_
 ```
 
 `--n` defaults to 20 for a calibration and to the whole file under `--validate`. A cut file prints
-`using the first N of the M tasks`. `--variants A,B` runs a subset. `--no-sandbox` runs without bubblewrap.
+`using the first N of the M tasks`. `--variants A,B` runs a subset. `--no-sandbox` runs without bubblewrap. `--no-save` measures without writing the profile (`--out` moves the runs, not the profile). `results.jsonl` also lists `cached` (input tokens the provider served from its prompt cache), `cache_read` (cache reads the claude command reports apart from its input) and `eur_cache` (euro with the cache price, `cache_price_ratio` of the input price, 0.1 without a setting, an assumption). `eur` stays the list price without a cache discount.
 
 ## Variants
 

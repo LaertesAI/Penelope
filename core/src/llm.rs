@@ -26,6 +26,8 @@ pub struct Reply {
     pub message: Value,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// The part of `tokens_in` the provider served from its prompt cache (0 when it reports none).
+    pub cached: u64,
     /// `stop_reason` or `finish_reason` of the provider.
     pub stop: String,
     /// True when the provider sent no token count and the numbers are estimates (four characters a token).
@@ -42,6 +44,8 @@ pub struct Usage {
     pub max_in: u64,
     /// True when some token count of the loop is an estimate, because a stream carried no usage or broke off.
     pub estimated: bool,
+    /// The part of `tokens_in` served from the provider's prompt cache.
+    pub cached: u64,
 }
 
 pub fn is_api(kind: &str) -> bool {
@@ -361,6 +365,7 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         let tokens_in = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
         return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
+                          cached: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
                           stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
@@ -435,6 +440,7 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     }
     Ok(Reply { text, calls, message,
                tokens_in: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+               cached: v["usage"]["prompt_cache_hit_tokens"].as_u64().or_else(|| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()).or_else(|| v["usage"]["cached_tokens"].as_u64()).unwrap_or(0),
                stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
 }
 
@@ -659,6 +665,7 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         usage.estimated |= reply.estimated;
         usage.tokens_in += reply.tokens_in;
         usage.max_in = usage.max_in.max(reply.tokens_in);
+        usage.cached += reply.cached;
         usage.tokens_out += reply.tokens_out;
         if let Some(stop) = tick(usage) {
             return Err(stop);
@@ -727,6 +734,7 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
             usage.tokens_in += final_reply.tokens_in;
+            usage.cached += final_reply.cached;
             usage.tokens_out += final_reply.tokens_out;
             usage.estimated |= final_reply.estimated;
             history.push(final_reply.message);
