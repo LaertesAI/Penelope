@@ -201,7 +201,7 @@ penelope plugin status [--probe]
                               what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
-penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_get, memory_add, memory_status)
+penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_find, memory_get, memory_add, memory_conflicts, memory_status)
 penelope mcp serve vet [--scan-root DIR]     serve the skill and plugin scanner (vet_scan_path, vet_scan_text)
 penelope mcp add NAME COMMAND [ARGS...] [--allow]
                               register a standalone MCP server

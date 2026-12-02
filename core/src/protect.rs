@@ -32,6 +32,40 @@ fn fold(p: &Path, insensitive: bool) -> PathBuf {
 /// could reach an agent outside its team.
 const CONVERSATION_DIRS: [&str; 2] = ["teams", "agents"];
 
+/// The folders of a `.penelope` folder that hold text the model never saw: stored tool results (`attachments/`, which also
+/// keeps the text of handles with C < 2), the raw output of runs (`runs/`), the cache of web searches (`search/`) and the
+/// handle tables with the text of the handles with C >= 2 (`gates/handles/`).
+const STORE_DIRS: [&str; 4] = ["attachments", "runs", "search", "gates/handles"];
+
+/// True for a path inside `attachments/`, `runs/`, `search/` or `gates/handles/` of a `.penelope` folder, like `is_conversation_path`. A
+/// read of such a path puts text into the context that a handle kept out of it, so it counts as outside text.
+pub fn is_store_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = crate::files::real_target(p);
+    let own = crate::files::real_target(&ctx.root);
+    let home_penelope = crate::files::real_target(&crate::platform::penelope_home());
+    for base in [own, home_penelope] {
+        if STORE_DIRS.iter().any(|d| real.starts_with(base.join(d))) {
+            return true;
+        }
+    }
+    let parts: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    parts.windows(2).any(|w| w[0] == ".penelope" && STORE_DIRS.contains(&w[1].as_str()))
+        || parts.windows(3).any(|w| w[0] == ".penelope" && w[1] == "gates" && w[2] == "handles")
+}
+
+/// True when a command line or a pattern names a path of those folders: the folder of the state with a store folder
+/// below it, or `attachments/` alone (after a `cd`).
+pub fn names_store_path(ctx: &Ctx, text: &str) -> bool {
+    let flat = text.replace('\\', "/");
+    let mut roots: Vec<String> = vec![ctx.root.to_string_lossy().replace('\\', "/"), crate::files::real_target(&ctx.root).to_string_lossy().replace('\\', "/"),
+                                      ".penelope".to_string()];
+    if let Some(n) = ctx.root.file_name() {
+        roots.push(n.to_string_lossy().to_string());
+    }
+    roots.retain(|r| !r.is_empty());
+    flat.contains("attachments/") || flat.contains("gates/handles") || roots.iter().any(|r| STORE_DIRS.iter().any(|d| flat.contains(&format!("{}/{}", r.trim_end_matches('/'), d))))
+}
+
 /// True for a path inside the `teams/` or `agents/` folder of a `.penelope` folder: the one of this project, the one in
 /// the home folder, or any folder that is named `.penelope`.
 pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {
@@ -47,6 +81,47 @@ pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {
     parts.windows(2).any(|w| w[0] == ".penelope" && CONVERSATION_DIRS.contains(&w[1].as_str()))
 }
 
+/// True for a path inside `gates/handles/`, or that folder itself. The tables there hold the key of the tags, the sealed
+/// values in clear and the text of the handles with C >= 2: a model that wrote one could mint a handle with any label,
+/// and one that read one gets the secrets past their label. The path is resolved through every existing folder (symlinks,
+/// `..`, relative parts) and compared without case on the systems that ignore it.
+pub fn is_handle_table_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = fold(&crate::files::real_target(p), CASE_INSENSITIVE_FS);
+    let own = fold(&crate::files::real_target(&ctx.root), CASE_INSENSITIVE_FS);
+    if real.starts_with(own.join("gates").join("handles")) {
+        return true;
+    }
+    let parts: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.windows(3).any(|w| w[0] == ".penelope" && w[1] == "gates" && w[2] == "handles")
+}
+
+/// True for a folder that holds handle tables, by its last two parts. The walk of `find` and `grep` skips it.
+pub fn is_handle_dir(dir: &Path) -> bool {
+    let name = |p: Option<&Path>| p.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name(Some(dir)) == "handles" && name(dir.parent()) == "gates"
+}
+
+/// The refusal of a structured tool that names the handle tables: `read`, `outline`, `json_query`, `git_diff`, `tree`,
+/// `grep` (`dir`, `path`, `files`) and `find` (`dir`). One check on the resolved path for all of them. A search below a
+/// parent folder does not name the tables; the walk skips them (`is_handle_dir`).
+pub fn handle_tables_refusal(ctx: &Ctx, name: &str, args: &Value) -> Option<String> {
+    let keys: &[&str] = match name {
+        "read" | "outline" | "json_query" | "git_diff" => &["path"],
+        "grep" => &["dir", "path", "files"],
+        "find" | "tree" => &["dir"],
+        _ => return None,
+    };
+    let cwd = args["cwd"].as_str().map(str::to_string).filter(|c| !c.is_empty()).unwrap_or_else(crate::eval::task_cwd);
+    let hit = keys.iter().filter_map(|k| args[*k].as_str().map(|v| (*k, v))).filter(|(_, v)| !v.is_empty()).any(|(k, v)| {
+        if k == "files" {
+            let flat = v.replace('\\', "/").to_lowercase();
+            return flat.contains("gates/handles") || flat.contains("gates/*") || flat.contains("handles/");
+        }
+        is_handle_table_path(ctx, &crate::files::resolve(v, &cwd))
+    });
+    hit.then(|| format!("NOT {}. The path is in gates/handles of the state folder: the tables of the handles, with their key and the text that a handle kept out of the context. Pass the token to a tool that may take it, or use handle_show.", name))
+}
+
 /// True for a path in the state folder, the conversation folders, or one of the deciding files of a project. Both
 /// sides are resolved through every existing folder first, so `x/../state/...` and a symlink in the project give the
 /// same answer as the plain path.
@@ -57,7 +132,7 @@ pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
 fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     let real = fold(&crate::files::real_target(p), insensitive);
     let state = fold(&crate::files::real_target(&crate::autoroute::state_dir()), insensitive);
-    if real.starts_with(&state) || is_conversation_path(ctx, p) {
+    if real.starts_with(&state) || is_conversation_path(ctx, p) || is_handle_table_path(ctx, p) {
         return true;
     }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
@@ -94,7 +169,7 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
     let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
                                   ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json",
-                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault"].iter().map(|s| s.to_string()).collect();
+                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault", "gates/handles"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
     for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
@@ -109,10 +184,60 @@ pub fn command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
     if let Some(r) = self_call_refusal(command) {
         return Some(r);
     }
+    if let Some(r) = handle_command_refusal(ctx, command) {
+        return Some(r);
+    }
     let low = command.to_lowercase();
     let hit = protected_words(ctx).into_iter().find(|w| !w.is_empty() && low.contains(w.as_str()))?;
     Some(format!("NOT run. The command names {}, a place where Penelope keeps the decisions of the person. Change it in the app or with a penelope command; \
                   this check is best effort and does not replace the shell policy.", hit))
+}
+
+/// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
+/// spelling (`gates/./handles`, `gates//handles`, `gates\\handles`, a glob that matches `gates` or `handles`, a `cd` into
+/// `gates` followed by `handles/...`), or a command that names `.penelope` with `-exec`, `xargs` or a recursive copy,
+/// search or archive. Best effort: a shell can read anything the person can read, including the original `.env`; this
+/// closes the way past the label of a handle, not the shell.
+fn handle_command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
+    let mut flat = command.replace('\\', "/").to_lowercase();
+    while flat.contains("//") || flat.contains("/./") {
+        flat = flat.replace("//", "/").replace("/./", "/");
+    }
+    let refuse = |why: &str| Some(format!("NOT run. The command {} the handle tables in gates/handles of the state folder, which hold text that a handle kept out of the context. Use handle_show or pass the token to a tool; this check is best effort and does not replace the shell policy.", why));
+    if flat.contains("gates/handles") {
+        return refuse("names");
+    }
+    let glob_like = |seg: &str, target: &str| seg == target || (seg.contains(['*', '?', '[']) && crate::files::glob(seg, target));
+    let root = crate::files::real_target(&ctx.root).to_string_lossy().replace('\\', "/").to_lowercase();
+    let mut in_gates = false;
+    for token in flat.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`' | '=' | '>' | '<')).filter(|t| !t.is_empty()) {
+        let segs: Vec<&str> = token.split('/').filter(|s| !s.is_empty()).collect();
+        let anchor = segs.iter().position(|s| *s == ".penelope");
+        if let Some(a) = anchor {
+            if let Some(g) = segs.get(a + 1).filter(|g| glob_like(g, "gates")) {
+                match segs.get(a + 2) {
+                    Some(h) if glob_like(h, "handles") => return refuse("reaches"),
+                    Some(_) => {}
+                    None => in_gates = !g.is_empty(),
+                }
+            }
+        } else if token.starts_with(&root) && token[root.len()..].trim_start_matches('/') == "gates" {
+            in_gates = true;
+        } else if in_gates && segs.first().is_some_and(|h| glob_like(h, "handles")) {
+            return refuse("reaches");
+        }
+    }
+    if flat.contains(".penelope") {
+        let words: Vec<&str> = flat.split_whitespace().collect();
+        let recursive_copy = words.windows(2).any(|w| w[0] == "cp" && w[1].starts_with('-')
+                && (w[1] == "--recursive" || (!w[1].starts_with("--") && w[1].chars().any(|c| matches!(c, 'r' | 'R' | 'a')))))
+            || words.iter().any(|w| matches!(*w, "rsync" | "tar" | "zip" | "7z" | "rg" | "ag" | "scp"))
+            || words.windows(2).any(|w| matches!(w[0], "grep" | "egrep" | "fgrep") && w[1].starts_with('-') && !w[1].starts_with("--") && w[1].chars().any(|c| matches!(c, 'r' | 'R')));
+        if flat.contains("-exec") || words.contains(&"xargs") || recursive_copy {
+            return refuse("walks");
+        }
+    }
+    None
 }
 
 /// The `penelope` subcommands that only look: a model may run them in a shell.
