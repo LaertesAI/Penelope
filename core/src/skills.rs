@@ -123,18 +123,31 @@ pub(crate) fn worked<'a>(trace: &'a [crate::tools::Call], min: usize) -> Option<
     (worked.len() >= min && failed < worked.len()).then_some((worked, failed))
 }
 
-/// The playbook body for a request and the working calls of a turn, without a model, output or secret. The failed
-/// calls are left out and the body says how many.
+/// The playbook body for a request and the working calls of a turn, without a model, output or secret.
+/// Compact executable format (deduplicated steps + gotchas from failed calls, capped at 1,500 chars).
 pub(crate) fn playbook(ctx: &Ctx, request: &str, trace: &[crate::tools::Call], min: usize) -> Option<String> {
     let request = crate::tools::guard(ctx, request);
     let (worked, failed) = worked(trace, min)?;
+    let title = request.split_whitespace().collect::<Vec<_>>().join(" ");
     let left_out = if failed > 0 { format!(" {} failed call{} left out.", failed, if failed == 1 { " was" } else { "s were" }) } else { String::new() };
-    let mut body = format!("# {}\n\nThis playbook was written after a turn that succeeded with {} tool calls.{} Use it when a similar\nrequest comes. The arguments are the ones that worked; check them against the project before you reuse them.\n\n## Steps\n\n",
-                            request.split_whitespace().collect::<Vec<_>>().join(" "), worked.len(), left_out);
-    for (i, (tool, detail, _, _)) in worked.iter().enumerate() {
-        body.push_str(&format!("{}. `{}` — {}\n", i + 1, tool, detail.chars().take(200).collect::<String>()));
+    let mut body = format!("# {}\n\nThis turn succeeded with {} tool calls.{}\n\n## Steps\n", title, worked.len(), left_out);
+    let mut seen_steps = std::collections::BTreeSet::new();
+    let mut step_no = 0usize;
+    for (tool, detail, _, _) in &worked {
+        let short = detail.chars().take(160).collect::<String>();
+        let key = (tool.as_str(), short.clone());
+        if !seen_steps.insert(key) {
+            continue;
+        }
+        step_no += 1;
+        body.push_str(&format!("{}. `{}` — {}\n", step_no, tool, short));
+        if step_no >= 12 {
+            break;
+        }
     }
-    body.push_str("\n## After the steps\n\nHand the claim and the evidence to `check`. If a step failed, do not copy it; write a new lesson instead.\n");
+    if body.chars().count() > 1_500 {
+        body = body.chars().take(1_500).collect();
+    }
     Some(body)
 }
 

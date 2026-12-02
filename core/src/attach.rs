@@ -799,7 +799,7 @@ fn never(tool: &str) -> bool {
 /// rarely needs all of it; a report that the model must read whole (a cluster report, a scout answer) stays inline.
 fn local_tool(tool: &str) -> bool {
     matches!(tool, "run" | "run_detail" | "read" | "grep" | "find" | "tree" | "outline" | "git_diff" | "json_query" | "http_request"
-                   | "job_read" | "lsp")
+                   | "job_read" | "lsp" | "web_search" | "fetch" | "screen" | "memory_go" | "memory_find" | "board_read" | "skill")
 }
 
 fn over_threshold(ctx: &Ctx, text: &str) -> bool {

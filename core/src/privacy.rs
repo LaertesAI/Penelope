@@ -7,8 +7,14 @@
 const KEY_NAMES: &[&str] = &["password", "passwd", "passwort", "kennwort", "secret", "token", "apikey", "accesskey", "privatekey",
                              "secretkey", "authorization", "authtoken", "accesstoken", "apitoken", "refreshtoken", "bearertoken"];
 /// Prefix of a known key format and the shortest length that counts.
-const PREFIXES: &[(&str, usize)] = &[("sk-", 20), ("ghp_", 20), ("gho_", 20), ("ghs_", 20), ("github_pat_", 30), ("glpat-", 20), ("xoxb-", 20),
-                                     ("xoxp-", 20), ("hf_", 20), ("AIza", 30), ("AKIA", 20)];
+const PREFIXES: &[(&str, usize)] = &[
+    ("sk-", 20), ("rk_live_", 20), ("pk_live_", 20), ("whsec_", 20),
+    ("ghp_", 20), ("gho_", 20), ("ghs_", 20), ("ghu_", 20), ("ghr_", 20), ("github_pat_", 30),
+    ("glpat-", 20), ("xoxb-", 20), ("xoxp-", 20), ("xoxe-", 20), ("xoxa-", 20), ("xapp-", 20),
+    ("hf_", 20), ("AIza", 30), ("AKIA", 20), ("ASIA", 20),
+    ("npm_", 20), ("pypi-", 20), ("gsk_", 20), ("pplx-", 20), ("SG.", 30),
+    ("sq0csp-", 20), ("sq0atp-", 20), ("dp.st.", 20), ("dp.pt.", 20), ("dop_v1_", 30), ("sbp_", 20),
+];
 
 #[derive(PartialEq)]
 enum Wait {
@@ -75,11 +81,39 @@ fn known_key(word: &str) -> bool {
 }
 
 /// A URL is one word, and read whole its scheme is the key name (`https` before the first `:`), so `?api_key=...`
-/// and `?k=AKIA...` passed. Each path part and each query value is checked on its own.
+/// and `?k=AKIA...` passed. Also masks embedded `scheme://user:password@host` credentials (e.g. Postgres/Redis URIs).
 fn url_word(w: &str, hits: &mut usize) -> String {
     let (head, rest) = w.split_once('?').map(|(h, r)| (h, Some(r))).unwrap_or((w, None));
     let mut out = String::with_capacity(w.len());
-    for (i, part) in head.split('/').enumerate() {
+    // Mask embedded `scheme://user:password@host` before splitting path segments.
+    let head_cow: std::borrow::Cow<str> = if let Some(scheme_end) = head.find("://") {
+        let after = &head[scheme_end + 3..];
+        let auth_end = after.find('/').unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                let pass = &userinfo[colon + 1..];
+                if !pass.is_empty() {
+                    *hits += 1;
+                    let mut fixed = String::with_capacity(head.len() + 16);
+                    fixed.push_str(&head[..scheme_end + 3 + colon + 1]);
+                    fixed.push_str("[masked:secret]");
+                    fixed.push_str(&head[scheme_end + 3 + at..]);
+                    std::borrow::Cow::Owned(fixed)
+                } else {
+                    std::borrow::Cow::Borrowed(head)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(head)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(head)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(head)
+    };
+    for (i, part) in head_cow.split('/').enumerate() {
         if i > 0 {
             out.push('/');
         }
@@ -152,6 +186,10 @@ fn word(w: &str, wait: &mut Wait, hits: &mut usize) -> String {
                 return format!("{}{}[masked:secret]", key, &w[at..at + 1]);
             }
         }
+        return w.to_string();
+    }
+    if w == "Bearer" {
+        *wait = Wait::ProseValue;
         return w.to_string();
     }
     if is_prose_key(w) {
@@ -336,5 +374,33 @@ mod tests {
             let (t, n) = mask(plain);
             assert_eq!((n, t.as_str()), (0, plain));
         }
+    }
+
+    #[test]
+    fn masks_db_uri_credentials_provider_prefixes_and_standalone_bearer() {
+        let (t, n) = mask("DATABASE_URL=postgres://admin:SuperSecret99@db.internal:5432/app");
+        assert_eq!(n, 1, "{}", t);
+        assert!(t.contains("postgres://admin:[masked:secret]@db.internal:5432/app"), "{}", t);
+
+        let (t2, n2) = mask("redis://:myRedisPass42@127.0.0.1:6379/0");
+        assert_eq!(n2, 1, "{}", t2);
+        assert_eq!(t2, "redis://:[masked:secret]@127.0.0.1:6379/0");
+
+        for secret in [
+            "whsec_0123456789abcdefghijkl",
+            "gsk_0123456789abcdefghijklmnop",
+            "pplx-0123456789abcdefghijklmnop",
+            "npm_0123456789abcdefghijklmnop",
+            "sbp_0123456789abcdefghijklmnop",
+            "ASIAIOSFODNN7EXAMPLE",
+        ] {
+            let (out, hits) = mask(&format!("key {}", secret));
+            assert_eq!(hits, 1, "{} -> {}", secret, out);
+            assert_eq!(out, "key [masked:key]");
+        }
+
+        let (t3, n3) = mask("Use Bearer abc123def456ghi789 to call API");
+        assert_eq!(n3, 1, "{}", t3);
+        assert_eq!(t3, "Use Bearer [masked:secret] to call API");
     }
 }

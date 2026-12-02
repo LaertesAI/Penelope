@@ -124,13 +124,20 @@ pub fn kill_tree(pid: u64) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let mut sent = false;
-        for signal in ["-TERM", "-KILL"] {
-            let out = Command::new("kill").args([signal, "--", &format!("-{}", pid)]).output();
-            sent |= out.map(|o| o.status.success()).unwrap_or(false);
-            if signal == "-TERM" {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+        let out = Command::new("kill").args(["-TERM", "--", &format!("-{}", pid)]).output();
+        let mut sent = out.map(|o| o.status.success()).unwrap_or(false);
+        if sent {
+            // Poll up to 240ms so fast-exiting children don't stall for a full 250ms.
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let alive = Command::new("kill").args(["-0", "--", &format!("-{}", pid)]).output()
+                    .map(|o| o.status.success()).unwrap_or(false);
+                if !alive {
+                    return true;
+                }
             }
+            let out2 = Command::new("kill").args(["-KILL", "--", &format!("-{}", pid)]).output();
+            sent |= out2.map(|o| o.status.success()).unwrap_or(false);
         }
         sent
     }
