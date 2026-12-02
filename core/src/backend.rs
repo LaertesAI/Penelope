@@ -680,7 +680,9 @@ impl Chat {
         if let Some(id) = &self.session {
             crate::sessions::set_state(ctx, id, "running");
         }
+        let started = std::time::Instant::now();
         let out = self.turn_with_inner(ctx, user, memory, on);
+        crate::reports::slow_turn(started.elapsed().as_secs());
         if let Some(id) = &self.session {
             let state = match &out {
                 Ok(_) => "done",

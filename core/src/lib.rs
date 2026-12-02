@@ -56,6 +56,7 @@ pub mod eval;
 pub mod factories;
 pub mod factory_templates;
 pub mod recorder;
+pub mod reports;
 pub mod refine;
 pub mod repeats;
 pub mod skillcare;

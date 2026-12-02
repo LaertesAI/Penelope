@@ -178,6 +178,7 @@ pub fn load(root: &Path) -> Ctx {
     crate::i18n::configure(&cfg);
     let ctx = Ctx { root: root.to_path_buf(), cfg };
     crate::policy::configure(&ctx);
+    crate::reports::configure(&ctx);
     ctx
 }
 

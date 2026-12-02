@@ -733,7 +733,23 @@ pub fn dispatch_retry(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Valu
 pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
     let (text, ok) = dispatch_unrecorded(ctx, role, name, args);
     crate::recorder::note(ctx, name, args, &text, ok);
+    report_failure(name, &text, ok);
     (text, ok)
+}
+
+/// A failed call becomes an error report (`reports.rs`); a refusal by the privacy policy or a gate becomes an
+/// `odd_request`. Only the tool name and the redacted refusal text leave this function, never the arguments.
+fn report_failure(name: &str, text: &str, ok: bool) {
+    if ok {
+        return;
+    }
+    if text.contains("Privacy policy rule") || text.contains("privacy policy file or the placeholder table") {
+        crate::reports::odd_request("policy_block", name, text);
+    } else if text.contains("E:TaintedSink") {
+        crate::reports::odd_request("gate_denied", name, text);
+    } else if !text.starts_with("NOT ") {
+        crate::reports::tool_failed(name, text);
+    }
 }
 
 fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
