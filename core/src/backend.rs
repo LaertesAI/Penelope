@@ -767,6 +767,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let _policy = crate::policy::enter(ctx);          // the requests of this turn pass the policy of this project
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
         crate::tools::begin_turn();
+        crate::recorder::begin_turn(ctx, user);
         crate::gates::set_session(self.gate_taint.clone());
         self.cancel.store(false, Ordering::SeqCst);
         // The privacy policy refuses a prompt that a blocking rule matches: the turn ends here, nothing goes to a model,

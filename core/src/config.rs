@@ -22,6 +22,7 @@ pub fn default_config() -> Value {
         "test_command": "",
         "test_attempts": 3,
         "eurykleia": "on",
+        "recorder": "off",
         "check": {"mode": "gate", "module_tests": "", "run": "", "candidates": 3, "models": ["weak"], "timeout": 300, "budget": 1200, "nudges": 1},
         "delegate": "auto",
         "tasks": {"max_in_progress": 1, "retries": 2, "stale_secs": 120, "heartbeat_secs": 10, "timeout_secs": 3600, "cluster_stale_secs": 900},

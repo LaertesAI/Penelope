@@ -957,6 +957,18 @@ fn remember(value: &str) -> String {
     ph
 }
 
+/// The original values the table of this process holds, in the order they were stored. The handle table seals them: the
+/// model saw only the placeholder, so the value must not leave through a network sink either.
+pub fn vault_values() -> Vec<String> {
+    VAULT.lock().map(|v| v.iter().map(|(_, value)| value.clone()).collect()).unwrap_or_default()
+}
+
+/// A value in the table of this process, as a test of the handle table needs it.
+#[cfg(test)]
+pub fn vault_put_for_test(value: &str) {
+    remember(value);
+}
+
 /// Puts the original values back. Only for what the person reads: never for a request to a model.
 pub fn restore(text: &str) -> String {
     if !text.contains(PREFIX) {
