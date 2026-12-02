@@ -713,6 +713,76 @@ fn after_edit(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value, text:
     (out, ok)
 }
 
+/// The state of one turn on a tool list with index entries (`index`, `hybrid`, `index-lazy`, see `calibrate`).
+///
+/// - `tool_describe` returns the full specs of the named tools and marks them as known for the turn.
+/// - A call to an indexed tool that the model has not described is checked against the full schema first. A call that
+///   fits runs at once, with no `tool_describe` round. A call that does not fit returns the error and the full
+///   schema in the same result, so the model repairs it in its next call. This check does not count as a strike of
+///   the watcher (`eurykleia`), because the model had no schema to follow.
+/// - On the list `index` (the first measurement) the repair is off and a wrong call ends in the watcher's plain refusal.
+pub struct Lazy {
+    full: Vec<serde_json::Value>,
+    indexed: std::collections::HashSet<String>,
+    known: std::collections::HashSet<String>,
+    repair: bool,
+}
+
+impl Lazy {
+    /// `None` when the model's tool list sends full schemas.
+    pub fn new(model: &serde_json::Value, full: &[serde_json::Value]) -> Option<Lazy> {
+        let list = model["tool_list"].as_str().unwrap_or("full");
+        if !crate::calibrate::indexed_list(list) {
+            return None;
+        }
+        let core = crate::calibrate::core_names(model);
+        let hybrid = matches!(list, "hybrid" | "index-hybrid");
+        let indexed = full.iter().filter_map(|t| t["name"].as_str())
+            .filter(|n| !hybrid || !core.iter().any(|c| c == n)).map(String::from).collect();
+        Some(Lazy { full: full.to_vec(), indexed, known: Default::default(), repair: crate::calibrate::lazy_repair(list) })
+    }
+
+    /// The answer to one call. `run` makes the real call when nothing here answers it.
+    pub fn call(&mut self, ctx: &Ctx, name: &str, args: &serde_json::Value, run: impl FnOnce() -> (String, bool)) -> (String, bool) {
+        if name == crate::calibrate::DESCRIBE {
+            let names: Vec<String> = args["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            self.known.extend(names);
+            lazy_count(ctx, "describe");
+            return crate::calibrate::describe(&self.full, args);
+        }
+        if !self.repair || !self.indexed.contains(name) || self.known.contains(name) {
+            return run();
+        }
+        let Some(spec) = self.full.iter().find(|t| t["name"].as_str() == Some(name)) else { return run() };
+        match crate::eurykleia::check_schema(name, &spec["inputSchema"], args) {
+            Ok(()) => {
+                lazy_count(ctx, "ran_without_describe");
+                run()
+            }
+            Err(fail) => {
+                self.known.insert(name.to_string());
+                lazy_count(ctx, "schema_returned");
+                (format!("{}\nThe full spec of {} follows; call it again with these arguments.\n{}", fail.text, name,
+                         serde_json::to_string(spec).unwrap_or_default()), false)
+            }
+        }
+    }
+}
+
+/// Adds one to a counter under `lazy` in `stats.json`.
+fn lazy_count(ctx: &Ctx, key: &str) {
+    if !ctx.root.is_dir() {
+        return;
+    }
+    let path = ctx.root.join("stats.json");
+    let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
+    let n = v["lazy"][key].as_u64().unwrap_or(0);
+    v["lazy"][key] = serde_json::json!(n + 1);
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = fs::write(path, text);
+    }
+}
+
 /// Runs one tool call under a role and repeats it up to two times while the error looks transient and the tool has no
 /// second effect. This is the function every model loop uses. A successful `write` or `edit` is followed by the test
 /// command of this project.
@@ -1592,6 +1662,45 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hybrid_list_returns_the_schema_with_the_error_and_runs_a_valid_call_at_once() {
+        let dir = std::env::temp_dir().join(format!("penelope-lazy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let full = crate::spec::list();
+        let model = serde_json::json!({"tool_list": "hybrid"});
+        let mut lazy = Lazy::new(&model, &full).expect("hybrid is an indexed list");
+        let ran = std::cell::Cell::new(0);
+        let run = || { ran.set(ran.get() + 1); ("ran".to_string(), true) };
+        // A core tool keeps its schema: no check here, the call goes to the watcher as before.
+        assert_eq!(lazy.call(&ctx, "read", &serde_json::json!({}), run), ("ran".to_string(), true));
+        // An indexed tool with a missing argument: the result holds the error and the full spec, and nothing ran.
+        let (text, ok) = lazy.call(&ctx, "fetch", &serde_json::json!({}), run);
+        assert!(!ok && text.starts_with("NOT run. E_REQ url") && text.contains("\"inputSchema\"") && text.contains("\"required\""), "{}", text);
+        assert_eq!(ran.get(), 1);
+        // The watcher did not count the repair as a strike: the same tool is open for the full number of calls.
+        let g = crate::eurykleia::guard(&ctx, "fetch", &serde_json::json!({"url": "https://example.org", "question": "what"}));
+        assert!(g.is_none(), "{:?}", g);
+        // An indexed tool with fitting arguments runs without tool_describe.
+        let mut lazy = Lazy::new(&model, &full).unwrap();
+        assert_eq!(lazy.call(&ctx, "fetch", &serde_json::json!({"url": "https://example.org", "question": "what"}), run), ("ran".to_string(), true));
+        assert_eq!(ran.get(), 2);
+        // tool_describe returns the spec and ends the check for that tool.
+        let (text, ok) = lazy.call(&ctx, crate::calibrate::DESCRIBE, &serde_json::json!({"names": ["fetch"]}), run);
+        assert!(ok && text.contains("\"fetch\""));
+        let (_, ok) = lazy.call(&ctx, "fetch", &serde_json::json!({}), run);
+        assert!(ok, "after describe the call goes to the watcher");
+        // The first index list keeps the plain refusal, and the full list has no Lazy at all.
+        let mut plain = Lazy::new(&serde_json::json!({"tool_list": "index"}), &full).unwrap();
+        assert!(plain.call(&ctx, "fetch", &serde_json::json!({}), run).1, "index does not repair");
+        assert!(Lazy::new(&serde_json::json!({"tool_list": "full"}), &full).is_none());
+        // The counters land in stats.json.
+        let stats: serde_json::Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("stats.json")).unwrap()).unwrap();
+        assert_eq!((stats["lazy"]["schema_returned"].as_u64(), stats["lazy"]["describe"].as_u64()), (Some(1), Some(1)));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_short_request_or_a_question_is_not_sent_to_the_weaker_model_for_learning() {

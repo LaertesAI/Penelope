@@ -41,8 +41,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The tool that returns full schemas in the `index` variant.
 pub const DESCRIBE: &str = "tool_describe";
-/// Tools used in at least 5 % of the 190 measured runs. The hybrid index keeps their full schemas.
-pub const CORE_TOOLS: &[&str] = &["run", "run_detail", "job_start", "read", "write", "edit", "undo", "tree", "memory_go", "check", "http_request", "verify_fix"];
+/// Tools used in at least 4 % of the 312 local agent runs (2026-12-02, `usage_logs.py`: run 99 %, read 84 %, write 67 %,
+/// edit 61 %, verify_fix 35 %, check 25 %, grep 20 %, tree 16 %, find 10 %, memory_go 9 %, job_start 8 %, undo 4.5 %,
+/// run_detail 4.5 %, http_request 4.2 %). The hybrid list keeps their full schemas; the config `main.core_tools` (a list
+/// of names) adds more.
+pub const CORE_TOOLS: &[&str] = &["run", "run_detail", "job_start", "read", "grep", "find", "write", "edit", "undo", "tree", "memory_go", "check", "http_request", "verify_fix"];
+
+/// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools.
+pub fn indexed_list(list: &str) -> bool {
+    matches!(list, "index" | "index-hybrid" | "hybrid" | "index-lazy")
+}
+
+/// True for a tool list where a call to an indexed tool without `tool_describe` is checked against the full schema,
+/// so a wrong call returns the schema in the same round. `index` keeps the plain behaviour of the first measurement.
+pub fn lazy_repair(list: &str) -> bool {
+    matches!(list, "index-hybrid" | "hybrid" | "index-lazy")
+}
+
+/// The tool names that keep a full schema in the list `hybrid`.
+pub fn core_names(model: &Value) -> Vec<String> {
+    let mut out: Vec<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
+    if let Some(extra) = model["core_tools"].as_array() {
+        out.extend(extra.iter().filter_map(|v| v.as_str().map(String::from)));
+    }
+    out
+}
+
+/// The line of the system prompt that tells the model how an index entry works. Only the lists with repair carry it.
+pub const INDEX_HINT: &str = "\nSome tools in the list show no arguments. Call tool_describe with their names before the first use. A call that misses an argument returns the full schema of the tool.";
 /// The most task runs at once.
 pub const MAX_JOBS: usize = 3;
 /// The time one turn may take before its process group is killed.
@@ -113,14 +139,17 @@ pub fn variants(provider: &str, model: &str) -> Vec<Variant> {
 /// Variants that run only when `--variants` names them. They need the task's check or change what a run measures, so
 /// no profile stores them and a calibration over the default set leaves them out.
 pub fn extra_variants(provider: &str, model: &str) -> Vec<Variant> {
-    if provider == "claude-cli" {
-        return Vec::new();
-    }
     let effort = crate::providers::default_effort(provider, model);
     let base = Variant::default_for(effort);
+    if provider == "claude-cli" {
+        // The claude command owns its tool loop, but the tool list comes from this process's MCP server.
+        return ["index", "hybrid", "index-lazy"].iter().map(|n| Variant { name: n.to_string(), tool_list: n.to_string(), ..base.clone() }).collect();
+    }
     let mut out = vec![Variant { name: "stop-green".into(), stop: "green".into(), ..base.clone() }];
-    // Fabrik-H9: 12 core tools keep full schemas, the other 48 get an index. Named explicitly via --variants.
-    out.push(Variant { name: "index-hybrid".into(), tool_list: "index-hybrid".into(), ..base.clone() });
+    // `hybrid`: the core tools keep full schemas, the rest gets an index, and a wrong call to an indexed tool returns its
+    // schema. `index-lazy`: the same repair with an index for every tool. Named explicitly via --variants.
+    out.push(Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..base.clone() });
+    out.push(Variant { name: "index-lazy".into(), tool_list: "index-lazy".into(), ..base.clone() });
     // Two deliberate two-factor combinations (research loop 3, H6 and H7): the tool index or the text format with low effort.
     if effort == "high" && crate::providers::efforts(provider, model).contains(&"low") {
         out.push(Variant { name: "index-effort-low".into(), tool_list: "index".into(), effort: "low".into(), ..base.clone() });
@@ -246,15 +275,17 @@ pub fn typed_call(full: &[Value], call: &crate::llm::ToolCall) -> crate::llm::To
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
     let list = model["tool_list"].as_str().unwrap_or("full");
+    let system = if lazy_repair(list) { format!("{}{}", system, INDEX_HINT) } else { system };
     let tools = match list {
-        "index-hybrid" => {
+        "index-hybrid" | "hybrid" => {
+            let core = core_names(model);
             let mut shaped: Vec<Value> = tools.iter().map(|t| {
-                if CORE_TOOLS.contains(&t["name"].as_str().unwrap_or("")) { t.clone() } else { crate::mitos::index_entry(t) }
+                if core.iter().any(|c| Some(c.as_str()) == t["name"].as_str()) { t.clone() } else { crate::mitos::index_entry(t) }
             }).collect();
             shaped.push(describe_spec());
             shaped
         }
-        "index" => {
+        "index" | "index-lazy" => {
             let mut index: Vec<Value> = tools.iter().map(crate::mitos::index_entry).collect();
             index.push(describe_spec());
             index
@@ -1196,7 +1227,15 @@ mod tests {
         let (tools, _) = shape_tools(&json!({"tool_list": "index"}), specs.clone(), "rules".into());
         assert_eq!(tools.len(), n + 1);
         assert!(tools.iter().filter(|t| t["name"] != DESCRIBE).all(|t| t["inputSchema"] == json!({"type": "object"})));
-        let (hybrid, _) = shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), "rules".into());
+        let (hybrid, system) = shape_tools(&json!({"tool_list": "hybrid"}), specs.clone(), "rules".into());
+        assert!(system.starts_with("rules") && system.contains("tool_describe"), "the hybrid list tells the model how an entry works");
+        let (_, plain) = shape_tools(&json!({"tool_list": "index"}), specs.clone(), "rules".into());
+        assert_eq!(plain, "rules", "the first index list keeps its prompt");
+        for core in CORE_TOOLS {
+            assert!(hybrid.iter().find(|t| t["name"] == *core).unwrap()["inputSchema"]["properties"].is_object(), "{} keeps its schema", core);
+        }
+        let (extra_core, _) = shape_tools(&json!({"tool_list": "hybrid", "core_tools": ["fetch"]}), specs.clone(), "rules".into());
+        assert!(extra_core.iter().find(|t| t["name"] == "fetch").unwrap()["inputSchema"]["properties"].is_object());
         assert_eq!(hybrid.len(), n + 1);
         let read = hybrid.iter().find(|t| t["name"] == "read").unwrap();
         assert!(read["inputSchema"]["properties"].is_object(), "core tools keep full schemas");
@@ -1390,6 +1429,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hybrid_profile_keeps_core_schemas_and_returns_the_schema_with_the_error_in_the_same_round() {
+        let call = |id: &str, name: &str, args: Value| json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        // Round 1: an indexed tool with no arguments. Round 2: the same tool with the arguments from the returned schema.
+        let (address, seen) = crate::llm::fake::serve(vec![(200, call("c1", "fetch", json!({}))), (200, call("c2", "fetch", json!({"url": "http://127.0.0.1:9/", "question": "x"}))), reply("done")]);
+        let hybrid = Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..Variant::default_for("") };
+        let (ctx, dir) = endpoint("hybrid", &address, &hybrid);
+        assert_eq!(crate::backend::Chat::new().turn_with(&ctx, "Read a page.", "", &mut |_| {}).unwrap(), "done");
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        let schema = |name: &str| tools.iter().find(|t| t["function"]["name"] == name).unwrap()["function"]["parameters"].clone();
+        assert!(schema("read")["properties"].is_object(), "a core tool keeps its schema");
+        assert_eq!(schema("fetch"), json!({"type": "object"}), "an indexed tool has none");
+        assert!(tools.iter().any(|t| t["function"]["name"] == DESCRIBE));
+        let first = seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(first.starts_with("NOT run. E_REQ") && first.contains("\"required\""), "the error carries the schema: {}", first);
+        // The second call did not end in a strike or an unknown-tool refusal.
+        let second = seen[2].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(!second.contains("E_STRIKES") && !second.contains("unknown tool"), "{}", second);
+        let system = seen[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("tool_describe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn options_parse() {
         let a: Vec<String> = ["glm-5.3", "--provider", "opencode", "--n", "10", "--variants", "default,text"].iter().map(|s| s.to_string()).collect();
         let o = parse_args(&a).unwrap();
@@ -1555,12 +1620,13 @@ mod tests {
         let base = variants("opencode", "deepseek-v4.1-flash");
         assert!(!base.iter().any(|v| v.name == "stop-green"), "a plain calibration leaves it out");
         let extra = extra_variants("opencode", "deepseek-v4.1-flash");
-        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-hybrid", "index-effort-low", "text-effort-low"]);
+        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "hybrid", "index-lazy", "index-effort-low", "text-effort-low"]);
         let hybrid = &extra[1];
-        assert_eq!((hybrid.tool_list.as_str(), hybrid.stop.as_str()), ("index-hybrid", ""));
-        let combo = &extra[2];
-        assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
+        assert_eq!((hybrid.tool_list.as_str(), hybrid.stop.as_str()), ("hybrid", ""));
+        assert_eq!(extra[2].tool_list, "index-lazy");
         let combo = &extra[3];
+        assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
+        let combo = &extra[4];
         assert_eq!((combo.tool_format.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("text", "low", ""));
         let x = &extra[0];
         assert_eq!(x.name, "stop-green");
@@ -1568,7 +1634,8 @@ mod tests {
         assert_eq!((&x.tool_format, &x.tool_list, &x.effort, &x.prompt, x.rounds), (&d.tool_format, &d.tool_list, &d.effort, &d.prompt, d.rounds));
         assert_eq!(x.stop, "green");
         assert!(!same_setting(x, d, &d.effort), "a validation of stop-green against the default is no A/A");
-        assert!(extra_variants("claude-cli", "haiku").is_empty(), "the claude command owns its tool loop");
+        assert_eq!(extra_variants("claude-cli", "haiku").iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["index", "hybrid", "index-lazy"],
+                   "the claude command owns its tool loop; only the list from the MCP server changes");
         assert_eq!(Variant::from_json(&x.to_json()), *x, "the profile file keeps the stop rule");
     }
 

@@ -384,6 +384,10 @@ pub fn serve(ctx: &Ctx) {
     let mut mitos = false;
     // True after the client announced version 1 with the `attachments` feature; then a long result is a resource_link.
     let mut attach = false;
+    // A tool list with index entries for a client that does not speak Mitos (the claude command): `PENELOPE_TOOL_LIST`
+    // names it, `PENELOPE_CORE_TOOLS` adds tools with a full schema.
+    let list_model = lazy_model();
+    let mut lazy: Option<crate::tools::Lazy> = None;
     let mut input = stdin.lock();
     let mut raw: Vec<u8> = Vec::new();
     loop {
@@ -422,7 +426,11 @@ pub fn serve(ctx: &Ctx) {
             "ping" => json!({}),
             "tools/list" => {
                 let specs = tool_specs_for(ctx, &crate::route::current_role());
-                crate::mitos::tools_list(specs.as_array().map(Vec::as_slice).unwrap_or(&[]), mitos)
+                let specs = specs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                match &list_model {
+                    Some(m) if !mitos => json!({"tools": crate::calibrate::shape_tools(m, specs.to_vec(), String::new()).0}),
+                    _ => crate::mitos::tools_list(specs, mitos),
+                }
             }
             "mitos/describe" => {
                 let specs = tool_specs_for(ctx, &crate::route::current_role());
@@ -444,7 +452,16 @@ pub fn serve(ctx: &Ctx) {
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {
                     Some(refusal) => (refusal, false),
-                    None => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
+                    None => match &list_model {
+                        Some(m) if !mitos => {
+                            let l = lazy.get_or_insert_with(|| {
+                                let specs = tool_specs_for(ctx, &role);
+                                crate::tools::Lazy::new(m, specs.as_array().map(Vec::as_slice).unwrap_or(&[])).expect("an indexed list")
+                            });
+                            l.call(ctx, name, args, || crate::tools::dispatch_retry_plain(ctx, &role, name, args))
+                        }
+                        _ => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
+                    },
                 };
                 let level = crate::attach::result_level(ctx, name, args);
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
@@ -458,6 +475,13 @@ pub fn serve(ctx: &Ctx) {
         let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
         let _ = out.flush();
     }
+}
+
+/// The model setting of an MCP process that serves index entries, from the environment; None for the full list.
+fn lazy_model() -> Option<Value> {
+    let list = std::env::var("PENELOPE_TOOL_LIST").ok().filter(|l| crate::calibrate::indexed_list(l))?;
+    let core: Vec<String> = std::env::var("PENELOPE_CORE_TOOLS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+    Some(json!({"tool_list": list, "core_tools": core}))
 }
 
 #[cfg(test)]
