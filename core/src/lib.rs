@@ -24,6 +24,8 @@ pub mod attach;
 pub mod audit;
 pub mod auth;
 pub mod autoroute;
+pub mod gate;
+pub mod condense;
 pub mod backend;
 pub mod board;
 pub mod brain;

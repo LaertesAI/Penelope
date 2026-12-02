@@ -23,7 +23,11 @@ pub fn ask_count(model: &Value, system: &str, user: &str) -> Result<(String, u64
 
 fn ask_claude_cli(model: &Value, system: &str, user: &str) -> Result<String, String> {
     let mut cmd = crate::claudecli::print_command(&Value::Null);
-    cmd.args(["-p", system, "--model", model["model"].as_str().unwrap_or("haiku"), "--output-format", "text", "--tools", "",
+    // The system text goes in as the system prompt, not as the first user words: the default prompt of the claude command
+    // talks about tools and MCP servers, and a model that has none of them then reports Penelope's tools as
+    // disconnected. The notice tells it that this call has no tools and needs none.
+    let system = format!("{}\n\nThis call has no tools and no MCP servers, and none are needed. Answer from the text you are given. Do not report on tools or connections.", system);
+    cmd.args(["-p", "--system-prompt", &system, "--model", model["model"].as_str().unwrap_or("haiku"), "--output-format", "text", "--tools", "",
               "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
