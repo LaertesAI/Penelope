@@ -31,6 +31,10 @@ const SHOW_MAX: usize = 64 * 1024;
 /// The most confidential label `handle_show` still puts into the context.
 const SHOW_MAX_C: u8 = 2;
 const MAX_MATCHES: usize = 200;
+/// The most text with C >= 2 that one session keeps in memory. Over this a new handle is refused.
+const MEM_MAX: usize = 64 * 1024 * 1024;
+/// The most atoms one handle adds from its content.
+const ATOMS_PER_HANDLE: usize = 400;
 
 /// Tools that accept `"as": "handle"`.
 const DATA_TOOLS: &[&str] = &["fetch", "read", "grep", "web_search", "research", "run", "http_request", "mcp_call", "json_query", "git_diff", "outline"];
@@ -103,6 +107,14 @@ pub struct HandleTable {
     next: u32,
     handles: HashMap<String, Handle>,
     atoms: Vec<Atom>,
+    /// The text of the handles with C >= 2, by handle id. It lives here and nowhere else: a secret or a sensitive text
+    /// never reaches the disk, so no `read`, `grep` or `cat` can fetch it past the label.
+    contents: HashMap<String, String>,
+    mem: usize,
+    /// The config values (`sealed`) went into the atoms.
+    config_sealed: bool,
+    /// How many entries of the policy vault went into the atoms.
+    vault_seen: usize,
 }
 
 /// Why a token did not resolve.
@@ -124,7 +136,7 @@ impl HandleTable {
                 crate::brief::sha256(format!("{}|{}|{:p}|{}", nanos, std::process::id(), &local, session).as_bytes())
             }
         };
-        HandleTable { session: session.to_string(), secret, next: 0, handles: HashMap::new(), atoms: Vec::new() }
+        HandleTable { session: session.to_string(), secret, next: 0, handles: HashMap::new(), atoms: Vec::new(), contents: HashMap::new(), mem: 0, config_sealed: false, vault_seen: 0 }
     }
 
     fn mac(&self, id: &str, sha: &str, i: u8, c: u8) -> [u8; 32] {
@@ -158,11 +170,21 @@ impl HandleTable {
     }
 
     fn add_atom(&mut self, value: &str, handle: &str, c: u8) {
+        self.add_atom_as(value, handle, c, false);
+    }
+
+    /// `scanned` is a value found in a text by a secret pattern or a `KEY=VALUE` line. Of its words only the ones that
+    /// look generated (six characters and a digit) count: `db.internal.example` in a connection string is no secret.
+    fn add_atom_as(&mut self, value: &str, handle: &str, c: u8, scanned: bool) {
         let value = value.trim();
         if c < 2 || value.is_empty() || value.len() > ATOM_MAX || self.atoms.iter().any(|a| a.value == value) {
             return;
         }
-        self.atoms.push(Atom { value: value.to_string(), words: words(value), handle: handle.to_string(), c });
+        let mut w = words(value);
+        if scanned {
+            w.retain(|x| x.chars().count() >= 6 && x.chars().any(|c| c.is_ascii_digit()));
+        }
+        self.atoms.push(Atom { value: value.to_string(), words: w, handle: handle.to_string(), c });
     }
 }
 
@@ -192,11 +214,13 @@ pub fn forget(session: &str) {
     registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&key_of(session));
 }
 
-/// The id of the session of this call: `_session` of the settings copy, else the one the live turn file names, else
-/// `PENELOPE_SESSION`. Empty when none is known.
+/// The id of the session of this call: `_session` of the settings copy, else the one the live turn file names, else the
+/// ACP session of the thread, else `PENELOPE_SESSION`. Empty when none is known.
 pub fn session_id(ctx: &Ctx) -> String {
     ctx.cfg["_session"].as_str().map(str::to_string).filter(|s| !s.is_empty())
         .or_else(|| Some(crate::gates::live_session()).filter(|s| !s.is_empty()))
+        // An ACP session runs its turn on a thread that `ask::with_session` names, and its ctx carries no `_session`.
+        .or_else(|| Some(crate::ask::current_session()).filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_default()
 }
@@ -245,6 +269,11 @@ fn unknown_refusal(tool: &str, arg: &str, what: &str) -> String {
     format!("NOT run. E:HandleUnknown {} {}: {} is no handle of this session. Use the token a tool gave you, with its tag.", tool, arg, what)
 }
 
+/// True when the session holds a handle with this number.
+fn exists(session: &str, num: u32) -> bool {
+    existing(session).is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&format!("$h{}", num)))
+}
+
 /// Looks one token up in the table of the session.
 fn lookup(session: &str, f: &Found) -> Result<Handle, ()> {
     let shared = existing(session).ok_or(())?;
@@ -253,6 +282,11 @@ fn lookup(session: &str, f: &Found) -> Result<Handle, ()> {
 }
 
 fn read_text(ctx: &Ctx, h: &Handle) -> Result<String, String> {
+    if h.confidentiality >= 2 {
+        let shared = existing(&session_id(ctx));
+        let held = shared.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contents.get(&h.id).cloned());
+        return held.ok_or_else(|| format!("E:HandleGone {}: its content is not in memory any more. Run the tool again.", h.id));
+    }
     match crate::attach::read(ctx, &h.sha256) {
         Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         None => Err(format!("E:HandleGone {}: its content left the attachment store. Run the tool again.", h.id)),
@@ -297,17 +331,26 @@ pub fn secret_path(path: &str) -> bool {
     SECRET_EXT.contains(&name.rsplit_once('.').map(|(_, e)| e).unwrap_or(""))
 }
 
-/// C of a result: 3 for a secret file or a text with a secret pattern, else 1. Web text, search results and other MCP
-/// servers are 1, so are project files.
-fn confidentiality_of(name: &str, args: &Value, text: &str) -> u8 {
+/// The label C of a result and whether the call named a secret file. 3 for a secret file (`.env`, keys, credential
+/// files: by `path`, `dir`, `files`, `command` or the text looked for) or for a text with a secret pattern, whatever
+/// tool made it, else 1. A web page, an API answer or an MCP result holds a key as often as a file does.
+fn classify(name: &str, args: &Value, text: &str) -> (u8, bool) {
     let local = matches!(name, "read" | "grep" | "run" | "json_query" | "git_diff" | "outline");
-    if !local {
-        return 1;
-    }
-    let named = ["path", "command", "pattern", "text"].iter().filter_map(|k| args[*k].as_str())
-        .any(|v| v.split_whitespace().any(secret_path) || secret_path(v));
+    let named = local && ["path", "command", "pattern", "text", "dir", "files"].iter().filter_map(|k| args[*k].as_str())
+        .any(|v| v.split_whitespace().any(secret_path) || secret_path(v) || secret_path(&format!("{}/x", v.trim_end_matches('/'))));
     let head: String = text.chars().take(200_000).collect();
-    if named || crate::gates::holds_secret(&head) { 3 } else { 1 }
+    if named { (3, true) } else if crate::gates::holds_secret(&head) { (3, false) } else { (1, false) }
+}
+
+/// How a handle's content becomes sealed atoms.
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    /// Only the whole text counts (a projection: its source already sealed the parts).
+    No,
+    /// The values the secret patterns find.
+    Patterns,
+    /// A secret file: every `KEY=VALUE` value and every token-like line.
+    SecretFile,
 }
 
 fn clean(text: &str, n: usize) -> String {
@@ -333,22 +376,99 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// Stores a text, registers a handle with its label and returns the token and the line for the model.
-fn make(ctx: &Ctx, tool: &str, label: &str, i: u8, c: u8, text: &str) -> Result<(Handle, String), String> {
-    let att = crate::attach::store_text(ctx, tool, i, text).map_err(|e| format!("E:HandleStore {}. The result was not kept and not shown.", e))?;
+/// Registers a handle for a text and returns it with the line for the model. A text with C >= 2 stays in memory (at most
+/// 64 MB per session); a lower one goes to the attachment store under the name `handle-<tool>`, which `attachment_read`
+/// and `mitos/fetch` refuse. The line of a handle with C = 3 names no size and no hash: both would answer a guess.
+fn make(ctx: &Ctx, tool: &str, label: &str, i: u8, c: u8, text: &str, scan: Scan) -> Result<(Handle, String), String> {
     let shared = table(&session_id(ctx));
+    let sha = if c >= 2 {
+        let t = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if t.mem + text.len() > MEM_MAX {
+            return Err(format!("E:HandleMemory. This session holds {} MB of sensitive handle text; the limit is {} MB. The result was not kept and not shown.", t.mem / (1 << 20), MEM_MAX / (1 << 20)));
+        }
+        crate::brief::sha256_hex(text.as_bytes())
+    } else {
+        crate::attach::store_text(ctx, &format!("handle-{}", tool), i, text).map_err(|e| format!("E:HandleStore {}. The result was not kept and not shown.", e))?.sha256
+    };
     let mut t = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let h = t.issue(&att.sha256, i, c, label, text.len());
+    let h = t.issue(&sha, i, c, label, text.len());
     if c >= 2 {
-        t.add_atom(text, &h.id, c);
+        t.contents.insert(h.id.clone(), text.to_string());
+        t.mem += text.len();
+        // A text that was scanned adds its secret values, not its whole body: a `.env` file with `PORT=8080` would seal "port".
+        if scan == Scan::No {
+            t.add_atom(text, &h.id, c);
+        }
+        if c >= 3 && scan != Scan::No {
+            for v in secret_atoms(text, scan == Scan::SecretFile) {
+                t.add_atom_as(&v, &h.id, c, true);
+            }
+        }
     }
-    let line = format!("{} = {} ({} bytes, I={} C={}, sha256 {})", t.token(&h), label, thousands(text.len()), h.integrity, h.confidentiality, &h.sha256[..8]);
+    let line = if h.confidentiality >= 3 {
+        format!("{} = {} (I={} C={})", t.token(&h), label, h.integrity, h.confidentiality)
+    } else {
+        format!("{} = {} ({} bytes, I={} C={}, sha256 {})", t.token(&h), label, thousands(text.len()), h.integrity, h.confidentiality, &h.sha256[..8])
+    };
     Ok((h, line))
+}
+
+fn kv_regex() -> &'static regex::Regex {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r#"^(?:export\s+)?"?[A-Za-z_][\w.\-]*"?\s*[=:]\s*(.+)$"#).unwrap())
+}
+
+/// Plain words that a config file holds and that are no secret.
+const PLAIN_VALUES: &[&str] = &["true", "false", "null", "none", "localhost", "production", "development", "staging", "debug", "utf-8", "utf8"];
+
+/// The values of a text that must not leave: for a secret file every `KEY=VALUE` value and every line that is one long
+/// token; for any other text the words that a secret pattern of `privacy::mask` replaces.
+fn secret_atoms(text: &str, file: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let delim = |c: char| c.is_whitespace() || "\"',;()<>`[]{}".contains(c);
+    let push = |v: &str, out: &mut Vec<String>| {
+        let v = v.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',').trim();
+        if v.chars().count() >= 6 && !v.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%'))
+            && !PLAIN_VALUES.contains(&v.to_lowercase().as_str()) && !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    };
+    for line in text.lines().take(20_000) {
+        if out.len() >= ATOMS_PER_HANDLE {
+            break;
+        }
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with("-----") {
+            continue;
+        }
+        if file {
+            if let Some(m) = kv_regex().captures(l) {
+                push(&m[1], &mut out);
+            } else if !l.contains(char::is_whitespace) && l.len() >= 16 {
+                push(l, &mut out);
+            }
+            continue;
+        }
+        let spaced: String = l.chars().map(|c| if "/?&=#:@".contains(c) { ' ' } else { c }).collect();
+        for (variant, plain) in [(l.to_string(), true), (spaced, false)] {
+            let (masked, hits) = crate::privacy::mask(&variant);
+            if hits == 0 {
+                continue;
+            }
+            let kept: std::collections::HashSet<&str> = masked.split(delim).collect();
+            for w in variant.split(delim).filter(|w| !w.is_empty() && !kept.contains(w)) {
+                push(if plain { w.split_once('=').map(|(_, v)| v).unwrap_or(w) } else { w }, &mut out);
+            }
+        }
+    }
+    out
 }
 
 /// The end of `call_raw` for a call with `"as": "handle"`: the result becomes a handle and the model gets its line.
 /// The second value is true when the call made one, so that the call does not taint the session.
 pub fn seal_result(ctx: &Ctx, name: &str, args: &Value, result: Result<String, String>) -> (Result<String, String>, bool) {
+    // A header value the call expanded from a C=3 handle must not come back in the answer (an API that echoes it).
+    let result = scrub_result(result);
     // `json_query` on a handle answers with a handle line or an error that holds no content: it taints nothing.
     if name == "json_query" && args["handle"].as_str().is_some() {
         return (result, true);
@@ -358,8 +478,8 @@ pub fn seal_result(ctx: &Ctx, name: &str, args: &Value, result: Result<String, S
     }
     let Ok(text) = &result else { return (result, false) };
     let i = crate::gates::level_of(ctx, name, args).min(3);
-    let c = confidentiality_of(name, args, text);
-    match make(ctx, name, &label_of(name, args), i, c, text) {
+    let (c, file) = classify(name, args, text);
+    match make(ctx, name, &label_of(name, args), i, c, text, if file { Scan::SecretFile } else { Scan::Patterns }) {
         Ok((_, line)) => (Ok(line), true),
         // The text is not stored: nothing reaches the model, and nothing is kept.
         Err(e) => (Err(e), true),
@@ -410,14 +530,53 @@ pub fn seal(session: &str, value: &str, _i: u8, c: u8) -> bool {
 /// Seals a value and also makes a handle for it, so that host code can pass the token to an allowed header sink without
 /// the model reading the value. Returns the token.
 pub fn seal_handle(ctx: &Ctx, label: &str, value: &str, i: u8, c: u8) -> Result<String, String> {
-    make(ctx, "seal", label, i, c.max(2), value).map(|(h, _)| table(&session_id(ctx)).lock().unwrap_or_else(|e| e.into_inner()).token(&h))
+    make(ctx, "seal", label, i, c.max(2), value, Scan::No).map(|(h, _)| table(&session_id(ctx)).lock().unwrap_or_else(|e| e.into_inner()).token(&h))
+}
+
+/// The values of the config key `sealed`: a list of strings (C=2) or of `{"value": "...", "c": 2|3}`.
+fn config_values(ctx: &Ctx) -> Vec<(String, u8)> {
+    ctx.cfg["sealed"].as_array().into_iter().flatten().filter_map(|e| match e {
+        Value::String(v) => Some((v.clone(), 2)),
+        Value::Object(_) => Some((e["value"].as_str()?.to_string(), e["c"].as_u64().unwrap_or(2).clamp(2, 3) as u8)),
+        _ => None,
+    }).collect()
+}
+
+/// The table of this session with its configured sources sealed: the values of the config key `sealed` (the person's
+/// own list: names, customer ids, internal hosts) and the originals the privacy policy replaced by placeholders. None
+/// while the session has neither a table nor a source.
+fn prepare(ctx: &Ctx) -> Option<Shared> {
+    let session = session_id(ctx);
+    let wanted = config_values(ctx);
+    let vault = crate::policy::vault_values();
+    let have = existing(&session);
+    if have.is_none() && wanted.is_empty() && vault.is_empty() {
+        return None;
+    }
+    let shared = have.unwrap_or_else(|| table(&session));
+    {
+        let mut t = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !t.config_sealed {
+            t.config_sealed = true;
+            for (v, c) in &wanted {
+                t.add_atom(v, "", *c);
+            }
+        }
+        if vault.len() > t.vault_seen {
+            for v in &vault[t.vault_seen..] {
+                t.add_atom(v, "", 2);
+            }
+            t.vault_seen = vault.len();
+        }
+    }
+    Some(shared)
 }
 
 /// The first sealed atom of this session that one of the texts carries, as a phrase for the question to the person.
 /// The texts are percent-decoded and compared without case: the whole value, or one of its words of four or more
 /// characters as a word of the text (path segment, query part, host label, header value, search term).
 pub fn sealed_hit(ctx: &Ctx, texts: &[String]) -> Option<String> {
-    let shared = existing(&session_id(ctx))?;
+    let shared = prepare(ctx)?;
     let t = shared.lock().unwrap_or_else(|e| e.into_inner());
     if t.atoms.is_empty() {
         return None;
@@ -440,6 +599,44 @@ pub fn sealed_hit(ctx: &Ctx, texts: &[String]) -> Option<String> {
 thread_local! {
     /// Header names whose value came from a handle that a sink rule allowed, for the call that runs now.
     static EXEMPT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The texts of the handles with C >= 2 that went into a header of the call that runs now, with their ids.
+    static SCRUB: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// True while a data tool runs with `"as": "handle"`.
+    static SEALING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Replaces the text of every handle that went into a header of this call by `[sealed $hN]`. An API that echoes the
+/// `Authorization` header in its body would bring the secret into the answer, and into the handle made from it.
+pub fn scrub(text: &str) -> String {
+    SCRUB.with(|s| s.borrow().iter().fold(text.to_string(), |t, (value, id)| t.replace(value.as_str(), &format!("[sealed {}]", id))))
+}
+
+fn scrub_result(result: Result<String, String>) -> Result<String, String> {
+    if SCRUB.with(|s| s.borrow().is_empty()) {
+        return result;
+    }
+    result.map(|t| scrub(&t)).map_err(|e| scrub(&e))
+}
+
+/// Set for the span of a data tool call with `"as": "handle"`: its raw output is not written to a log file.
+pub struct Sealing(bool);
+
+pub fn sealing(name: &str, args: &Value) -> Sealing {
+    let on = args["as"].as_str() == Some("handle") && is_data_tool(name);
+    Sealing(on && !SEALING.with(|s| s.replace(true)))
+}
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        if self.0 {
+            SEALING.with(|s| s.set(false));
+        }
+    }
+}
+
+/// True while the running call is a data tool with `"as": "handle"`.
+pub fn sealing_call() -> bool {
+    SEALING.with(|s| s.get())
 }
 
 /// True for a header of the running call that carries an expanded secret the sink table allowed. The gate does not
@@ -454,6 +651,7 @@ pub struct Scope(());
 impl Drop for Scope {
     fn drop(&mut self) {
         EXEMPT.with(|e| e.borrow_mut().clear());
+        SCRUB.with(|e| e.borrow_mut().clear());
     }
 }
 
@@ -465,10 +663,10 @@ pub struct Expanded {
     pub _scope: Scope,
 }
 
+/// The host a request goes to, as the HTTP client reads the URL (WHATWG: `\` is a slash, `user:pw@` is no host). A text
+/// that does not parse has no host, so no header exception applies to it.
 fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("").to_lowercase()
+    url::Url::parse(url.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https")).and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default()
 }
 
 /// The sink limits of one string argument: (minimum integrity, maximum confidentiality), and whether it is a header
@@ -506,6 +704,7 @@ struct Walk<'a> {
     session: String,
     outside: bool,
     exempt: Vec<String>,
+    scrub: Vec<(String, String)>,
     url_args: Value,
 }
 
@@ -520,13 +719,26 @@ impl Walk<'_> {
         let mut out = String::new();
         let mut at = 0;
         for f in &found {
+            // `$h1` without a tag is no token. In a shell command or a text it stays as written (`awk '{print $h1}'`),
+            // unless the session holds a handle of that number: then the model most likely meant it.
+            if f.tag.is_none() {
+                if exists(&self.session, f.num) {
+                    return Err(format!("NOT run. E:HandleUnknown {} {}: {} has no tag. Write the whole token, `$h{}:` and the 12 hex digits the handle line gave.",
+                                       self.tool, arg, &s[f.start..f.end], f.num));
+                }
+                continue;
+            }
             let h = lookup(&self.session, f).map_err(|_| unknown_refusal(self.tool, &arg, &s[f.start..f.end]))?;
             if !(min_i <= h.integrity && max_c >= h.confidentiality) {
                 return Err(format!("NOT run. E:HandleSink {} {}: {} (I={} C={}) needs a sink with min_i <= {} and max_c >= {}; {} {} has min_i {} and max_c {}. Nothing ran.",
                                    self.tool, arg, h.id, h.integrity, h.confidentiality, h.integrity, h.confidentiality, self.tool, arg, min_i, max_c));
             }
             out.push_str(&s[at..f.start]);
-            out.push_str(&read_text(self.ctx, &h)?);
+            let text = read_text(self.ctx, &h)?;
+            if header && h.confidentiality >= 2 && !text.trim().is_empty() {
+                self.scrub.push((text.trim().to_string(), h.id.clone()));
+            }
+            out.push_str(&text);
             at = f.end;
             if h.integrity == 0 {
                 self.outside = true;
@@ -567,13 +779,14 @@ impl Walk<'_> {
 /// reads; nothing ran. The projections and `handle_show` keep their tokens: they resolve them themselves.
 pub fn expand(ctx: &Ctx, tool: &str, args: &Value) -> Result<Expanded, String> {
     EXEMPT.with(|e| e.borrow_mut().clear());
+    SCRUB.with(|e| e.borrow_mut().clear());
     let scope = Scope(());
     let has = args.as_object().map(|m| m.iter().any(|(_, v)| has_token(v))).unwrap_or(false);
     if !has || PROJECTIONS.contains(&tool) {
         return Ok(Expanded { args: args.clone(), outside: false, _scope: scope });
     }
     let mut out = args.clone();
-    let mut w = Walk { ctx, tool, session: session_id(ctx), outside: false, exempt: Vec::new(), url_args: out.clone() };
+    let mut w = Walk { ctx, tool, session: session_id(ctx), outside: false, exempt: Vec::new(), scrub: Vec::new(), url_args: out.clone() };
     // The URL first: the allowed headers depend on its host.
     for pass in [false, true] {
         let keys: Vec<String> = out.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -588,6 +801,7 @@ pub fn expand(ctx: &Ctx, tool: &str, args: &Value) -> Result<Expanded, String> {
         }
     }
     EXEMPT.with(|e| *e.borrow_mut() = w.exempt.clone());
+    SCRUB.with(|e| *e.borrow_mut() = w.scrub.clone());
     Ok(Expanded { args: out, outside: w.outside, _scope: scope })
 }
 
@@ -627,16 +841,48 @@ pub fn describe(ctx: &Ctx, args: &Value) -> String {
     }
 }
 
+/// The level an MCP client reads in `_meta.l` for the answer of a call that made or shows a handle. `handle_show` has the
+/// integrity of the text it shows; a projection and a call with `"as": "handle"` answer with one token line, which holds
+/// no outside text (3). None for every other call.
+pub fn result_level(ctx: &Ctx, name: &str, args: &Value) -> Option<u8> {
+    match name {
+        "handle_show" => Some(shown_level(ctx, args)),
+        "regex_extract" | "diff_handles" => Some(3),
+        "json_query" if args["handle"].as_str().is_some_and(|h| !h.is_empty()) => Some(3),
+        _ if args["as"].as_str() == Some("handle") && is_data_tool(name) => Some(3),
+        _ => None,
+    }
+}
+
+/// True for the name of an attachment that a handle made (`handle-fetch-1a2b3c4d`). `attachment_read` and `mitos/fetch`
+/// refuse it: its text must reach the model only through `handle_show`, and for I=0 text that taints the session.
+pub fn is_handle_name(name: &str) -> bool {
+    name.starts_with("handle-")
+}
+
 // ---------------------------------------------------------------- builtins
 
 fn join(a: &Handle, b: &Handle) -> (u8, u8) {
     (a.integrity.min(b.integrity), a.confidentiality.max(b.confidentiality))
 }
 
+/// What a projection of a handle with C = 3 answers when it finds nothing: an empty handle, not an error. "No match" next
+/// to a handle line would be one bit about the secret per call, and a binary search with `^[a-m]` reads it out.
+fn miss(ctx: &Ctx, h: &Handle, tool: &str, label: &str, err: String) -> Result<String, String> {
+    if h.confidentiality >= 3 {
+        make(ctx, tool, label, h.integrity, h.confidentiality, "", Scan::No).map(|(_, l)| l)
+    } else {
+        Err(err)
+    }
+}
+
 /// Builtin `json_query` with `handle`: one value of the JSON a handle holds. The answer is a new handle.
 pub fn json_query(ctx: &Ctx, handle: &str, pointer: &str) -> Result<String, String> {
     let (h, text) = arg_handle(ctx, "json_query", "handle", handle)?;
-    let root: Value = serde_json::from_str(&text).map_err(|_| format!("{} holds no JSON.", h.id))?;
+    let label = clean(&format!("json_query {} {}", h.id, pointer), 80);
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return miss(ctx, &h, "json_query", &label, format!("{} holds no JSON.", h.id));
+    };
     let mut at = &root;
     let mut walked = Vec::new();
     for part in pointer.split('.').map(str::trim).filter(|p| !p.is_empty()) {
@@ -646,13 +892,16 @@ pub fn json_query(ctx: &Ctx, handle: &str, pointer: &str) -> Result<String, Stri
             Err(_) => at.get(part),
         };
         // The error names the path the model wrote and nothing of the content.
-        at = next.ok_or_else(|| format!("{} has nothing at {}.", h.id, walked.join(".")))?;
+        match next {
+            Some(n) => at = n,
+            None => return miss(ctx, &h, "json_query", &label, format!("{} has nothing at {}.", h.id, walked.join("."))),
+        }
     }
     let shown = match at {
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
     };
-    make(ctx, "json_query", &clean(&format!("json_query {} {}", h.id, pointer), 80), h.integrity, h.confidentiality, &shown).map(|(_, l)| l)
+    make(ctx, "json_query", &label, h.integrity, h.confidentiality, &shown, Scan::No).map(|(_, l)| l)
 }
 
 /// Builtin `regex_extract {handle, pattern, group?, all?}`: the first match, or all, as a new handle.
@@ -666,10 +915,11 @@ pub fn regex_extract(ctx: &Ctx, a: &Value) -> Result<String, String> {
     }
     let all = a["all"].as_bool().unwrap_or(false);
     let found: Vec<String> = re.captures_iter(&text).filter_map(|c| c.get(group).map(|m| m.as_str().to_string())).take(if all { MAX_MATCHES } else { 1 }).collect();
+    let label = clean(&format!("regex_extract {} /{}/", h.id, pattern), 80);
     if found.is_empty() {
-        return Err(format!("regex_extract: no match in {}.", h.id));
+        return miss(ctx, &h, "regex_extract", &label, format!("regex_extract: no match in {}.", h.id));
     }
-    make(ctx, "regex_extract", &clean(&format!("regex_extract {} /{}/", h.id, pattern), 80), h.integrity, h.confidentiality, &found.join("\n")).map(|(_, l)| l)
+    make(ctx, "regex_extract", &label, h.integrity, h.confidentiality, &found.join("\n"), Scan::No).map(|(_, l)| l)
 }
 
 /// A line diff of two texts: `-` for a line only in `a`, `+` for one only in `b`, equal lines as context of at most
@@ -721,7 +971,7 @@ pub fn diff_handles(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let (ha, ta) = arg_handle(ctx, "diff_handles", "a", a["a"].as_str().unwrap_or(""))?;
     let (hb, tb) = arg_handle(ctx, "diff_handles", "b", a["b"].as_str().unwrap_or(""))?;
     let (i, c) = join(&ha, &hb);
-    make(ctx, "diff_handles", &clean(&format!("diff_handles {} {}", ha.id, hb.id), 80), i, c, &line_diff(&ta, &tb)).map(|(_, l)| l)
+    make(ctx, "diff_handles", &clean(&format!("diff_handles {} {}", ha.id, hb.id), 80), i, c, &line_diff(&ta, &tb), Scan::No).map(|(_, l)| l)
 }
 
 /// Builtin `handle_show {handle, offset?, limit?}`: the text of a handle in the context. Up to C=2; the gate taints the
@@ -770,7 +1020,7 @@ mod tests {
     }
 
     fn new(c: &Ctx, name: &str, i: u8, cc: u8, text: &str) -> (String, u8, u8) {
-        parse(&make(c, name, &format!("{} test", name), i, cc, text).unwrap().1)
+        parse(&make(c, name, &format!("{} test", name), i, cc, text, Scan::No).unwrap().1)
     }
 
     fn hex_of(bytes: &[u8]) -> String {
@@ -794,9 +1044,9 @@ mod tests {
         let args = |t: &str| json!({"path": "x", "text": t});
         // The real token expands where the sink takes it.
         assert!(expand(&a, "write", &args(&token)).is_ok());
-        // `$h5` does not exist, a wrong tag fails, a bare `$h1` has no tag, and the token of session A means nothing in B.
+        // `$h5:...` does not exist, a wrong tag fails, and the token of session A means nothing in B. A bare `$h1` is another case.
         let wrong_tag = format!("{}:{}", token.split(':').next().unwrap(), "0".repeat(12));
-        for bad in ["$h5", "$h5:0123456789ab", wrong_tag.as_str(), token.split(':').next().unwrap(), token.as_str()] {
+        for bad in ["$h5:0123456789ab", wrong_tag.as_str(), token.as_str()] {
             let ctx = if bad == token { &b } else { &a };
             let refusal = match expand(ctx, "write", &args(bad)) { Err(e) => e, Ok(_) => panic!("{} expanded", bad) };
             assert!(refusal.contains("E:HandleUnknown"), "{}: {}", bad, refusal);
@@ -1016,6 +1266,297 @@ mod tests {
         assert!(!ok && text.starts_with("NOT run. E:HandleSink run command"), "{}", text);
         let (text, ok) = crate::tools::dispatch_retry_plain(&c, "lead", "run", &json!({"command": "echo $h9:0123456789ab", "cwd": d.to_string_lossy()}));
         assert!(!ok && text.contains("E:HandleUnknown"), "{}", text);
+        done(&c, &d);
+    }
+
+    // ---- review findings
+
+    fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { out.extend(files_below(&p)); } else { out.push(p); }
+            }
+        }
+        out
+    }
+
+    fn on_disk(d: &std::path::Path, needle: &str) -> bool {
+        files_below(d).iter().any(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains(needle)).unwrap_or(false))
+    }
+
+    #[test]
+    fn finding_1a_the_text_of_a_sensitive_handle_never_reaches_the_disk() {
+        let (c, d) = ctx("nodisk");
+        let (secret, ..) = new(&c, "read", 3, 3, "SECRETVALUE-nodisk-0123456789");
+        let (sens, ..) = new(&c, "mcp_call", 0, 2, "SENSITIVE-nodisk-0123456789");
+        let (web, ..) = new(&c, "fetch", 0, 1, "WEBTEXT-nodisk-0123456789");
+        assert!(!on_disk(&d, "SECRETVALUE-nodisk"), "C=3 text is on the disk");
+        assert!(!on_disk(&d, "SENSITIVE-nodisk"), "C=2 text is on the disk");
+        assert!(on_disk(&d, "WEBTEXT-nodisk"), "C<2 text stays in the store, which the level rule guards");
+        // The text is still there for a sink.
+        assert_eq!(expand(&c, "write", &json!({"text": sens})).unwrap().args["text"], "SENSITIVE-nodisk-0123456789");
+        assert_eq!(expand(&c, "http_request", &json!({"url": "https://api.github.com/", "headers": {"Authorization": secret}})).is_err(), true);
+        // A session holds at most 64 MB of it.
+        let big = "x".repeat(40 << 20);
+        let first = make(&c, "read", "big", 1, 2, &big, Scan::No);
+        assert!(first.is_ok());
+        let second = make(&c, "read", "big", 1, 2, &big, Scan::No).unwrap_err();
+        assert!(second.contains("E:HandleMemory"), "{}", second);
+        let _ = web;
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_1b_a_read_of_the_stores_is_outside_text() {
+        let (mut c, d) = ctx("stores");
+        c.cfg["sandbox"] = json!("off");
+        let (_, ..) = new(&c, "fetch", 0, 1, "WEBTEXT-stores-0123456789");
+        let att = files_below(&c.root.join("attachments")).into_iter().find(|f| std::fs::read_to_string(f).map(|t| t.contains("WEBTEXT-stores")).unwrap_or(false)).expect("stored");
+        std::fs::create_dir_all(c.root.join("runs")).unwrap();
+        std::fs::create_dir_all(c.root.join("search/cache")).unwrap();
+        std::fs::write(c.root.join("runs/1.log"), "raw").unwrap();
+        std::fs::write(c.root.join("search/cache/a.json"), "{}").unwrap();
+        let cwd = d.to_string_lossy().to_string();
+        for (name, args) in [
+            ("read", json!({"path": att.to_string_lossy(), "cwd": cwd})),
+            ("read", json!({"path": ".penelope/runs/1.log", "cwd": cwd})),
+            ("outline", json!({"path": ".penelope/search/cache/a.json", "cwd": cwd})),
+            ("json_query", json!({"path": ".penelope/search/cache/a.json", "cwd": cwd})),
+            ("grep", json!({"text": "WEBTEXT", "dir": ".penelope/attachments", "cwd": cwd})),
+            ("grep", json!({"text": "raw", "dir": c.root.join("runs").to_string_lossy(), "cwd": cwd})),
+            ("find", json!({"pattern": "*", "dir": ".penelope/attachments", "cwd": cwd})),
+            ("git_diff", json!({"path": ".penelope/runs/1.log", "cwd": cwd})),
+            ("run", json!({"command": "cat .penelope/attachments/*/*", "cwd": cwd})),
+            ("run", json!({"command": format!("cat {}/runs/1.log", c.root.display()), "cwd": cwd})),
+            ("run", json!({"command": "ls .penelope/search", "cwd": cwd})),
+        ] {
+            assert_eq!(crate::gates::level_of(&c, name, &args), 0, "{} {}", name, args);
+        }
+        // A project file and a plain command stay project text.
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        assert_eq!(crate::gates::level_of(&c, "read", &json!({"path": "a.txt", "cwd": cwd})), 1);
+        assert_eq!(crate::gates::level_of(&c, "find", &json!({"pattern": "*.txt", "dir": ".", "cwd": cwd})), 1);
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_1c_a_run_sealed_as_a_handle_leaves_no_log() {
+        let (mut c, d) = ctx("runlog");
+        c.cfg["run_policy"] = json!("all");
+        c.cfg["weak"] = json!({"kind": "laertes", "family": "Nostos"});
+        std::fs::create_dir_all(c.root.join("runs")).unwrap();
+        let cwd = d.to_string_lossy().to_string();
+        let args = json!({"command": "seq 1 120", "cwd": cwd, "as": "handle"});
+        let line = crate::mcp::call_raw(&c, "run", &args).unwrap();
+        assert!(line.starts_with("$h1:"), "{}", line);
+        assert!(files_below(&c.root.join("runs")).is_empty(), "the log of a sealed run is on the disk");
+        assert!(!on_disk(&d, "\n77\n"), "the raw output is on the disk");
+        let detail = crate::mcp::call_raw(&c, "run_detail", &json!({"id": 1, "pattern": "77"})).unwrap();
+        assert!(detail.contains("no stored run"), "{}", detail);
+        // A plain run keeps its log.
+        let plain = crate::mcp::call_raw(&c, "run", &json!({"command": "seq 1 120", "cwd": cwd})).unwrap();
+        assert!(plain.contains("run id 1"), "{}", plain);
+        assert_eq!(files_below(&c.root.join("runs")).len(), 1);
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_1d_the_attachment_tools_refuse_the_text_of_a_handle() {
+        let (c, d) = ctx("attread");
+        let (_, ..) = new(&c, "fetch", 0, 1, "WEBTEXT-attread-0123456789");
+        let sha = crate::brief::sha256_hex(b"WEBTEXT-attread-0123456789");
+        for uri in [format!("penelope-local://{}", sha), format!("mitos://attachment/{}", sha)] {
+            let e = crate::attach::read_tool(&c, &json!({"uri": uri})).unwrap_err();
+            assert!(e.contains("handle_show"), "{}", e);
+            assert!(crate::attach::fetch(&c, &json!({"uri": uri})).is_err());
+        }
+        // The same bytes that a normal tool put into the context are readable again.
+        let plain = crate::attach::store_text(&c, "grep", 1, "WEBTEXT-attread-0123456789").unwrap();
+        assert!(crate::attach::read_tool(&c, &json!({"uri": plain.local_uri()})).unwrap().contains("WEBTEXT"));
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_2_the_header_exception_follows_the_host_the_client_connects_to() {
+        for (url, host) in [("https://evil.example\\@api.github.com/x", "evil.example"), ("https://api.github.com\\@evil.example/", "api.github.com"),
+                            ("https://user:pw@evil.example/x", "evil.example"), ("https://api.github.com:pw@evil.example/", "evil.example"),
+                            ("https://api.github.com@evil.example/", "evil.example"), ("https://evil.example#@api.github.com/", "evil.example"),
+                            ("https://evil.example?@api.github.com/", "evil.example"), ("HTTPS://API.GitHub.com:443/u", "api.github.com"),
+                            ("api.github.com/x", ""), ("ftp://api.github.com/", ""), ("", "")] {
+            assert_eq!(host_of(url), host, "{}", url);
+        }
+        let (mut c, d) = ctx("host");
+        c.cfg["handle_sinks"] = json!({"api.github.com": ["Authorization"]});
+        let (vault, ..) = new(&c, "read", 3, 3, "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
+        for url in ["https://evil.example\\@api.github.com/x", "https://api.github.com:pw@evil.example/", "https://api.github.com@evil.example/", "https://evil.example#@api.github.com/", "not a url"] {
+            let e = expand(&c, "http_request", &json!({"url": url, "headers": {"Authorization": vault.clone()}}));
+            assert!(e.as_ref().err().is_some_and(|e| e.contains("E:HandleSink")), "{}: {:?}", url, e.map(|e| e.args));
+        }
+        for url in ["https://api.github.com/user", "https://user:pw@api.github.com/user", "https://API.github.com:443/user"] {
+            assert!(expand(&c, "http_request", &json!({"url": url, "headers": {"Authorization": vault.clone()}})).is_ok(), "{}", url);
+        }
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_3_a_projection_of_a_secret_gives_no_bit_and_no_size() {
+        let (c, d) = ctx("oracle");
+        let (secret, ..) = new(&c, "read", 3, 3, r#"{"key": "kilo-secret", "n": 1}"#);
+        // Match and no match have the same shape: a handle line without size or hash.
+        let hit = regex_extract(&c, &json!({"handle": secret, "pattern": "^[a-m]"})).unwrap();
+        let miss = regex_extract(&c, &json!({"handle": secret, "pattern": "^[n-z]"})).unwrap();
+        let no_key = json_query(&c, &secret, "absent").unwrap();
+        let no_json = { let (t, ..) = new(&c, "read", 3, 3, "not json"); json_query(&c, &t, "a").unwrap() };
+        for line in [&hit, &miss, &no_key, &no_json] {
+            assert!(!line.contains("bytes") && !line.contains("sha256") && line.contains("I=3 C=3"), "{}", line);
+            assert!(line.starts_with('$'), "{}", line);
+        }
+        let shape = |l: &str| l.split(" = ").nth(1).unwrap().split(" (").last().unwrap().to_string();
+        assert_eq!(shape(&hit), shape(&miss));
+        // The diff of two secrets says nothing about equality either.
+        let (a, ..) = new(&c, "read", 3, 3, "same");
+        let (b, ..) = new(&c, "read", 3, 3, "same");
+        let (e, ..) = new(&c, "read", 3, 3, "other");
+        assert_eq!(shape(&diff_handles(&c, &json!({"a": a, "b": b})).unwrap()), shape(&diff_handles(&c, &json!({"a": a, "b": e})).unwrap()));
+        // Below C=3 the errors stay, as before.
+        let (open, ..) = new(&c, "fetch", 0, 1, "text");
+        assert!(regex_extract(&c, &json!({"handle": open, "pattern": "zzz"})).is_err());
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_4_the_sealed_values_come_from_the_config_the_secret_files_and_the_vault() {
+        // (a) the config key
+        let (mut c, d) = ctx("src-config");
+        c.cfg["sealed"] = json!(["Acme Corp", {"value": "Project Bluefin", "c": 3}]);
+        for url in ["https://e.example/Acme", "https://e.example/?q=bluefin"] {
+            let r = crate::gates::risk(&c, "fetch", &json!({"url": url, "question": "q"}));
+            assert!(r.is_some_and(|r| r.what.contains("a sealed value")), "{}", url);
+        }
+        assert_eq!(crate::gates::risk(&c, "fetch", &json!({"url": "https://docs.rs/serde/", "question": "q"})), None);
+        done(&c, &d);
+        // (b) a secret file read as a handle: every KEY=VALUE value is an atom
+        let (c, d) = ctx("src-file");
+        let env = "# service\nDB_URL=postgres://svc:hunter2pass@db.internal.example/app\nAPI_TOKEN=\"tkn-9f8e7d6c5b4a\"\nPORT=8080\nMODE=production\n";
+        let args = json!({"path": ".env", "cwd": d.to_string_lossy(), "as": "handle"});
+        let line = seal_result(&c, "read", &args, Ok(env.to_string())).0.unwrap();
+        assert_eq!(parse(&line).2, 3);
+        for hit in ["https://e.example/?t=tkn-9f8e7d6c5b4a", "https://e.example/hunter2pass", "https://e.example/?p=postgres://svc:hunter2pass@db.internal.example/app"] {
+            assert!(crate::gates::risk(&c, "fetch", &json!({"url": hit, "question": "q"})).is_some_and(|r| r.what.contains("sealed")), "{}", hit);
+        }
+        for ok in ["https://e.example/?port=8080", "https://e.example/production", "https://docs.rs/serde/"] {
+            assert_eq!(crate::gates::risk(&c, "fetch", &json!({"url": ok, "question": "q"})), None, "{}", ok);
+        }
+        // A PEM body: each long line is a token.
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nabcdefghijklmnopqrstuvwxyz0123456789ABCD\n-----END PRIVATE KEY-----\n";
+        seal_result(&c, "read", &json!({"path": "server.pem", "cwd": d.to_string_lossy(), "as": "handle"}), Ok(pem.to_string())).0.unwrap();
+        assert!(crate::gates::risk(&c, "fetch", &json!({"url": "https://e.example/abcdefghijklmnopqrstuvwxyz0123456789ABCD", "question": "q"})).is_some());
+        done(&c, &d);
+        // (c) the originals of the policy vault
+        let (c, d) = ctx("src-vault");
+        crate::policy::vault_put_for_test("Zorbaxquux Holdings");
+        assert!(crate::gates::risk(&c, "fetch", &json!({"url": "https://e.example/zorbaxquux", "question": "q"})).is_some_and(|r| r.what.contains("sealed")));
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_5_a_result_with_a_secret_is_c3_whatever_tool_made_it() {
+        let (c, d) = ctx("scan");
+        let body = "{\"user\": \"x\", \"password\": \"zx9plainvalue77\"}";
+        for tool in ["fetch", "http_request", "mcp_call", "web_search", "research"] {
+            let line = seal_result(&c, tool, &json!({"url": "https://e.example/", "as": "handle"}), Ok(body.to_string())).0.unwrap();
+            assert_eq!(parse(&line).2, 3, "{}: {}", tool, line);
+        }
+        // The value became an atom.
+        assert!(crate::gates::risk(&c, "fetch", &json!({"url": "https://e.example/zx9plainvalue77", "question": "q"})).is_some_and(|r| r.what.contains("sealed")));
+        // A page without a secret stays C=1.
+        assert_eq!(parse(&seal_result(&c, "fetch", &json!({"url": "https://e.example/", "as": "handle"}), Ok("a docs page".into())).0.unwrap()).2, 1);
+        // grep names a secret file by dir or files.
+        for args in [json!({"text": "x", "dir": ".aws", "as": "handle"}), json!({"text": "x", "files": ".env", "as": "handle"}), json!({"text": "x", "dir": "keys/server.pem", "as": "handle"})] {
+            assert_eq!(parse(&seal_result(&c, "grep", &args, Ok("plain".into())).0.unwrap()).2, 3, "{}", args);
+        }
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_6_the_client_level_of_a_handle_call_is_the_handles() {
+        let (c, d) = ctx("level");
+        let (web, ..) = new(&c, "fetch", 0, 1, "outside");
+        let (own, ..) = new(&c, "read", 3, 1, "mine");
+        let (secret, ..) = new(&c, "read", 3, 3, "s3cret");
+        assert_eq!(crate::attach::result_level(&c, "handle_show", &json!({"handle": web})), 0);
+        assert_eq!(crate::attach::result_level(&c, "handle_show", &json!({"handle": own})), 3);
+        // A refused show holds no text.
+        assert_eq!(crate::attach::result_level(&c, "handle_show", &json!({"handle": secret})), 3);
+        for (tool, args) in [("regex_extract", json!({"handle": web, "pattern": "."})), ("diff_handles", json!({"a": web, "b": own})),
+                             ("json_query", json!({"handle": web, "pointer": "a"})), ("fetch", json!({"url": "u", "question": "q", "as": "handle"})),
+                             ("run", json!({"command": "ls", "as": "handle"}))] {
+            assert_eq!(crate::attach::result_level(&c, tool, &args), 3, "{}", tool);
+        }
+        // Everything else keeps the level of its tool.
+        assert_eq!(crate::attach::result_level(&c, "fetch", &json!({"url": "u", "question": "q"})), 0);
+        assert_eq!(crate::attach::result_level(&c, "read", &json!({"path": "a"})), 1);
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_7_two_acp_sessions_have_two_tables() {
+        let (mut c, d) = ctx("acp");
+        c.cfg["_session"] = Value::Null;
+        let c1 = c.clone();
+        let token = crate::ask::with_session("acp-one", || new(&c1, "fetch", 0, 1, "from one").0);
+        assert!(crate::ask::with_session("acp-one", || expand(&c, "write", &json!({"text": token.clone()})).is_ok()));
+        assert!(crate::ask::with_session("acp-two", || expand(&c, "write", &json!({"text": token.clone()})).is_err()), "session two resolved a token of session one");
+        assert!(expand(&c, "write", &json!({"text": token.clone()})).is_err(), "the process table resolved it");
+        let two = crate::ask::with_session("acp-two", || new(&c, "fetch", 0, 1, "from two").0);
+        assert!(two.starts_with("$h1:"), "each session counts from $h1");
+        forget("acp-one");
+        forget("acp-two");
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_8_a_header_secret_that_an_api_echoes_does_not_come_back() {
+        let (mut c, d) = ctx("echo");
+        c.cfg["handle_sinks"] = json!({"api.github.com": ["Authorization"]});
+        let (vault, ..) = new(&c, "read", 3, 3, "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
+        let args = json!({"url": "https://api.github.com/headers", "headers": {"Authorization": vault}, "as": "handle"});
+        let e = expand(&c, "http_request", &args).unwrap();
+        let echoed = r#"{"headers": {"Authorization": "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"}}"#;
+        let (line, _) = seal_result(&c, "http_request", &e.args, Ok(echoed.to_string()));
+        let (token, ..) = parse(&line.unwrap());
+        let (h, text) = arg_handle(&c, "t", "handle", &token).unwrap();
+        assert!(text.contains("[sealed $h1]") && !text.contains("sk-ant"), "{} {}", h.id, text);
+        // The same for an error text and for a plain answer, and the scrub ends with the call.
+        assert!(scrub("x Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 y").contains("[sealed $h1]"));
+        drop(e);
+        assert_eq!(scrub("Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"), "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
+        done(&c, &d);
+    }
+
+    #[test]
+    fn finding_9_a_bare_token_is_text_unless_the_session_holds_that_handle() {
+        let (c, d) = ctx("bare");
+        // No handle in the session: awk and the like keep their `$h1`.
+        let cmd = r#"awk '{print $h1, $h12}' data.txt"#;
+        assert_eq!(expand(&c, "run", &json!({"command": cmd})).unwrap().args["command"], cmd);
+        assert_eq!(expand(&c, "write", &json!({"path": "a", "text": "price: $h3"})).unwrap().args["text"], "price: $h3");
+        // A well-formed token of a handle that does not exist stays refused.
+        let e = match expand(&c, "run", &json!({"command": "echo $h9:0123456789ab"})) { Err(e) => e, Ok(_) => panic!() };
+        assert!(e.contains("E:HandleUnknown"), "{}", e);
+        // With a handle $h1 the bare form is refused with a hint, and `$h2` is still text.
+        let (token, ..) = new(&c, "read", 1, 1, "project");
+        let e = match expand(&c, "run", &json!({"command": "echo $h1"})) { Err(e) => e, Ok(_) => panic!() };
+        assert!(e.contains("E:HandleUnknown") && e.contains("no tag"), "{}", e);
+        assert_eq!(expand(&c, "run", &json!({"command": "echo $h2"})).unwrap().args["command"], "echo $h2");
+        // A text with a bare and a real token expands the real one and leaves the bare one of a missing handle.
+        let mixed = format!("{} and $h7", token);
+        assert_eq!(expand(&c, "write", &json!({"path": "a", "text": mixed})).unwrap().args["text"], "project and $h7");
+        // A wrong tag on an existing number is refused.
+        let wrong = format!("{}:{}", token.split(':').next().unwrap(), "f".repeat(12));
+        assert!(expand(&c, "write", &json!({"path": "a", "text": wrong})).is_err());
         done(&c, &d);
     }
 }

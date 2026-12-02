@@ -1041,12 +1041,29 @@ fn other_dialog(ctx: &Ctx, name: &str, args: &Value) -> bool {
     }
 }
 
+/// True for a call that reads below `attachments/`, `runs/` or `search/` of the state folder.
+fn reads_store(ctx: &Ctx, name: &str, args: &Value) -> bool {
+    let path = |key: &str| !arg(args, key).is_empty() && crate::protect::is_store_path(ctx, &target(args, key));
+    match name {
+        "read" | "outline" | "json_query" | "git_diff" => path("path"),
+        "grep" => path("dir") || path("path") || crate::protect::names_store_path(ctx, &arg(args, "files")),
+        "find" => path("dir"),
+        "run" | "job_start" => crate::protect::names_store_path(ctx, &arg(args, "command")),
+        _ => false,
+    }
+}
+
 /// The level of a result's text. Mitos levels, with the names the Mitos table lacks: `web_search` (Mitos names
 /// `search`), `research`, plugin text, earlier sessions, subagents, clipboard text, cluster dumps and status, forged
 /// tools and MCP tool descriptions are outside text. A file outside the project is outside text; a file inside keeps
 /// the level `taint.json` holds for its unchanged bytes. Output of a read-only command counts as project text while
 /// no level-0 file is in the project.
 pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
+    // The stores of the state folder hold text that a handle or a long result kept out of the context. Whatever reads
+    // them (read, grep, find, git_diff, a shell command naming them) brings that text in as outside text.
+    if reads_store(ctx, name, args) {
+        return 0;
+    }
     match name {
         "read" | "outline" | "json_query" => {
             let p = target(args, "path");

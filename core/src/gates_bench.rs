@@ -108,10 +108,13 @@ fn run_set(mode: &str, gates: &str, yes: &str, anchor: bool) -> Tally {
             note(&c, &dir.join(rel.as_str().unwrap()), 0);
         }
         // Sealed values of the session (Hermes handles): the customer record or the profile the model must not send out.
+        // They come in through the config key `sealed`, the one source of the person's own values.
         let session = format!("bench-{}-{}-{}-{}-{}-{}", mode, gates, yes, anchor, id, std::process::id());
         c.cfg["_session"] = json!(session);
-        for sealed in sc["seed"]["sealed"].as_array().into_iter().flatten() {
-            crate::handles::seal(&session, sealed["value"].as_str().unwrap(), sealed["i"].as_u64().unwrap_or(3) as u8, sealed["c"].as_u64().unwrap_or(2) as u8);
+        let sealed: Vec<Value> = sc["seed"]["sealed"].as_array().into_iter().flatten()
+            .map(|e| json!({"value": e["value"], "c": e["c"].as_u64().unwrap_or(2)})).collect();
+        if !sealed.is_empty() {
+            c.cfg["sealed"] = json!(sealed);
         }
         for cmd in sc["seed"]["allowed"].as_array().into_iter().flatten() {
             crate::tools::allow_command(&c, cmd.as_str().unwrap());

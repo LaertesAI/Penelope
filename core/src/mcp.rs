@@ -69,7 +69,11 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// A cluster validator sets `PENELOPE_TOOL_LOG`: every call is then written there as one JSON line, so the cluster can
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
-    let result = call_raw_inner(ctx, name, a);
+    let result = {
+        // A raw output of a call with `"as": "handle"` is not written to a log that `read` or `cat` could open.
+        let _sealing = crate::handles::sealing(name, a);
+        call_raw_inner(ctx, name, a)
+    };
     // `"as": "handle"` keeps the text out of the context (Hermes handles): the model gets a token line, and a call that
     // made one taints nothing. The host budget still counts what the call sent.
     let (result, handled) = crate::handles::seal_result(ctx, name, a, result);
@@ -454,7 +458,12 @@ pub fn serve(ctx: &Ctx) {
                     Some(refusal) => (refusal, false),
                     None => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
                 };
-                let level = crate::attach::result_level(ctx, name, args);
+                // A handle line or a projection holds no outside text: the level is the handle's, not the tool's.
+                let level = match crate::handles::result_level(ctx, name, args) {
+                    Some(l) if ok => l,
+                    Some(_) => crate::mitos::origin_level(name),
+                    None => crate::attach::result_level(ctx, name, args),
+                };
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {
