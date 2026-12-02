@@ -95,9 +95,10 @@ pub fn lines(card: &RunCard, selected: bool, spin: &str, w: usize) -> Vec<Line<'
         let mut out = vec![Line::from(vec![Span::styled(mark, fg(art::CLAY)), Span::styled(spin.to_string(), fg(colour)), Span::raw(" "),
                                            Span::styled(head, bold(art::PAPER)), Span::raw(" "), Span::styled(super::text::clip(&card.title, room), fg(art::ASH))])];
         let phase = super::text::clip(&card.phase, w.saturating_sub(40).max(8));
+        let phase_tail = if phase.trim().is_empty() { String::new() } else { format!(" · {}", phase) };
         out.push(Line::from(vec![Span::raw("      "), Span::styled(bar(card.done, card.total, 14), fg(colour)), Span::raw(" "),
                                  Span::styled(format!("{:>5}", counts), fg(art::PAPER)), Span::styled(format!(" · {}", cost), fg(art::ASH)),
-                                 Span::styled(format!(" · {}", phase), fg(art::DIM))]));
+                                 Span::styled(phase_tail, fg(art::DIM))]));
         out
     } else {
         let tail = format!("{} · {}{}", card.state, if counts.is_empty() { String::new() } else { format!("{} · ", counts) }, cost);
@@ -248,7 +249,7 @@ impl App {
                 self.note("■", "cluster", report, art::ASH);
             }
             "workflow" => match crate::workflows::stop(&self.ctx, &card.id) {
-                Ok(text) => self.note("■", "cluster", text, art::ASH),
+                Ok(text) => self.note("■", "workflow", text, art::ASH),
                 Err(e) => self.toast(e),
             },
             "factory" => self.toast(format!("/factory stop {} stops its timer; the run in progress ends by itself", card.id)),
