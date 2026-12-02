@@ -837,6 +837,9 @@ pub struct Score {
     pub false_alarms: Vec<String>,
     pub docs: usize,
     pub micros: u128,
+    /// Bytes under a mask that lie outside every gold item, and all bytes outside gold items.
+    pub over_bytes: usize,
+    pub plain_bytes: usize,
 }
 
 fn context(text: &str, s: usize, e: usize) -> String {
@@ -860,6 +863,7 @@ pub fn score(det: &dyn Detector, docs: impl Iterator<Item = Doc>, keep: usize) -
     let (mut listed, mut unlisted) = ((0, 0), (0, 0));
     let (mut misaligned, mut misses, mut false_alarms) = (0usize, Vec::new(), Vec::new());
     let (mut micros, mut count) = (0u128, 0usize);
+    let (mut over_bytes, mut plain_bytes) = (0usize, 0usize);
     for (i, doc) in docs.enumerate() {
         count += 1;
         let started = std::time::Instant::now();
@@ -881,8 +885,13 @@ pub fn score(det: &dyn Detector, docs: impl Iterator<Item = Doc>, keep: usize) -
                 *c = true;
             }
         }
+        plain_bytes += gold_kind.iter().filter(|k| k.is_none()).count();
+        over_bytes += gold_kind.iter().zip(&covered).filter(|(k, c)| k.is_none() && **c).count();
         for g in &doc.gold {
             let found = doc.text[g.start..g.end].char_indices().filter(|(_, c)| c.is_alphanumeric()).all(|(k, _)| covered[g.start + k]);
+            if !per.iter().any(|(k, _)| k == g.kind) {
+                per.push((g.kind.to_string(), Count::default()));
+            }
             let slot = per.iter_mut().find(|(k, _)| k == g.kind).unwrap();
             slot.1.gold += 1;
             if found {
@@ -900,7 +909,7 @@ pub fn score(det: &dyn Detector, docs: impl Iterator<Item = Doc>, keep: usize) -
         }
         for (s, e, kind) in &masks {
             let hit = doc.gold.iter().any(|g| *s < g.end && g.start < *e);
-            let name = if KINDS.contains(&kind.as_str()) { kind.clone() } else { "other".to_string() };
+            let name = if KINDS.contains(&kind.as_str()) || kind == "internal" { kind.clone() } else { "other".to_string() };
             if !per.iter().any(|(k, _)| *k == name) {
                 per.push((name.clone(), Count::default()));
             }
@@ -915,7 +924,7 @@ pub fn score(det: &dyn Detector, docs: impl Iterator<Item = Doc>, keep: usize) -
             }
         }
     }
-    Score { per_kind: per, names_listed: listed, names_unlisted: unlisted, misaligned, misses, false_alarms, docs: count, micros }
+    Score { per_kind: per, names_listed: listed, names_unlisted: unlisted, misaligned, misses, false_alarms, docs: count, micros, over_bytes, plain_bytes }
 }
 
 fn pct(a: usize, b: usize) -> String {
@@ -940,6 +949,7 @@ pub fn report(s: &Score, det: &str, seed: u64) -> String {
     out.push_str(&format!("{:<11} {:>6} {:>6} {:>9} {:>6} {:>6} {:>10} {:>10}\n", "all", all.gold, all.found, pct(all.found, all.gold), all.masks,
                           all.true_masks, pct(all.true_masks, all.masks), pct(all.true_bytes, all.mask_bytes)));
     out.push_str("(precision: masks that overlap any gold item; bytes: masked bytes inside a gold item of the same kind)\n");
+    out.push_str(&format!("over-redaction: {} of {} bytes outside gold items are masked ({})\n", s.over_bytes, s.plain_bytes, pct(s.over_bytes, s.plain_bytes)));
     out.push_str(&format!("\nnames with a listed first name or surname: {} of {} ({})\nnames without:                             {} of {} ({})\n",
                           s.names_listed.1, s.names_listed.0, pct(s.names_listed.1, s.names_listed.0),
                           s.names_unlisted.1, s.names_unlisted.0, pct(s.names_unlisted.1, s.names_unlisted.0)));
@@ -967,7 +977,8 @@ fn report_json(s: &Score, det: &str, seed: u64, view: View) -> String {
         "true_bytes": c.true_bytes}))).collect();
     serde_json::to_string_pretty(&json!({"detector": det, "seed": seed, "view": view.label(), "documents": s.docs, "kinds": kinds,
         "names_listed": [s.names_listed.1, s.names_listed.0], "names_unlisted": [s.names_unlisted.1, s.names_unlisted.0],
-        "misaligned": s.misaligned, "detector_ms": s.micros as f64 / 1000.0})).unwrap()
+        "misaligned": s.misaligned, "detector_ms": s.micros as f64 / 1000.0,
+        "over_bytes": s.over_bytes, "plain_bytes": s.plain_bytes})).unwrap()
 }
 
 // ---------------------------------------------------------------- documents written by others
@@ -976,7 +987,7 @@ fn report_json(s: &Score, det: &str, seed: u64, view: View) -> String {
 /// `⟦tax_id⟧` stand for numbers that this function fills with valid random ones, because a writer rarely gets check
 /// digits right. Lets a second author, a person or another model, write test documents the rules never saw.
 pub fn load_marked(text: &str, seed: u64) -> Vec<Doc> {
-    let mark = regex::Regex::new(r"⟦(name|address|phone|email|birth_date)\|([^⟧]*)⟧|⟦(iban|tax_id)⟧").unwrap();
+    let mark = regex::Regex::new(r"⟦(name|address|phone|email|birth_date|iban|tax_id|codename|host|customer_id)\|([^⟧]*)⟧|⟦(iban|tax_id)⟧").unwrap();
     let mut rng = Rng::new(seed);
     let mut docs = Vec::new();
     for part in text.split("\n=====") {
@@ -990,7 +1001,9 @@ pub fn load_marked(text: &str, seed: u64) -> Vec<Doc> {
             let m = c.get(0).unwrap();
             d.t(&part[last..m.start()]);
             if let (Some(kind), Some(value)) = (c.get(1), c.get(2)) {
-                let kind = KINDS.iter().find(|k| **k == kind.as_str()).copied().unwrap_or("name");
+                // `codename`, `host` and `customer_id` are company internals: kind `internal`, the sub-kind in the tag
+                let sub: &'static str = ["codename", "host", "customer_id"].iter().find(|k| **k == kind.as_str()).copied().unwrap_or("");
+                let kind: &'static str = if sub.is_empty() { KINDS.iter().find(|k| **k == kind.as_str()).copied().unwrap_or("name") } else { "internal" };
                 let mut value = value.as_str().trim();
                 if kind == "name" {
                     // titles belong outside a name mark; some writers put them inside
@@ -1001,7 +1014,7 @@ pub fn load_marked(text: &str, seed: u64) -> Vec<Doc> {
                         value = rest;
                     }
                 }
-                let tag = if kind != "name" { "" }
+                let tag = if !sub.is_empty() { sub } else if kind != "name" { "" }
                     else if value.split([' ', ',', '-']).any(|w| listed_first_name(w) || listed_surname(w)) { "listed" } else { "unlisted" };
                 if value.is_empty() {
                     // an empty mark is a writer's slip: keep the text and no gold
@@ -1164,6 +1177,101 @@ impl Detector for WithModel<'_> {
     }
 }
 
+/// What the span assist did for one document.
+#[derive(Clone, Debug, Default)]
+struct SpanRec {
+    millis: u128,
+    tokens_in: u64,
+    tokens_out: u64,
+    masked: usize,
+    rejected: usize,
+    error: Option<String>,
+    output: String,
+}
+
+/// The rules, then the span assist: the model proposes spans, the rules' output only grows (`spans.rs`).
+struct WithSpans<'a> {
+    ctx: &'a crate::config::Ctx,
+    model: serde_json::Value,
+    cfg: crate::spans::Assist,
+    recs: std::cell::RefCell<Vec<SpanRec>>,
+}
+
+impl Detector for WithSpans<'_> {
+    fn name(&self) -> String {
+        format!("rules+spans:{}", self.model["model"].as_str().unwrap_or("model"))
+    }
+    fn mask(&self, text: &str) -> String {
+        let floor = Harness.mask(text);
+        let started = std::time::Instant::now();
+        let (out, rec) = match crate::spans::assist(self.ctx, &self.model, &self.cfg, &floor) {
+            Ok(o) => (o.text.clone(), SpanRec { millis: o.millis, tokens_in: o.tokens_in, tokens_out: o.tokens_out, masked: o.masked, rejected: o.rejected,
+                                                 error: None, output: o.text }),
+            Err(e) => (floor.clone(), SpanRec { millis: started.elapsed().as_millis(), error: Some(e), output: floor, ..SpanRec::default() }),
+        };
+        self.recs.borrow_mut().push(rec);
+        out
+    }
+}
+
+/// Proposals made elsewhere (a local token classifier, say), one JSON line per document in the order of the bench:
+/// `{"spans": [{"text": "...", "class": "name"}], "ms": 12}`. They pass the same checks as the answer of a model.
+struct FromFile {
+    lines: Vec<serde_json::Value>,
+    cfg: crate::spans::Assist,
+    next: std::cell::Cell<usize>,
+    recs: std::cell::RefCell<Vec<SpanRec>>,
+    label: String,
+}
+
+impl Detector for FromFile {
+    fn name(&self) -> String {
+        format!("rules+spans:{}", self.label)
+    }
+    fn mask(&self, text: &str) -> String {
+        let floor = Harness.mask(text);
+        let i = self.next.get();
+        self.next.set(i + 1);
+        let line = self.lines.get(i).cloned().unwrap_or(serde_json::Value::Null);
+        let proposals = crate::spans::parse_answer(&line.to_string()).unwrap_or_default();
+        let ms = line["ms"].as_f64().unwrap_or(0.0);
+        let rec = match crate::spans::locate(&floor, &proposals, self.cfg.max_span) {
+            Ok((spans, rejected)) => {
+                let out = crate::spans::apply(&floor, &spans);
+                SpanRec { millis: ms.round() as u128, masked: spans.len(), rejected, output: out, ..SpanRec::default() }
+            }
+            Err(e) => SpanRec { millis: ms.round() as u128, error: Some(e), output: floor.clone(), ..SpanRec::default() },
+        };
+        let out = rec.output.clone();
+        self.recs.borrow_mut().push(rec);
+        out
+    }
+}
+
+fn percentile(sorted: &[u128], p: f64) -> u128 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    sorted[(((sorted.len() - 1) as f64) * p).round() as usize]
+}
+
+fn assist_report(ctx: &crate::config::Ctx, model: &serde_json::Value, recs: &std::cell::RefCell<Vec<SpanRec>>) -> (String, serde_json::Value) {
+    let recs = recs.borrow();
+    let mut ms: Vec<u128> = recs.iter().map(|r| r.millis).collect();
+    ms.sort_unstable();
+    let (tin, tout): (u64, u64) = (recs.iter().map(|r| r.tokens_in).sum(), recs.iter().map(|r| r.tokens_out).sum());
+    let errors = recs.iter().filter(|r| r.error.is_some()).count();
+    let (masked, rejected): (usize, usize) = (recs.iter().map(|r| r.masked).sum(), recs.iter().map(|r| r.rejected).sum());
+    let eur = crate::cost::euro_for(ctx, model["model"].as_str().unwrap_or(""), tin, tout);
+    let text = format!("\nassist spans: {} calls, {} failed, {} spans masked, {} proposals thrown out\nlatency of the assist: p50 {} ms, p95 {} ms, max {} ms\n\
+tokens {} in, {} out, {} (list price, calculated)\n", recs.len(), errors, masked, rejected, percentile(&ms, 0.5), percentile(&ms, 0.95), ms.last().copied().unwrap_or(0),
+        tin, tout, eur.map(|e| format!("{:.5} EUR", e)).unwrap_or_else(|| "no price".to_string()));
+    let json = json!({"model": model["model"], "calls": recs.len(), "failed": errors, "spans_masked": masked, "rejected": rejected, "tokens_in": tin,
+        "tokens_out": tout, "eur": eur, "latencies_ms": ms, "p50_ms": percentile(&ms, 0.5), "p95_ms": percentile(&ms, 0.95),
+        "errors": recs.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>()});
+    (text, json)
+}
+
 fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -1175,7 +1283,7 @@ fn number(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-const USAGE: &str = "usage: penelope privacy factory --out DIR [--seed N] [--count N]\n       penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model [--cloud]] [--misses N] [--json]\n       penelope privacy scan FILE...";
+const USAGE: &str = "usage: penelope privacy factory --out DIR [--seed N] [--count N]\n       penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model | --assist spans] [--cloud] [--max-span N] [--timeout-ms N] [--dump FILE] [--floor-out FILE] [--assist file --proposals FILE --label NAME] [--misses N] [--json]\n       penelope privacy scan FILE...";
 
 /// Is the model served on this machine? Only then may `bench --model` send documents to it without `--cloud`.
 fn local_model(model: &serde_json::Value) -> bool {
@@ -1218,21 +1326,70 @@ pub fn cli(ctx: &crate::config::Ctx, args: &[String]) -> Result<String, String> 
             };
             let s;
             let name;
-            if args.iter().any(|a| a == "--model") {
+            let mut extra = String::new();
+            let mut extra_json = json!(null);
+            let assist_arg = value(args, "--assist");
+            if let Some(path) = value(args, "--proposals") {
+                if assist_arg != Some("file") {
+                    return Err("--proposals goes with --assist file".to_string());
+                }
+                let lines: Vec<serde_json::Value> = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))?
+                    .lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(|e| format!("{}: {}", path, e))).collect::<Result<_, _>>()?;
+                let det = FromFile { lines, cfg: crate::spans::Assist { max_span: number(args, "--max-span", crate::spans::MAX_SPAN as u64)? as usize, timeout_ms: 0 },
+                                     next: Default::default(), recs: Default::default(), label: value(args, "--label").unwrap_or("file").to_string() };
+                name = det.name();
+                s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);
+                let (t, j) = assist_report(ctx, &json!({"model": det.label}), &det.recs);
+                return Ok(if args.iter().any(|a| a == "--json") {
+                    let mut v: serde_json::Value = serde_json::from_str(&report_json(&s, &name, seed, view)).unwrap();
+                    v["assist"] = j;
+                    serde_json::to_string_pretty(&v).unwrap() + "\n"
+                } else { format!("view {}\n{}{}", view.label(), report(&s, &name, seed), t) });
+            }
+            if let Some(path) = value(args, "--floor-out") {
+                let lines: Vec<String> = docs.iter().map(|d| json!({"text": Harness.mask(&d.text)}).to_string()).collect();
+                std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("cannot write {}: {}", path, e))?;
+                return Ok(format!("{} texts after the rules written to {}\n", docs.len(), path));
+            }
+            let spans_mode = match assist_arg {
+                None => false,
+                Some("spans") => true,
+                Some(other) => return Err(format!("--assist takes spans or file, not {}", other)),
+            };
+            if args.iter().any(|a| a == "--model") || spans_mode {
                 let model = crate::route::model_for(ctx, "filter").cloned().ok_or("no model in roles.filter")?;
                 if !local_model(&model) && !args.iter().any(|a| a == "--cloud") {
                     return Err(format!("roles.filter runs at {}, not on this machine. The bench would send every document to it. Use a local \
 filter model, or add --cloud to send them anyway.", model["base_url"].as_str().unwrap_or("an unknown address")));
                 }
-                let det = WithModel { ctx, model };
-                name = det.name();
-                s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);
+                if spans_mode {
+                    let cfg = crate::spans::Assist { max_span: number(args, "--max-span", crate::spans::MAX_SPAN as u64)? as usize,
+                                                     timeout_ms: number(args, "--timeout-ms", 20_000)? };
+                    let det = WithSpans { ctx, model, cfg, recs: Default::default() };
+                    name = det.name();
+                    s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);
+                    let (t, j) = assist_report(ctx, &det.model, &det.recs);
+                    extra = t;
+                    extra_json = j;
+                    if let Some(path) = value(args, "--dump") {
+                        let lines: Vec<String> = det.recs.borrow().iter().enumerate().map(|(i, r)| json!({"doc": i, "ms": r.millis, "in": r.tokens_in,
+                            "out": r.tokens_out, "masked": r.masked, "rejected": r.rejected, "error": r.error, "output": r.output}).to_string()).collect();
+                        std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("cannot write {}: {}", path, e))?;
+                    }
+                } else {
+                    let det = WithModel { ctx, model };
+                    name = det.name();
+                    s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);
+                }
             } else {
                 name = Harness.name();
                 s = score(&Viewed { inner: &Harness, view }, docs.into_iter(), keep);
             }
-            Ok(if args.iter().any(|a| a == "--json") { report_json(&s, &name, seed, view) + "\n" }
-               else { format!("view {}\n{}", view.label(), report(&s, &name, seed)) })
+            Ok(if args.iter().any(|a| a == "--json") {
+                let mut v: serde_json::Value = serde_json::from_str(&report_json(&s, &name, seed, view)).unwrap();
+                v["assist"] = extra_json;
+                serde_json::to_string_pretty(&v).unwrap() + "\n"
+            } else { format!("view {}\n{}{}", view.label(), report(&s, &name, seed), extra) })
         }
         "scan" => {
             let mut out = String::new();
@@ -1319,6 +1476,32 @@ mod tests {
             }
         }
         assert_eq!(s.misaligned, 0);
+    }
+
+    #[test]
+    fn the_hard_set_for_the_span_assist_loads_with_exact_gold() {
+        let docs = load_marked(include_str!("../tests/data/privacy/spans-hard.txt"), 112);
+        assert_eq!(docs.len(), 60);
+        let (mut internal, mut subs) = (0, std::collections::BTreeSet::new());
+        for d in &docs {
+            for g in &d.gold {
+                let piece = &d.text[g.start..g.end];
+                assert!(!piece.trim().is_empty() && !piece.contains('⟦'), "{:?}", piece);
+                if g.kind == "iban" {
+                    assert!(iban_checksum_ok(&piece.replace(' ', "")), "{}", piece);
+                }
+                if g.kind == "internal" {
+                    internal += 1;
+                    subs.insert(g.tag);
+                }
+            }
+        }
+        assert!(internal >= 150, "{}", internal);
+        assert_eq!(subs.into_iter().collect::<Vec<_>>(), vec!["codename", "customer_id", "host"]);
+        // the rules alone know nothing of company internals
+        let s = score(&Harness, docs.into_iter(), 0);
+        let c = kind(&s, "internal");
+        assert!(c.gold > 0 && c.found * 10 < c.gold, "{} of {}", c.found, c.gold);
     }
 
     const SETS: [(&str, &str); 6] = [

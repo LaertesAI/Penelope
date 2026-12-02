@@ -179,7 +179,9 @@ fn guard_count_in(ctx: &Ctx, text: &str, policy: bool) -> (String, usize) {
     }
     // A privacy model between the other models: `roles.filter` names it. It sees the text after the fixed rules and
     // returns a redacted text. A broken answer changes nothing; the fixed rules stay the floor.
-    if let Some(model) = crate::route::model_for(ctx, "filter").cloned() {
+    // With the span assist on, the model never rewrites: it proposes spans after the policy rules (`finish_guard`).
+    let spans = policy && crate::policy::assist(ctx).is_some();
+    if let Some(model) = crate::route::model_for(ctx, "filter").cloned().filter(|_| !spans) {
         if model["model"].is_string() && crate::crew::family_of(&model).is_none() {
             match crate::privacy::model_redact(ctx, &model, &masked) {
                 Ok((more, n)) => { masked = more; hits += n; }
@@ -195,6 +197,17 @@ fn finish_guard(ctx: &Ctx, mut masked: String, mut hits: usize, policy: bool, st
         match crate::policy::rewrite(ctx, &masked) {
             Ok((text, n)) => { masked = text; hits += n; }
             Err(refusal) => return (refusal, 1),
+        }
+        if stats {
+            if let Some(cfg) = crate::policy::assist(ctx) {
+                if let Some(model) = crate::route::model_for(ctx, "filter").filter(|m| m["model"].is_string() && crate::crew::family_of(m).is_none()) {
+                    // fail closed: on any error the text stays as the rules left it
+                    match crate::spans::assist(ctx, model, &cfg, &masked) {
+                        Ok(o) => { masked = o.text; hits += o.masked; }
+                        Err(e) => crate::privacy::note_failure(ctx, &e),
+                    }
+                }
+            }
         }
     }
     if hits > 0 && stats {

@@ -1,0 +1,251 @@
+Subject: Handover ⟦codename|Bluebird⟧
+
+Hola ⟦name|Itziar⟧, hi ⟦name|Merle⟧,
+
+kurzer Handover: Der Cluster ⟦host|wiki.int.example⟧ gehört ab Montag ⟦name|Itziar García⟧. Customer ⟦customer_id|A8231-31⟧ hat ihre Daten in ⟦address|Lerchenstraße 33a, 04109 Leipzig⟧, contacto ⟦phone|+34 96 856 93 62⟧. ⟦name|Merle⟧ bleibt Ansprechpartner für Deutsche Bahn. Gracias, danke, thanks.
+⟦name|Oliver Thornbury⟧
+=====
+[13:28] ⟦name|Tamsin⟧: quick heads-up, ⟦codename|Kastanie⟧ is down on staging again, probably the disk on ⟦host|kafka-eu1.example.internal⟧.
+[14:50] ⟦name|Priya⟧: on it. ⟦name|Whitlow⟧, can you ping the customer (⟦customer_id|KD-22284⟧) before they see it? Their contact is ⟦name|Harry Marchetti⟧, ⟦phone|+44 117 496 0761⟧.
+[14:23] ⟦name|Tamsin⟧: sure. FYI the postmortem template is on status.example.org, and we still use Salesforce for the alerts.
+=====
+Betreff: Rückruf zu ⟦customer_id|SUP-73214⟧
+
+Guten Tag,
+
+⟦name|Marie Wendeler⟧ (Kundennummer ⟦customer_id|A5946-52⟧) hat sich heute früh gemeldet. Das System ⟦codename|Bluebird⟧ zeigt seit dem Update auf Grafana einen Fehler beim Export. Herr ⟦name|Wendeler⟧ ist unter ⟦phone|+49 511 7682 179⟧ oder ⟦email|marie.wendeler@example.de⟧ erreichbar und wohnt laut Stammdaten in ⟦address|Am Mühlenfeld 7, 30159 Hannover⟧.
+Bitte nicht an Telefónica weitergeben, das Thema ist nur intern. Die Logs liegen auf ⟦host|grafana.intern.example⟧.
+
+Viele Grüße
+⟦name|Hedwig⟧
+=====
+Hallo ⟦name|Paul⟧,
+
+danke für den Anruf. Wie besprochen schicke ich dir die Unterlagen zu ⟦codename|Falkenhorst⟧ noch heute. Die Rechnung geht an ⟦name|Jannik Schneider⟧, ⟦address|Kastanienweg 14, 50674 Köln⟧; die Bankverbindung (⟦iban|DE67 8630 5739 3876 6516 38⟧) hat ⟦name|Schneider⟧ gestern bestätigt. Falls Deutsche Bahn nachfragt: wir sprechen nur über das Standardpaket (7700 €).
+
+Beste Grüße
+⟦name|Thorben Brinkhoff⟧
+Tel. ⟦phone|+49 341 9646 139⟧ | ⟦email|paul.sudmeyer@corp.example⟧
+=====
+Kundenfeedback zu ⟦codename|Mosaik⟧ (intern)
+"Die Einführung lief gut", sagt ⟦name|Ottilie Schneider⟧, Kundennummer ⟦customer_id|KD-62246⟧. Allerdings habe die Anbindung an Kubernetes gehakt. ⟦name|Ottilie⟧ lebt in ⟦address|Bahnhofstr. 12, 70173 Stuttgart⟧ und wollte nicht, dass das auf status.example.org auftaucht. Weitergeleitet an ⟦name|Paul⟧.
+=====
+Hey ⟦name|Ruprecht⟧, ich hab den Fix für ⟦codename|Nachtigall⟧ auf ⟦host|db-prod-03.corp.example⟧ gemerged, can you check? ⟦name|Whitlow⟧ says the customer (⟦customer_id|86/6066⟧) sees the old numbers. Bitte kurz anrufen unter ⟦phone|+44 117 496 0494⟧ falls es brennt. Public Repo bleibt unberührt, siehe docs.rs; SAP muss davon nichts wissen.
+=====
+Protokoll Jour fixe, Lisbon
+Teilnehmer: ⟦name|Wiebke Rödenbeck⟧, ⟦name|Felix Tappert⟧, ⟦name|Merle⟧ (remote)
+
+1. ⟦codename|Tundra⟧: ⟦name|Wiebke⟧ berichtet, dass die Migration von ⟦host|crm-stage.int.example⟧ auf die neue Umgebung um zwei Wochen rutscht. ⟦name|Tappert⟧ prüft, ob Rust 1.82 bis dahin reicht.
+2. Kunde ⟦customer_id|CL-8214⟧ will den Vertrag verlängern; Budget laut ⟦name|Merle⟧ etwa 2100 €. Entscheidung durch ⟦name|Lena Hollstein⟧ am Freitag.
+3. Sonstiges: ⟦name|Felix⟧ hat nächste Woche Urlaub, Vertretung übernimmt ⟦name|Merle⟧.
+=====
+Steering meeting notes (Rotterdam)
+Present: ⟦name|Tamsin Clarke⟧, ⟦name|Harry Gallagher⟧, ⟦name|Marchetti⟧.
+- ⟦codename|Lighthouse⟧ goes live on ⟦host|grafana.intern.example⟧ in Q3. ⟦name|Tamsin⟧ owns the cutover.
+- Support: ticket ⟦customer_id|SUP-36306⟧ shows the customer ⟦customer_id|KD-66219⟧ still has the old API key; ⟦name|Harry⟧ will call ⟦name|Chloe Marchetti⟧ on ⟦phone|+44 161 496 0830⟧.
+- Budget: 3100 € approved; Siemens invoice pending. ⟦name|Chloe⟧ to confirm by Friday.
+=====
+Hey ⟦name|Paul⟧, ich hab den Fix für ⟦codename|Panacea⟧ auf ⟦host|artifactory.corp.example⟧ gemerged, can you check? ⟦name|Whitlow⟧ says the customer (⟦customer_id|A6621-91⟧) sees the old numbers. Bitte kurz anrufen unter ⟦phone|+44 117 496 0120⟧ falls es brennt. Public Repo bleibt unberührt, siehe stackoverflow.com; Vodafone muss davon nichts wissen.
+=====
+Reisekostenabrechnung ⟦customer_id|E17908⟧
+⟦name|Anna Hollstein⟧ war am 19.11. in London beim Kunden ⟦customer_id|CL-7630⟧. Erstattung auf ⟦iban|DE86 2925 8087 5461 9999 99⟧. Hotel 7050 €, Zug 2700 €. Fragen an ⟦name|Lena⟧ (⟦phone|+49 221 4131 653⟧). Projekt: ⟦codename|Atlas Reloaded⟧.
+=====
+Gestern hat ⟦name|Jonas⟧ bei ⟦name|Rödenbeck⟧ angerufen, weil die Zugangsdaten für ⟦host|build07.lan.example⟧ nicht mehr passten. ⟦name|Paul⟧ meinte, das liege an ⟦codename|Cinnabar⟧, und hat alles zurückgesetzt. Der Kunde mit der Nummer ⟦customer_id|KD-97687⟧ hat davon nichts mitbekommen. Wenn Vodafone nachfragt, sagen wir nur, es war eine Wartung in Berlin.
+=====
+Nota de recursos humanos (confidencial)
+Empleado ⟦customer_id|E71554⟧: ⟦name|Nacho García⟧, nacido el ⟦birth_date|8 de mayo de 1973⟧, domicilio en ⟦address|Calle del Olmo 12, 3º B, 28012 Madrid⟧. La nómina se ingresa en ⟦iban|ES34 1144 8422 6491 4771 3731⟧. ⟦name|Nacho⟧ se incorpora al equipo de ⟦name|Nacho Villaescusa⟧ para trabajar en ⟦codename|Bluebird⟧. Teléfono personal: ⟦phone|+34 96 826 36 63⟧.
+=====
+HR note (confidential)
+Employee ⟦customer_id|E47747⟧ is ⟦name|Priya Gallagher⟧, date of birth ⟦birth_date|18 July 1969⟧. Home address: ⟦address|5 Calder Mews, Leeds LS2 9JT⟧. Salary paid to ⟦iban|GB90 MGEW 4383 8708 9341 10⟧. ⟦name|Priya⟧ reports to ⟦name|Imogen Pemberton⟧ and will join the ⟦codename|Rotkehlchen⟧ team after the review. Contact: ⟦phone|+44 161 496 0954⟧ or ⟦email|priya.gallagher@corp.example⟧.
+=====
+Steering meeting notes (London)
+Present: ⟦name|Declan Marchetti⟧, ⟦name|Fenwick Okonkwo-Reid⟧, ⟦name|Pemberton⟧.
+- ⟦codename|Sirocco⟧ goes live on ⟦host|wiki.int.example⟧ in Q2. ⟦name|Declan⟧ owns the cutover.
+- Support: ticket ⟦customer_id|SUP-93566⟧ shows the customer ⟦customer_id|KD-14462⟧ still has the old API key; ⟦name|Fenwick⟧ will call ⟦name|Oliver Pemberton⟧ on ⟦phone|+44 29 496 0835⟧.
+- Budget: 6500 € approved; Microsoft invoice pending. ⟦name|Oliver⟧ to confirm by Friday.
+=====
+CRM-Notiz zu ⟦customer_id|KD-54890⟧
+⟦name|Thorben Lindqvist⟧, geboren am ⟦birth_date|27.04.1991⟧, ist im Mai nach ⟦address|Sandkrug 5, 24103 Kiel⟧ gezogen. Zahlungen künftig per Lastschrift von ⟦iban|DE25 4693 4655 8092 4692 78⟧. Steuer-ID laut Antrag: ⟦tax_id⟧. Frau/Herr ⟦name|Lindqvist⟧ wünscht Kontakt nur per ⟦email|thorben.lindqvist@example.de⟧. Interne Einordnung: gehört zum Rollout ⟦codename|Basalt⟧, nicht zu Deutsche Bahn.
+=====
+Kundenfeedback zu ⟦codename|Bluebird⟧ (intern)
+"Die Einführung lief gut", sagt ⟦name|Ottilie Schneider⟧, Kundennummer ⟦customer_id|C-376642⟧. Allerdings habe die Anbindung an Kubernetes gehakt. ⟦name|Ottilie⟧ lebt in ⟦address|Kastanienweg 14, 50674 Köln⟧ und wollte nicht, dass das auf github.com auftaucht. Weitergeleitet an ⟦name|Ruprecht⟧.
+=====
+Incident summary
+At 03:59 ⟦host|wiki.int.example⟧ stopped responding. ⟦name|Hugh⟧ was on call but his pager number (⟦phone|+44 113 496 0605⟧) was out of date, so ⟦name|Rowena Pemberton⟧ picked it up. Affected: ⟦codename|Panacea⟧, customers ⟦customer_id|CL-2923⟧ and ⟦customer_id|65/1261⟧. Root cause was a full disk; we use Rust 1.82 to alert now. Not related to the Siemens outage in Hamburg.
+=====
+Fix timeout in the ⟦codename|Basalt⟧ importer
+
+Reported by ⟦name|Hugh Ashcroft⟧ (⟦email|hugh.ashcroft@corp.example⟧). The job on ⟦host|jenkins.int.example⟧ hit the 27 s limit when customer ⟦customer_id|A5018-32⟧ uploaded more than 8k rows. Raised the limit and added a retry. Tested against Excel on Linux. See also the write-up at registry.npmjs.org. Reviewer: ⟦name|Declan⟧.
+=====
+Protokoll Jour fixe, Hamburg
+Teilnehmer: ⟦name|Felix Müller⟧, ⟦name|Sinje Hollstein⟧, ⟦name|Felix⟧ (remote)
+
+1. ⟦codename|Mosaik⟧: ⟦name|Felix⟧ berichtet, dass die Migration von ⟦host|wiki.int.example⟧ auf die neue Umgebung um zwei Wochen rutscht. ⟦name|Hollstein⟧ prüft, ob Terraform bis dahin reicht.
+2. Kunde ⟦customer_id|CL-4810⟧ will den Vertrag verlängern; Budget laut ⟦name|Felix⟧ etwa 9100 €. Entscheidung durch ⟦name|Jannik Tappert⟧ am Freitag.
+3. Sonstiges: ⟦name|Sinje⟧ hat nächste Woche Urlaub, Vertretung übernimmt ⟦name|Felix⟧.
+=====
+[17:20] ⟦name|Chloe⟧: quick heads-up, ⟦codename|Kastanie⟧ is down on staging again, probably the disk on ⟦host|jenkins.int.example⟧.
+[15:15] ⟦name|Declan⟧: on it. ⟦name|Ashcroft⟧, can you ping the customer (⟦customer_id|81/9579⟧) before they see it? Their contact is ⟦name|Harry Ashcroft⟧, ⟦phone|+44 117 496 0292⟧.
+[10:38] ⟦name|Chloe⟧: sure. FYI the postmortem template is on registry.npmjs.org, and we still use Salesforce for the alerts.
+=====
+Rahmenvereinbarung (Auszug)
+zwischen der Telefónica-Tochter, vertreten durch ⟦name|Merle Fischer⟧, ⟦address|Lerchenstraße 33a, 04109 Leipzig⟧, und unserem Haus, vertreten durch ⟦name|Anna Lindqvist⟧. Vertragsnummer ⟦customer_id|A6244-80⟧. Zahlungen erfolgen auf ⟦iban|DE34 3012 3622 1394 7208 99⟧. Steuer-ID des Vertreters: ⟦tax_id⟧. Gegenstand ist das Vorhaben ⟦codename|Basalt⟧ mit Betrieb auf ⟦host|build07.lan.example⟧; Ansprechpartner für Rückfragen: ⟦email|anna.lindqvist@corp.example⟧, ⟦phone|+49 511 3047 203⟧.
+=====
+Nota de recursos humanos (confidencial)
+Empleado ⟦customer_id|E33883⟧: ⟦name|Álvaro Ledesma⟧, nacido el ⟦birth_date|27 de septiembre de 1984⟧, domicilio en ⟦address|Calle Nueva 7, 41001 Sevilla⟧. La nómina se ingresa en ⟦iban|ES27 2533 5600 1852 4651 8490⟧. ⟦name|Álvaro⟧ se incorpora al equipo de ⟦name|Carmen Ruiz⟧ para trabajar en ⟦codename|Kastanie⟧. Teléfono personal: ⟦phone|+34 95 602 11 86⟧.
+=====
+Hey ⟦name|Thorben⟧, ich hab den Fix für ⟦codename|Marzipan⟧ auf ⟦host|mail-relay2.corp.example⟧ gemerged, can you check? ⟦name|Bennett⟧ says the customer (⟦customer_id|CL-7017⟧) sees the old numbers. Bitte kurz anrufen unter ⟦phone|+44 29 496 0108⟧ falls es brennt. Public Repo bleibt unberührt, siehe registry.npmjs.org; Amazon muss davon nichts wissen.
+=====
+Fix timeout in the ⟦codename|Quicksilver⟧ importer
+
+Reported by ⟦name|Fenwick Marchetti⟧ (⟦email|fenwick.marchetti@corp.example⟧). The job on ⟦host|jenkins.int.example⟧ hit the 75 s limit when customer ⟦customer_id|98/2873⟧ uploaded more than 4k rows. Raised the limit and added a retry. Tested against Terraform on Linux. See also the write-up at stackoverflow.com. Reviewer: ⟦name|Rowena⟧.
+=====
+Subject: Handover ⟦codename|Sirocco⟧
+
+Hola ⟦name|Diego⟧, hi ⟦name|Felix⟧,
+
+kurzer Handover: Der Cluster ⟦host|db-prod-03.corp.example⟧ gehört ab Montag ⟦name|Diego Fernández⟧. Customer ⟦customer_id|C-739173⟧ hat ihre Daten in ⟦address|Kastanienweg 14, 50674 Köln⟧, contacto ⟦phone|+34 96 906 88 69⟧. ⟦name|Felix⟧ bleibt Ansprechpartner für Iberdrola. Gracias, danke, thanks.
+⟦name|Imogen Whitlow⟧
+=====
+Betreff: Rückruf zu ⟦customer_id|SUP-62298⟧
+
+Guten Tag,
+
+⟦name|Felix Schneider⟧ (Kundennummer ⟦customer_id|KD-43321⟧) hat sich heute früh gemeldet. Das System ⟦codename|Kastanie⟧ zeigt seit dem Update auf Postgres 16 einen Fehler beim Export. Herr ⟦name|Schneider⟧ ist unter ⟦phone|+49 221 5020 361⟧ oder ⟦email|felix.schneider@example.de⟧ erreichbar und wohnt laut Stammdaten in ⟦address|Bahnhofstr. 12, 70173 Stuttgart⟧.
+Bitte nicht an Vodafone weitergeben, das Thema ist nur intern. Die Logs liegen auf ⟦host|db-prod-03.corp.example⟧.
+
+Viele Grüße
+⟦name|Lasse⟧
+=====
+Subject: Handover ⟦codename|Helios-2⟧
+
+Hola ⟦name|Marisol⟧, hi ⟦name|Hedwig⟧,
+
+kurzer Handover: Der Cluster ⟦host|db-prod-03.corp.example⟧ gehört ab Montag ⟦name|Marisol Montoya⟧. Customer ⟦customer_id|CL-8177⟧ hat ihre Daten in ⟦address|Kastanienweg 14, 50674 Köln⟧, contacto ⟦phone|+34 96 595 51 70⟧. ⟦name|Hedwig⟧ bleibt Ansprechpartner für Telefónica. Gracias, danke, thanks.
+⟦name|Tamsin Walker⟧
+=====
+Steering meeting notes (London)
+Present: ⟦name|Rowena Bennett⟧, ⟦name|Rowena Gallagher⟧, ⟦name|Walker⟧.
+- ⟦codename|Ostwind⟧ goes live on ⟦host|build07.lan.example⟧ in Q3. ⟦name|Rowena⟧ owns the cutover.
+- Support: ticket ⟦customer_id|SUP-44510⟧ shows the customer ⟦customer_id|77/5530⟧ still has the old API key; ⟦name|Rowena⟧ will call ⟦name|Briony Walker⟧ on ⟦phone|+44 113 496 0404⟧.
+- Budget: 8550 € approved; Telefónica invoice pending. ⟦name|Briony⟧ to confirm by Friday.
+=====
+Last week ⟦name|Imogen⟧ told me that ⟦name|Clarke⟧ had already moved the ⟦codename|Falkenhorst⟧ files to ⟦host|db-prod-03.corp.example⟧, but nobody had updated the runbook. I asked ⟦name|Callum⟧ to do it today. The customer behind ⟦customer_id|KD-60605⟧ is getting impatient, and ⟦name|Briony Gallagher⟧ from their side wrote twice. For the record, our public docs on docs.rs say nothing about this and should not.
+=====
+HR note (confidential)
+Employee ⟦customer_id|E63760⟧ is ⟦name|Imogen Clarke⟧, date of birth ⟦birth_date|17 July 1983⟧. Home address: ⟦address|17 Harcourt Road, Bristol BS1 4DJ⟧. Salary paid to ⟦iban|GB22 SJYF 1063 9656 0469 57⟧. ⟦name|Imogen⟧ reports to ⟦name|Priya Bennett⟧ and will join the ⟦codename|Basalt⟧ team after the review. Contact: ⟦phone|+44 161 496 0658⟧ or ⟦email|imogen.clarke@corp.example⟧.
+=====
+2026-11-26 14:54:07 INFO  deploy gestartet von ⟦email|anna.tappert@corp.example⟧ auf ⟦host|grafana.intern.example⟧
+2026-11-14 14:07:19 WARN  Verbindung zu ⟦host|kafka-eu1.example.internal⟧ langsam (1.8 s)
+2026-11-14 14:07:44 INFO  Kundenimport ⟦customer_id|C-402520⟧ abgeschlossen, 412 Zeilen
+Kommentar von ⟦name|Anna⟧: Das ist ⟦codename|Mosaik⟧, bitte nicht in den Release-Notes erwähnen. Für Rückfragen ⟦phone|+49 40 5531 740⟧.
+=====
+Personalnotiz, vertraulich
+Mitarbeiter ⟦customer_id|E42441⟧: ⟦name|Tilmann Schneider⟧, ⟦birth_date|01.11.1975⟧. Wohnanschrift ⟦address|Sandkrug 5, 24103 Kiel⟧, privat erreichbar unter ⟦phone|+49 511 2585 450⟧. Gehalt wird an ⟦iban|DE98 4043 4281 2561 7685 32⟧ überwiesen. ⟦name|Tilmann⟧ wechselt im Juli in das Team von ⟦name|Marie⟧ und arbeitet dann an ⟦codename|Zugvogel⟧. Das Zeugnis schreibt ⟦name|Thorben Rödenbeck⟧.
+=====
+Account note ⟦customer_id|C-735669⟧
+⟦name|Oliver Haddad⟧ (born ⟦birth_date|14 January 1981⟧) moved to ⟦address|9 Fenner Lane, Cardiff CF10 3AT⟧ last month. Pays by direct debit from ⟦iban|GB73 DTZP 8649 8769 5821 39⟧. Prefers email: ⟦email|oliver.haddad@example.com⟧; mobile ⟦phone|+44 117 496 0512⟧. Mentioned that Amazon is also bidding for the ⟦codename|Nachtigall⟧ contract, so keep this internal. Next call: ⟦name|Callum⟧ on Thursday.
+=====
+⟦name|Nacho⟧: Oye, ¿viste lo de ⟦codename|Kolibri⟧? El despliegue en ⟦host|crm-stage.int.example⟧ falló otra vez.
+⟦name|Lucía⟧: Sí, ⟦name|Montoya⟧, ya hablé con el cliente ⟦customer_id|KD-55355⟧. Su contacto es ⟦name|Nacho García⟧, ⟦phone|+34 91 202 76 96⟧.
+⟦name|Nacho⟧: Vale. Documenté todo en stackoverflow.com y actualicé Kafka. SAP sigue preguntando por el precio, unos 9450 €.
+=====
+Fix timeout in the ⟦codename|Helios-2⟧ importer
+
+Reported by ⟦name|Oliver Marchetti⟧ (⟦email|oliver.marchetti@corp.example⟧). The job on ⟦host|wiki.int.example⟧ hit the 86 s limit when customer ⟦customer_id|A4431-13⟧ uploaded more than 8k rows. Raised the limit and added a retry. Tested against Kafka on Linux. See also the write-up at status.example.org. Reviewer: ⟦name|Grace⟧.
+=====
+Nota de recursos humanos (confidencial)
+Empleado ⟦customer_id|E91707⟧: ⟦name|Itziar García⟧, nacido el ⟦birth_date|4 de marzo de 1960⟧, domicilio en ⟦address|Calle Nueva 7, 41001 Sevilla⟧. La nómina se ingresa en ⟦iban|ES28 0909 7721 2220 9440 9062⟧. ⟦name|Itziar⟧ se incorpora al equipo de ⟦name|Nacho Barrenechea⟧ para trabajar en ⟦codename|Odysseus⟧. Teléfono personal: ⟦phone|+34 95 681 57 48⟧.
+=====
+Resumen de la llamada
+El cliente ⟦name|Soledad Ledesma⟧ (cliente nº ⟦customer_id|CL-5197⟧) llamó esta mañana por un problema con ⟦codename|Lighthouse⟧. Vive en ⟦address|Paseo de Gracia 101, 08008 Barcelona⟧ y se puede contactar en el ⟦phone|+34 95 894 19 58⟧ o por correo, ⟦email|soledad.ledesma@example.es⟧. Nació el ⟦birth_date|19 de agosto de 1975⟧. Pidió que no se lo cuenten a Amazon. El servidor afectado es ⟦host|wiki.int.example⟧. Seguimiento: ⟦name|Pablo⟧ le devuelve la llamada mañana.
+=====
+Account note ⟦customer_id|99/5234⟧
+⟦name|Chloe Walker⟧ (born ⟦birth_date|22 April 1999⟧) moved to ⟦address|221 Marlowe Street, Manchester M1 5AN⟧ last month. Pays by direct debit from ⟦iban|GB50 WJTU 2328 0037 3151 84⟧. Prefers email: ⟦email|chloe.walker@example.com⟧; mobile ⟦phone|+44 29 496 0496⟧. Mentioned that Deutsche Bahn is also bidding for the ⟦codename|Panacea⟧ contract, so keep this internal. Next call: ⟦name|Oliver⟧ on Thursday.
+=====
+#projekt-vertrieb  09:39
+⟦name|Lena⟧: Moin, kurz zum Stand von ⟦codename|Quicksilver⟧. Der Import läuft jetzt auf ⟦host|vpn-gw2.example.internal⟧, aber nur nachts.
+⟦name|Jonas⟧: Gut. ⟦name|Müller⟧ hat gestern mit dem Kunden ⟦customer_id|KD-54894⟧ telefoniert, die wollen bis Ende März live gehen.
+⟦name|Lena⟧: Okay. Ich hab die Doku nach stackoverflow.com verlinkt und Salesforce aktualisiert. Deutsche Bahn fragt übrigens schon wieder nach dem Preis (1850 €).
+⟦name|Jonas⟧: Ich ruf ⟦name|Müller⟧ gleich an, Nummer habe ich: ⟦phone|+49 341 9215 662⟧.
+=====
+CRM-Notiz zu ⟦customer_id|A2369-21⟧
+⟦name|Jonas Tappert⟧, geboren am ⟦birth_date|14.02.1963⟧, ist im Mai nach ⟦address|Lerchenstraße 33a, 04109 Leipzig⟧ gezogen. Zahlungen künftig per Lastschrift von ⟦iban|DE23 6983 6565 2068 5708 44⟧. Steuer-ID laut Antrag: ⟦tax_id⟧. Frau/Herr ⟦name|Tappert⟧ wünscht Kontakt nur per ⟦email|jonas.tappert@example.de⟧. Interne Einordnung: gehört zum Rollout ⟦codename|Odysseus⟧, nicht zu Vodafone.
+=====
+Resumen de la llamada
+El cliente ⟦name|Soledad Ledesma⟧ (cliente nº ⟦customer_id|C-878004⟧) llamó esta mañana por un problema con ⟦codename|Atlas Reloaded⟧. Vive en ⟦address|Calle Nueva 7, 41001 Sevilla⟧ y se puede contactar en el ⟦phone|+34 93 741 15 78⟧ o por correo, ⟦email|soledad.ledesma@example.es⟧. Nació el ⟦birth_date|3 de septiembre de 1986⟧. Pidió que no se lo cuenten a Vodafone. El servidor afectado es ⟦host|jenkins.int.example⟧. Seguimiento: ⟦name|Itziar⟧ le devuelve la llamada mañana.
+=====
+[11:19] ⟦name|Briony⟧: quick heads-up, ⟦codename|Bluebird⟧ is down on staging again, probably the disk on ⟦host|mail-relay2.corp.example⟧.
+[17:42] ⟦name|Hugh⟧: on it. ⟦name|Pemberton⟧, can you ping the customer (⟦customer_id|70/9037⟧) before they see it? Their contact is ⟦name|Harry Clarke⟧, ⟦phone|+44 113 496 0713⟧.
+[16:29] ⟦name|Briony⟧: sure. FYI the postmortem template is on docs.rs, and we still use Kafka for the alerts.
+=====
+Incident summary
+At 02:59 ⟦host|mail-relay2.corp.example⟧ stopped responding. ⟦name|Briony⟧ was on call but his pager number (⟦phone|+44 113 496 0877⟧) was out of date, so ⟦name|Declan Pemberton⟧ picked it up. Affected: ⟦codename|Marzipan⟧, customers ⟦customer_id|CL-7377⟧ and ⟦customer_id|CL-8783⟧. Root cause was a full disk; we use Slack to alert now. Not related to the Siemens outage in Rotterdam.
+=====
+Resumen de la llamada
+El cliente ⟦name|Nacho Fernández⟧ (cliente nº ⟦customer_id|CL-2029⟧) llamó esta mañana por un problema con ⟦codename|Kastanie⟧. Vive en ⟦address|Avenida de la Paz 48, 46003 Valencia⟧ y se puede contactar en el ⟦phone|+34 91 915 69 36⟧ o por correo, ⟦email|nacho.fernandez@example.es⟧. Nació el ⟦birth_date|19 de septiembre de 1989⟧. Pidió que no se lo cuenten a Telefónica. El servidor afectado es ⟦host|jenkins.int.example⟧. Seguimiento: ⟦name|Diego⟧ le devuelve la llamada mañana.
+=====
+Subject: Handover ⟦codename|Sirocco⟧
+
+Hola ⟦name|Lucía⟧, hi ⟦name|Lena⟧,
+
+kurzer Handover: Der Cluster ⟦host|mail-relay2.corp.example⟧ gehört ab Montag ⟦name|Lucía Fernández⟧. Customer ⟦customer_id|CL-8512⟧ hat ihre Daten in ⟦address|Am Mühlenfeld 7, 30159 Hannover⟧, contacto ⟦phone|+34 91 431 12 37⟧. ⟦name|Lena⟧ bleibt Ansprechpartner für Siemens. Gracias, danke, thanks.
+⟦name|Harry Pemberton⟧
+=====
+Personalnotiz, vertraulich
+Mitarbeiter ⟦customer_id|E97909⟧: ⟦name|Jonas Hollstein⟧, ⟦birth_date|25.06.1957⟧. Wohnanschrift ⟦address|Lerchenstraße 33a, 04109 Leipzig⟧, privat erreichbar unter ⟦phone|+49 30 6119 551⟧. Gehalt wird an ⟦iban|DE15 7967 7263 8972 8444 33⟧ überwiesen. ⟦name|Jonas⟧ wechselt im Juli in das Team von ⟦name|Sinje⟧ und arbeitet dann an ⟦codename|Helios-2⟧. Das Zeugnis schreibt ⟦name|Anna Tappert⟧.
+=====
+Postmortem Mittwochnacht
+
+Um 02:28 fiel ⟦host|db-prod-03.corp.example⟧ aus. Bereitschaft hatte ⟦name|Marie Weber⟧, der erst gegen halb vier reagierte, weil die Nummer im Plan (⟦phone|+49 511 4025 229⟧) veraltet war. Betroffen waren ⟦codename|Tundra⟧ und der Kunde ⟦customer_id|A1030-73⟧. ⟦name|Anna⟧ hat den Dienst neu gestartet und später ⟦name|Marie⟧ den Zugang zu ⟦host|jenkins.int.example⟧ entzogen, bis das Rotationsskript lief.
+Lehre: Telefonliste prüfen, Monitoring in Rust 1.82 anpassen. Kein Zusammenhang mit Microsoft.
+=====
+Last week ⟦name|Hugh⟧ told me that ⟦name|Okonkwo-Reid⟧ had already moved the ⟦codename|Quicksilver⟧ files to ⟦host|mail-relay2.corp.example⟧, but nobody had updated the runbook. I asked ⟦name|Imogen⟧ to do it today. The customer behind ⟦customer_id|C-222900⟧ is getting impatient, and ⟦name|Declan Walker⟧ from their side wrote twice. For the record, our public docs on registry.npmjs.org say nothing about this and should not.
+=====
+#projekt-ops  09:36
+⟦name|Jonas⟧: Moin, kurz zum Stand von ⟦codename|Tundra⟧. Der Import läuft jetzt auf ⟦host|crm-stage.int.example⟧, aber nur nachts.
+⟦name|Ottilie⟧: Gut. ⟦name|Fischer⟧ hat gestern mit dem Kunden ⟦customer_id|A7391-86⟧ telefoniert, die wollen bis Ende Juni live gehen.
+⟦name|Jonas⟧: Okay. Ich hab die Doku nach status.example.org verlinkt und Rust 1.82 aktualisiert. Telefónica fragt übrigens schon wieder nach dem Preis (3100 €).
+⟦name|Ottilie⟧: Ich ruf ⟦name|Weber⟧ gleich an, Nummer habe ich: ⟦phone|+49 511 9526 452⟧.
+=====
+Reisekostenabrechnung ⟦customer_id|E47746⟧
+⟦name|Ottilie Schneider⟧ war am 25.11. in Rotterdam beim Kunden ⟦customer_id|CL-1452⟧. Erstattung auf ⟦iban|DE89 9332 5557 2906 3919 97⟧. Hotel 7900 €, Zug 4000 €. Fragen an ⟦name|Anna⟧ (⟦phone|+49 40 5059 596⟧). Projekt: ⟦codename|Ostwind⟧.
+=====
+⟦name|Itziar⟧: Oye, ¿viste lo de ⟦codename|Quicksilver⟧? El despliegue en ⟦host|wiki.int.example⟧ falló otra vez.
+⟦name|Álvaro⟧: Sí, ⟦name|Villaescusa⟧, ya hablé con el cliente ⟦customer_id|C-454238⟧. Su contacto es ⟦name|Joaquín Ledesma⟧, ⟦phone|+34 95 797 39 79⟧.
+⟦name|Itziar⟧: Vale. Documenté todo en registry.npmjs.org y actualicé Grafana. SAP sigue preguntando por el precio, unos 5200 €.
+=====
+⟦name|Soledad⟧: Oye, ¿viste lo de ⟦codename|Lighthouse⟧? El despliegue en ⟦host|grafana.intern.example⟧ falló otra vez.
+⟦name|Soledad⟧: Sí, ⟦name|Castillo⟧, ya hablé con el cliente ⟦customer_id|C-249502⟧. Su contacto es ⟦name|Rafael García⟧, ⟦phone|+34 96 796 57 84⟧.
+⟦name|Soledad⟧: Vale. Documenté todo en stackoverflow.com y actualicé Excel. Vodafone sigue preguntando por el precio, unos 8550 €.
+=====
+2026-11-24 14:23:07 INFO  deploy gestartet von ⟦email|jannik.schneider@corp.example⟧ auf ⟦host|kafka-eu1.example.internal⟧
+2026-11-14 14:07:19 WARN  Verbindung zu ⟦host|artifactory.corp.example⟧ langsam (1.8 s)
+2026-11-14 14:07:44 INFO  Kundenimport ⟦customer_id|KD-81933⟧ abgeschlossen, 412 Zeilen
+Kommentar von ⟦name|Jannik⟧: Das ist ⟦codename|Panacea⟧, bitte nicht in den Release-Notes erwähnen. Für Rückfragen ⟦phone|+49 30 6374 729⟧.
+=====
+Rahmenvereinbarung (Auszug)
+zwischen der Siemens-Tochter, vertreten durch ⟦name|Hedwig Brinkhoff⟧, ⟦address|Am Mühlenfeld 7, 30159 Hannover⟧, und unserem Haus, vertreten durch ⟦name|Felix Müller⟧. Vertragsnummer ⟦customer_id|A7814-27⟧. Zahlungen erfolgen auf ⟦iban|DE55 4833 1549 1365 7786 51⟧. Steuer-ID des Vertreters: ⟦tax_id⟧. Gegenstand ist das Vorhaben ⟦codename|Mosaik⟧ mit Betrieb auf ⟦host|build07.lan.example⟧; Ansprechpartner für Rückfragen: ⟦email|felix.muller@corp.example⟧, ⟦phone|+49 221 6759 168⟧.
+=====
+Account note ⟦customer_id|A9502-63⟧
+⟦name|Imogen Thornbury⟧ (born ⟦birth_date|4 November 1983⟧) moved to ⟦address|9 Fenner Lane, Cardiff CF10 3AT⟧ last month. Pays by direct debit from ⟦iban|GB67 CLEB 0296 5046 4589 62⟧. Prefers email: ⟦email|imogen.thornbury@example.com⟧; mobile ⟦phone|+44 113 496 0591⟧. Mentioned that Microsoft is also bidding for the ⟦codename|Lighthouse⟧ contract, so keep this internal. Next call: ⟦name|Tamsin⟧ on Thursday.
+=====
+Postmortem Samstagnacht
+
+Um 02:16 fiel ⟦host|grafana.intern.example⟧ aus. Bereitschaft hatte ⟦name|Jannik Schneider⟧, der erst gegen halb vier reagierte, weil die Nummer im Plan (⟦phone|+49 221 8980 626⟧) veraltet war. Betroffen waren ⟦codename|Zugvogel⟧ und der Kunde ⟦customer_id|44/1076⟧. ⟦name|Merle⟧ hat den Dienst neu gestartet und später ⟦name|Jannik⟧ den Zugang zu ⟦host|crm-stage.int.example⟧ entzogen, bis das Rotationsskript lief.
+Lehre: Telefonliste prüfen, Monitoring in Terraform anpassen. Kein Zusammenhang mit Iberdrola.
+=====
+Resumen de la llamada
+El cliente ⟦name|Elena Montoya⟧ (cliente nº ⟦customer_id|A1938-91⟧) llamó esta mañana por un problema con ⟦codename|Bluebird⟧. Vive en ⟦address|Avenida de la Paz 48, 46003 Valencia⟧ y se puede contactar en el ⟦phone|+34 95 748 21 39⟧ o por correo, ⟦email|elena.montoya@example.es⟧. Nació el ⟦birth_date|11 de diciembre de 1989⟧. Pidió que no se lo cuenten a Siemens. El servidor afectado es ⟦host|db-prod-03.corp.example⟧. Seguimiento: ⟦name|Joaquín⟧ le devuelve la llamada mañana.
+=====
+Hey ⟦name|Sinje⟧, ich hab den Fix für ⟦codename|Bluebird⟧ auf ⟦host|db-prod-03.corp.example⟧ gemerged, can you check? ⟦name|Gallagher⟧ says the customer (⟦customer_id|94/7049⟧) sees the old numbers. Bitte kurz anrufen unter ⟦phone|+44 117 496 0579⟧ falls es brennt. Public Repo bleibt unberührt, siehe status.example.org; Deutsche Bahn muss davon nichts wissen.
+=====
+Hallo ⟦name|Ruprecht⟧,
+
+danke für den Anruf. Wie besprochen schicke ich dir die Unterlagen zu ⟦codename|Rotkehlchen⟧ noch heute. Die Rechnung geht an ⟦name|Tilmann Südmeyer⟧, ⟦address|Bahnhofstr. 12, 70173 Stuttgart⟧; die Bankverbindung (⟦iban|DE66 6617 3972 8814 0361 91⟧) hat ⟦name|Südmeyer⟧ gestern bestätigt. Falls Telefónica nachfragt: wir sprechen nur über das Standardpaket (1550 €).
+
+Beste Grüße
+⟦name|Wiebke Südmeyer⟧
+Tel. ⟦phone|+49 30 9258 429⟧ | ⟦email|ruprecht.weber@corp.example⟧
+=====
+Gestern hat ⟦name|Hedwig⟧ bei ⟦name|Fischer⟧ angerufen, weil die Zugangsdaten für ⟦host|db-prod-03.corp.example⟧ nicht mehr passten. ⟦name|Anna⟧ meinte, das liege an ⟦codename|Falkenhorst⟧, und hat alles zurückgesetzt. Der Kunde mit der Nummer ⟦customer_id|CL-9671⟧ hat davon nichts mitbekommen. Wenn SAP nachfragt, sagen wir nur, es war eine Wartung in Rotterdam.
