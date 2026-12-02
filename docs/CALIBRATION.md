@@ -24,6 +24,8 @@ Each variant changes one factor of the default.
 | `default` | native tool calls, full tool list, the model's default effort, the 11 rules of `backend::rules`, the task's `max_steps` as round cap | every model |
 | `text` | tool calls as text blocks; the tool list moves into the system prompt, the API tool field stays empty, results return as one user message of `<tool_response>` blocks. The parser reads Hermes `<tool_call>` JSON, GLM's `<arg_key>` pairs and DeepSeek's DSML | HTTP models |
 | `index` | the Mitos index of the tool list (name, first sentence, empty schema) plus `tool_describe`, which returns full schemas | HTTP models |
+| `hybrid` | full schemas for the core tools (`calibrate::CORE_TOOLS`, plus `main.core_tools`), index entries for the rest, `tool_describe`, and a repair: a call to an indexed tool that skipped `tool_describe` runs when it fits the full schema, and returns the schema with the error in the same round when it does not | HTTP models |
+| `index-lazy` | the index for every tool with the same repair (named with `--variants`) | HTTP models; the claude command through the MCP server |
 | `effort-low` | effort `low` | models whose default effort is `high` and that have `low` |
 | `prompt-short` | a 6-line system prompt; line 2 is rule 2 of `backend::rules` for the `delegate` setting | every model |
 | `rounds-24` | 24 tool-call rounds per turn in place of the task's `max_steps` (12 on the hard set) | HTTP models |
@@ -412,3 +414,12 @@ stored pre-fix default rows of `~/.penelope/tmp/deepseek/stopgreen-r2*` (76 pass
    come after the last change (zero-cost count on the 60 runs). Claim: on DeepSeek with a working `run`, `stop-green`
    saves 25 % to 35 % of the rounds per passing run and no more than 39 % (the replay ceiling from before PR 70).
    It is rejected when the saving is below 15 % or above 45 %. Cheapest test: tests 3 and 4 as predicted, no new run.
+
+## Hybrid tool list (2026-12-02)
+
+`hybrid` is a regular variant for HTTP models, so `select` can make it the model's default (at least 20 % fewer tokens
+at equal passes). Paired, DeepSeek V4.1 Flash, 50 tasks (`hard_calib` 20 and `hard_holdout` 30): default 49 of 50,
+index 44, hybrid 50, index-lazy 46. Tokens per passed task: default 151,567, index 74,727 (-50.7 %), hybrid 80,055
+(-47.2 %, 95 % interval -50.7 to -43.6). Hybrid against default: 0 lost, 1 won (McNemar p = 1.000). The claude command
+(Haiku 5.5, 20 tasks) shows no change in counted tokens (+6.3 %), so `hybrid` is a `--variants` option there, not a
+regular variant. The result file and the method are in the research repository, Paper 111.

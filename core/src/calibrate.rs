@@ -122,6 +122,9 @@ pub fn variants(provider: &str, model: &str) -> Vec<Variant> {
     if provider != "claude-cli" {
         out.push(Variant { name: "text".into(), tool_format: "text".into(), ..base.clone() });
         out.push(Variant { name: "index".into(), tool_list: "index".into(), ..base.clone() });
+        // Full schemas for the core tools, index entries for the rest, and a wrong call returns its schema. Paper 111:
+        // -47 % tokens per passed task on 50 paired tasks, so the selection can make it the model's default.
+        out.push(Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..base.clone() });
     }
     let levels = crate::providers::efforts(provider, model);
     if default_effort == "high" && levels.contains(&"low") {
@@ -146,9 +149,7 @@ pub fn extra_variants(provider: &str, model: &str) -> Vec<Variant> {
         return ["index", "hybrid", "index-lazy"].iter().map(|n| Variant { name: n.to_string(), tool_list: n.to_string(), ..base.clone() }).collect();
     }
     let mut out = vec![Variant { name: "stop-green".into(), stop: "green".into(), ..base.clone() }];
-    // `hybrid`: the core tools keep full schemas, the rest gets an index, and a wrong call to an indexed tool returns its
-    // schema. `index-lazy`: the same repair with an index for every tool. Named explicitly via --variants.
-    out.push(Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..base.clone() });
+    // `index-lazy`: an index for every tool, and a wrong call to an indexed tool returns its schema. Named explicitly via --variants.
     out.push(Variant { name: "index-lazy".into(), tool_list: "index-lazy".into(), ..base.clone() });
     // Two deliberate two-factor combinations (research loop 3, H6 and H7): the tool index or the text format with low effort.
     if effort == "high" && crate::providers::efforts(provider, model).contains(&"low") {
@@ -1176,7 +1177,7 @@ mod tests {
     fn variants_change_one_factor_each() {
         let v = variants("opencode", "glm-5.3");
         let names: Vec<&str> = v.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, ["default", "text", "index", "effort-low", "prompt-short", "rounds-24"]);
+        assert_eq!(names, ["default", "text", "index", "hybrid", "effort-low", "prompt-short", "rounds-24"]);
         assert_eq!(v[0].effort, "high");
         for x in &v[1..] {
             let diffs = [x.tool_format != v[0].tool_format, x.tool_list != v[0].tool_list, x.effort != v[0].effort, x.prompt != v[0].prompt, x.rounds != v[0].rounds,
@@ -1620,13 +1621,12 @@ mod tests {
         let base = variants("opencode", "deepseek-v4.1-flash");
         assert!(!base.iter().any(|v| v.name == "stop-green"), "a plain calibration leaves it out");
         let extra = extra_variants("opencode", "deepseek-v4.1-flash");
-        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "hybrid", "index-lazy", "index-effort-low", "text-effort-low"]);
-        let hybrid = &extra[1];
-        assert_eq!((hybrid.tool_list.as_str(), hybrid.stop.as_str()), ("hybrid", ""));
-        assert_eq!(extra[2].tool_list, "index-lazy");
-        let combo = &extra[3];
+        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-lazy", "index-effort-low", "text-effort-low"]);
+        assert!(base.iter().any(|v| v.name == "hybrid" && v.tool_list == "hybrid"), "hybrid is a regular variant");
+        assert_eq!(extra[1].tool_list, "index-lazy");
+        let combo = &extra[2];
         assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
-        let combo = &extra[4];
+        let combo = &extra[3];
         assert_eq!((combo.tool_format.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("text", "low", ""));
         let x = &extra[0];
         assert_eq!(x.name, "stop-green");
