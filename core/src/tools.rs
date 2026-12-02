@@ -200,11 +200,43 @@ fn finish_guard(ctx: &Ctx, mut masked: String, mut hits: usize, policy: bool, st
         }
         if stats {
             if let Some(cfg) = crate::policy::assist(ctx) {
-                if let Some(model) = crate::route::model_for(ctx, "filter").filter(|m| m["model"].is_string() && crate::crew::family_of(m).is_none()) {
-                    // fail closed: on any error the text stays as the rules left it
-                    match crate::spans::assist(ctx, model, &cfg, &masked) {
-                        Ok(o) => { masked = o.text; hits += o.masked; }
-                        Err(e) => crate::privacy::note_failure(ctx, &e),
+                let block = cfg.on_failure == crate::spans::OnFailure::Block;
+                let refuse = |why: &str| format!("NOT sent. The privacy span assist (on_failure: block) could not check this text: {}. It did not go to a model. (penelope privacy policy show)",
+                                                 why.chars().take(160).collect::<String>());
+                match crate::route::model_for(ctx, "filter").filter(|m| m["model"].is_string() && crate::crew::family_of(m).is_none()) {
+                    Some(model) => match crate::spans::assist(ctx, model, &cfg, &masked) {
+                        Ok(o) => {
+                            if o.truncated {
+                                let why = format!("the text is over {} bytes and only the first {} were read", crate::spans::READ_LIMIT, crate::spans::READ_LIMIT);
+                                crate::privacy::note_failure(ctx, &why);
+                                if block {
+                                    return (refuse(&why), 1);
+                                }
+                            }
+                            if o.capped {
+                                let why = "the span model asked to mask more than 40 % of the text".to_string();
+                                crate::privacy::note_failure(ctx, &why);
+                                if block {
+                                    return (refuse(&why), 1);
+                                }
+                            }
+                            masked = o.text;
+                            hits += o.masked;
+                        }
+                        // on_failure pass: the text stays as the rules left it, and the failure is counted
+                        Err(e) => {
+                            crate::privacy::note_failure(ctx, &e);
+                            if block {
+                                return (refuse(&e), 1);
+                            }
+                        }
+                    },
+                    None => {
+                        let why = "roles.filter names no usable model (a Laertes family model does not count)";
+                        crate::privacy::note_failure(ctx, why);
+                        if block {
+                            return (refuse(why), 1);
+                        }
                     }
                 }
             }

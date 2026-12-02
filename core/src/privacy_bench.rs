@@ -1335,7 +1335,7 @@ pub fn cli(ctx: &crate::config::Ctx, args: &[String]) -> Result<String, String> 
                 }
                 let lines: Vec<serde_json::Value> = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))?
                     .lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(|e| format!("{}: {}", path, e))).collect::<Result<_, _>>()?;
-                let det = FromFile { lines, cfg: crate::spans::Assist { max_span: number(args, "--max-span", crate::spans::MAX_SPAN as u64)? as usize, timeout_ms: 0 },
+                let det = FromFile { lines, cfg: crate::spans::Assist { max_span: number(args, "--max-span", crate::spans::MAX_SPAN as u64)? as usize, timeout_ms: 0, ..Default::default() },
                                      next: Default::default(), recs: Default::default(), label: value(args, "--label").unwrap_or("file").to_string() };
                 name = det.name();
                 s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);
@@ -1364,7 +1364,7 @@ filter model, or add --cloud to send them anyway.", model["base_url"].as_str().u
                 }
                 if spans_mode {
                     let cfg = crate::spans::Assist { max_span: number(args, "--max-span", crate::spans::MAX_SPAN as u64)? as usize,
-                                                     timeout_ms: number(args, "--timeout-ms", 20_000)? };
+                                                     timeout_ms: number(args, "--timeout-ms", 20_000)?, ..Default::default() };
                     let det = WithSpans { ctx, model, cfg, recs: Default::default() };
                     name = det.name();
                     s = score(&Viewed { inner: &det, view }, docs.into_iter(), keep);

@@ -1177,7 +1177,18 @@ fn show(ctx: &Ctx) -> Result<String, String> {
         out.push_str(&format!("ignored: {}\n", p));
     }
     match &policy.assist {
-        Some(a) => out.push_str(&format!("assist: spans (a model of roles.filter proposes extra spans, the rules redact them; longest span {} characters, timeout {} ms)\n", a.max_span, a.timeout_ms)),
+        Some(a) => {
+            let inactive = if ctx.cfg["privacy"].as_str() == Some("off") {
+                Some("privacy is off")
+            } else if !crate::route::model_for(ctx, "filter").map_or(false, |m| m["model"].is_string() && crate::crew::family_of(m).is_none()) {
+                Some("no filter model")
+            } else {
+                None
+            };
+            out.push_str(&format!("assist: spans{} (a model of roles.filter proposes extra spans, the rules redact them; longest span {} characters, timeout {} ms, on failure {}; reads the first {} bytes of a text)\n",
+                                  inactive.map(|w| format!(" (inactive: {})", w)).unwrap_or_default(), a.max_span, a.timeout_ms,
+                                  if a.on_failure == crate::spans::OnFailure::Block { "block" } else { "pass" }, crate::spans::READ_LIMIT));
+        }
         None => out.push_str("assist: off\n"),
     }
     out.push_str("The values of a rule are not printed.\n");
@@ -1261,7 +1272,7 @@ mod tests {
         let user = parse_raw(&json!({"assist": "off"}), Layer::User).unwrap();
         let project = parse_raw(&json!({"assist": {"mode": "spans", "timeout_ms": 3000}}), Layer::Project).unwrap();
         let p = Policy::assemble(vec![(Layer::Org, Some(org)), (Layer::User, Some(user)), (Layer::Project, Some(project))]);
-        assert_eq!(p.assist, Some(crate::spans::Assist { max_span: 40, timeout_ms: 8000 }), "the organization file decides");
+        assert_eq!(p.assist, Some(crate::spans::Assist { max_span: 40, timeout_ms: 8000, ..Default::default() }), "the organization file decides");
         let only_user = Policy::assemble(vec![(Layer::User, Some(parse_raw(&json!({"assist": "off"}), Layer::User).unwrap())),
                                               (Layer::Project, Some(parse_raw(&json!({"assist": "spans"}), Layer::Project).unwrap()))]);
         assert!(only_user.assist.is_some(), "a project file may switch it on, off in the user file is no decision");
