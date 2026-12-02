@@ -395,32 +395,39 @@ fn add(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
     let dir = clusters_dir(ctx).join(&cluster);
     fs::create_dir_all(&dir).map_err(|e| Fail::Refused(format!("NOT added. cannot create {}: {}", dir.display(), e)))?;
     let _lock = crate::fslock::Lock::take(&dir, "memory.lock").map_err(|e| Fail::Refused(format!("NOT added. {}", e)))?;
-    // The claim goes into the DAG first: a bad evidence path or an unknown parent refuses the call before the log is touched.
-    let claim = crate::merkle_mem::append(ctx, crate::merkle_mem::ClaimInput { ent: ent.clone(), att: att.clone(), val: val.clone(), level, parents, evidence, worker })
-        .map_err(|e| Fail::Refused(format!("NOT added. {}", e)))?;
-    let text = format!("\n## memory · {}\nENT: {}\nATT: {}\nVAL: {}\nSRC: mcp\nREF: {}\nCLAIM: {}\n", ent, ent, att, val, reference, claim.hash);
-    // The same two appends as clusters::mem_put: memory.md is the prompt view, memory.log the event log.
-    fs::OpenOptions::new().create(true).append(true).open(dir.join("memory.md"))
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .map_err(|e| Fail::Refused(format!("NOT added. cannot write memory.md: {}", e)))?;
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let line = json!({"t": t, "C": cluster, "L": level, "text": text}).to_string();
-    let log = dir.join("memory.log");
-    // A torn last line (no newline) is closed first, so the new entry does not glue to it. The line count is taken
-    // under the lock, so two writers never get the same id.
-    let (newlines, torn) = count_lines(&log);
-    let before = newlines + usize::from(torn);
-    let prefix = if torn { "\n" } else { "" };
-    fs::OpenOptions::new().create(true).append(true).open(&log)
-        .and_then(|mut f| f.write_all(format!("{}{}\n", prefix, line).as_bytes()))
-        .map_err(|e| Fail::Refused(format!("NOT added. cannot write memory.log: {}", e)))?;
-    let n = before + 1;
     let max_level = visible_level(allow_person);
+    // The hash is known before anything is written. Order: memory.md and memory.log first, the claim last, so a
+    // failure never leaves a claim that has no log line. Default parents see only claims the caller may see.
+    let mut written: Option<(String, usize, u64)> = None;
+    let claim = crate::merkle_mem::append_with(ctx, crate::merkle_mem::ClaimInput { ent: ent.clone(), att: att.clone(), val: val.clone(), level, parents, evidence, worker }, max_level, |claim| {
+        let text = format!("\n## memory · {}\nENT: {}\nATT: {}\nVAL: {}\nSRC: mcp\nREF: {}\nCLAIM: {}\n", ent, ent, att, val, reference, claim.hash);
+        // The same two appends as clusters::mem_put: memory.md is the prompt view, memory.log the event log.
+        fs::OpenOptions::new().create(true).append(true).open(dir.join("memory.md"))
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .map_err(|e| format!("cannot write memory.md: {}", e))?;
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let line = json!({"t": t, "C": cluster, "L": level, "text": text}).to_string();
+        let log = dir.join("memory.log");
+        // A torn last line (no newline) is closed first, so the new entry does not glue to it. The line count is taken
+        // under the lock, so two writers never get the same id.
+        let (newlines, torn) = count_lines(&log);
+        let before = newlines + usize::from(torn);
+        let prefix = if torn { "\n" } else { "" };
+        fs::OpenOptions::new().create(true).append(true).open(&log)
+            .and_then(|mut f| f.write_all(format!("{}{}\n", prefix, line).as_bytes()))
+            .map_err(|e| format!("cannot write memory.log: {}", e))?;
+        written = Some((text, before, t));
+        Ok(())
+    }).map_err(|e| Fail::Refused(format!("NOT added. {}", e)))?;
+    let (text, before, t) = written.ok_or_else(|| Fail::Refused("NOT added. the entry was not written".into()))?;
+    let n = before + 1;
     let frontier: Vec<String> = crate::merkle_mem::frontier(ctx, &ent, &att).into_iter().filter(|c| c.level <= max_level).map(|c| c.hash).collect();
     let conflict = crate::merkle_mem::key_conflict(ctx, &ent, &att, max_level);
     let entry = Entry { id: format!("{}:{}", cluster, n), cluster, t, level, text };
     let mut out = entry.json();
-    out["claim"] = json!({"hash": claim.hash, "parents": claim.parents, "frontier": frontier, "conflict": conflict});
+    // Parents the caller may not see (a claim of the person without --allow-person) are not named in the answer.
+    let parents: Vec<String> = claim.parents.iter().filter(|h| crate::merkle_mem::get(ctx, h).is_none_or(|p| p.level <= max_level)).cloned().collect();
+    out["claim"] = json!({"hash": claim.hash, "parents": parents, "frontier": frontier, "conflict": conflict});
     reply(out, level)
 }
 
@@ -1022,6 +1029,39 @@ mod tests {
         assert_eq!(out[3]["error"]["code"], -32602);
         assert_eq!(out[4]["error"]["code"], -32602);
         assert_eq!(payload(&out[5])["id"], "kerkis-memory:1", "the refused calls left no line in the log");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_add_without_allow_person_does_not_name_or_displace_a_claim_of_the_person() {
+        let dir = temp("claim-level3");
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["global_memory"] = json!(dir.join("global").to_string_lossy());
+        let (with, plain) = (profile(&ctx, true), profile(&ctx, false));
+        let args = |val: &str, level: u64| json!({"ENT": "zqpers", "ATT": "owner", "VAL": val, "level": level, "source": "t", "worker": "w1"});
+        let person = payload(&exchange(&with, &[call(1, "memory_add", args("Anna", 3))])[0]);
+        let h3 = person["claim"]["hash"].as_str().unwrap().to_string();
+        let out = payload(&exchange(&plain, &[call(1, "memory_add", args("Bob", 1))])[0]);
+        assert_eq!(out["claim"]["parents"], json!([]), "{}", out);
+        assert!(!out.to_string().contains(&h3), "the hash of the level 3 claim is not in the answer");
+        let frontier = crate::merkle_mem::frontier(&ctx, "zqpers", "owner");
+        assert!(frontier.iter().any(|c| c.hash == h3), "the claim of the person is still in the frontier");
+        assert_eq!(frontier.len(), 2);
+        // the person sees it all: naming the claim explicitly follows it
+        let named = payload(&exchange(&with, &[call(1, "memory_add", json!({"ENT": "zqpers", "ATT": "owner", "VAL": "Cleo", "level": 3, "source": "t", "worker": "w1", "parents": [h3]}))])[0]);
+        assert_eq!(named["claim"]["parents"], json!([h3]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_log_write_leaves_no_claim_behind() {
+        let (dir, p) = server("claim-orphan", false);
+        let log = clusters_dir(&crate::config::load(&dir.join(".penelope"))).join(DEFAULT_CLUSTER).join("memory.log");
+        fs::create_dir_all(&log).unwrap();   // a folder where the log should be: the append fails
+        let out = exchange(&p, &[call(1, "memory_add", json!({"ENT": "zqorph", "ATT": "x", "VAL": "v", "level": 1, "source": "t"}))]);
+        assert!(text_of(&out[0]).starts_with("NOT added"), "{}", text_of(&out[0]));
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(crate::merkle_mem::frontier(&ctx, "zqorph", "x").is_empty(), "no claim without a log line");
         let _ = fs::remove_dir_all(&dir);
     }
 

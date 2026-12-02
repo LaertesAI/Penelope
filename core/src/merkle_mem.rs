@@ -16,7 +16,7 @@
 //! stored attachment (`mitos://attachment/SHA` or `penelope-local://SHA`). For a file the server stores the SHA-256 of
 //! its bytes at write time. The claim is stale when the file is gone or its hash differs today, or when the
 //! attachment left the store. The hash of a file is cached by (path, mtime, size) and recomputed only when one of the
-//! two changed; a rewrite that keeps size and mtime to the nanosecond is not seen.
+//! two changed, or when the mtime was less than 2 s older than the read (a rewrite of the same size in the same tick).
 
 use crate::config::Ctx;
 use serde_json::{json, Map, Value};
@@ -256,6 +256,16 @@ struct Stamped {
     size: u64,
     sha: String,
     runs: u32,
+    /// When the bytes were read, in ns since the epoch.
+    hashed_ns: i128,
+}
+
+/// A cache entry counts only when the mtime is at least this much older than the moment the bytes were read: a file
+/// rewritten with the same size inside one timestamp tick has the same stat (git calls this "racy clean").
+const RACY_NS: i128 = 2_000_000_000;
+
+fn wall_ns() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
 }
 
 fn hash_cache() -> &'static Mutex<HashMap<PathBuf, Stamped>> {
@@ -271,21 +281,22 @@ fn mtime_ns(m: &fs::Metadata) -> i128 {
     }
 }
 
-/// The SHA-256 of a file. The result is cached by (path, mtime in ns, size); the bytes are read again only when the
-/// stat changed. `None` for a missing file or a folder.
+/// The SHA-256 of a file. The result is cached by (path, mtime in ns, size); the bytes are read again when the stat
+/// changed or when the mtime is less than 2 s older than the moment of the last read. `None` for a missing file or a folder.
 pub fn file_sha256(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
     let (mtime, size) = (mtime_ns(&meta), meta.len());
     let runs = {
         let cache = hash_cache().lock().unwrap_or_else(|e| e.into_inner());
         match cache.get(path) {
-            Some(s) if s.mtime_ns == mtime && s.size == size => return Some(s.sha.clone()),
+            Some(s) if s.mtime_ns == mtime && s.size == size && s.mtime_ns + RACY_NS <= s.hashed_ns => return Some(s.sha.clone()),
             Some(s) => s.runs,
             None => 0,
         }
     };
+    let hashed_ns = wall_ns();
     let sha = crate::brief::sha256_hex(&fs::read(path).ok()?);
-    hash_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), Stamped { mtime_ns: mtime, size, sha: sha.clone(), runs: runs + 1 });
+    hash_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), Stamped { mtime_ns: mtime, size, sha: sha.clone(), runs: runs + 1, hashed_ns });
     Some(sha)
 }
 
@@ -356,6 +367,14 @@ pub fn is_stale(ctx: &Ctx, claim: &Claim) -> bool {
 /// is and nothing is written. Without `parents`, a claim that repeats the value, level and evidence of an own frontier
 /// claim is that claim.
 pub fn append(ctx: &Ctx, input: ClaimInput) -> Result<Claim, String> {
+    append_with(ctx, input, 3, |_| Ok(()))
+}
+
+/// Like `append`, with two additions. Default parents and the "same claim" check only see own claims up to
+/// `max_level`, so a claim of the person is never a default parent without `--allow-person`. `before_write` runs under
+/// the lock once the hash is known and before the claim line is written; its error stops the call with nothing written
+/// to the claim log, so a failure never leaves an orphaned claim.
+pub fn append_with(ctx: &Ctx, input: ClaimInput, max_level: u8, before_write: impl FnOnce(&Claim) -> Result<(), String>) -> Result<Claim, String> {
     let (ent, att, val, worker) = (input.ent.trim().to_string(), input.att.trim().to_string(), input.val.trim().to_string(), input.worker.trim().to_string());
     if ent.is_empty() || att.is_empty() || val.is_empty() || worker.is_empty() {
         return Err("ent, att, val and worker must not be empty".to_string());
@@ -375,7 +394,7 @@ pub fn append(ctx: &Ctx, input: ClaimInput) -> Result<Claim, String> {
     let _lock = crate::fslock::Lock::take(&dir, LOCK_NAME)?;
     with_index(ctx, |ix, wal| {
         let key = (ent.clone(), att.clone());
-        let own_frontier = |ix: &DagIndex| -> Vec<Claim> { ix.frontier(&key, 3).into_iter().filter(|c| c.worker == worker).cloned().collect() };
+        let own_frontier = |ix: &DagIndex| -> Vec<Claim> { ix.frontier(&key, max_level).into_iter().filter(|c| c.worker == worker).cloned().collect() };
         let (parents, defaulted) = match &input.parents {
             Some(given) => {
                 let mut p = given.clone();
@@ -394,6 +413,7 @@ pub fn append(ctx: &Ctx, input: ClaimInput) -> Result<Claim, String> {
         };
         if defaulted {
             if let Some(same) = own_frontier(ix).into_iter().find(|c| c.val == val && c.level == input.level && c.evidence_path == evidence_path && c.evidence_sha256 == evidence_sha256) {
+                before_write(&same)?;
                 return Ok(same);
             }
         }
@@ -408,8 +428,11 @@ pub fn append(ctx: &Ctx, input: ClaimInput) -> Result<Claim, String> {
         let mut claim = Claim { hash: String::new(), ent, att, val, level: input.level, parents, evidence_path, evidence_sha256, vclock, worker, t: now() };
         claim.hash = claim.compute_hash();
         if let Some(existing) = ix.get(&claim.hash) {
-            return Ok(existing.clone());
+            let existing = existing.clone();
+            before_write(&existing)?;
+            return Ok(existing);
         }
+        before_write(&claim)?;
         // Under the lock every complete line is in the index, so bytes behind the offset are a torn line: close it.
         let torn = fs::metadata(wal).map(|m| m.len() > ix.offset).unwrap_or(false);
         let line = format!("{}{}\n", if torn { "\n" } else { "" }, claim.json());
@@ -548,7 +571,7 @@ mod tests {
         assert!(flags(&ctx, &claim.hash).is_empty());
         // touch: the mtime moves, the bytes stay
         let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
-        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
         drop(f);
         assert!(flags(&ctx, &claim.hash).is_empty(), "a touch is not a change");
         assert!(hash_runs(&file) >= 2, "the new mtime made the server look at the bytes again");
@@ -566,6 +589,53 @@ mod tests {
         let fresh = append(&ctx, again).unwrap();
         assert_ne!(fresh.hash, claim.hash);
         assert!(flags(&ctx, &fresh.hash).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_size_in_the_same_tick_is_seen() {
+        let (dir, _ctx) = project("racy");
+        let file = dir.join("a.txt");
+        fs::write(&file, "aaaa").unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let first = file_sha256(&file).unwrap();
+        // same size, same mtime to the nanosecond: the stat cannot tell
+        fs::write(&file, "bbbb").unwrap();
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+        let second = file_sha256(&file).unwrap();
+        assert_ne!(first, second, "a recent mtime is not trusted: the bytes are read again");
+        assert_eq!(second, crate::brief::sha256_hex(b"bbbb"));
+        // an old file is answered from the cache
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        file_sha256(&file).unwrap();
+        let runs = hash_runs(&file);
+        file_sha256(&file).unwrap();
+        assert_eq!(hash_runs(&file), runs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_before_write_hook_leaves_no_claim() {
+        let (dir, ctx) = project("hook");
+        let err = append_with(&ctx, input("a", "b", "c", "w1"), 3, |_| Err("log is not writable".to_string())).unwrap_err();
+        assert!(err.contains("not writable"));
+        assert!(wal_lines(&ctx).is_empty(), "nothing was written to the claim log");
+        let ok = append_with(&ctx, input("a", "b", "c", "w1"), 3, |c| if c.hash.len() == 64 { Ok(()) } else { Err("no hash".into()) }).unwrap();
+        assert_eq!(wal_lines(&ctx).len(), 1);
+        assert!(get(&ctx, &ok.hash).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_parents_never_include_a_claim_above_the_visible_level() {
+        let (dir, ctx) = project("visible");
+        let mut person = input("a", "b", "mine", "w1");
+        person.level = 3;
+        let p3 = append(&ctx, person).unwrap();
+        let low = append_with(&ctx, input("a", "b", "other", "w1"), 2, |_| Ok(())).unwrap();
+        assert!(low.parents.is_empty(), "the level 3 claim is not a default parent");
+        assert!(frontier(&ctx, "a", "b").iter().any(|c| c.hash == p3.hash), "it stays in the frontier");
         let _ = fs::remove_dir_all(&dir);
     }
 
