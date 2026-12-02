@@ -379,6 +379,13 @@ impl OpenAi {
         if estimated {
             out["usage"]["estimated"] = json!(true);
         }
+        // The cache counts of the provider pass through: DeepSeek `prompt_cache_hit_tokens`, OpenAI `prompt_tokens_details`.
+        if let Some(hit) = self.usage["prompt_cache_hit_tokens"].as_u64() {
+            out["usage"]["prompt_cache_hit_tokens"] = json!(hit);
+        }
+        if let Some(hit) = self.usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
+            out["usage"]["prompt_tokens_details"] = json!({"cached_tokens": hit});
+        }
         Ok(out)
     }
 }
@@ -602,6 +609,28 @@ mod tests {
         assert_eq!(reply.message["reasoning_content"], "I should read the file.");
         assert_eq!(pieces.iter().filter(|p| p.0).map(|p| p.1.as_str()).collect::<String>(), "I should read the file.");
         assert_eq!(pieces.iter().filter(|p| !p.0).map(|p| p.1.as_str()).collect::<String>(), "Reading.");
+    }
+
+    #[test]
+    fn the_cache_hit_count_of_deepseek_and_openai_reaches_the_reply() {
+        let (address, _) = fake::serve_stream(vec![
+            (200, "text/event-stream", vec![
+                (0, ev(delta("a"))),
+                (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 3, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20}}))),
+                (0, "data: [DONE]\n\n".to_string()),
+            ]),
+            (200, "text/event-stream", vec![
+                (0, ev(delta("b"))),
+                (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 30}}}))),
+                (0, "data: [DONE]\n\n".to_string()),
+            ]),
+        ]);
+        let (reply, _) = collect(&openai(&address, "stream-cache"), &[]);
+        let reply = reply.unwrap();
+        assert_eq!((reply.tokens_in, reply.cached), (100, 80));
+        let (reply, _) = collect(&openai(&address, "stream-cache"), &[]);
+        let reply = reply.unwrap();
+        assert_eq!((reply.tokens_in, reply.cached), (50, 30));
     }
 
     #[test]

@@ -20,7 +20,14 @@ fn key(role: &str, model: &str) -> String {
 }
 
 pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64) {
-    if model.is_empty() || (tokens_in == 0 && tokens_out == 0) {
+    record_cached(ctx, role, model, tokens_in, tokens_out, 0, 0);
+}
+
+/// Like `record`, with the cache counts of the provider. `cached` is the part of `tokens_in` that the provider served
+/// from its prompt cache (DeepSeek `prompt_cache_hit_tokens`, OpenAI `cached_tokens`). `cache_read` is a cache read that
+/// `tokens_in` does not contain (the claude command reports `cache_read_input_tokens` apart from `input_tokens`).
+pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64, cached: u64, cache_read: u64) {
+    if model.is_empty() || (tokens_in == 0 && tokens_out == 0 && cache_read == 0) {
         return;
     }
     let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -34,7 +41,9 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": e["calls"].as_u64().unwrap_or(0) + 1,
         "in": e["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": e["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": e["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cached": e["cached"].as_u64().unwrap_or(0) + cached,
+        "cache_read": e["cache_read"].as_u64().unwrap_or(0) + cache_read
     });
     let month = crate::sessions::stamp(now()).chars().take(7).collect::<String>();
     if !v["months"].is_object() { v["months"] = json!({}); }
@@ -43,7 +52,9 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": me["calls"].as_u64().unwrap_or(0) + 1,
         "in": me["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": me["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": me["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cached": me["cached"].as_u64().unwrap_or(0) + cached,
+        "cache_read": me["cache_read"].as_u64().unwrap_or(0) + cache_read
     });
     // One row per day, so an app can show today. Rows older than DAYS_KEPT days are dropped.
     let day = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
@@ -53,7 +64,9 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": de["calls"].as_u64().unwrap_or(0) + 1,
         "in": de["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": de["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": de["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cached": de["cached"].as_u64().unwrap_or(0) + cached,
+        "cache_read": de["cache_read"].as_u64().unwrap_or(0) + cache_read
     });
     if let Some(days) = v["days"].as_object_mut() {
         while days.len() > DAYS_KEPT {
