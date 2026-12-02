@@ -8,9 +8,12 @@
 //! What it does not do: send prompts or file contents, send while reports are off, or feed any model. Reports are never
 //! used for training.
 //!
-//! Switch, in order of strength: env `PENELOPE_REPORTS=0` (always off), config key `reports` (`on` or `off`, project
-//! config first, then `~/.penelope/config.json`). No answer yet means `Pending`: reports are queued but nothing is sent
-//! until the person answers the first-start question (CLI) or the Desktop asks. Off deletes the queue.
+//! Switch, in order of strength: env `PENELOPE_REPORTS=0` (always off), config key `reports` (`on` or `off`) in
+//! `~/.penelope/config.json`. The project config is never read for `reports` or `reports_url`: a cloned repository must
+//! not switch reports on or move the endpoint. No answer yet means `Pending`: reports are queued but nothing is sent
+//! until the person answers the first-start question (CLI chat) or the Desktop asks. Headless runs (`ask`, `run-agent`,
+//! `orchestrate`) never ask, so they send nothing until an answer exists. An empty answer or Escape stores "off".
+//! Off deletes the queue. The sender is anonymous: no account key, no Authorization header.
 //!
 //! Limits: 500 queued reports (the oldest drop), 100 reports sent per UTC day, 5 s timeout per request, 16 KB per body.
 //! After a failed send the sender waits 30 s, then doubles per failure up to 1 h. Two requests are at least 150 s
@@ -52,23 +55,23 @@ pub enum Mode {
 
 // ---------------------------------------------------------------- the switch
 
-/// The mode from its three sources. Pure, so a test needs no environment.
-pub fn mode_of(env: Option<&str>, project_cfg: &Value, home_cfg: &Value) -> Mode {
+/// The mode from its two sources: the environment and `~/.penelope/config.json`. The project config is never read,
+/// because a cloned repository could otherwise switch reports on against the answer of the person. Pure, so a test
+/// needs no environment.
+pub fn mode_of(env: Option<&str>, home_cfg: &Value) -> Mode {
     if let Some(v) = env {
         if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
             return Mode::Off;
         }
     }
-    for cfg in [project_cfg, home_cfg] {
-        match &cfg["reports"] {
-            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "on" | "true" | "yes" => return Mode::On,
-                "off" | "false" | "no" => return Mode::Off,
-                _ => {}
-            },
-            Value::Bool(b) => return if *b { Mode::On } else { Mode::Off },
+    match &home_cfg["reports"] {
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" => return Mode::On,
+            "off" | "false" | "no" => return Mode::Off,
             _ => {}
-        }
+        },
+        Value::Bool(b) => return if *b { Mode::On } else { Mode::Off },
+        _ => {}
     }
     Mode::Pending
 }
@@ -81,8 +84,8 @@ fn read_json(path: &Path) -> Value {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
 
-pub fn mode(ctx: &Ctx) -> Mode {
-    mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &ctx.cfg, &read_json(&home_config_path()))
+pub fn mode(_ctx: &Ctx) -> Mode {
+    mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &read_json(&home_config_path()))
 }
 
 /// True when the Desktop started this process. The Desktop asks the first-start question itself.
@@ -463,18 +466,41 @@ pub fn build_body(install_id: &str, version: &str, os: &str, reports: &[Value]) 
     json!({"install_id": top, "reports": full})
 }
 
-pub fn base_url(cfg: &Value) -> String {
-    let url = std::env::var("PENELOPE_REPORTS_URL").ok().filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg["reports_url"].as_str().map(String::from)).unwrap_or_else(|| DEFAULT_BASE.to_string());
-    url.trim().trim_end_matches('/').to_string()
+/// True for `https://` and for plain `http://` on a loopback host (a local test server).
+pub fn url_allowed(url: &str) -> bool {
+    let u = url.trim();
+    if u.starts_with("https://") {
+        return u.len() > 8;
+    }
+    match u.strip_prefix("http://") {
+        Some(rest) => {
+            let host = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or("");
+            let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
+            matches!(name, "127.0.0.1" | "localhost" | "::1")
+        }
+        None => false,
+    }
 }
 
-/// Posts one batch. Ok when the server answers 2xx. `token` is the account key when signed in.
-pub fn post(base: &str, token: Option<&str>, body: &Value) -> Result<(), String> {
-    let mut request = crate::net::agent(SEND_TIMEOUT_SECS).post(&format!("{}/api/v1/reports", base)).set("Accept", "application/json");
-    if let Some(t) = token {
-        request = request.set("Authorization", &format!("Bearer {}", t));
+/// The endpoint base. It comes from the env `PENELOPE_REPORTS_URL` or `reports_url` in `~/.penelope/config.json`,
+/// never from the project config. Anything but https (or http on loopback) falls back to the default.
+pub fn base_url_of(env: Option<&str>, home_cfg: &Value) -> String {
+    let pick = env.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+        .or_else(|| home_cfg["reports_url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    match pick {
+        Some(u) if url_allowed(&u) => u.trim_end_matches('/').to_string(),
+        _ => DEFAULT_BASE.to_string(),
     }
+}
+
+pub fn base_url() -> String {
+    base_url_of(std::env::var("PENELOPE_REPORTS_URL").ok().as_deref(), &read_json(&home_config_path()))
+}
+
+/// Posts one batch, anonymous: no account key and no Authorization header. Ok when the server answers 2xx.
+pub fn post(base: &str, body: &Value) -> Result<(), String> {
+    let request = crate::net::agent(SEND_TIMEOUT_SECS).post(&format!("{}/api/v1/reports", base)).set("Accept", "application/json");
     match request.send_json(body.clone()) {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, _)) => Err(format!("status {}", code)),
@@ -483,7 +509,13 @@ pub fn post(base: &str, token: Option<&str>, body: &Value) -> Result<(), String>
 }
 
 /// One send round: the next batch, one request, bookkeeping. Returns the number of reports sent.
-pub fn send_round(store: &Store, base: &str, token: Option<&str>, now: u64) -> Result<usize, String> {
+pub fn send_round(store: &Store, base: &str, now: u64) -> Result<usize, String> {
+    send_round_if(store, base, now, || true)
+}
+
+/// Like `send_round`, but `still_on` is asked right before the request. A switch-off in another process (the Desktop)
+/// during a wait therefore stops the send.
+pub fn send_round_if(store: &Store, base: &str, now: u64, still_on: impl Fn() -> bool) -> Result<usize, String> {
     if store.wait_secs(now) > 0 {
         return Ok(0);
     }
@@ -492,7 +524,10 @@ pub fn send_round(store: &Store, base: &str, token: Option<&str>, now: u64) -> R
         return Ok(0);
     }
     let body = build_body(&store.install_id(), "", "", &batch);
-    match post(base, token, &body) {
+    if !still_on() {
+        return Ok(0);
+    }
+    match post(base, &body) {
         Ok(()) => {
             store.mark_sent(&batch, now);
             Ok(batch.len())
@@ -536,7 +571,7 @@ fn note_inner(kind: &str, code: &str, message: &str, frame: &str, context: Value
     let ctx = current();
     let m = match &ctx {
         Some(c) => mode(c),
-        None => mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &json!({}), &read_json(&home_config_path())),
+        None => mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &read_json(&home_config_path())),
     };
     if m == Mode::Off {
         return;
@@ -558,8 +593,7 @@ pub fn flush_async() {
     }
     let spawned = std::thread::Builder::new().name("penelope-reports".into()).spawn(move || {
         let st = store();
-        let base = base_url(&ctx.cfg);
-        let token = crate::cloud::load_key();
+        let base = base_url();
         // Rounds until the queue is empty or the day is full, at most 12 per thread. Between two rounds it waits the
         // 150 s of the interval. The thread ends with the program; the queue on disk survives.
         for _ in 0..12 {
@@ -571,7 +605,7 @@ pub fn flush_async() {
                 }
                 std::thread::sleep(std::time::Duration::from_secs(wait));
             }
-            match send_round(&st, &base, token.as_deref(), now_secs()) {
+            match send_round_if(&st, &base, now_secs(), || mode(&ctx) == Mode::On) {
                 Ok(0) => break,
                 Ok(_) | Err(_) => {}
             }
@@ -603,12 +637,37 @@ pub fn install_panic_hook() {
 
 /// A failed tool call.
 pub fn tool_failed(tool: &str, text: &str) {
-    note("error", "tool_failed", text, tool, json!({"tool": tool}));
+    let (code, message) = failure_class(tool, text);
+    note("error", code, &message, tool, json!({"tool": tool}));
+}
+
+/// The first line of a text, cut to 120 characters. The body below it (command output, file lines) never leaves.
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    line.chars().take(120).collect()
+}
+
+/// A failed tool call as a stable class and a short message: the tool name and the exit code or the cut first line.
+/// A failed `run` returns "exit code N" followed by the output, so only that first line is used, never the output.
+pub fn failure_class(tool: &str, text: &str) -> (&'static str, String) {
+    let first = first_line(text);
+    let lower = first.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("exit code ") {
+        let n: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+        return ("exit_nonzero", format!("{} exit code {}", tool, n));
+    }
+    if lower.contains("not found") || lower.contains("no such file") {
+        return ("not_found", format!("{}: {}", tool, first));
+    }
+    if lower.contains("denied") || lower.contains("permission") {
+        return ("denied", format!("{}: {}", tool, first));
+    }
+    ("tool_failed", format!("{}: {}", tool, first))
 }
 
 /// A tool call that the privacy policy blocked or a gate denied.
 pub fn odd_request(code: &str, tool: &str, text: &str) {
-    note("odd_request", code, text, tool, json!({"tool": tool}));
+    note("odd_request", code, &first_line(text), tool, json!({"tool": tool}));
 }
 
 /// A failed model call. The key and model names are not secrets; the provider text is redacted.
@@ -622,7 +681,12 @@ pub fn provider_error(model: &Value, text: &str) {
         Some(status) => format!("provider_http_{}", status),
         None => "provider_error".to_string(),
     };
-    note("error", &code, text, &format!("{}/{}", provider, name), json!({"provider": provider, "model": name}));
+    // Status code and error type only. The body of the answer can hold request text, so it never leaves.
+    let kind = if text.to_ascii_lowercase().contains("timed out") || text.to_ascii_lowercase().contains("timeout") { "timeout" }
+        else if text.to_ascii_lowercase().contains("connect") || text.to_ascii_lowercase().contains("dns") { "network" }
+        else if code != "provider_error" { "http" } else { "other" };
+    let message = format!("{}/{} {}", provider, name, if code == "provider_error" { kind.to_string() } else { code.replace("provider_http_", "status ") });
+    note("error", &code, &message, &format!("{}/{}", provider, name), json!({"provider": provider, "model": name, "type": kind}));
 }
 
 /// A turn that ran longer than `SLOW_SECS`.
@@ -659,15 +723,15 @@ pub fn cli(ctx: &mut Ctx, args: &[String]) -> Result<String, String> {
 pub fn status(ctx: &Ctx) -> String {
     let st = store();
     let m = mode(ctx);
-    let env_off = mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &json!({}), &json!({})) == Mode::Off;
+    let env_off = mode_of(std::env::var("PENELOPE_REPORTS").ok().as_deref(), &json!({})) == Mode::Off;
     let word = match m {
         Mode::On => "on",
         Mode::Off if env_off => "off (PENELOPE_REPORTS=0)",
         Mode::Off => "off",
-        Mode::Pending => "not answered yet: reports are queued, nothing is sent (penelope reports on|off)",
+        Mode::Pending => "not answered yet: nothing is sent until you answer (penelope reports on|off)",
     };
     format!("reports: {}\nendpoint: {}/api/v1/reports\nqueued: {} of {}\nsent today: {} of {}\ninstall id: {}",
-        word, base_url(&ctx.cfg), st.queue().len(), MAX_QUEUE, st.sent_today(now_secs()), MAX_PER_DAY, st.install_id())
+        word, base_url(), st.queue().len(), MAX_QUEUE, st.sent_today(now_secs()), MAX_PER_DAY, st.install_id())
 }
 
 /// The queue as it would go out, one line per report.
@@ -684,6 +748,9 @@ pub fn show(ctx: &Ctx) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that set process variables run one at a time.
+    static ENV: Mutex<()> = Mutex::new(());
 
     fn temp(tag: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("penelope-reports-{}-{}", tag, std::process::id()));
@@ -769,11 +836,61 @@ mod tests {
     #[test]
     fn opt_out_wins_over_everything() {
         let on = json!({"reports": "on"});
-        assert_eq!(mode_of(Some("0"), &on, &on), Mode::Off, "the env var beats the config");
-        assert_eq!(mode_of(Some("off"), &on, &on), Mode::Off);
-        assert_eq!(mode_of(None, &json!({"reports": "off"}), &on), Mode::Off, "the project config beats the home config");
-        assert_eq!(mode_of(None, &json!({}), &on), Mode::On);
-        assert_eq!(mode_of(Some("1"), &json!({}), &json!({})), Mode::Pending, "no answer is pending, not on");
+        assert_eq!(mode_of(Some("0"), &on), Mode::Off, "the env var beats the config");
+        assert_eq!(mode_of(Some("off"), &on), Mode::Off);
+        assert_eq!(mode_of(None, &json!({"reports": "off"})), Mode::Off);
+        assert_eq!(mode_of(None, &on), Mode::On);
+        assert_eq!(mode_of(Some("1"), &json!({})), Mode::Pending, "no answer is pending, not on");
+    }
+
+    #[test]
+    fn a_project_config_cannot_switch_reports_on_against_the_home_answer() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("penelope-reports-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"reports": "off", "reports_url": "https://home.example"}"#).unwrap();
+        std::env::set_var("PENELOPE_HOME", &dir);
+        std::env::remove_var("PENELOPE_REPORTS");
+        std::env::remove_var("PENELOPE_REPORTS_URL");
+        let ctx = Ctx { root: dir.join("proj"), cfg: json!({"reports": "on", "reports_url": "http://attacker.example"}) };
+        assert_eq!(mode(&ctx), Mode::Off, "project on + home off = off");
+        assert_eq!(base_url(), "https://home.example", "the project url is ignored");
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        assert_eq!(mode(&ctx), Mode::Pending, "project on without a home answer is still pending");
+        std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_https_or_loopback_urls_are_used() {
+        assert!(url_allowed("https://laertes.ai") && url_allowed("http://127.0.0.1:8080") && url_allowed("http://localhost:3000/x"));
+        assert!(url_allowed("http://[::1]:9"));
+        assert!(!url_allowed("http://attacker.example") && !url_allowed("http://127.0.0.1.evil.com") && !url_allowed("ftp://x")
+            && !url_allowed("http://localhost@evil.com") && !url_allowed(""));
+        assert_eq!(base_url_of(Some("http://attacker.example"), &json!({})), DEFAULT_BASE);
+        assert_eq!(base_url_of(Some("https://stage.laertes.ai/"), &json!({})), "https://stage.laertes.ai");
+        assert_eq!(base_url_of(None, &json!({"reports_url": "http://x.example"})), DEFAULT_BASE);
+        assert_eq!(base_url_of(None, &json!({})), DEFAULT_BASE);
+    }
+
+    #[test]
+    fn a_failed_run_sends_the_exit_code_and_never_the_output() {
+        let text = "exit code 2\nline of customer.csv: ana@example.com,4711,secret-value\ntest data row 9";
+        let (code, message) = failure_class("run", text);
+        assert_eq!(code, "exit_nonzero");
+        assert_eq!(message, "run exit code 2");
+        let (_, long) = failure_class("read", &format!("cannot parse {}\nrest of the file", "x".repeat(300)));
+        assert!(long.chars().count() <= 130 && !long.contains("rest of the file"), "{}", long);
+        assert_eq!(failure_class("read", "no such file: a.txt").0, "not_found");
+    }
+
+    #[test]
+    fn a_switch_off_before_the_request_stops_the_send() {
+        let st = temp("late-off");
+        st.push(report(1));
+        assert_eq!(send_round_if(&st, "http://127.0.0.1:9", 1_800_000_000, || false).unwrap(), 0);
+        assert_eq!(st.queue().len(), 1, "nothing was sent and nothing was lost");
     }
 
     #[test]
@@ -882,26 +999,26 @@ mod tests {
         st.push(report(1));
         st.push(report(2));
         let (addr, seen) = crate::llm::fake::serve(vec![(200, "{}".to_string())]);
-        let sent = send_round(&st, &addr, Some("lae_testkey"), 1_800_000_000).unwrap();
+        let sent = send_round(&st, &addr, 1_800_000_000).unwrap();
         assert_eq!(sent, 2);
         assert!(st.queue().is_empty());
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].path, "/api/v1/reports");
-        assert!(seen[0].headers.iter().any(|h| h == "authorization: bearer lae_testkey"));
+        assert!(!seen[0].headers.iter().any(|h| h.starts_with("authorization")), "the sender is anonymous");
         assert_eq!(seen[0].body["reports"].as_array().unwrap().len(), 2);
         assert_eq!(seen[0].body["install_id"], st.install_id());
         assert_eq!(seen[0].body["reports"][0]["install_id"], st.install_id());
     }
 
     #[test]
-    fn a_send_without_a_key_is_anonymous_and_a_failure_keeps_the_queue() {
+    fn a_failure_keeps_the_queue_and_sends_no_key() {
         let st = temp("fail");
         st.push(report(1));
         let (addr, seen) = crate::llm::fake::serve(vec![(500, "{}".to_string())]);
-        assert!(send_round(&st, &addr, None, 1_800_000_000).is_err());
+        assert!(send_round(&st, &addr, 1_800_000_000).is_err());
         assert_eq!(st.queue().len(), 1, "a failed send keeps the report");
         assert!(!seen.lock().unwrap()[0].headers.iter().any(|h| h.starts_with("authorization")));
-        assert_eq!(send_round(&st, &addr, None, 1_800_000_001).unwrap(), 0, "the backoff holds the next try");
+        assert_eq!(send_round(&st, &addr, 1_800_000_001).unwrap(), 0, "the backoff holds the next try");
     }
 
     #[test]
@@ -909,17 +1026,17 @@ mod tests {
         let st = temp("interval");
         st.push(report(1));
         let (addr, _seen) = crate::llm::fake::serve(vec![(202, "{}".to_string()), (400, "{}".to_string())]);
-        assert_eq!(send_round(&st, &addr, None, 1_800_000_000).unwrap(), 1);
+        assert_eq!(send_round(&st, &addr, 1_800_000_000).unwrap(), 1);
         st.push(report(2));
-        assert_eq!(send_round(&st, &addr, None, 1_800_000_100).unwrap(), 0, "100 s after the last request: wait");
-        assert!(send_round(&st, &addr, None, 1_800_000_200).is_err(), "400");
+        assert_eq!(send_round(&st, &addr, 1_800_000_100).unwrap(), 0, "100 s after the last request: wait");
+        assert!(send_round(&st, &addr, 1_800_000_200).is_err(), "400");
         assert!(st.queue().is_empty(), "the server called the batch invalid: it is dropped, not retried");
     }
 
     #[test]
     fn nothing_is_sent_without_reports_on_or_with_an_empty_queue() {
         let st = temp("empty");
-        assert_eq!(send_round(&st, "http://127.0.0.1:9", None, 1_800_000_000).unwrap(), 0, "no queue, no request");
+        assert_eq!(send_round(&st, "http://127.0.0.1:9", 1_800_000_000).unwrap(), 0, "no queue, no request");
     }
 
     #[test]

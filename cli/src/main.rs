@@ -406,7 +406,10 @@ fn main() {
     claudecli::configure(&ctx.cfg);
     reports::install_panic_hook();
     ask_for_reports(&mut ctx, cmd);
-    reports::flush_async();
+    // The sender does not start for `reports` (a switch-off must run before anything leaves) or for help and version.
+    if !matches!(cmd, "reports" | "help" | "--help" | "-h" | "version" | "--version" | "-V") {
+        reports::flush_async();
+    }
     // A board older than board.ttl_hours is consolidated before the command runs. Stdout stays free: a protocol server
     // and a JSON stream read it.
     if !matches!(cmd, "board" | "mcp" | "acp" | "mitos") {
@@ -2310,8 +2313,9 @@ fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
 }
 
 /// The first-start question about error reports. It is asked once, in a terminal, before the chat. The Desktop
-/// (`PENELOPE_DESKTOP=1`) asks itself, so there the CLI only reads the stored answer. No answer is stored for an
-/// empty line or a closed input, so the next start asks again.
+/// (`PENELOPE_DESKTOP=1`) asks itself, so there the CLI only reads the stored answer. An empty line or a closed
+/// input counts as "off" and is stored, so the question is asked once. `ask`, `run-agent` and `orchestrate` never ask,
+/// so a headless install sends nothing until an answer exists.
 fn ask_for_reports(ctx: &mut config::Ctx, cmd: &str) {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if cmd != "chat" || !reports::should_prompt(reports::mode(ctx), interactive, reports::desktop()) {
@@ -2323,10 +2327,9 @@ fn ask_for_reports(ctx: &mut config::Ctx, cmd: &str) {
     print!("> ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() || line.trim().is_empty() {
-        return;
-    }
-    if let Err(e) = reports::set_mode(ctx, reports::parse_answer(&line)) {
+    // A closed input or an empty line is "off": the question is not asked again.
+    let answered = std::io::stdin().read_line(&mut line).is_ok();
+    if let Err(e) = reports::set_mode(ctx, answered && reports::parse_answer(&line)) {
         loom::warn(&e);
     }
 }
