@@ -49,7 +49,7 @@ pub fn what(name: &str) -> &'static str {
 const CHAT_TOOLS: &[&str] = &["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create"];
 
 const WORK_TOOLS: &[&str] = &[
-    "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "attachment_read",
+    "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read",
     "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
@@ -60,7 +60,7 @@ const WORK_TOOLS: &[&str] = &[
 
 const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile", "cluster_steer", "cluster_resume", "cluster_tail",
-    "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
+    "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read", "session_search", "tool_search",
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",

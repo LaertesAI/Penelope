@@ -32,6 +32,38 @@ fn fold(p: &Path, insensitive: bool) -> PathBuf {
 /// could reach an agent outside its team.
 const CONVERSATION_DIRS: [&str; 2] = ["teams", "agents"];
 
+/// The folders of a `.penelope` folder that hold text the model never saw: stored tool results (`attachments/`, which also
+/// keeps the text of handles with C < 2), the raw output of runs (`runs/`) and the cache of web searches (`search/`).
+const STORE_DIRS: [&str; 3] = ["attachments", "runs", "search"];
+
+/// True for a path inside `attachments/`, `runs/` or `search/` of a `.penelope` folder, like `is_conversation_path`. A
+/// read of such a path puts text into the context that a handle kept out of it, so it counts as outside text.
+pub fn is_store_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = crate::files::real_target(p);
+    let own = crate::files::real_target(&ctx.root);
+    let home_penelope = crate::files::real_target(&crate::platform::penelope_home());
+    for base in [own, home_penelope] {
+        if STORE_DIRS.iter().any(|d| real.starts_with(base.join(d))) {
+            return true;
+        }
+    }
+    let parts: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    parts.windows(2).any(|w| w[0] == ".penelope" && STORE_DIRS.contains(&w[1].as_str()))
+}
+
+/// True when a command line or a pattern names a path of those folders: the folder of the state with a store folder
+/// below it, or `attachments/` alone (after a `cd`).
+pub fn names_store_path(ctx: &Ctx, text: &str) -> bool {
+    let flat = text.replace('\\', "/");
+    let mut roots: Vec<String> = vec![ctx.root.to_string_lossy().replace('\\', "/"), crate::files::real_target(&ctx.root).to_string_lossy().replace('\\', "/"),
+                                      ".penelope".to_string()];
+    if let Some(n) = ctx.root.file_name() {
+        roots.push(n.to_string_lossy().to_string());
+    }
+    roots.retain(|r| !r.is_empty());
+    flat.contains("attachments/") || roots.iter().any(|r| STORE_DIRS.iter().any(|d| flat.contains(&format!("{}/{}", r.trim_end_matches('/'), d))))
+}
+
 /// True for a path inside the `teams/` or `agents/` folder of a `.penelope` folder: the one of this project, the one in
 /// the home folder, or any folder that is named `.penelope`.
 pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {

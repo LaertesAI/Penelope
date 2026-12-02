@@ -58,7 +58,7 @@ pub const ACTIVITIES: [&str; 9] = ["thinking", "reading", "looking", "writing", 
 /// The coarse activity of a tool call, for the animations.
 pub fn activity_of(tool: &str, args: &Value) -> &'static str {
     match tool {
-        "read" | "grep" | "find" | "tree" | "outline" | "lsp" | "json_query" | "memory_go" | "memory_find" | "memory_map" | "web_search" | "fetch"
+        "read" | "grep" | "find" | "tree" | "outline" | "lsp" | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "memory_go" | "memory_find" | "memory_map" | "web_search" | "fetch"
         | "research" | "deep_research" | "session_search" | "board_read" | "attachment_read" | "git_diff" | "run_detail" | "job_read" | "skill"
         | "team_read" | "agent_replies" | "task_list" | "scout" | "scouts" | "tool_search" | "mcp_servers" | "pr_view" => "reading",
         "screen" => match args["action"].as_str().unwrap_or("") {
