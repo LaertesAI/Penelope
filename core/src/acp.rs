@@ -112,6 +112,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let server = Server { ctx: ctx.clone(), protocol: protocol.clone(), sessions: Mutex::new(HashMap::new()), seq: AtomicU64::new(1) };
     let stop_asking = Arc::new(AtomicBool::new(false));
     start_ask_poller(&protocol, &ctx.root, &stop_asking);
+    crate::ask::own_terminal();          // read before stdin is locked and read: see its comment
     let stdin = std::io::stdin();
     let mut input = std::io::BufReader::new(stdin.lock());
     let mut framing = Framing::Lines;
@@ -535,9 +536,13 @@ fn run_turn(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol
 }
 
 fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol: &Protocol) -> Result<String, String> {
+    // The session names itself for the flight recorder, in the context and so on every thread of the turn.
+    let mut named = ctx.clone();
+    named.cfg["_acp_session"] = json!(session_id);
+    let ctx = &named;
     let slash = crate::plugins::expand_slash(ctx, text);
     let expanded = crate::context::expand(ctx, slash.as_deref().unwrap_or(text));
-    let (notes, trail, _cached) = crate::tools::recall_all(ctx, &expanded.text, 1600);
+    let (notes, trail, _cached) = crate::tools::recall_prompt(ctx, &expanded.text, 200);
     let mut emitted: Vec<String> = Vec::new();
     let mut last_tool: Option<String> = None;
     let mut tool_seq = 0u64;
@@ -582,6 +587,7 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
             backend::Event::Tools { state, .. } if state != "connected" => eprintln!("penelope acp: Penelope's tools: {}", state),
             backend::Event::Tools { .. } => {}
             backend::Event::Compact { .. } => {}      // the compaction shows as its tool call; the note stays in the memory
+            backend::Event::Notice(text) => eprintln!("penelope acp: {}", text),
             backend::Event::Masked(n) => eprintln!("penelope acp: the privacy filter masked {} items in the request", n),
             backend::Event::MaskedAnswer(n) => eprintln!("penelope acp: the privacy filter masked {} items in the answer", n),
             backend::Event::Delta(_) => {
@@ -634,7 +640,7 @@ fn tool_kind(name: &str) -> &'static str {
         "write" | "edit" | "undo" | "unzip" | "forge" | "tool_new" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "workflow_new" | "mcp_install" | "plugin_install" => "edit",
         "run" | "job_start" | "job_stop" | "cursor" | "screen" => "execute",
         "fetch" => "fetch",
-        "memory_go" | "memory_map" | "memory_note" | "plan" => "think",
+        "memory_go" | "memory_lookup" | "memory_map" | "memory_note" | "plan" => "think",
         _ => "other",
     }
 }

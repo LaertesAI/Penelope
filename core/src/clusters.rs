@@ -7268,7 +7268,8 @@ mod tests {
     #[test]
     fn a_resume_result_is_written_into_a_fresh_read_so_a_state_change_meanwhile_stays() {
         // The finish step reloads the cluster: a state set by a kill or a respawn after the claim is not overwritten.
-        let (address, _seen) = crate::llm::fake::serve(vec![(200, text_reply("late result"))]);
+        // The model answers after 1.5 s, so the watcher (polling every 5 ms) cannot miss the "resuming" window on a loaded runner.
+        let (address, _seen) = crate::llm::fake::serve_parallel(vec![(200, text_reply("late result"), 1500)]);
         let (mut ctx, dir) = ctx();
         fake_models(&mut ctx, &address);
         let p = profile(&ctx, "solo").unwrap();

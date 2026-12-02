@@ -174,18 +174,25 @@ pub const TERMINAL_ENV: &str = "PENELOPE_TERMINAL";
 
 /// True when a person sits at a terminal: stdin and stderr are terminals, or a parent that had one said so.
 pub fn terminal_here() -> bool {
-    use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+    if own_terminal() {
         return true;
     }
     std::env::var(TERMINAL_ENV).map(|v| v == "1").unwrap_or(false) && tty_open().is_some()
 }
 
+/// True when stdin and stderr of this process are terminals. The answer is read once and kept: `penelope acp` primes it
+/// before its first blocking read of stdin. On Windows the terminal check on a pipe queries the handle, and that query
+/// waits for a read that another thread has pending on the same handle, so a tool call of an ACP turn hung there.
+pub fn own_terminal() -> bool {
+    use std::io::IsTerminal;
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| std::io::stdin().is_terminal() && std::io::stderr().is_terminal())
+}
+
 /// Marks this process as one with a terminal for the MCP child it starts. Does nothing without a terminal or when a
 /// dialog folder exists.
 pub fn mark_terminal() {
-    use std::io::IsTerminal;
-    if dir().is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+    if dir().is_none() && own_terminal() {
         std::env::set_var(TERMINAL_ENV, "1");
     }
 }

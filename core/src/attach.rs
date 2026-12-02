@@ -277,8 +277,12 @@ pub fn store_bytes(ctx: &Ctx, tool: &str, mime: &str, level: u8, data: &[u8]) ->
         // entry counts as used now, so a reused attachment is the last one to go.
         if let Some(old) = read_sidecar(ctx, &sha) {
             att.level = att.level.max(old.level);
-            att.name = old.name;
-            if old.level != att.level {
+            // The same bytes that a tool put into the context are no secret of a handle any more: the new name frees them.
+            let freed = crate::handles::is_handle_name(&old.name) && !crate::handles::is_handle_name(&att.name);
+            if !freed {
+                att.name = old.name;
+            }
+            if old.level != att.level || freed {
                 write_sidecar(ctx, &att, old_created(ctx, &sha))?;
                 restrict(&file, att.level);
             }
@@ -558,6 +562,9 @@ fn load_with(ctx: &Ctx, uri: &str, local: bool) -> Result<(Attachment, Vec<u8>),
     let Some(att) = read_sidecar(ctx, sha) else {
         return Err(format!("NOT fetched. This server did not issue {}.", uri));
     };
+    if crate::handles::is_handle_name(&att.name) {
+        return Err(format!("NOT fetched. {} holds the text of a handle. Read it with handle_show, which checks the label.", cut(uri, 80)));
+    }
     let data = fs::read(data_path(ctx, sha)).map_err(|_| format!("NOT fetched. The content of {} was removed from the store.", uri))?;
     if crate::brief::sha256_hex(&data) != sha {
         return Err(format!("NOT fetched. The stored bytes of {} do not match their hash.", uri));
@@ -565,6 +572,11 @@ fn load_with(ctx: &Ctx, uri: &str, local: bool) -> Result<(Attachment, Vec<u8>),
     pin(ctx, sha);
     touch(ctx, sha);
     Ok((att, data))
+}
+
+/// Whether the bytes of the attachment `sha` (64 hex digits) are in the store.
+pub fn has(ctx: &Ctx, sha: &str) -> bool {
+    is_sha(sha) && data_path(ctx, sha).is_file()
 }
 
 /// The origin level of a stored attachment, or `None` for an unknown uri.
@@ -763,6 +775,9 @@ fn read_tool_as(ctx: &Ctx, role: &str, a: &Value) -> Result<String, String> {
 /// The origin level of the answer of a call. `attachment_read` answers with the level of the attachment it reads; a
 /// remote one with the higher of what its server reported and the level assigned to that server.
 pub fn result_level(ctx: &Ctx, tool: &str, args: &Value) -> u8 {
+    if let Some(l) = crate::handles::result_level(ctx, tool, args) {
+        return l;
+    }
     if tool == TOOL {
         let uri = args["uri"].as_str().unwrap_or("");
         if let Some(server) = args["server"].as_str().filter(|s| !s.is_empty()) {

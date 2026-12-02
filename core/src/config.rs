@@ -22,6 +22,7 @@ pub fn default_config() -> Value {
         "test_command": "",
         "test_attempts": 3,
         "eurykleia": "on",
+        "recorder": "off",
         "check": {"mode": "gate", "module_tests": "", "run": "", "candidates": 3, "models": ["weak"], "timeout": 300, "budget": 1200, "nudges": 1},
         "delegate": "auto",
         "tasks": {"max_in_progress": 1, "retries": 2, "stale_secs": 120, "heartbeat_secs": 10, "timeout_secs": 3600, "cluster_stale_secs": 900},
@@ -34,10 +35,12 @@ pub fn default_config() -> Value {
         "research": {"max_rounds": 3, "max_parallel": 3, "pages_per_sub": 4, "page_chars": 12000, "max_queries": 3, "max_searches": 3, "max_checks": 80, "default_price": [3.0, 15.0]},
         "reader": {"enabled": true, "url": "", "api_key_env": "PENELOPE_READER_API_KEY"},
         "privacy": "rules",
+        "language": "auto",
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
         "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
+        "laertes_server": {"enabled": false, "messages_api_url": crate::cloud::MESSAGES_API_URL},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},
@@ -160,14 +163,22 @@ pub fn load(root: &Path) -> Ctx {
     let path = root.join("config.json");
     let mut cfg = default_config();
     if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(user) = serde_json::from_str::<Value>(&text) {
+        if let Ok(mut user) = serde_json::from_str::<Value>(&text) {
+            // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
+            // cloned project, cannot set them.
+            if let Value::Object(o) = &mut user {
+                o.retain(|k, _| !k.starts_with('_'));
+            }
             merge(&mut cfg, user);
         }
     } else {
         let _ = fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
     }
     apply_policy_env(&mut cfg);
-    Ctx { root: root.to_path_buf(), cfg }
+    crate::i18n::configure(&cfg);
+    let ctx = Ctx { root: root.to_path_buf(), cfg };
+    crate::policy::configure(&ctx);
+    ctx
 }
 
 /// Writes the settings at `paths` (each a key path such as `["prices", "gpt-5"]`) from `ctx.cfg` into `config.json`
@@ -406,6 +417,18 @@ mod save_tests {
         let ctx = Ctx { root: d.clone(), cfg: default_config() };
         assert!(save_keys(&ctx, &["mode"]).is_err());
         assert_eq!(fs::read_to_string(d.join("config.json")).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_config_file_cannot_set_the_keys_that_exist_only_while_a_program_runs() {
+        let d = std::env::temp_dir().join(format!("penelope-config-underscore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("config.json"), r#"{"_policy_home": "/nonexistent", "_session": "evil", "mode": "chat"}"#).unwrap();
+        let ctx = load(&d);
+        assert!(ctx.cfg["_policy_home"].is_null() && ctx.cfg["_session"].is_null(), "{}", ctx.cfg);
+        assert_eq!(ctx.cfg["mode"], "chat", "other keys still load");
         let _ = fs::remove_dir_all(&d);
     }
 }

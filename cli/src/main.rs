@@ -43,6 +43,15 @@ penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--o
                               the best as .penelope/models/PROVIDER__MODEL.json; --validate compares it with the default, paired
 penelope replay ID --model MODEL
                               re-run the stored prompts of an eval run read-only; no file changed, no command or check run
+penelope replay sessions      list the recordings of the flight recorder (config `recorder`: \"on\"): session, steps, failures
+penelope replay show SESSION [--until STEP]
+                              print the recorded steps up to STEP with their stored results; no network, no tool runs
+penelope replay checkpoints [--session S] [--out FILE] [--owner]
+                              write one checkpoint per failed step as JSONL for offline analysis; source is \"local\",
+                              or \"owner\" with --owner
+penelope replay verify --checkpoint FILE --call JSON [--index N]
+                              check an alternative call offline: exit 0 known tool, schema met, not the failed call;
+                              exit 1 refused; exit 3 the failure was a test, only a test run can settle it
 penelope input [install|enable|status]
                               a native Wayland pointer for ScreenCodec, without ydotool
 
@@ -84,6 +93,7 @@ penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR D
                               create a hosted factory at the Laertes account backend instead of a local timer
 penelope cloud login|logout|status|plans|factories
                               the Laertes account: the key is read from stdin, never from the command line
+                              all cloud commands, factory new --cloud and provider use laertes answer \"Laertes servers are not active yet\" until laertes_server.enabled is true
 penelope cloud factory stop|start|rm NAME
                               stop, start or delete a hosted factory
 penelope cloud agent [--once]
@@ -110,7 +120,7 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
                               `workflow status ID` shows one run, `workflow stop ID` ends it
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-                              write one model setting from the table to config.json
+                              write one model setting from the table to config.json (NAME laertes needs laertes_server.enabled)
 penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
                               manage a session; ID is a full id, an id prefix that only one session has, or #N for
@@ -124,6 +134,25 @@ penelope task list|show ID|run ID|tick|block ID [WHY]|retry ID|done ID|graph [--
                               the durable task board in .penelope/tasks; `task timer --yes` installs the timer that runs `task tick`
 penelope task resume [--list] continue the cards and clusters that were running when the process ended
 penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
+penelope agents chat NAME \"TEXT\"
+                              one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory
+penelope agents add FILE|DIR [--desktop] [--mcp]
+                              store an agent from a JSON file (a folder reads agent.json); --desktop asks for its virtual desktop, --mcp lets it name MCP servers
+penelope agents chat NAME --inbox
+                              one turn on the messages that sessions left for the agent (agent_send); started in the background
+penelope teams new NAME --members a,b
+                              a team of stored agents with one chat: .penelope/teams/NAME/chat.krk (compact) and chat.md (readable)
+penelope teams list | show NAME | rm NAME | add NAME AGENT | remove NAME AGENT
+                              look at and change teams; members must be stored agents
+penelope teams log NAME       the readable chat.md of a team
+penelope teams send NAME [--to AGENT] [--kind ask|ans|info|done|block] [--no-wake] TEXT
+                              write one line to the team chat as this terminal and wake the members (settings: agents.wake false stops every wake)
+penelope teams run NAME TEXT [--rounds N]
+                              give the team a task, wake its members round by round until one posts done; prints tokens and cost
+penelope teams translate NAME [--yes]
+                              opt-in: the weaker model reads the chat lines the local decoder could not (without --yes it only says the cost)
+penelope teams measure [--real]
+                              tokens of a 10-message exchange in the compact chat form and in plain prose; --real counts them on the weaker model
 penelope agents import --list | --from claude,codex,gemini
                               agent files of other harnesses (.claude/agents, .codex/agents, .gemini/agents) as cluster profiles
 penelope message TO TEXT      leave a message for another session; TO is a session id, a session title or all
@@ -206,6 +235,8 @@ penelope privacy factory --out DIR [--seed N] [--count N]
 penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model [--cloud]] [--misses N] [--json]
                               recall and precision of the privacy filter per kind of personal data
 penelope privacy scan FILE... masks the privacy filter would set in any file, per 1,000 lines
+penelope privacy policy show | check FILE | test TEXT
+                              the local privacy policy: block, redact or replace terms, regexes, networks, markers and paths
 penelope agents               the agents written with $name(...)
 penelope skills [list|show NAME|why NAME|pin NAME|unpin NAME|lock NAME|archive NAME|restore NAME|care [--dry-run]]
                               inspect and manage the skills Penelope wrote for this project
@@ -221,7 +252,7 @@ penelope plugin status [--probe]
                               what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
-penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_get, memory_add, memory_status)
+penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_find, memory_get, memory_add, memory_conflicts, memory_status)
 penelope mcp serve vet [--scan-root DIR]     serve the skill and plugin scanner (vet_scan_path, vet_scan_text)
 penelope mcp add NAME COMMAND [ARGS...] [--allow]
                               register a standalone MCP server
@@ -280,6 +311,7 @@ fn parse_cluster_run(args: &[String]) -> ClusterRun {
 }
 
 fn main() {
+    let _vault = penelope_core::policy::ExitGuard;          // the placeholder table of the privacy policy goes with the program
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;
@@ -703,6 +735,10 @@ fn main() {
                 }
             }
         }
+        "privacy" if args.get(1).map(String::as_str) == Some("policy") => match penelope_core::policy::cli(&ctx, &args[2..]) {
+            Ok(text) => print!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "privacy" => match privacy_bench::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -743,6 +779,40 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "agents" if args.get(1).map(String::as_str) == Some("chat") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("").trim_start_matches('$').to_string();
+            if name.is_empty() {
+                loom::warn("usage: penelope agents chat NAME \"TEXT\"  |  penelope agents chat NAME --inbox");
+                std::process::exit(2);
+            }
+            if args.iter().any(|a| a == "--inbox") {
+                match penelope_core::agentchat::drain_inbox(&ctx, &name) {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            } else {
+                let text = args[3..].join(" ");
+                if text.trim().is_empty() {
+                    loom::warn("usage: penelope agents chat NAME \"TEXT\"");
+                    std::process::exit(2);
+                }
+                let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+                let mut last = String::new();
+                let out = penelope_core::agentchat::send_message_report(&ctx, &name, &text, None, &mut |e| match e {
+                    backend::Event::ToolStart { name, detail, .. } if !quiet => eprintln!("  · {} {}", name, detail),
+                    backend::Event::Text(t) => last = t,
+                    _ => {}
+                });
+                match out {
+                    Ok(r) => {
+                        println!("{}", if last.is_empty() { r.text } else { last });
+                        if !quiet { eprintln!("{} tokens in, {} out, {:.4} EUR", r.tokens_in, r.tokens_out, r.eur); }
+                    }
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            }
+        }
+        "teams" | "team" => teams_command(&ctx, &args[1..]),
         "agents" if args.get(1).map(String::as_str) == Some("import") => match penelope_core::agentfiles::cli(&ctx, &args[2..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -761,6 +831,16 @@ fn main() {
             if name.is_empty() { loom::warn("usage: penelope agents unarchive NAME"); std::process::exit(2); }
             match agents::set_archived(&ctx, name, false) {
                 Ok(()) => println!("restored ${}", name),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "agents" if args.get(1).map(String::as_str) == Some("add") => {
+            let Some(file) = args.get(2).filter(|a| !a.starts_with("--")) else {
+                loom::warn("usage: penelope agents add FILE|DIR [--desktop] [--mcp]");
+                std::process::exit(2);
+            };
+            match agents::add_file(&ctx, std::path::Path::new(file), args.iter().any(|a| a == "--desktop"), args.iter().any(|a| a == "--mcp")) {
+                Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
@@ -961,6 +1041,42 @@ fn main() {
         "calibrate-one" => {
             if let Err(e) = calibrate::one(&ctx) { loom::warn(&e); std::process::exit(2); }
         }
+        "replay" if matches!(args.get(1).map(String::as_str), Some("sessions" | "show" | "checkpoints" | "verify")) => {
+            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+            let usage = |text: &str| -> ! { loom::warn(&format!("usage: {}", text)); std::process::exit(2) };
+            match args[1].as_str() {
+                "sessions" => print!("{}", recorder::sessions(&ctx)),
+                "show" => {
+                    let Some(session) = args.get(2).filter(|a| !a.starts_with('-')) else { usage("penelope replay show SESSION [--until STEP]") };
+                    let until = flag("--until").map(|n| n.parse::<u64>().unwrap_or_else(|_| usage("penelope replay show SESSION [--until STEP]")));
+                    match recorder::show(&ctx, session, until) {
+                        Ok(text) => print!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "checkpoints" => {
+                    let text = match recorder::checkpoints(&ctx, flag("--session").as_deref(), args.iter().any(|a| a == "--owner")) {
+                        Ok(t) => t,
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    };
+                    match flag("--out") {
+                        Some(file) => {
+                            if let Err(e) = recorder::write_private(std::path::Path::new(&file), &text) { loom::warn(&e); std::process::exit(2); }
+                            println!("{} checkpoint{} written to {}", text.lines().count(), if text.lines().count() == 1 { "" } else { "s" }, file);
+                        }
+                        None => print!("{}", text),
+                    }
+                }
+                _ => {
+                    let (Some(file), Some(call)) = (flag("--checkpoint"), flag("--call")) else { usage("penelope replay verify --checkpoint FILE --call JSON [--index N]") };
+                    let index = flag("--index").map(|n| n.parse::<usize>().unwrap_or_else(|_| usage("penelope replay verify --checkpoint FILE --call JSON [--index N]"))).unwrap_or(0);
+                    match recorder::verify_cli(&ctx, &file, &call, index) {
+                        Ok((code, line)) => { println!("{}", line); std::process::exit(code); }
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+            }
+        }
         "replay" => {
             let id = args.get(1).cloned().unwrap_or_default();
             let model = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
@@ -1024,7 +1140,7 @@ fn main() {
             Some("use") => {
                 let report = providers::use_provider(&mut ctx, &args[2..]);
                 println!("{}", report);
-                if report.starts_with("NOT") {
+                if report.starts_with("NOT") || report == penelope_core::cloud::NOT_ACTIVE {
                     std::process::exit(2);
                 }
             }
@@ -1549,6 +1665,37 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
             println!("{}", report);
         }
         Some("unravel") => println!("{}", tools::unravel(ctx, args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1))),
+        Some("lookup") => {
+            let mut rest: Vec<String> = args[1..].to_vec();
+            let mut budget = None;
+            if rest.first().map(String::as_str) == Some("--budget") && rest.len() >= 2 {
+                budget = rest[1].parse().ok();
+                rest.drain(0..2);
+            }
+            println!("{}", tools::memory_lookup(ctx, &rest.join(" "), budget, &serde_json::Value::Null));
+        }
+        Some("open") => println!("{}", tools::memory_lookup(ctx, "", None, &serde_json::json!(args[1..]))),
+        Some("reindex") => match penelope_core::mapdb::reindex(ctx) {
+            Ok(rows) => println!("map rebuilt: {} rows", rows),
+            Err(e) => { loom::warn(&format!("NOT rebuilt. {}", e)); std::process::exit(1); }
+        },
+        // The memory text of one prompt, for measuring: the lean block by default, the walk and the full lists with --old.
+        Some("block") => {
+            let old = args.get(1).map(String::as_str) == Some("--old");
+            let query = args[1 + old as usize..].join(" ");
+            if old {
+                let lessons = penelope_core::memory::Memory::open(&ctx.root).branch("tools", 900);
+                let index = context::memory_index(ctx, 14);
+                let (notes, _, _) = tools::recall_all(ctx, &query, 1600);
+                if !lessons.is_empty() { println!("Lessons from earlier tool use, learned in this folder:\n{}\n", lessons); }
+                if !index.is_empty() { println!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}", index); }
+                if !notes.is_empty() { println!("Notes from the memory map for this request:\n{}", notes); }
+            } else {
+                let (notes, _, _) = tools::recall_prompt(ctx, &query, 200);
+                print!("{}", context::memory_digest(ctx));
+                if !notes.is_empty() { println!("\nNotes from the memory map for this request:\n{}", notes); }
+            }
+        }
         Some("find") => println!("{}", graph::find_text(ctx, &args[1..].join(" "), 8)),
         Some("export") => match graph::export_cmd(ctx, &args[1..]) {
             Ok(report) => println!("{}", report),
@@ -1583,7 +1730,7 @@ fn ask_prompt(words: &str, piped: Option<&str>) -> String {
 fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool {
     let spent_before = cost::total_eur(ctx);
     let expanded = context::expand(ctx, text);
-    let (notes, trail, _) = tools::recall_all(ctx, &expanded.text, 1600);
+    let (notes, trail, _) = tools::recall_prompt(ctx, &expanded.text, 200);
     let emit = |value: serde_json::Value| {
         println!("{}", serde_json::to_string(&value).unwrap());
     };
@@ -1607,6 +1754,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
         backend::Event::Compact { note, path, before, after } =>
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
+        backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
@@ -1692,6 +1840,11 @@ impl PlainStream {
                     eprintln!("penelope: compacting conversation history...");
                 }
             }
+            backend::Event::Notice(text) => {
+                if !self.quiet {
+                    for line in text.lines() { eprintln!("penelope: {}", line); }
+                }
+            }
             _ => {}
         }
     }
@@ -1750,7 +1903,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
     if !expanded.refs.is_empty() {
         note(&format!("context: {}", expanded.refs.iter().map(|r| format!("{} ({} bytes)", r.token, r.bytes)).collect::<Vec<_>>().join(", ")));
     }
-    let (notes, trail, cached) = { let _t = timing::span("memory recall"); tools::recall_all(ctx, &expanded.text, 1600) };
+    let (notes, trail, cached) = { let _t = timing::span("memory recall"); tools::recall_prompt(ctx, &expanded.text, 200) };
     if !trail.is_empty() {
         note(&format!("memory: start / {}{}", trail.last().unwrap().replace('/', " / "), if cached { " (stored walk)" } else { "" }));
     }
@@ -2006,6 +2159,117 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
     true
 }
 
+/// `penelope teams ...`: create, look at and run teams of agents.
+fn teams_command(ctx: &config::Ctx, args: &[String]) {
+    use penelope_core::{agentchat, teams};
+    let fail = |e: &str| -> ! { loom::warn(e); std::process::exit(2) };
+    let name = args.get(1).map(String::as_str).unwrap_or("").to_lowercase();
+    let flag = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
+    let need = |what: &str| { if name.is_empty() { fail(&format!("usage: penelope teams {} NAME ...", what)) } };
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "new" | "create" => {
+            need("new");
+            let members: Vec<String> = flag("--members").unwrap_or_default().split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+            match teams::create(ctx, &name, &members, "person") {
+                Ok(t) => println!("team {} with {}. Chat: {}", name, t["members"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(), teams::chat_path(ctx, &name).display()),
+                Err(e) => fail(&e),
+            }
+        }
+        "list" => print!("{}", teams::list_text(ctx)),
+        "show" => {
+            need("show");
+            match teams::show_json(ctx, &name) {
+                Ok(t) => println!("{}", serde_json::to_string_pretty(&t).unwrap_or_default()),
+                Err(e) => fail(&e),
+            }
+        }
+        "rm" | "delete" => {
+            need("rm");
+            match teams::delete(ctx, &name) {
+                Ok(()) => println!("deleted team {}", name),
+                Err(e) => fail(&e),
+            }
+        }
+        "add" | "remove" => {
+            need("add");
+            let agent = args.get(2).cloned().unwrap_or_default();
+            let res = if args[0] == "add" { teams::add_member(ctx, &name, &agent) } else { teams::remove_member(ctx, &name, &agent) };
+            match res {
+                Ok(t) => println!("team {}: {}", name, t["members"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
+                Err(e) => fail(&e),
+            }
+        }
+        "log" => {
+            need("log");
+            match teams::render_all(ctx, &name) {
+                Ok(text) => print!("{}", text),
+                Err(e) => fail(&e),
+            }
+        }
+        "send" => {
+            need("send");
+            let (to, kind) = (flag("--to").unwrap_or_else(|| "*".to_string()), flag("--kind").unwrap_or_else(|| "ask".to_string()));
+            let text: Vec<&String> = args[2..].iter().enumerate().filter(|(i, a)| !(a.starts_with("--") || (*i > 0 && matches!(args[2 + i - 1].as_str(), "--to" | "--kind")))).map(|(_, a)| a).collect();
+            let text = text.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+            match teams::post(ctx, &name, "session-cli", &to, &kind, &text) {
+                Ok(id) => {
+                    println!("M:{} written", id);
+                    if !args.iter().any(|a| a == "--no-wake") { agentchat::wake_team(ctx, &name); }
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        "run" => {
+            need("run");
+            let rounds = flag("--rounds").and_then(|r| r.parse().ok()).unwrap_or(8usize);
+            let text = args[2..].iter().enumerate().filter(|(i, a)| !(a.starts_with("--") || (*i > 0 && args[2 + i - 1] == "--rounds"))).map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(" ");
+            if let Err(e) = teams::post(ctx, &name, "session-cli", "*", "ask", &text) { fail(&e); }
+            match agentchat::pump_team_wait(ctx, &name, rounds, None, &mut |l| eprintln!("{}", l)) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    for l in teams::read_for(ctx, &name, "session-cli", 30).unwrap_or_default() { println!("{}", teams::view_line(&l)); }
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        "pump" => {
+            need("pump");
+            let rounds = flag("--rounds").and_then(|r| r.parse().ok()).unwrap_or(6usize);
+            match agentchat::pump_team(ctx, &name, rounds, None, &mut |l| eprintln!("{}", l)) {
+                Ok(rep) => println!("{}", rep),
+                Err(e) => fail(&e),
+            }
+        }
+        "translate" => {
+            need("translate");
+            let (n, tokens) = teams::translate_estimate(ctx, &name);
+            if n == 0 {
+                println!("No chat line is marked as unreadable. Nothing to translate.");
+            } else if !args.iter().any(|a| a == "--yes") {
+                println!("{} marked line(s), about {} tokens on the weaker model ({}). penelope teams translate {} --yes runs it.", n, tokens, ctx.cfg["weak"]["model"].as_str().unwrap_or("no weaker model set"), name);
+            } else {
+                match teams::translate(ctx, &name) {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => fail(&e),
+                }
+            }
+        }
+        "measure" => {
+            if args.iter().any(|a| a == "--real") {
+                match teams::measure_real(ctx) {
+                    Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()),
+                    Err(e) => fail(&e),
+                }
+                return;
+            }
+            let m = teams::measure_sample();
+            println!("{} messages: compact {} characters (about {} tokens), prose {} characters (about {} tokens), ratio {}x",
+                     m["messages"], m["compact_chars"], m["compact_tokens_est"], m["prose_chars"], m["prose_tokens_est"], m["ratio"]);
+        }
+        other => fail(&format!("usage: penelope teams new|list|show|rm|add|remove|log|send|run|pump|translate|measure ... (got {})", other)),
+    }
+}
+
 /// Every tool with the roles that may call it.
 fn tools_table(ctx: &config::Ctx) -> String {
     format!("{}{}", route::table(ctx), plugins::mcp_tools_report(ctx))
@@ -2044,7 +2308,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
     "audit", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
-    "agents", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
+    "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
     "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
@@ -2154,6 +2418,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn help_names_the_recorder_forms_of_replay() {
+        for form in ["penelope replay sessions", "penelope replay show SESSION [--until STEP]",
+                     "penelope replay checkpoints [--session S] [--out FILE] [--owner]",
+                     "penelope replay verify --checkpoint FILE --call JSON [--index N]"] {
+            assert!(HELP.contains(form), "{} missing in {}", form, HELP);
+        }
+        assert!(HELP.contains("penelope replay ID --model MODEL"));
+    }
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {

@@ -77,6 +77,7 @@ struct Client {
     rx: Receiver<String>,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
+    log: Mutex<Vec<String>>,
 }
 
 impl Client {
@@ -99,11 +100,13 @@ impl Client {
         let stderr = Arc::new(Mutex::new(String::new()));
         let slot = stderr.clone();
         let stderr_thread = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = BufReader::new(stderr_pipe).read_to_string(&mut text);
-            *slot.lock().unwrap() = text;
+            for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
+                let mut text = slot.lock().unwrap();
+                text.push_str(&line);
+                text.push('\n');
+            }
         });
-        Client { child, stdin: Some(stdin), rx, stderr, stderr_thread: Some(stderr_thread) }
+        Client { child, stdin: Some(stdin), rx, stderr, stderr_thread: Some(stderr_thread), log: Mutex::new(Vec::new()) }
     }
 
     fn send(&mut self, message: Value) {
@@ -116,10 +119,26 @@ impl Client {
     /// One message from stdout. Every line must be a JSON-RPC 2.0 message: stdout is protocol only.
     /// Windows runners start the child and its fake model slower; 15 s ran out there on 1 Dec 2026.
     fn recv(&self) -> Value {
-        let line = self.rx.recv_timeout(Duration::from_secs(if cfg!(windows) { 60 } else { 15 })).unwrap_or_else(|_| panic!("no message from penelope acp"));
+        let line = match self.rx.recv_timeout(Duration::from_secs(if cfg!(windows) { 60 } else { 15 })) {
+            Ok(line) => line,
+            Err(_) => self.fail_with_diagnostics(),
+        };
+        self.log.lock().unwrap().push(line.clone());
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("stdout holds no JSON: {:?} ({})", line, e));
         assert_eq!(value["jsonrpc"], "2.0", "stdout holds no JSON-RPC message: {}", line);
         value
+    }
+
+    /// Timeout: report what the child printed on stderr (it is killed first, so the pipe closes) and the messages seen so far.
+    fn fail_with_diagnostics(&self) -> ! {
+        let exited = self.child_id_status();
+        let seen = self.log.lock().unwrap().join("\n");
+        let stderr = self.stderr.lock().unwrap().clone();
+        panic!("no message from penelope acp\nchild: {}\nmessages received so far:\n{}\nstderr so far:\n{}", exited, seen, stderr);
+    }
+
+    fn child_id_status(&self) -> String {
+        format!("pid {}", self.child.id())
     }
 
     /// Waits for the response with this id and keeps every session/update that arrives before it.

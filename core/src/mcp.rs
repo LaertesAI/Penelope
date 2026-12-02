@@ -42,6 +42,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
         (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
+            && crate::agentchat::tool_visible(ctx, role, name)
     }).collect())
 }
 
@@ -68,10 +69,17 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// A cluster validator sets `PENELOPE_TOOL_LOG`: every call is then written there as one JSON line, so the cluster can
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
-    let result = call_raw_inner(ctx, name, a);
+    let result = {
+        // A raw output of a call with `"as": "handle"` is not written to a log that `read` or `cat` could open.
+        let _sealing = crate::handles::sealing(name, a);
+        call_raw_inner(ctx, name, a)
+    };
+    // `"as": "handle"` keeps the text out of the context (Hermes handles): the model gets a token line, and a call that
+    // made one taints nothing. The host budget still counts what the call sent.
+    let (result, handled) = crate::handles::seal_result(ctx, name, a, result);
     // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
     // call read taints the session in this one place, so no path can skip it.
-    crate::gates::observe(ctx, name, a);
+    if handled { crate::gates::observe_handle(name, a); } else { crate::gates::observe(ctx, name, a); }
     if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
         if !path.trim().is_empty() {
             let line = json!({"name": name, "args": a, "ok": result.is_ok(),
@@ -99,6 +107,10 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
+        return Err(refusal);
+    }
+    // The tables of the handles (key, sealed values, text of C >= 2) are out of reach of the structured tools too.
+    if let Some(refusal) = crate::protect::handle_tables_refusal(ctx, name, a) {
         return Err(refusal);
     }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
@@ -133,6 +145,13 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
+        "agent_send" => crate::agentchat::tool_send(ctx, a),
+        "agent_replies" => crate::agentchat::tool_replies(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "agent_create" => crate::agentchat::tool_create(ctx, a),
+        "agent_note" => crate::agentchat::tool_note(ctx, a),
+        "team_post" => crate::teams::tool_post(ctx, a),
+        "team_read" => crate::teams::tool_read(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "team_send" => crate::teams::tool_send(ctx, a),
         "task_add" => crate::tasks::tool_add(ctx, a),
         "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
         "task_done" => crate::tasks::tool_done(ctx, a),
@@ -169,6 +188,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "memory_note" => Ok(tools::memory_note_scope(ctx, &s("path"), &s("text"), &s("scope"))),
         "memory_forget" => Ok(tools::guard(ctx, &tools::memory_forget(ctx, &s("text"), &s("scope")))),
         "memory_map" => Ok(tools::guard(ctx, &tools::memory_map(ctx))),
+        "memory_lookup" => Ok(tools::guard(ctx, &tools::memory_lookup(ctx, &s("query"), a["budget"].as_u64().map(|b| b as usize), &a["open"]))),
         "memory_find" => Ok(tools::guard(ctx, &crate::graph::find_text(ctx, &s("query"), a["limit"].as_u64().unwrap_or(8) as usize))),
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
@@ -206,7 +226,12 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
         "http_request" => Ok(tools::http_request(ctx, a)),
+        "json_query" if a["handle"].as_str().is_some_and(|h| !h.is_empty()) => crate::handles::json_query(ctx, &s("handle"), &s("pointer")),
+        "json_query" if s("path").is_empty() => Err("json_query needs a path or a handle".to_string()),
         "json_query" => Ok(tools::json_query(ctx, &s("path"), &s("pointer"))),
+        "regex_extract" => crate::handles::regex_extract(ctx, a),
+        "diff_handles" => crate::handles::diff_handles(ctx, a),
+        "handle_show" => crate::handles::handle_show(ctx, a),
         "git_diff" => Ok(tools::git_diff(ctx, &s("path"), a["staged"].as_bool().unwrap_or(false), &s("cwd"))),
         "clipboard" => Ok(tools::clipboard(ctx, &s("action"), &s("text"))),
         "agent" => Ok(tools::agent(ctx, a)),
@@ -428,16 +453,28 @@ pub fn serve(ctx: &Ctx) {
                 }
             },
             "tools/call" => {
-                crate::gates::refresh_live();
+                // A new live turn opens the turn line of the flight recorder: this child process has no `begin_turn` of its own.
+                // A restarted or second child reads an emptied user text with a seq it has not seen: no second turn line.
+                if let Some(user) = crate::gates::refresh_live().filter(|u| !u.is_empty()) {
+                    crate::recorder::begin_turn(ctx, &user);
+                }
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = &msg["params"]["arguments"];
                 let role = crate::route::current_role();
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {
-                    Some(refusal) => (refusal, false),
+                    Some(refusal) => {
+                        crate::recorder::note(ctx, name, args, &refusal, false);          // a refusal before the dispatch is a step too
+                        (refusal, false)
+                    }
                     None => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
                 };
-                let level = crate::attach::result_level(ctx, name, args);
+                // A handle line or a projection holds no outside text: the level is the handle's, not the tool's.
+                let level = match crate::handles::result_level(ctx, name, args) {
+                    Some(l) if ok => l,
+                    Some(_) => crate::mitos::origin_level(name),
+                    None => crate::attach::result_level(ctx, name, args),
+                };
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {

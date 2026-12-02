@@ -65,7 +65,9 @@ penelope models laertes                           # the models of the gateway ca
 ```
 
 The key comes from `LAERTES_API_KEY`, then the key file, then `LAERTES_AGENT_TOKEN`, then the line
-`LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. The address comes from `LAERTES_API`, then the field `url` of the key
+`LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. Model requests go to the Messages API address of the section
+"Laertes server switch" below, not to `/api/v1/gateway`. The account commands (`cloud status`, factories) still use
+the backend address from `LAERTES_API`, then the field `url` of the key
 file, then the line `LAERTES_API=` of `/etc/penelope/agent.env`, then `https://laertes.ai`. Penelope puts the address in at
 every request and ignores the `base_url` stored in `config.json`, so a config of a cloned repository cannot send the key
 to another host. Each request sends `X-Laertes-Role` with the role it was set for.
@@ -75,12 +77,132 @@ On a hosted server `penelope cloud agent` points main, weak and scout at the gat
 agent token from `/etc/penelope/agent.env` (mode 0640, group `penelope`), so hosted runs count against the quota of the
 instance owner.
 
+## Laertes server switch
+
+One master switch, `laertes_server.enabled`, decides whether Penelope talks to a Laertes server at all. It is off by
+default. The server (the Messages API, with a privacy layer and lossless compression in front of the provider) is not
+live yet, so the client path is built and switched off.
+
+While the switch is off:
+
+- `penelope cloud ...` (every verb except `help`), `penelope factory new --cloud`, `/cloud`, `/factory new --cloud`,
+  `penelope provider use laertes` and `penelope cloud agent` fail with the exact text `Laertes servers are not active
+  yet`. The exit code is 2. No socket is opened.
+- A model setting with `"gateway": "laertes"` is refused at the request with the same text. Nothing is sent.
+- Local work stays as it is: sessions, factories without `--cloud`, clusters, memory, files, and the providers with
+  your own keys (OpenAI, Anthropic, DeepSeek, Ollama and the rest) go straight to their own hosts. They never pass
+  through a Laertes server, on or off.
+- `penelope cloud help` still prints the help.
+
+Turn it on:
+
+```bash
+# ~/.penelope/config.json (the user config; a project config is never read for the switch or the address)
+{"laertes_server": {"enabled": true, "messages_api_url": "https://cloud.laertes.ai/api/v1/messages"}}
+
+# or for one shell
+LAERTES_SERVER_ENABLED=1 penelope cloud status
+```
+
+`LAERTES_SERVER_ENABLED` (`1`, `true`, `on` or `0`, `false`, `off`) wins over the file. `messages_api_url` can be
+overridden by `LAERTES_MESSAGES_API_URL`; it needs `https://`, or `http://` for `localhost` and `127.0.0.1`. A trailing
+slash is dropped.
+
+While the switch is on, a request of the provider `laertes` goes to the Messages API with the key `lae_...` of the user
+or the agent token `lai_...` of a hosted server (same key order as above):
+
+| Request | URL | Header |
+|---|---|---|
+| OpenAI shape, what Penelope sends | `POST {messages_api_url}/v1/chat/completions` | `Authorization: Bearer KEY` |
+| Anthropic shape (server side, not used by the provider) | `POST {messages_api_url}/v1/messages` | `x-api-key: KEY`, `anthropic-version: 2023-06-01` |
+| Model list | `GET {messages_api_url}/v1/models` | `Authorization: Bearer KEY` |
+
+The body is the body Penelope already builds, and streaming (SSE) works as before. Two more headers go out:
+`Idempotency-Key` (one random id per logical request; the retries after a 429, a 5xx or a refused stream carry the same
+id, so the server counts the request once) and `X-Laertes-Role` (set by `provider use laertes --role R` and by the
+hosted agent for main, weak and scout). The server answers errors as `{"error": {"message", "type", "code"}}`: 401
+`invalid_api_key`, 429 `quota_exceeded`, `rate_limited` or `too_many_concurrent` (with `Retry-After`), 400
+`invalid_request`, 404 `model_not_found`. A used-up quota is not retried (reasons below).
+
+## Credits, windows and pay-as-you-go
+
+A credit is 1 cent (0.01 EUR). Every number Penelope shows for credits is in this unit; the server counts finer
+internally, and the headers carry integers (remaining credits rounded down, spent credits rounded up).
+
+Every answer of the Messages API, success or refusal, carries the state of the credits in response headers. Penelope
+reads them only while the switch is on and only for requests that went to the Messages API; another provider's headers
+are ignored.
+
+| Header | Value |
+|---|---|
+| `x-laertes-quota-state` | `ok`, `warn` (80 %), `critical` (95 %) or `stopped` |
+| `x-laertes-credits-5h-remaining`, `-7d-`, `-month-` | integer credits or `unlimited` |
+| `x-laertes-reset-5h`, `-7d`, `-month` | Unix seconds: when the oldest credits leave the window (0: the window is empty); the month: start of the next month |
+| `x-laertes-payg-spent`, `x-laertes-payg-limit` | pay-as-you-go credits spent this month, and your spending limit (0: pay-as-you-go is off) |
+| `x-laertes-region` | `eu`, `us` or `other`: where the model route runs. The value promises nothing beyond itself. |
+| `x-laertes-quota-reason` | only on a refusal, see below |
+| `x-laertes-billing` | `platform` or `own_key`: who pays the model provider |
+| `x-laertes-fee` | credits as a decimal string such as `0.042`: the platform fee reserved for the request under `own_key`, `0` under `platform` |
+| `x-laertes-request-id` | id of the request, for support |
+
+What Penelope does with them:
+
+- `penelope cloud status` (and `/cloud status`) prints a block with the state, the model and the region, the credits
+  left in the 5h window, the 7d window and the month, the reset times in local time, and pay-as-you-go spent against
+  the limit. The command line reads the last answer from `~/.penelope/laertes-quota.json`, which every request
+  refreshes. A region other than `eu` gets no extra text.
+- At `warn` and `critical` Penelope prints a hint of two lines at the end of the turn, once per state change: a second
+  turn in the same state says nothing, `warn` to `critical` says it again, and `warn` after a pass through `ok` is news
+  again. The `stopped` state prints no hint, because the refusal tells you. The hint names what is left and picks the
+  advice from the numbers. The limit with the fewest credits left is the tight one.
+  - A window is tight: wait until the reset time (local clock time and minutes).
+  - The month is tight and pay-as-you-go is off: set a spending limit or upgrade the plan. With room left it names
+    spent and limit; with the limit reached it says to raise it or upgrade.
+  - Always: switch to a cheaper model with `penelope provider use laertes --model NAME` (in the TUI: `/model`).
+- The hint is an event `notice` in `penelope ask --json`, a line on stderr in plain mode, and a note in the TUI.
+  It is English; the notices of Penelope are not translated yet.
+
+Refusals use the normal error body. The message names the reset time and is shown as the server wrote it.
+
+| Status | `x-laertes-quota-reason` | Meaning | Retried |
+|---|---|---|---|
+| 429 | `window_5h_exhausted` | the 5h window is used up | no |
+| 429 | `window_7d_exhausted` | the 7d window is used up | no |
+| 402 | `quota_exhausted` | the month is used up and pay-as-you-go is off | no |
+| 402 | `payg_limit_reached` | your pay-as-you-go spending limit is reached | no |
+| 429 | `too_many_concurrent` | too many requests at once | yes, after `Retry-After` |
+| 401 | `byok_key_rejected` | the provider refused your own key (see "Own provider key") | no |
+| 403 | (code `policy_blocked`) | a company policy refused the request; the message names the rule, never the text | no |
+
+A refusal that is not retried ends the turn at once with the message of the server as the error. The turn leaves no
+half-written exchange in the history, the session stays open, and the next turn works as soon as you have fixed the
+cause (waited for the reset, raised the limit, changed the plan or the request).
+
+## Own provider key
+
+With your own key at the model provider, the provider bills you and the platform charges only a fee in credits.
+Set `LAERTES_PROVIDER_KEY` to the key, or name another variable in the user config:
+
+```json
+{"laertes_server": {"enabled": true, "provider_key_env": "MY_PROVIDER_KEY"}}
+```
+
+`LAERTES_PROVIDER_KEY` wins; `provider_key_env` is empty by default. Only while the switch is on, every request to the
+Messages API then carries `X-Laertes-Provider-Key: KEY` and `X-Laertes-Billing: own_key`. Nothing is sent when the
+variable is empty, holds a line break, or the switch is off, and no other host ever gets the key.
+
+`penelope cloud status` shows `billing: own_key (platform fee ~0.042 credits)` or `billing: platform`. The key is never
+printed, logged, stored in `laertes-quota.json`, or part of a notice. A provider key that appears in an error text of the
+server is replaced by `[key]`. If the provider refuses the key, the server answers 401 with reason `byok_key_rejected`;
+Penelope shows its message, does not retry, and the turn ends. Fix the key and ask again.
+
 ## Environment
 
 | Variable | Meaning |
 | --- | --- |
 | `LAERTES_API_KEY` | Customer key, wins over the saved file `~/.config/penelope/cloud.json` (mode 0600). |
 | `LAERTES_API` | Backend address. Else the field `url` of `~/.config/penelope/cloud.json`, else `https://laertes.ai`. It must start with `https://`; `http://` works only for `localhost` and `127.0.0.1`. A project `.penelope/config.json` is never read for it, so a cloned repository cannot send your key to another server. |
+| `LAERTES_PROVIDER_KEY` | Your own key at the model provider, sent to the Messages API only while the switch is on (section "Own provider key"). |
 | `LAERTES_AGENT_TOKEN` | Agent token `lai_` + 40 letters or digits, for `penelope cloud agent`. |
 
 ## The server unit

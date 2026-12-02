@@ -157,7 +157,9 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "/btw", help: "keep a quick note without interrupting the turn", key: "", takes_text: true },
     Cmd { name: "/rules", help: "show the shared rules, or add one", key: "", takes_text: true },
     Cmd { name: "/orchestrate", help: "run an agent on a goal", key: "", takes_text: true },
-    Cmd { name: "/agents", help: "the agents written with $name(...)", key: "", takes_text: false },
+    Cmd { name: "/agents", help: "the agents written with $name(...); /agents chat NAME opens its conversation", key: "", takes_text: false },
+    Cmd { name: "/teams", help: "the teams of agents", key: "", takes_text: false },
+    Cmd { name: "/team", help: "the readable chat of one team: /team NAME", key: "", takes_text: true },
     Cmd { name: "/cluster", help: "orchestrate clusters: /cluster GOAL, profiles, status ID, kill ID", key: "", takes_text: true },
     Cmd { name: "/clusters", help: "the cluster tree with reports and memory", key: "", takes_text: false },
     Cmd { name: "/tasks", help: "durable task board: /tasks [list|add TITLE|show ID|run ID|tick|done ID|graph]", key: "", takes_text: true },
@@ -355,6 +357,8 @@ pub struct App {
     /// The result of the last `/send` (text, tainted). The next request after `/back` carries it as data in the
     /// system prompt, never as text the person typed.
     carry: Option<(String, bool)>,
+    /// The agent whose open conversation takes the typed lines (`/agents chat NAME`); None for the normal chat.
+    agent_chat: Option<String>,
     /// The rest of a line with several commands. Each one runs after the one before is done and no dialog is open.
     queue: std::collections::VecDeque<penelope_core::context::Action>,
     /// True while the command before the queue was started waits for work or a dialog.
@@ -535,7 +539,7 @@ impl App {
             intro: Instant::now(), context_refs: Vec::new(), login: None, delete_armed: None, tip: 0,
             plugin_rows: Vec::new(), plugin_armed: None, model_cache: HashMap::new(), model_source: String::new(), models_fetching: HashSet::new(),
             app_rows: Vec::new(), app_armed: None,
-            mode: String::new(), mode_back: Vec::new(), carry: None, queue: std::collections::VecDeque::new(), queue_wait: false,
+            mode: String::new(), mode_back: Vec::new(), carry: None, agent_chat: None, queue: std::collections::VecDeque::new(), queue_wait: false,
             cluster_start: start_cluster_default, turn_fn: turn_default, waiting: Vec::new(),
             run_poll: Instant::now(), run_sel: None, inbox_unread: 0, inbox_seen: HashSet::new(), inbox_stamp: Vec::new(), inbox_poll: Instant::now(), sessions_rows: Default::default(),
             inbox_rows: Vec::new(), edit_of: None,
@@ -1738,6 +1742,10 @@ impl App {
     }
 
     fn start_turn(&mut self, text: String) {
+        if let Some(name) = self.agent_chat.clone() {
+            self.start_agent_chat(&name, text);
+            return;
+        }
         self.save_checkpoint();
         self.turn_base = self.tokens;
         let mut chat = self.chat.take().unwrap_or_else(person_chat);
@@ -1771,7 +1779,7 @@ impl App {
                 if !expanded.refs.is_empty() {
                     let _ = tx.send(Msg::Context(expanded.refs));
                 }
-                let (mut notes, trail, cached) = tools::recall_all(&ctx, &expanded.text, 1600);
+                let (mut notes, trail, cached) = tools::recall_prompt(&ctx, &expanded.text, 200);
                 if let Some((card, _)) = carried {
                     notes = format!("{}\n\n{}", card, notes);
                 }
@@ -1823,6 +1831,21 @@ impl App {
                 }
             }));
         }).expect("cannot start the turn thread");
+    }
+
+    /// One turn of an agent's open conversation, on a thread of its own. The events have the shape of a session turn.
+    fn start_agent_chat(&mut self, name: &str, text: String) {
+        self.busy = Some(Instant::now());
+        self.thinking.clear();
+        self.items.push(Item::User(text.clone()));
+        self.scroll = 0;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
+        let (ctx, tx, name) = (self.ctx.clone(), self.tx.clone(), name.to_string());
+        std::thread::spawn(move || {
+            let out = penelope_core::agentchat::send_message(&ctx, &name, &text, Some(&cancel), &mut |e| { let _ = tx.send(Msg::Turn(e)); });
+            let _ = tx.send(Msg::AgentDone(out.map(|_| String::new())));
+        });
     }
 
     /// Runs a stored agent plan in the background. The interface stays live; the result arrives as one block.
@@ -1929,6 +1952,9 @@ impl App {
                     let kept = if path.is_empty() { "not stored in the memory".to_string() } else { format!("kept in {}", path) };
                     self.note("◆", "memory", format!("history summarized, about {} to {} tokens, {}", before, after, kept), art::SEA);
                     self.refresh_side();
+                }
+                Msg::Turn(TurnEvent::Notice(text)) => {
+                    self.note("◆", "credits", text, art::GOLD);
                 }
                 Msg::Turn(TurnEvent::MaskedAnswer(n)) => {
                     self.note("◆", "utis", format!("{} masked in the answer before it was drawn and stored", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
@@ -2484,6 +2510,23 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
                     _ => self.toast("usage: /agents user-desktop NAME on|off".to_string()),
                 }
             }
+            "/agents" if rest == "chat" || rest.starts_with("chat ") => {
+                let name = rest.trim_start_matches("chat").trim().trim_start_matches('$').to_string();
+                if name.is_empty() || name == "off" {
+                    self.agent_chat = None;
+                    self.toast("back in the normal chat".to_string());
+                } else if penelope_core::agents::entry(&self.ctx, &name).is_none() {
+                    self.toast(format!("no stored agent '{}'. /agents lists them.", name));
+                } else {
+                    self.agent_chat = Some(name.clone());
+                    self.note("●", "agent", format!("your lines go to ${} now: it keeps this conversation and its memory. /agents chat off leaves.", name), art::SEA);
+                }
+            }
+            "/teams" => self.pager("Teams", penelope_core::teams::list_text(&self.ctx)),
+            "/team" if !rest.is_empty() => match penelope_core::teams::render_all(&self.ctx, rest.trim()) {
+                Ok(text) => self.pager("Team chat", text),
+                Err(e) => self.toast(e),
+            },
             "/agents" if rest == "list" => self.pager("Agents", penelope_core::agents::list(&self.ctx)),
             "/agents" => {
                 if self.mode != "agents" {
@@ -2754,7 +2797,7 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
             }
             "/context" if !rest.is_empty() => {
                 let expanded = penelope_core::context::expand(&self.ctx, rest);
-                let (notes, trail, _) = tools::recall_all(&self.ctx, &expanded.text, 1600);
+                let (notes, trail, _) = tools::recall_prompt(&self.ctx, &expanded.text, 200);
                 let path = trail.last().cloned().unwrap_or_else(|| "start".into());
                 let body = format!("{} bytes after @ expansion · memory waypoint {}\n\n--- what the model would read after the request ---\n{}\n\n--- notes on the way ---\n{}",
                                    expanded.text.len(), path, expanded.text, if notes.is_empty() { "(none)".to_string() } else { notes });
@@ -4497,6 +4540,31 @@ mod tests {
         a.command("/agents");
         assert_eq!(a.mode, "agents");
         assert!(matches!(&a.overlay, Overlay::Pager { title, .. } if title == "Agents"));
+    }
+
+    #[test]
+    fn agents_chat_sends_the_typed_lines_to_the_agent_and_off_returns_to_the_chat() {
+        let mut a = app();
+        let seen = fake_main(&mut a, vec![said("Readme written."), said("Changelog written.")]);
+        penelope_core::agents::save(&a.ctx, &penelope_core::agents::parse("$ann(role=lead, max_steps=4)").unwrap()).unwrap();
+        a.command("/agents chat nobody");
+        assert!(a.agent_chat.is_none() && a.toast.as_ref().unwrap().0.contains("no stored agent"));
+        a.command("/agents chat $ann");
+        assert_eq!(a.agent_chat.as_deref(), Some("ann"));
+        a.start_turn("write the readme".to_string());
+        assert!(a.busy.is_some());
+        settle(&mut a);
+        assert!(a.items.iter().any(|i| matches!(i, Item::Reply(t) if t == "Readme written.")), "the agent's answer shows as a reply");
+        a.start_turn("now the changelog".to_string());
+        settle(&mut a);
+        // the second request carried the first exchange: one open conversation
+        let second = seen.lock().unwrap()[1].body.to_string();
+        assert!(second.contains("write the readme") && second.contains("Readme written.") && second.contains("now the changelog"), "{}", second);
+        assert_eq!(penelope_core::agentchat::conversation(&a.ctx, "ann", 10).len(), 4);
+        a.command("/agents chat off");
+        assert!(a.agent_chat.is_none());
+        a.command("/teams");
+        assert!(matches!(&a.overlay, Overlay::Pager { title, .. } if title == "Teams"));
     }
 
     #[test]

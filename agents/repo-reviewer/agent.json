@@ -1,0 +1,12 @@
+{
+  "name": "repo-reviewer",
+  "description": "Reads a repository and reports problems. It has no tool that writes.",
+  "role": "judge",
+  "thinking": "medium",
+  "goal": "Review the repository in the current folder. Read files, run read-only git commands, and report the three most important problems with file and line. Change nothing.",
+  "max_steps": 8,
+  "budget_eur": 0.5,
+  "verify": false,
+  "language": "en",
+  "mail_access": "none"
+}

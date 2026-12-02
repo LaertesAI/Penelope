@@ -39,7 +39,7 @@ penelope auth verify [ROLE]   one real request per model setting (main, weak or 
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
-                              write one model setting from the table to config.json
+                              write one model setting from the table to config.json; `laertes` answers "Laertes servers are not active yet" until `laertes_server.enabled` is true (docs/CLOUD.md)
 penelope stats                how much tool output the weaker model kept away from the main model
 penelope cost                 tokens and euro per role and model
 penelope price MODEL IN OUT   set a price in dollars per million tokens
@@ -201,7 +201,7 @@ penelope plugin status [--probe]
                               what Claude Code has, what is imported, and per MCP server: tools found, callable, reason
 penelope acp                  serve the Agent Client Protocol to Zed or Neovim on stdin and stdout
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
-penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_get, memory_add, memory_status)
+penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_find, memory_get, memory_add, memory_conflicts, memory_status)
 penelope mcp serve vet [--scan-root DIR]     serve the skill and plugin scanner (vet_scan_path, vet_scan_text)
 penelope mcp add NAME COMMAND [ARGS...] [--allow]
                               register a standalone MCP server
@@ -252,6 +252,8 @@ penelope privacy factory --out DIR [--seed N] [--count N]
 penelope privacy bench [--seed N] [--count N] [--file MARKED.txt] [--view raw|read|grep|crlf] [--model [--cloud]] [--misses N] [--json]
                               recall and precision of the privacy filter per kind of personal data
 penelope privacy scan FILE... masks the privacy filter would set in any file, per 1,000 lines
+penelope privacy policy show | check FILE | test TEXT
+                              the local privacy policy: files read, rules and where they came from (values are not printed); check a file; run a text through the rules
 ```
 
 ### Commands the dispatcher knows without a help line
@@ -342,3 +344,7 @@ Below the mark: tokens and turns of the session, the crew, the way through the m
 - A finished block of text passes the privacy filter in `core/src/backend.rs` before the interface receives it.
 
 The settings behind these commands are in [`SETTINGS.md`](SETTINGS.md).
+
+## Samples
+
+`penelope agents add FILE|DIR [--desktop] [--mcp]` stores an agent from a JSON file; the samples are `agents/screen-tester`, `agents/repo-reviewer` and `agents/mail-helper`. The other samples are `mods/midnight-loom`, `apps/project-pulse` (needs `apps.allow_install` and `apps.rights.files` in the config), `apps/token-budget`, `apps/cluster-view` and `factories/repo-health-check`. `cargo test -p penelope-cli --test samples_cli` installs and runs all of them against a local fake model in about 0.2 s.

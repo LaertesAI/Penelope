@@ -39,31 +39,33 @@ pub fn valid(name: &str) -> bool {
 
 pub fn what(name: &str) -> &'static str {
     match name {
-        "chat" => "plain conversation; only memory_find and ask_user; the cheapest model",
+        "chat" => "plain conversation; memory_find, ask_user and the tools that talk to agents and teams; the cheapest model",
         "work" => "documents, files, web search, deep research and attachments; commands pass the gates",
         "agents" => "clusters, factories and workflows; Penelope asks about the limits before it creates anything",
         _ => "a repository: edits, tests, the checker and the cost mode",
     }
 }
 
-const CHAT_TOOLS: &[&str] = &["memory_find", "ask_user"];
+const CHAT_TOOLS: &[&str] = &["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create"];
 
 const WORK_TOOLS: &[&str] = &[
-    "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "attachment_read",
+    "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read",
     "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
-    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
+    "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done", "screen", "cursor",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile", "cluster_steer", "cluster_resume", "cluster_tail",
-    "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "attachment_read", "session_search", "tool_search",
-    "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_map", "hand_off", "session_message",
+    "agent", "scout", "scouts", "read", "find", "grep", "tree", "outline", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read", "session_search", "tool_search",
+    "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create",
 ];
 
 fn default_tools(name: &str) -> Vec<String> {
@@ -783,8 +785,11 @@ mod tests {
         let c = ctx("defaults");
         assert_eq!(default_mode(&c), "code");
         let chat_tools = tool_list(&c, "chat");
-        assert_eq!(chat_tools.len(), 2);
+        assert_eq!(chat_tools.len(), 7);
         assert!(chat_tools.contains(&"memory_find") && chat_tools.contains(&"ask_user"));
+        for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create"] {
+            assert!(chat_tools.contains(&t), "chat talks to agents and teams: {}", t);
+        }
         let work = tool_list(&c, "work");
         assert!(["read", "write", "edit", "web_search", "deep_research", "attachment_read", "run", "hand_off"].iter().all(|t| work.contains(t)));
         assert!(!work.contains(&"cluster_start") && !work.contains(&"git_commit") && !work.contains(&"computer"));
@@ -825,9 +830,10 @@ mod tests {
         let chat = effective(&c, "chat", 0);
         assert!(allows(&chat, "memory_find") && !allows(&chat, "run") && !allows(&chat, "some_forged_tool"));
         let said = crate::route::dispatch_as(&chat, "lead", "run", &json!({"command": "ls"})).unwrap_err();
-        assert!(said.starts_with("NOT called. Mode chat has no tool run") && said.contains("ask_user, memory_find"), "{}", said);
-        assert!(crate::mcp::main_tools(&chat).iter().all(|t| matches!(*t, "memory_find" | "ask_user")));
-        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 2);
+        assert!(said.starts_with("NOT called. Mode chat has no tool run") && said.contains("ask_user") && said.contains("memory_find"), "{}", said);
+        const CHAT: [&str; 7] = ["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create"];
+        assert!(crate::mcp::main_tools(&chat).iter().all(|t| CHAT.contains(t)));
+        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 7);
         assert!(crate::mcp::main_tools(&effective(&c, "code", 0)).contains(&"hand_off"));
     }
 

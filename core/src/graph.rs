@@ -1004,7 +1004,7 @@ fn stamp(path: &Path) -> (PathBuf, u128, u64) {
 
 /// The files whose change makes a built graph stale: the map and the use counts of both memories (every note writes the
 /// map) and every cluster log.
-fn shared_dir(ctx: &Ctx) -> PathBuf {
+pub(crate) fn shared_dir(ctx: &Ctx) -> PathBuf {
     match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
         None => crate::memory::global_dir(),
