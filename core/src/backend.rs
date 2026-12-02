@@ -1125,6 +1125,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::timing::mark("claude servers", &format!("{} MCP servers started: {}", servers.as_object().map(|o| o.len()).unwrap_or(0),
             servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()));
         let system = if stream || dynamic.is_empty() { stable.to_string() } else { format!("{}\n\n{}", stable, dynamic) };
+        // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
+        let list = ctx.cfg["main"]["tool_list"].as_str().unwrap_or("full").to_string();
+        let system = if crate::calibrate::indexed_list(&list) {
+            servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
+            if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
+                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","));
+            }
+            if crate::calibrate::lazy_repair(&list) { format!("{}{}", system, crate::calibrate::INDEX_HINT) } else { system }
+        } else { system };
         let mut flags: Vec<String> = vec!["--model".into(), ctx.cfg["main"]["model"].as_str().unwrap_or("sonnet").into(),
             "--append-system-prompt".into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
             "--allowedTools".into(), allowed.join(",")];
@@ -1179,7 +1188,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
             (tin + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout);
+        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }
@@ -1402,6 +1411,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
         let system = system.as_str();
+        let mut lazy = crate::tools::Lazy::new(m, &full);
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         self.history.push(crate::llm::user_message(&with_messages(&block, user)));          // the messages stay in the history for later turns
@@ -1432,7 +1442,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
                     .flatten();
-                let mut called = if let Some((ref tname, ref akey, ref pstr)) = cache_key {
+                let run = || if let Some((ref tname, ref akey, ref pstr)) = cache_key {
                     let mtime = std::fs::metadata(pstr).and_then(|m| m.modified()).ok();
                     let hit = read_cache.borrow().get(&(tname.clone(), akey.clone())).cloned();
                     match (hit, mtime) {
@@ -1447,8 +1457,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                             res
                         }
                     }
-                } else if call.name == crate::calibrate::DESCRIBE && matches!(m["tool_list"].as_str(), Some("index" | "index-hybrid")) {
-                    crate::calibrate::describe(&full, &call.args)
                 } else if allowed_names.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
                     if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip") {
                         read_cache.borrow_mut().clear();
@@ -1456,6 +1464,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
+                };
+                // A tool list with index entries answers tool_describe and checks a call that skipped it against the full schema.
+                let mut called = match lazy.as_mut() {
+                    Some(l) => l.call(ctx, &call.name, &call.args, run),
+                    None => run(),
                 };
                 if !called.1 {
                     if let Some(hint) = crate::skilluse::hint_for_error(ctx, &called.0) {
@@ -1495,7 +1508,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.input_tokens += usage.tokens_in;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
-        crate::cost::record(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
+        crate::cost::record_cached(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             if matches!(&out, Err(e) if e == "stopped") {

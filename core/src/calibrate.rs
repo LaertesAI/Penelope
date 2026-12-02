@@ -41,8 +41,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The tool that returns full schemas in the `index` variant.
 pub const DESCRIBE: &str = "tool_describe";
-/// Tools used in at least 5 % of the 190 measured runs. The hybrid index keeps their full schemas.
-pub const CORE_TOOLS: &[&str] = &["run", "run_detail", "job_start", "read", "write", "edit", "undo", "tree", "memory_go", "check", "http_request", "verify_fix"];
+/// Tools used in at least 4 % of 100 runs of the default list on `tasks50` and `holdout50` (2026-12-02, `usage_core.py`:
+/// run 100 %, write 20 %, edit 16 %, read 14 %, check 12 %, memory_go 6 %). These tasks overlap neither `hard_calib` nor
+/// `hard_holdout`. An earlier set of 14 tools came from 312 runs of the hard tasks and was tuned on the hold-out it was
+/// judged on. The hybrid list keeps full schemas for the tools below; the config `main.core_tools` (a list of names) adds more.
+pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "check", "memory_go"];
+
+/// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools.
+pub fn indexed_list(list: &str) -> bool {
+    matches!(list, "index" | "index-hybrid" | "hybrid" | "index-lazy")
+}
+
+/// True for a tool list where a call to an indexed tool without `tool_describe` is checked against the full schema,
+/// so a wrong call returns the schema in the same round. `index` keeps the plain behaviour of the first measurement.
+pub fn lazy_repair(list: &str) -> bool {
+    matches!(list, "index-hybrid" | "hybrid" | "index-lazy")
+}
+
+/// The tool names that keep a full schema in the list `hybrid`.
+pub fn core_names(model: &Value) -> Vec<String> {
+    let mut out: Vec<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
+    if let Some(extra) = model["core_tools"].as_array() {
+        out.extend(extra.iter().filter_map(|v| v.as_str().map(String::from)));
+    }
+    out
+}
+
+/// The line of the system prompt that tells the model how an index entry works. Only the lists with repair carry it.
+pub const INDEX_HINT: &str = "\nSome tools in the list show no arguments. Call tool_describe with their names before the first use. A call that misses an argument returns the full schema of the tool.";
 /// The most task runs at once.
 pub const MAX_JOBS: usize = 3;
 /// The time one turn may take before its process group is killed.
@@ -96,6 +122,9 @@ pub fn variants(provider: &str, model: &str) -> Vec<Variant> {
     if provider != "claude-cli" {
         out.push(Variant { name: "text".into(), tool_format: "text".into(), ..base.clone() });
         out.push(Variant { name: "index".into(), tool_list: "index".into(), ..base.clone() });
+        // Full schemas for the core tools, index entries for the rest, and a wrong call returns its schema. Paper 111:
+        // -47 % tokens per passed task on 50 paired tasks, so the selection can make it the model's default.
+        out.push(Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..base.clone() });
     }
     let levels = crate::providers::efforts(provider, model);
     if default_effort == "high" && levels.contains(&"low") {
@@ -113,14 +142,15 @@ pub fn variants(provider: &str, model: &str) -> Vec<Variant> {
 /// Variants that run only when `--variants` names them. They need the task's check or change what a run measures, so
 /// no profile stores them and a calibration over the default set leaves them out.
 pub fn extra_variants(provider: &str, model: &str) -> Vec<Variant> {
-    if provider == "claude-cli" {
-        return Vec::new();
-    }
     let effort = crate::providers::default_effort(provider, model);
     let base = Variant::default_for(effort);
+    if provider == "claude-cli" {
+        // The claude command owns its tool loop, but the tool list comes from this process's MCP server.
+        return ["index", "hybrid", "index-lazy"].iter().map(|n| Variant { name: n.to_string(), tool_list: n.to_string(), ..base.clone() }).collect();
+    }
     let mut out = vec![Variant { name: "stop-green".into(), stop: "green".into(), ..base.clone() }];
-    // Fabrik-H9: 12 core tools keep full schemas, the other 48 get an index. Named explicitly via --variants.
-    out.push(Variant { name: "index-hybrid".into(), tool_list: "index-hybrid".into(), ..base.clone() });
+    // `index-lazy`: an index for every tool, and a wrong call to an indexed tool returns its schema. Named explicitly via --variants.
+    out.push(Variant { name: "index-lazy".into(), tool_list: "index-lazy".into(), ..base.clone() });
     // Two deliberate two-factor combinations (research loop 3, H6 and H7): the tool index or the text format with low effort.
     if effort == "high" && crate::providers::efforts(provider, model).contains(&"low") {
         out.push(Variant { name: "index-effort-low".into(), tool_list: "index".into(), effort: "low".into(), ..base.clone() });
@@ -246,15 +276,17 @@ pub fn typed_call(full: &[Value], call: &crate::llm::ToolCall) -> crate::llm::To
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
     let list = model["tool_list"].as_str().unwrap_or("full");
+    let system = if lazy_repair(list) { format!("{}{}", system, INDEX_HINT) } else { system };
     let tools = match list {
-        "index-hybrid" => {
+        "index-hybrid" | "hybrid" => {
+            let core = core_names(model);
             let mut shaped: Vec<Value> = tools.iter().map(|t| {
-                if CORE_TOOLS.contains(&t["name"].as_str().unwrap_or("")) { t.clone() } else { crate::mitos::index_entry(t) }
+                if core.iter().any(|c| Some(c.as_str()) == t["name"].as_str()) { t.clone() } else { crate::mitos::index_entry(t) }
             }).collect();
             shaped.push(describe_spec());
             shaped
         }
-        "index" => {
+        "index" | "index-lazy" => {
             let mut index: Vec<Value> = tools.iter().map(crate::mitos::index_entry).collect();
             index.push(describe_spec());
             index
@@ -376,6 +408,11 @@ pub struct RunResult {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub eur: f64,
+    /// The part of `tokens_in` the provider served from its prompt cache, the cache reads that `tokens_in` leaves out
+    /// (claude command), and the euro with the cache price for both (`cache_price_ratio` of the input price, 0.1 without a setting).
+    pub cached: u64,
+    pub cache_read: u64,
+    pub eur_cache: f64,
     pub wall_ms: u64,
     pub error: String,
     pub check: String,
@@ -384,13 +421,15 @@ pub struct RunResult {
 impl RunResult {
     fn to_json(&self) -> Value {
         json!({"variant": self.variant, "task": self.task, "passed": self.passed, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
-               "eur": self.eur, "wall_ms": self.wall_ms, "error": self.error, "check": self.check})
+               "eur": self.eur, "cached": self.cached, "cache_read": self.cache_read, "eur_cache": self.eur_cache,
+               "wall_ms": self.wall_ms, "error": self.error, "check": self.check})
     }
 
     fn from_json(v: &Value) -> RunResult {
         RunResult { variant: v["variant"].as_str().unwrap_or("").into(), task: v["task"].as_str().unwrap_or("").into(),
                     passed: v["passed"].as_bool().unwrap_or(false), tokens_in: v["tokens_in"].as_u64().unwrap_or(0),
                     tokens_out: v["tokens_out"].as_u64().unwrap_or(0), eur: v["eur"].as_f64().unwrap_or(0.0),
+                    cached: v["cached"].as_u64().unwrap_or(0), cache_read: v["cache_read"].as_u64().unwrap_or(0), eur_cache: v["eur_cache"].as_f64().unwrap_or(0.0),
                     wall_ms: v["wall_ms"].as_u64().unwrap_or(0), error: v["error"].as_str().unwrap_or("").into(),
                     check: v["check"].as_str().unwrap_or("").into() }
     }
@@ -648,6 +687,29 @@ pub fn usage_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
     total
 }
 
+/// Cache counts and the euro with the cache price of one run, from its `usage.json`: (cached, cache_read, euro).
+/// The euro prices `in - cached` tokens and the cache reads at the cache price `cache_price_ratio` x input price.
+/// The ratio is an assumption (default 0.1); Anthropic's 1.25x cache write price is not modelled.
+pub fn cache_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
+    let v: Value = fs::read_to_string(root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let ratio = prices.cfg["cache_price_ratio"].as_f64().unwrap_or(0.1);
+    let mut total = (0u64, 0u64, 0.0f64);
+    if let Some(models) = v["models"].as_object() {
+        for e in models.values() {
+            let (i, o) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
+            let (c, r) = (e["cached"].as_u64().unwrap_or(0).min(i), e["cache_read"].as_u64().unwrap_or(0));
+            total.0 += c;
+            total.1 += r;
+            let model = e["model"].as_str().unwrap_or("");
+            // Euro of the full-price tokens, plus the cached tokens at the cache price; the output stays as it was.
+            let full = crate::cost::euro_for(prices, model, i - c, o).unwrap_or(0.0);
+            let cache = crate::cost::euro_for(prices, model, c + r, 0).unwrap_or(0.0) * ratio;
+            total.2 += full + cache;
+        }
+    }
+    total
+}
+
 /// The bubblewrap command of a check: read-only root, the copy `work` writable, a private /tmp, no network.
 pub fn sandboxed(command: &str, work: &Path, dir: &Path) -> Command {
     let mut c = Command::new("bwrap");
@@ -799,7 +861,8 @@ pub fn run_all(plan: &Plan, tasks: &[crate::eval::Task], variants: &[Variant], e
                             let turn = exec(&run);
                             let (passed, text) = check(&run);
                             let (tin, tout, eur) = usage_of(&run.root, plan.prices);
-                            RunResult { variant: variant.name.clone(), task: task.id.clone(), passed, tokens_in: tin, tokens_out: tout, eur,
+                            let (cached, cache_read, eur_cache) = cache_of(&run.root, plan.prices);
+                            RunResult { variant: variant.name.clone(), task: task.id.clone(), passed, tokens_in: tin, tokens_out: tout, eur, cached, cache_read, eur_cache,
                                         wall_ms: start.elapsed().as_millis() as u64, error: turn.error.chars().take(400).collect(), check: text }
                         }
                         Err(e) => RunResult { variant: variant.name.clone(), task: task.id.clone(), error: e, wall_ms: start.elapsed().as_millis() as u64, ..Default::default() },
@@ -968,6 +1031,8 @@ pub struct Options {
     pub turn_timeout: u64,
     /// Run without bubblewrap where it is missing: the model's commands and the checks then run on the host.
     pub no_sandbox: bool,
+    /// Measure only: the profile is not written to `models/` of the settings folder (`--out` moves the runs, not the profile).
+    pub no_save: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -985,6 +1050,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--turn-timeout" => { o.turn_timeout = val(i)?.parse().map_err(|_| "--turn-timeout takes seconds".to_string())?; i += 2; }
             "--validate" => { o.validate = true; i += 1; }
             "--no-sandbox" => { o.no_sandbox = true; i += 1; }
+            "--no-save" => { o.no_save = true; i += 1; }
             other if other.starts_with("--") => return Err(format!("unknown option {}", other)),
             other => { o.model = other.to_string(); i += 1; }
         }
@@ -1102,6 +1168,10 @@ model wrote. Install bubblewrap, or pass --no-sandbox to run both on this machin
         "scores": scores.iter().map(|s| json!({"variant": s.variant, "passed": s.passed, "tasks": s.tasks, "tokens_in": s.tokens_in,
                                                "tokens_out": s.tokens_out, "eur": s.eur, "wall_ms": s.wall_ms})).collect::<Vec<_>>()
     });
+    if o.no_save {
+        text.push_str("profile: not saved (--no-save)\n");
+        return Ok(text);
+    }
     let path = save_profile(&ctx.root, &provider, &o.model, &profile)?;
     text.push_str(&format!("profile: {}\n", path.display()));
     Ok(text)
@@ -1145,7 +1215,7 @@ mod tests {
     fn variants_change_one_factor_each() {
         let v = variants("opencode", "glm-5.3");
         let names: Vec<&str> = v.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, ["default", "text", "index", "effort-low", "prompt-short", "rounds-24"]);
+        assert_eq!(names, ["default", "text", "index", "hybrid", "effort-low", "prompt-short", "rounds-24"]);
         assert_eq!(v[0].effort, "high");
         for x in &v[1..] {
             let diffs = [x.tool_format != v[0].tool_format, x.tool_list != v[0].tool_list, x.effort != v[0].effort, x.prompt != v[0].prompt, x.rounds != v[0].rounds,
@@ -1196,7 +1266,15 @@ mod tests {
         let (tools, _) = shape_tools(&json!({"tool_list": "index"}), specs.clone(), "rules".into());
         assert_eq!(tools.len(), n + 1);
         assert!(tools.iter().filter(|t| t["name"] != DESCRIBE).all(|t| t["inputSchema"] == json!({"type": "object"})));
-        let (hybrid, _) = shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), "rules".into());
+        let (hybrid, system) = shape_tools(&json!({"tool_list": "hybrid"}), specs.clone(), "rules".into());
+        assert!(system.starts_with("rules") && system.contains("tool_describe"), "the hybrid list tells the model how an entry works");
+        let (_, plain) = shape_tools(&json!({"tool_list": "index"}), specs.clone(), "rules".into());
+        assert_eq!(plain, "rules", "the first index list keeps its prompt");
+        for core in CORE_TOOLS {
+            assert!(hybrid.iter().find(|t| t["name"] == *core).unwrap()["inputSchema"]["properties"].is_object(), "{} keeps its schema", core);
+        }
+        let (extra_core, _) = shape_tools(&json!({"tool_list": "hybrid", "core_tools": ["fetch"]}), specs.clone(), "rules".into());
+        assert!(extra_core.iter().find(|t| t["name"] == "fetch").unwrap()["inputSchema"]["properties"].is_object());
         assert_eq!(hybrid.len(), n + 1);
         let read = hybrid.iter().find(|t| t["name"] == "read").unwrap();
         assert!(read["inputSchema"]["properties"].is_object(), "core tools keep full schemas");
@@ -1252,6 +1330,23 @@ mod tests {
         assert!((mcnemar(6, 1) - 0.125).abs() < 1e-12);
         assert!((mcnemar(10, 2) - 0.0385742).abs() < 1e-6);
         assert_eq!(mcnemar(2, 2), 1.0);
+    }
+
+    #[test]
+    fn the_cache_counts_lower_the_euro_and_the_full_price_stays() {
+        let dir = temp("cache-of");
+        let ctx = Ctx { root: dir.clone(), cfg: json!({"prices": {"glm-5.3": [1.0, 2.0]}, "eur_per_usd": 1.0}) };
+        // 1000 in of which 800 cached, 100 out; the claude command adds 500 cache reads outside `in`.
+        crate::cost::record_cached(&ctx, "lead", "glm-5.3", 1000, 100, 800, 500);
+        let (tin, tout, eur) = usage_of(&dir, &ctx);
+        assert_eq!((tin, tout), (1000, 100));
+        assert!((eur - 0.0012).abs() < 1e-9, "full price: {}", eur);
+        let (cached, read, eur_cache) = cache_of(&dir, &ctx);
+        assert_eq!((cached, read), (800, 500));
+        // 200 full + 1300 at 0.1 = 330 tokens of input at 1 USD per million, plus 100 out at 2
+        assert!((eur_cache - 0.00053).abs() < 1e-9, "cache price: {}", eur_cache);
+        let back = RunResult::from_json(&RunResult { cached, cache_read: read, eur_cache, ..Default::default() }.to_json());
+        assert_eq!((back.cached, back.cache_read), (800, 500));
     }
 
     #[test]
@@ -1390,6 +1485,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hybrid_profile_keeps_core_schemas_and_returns_the_schema_with_the_error_in_the_same_round() {
+        let call = |id: &str, name: &str, args: Value| json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        // Round 1: an indexed tool with no arguments. Round 2: the same tool with the arguments from the returned schema.
+        let (address, seen) = crate::llm::fake::serve(vec![(200, call("c1", "fetch", json!({}))), (200, call("c2", "fetch", json!({"url": "http://127.0.0.1:9/", "question": "x"}))), reply("done")]);
+        let hybrid = Variant { name: "hybrid".into(), tool_list: "hybrid".into(), ..Variant::default_for("") };
+        let (ctx, dir) = endpoint("hybrid", &address, &hybrid);
+        assert_eq!(crate::backend::Chat::new().turn_with(&ctx, "Read a page.", "", &mut |_| {}).unwrap(), "done");
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        let schema = |name: &str| tools.iter().find(|t| t["function"]["name"] == name).unwrap()["function"]["parameters"].clone();
+        assert!(schema("read")["properties"].is_object(), "a core tool keeps its schema");
+        assert_eq!(schema("fetch"), json!({"type": "object"}), "an indexed tool has none");
+        assert!(tools.iter().any(|t| t["function"]["name"] == DESCRIBE));
+        let first = seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(first.starts_with("NOT run. E_REQ") && first.contains("\"required\""), "the error carries the schema: {}", first);
+        // The second call did not end in a strike or an unknown-tool refusal.
+        let second = seen[2].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(!second.contains("E_STRIKES") && !second.contains("unknown tool"), "{}", second);
+        let system = seen[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("tool_describe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn options_parse() {
         let a: Vec<String> = ["glm-5.3", "--provider", "opencode", "--n", "10", "--variants", "default,text"].iter().map(|s| s.to_string()).collect();
         let o = parse_args(&a).unwrap();
@@ -1399,6 +1520,7 @@ mod tests {
         let v = |list: &str| parse_args(&["glm-5.3", "--validate", "--variants", list].iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(v("default").is_err() && v("calibrated").is_err() && v("default,calibrated").is_ok());
         assert!(parse_args(&["x".to_string(), "--no-sandbox".to_string()]).unwrap().no_sandbox);
+        assert!(parse_args(&["x".to_string(), "--no-save".to_string()]).unwrap().no_save);
         assert!(parse_args(&["--n".to_string()]).is_err());
         assert!(parse_args(&[]).is_err());
     }
@@ -1475,7 +1597,7 @@ mod tests {
 
     fn options(tasks: &Path, out: &Path, only: &[&str], validate: bool) -> Options {
         Options { model: "glm-5.3".into(), provider: "opencode".into(), tasks: tasks.to_string_lossy().into(), n: 0, jobs: 3,
-                  out: out.to_string_lossy().into(), validate, only: only.iter().map(|s| s.to_string()).collect(), turn_timeout: 30, no_sandbox: true }
+                  out: out.to_string_lossy().into(), validate, only: only.iter().map(|s| s.to_string()).collect(), turn_timeout: 30, no_sandbox: true, no_save: false }
     }
 
     #[test]
@@ -1555,9 +1677,9 @@ mod tests {
         let base = variants("opencode", "deepseek-v4.1-flash");
         assert!(!base.iter().any(|v| v.name == "stop-green"), "a plain calibration leaves it out");
         let extra = extra_variants("opencode", "deepseek-v4.1-flash");
-        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-hybrid", "index-effort-low", "text-effort-low"]);
-        let hybrid = &extra[1];
-        assert_eq!((hybrid.tool_list.as_str(), hybrid.stop.as_str()), ("index-hybrid", ""));
+        assert_eq!(extra.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["stop-green", "index-lazy", "index-effort-low", "text-effort-low"]);
+        assert!(base.iter().any(|v| v.name == "hybrid" && v.tool_list == "hybrid"), "hybrid is a regular variant");
+        assert_eq!(extra[1].tool_list, "index-lazy");
         let combo = &extra[2];
         assert_eq!((combo.tool_list.as_str(), combo.effort.as_str(), combo.stop.as_str()), ("index", "low", ""));
         let combo = &extra[3];
@@ -1568,7 +1690,8 @@ mod tests {
         assert_eq!((&x.tool_format, &x.tool_list, &x.effort, &x.prompt, x.rounds), (&d.tool_format, &d.tool_list, &d.effort, &d.prompt, d.rounds));
         assert_eq!(x.stop, "green");
         assert!(!same_setting(x, d, &d.effort), "a validation of stop-green against the default is no A/A");
-        assert!(extra_variants("claude-cli", "haiku").is_empty(), "the claude command owns its tool loop");
+        assert_eq!(extra_variants("claude-cli", "haiku").iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["index", "hybrid", "index-lazy"],
+                   "the claude command owns its tool loop; only the list from the MCP server changes");
         assert_eq!(Variant::from_json(&x.to_json()), *x, "the profile file keeps the stop rule");
     }
 

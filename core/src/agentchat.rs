@@ -390,7 +390,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
         let (tools, system) = crate::calibrate::shape_tools(&model, full.clone(), system_prompt(ctx, &spec, role));
-        let indexed = matches!(model["tool_list"].as_str(), Some("index") | Some("index-hybrid"));
+        let mut lazy = crate::tools::Lazy::new(&model, &full);
         let before = history.len();
         history.push(crate::llm::user_message(&user_text));
         let mut usage = crate::llm::Usage::default();
@@ -402,17 +402,23 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 drawn.set(false);
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
-                if call.name == crate::calibrate::DESCRIBE && indexed {
-                    return crate::calibrate::describe(&full, &call.args);
+                if call.name == crate::calibrate::DESCRIBE {
+                    if let Some(l) = lazy.as_mut() {
+                        return l.call(ctx, &call.name, &call.args, || (String::new(), false));
+                    }
                 }
                 let detail = crate::backend::tool_detail(&call.args);
                 let short = crate::backend::short_name(&call.name);
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
                 activity(ctx, name, activity_of(&call.name, &call.args), &format!("{} {}", short, detail));
-                let called = if allowed.iter().any(|n| n == &call.name) {
+                let run = || if allowed.iter().any(|n| n == &call.name) {
                     crate::tools::dispatch_retry(&c, role, &call.name, &call.args)
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
+                };
+                let called = match lazy.as_mut() {
+                    Some(l) => l.call(ctx, &call.name, &call.args, run),
+                    None => run(),
                 };
                 let summary = crate::backend::first_line(&called.0);
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
