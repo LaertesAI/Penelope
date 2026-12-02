@@ -1019,16 +1019,20 @@ pub(crate) struct Done {
 }
 
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. \\
-Report facts, paths and command output. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
+    let mut model = model.clone();
+    if !spec.thinking.is_empty() {
+        model["effort"] = json!(spec.thinking);
+    }
+    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. \
+Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
                          step.role, thinking_line(&spec.thinking), spec.goal, if previous.is_empty() { "(nothing yet)" } else { previous });
     let tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
-    let out = crate::route::with_role(step.role, || crate::llm::run_loop(model, &system, &mut history, &tools, spec.max_steps, cancel, &mut usage, &mut |call| {
+    let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, spec.max_steps, cancel, &mut usage, &mut |call| {
         crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args)
     }, &mut |_| {}));
-    crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.tokens_in, usage.tokens_out);
+    crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
 }
 
@@ -1081,7 +1085,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, cache_read);
+    crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out })
 }
 

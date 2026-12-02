@@ -166,9 +166,13 @@ impl Bridge {
         self.next += 1;
         let id = self.next;
         self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let wait = Duration::from_secs(seconds);
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
         loop {
-            match self.rx.recv_timeout(wait) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("ScreenCodec gave no answer to {} within {} s", method, seconds));
+            }
+            match self.rx.recv_timeout(left) {
                 Ok((got, v)) if got == id => {
                     if let Some(e) = v.get("error") {
                         return Err(format!("ScreenCodec says: {}", e["message"].as_str().unwrap_or(&e.to_string())));
@@ -211,8 +215,11 @@ fn with_bridge<T>(ctx: &Ctx, f: &mut dyn FnMut(&mut Bridge) -> Result<T, String>
         *guard = Some(spawn(ctx, &actor)?);
     }
     let out = f(guard.as_mut().unwrap());
-    if out.is_err() {
-        *guard = None;          // one timeout or a dead process must not poison every later call
+    if let Err(ref e) = out {
+        // Only drop the child on transport/timeout failures, not normal tool refusals ("NOT done. ...").
+        if !e.starts_with("NOT done. ") && !e.starts_with("NOT ") {
+            *guard = None;          // one timeout or a dead process must not poison every later call
+        }
     }
     out
 }
@@ -516,12 +523,21 @@ pub fn payment_like_risk(risk: &str, reason: &str) -> bool {
     let r = risk.to_lowercase();
     let word = reason.strip_prefix("risk word: ").unwrap_or("").trim().to_lowercase();
     r.contains("payment") || r.contains("transfer")
-        || (r == "desktop click" && ["pay", "buy", "order", "purchase", "checkout", "transfer", "kaufen", "bezahlen", "zahlen", "bestellen"].contains(&word.as_str()))
+        || (r == "desktop click" && [
+            "pay", "buy", "order", "purchase", "checkout", "transfer", "donate", "subscribe",
+            "kaufen", "bezahlen", "zahlen", "bestellen", "ueberweisen", "uberweisen", "überweisen",
+            "spenden", "abonnieren", "jetzt-kaufen", "zur-kasse",
+            "comprar", "pagar", "transferir", "pedido", "suscribir", "donar",
+        ].contains(&word.as_str()))
 }
 
 fn send_like(p: &Pending) -> bool {
     p.risk.to_lowercase() == "sending messages"
-        || (p.risk.to_lowercase() == "desktop click" && ["send", "submit", "post", "publish", "senden"].contains(&risk_word(p).as_str()))
+        || (p.risk.to_lowercase() == "desktop click" && [
+            "send", "submit", "post", "publish",
+            "senden", "absenden", "abschicken", "versenden", "veroeffentlichen", "veröffentlichen",
+            "enviar", "publicar",
+        ].contains(&risk_word(p).as_str()))
 }
 
 /// Writes the answer for ScreenCodec. The waiting click is decided, so it is forgotten; without an answer it keeps
@@ -637,8 +653,10 @@ fn launch(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<String, String> {
         Some(false) => return Err("NOT started. The person declined.".to_string()),
         None => return Err("NOT started. Starting a program on the person's desktop needs the person's yes, and nobody can answer now.".to_string()),
     }
-    let child = cmd.spawn().map_err(|e| format!("NOT started. {}: {}", program, e))?;
-    Ok(format!("started {} on the person's desktop (process {})", base, child.id()))
+    let mut child = cmd.spawn().map_err(|e| format!("NOT started. {}: {}", program, e))?;
+    let pid = child.id();
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(format!("started {} on the person's desktop (process {})", base, pid))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

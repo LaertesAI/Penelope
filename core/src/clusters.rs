@@ -1943,7 +1943,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, cache_read);
+    crate::cost::record_cached(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     let checks = checks_from_log_since(&log, log_start);
     // The tool log stays for the offline checker (Eurykleia). It holds the real arguments and results.
     if let Some(stop) = limits.over(ctx) { return Err(stop); }
@@ -1968,8 +1968,8 @@ fn feedback_block(text: &str) -> String {
 }
 
 fn worker_system(c: &Cluster, p: &Part, model: &Value, feedback: &str, root: &str) -> String {
-    format!("You are the {} part of the Penelope cluster {} (slot {}). This is not a subagent: you are one part of a cluster, \\
-and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nProject root: {}. A file the task names without a folder belongs in the project root, never under .penelope/.\nWork only on your part, report facts, file paths and command output. \\
+    format!("You are the {} part of the Penelope cluster {} (slot {}). This is not a subagent: you are one part of a cluster, \
+and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nProject root: {}. A file the task names without a folder belongs in the project root, never under .penelope/.\nWork only on your part. Keep your report concise (at most 20 short lines): changed paths, check results and open items only; never paste raw command logs or long prose. \
 Do not start separate agents. If a tool refuses, say so. The validator may send the result back.{}",
             p.name, c.name, p.slot, c.task, if p.task.is_empty() { "the whole task" } else { &p.task },
             part_model_name(p, model), root,
@@ -3259,6 +3259,9 @@ fn memory_log_path(ctx: &Ctx, id: &str) -> PathBuf {
 /// claim is passed by the caller; the default is 1.
 fn mem_put(ctx: &Ctx, c: &Cluster, text: &str, level: u8) -> Result<(), String> {
     let _guard = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = cluster_dir(ctx, &c.id);
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let _fslock = crate::fslock::Lock::take(&dir, "memory.lock")?;
     fs::OpenOptions::new().create(true).append(true).open(memory_path(ctx, &c.id))
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .map_err(|e| format!("cannot write memory.md: {}", e))?;
