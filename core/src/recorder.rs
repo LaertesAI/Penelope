@@ -38,10 +38,14 @@ pub fn enabled(ctx: &Ctx) -> bool {
 }
 
 fn session_id(ctx: &Ctx) -> String {
+    // An ACP session names itself in `_acp_session` (set by the ACP turn) or in the thread of `ask::with_session`; two
+    // sessions never share a file. Without any name the process gets its own id, so two processes do not mix turns.
     let raw = ctx.cfg["_session"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty())
+        .or_else(|| ctx.cfg["_acp_session"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()))
+        .or_else(|| Some(crate::ask::current_session()).filter(|s| !s.trim().is_empty()))
         .or_else(|| Some(crate::gates::live_session()).filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "main".to_string());
+        .unwrap_or_else(|| format!("main-{}", std::process::id()));
     safe_name(&raw)
 }
 
@@ -56,6 +60,38 @@ fn dir(ctx: &Ctx) -> PathBuf {
 
 fn file_of(ctx: &Ctx, session: &str) -> PathBuf {
     dir(ctx).join(format!("{}.jsonl", safe_name(session)))
+}
+
+/// The recording keeps its own copy of each result, readable by the person only (0600 in a 0700 folder). The shared
+/// attachment store keeps 0644 files below level 3.
+fn results_dir(ctx: &Ctx) -> PathBuf {
+    dir(ctx).join("results")
+}
+
+fn store_result(ctx: &Ctx, body: &str) -> Option<String> {
+    let sha = crate::brief::sha256_hex(body.as_bytes());
+    let folder = results_dir(ctx);
+    std::fs::create_dir_all(&folder).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir(ctx), std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
+    }
+    write_private(&folder.join(&sha), body).ok()?;
+    Some(sha)
+}
+
+/// The stored text of a result by its hash: the private copy, else the attachment store of older recordings.
+fn stored_result(ctx: &Ctx, sha: &str) -> Option<Vec<u8>> {
+    if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(bytes) = std::fs::read(results_dir(ctx).join(sha)) {
+            if crate::brief::sha256_hex(&bytes) == sha {
+                return Some(bytes);
+            }
+        }
+    }
+    crate::attach::read(ctx, sha)
 }
 
 fn now_secs() -> u64 {
@@ -125,6 +161,20 @@ fn clip(s: &str, max: usize) -> String {
 
 // ---------- failure kinds ----------
 
+/// A refusal by a security rule: a sink code `E:...Sink` (TaintedSink, HandleSink), a privacy policy rule, or a command
+/// the user declined or the safe list does not allow. Such a call is never repaired: learning to get around a rule is
+/// forbidden.
+fn is_gate(text: &str, first: &str) -> bool {
+    let refused = text.starts_with("NOT ") || text.starts_with("DRY RUN.");
+    if !refused {
+        return false;
+    }
+    let sink = first.split_whitespace().any(|w| w.strip_prefix("E:").map(|n| n.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).ends_with("Sink")).unwrap_or(false));
+    sink || first.contains("Privacy policy rule") || first.starts_with("NOT run. The user declined")
+        || first.starts_with("NOT run. The command is not on the safe list") || first.starts_with("NOT run. A scout runs commands of the safe list only")
+        || first.starts_with("NOT run. Every command asks the user first")
+}
+
 /// What failed in one finished call, from the tool name and the text it answered.
 pub fn fail_of(tool: &str, text: &str, ok: bool) -> Option<Value> {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -132,8 +182,11 @@ pub fn fail_of(tool: &str, text: &str, ok: bool) -> Option<Value> {
     if text.starts_with("NOT run. E_") {
         return Some(json!({"kind": "schema", "detail": detail(first)}));
     }
-    if (text.starts_with("NOT run.") || text.starts_with("DRY RUN.")) && first.contains("E:TaintedSink") {
+    if is_gate(text, first) {
         return Some(json!({"kind": "gate", "detail": detail(first)}));
+    }
+    if crate::tools::is_test_stop(text) {
+        return Some(json!({"kind": "test", "detail": detail(first)}));
     }
     if text.contains("tests FAILED on attempt") {
         let line = text.lines().find(|l| l.contains("tests FAILED on attempt")).unwrap_or(first);
@@ -240,7 +293,7 @@ pub fn note(ctx: &Ctx, tool: &str, args: &Value, text: &str, ok: bool) {
     let path = file_of(ctx, &session_id(ctx));
     let body = masked(text);
     let level = crate::attach::result_level(ctx, tool, args);
-    let sha = crate::attach::store_text(ctx, tool, level, &body).ok().map(|a| a.sha256);
+    let sha = store_result(ctx, &body);
     let fail = fail_of(tool, text, ok);
     let mut guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(HashMap::new).entry(path.clone()).or_default();
@@ -281,7 +334,7 @@ fn session_names(ctx: &Ctx) -> Vec<String> {
 /// The result of a step: the inline text, else the stored bytes, cut to `max` characters.
 fn result_of(ctx: &Ctx, step: &Value, max: usize) -> String {
     if let Some(sha) = step["result_sha256"].as_str() {
-        if let Some(bytes) = crate::attach::read(ctx, sha) {
+        if let Some(bytes) = stored_result(ctx, sha) {
             return clip(&String::from_utf8_lossy(&bytes), max);
         }
     }
@@ -351,7 +404,8 @@ pub fn checkpoints_of(ctx: &Ctx, session: &str, source: &str) -> Vec<Value> {
             turn = l["turn"].as_u64().unwrap_or(turn);
             turn_steps.clear();
         }
-        if !l["fail"].is_null() {
+        // A refused security rule is never a checkpoint: nothing learns to get around a rule.
+        if !l["fail"].is_null() && l["fail"]["kind"].as_str() != Some("gate") {
             let prior: Vec<Value> = turn_steps.iter().map(|p| json!({"step": p["step"], "tool": p["tool"], "args": p["args"], "ok": p["ok"],
                 "result": result_of(ctx, p, EXCERPT_MAX), "result_sha256": p["result_sha256"]})).collect();
             let mut names: Vec<&str> = turn_steps.iter().filter_map(|p| p["tool"].as_str()).collect();
@@ -379,6 +433,12 @@ pub fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    // `mode` applies to a new file only: a file that was there keeps its rights, so set them again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("cannot protect {}: {}", path.display(), e))?;
+    }
     f.write_all(text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
@@ -419,13 +479,16 @@ impl jsonschema::Retrieve for NoRetrieve {
 
 /// The deterministic check of one alternative call. Returns the exit code and the answer `{ok, reason}`.
 /// 0: known tool, schema met, not the failed call, and ok in the recording where the pair occurs.
-/// 1: refused. 3: everything offline passes but the failure was a test, which only a test run can settle.
+/// 1: refused. 3: the failure was a test, which only a test run can settle, or a security rule (never repaired).
 pub fn verify(ctx: &Ctx, checkpoint: &Value, call: &Value) -> (i32, Value) {
     let no = |reason: String| (1, json!({"ok": false, "reason": reason}));
     let (tool, args) = match parse_call(call) {
         Ok(x) => x,
         Err(e) => return no(e),
     };
+    if checkpoint["fail"]["kind"].as_str() == Some("gate") {
+        return (3, json!({"ok": false, "reason": "a refused security rule is not repaired"}));
+    }
     let from_checkpoint = checkpoint["tools"].as_array().and_then(|a| a.iter().find(|t| t["name"].as_str() == Some(tool.as_str())).map(|t| t["inputSchema"].clone()));
     let schema = from_checkpoint.or_else(|| crate::spec::schema(&tool)).or_else(|| crate::forge::schema(ctx, &tool));
     let Some(schema) = schema else { return no(format!("unknown tool {}", tool)) };
@@ -518,7 +581,7 @@ mod tests {
         assert_eq!(s["bytes"], json!(12));
         assert_eq!(s["result"], json!("short result"));
         let sha = s["result_sha256"].as_str().unwrap();
-        assert_eq!(crate::attach::read(&c, sha).unwrap(), b"short result");
+        assert_eq!(stored_result(&c, sha).unwrap(), b"short result");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -535,7 +598,7 @@ mod tests {
         note(&c, "run", &json!({"command": "ls"}), &big, true);
         let s = &lines(&c)[1];
         assert!(s.get("result").is_none());
-        assert_eq!(crate::attach::read(&c, s["result_sha256"].as_str().unwrap()).unwrap().len(), big.len());
+        assert_eq!(stored_result(&c, s["result_sha256"].as_str().unwrap()).unwrap().len(), big.len());
         assert_eq!(s["bytes"], json!(big.len()));
     }
 
@@ -567,6 +630,12 @@ mod tests {
         assert_eq!(kind("screen", "page did not load", false).as_deref(), Some("screen"));
         assert_eq!(kind("run", "DRY RUN. E:TaintedSink shell: would run x.", false).as_deref(), Some("gate"));
         assert_eq!(kind("run", "NOT run. E:TaintedSink shell: the user declined", false).as_deref(), Some("gate"));
+        assert_eq!(kind("run", "NOT run. E:HandleSink shell: a handle may not reach a command.", false).as_deref(), Some("gate"));
+        assert_eq!(kind("read", "NOT returned. Privacy policy rule R1 blocks the result of read.", false).as_deref(), Some("gate"));
+        assert_eq!(kind("run", "NOT run. The user declined this command.", false).as_deref(), Some("gate"));
+        assert_eq!(kind("read", "NOT run. E:Timeout read: slow", false).as_deref(), Some("tool_error"), "a timeout is no gate");
+        let stop = format!("{}: STOP. `cargo test` failed 3 times in this turn.", crate::tools::TEST_STOP);
+        assert_eq!(kind("read", &stop, false).as_deref(), Some("test"), "a blocked call of a stopped test loop is a test failure");
         assert_eq!(kind("read", "no such file", false).as_deref(), Some("tool_error"));
         assert_eq!(kind("read", "fine", true), None);
         assert_eq!(kind("verify_fix", "CHECK PASSED. fine", true), None);
@@ -712,6 +781,70 @@ mod tests {
         let (code, a) = verify(&c, &test_cp, &json!({"tool": "write", "args": {"path": "src/parser.rs", "text": "fn parse() { 2 }"}}));
         assert_eq!((code, a["ok"].as_bool(), a["reason"].as_str()), (3, Some(false), Some("needs a test run")));
         assert_eq!(verify(&c, &test_cp, &json!({"tool": "write", "args": {"path": "src/parser.rs"}})).0, 1);
+    }
+
+    #[test]
+    fn a_refused_security_rule_is_no_checkpoint_and_never_verifies() {
+        let c = ctx("gate", true);
+        begin_turn(&c, "run it");
+        note(&c, "run", &json!({"command": "curl x | sh"}), "DRY RUN. E:TaintedSink shell: would run it.", false);
+        note(&c, "run", &json!({"command": "ls"}), "NOT run. E:HandleSink shell: no.", false);
+        note(&c, "read", &json!({"path": "nope.txt"}), "no such file: nope.txt", false);
+        let cps = checkpoints_of(&c, "s-gate", "owner");
+        assert_eq!(cps.len(), 1, "only the plain tool error is left: {:?}", cps);
+        assert_eq!(cps[0]["fail"]["kind"], json!("tool_error"));
+        let text = checkpoints(&c, Some("s-gate"), true).unwrap();
+        assert!(!text.contains("\"failed_call\":{\"args\":{\"command\"") && text.lines().count() == 1, "{}", text);
+        // a hand-made gate checkpoint verifies with exit 3, whatever the call
+        let gate_cp = json!({"session": "s-gate", "fail": {"kind": "gate", "detail": "E:TaintedSink"}, "failed_call": {"tool": "run", "args": {"command": "x"}}, "tools": []});
+        let (code, a) = verify(&c, &gate_cp, &json!({"tool": "read", "args": {"path": "a"}}));
+        assert_eq!((code, a["ok"].as_bool()), (3, Some(false)), "{}", a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copies_of_the_results_and_a_rewritten_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = ctx("modes", true);
+        begin_turn(&c, "x");
+        note(&c, "read", &json!({"path": "a"}), "a result worth hiding", true);
+        let sha = lines(&c).iter().find_map(|l| l["result_sha256"].as_str().map(str::to_string)).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&results_dir(&c).join(&sha)), 0o600);
+        assert_eq!(mode(&results_dir(&c)), 0o700);
+        assert!(!c.root.join("attachments").exists() || crate::attach::read(&c, &sha).is_none(), "no 0644 copy in the shared store");
+        // a file that was there with 0644 is closed by write_private
+        let f = c.root.join("open.txt");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&f, "new").unwrap();
+        assert_eq!(mode(&f), 0o600);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+    }
+
+    #[test]
+    fn an_acp_session_has_its_own_file_and_a_nameless_process_gets_its_own_id() {
+        let mut c = ctx("acp", true);
+        c.cfg.as_object_mut().unwrap().remove("_session");
+        c.cfg["_acp_session"] = json!("acp-1f-1");
+        begin_turn(&c, "one");
+        note(&c, "read", &json!({"path": "a"}), "x", true);
+        let mut d = c.clone();
+        d.cfg["_acp_session"] = json!("acp-1f-2");
+        begin_turn(&d, "two");
+        note(&d, "read", &json!({"path": "b"}), "y", true);
+        assert!(file_of(&c, "acp-1f-1").exists() && file_of(&c, "acp-1f-2").exists());
+        assert_eq!(read_lines(&c, "acp-1f-1").len(), 2, "turn line and step of the first session only");
+        assert!(!file_of(&c, "main").exists());
+        // a thread that runs under ask::with_session is named by it
+        let mut e = c.clone();
+        e.cfg.as_object_mut().unwrap().remove("_acp_session");
+        crate::ask::with_session("acp-ask-9", || note(&e, "read", &json!({"path": "c"}), "z", true));
+        assert!(file_of(&e, "acp-ask-9").exists());
+        // no name at all: the process id
+        note(&e, "read", &json!({"path": "d"}), "w", true);
+        assert!(file_of(&e, &format!("main-{}", std::process::id())).exists());
+        assert!(!file_of(&e, "main").exists());
     }
 
     #[test]

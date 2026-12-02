@@ -15,7 +15,7 @@ in `.penelope/config.json`. Any other value, and a missing key, means off. With 
 
 ## What is written
 
-`.penelope/recorder/<session>.jsonl`, mode 0600 (folder 0700) on Unix. One JSON line per tool call, one line per
+`.penelope/recorder/<session>.jsonl` (an ACP session writes to its own file, a process without a session name to `main-<pid>.jsonl`), mode 0600 (folder 0700) on Unix. One JSON line per tool call, one line per
 turn. A step line:
 
 ```json
@@ -23,12 +23,12 @@ turn. A step line:
  "level": 1, "result_sha256": "a988...", "bytes": 38, "fail": {"kind": "schema", "detail": "NOT run. E_REQ text: ..."}}
 ```
 
-- `result_sha256` points into the attachment store ([`MITOS.md`](MITOS.md)). Every result goes there, whatever its
-  size. A result under 512 bytes is also written inline as `result`.
+- `result_sha256` points to `.penelope/recorder/results/<sha256>`, a copy of the result with mode 0600 (folder 0700).
+  Every result goes there, whatever its size. A result under 512 bytes is also written inline as `result`.
 - `level` is the origin level of the result.
 - `fail` is `null` or `{kind, detail}`. Kinds: `schema` (the Eurykleia gate refused the call), `test` (the test command
   after a write or edit failed, or `verify_fix` came back red), `screen` (a `screen` call failed), `gate` (a
-  `E:TaintedSink` refusal), `tool_error` (any other call with `ok` false).
+  refusal by a security rule such as `E:TaintedSink` or a privacy policy rule; never a checkpoint, `verify` answers 3), `tool_error` (any other call with `ok` false).
 - Secrets are replaced by `[redacted]` before the line is written: header and argument names such as Authorization,
   Cookie, token, secret, password and api_key, bearer and basic values, well-known token prefixes, and anything the
   privacy filter masks. Results and user text pass the privacy filter before they are stored.
@@ -54,7 +54,7 @@ None of them opens a connection or runs a tool. `penelope replay ID --model MODE
 and is unchanged.
 
 - `sessions` lists the recordings with the number of steps and failures.
-- `show` prints the steps up to STEP. Results come from the attachment store; a result that was evicted is marked.
+- `show` prints the steps up to STEP. Results come from the recorder's own copies; a missing one is marked.
 - `checkpoints` writes one JSON line per failed step: `session`, `step`, `request` (the user text of the turn),
   `prior` (the earlier calls of the turn with arguments, result excerpt up to 2000 characters and sha256),
   `failed_call`, `fail`, `tools` (name, description and input schema of the tools that occur), `git_head` and `source`. The export is
@@ -67,7 +67,7 @@ and is unchanged.
 | 0 | The tool is known, the arguments meet its schema, the call is not the failed call, and where the same tool and arguments occur in the recording, they worked there. |
 | 1 | Refused. The reason names the check that failed. |
 | 2 | Usage error or unreadable file. |
-| 3 | Everything offline passes, but the failure was a failed test run. Only a test run can settle that, so the exit is never 0 (`"reason": "needs a test run"`). |
+| 3 | Everything offline passes, but the failure was a failed test run. Only a test run can settle that, so the exit is never 0 (`"reason": "needs a test run"`). Also 3 for a checkpoint of kind `gate`: a refused security rule is not repaired. |
 
 What `verify` cannot know: whether the alternative call would have solved the task. Exit 0 says the call is well formed
 and not known to be bad.

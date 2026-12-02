@@ -536,6 +536,10 @@ fn run_turn(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol
 }
 
 fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, protocol: &Protocol) -> Result<String, String> {
+    // The session names itself for the flight recorder, in the context and so on every thread of the turn.
+    let mut named = ctx.clone();
+    named.cfg["_acp_session"] = json!(session_id);
+    let ctx = &named;
     let slash = crate::plugins::expand_slash(ctx, text);
     let expanded = crate::context::expand(ctx, slash.as_deref().unwrap_or(text));
     let (notes, trail, _cached) = crate::tools::recall_prompt(ctx, &expanded.text, 200);
