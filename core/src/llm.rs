@@ -327,6 +327,18 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
 /// the endpoint does not take a streamed request, the call is the plain one.
 pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                    on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
+    let out = chat_stream_inner(model, system, history, tools, cancel, on_piece);
+    if let Err(e) = &out {
+        // A missing key is a setup state, not a fault of the provider. A stop is the person's choice.
+        if !e.starts_with("missing API key") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            crate::reports::provider_error(model, e);
+        }
+    }
+    out
+}
+
+fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
+                     on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
     let resolved;
     let model = if crate::providers::is_gateway(model) {
         resolved = crate::providers::gateway_setting(model)?;

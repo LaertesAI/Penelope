@@ -36,6 +36,9 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
+penelope reports on|off|status|show
+                              error reports to Laertes: on or off (off deletes the queue), the state, the queued reports;
+                              PENELOPE_REPORTS=0 always switches them off; never used for training
 penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
@@ -401,6 +404,12 @@ fn main() {
         config::load(&config::find_root(root_arg.as_deref()))
     };
     claudecli::configure(&ctx.cfg);
+    reports::install_panic_hook();
+    ask_for_reports(&mut ctx, cmd);
+    // The sender does not start for `reports` (a switch-off must run before anything leaves) or for help and version.
+    if !matches!(cmd, "reports" | "help" | "--help" | "-h" | "version" | "--version" | "-V") {
+        reports::flush_async();
+    }
     // A board older than board.ttl_hours is consolidated before the command runs. Stdout stays free: a protocol server
     // and a JSON stream read it.
     if !matches!(cmd, "board" | "mcp" | "acp" | "mitos") {
@@ -990,6 +999,10 @@ fn main() {
             _ => print!("{}", auth::status(&ctx)),
         },
         "audit" => print!("{}", audit::run(&ctx)),
+        "reports" => match reports::cli(&mut ctx, &args[1..]) {
+            Ok(text) => println!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "check" => match args.get(1).map(String::as_str) {
             Some(word @ ("gate" | "report" | "off" | "on")) => {
                 let mut ctx = ctx.clone();
@@ -2299,6 +2312,28 @@ fn last_session_users(ctx: &config::Ctx) -> Vec<String> {
     sessions::load_transcript(ctx, id).iter().filter(|i| i["k"].as_str() == Some("user")).filter_map(|i| i["t"].as_str().map(str::to_string)).collect()
 }
 
+/// The first-start question about error reports. It is asked once, in a terminal, before the chat. The Desktop
+/// (`PENELOPE_DESKTOP=1`) asks itself, so there the CLI only reads the stored answer. An empty line or a closed
+/// input counts as "off" and is stored, so the question is asked once. `ask`, `run-agent` and `orchestrate` never ask,
+/// so a headless install sends nothing until an answer exists.
+fn ask_for_reports(ctx: &mut config::Ctx, cmd: &str) {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if cmd != "chat" || !reports::should_prompt(reports::mode(ctx), interactive, reports::desktop()) {
+        return;
+    }
+    let lang = i18n::of(&ctx.cfg);
+    println!("{}", reports::question(lang));
+    println!("{}", reports::question_note(lang));
+    print!("> ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    // A closed input or an empty line is "off": the question is not asked again.
+    let answered = std::io::stdin().read_line(&mut line).is_ok();
+    if let Err(e) = reports::set_mode(ctx, answered && reports::parse_answer(&line)) {
+        loom::warn(&e);
+    }
+}
+
 fn doctor(ctx: &config::Ctx) {
     loom::banner("doctor");
     print!("{}", doctor::text(ctx));
@@ -2306,7 +2341,7 @@ fn doctor(ctx: &config::Ctx) {
 
 const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
-    "audit", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
+    "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
     "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
@@ -2525,5 +2560,70 @@ mod plain_stream_tests {
         screen.event(Event::Delta("Half".into()), &mut out);
         screen.abort(&mut out);
         assert_eq!(String::from_utf8(out).unwrap(), "Half\n");
+    }
+}
+
+#[cfg(test)]
+mod reports_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// The tests set process variables, so they run one at a time.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    fn home(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("penelope-cli-reports-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ctx_in(dir: &std::path::Path) -> config::Ctx {
+        config::Ctx { root: dir.join("proj"), cfg: json!({}) }
+    }
+
+    #[test]
+    fn under_the_desktop_the_cli_never_asks_and_reads_the_stored_answer() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = home("desktop");
+        std::env::set_var("PENELOPE_HOME", &dir);
+        std::env::remove_var("PENELOPE_REPORTS");
+        std::env::set_var("PENELOPE_DESKTOP", "1");
+        let mut ctx = ctx_in(&dir);
+        assert!(reports::desktop());
+        assert!(!reports::should_prompt(reports::mode(&ctx), true, reports::desktop()), "a terminal does not matter under the Desktop");
+        ask_for_reports(&mut ctx, "chat");
+        assert!(!dir.join("config.json").exists(), "nothing was stored without an answer");
+        assert_eq!(reports::mode(&ctx), reports::Mode::Pending);
+        std::fs::write(dir.join("config.json"), r#"{"reports": "on"}"#).unwrap();
+        assert_eq!(reports::mode(&ctx), reports::Mode::On, "the answer of the Desktop is read");
+        std::env::remove_var("PENELOPE_DESKTOP");
+        std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_command_toggles_shows_and_off_deletes_the_queue() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = home("cmd");
+        std::env::set_var("PENELOPE_HOME", &dir);
+        std::env::remove_var("PENELOPE_REPORTS");
+        let mut ctx = ctx_in(&dir);
+        reports::store().push(reports::make_report("error", "tool_failed", "boom", "read", json!({}), 1_800_000_000));
+        assert!(reports::cli(&mut ctx, &["show".to_string()]).unwrap().contains("tool_failed"));
+        assert!(reports::cli(&mut ctx, &["status".to_string()]).unwrap().contains("queued: 1"));
+        reports::cli(&mut ctx, &["off".to_string()]).unwrap();
+        assert_eq!(reports::mode(&ctx), reports::Mode::Off);
+        assert!(reports::store().queue().is_empty(), "off deletes the queue");
+        std::env::set_var("PENELOPE_REPORTS", "0");
+        assert!(reports::cli(&mut ctx, &["on".to_string()]).is_err(), "the variable wins over the command");
+        std::env::remove_var("PENELOPE_REPORTS");
+        reports::cli(&mut ctx, &["on".to_string()]).unwrap();
+        assert_eq!(reports::mode(&ctx), reports::Mode::On);
+        assert!(reports::cli(&mut ctx, &["bogus".to_string()]).is_err());
+        assert!(HELP.contains("penelope reports on|off|status|show"));
+        std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
