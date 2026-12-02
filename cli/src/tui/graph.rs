@@ -177,6 +177,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &GraphView) {
     let kinds: Vec<String> = s.by_kind.iter().map(|(k, n)| format!("{} {}", n, k)).collect();
     let cap = if s.truncated { format!(" · capped, {} exist", v.graph.total) } else { String::new() };
     put(f, inner, inner.x, inner.y, &clip(&format!("{} nodes · {} edges · {} · +{} in 7 days{}", s.nodes, s.edges, kinds.join(" · "), s.added_7d, cap), inner.width as usize), on(SEA, RAISED));
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
     put(f, inner, inner.x, inner.y + 1, &clip(&format!("search: {}▏  {} of {}", v.query, v.rows.len(), s.nodes), inner.width as usize), on(if v.query.is_empty() { DIM } else { PAPER }, RAISED));
     let top = inner.y + 3;
     let rows = inner.bottom().saturating_sub(top + 2) as usize;
@@ -191,7 +194,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &GraphView) {
         let bg = if chosen && !v.walking { CLAY } else if on_trail { NIGHT } else { RAISED };
         let fg = if chosen && !v.walking { INK } else { kind_colour(n.kind) };
         fill(f, Rect::new(inner.x.saturating_sub(1), y, lw + 1, 1), bg);
-        put(f, inner, inner.x, y, &clip(&format!("{} {}", &n.kind.name()[..1], n.title), lw as usize - 1), on(fg, bg));
+        put(f, inner, inner.x, y, &clip(&format!("{} {}", &n.kind.name()[..1], n.title), lw.saturating_sub(1) as usize), on(fg, bg));
     }
     if v.rows.is_empty() {
         put(f, inner, inner.x, top, "no node matches", on(DIM, RAISED));

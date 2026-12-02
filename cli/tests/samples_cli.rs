@@ -205,8 +205,8 @@ fn the_example_agents_are_added_listed_chat_and_work_as_a_team() {
     let (ok, _, err) = run(&d, &root, &["agents", "add", repo().join("agents/mail-helper").to_str().unwrap()]);
     assert!(!ok && err.contains("exists"), "a second add of the same agent must be refused: {}", err);
     let (ok, out, _) = run(&d, &root, &["agents", "list"]);
-    assert!(ok && names.iter().all(|n| out.contains(&format!("${}(", n))), "{}", out);
-    assert!(out.contains("$repo-reviewer(role=judge") && out.contains("$screen-tester(role=lead"), "{}", out);
+    assert!(ok && names.iter().all(|n| out.contains(n)), "{}", out);
+    assert!(out.contains("repo-reviewer") && out.contains("judge") && out.contains("screen-tester") && out.contains("lead"), "{}", out);
     let stored: Value = serde_json::from_str(&std::fs::read_to_string(root.join("agents.json")).unwrap()).unwrap();
     let get = |n: &str| stored.as_array().unwrap().iter().find(|a| a["name"] == n).unwrap().clone();
     assert_eq!((get("mail-helper")["mail_access"].as_str(), get("screen-tester")["allowed_apps"][0].as_str(), get("screen-tester")["user_desktop"].as_bool()),

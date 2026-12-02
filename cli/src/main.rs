@@ -281,6 +281,7 @@ penelope work list            the worktrees and how many files changed
 penelope work diff NAME       the patch the worker made, without touching the live tree
 penelope work apply NAME      apply that patch to the live tree
 penelope work remove NAME     remove the worktree (--force discards changes)
+penelope status               model, active agents, open sessions and doctor summary
 penelope doctor               check the programs and models Penelope needs";
 
 /// The settings of `penelope cluster run`.
@@ -352,7 +353,11 @@ fn main() {
         return;
     }
     if cmd == "init" {
-        let root = std::env::current_dir().unwrap().join(".penelope");
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => { loom::warn(&format!("cannot read current directory: {}", e)); std::process::exit(1); }
+        };
+        let root = cwd.join(".penelope");
         let seeded = config::seed_from_home(&root);
         let ctx = config::load(&root);
         if seeded {
@@ -366,7 +371,14 @@ fn main() {
     }
     if cmd == "setup" {
         // The settings go to the folder penelope would use here. `--here` makes a .penelope folder in this directory first.
-        let root = if args.iter().any(|a| a == "--here") { std::env::current_dir().unwrap().join(".penelope") } else { config::find_root(root_arg.as_deref()) };
+        let root = if args.iter().any(|a| a == "--here") {
+            match std::env::current_dir() {
+                Ok(d) => d.join(".penelope"),
+                Err(e) => { loom::warn(&format!("cannot read current directory: {}", e)); std::process::exit(1); }
+            }
+        } else {
+            config::find_root(root_arg.as_deref())
+        };
         config::seed_from_home(&root);
         let mut ctx = config::load(&root);
         ctx.cfg = setup::wizard(&mut std::io::stdin().lock(), &mut std::io::stdout(), ctx.cfg.clone());
@@ -800,12 +812,12 @@ fn main() {
                     Err(e) => { loom::warn(&e); std::process::exit(2); }
                 }
             } else {
-                let text = args[3..].join(" ");
+                let quiet = args[3..].iter().any(|a| a == "-q" || a == "--quiet");
+                let text = args[3..].iter().filter(|a| *a != "-q" && *a != "--quiet").cloned().collect::<Vec<_>>().join(" ");
                 if text.trim().is_empty() {
-                    loom::warn("usage: penelope agents chat NAME \"TEXT\"");
+                    loom::warn("usage: penelope agents chat NAME [-q|--quiet] \"TEXT\"");
                     std::process::exit(2);
                 }
-                let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
                 let mut last = String::new();
                 let out = penelope_core::agentchat::send_message_report(&ctx, &name, &text, None, &mut |e| match e {
                     backend::Event::ToolStart { name, detail, .. } if !quiet => eprintln!("  · {} {}", name, detail),
@@ -826,7 +838,7 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
-        "agents" if args.get(1).map(String::as_str) == Some("list") => print!("{}", agents::list(&ctx)),
+        "agents" if args.get(1).map(String::as_str) == Some("list") => print!("{}", format_agents_table(&ctx)),
         "agents" if args.get(1).map(String::as_str) == Some("archive") => {
             let name = args.get(2).map(String::as_str).unwrap_or("");
             if name.is_empty() { loom::warn("usage: penelope agents archive NAME"); std::process::exit(2); }
@@ -902,7 +914,7 @@ fn main() {
                     std::process::exit(1);
                 }
             } else {
-                print!("{}", agents::list(&ctx));
+                print!("{}", format_agents_table(&ctx));
             }
         }
         "skills" if args.len() > 1 => match penelope_core::skillcare::cli(&ctx, &args[1..]) {
@@ -1279,13 +1291,13 @@ fn main() {
             println!("{}", tools::run(&ctx, &rest.join(" "), &question, ""));
         }
         "ask" => {
-            let (mut json, mut cont, mut quiet, mut after_dash) = (false, false, false, false);
+            let (mut json, mut cont, mut quiet, mut after_dash, mut mode_set) = (false, false, false, false, false);
             let mut words = Vec::new();
             let (mut work_mode, mut resume_key) = (String::new(), None::<String>);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 if !after_dash && (arg == "-h" || arg == "--help") {
-                    println!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"", modes::NAMES.join("|"));
+                    println!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"", CLI_MODES.join("|"));
                     println!("Piped stdin is added to TEXT as a fenced block. Use -- before a prompt starting with '-'.");
                     return;
                 } else if !after_dash && arg == "--" { after_dash = true; }
@@ -1293,7 +1305,7 @@ fn main() {
                 else if !after_dash && (arg == "-q" || arg == "--quiet") { quiet = true; }
                 else if !after_dash && arg == "--continue" { cont = true; }
                 else if !after_dash && arg == "--resume" { resume_key = Some(rest.next().cloned().unwrap_or_default()); }
-                else if !after_dash && arg == "--mode" { work_mode = rest.next().cloned().unwrap_or_default(); }
+                else if !after_dash && arg == "--mode" { mode_set = true; work_mode = rest.next().cloned().unwrap_or_default(); }
                 else if !after_dash && arg.starts_with('-') {
                     loom::warn(&format!("unknown option for ask: {}. Run 'penelope ask --help' (or pass '--' before text starting with '-').", arg));
                     std::process::exit(2);
@@ -1314,7 +1326,7 @@ fn main() {
                     std::process::exit(2);
                 }
             }
-            if args.iter().any(|a| a == "--mode") {
+            if mode_set {
                 if matches!(work_mode.as_str(), "chat" | "work") {
                     loom::warn(&format!("mode '{}' belongs to Penelope Desktop; the CLI supports: {} (or run 'penelope agents').", work_mode, CLI_MODES.join(", ")));
                     std::process::exit(2);
@@ -1327,7 +1339,7 @@ fn main() {
                 work_mode = "code".to_string();
             }
             if text.trim().is_empty() {
-                loom::warn(&format!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", modes::NAMES.join("|")));
+                loom::warn(&format!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"  (piped stdin is added to TEXT as a fenced block)", CLI_MODES.join("|")));
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
@@ -1431,6 +1443,7 @@ fn main() {
             }
         }
         "doctor" => doctor(&ctx),
+        "status" => status_cmd(&ctx),
         "serve" => {
             if let Err(e) = server::run(&ctx, &args[1..]) {
                 loom::warn(&e);
@@ -1465,7 +1478,7 @@ fn main() {
             }
         }
         "stats" => print!("{}", tools::stats(&ctx)),
-        "plugin" => {
+        "plugin" | "plugins" => {
             // A killed install leaves its staging folder; the ones older than an hour go now.
             for name in marketplace::clean_stale(&ctx) { eprintln!("removed the stale staging folder {}", name); }
             match args.get(1).map(String::as_str) {
@@ -1562,11 +1575,14 @@ fn main() {
                     "--plain" | "--no-animation" => i += 1,
                     "--resume" | "--mode" => i += 2,
                     other if other.starts_with('-') => {
-                        loom::warn(&format!("unknown option for chat: {}. Usage: penelope chat [--plain] [--resume N] [--mode {}]", other, modes::NAMES.join("|")));
+                        loom::warn(&format!("unknown option for chat: {}. Usage: penelope chat [--plain] [--resume N] [--mode {}]", other, CLI_MODES.join("|")));
                         std::process::exit(2);
                     }
                     _ => i += 1,
                 }
+            }
+            if args.iter().any(|a| a == "--no-animation") {
+                ctx.cfg["tui"]["reduced_motion"] = serde_json::json!(true);
             }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
             if plain {
@@ -1802,6 +1818,7 @@ struct PlainStream {
 }
 
 impl PlainStream {
+    #[cfg(test)]
     fn new() -> PlainStream {
         Self::new_with_quiet(false)
     }
@@ -1885,7 +1902,11 @@ impl PlainStream {
                     if !extra.trim().is_empty() {
                         let _ = writeln!(out, "{}", extra.trim());
                     }
-                } else if norm(raw).contains(&norm(answer)) {
+                } else if {
+                    let n_ans = norm(answer);
+                    let n_raw = norm(raw);
+                    !n_ans.is_empty() && (n_raw == n_ans || (n_ans.len() >= 16 && n_raw.contains(&n_ans)))
+                } {
                     // the answer is the written text without markup the program cut out of it: it is on the screen
                 } else {
                     let _ = writeln!(out, "{}", answer);
@@ -2204,7 +2225,7 @@ fn teams_command(ctx: &config::Ctx, args: &[String]) {
             }
         }
         "add" | "remove" => {
-            need("add");
+            need(&args[0]);
             let agent = args.get(2).cloned().unwrap_or_default();
             let res = if args[0] == "add" { teams::add_member(ctx, &name, &agent) } else { teams::remove_member(ctx, &name, &agent) };
             match res {
@@ -2339,6 +2360,54 @@ fn doctor(ctx: &config::Ctx) {
     print!("{}", doctor::text(ctx));
 }
 
+fn status_cmd(ctx: &config::Ctx) {
+    loom::banner("status");
+    let main_model = ctx.cfg["main"]["model"].as_str().unwrap_or("-");
+    let main_kind = ctx.cfg["main"]["kind"].as_str().unwrap_or("-");
+    let rows = agents::rows_json(ctx);
+    let active_agents = rows["active"].as_array().map(|a| a.len()).unwrap_or(0);
+    let session_count = sessions::all(ctx).len();
+    println!("model:    {} ({})", main_model, main_kind);
+    println!("agents:   {} active · sessions: {}", active_agents, session_count);
+    println!();
+    print!("{}", doctor::text(ctx));
+}
+
+fn format_agents_table(ctx: &config::Ctx) -> String {
+    let rows = agents::rows_json(ctx);
+    let active = rows["active"].as_array().cloned().unwrap_or_default();
+    let archived = rows["archived"].as_array().cloned().unwrap_or_default();
+    if active.is_empty() && archived.is_empty() {
+        return "No agents yet. Create one in Desktop or run: penelope agents add FILE\n".to_string();
+    }
+    let fmt_section = |list: &[serde_json::Value]| -> String {
+        let mut s = format!("{:<18} {:<13} {:<9} {:<6} {:<9} {}\n", "NAME", "ROLE", "THINKING", "SUBS", "BUDGET", "MCP");
+        s.push_str(&format!("{}\n", "-".repeat(66)));
+        for a in list {
+            let name = a["name"].as_str().unwrap_or("?");
+            let role = a["role"].as_str().unwrap_or("agent");
+            let thinking = a["thinking"].as_str().unwrap_or("medium");
+            let subs = a["max_sub_agents"].as_u64().unwrap_or(0);
+            let budget = a["budget_eur"].as_f64().unwrap_or(0.0);
+            let mcp = a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+            let mcp_col = if mcp.is_empty() { "-" } else { &mcp };
+            s.push_str(&format!("{:<18} {:<13} {:<9} {:<6} {:<6.2} EUR {}\n", name, role, thinking, subs, budget, mcp_col));
+        }
+        s
+    };
+    let mut out = String::new();
+    if !active.is_empty() {
+        out.push_str(&fmt_section(&active));
+    }
+    if !archived.is_empty() {
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str("Archived:\n");
+        out.push_str(&fmt_section(&archived));
+    }
+    out.push_str("\nTalk to an agent: penelope agents chat NAME \"TEXT\"\n");
+    out
+}
+
 const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
@@ -2347,7 +2416,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
-    "doctor", "help", "version",
+    "doctor", "status", "help", "version",
 ];
 
 fn print_subcommand_help(topic: &str) {

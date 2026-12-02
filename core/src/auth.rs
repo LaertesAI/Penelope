@@ -334,15 +334,29 @@ pub fn status(ctx: &Ctx) -> String {
     let mut out = format!("{} \n", claude_status());
     let path = auth_file();
     out.push_str(&format!("auth file: {}\n\n", crate::files::show(&path)));
-    out.push_str(&format!("{:<14} {:<16} {:<22} {}\n", "provider", "key", "variable", "address"));
+    out.push_str(&format!("{:<14} {:<12} {:<24} {}\n", "provider", "key", "variable", "address"));
+    let active_name = crate::providers::of(&ctx.cfg["main"]).map(|x| x.name).unwrap_or("");
+    let mut configured = Vec::new();
+    let mut others = Vec::new();
     for p in crate::providers::TABLE.iter().filter(|p| !p.key_env.is_empty()) {
         let env = crate::providers::key_state(p.key_env, p.key_optional);
-        let stored = if has(p.name) { "stored" } else { "no login" };
-        let state = if env == "key set" { "env set" } else if stored == "stored" { "stored" } else { "no key" };
-        let mark = if p.name == crate::providers::of(&ctx.cfg["main"]).map(|x| x.name).unwrap_or("") { "*" } else { " " };
-        out.push_str(&format!("{}{:<13} {:<16} {:<22} {}\n", mark, p.name, state,
-                              if p.key_env.is_empty() { "-" } else { p.key_env }, p.base));
+        let stored = has(p.name);
+        let state = if env == "key set" { "env set" } else if stored { "stored" } else { "no key" };
+        let is_active = p.name == active_name;
+        let mark = if is_active { "*" } else { " " };
+        let addr = if p.base.is_empty() { "-" } else { p.base };
+        let line = format!("{}{:<13} {:<12} {:<24} {}\n", mark, p.name, state, p.key_env, addr);
+        if is_active || state != "no key" {
+            configured.push(line);
+        } else {
+            others.push(line);
+        }
     }
+    for line in &configured { out.push_str(line); }
+    if !configured.is_empty() && !others.is_empty() {
+        out.push_str(&format!("{}\n", "-".repeat(66)));
+    }
+    for line in &others { out.push_str(line); }
     out.push_str("\nsearch and reader keys\n");
     for (name, env) in crate::search::SEARCH_KEYS {
         let state = if std::env::var(env).ok().filter(|v| !v.trim().is_empty()).is_some() { "env set" }
