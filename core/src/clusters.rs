@@ -1942,7 +1942,8 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     }
     let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), tokens_in, tokens_out);
+    let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    crate::cost::record_cached(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, cache_read);
     let checks = checks_from_log_since(&log, log_start);
     // The tool log stays for the offline checker (Eurykleia). It holds the real arguments and results.
     if let Some(stop) = limits.over(ctx) { return Err(stop); }

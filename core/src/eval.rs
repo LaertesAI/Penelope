@@ -591,6 +591,18 @@ fn delegation_config(cfg: &mut Value, fallback: &Value, setup: &str) {
     }
 }
 
+/// The price table of an eval: the owner's entries for models the defaults do not know, the list prices of
+/// `config::default_prices` for every model they know. The defaults win, so no setup is priced from an override.
+fn list_prices(owner: &Value) -> Value {
+    let mut table = owner.as_object().cloned().unwrap_or_default();
+    if let Some(defaults) = crate::config::default_prices().as_object() {
+        for (name, price) in defaults {
+            table.insert(name.clone(), price.clone());
+        }
+    }
+    Value::Object(table)
+}
+
 fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     let mut run = ctx.clone();
     // An eval is unattended: a change must happen without a person at the interface. The eval folder is a scratch copy.
@@ -607,6 +619,9 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     // use subagents is the exception (`delegation_config`). `delegate` does not gate the `agent` tool, which the lead
     // sees in every mode, and it does not gate the cluster tools.
     run.cfg["delegate"] = json!("off");
+    // One price table for every setup: the list prices of `config::default_prices`. A price override in the owner's
+    // config (for example 0.8/4.0 on the alias `haiku`) would price the weak arm and the main arm from different sources.
+    run.cfg["prices"] = list_prices(&ctx.cfg["prices"]);
     if may_delegate(setup) {
         let fallback = ctx.cfg.clone();
         delegation_config(&mut run.cfg, &fallback, setup);
@@ -957,7 +972,7 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
                                r.escalated(), r.tasks.len(), r.setup));
     }
     text.push_str("\nPassed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`\n");
-    text.push_str("during the task, so every subagent, scout and cluster part the model started is inside them; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
+    text.push_str("during the task, so every subagent, scout and cluster part the model started is inside them; euro uses one list price table for every setup (the defaults of `config.rs`, not the owner's overrides), counts cache-read tokens at 0.1 of the input price, and marks an unpriced model as 0.0000 rather than guessing.\n");
     text.push_str("`subagents` counts `agent` runs and scout tasks (failed ones too), `clusters` the clusters started and the parts that ran; both are counted in agent-subagents and orchestrator, `-` is a setup that does not count them.\n");
     text.push_str("The chat-path setups (large, agent-subagents, orchestrator) stop after the task's `max_steps` rounds of the model (default 12). Before this change they all stopped after 12 whatever the task said, so `large` runs with a smaller or larger `max_steps` are not comparable with older ones.\n");
     fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?
@@ -1303,6 +1318,20 @@ mod tests {
         assert_eq!(seen.len(), 4);
         let systems: Vec<String> = seen.iter().map(|s| s.body["messages"][0]["content"].as_str().unwrap_or("").to_string()).collect();
         assert!(systems.iter().any(|s| s.contains("worker of a Penelope agent run")) && systems.iter().any(|s| s.contains("judge of a Penelope agent run")), "{:?}", systems);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn both_arms_are_priced_from_the_list_table_not_from_an_owner_override() {
+        let (mut ctx, d) = ctx("one-price-table");
+        // The owner's config prices the alias `haiku` at 0.8/4.0 and knows a private model.
+        ctx.cfg["prices"] = json!({"haiku": [0.8, 4.0], "sonnet": [3.0, 15.0], "test-model": [1.0, 2.0]});
+        let large = eval_context(&ctx, "large");
+        let split = eval_context(&ctx, "cluster-split");
+        assert_eq!(large.cfg["prices"], split.cfg["prices"]);
+        assert_eq!(large.cfg["prices"]["haiku"], json!([0.1, 0.5]));
+        assert_eq!(large.cfg["prices"]["claude-sonnet-5-5"], json!([2.0, 10.0]));
+        assert_eq!(large.cfg["prices"]["test-model"], json!([1.0, 2.0]), "a model the defaults do not know keeps its price");
         let _ = fs::remove_dir_all(&d);
     }
 

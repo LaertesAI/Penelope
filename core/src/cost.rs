@@ -20,7 +20,14 @@ fn key(role: &str, model: &str) -> String {
 }
 
 pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64) {
-    if model.is_empty() || (tokens_in == 0 && tokens_out == 0) {
+    record_cached(ctx, role, model, tokens_in, tokens_out, 0);
+}
+
+/// Like `record`, plus the tokens the provider read from its prompt cache. They are kept in their own field `cache` and
+/// priced at `cache_read_factor` times the input price (default 0.1, the Anthropic list factor for a cache read), so a
+/// run that rereads a long context is not counted as if it cost nothing.
+pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64, cache_read: u64) {
+    if model.is_empty() || (tokens_in == 0 && tokens_out == 0 && cache_read == 0) {
         return;
     }
     let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -34,7 +41,8 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": e["calls"].as_u64().unwrap_or(0) + 1,
         "in": e["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": e["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": e["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cache": e["cache"].as_u64().unwrap_or(0) + cache_read
     });
     let month = crate::sessions::stamp(now()).chars().take(7).collect::<String>();
     if !v["months"].is_object() { v["months"] = json!({}); }
@@ -43,7 +51,8 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": me["calls"].as_u64().unwrap_or(0) + 1,
         "in": me["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": me["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": me["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cache": me["cache"].as_u64().unwrap_or(0) + cache_read
     });
     // One row per day, so an app can show today. Rows older than DAYS_KEPT days are dropped.
     let day = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
@@ -53,7 +62,8 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
         "role": role, "model": model,
         "calls": de["calls"].as_u64().unwrap_or(0) + 1,
         "in": de["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": de["out"].as_u64().unwrap_or(0) + tokens_out
+        "out": de["out"].as_u64().unwrap_or(0) + tokens_out,
+        "cache": de["cache"].as_u64().unwrap_or(0) + cache_read
     });
     if let Some(days) = v["days"].as_object_mut() {
         while days.len() > DAYS_KEPT {
@@ -94,6 +104,14 @@ fn price(ctx: &Ctx, model: &str) -> Option<(f64, f64)> {
     best.map(|(_, i, o)| (i, o))
 }
 
+/// Euro of one usage row: input, output and cache-read tokens at the prices in config.json. `None` without a price.
+fn row_eur(ctx: &Ctx, e: &Value, rate: f64) -> Option<f64> {
+    let (i, o) = price(ctx, e["model"].as_str().unwrap_or(""))?;
+    let (ci, co, cc) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0), e["cache"].as_u64().unwrap_or(0));
+    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or(0.1);
+    Some((ci as f64 * i + co as f64 * o + cc as f64 * i * factor) / 1_000_000.0 * rate)
+}
+
 /// One row per role and model, then the total. `cost` is in euro, four decimals.
 pub fn report(ctx: &Ctx) -> String {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
@@ -104,7 +122,7 @@ pub fn report(ctx: &Ctx) -> String {
             let role = e["role"].as_str().unwrap_or("?").to_string();
             let model = e["model"].as_str().unwrap_or("?").to_string();
             let (ci, co) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
-            let cost = price(ctx, &model).map(|(i, o)| (ci as f64 * i + co as f64 * o) / 1_000_000.0 * rate);
+            let cost = row_eur(ctx, e, rate);
             rows.push((role, model, e["calls"].as_u64().unwrap_or(0), ci, co, cost));
         }
     }
@@ -194,10 +212,7 @@ pub fn total_eur(ctx: &Ctx) -> f64 {
     let mut total = 0.0;
     if let Some(models) = v["models"].as_object() {
         for e in models.values() {
-            let (ci, co) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
-            if let Some((i, o)) = price(ctx, e["model"].as_str().unwrap_or("")) {
-                total += (ci as f64 * i + co as f64 * o) / 1_000_000.0 * rate;
-            }
+            total += row_eur(ctx, e, rate).unwrap_or(0.0);
         }
     }
     total
@@ -216,10 +231,7 @@ pub fn month_eur(ctx: &Ctx) -> f64 {
     let Some(models) = v["months"][&month]["models"].as_object() else { return 0.0; };
     let mut total = 0.0;
     for e in models.values() {
-        let (ci, co) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
-        if let Some((i, o)) = price(ctx, e["model"].as_str().unwrap_or("")) {
-            total += (ci as f64 * i + co as f64 * o) / 1_000_000.0 * rate;
-        }
+        total += row_eur(ctx, e, rate).unwrap_or(0.0);
     }
     total
 }
@@ -241,11 +253,10 @@ pub fn summary(ctx: &Ctx) -> String {
     let (mut total, mut calls, mut unpriced) = (0.0, 0u64, 0u64);
     if let Some(models) = v["models"].as_object() {
         for e in models.values() {
-            let (ci, co) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0));
             let c = e["calls"].as_u64().unwrap_or(0);
             calls += c;
-            match price(ctx, e["model"].as_str().unwrap_or("")) {
-                Some((i, o)) => total += (ci as f64 * i + co as f64 * o) / 1_000_000.0 * rate,
+            match row_eur(ctx, e, rate) {
+                Some(x) => total += x,
                 None => unpriced += c,
             }
         }
@@ -299,6 +310,22 @@ mod tests {
         assert!(summary(&ctx).starts_with("2.250 EUR · 2 calls · 1 unpriced"), "{}", summary(&ctx));
         ctx.cfg["monthly_budget_eur"] = json!(10.0);
         assert!(budget_summary(&ctx).contains("left of 10.00"), "{}", budget_summary(&ctx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_read_tokens_are_priced_at_a_tenth_of_the_input_price() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"sonnet": [2.0, 10.0]});
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        // 1M input at 2 USD + 100K output at 10 USD + 10M cache reads at 0.2 USD = 2 + 1 + 2 = 5 USD.
+        record_cached(&ctx, "lead", "claude-sonnet-5-5", 1_000_000, 100_000, 10_000_000);
+        assert!((total_eur(&ctx) - 5.0).abs() < 1e-9, "{}", total_eur(&ctx));
+        assert!((month_eur(&ctx) - 5.0).abs() < 1e-9);
+        ctx.cfg["cache_read_factor"] = json!(0.5);
+        assert!((total_eur(&ctx) - 13.0).abs() < 1e-9, "{}", total_eur(&ctx));
         let _ = fs::remove_dir_all(&dir);
     }
 
