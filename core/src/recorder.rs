@@ -51,7 +51,16 @@ fn session_id(ctx: &Ctx) -> String {
 
 fn safe_name(raw: &str) -> String {
     let s: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect();
-    if s.is_empty() { "main".to_string() } else { s }
+    if s.is_empty() {
+        return "main".to_string();
+    }
+    if s == raw {
+        return s;
+    }
+    // A name that was changed (`a/b` and `a_b` both give `a_b`) gets six hex digits of the original, so two sessions never
+    // share a file. The result is safe and short enough to pass through here again unchanged.
+    let kept: String = s.chars().take(70).collect();
+    format!("{}-{}", kept, &crate::brief::sha256_hex(raw.as_bytes())[..6])
 }
 
 fn dir(ctx: &Ctx) -> PathBuf {
@@ -184,8 +193,17 @@ fn is_gate(text: &str, first: &str) -> bool {
 /// - `cannot ` (`cannot read`, `cannot write`, `cannot undo`) and `the command could not start`;
 /// - `STOPPED:` (`run` killed the command at its limit);
 /// - for `run` only, `exit code N` with N other than 0 as the first line.
+/// The tools in `CONTENT_TOOLS` (pages, JSON values, handles, diffs, other servers) count as failed only with `ok: false`.
 /// Nothing else counts: no word searched in the body, so a test log that mentions "error" is no failure.
+const CONTENT_TOOLS: &[&str] = &["handle_show", "json_query", "regex_extract", "diff_handles", "fetch", "http_request", "mcp_call", "web_search",
+                                 "research", "deep_research", "git_diff", "outline", "scout", "scouts", "skill", "session_search"];
+
 fn error_prefix(tool: &str, text: &str) -> bool {
+    // These tools hand back text of a page, a file diff, a JSON value, a handle or another server. Their own errors come
+    // with `ok: false`; a body that starts with "error:" or "NOT " is content.
+    if CONTENT_TOOLS.contains(&tool) {
+        return false;
+    }
     let start = text.trim_start();
     let head = |n: usize| start.get(..n).unwrap_or("");
     if head(6).eq_ignore_ascii_case("error:") || start.starts_with("NOT ") || start.starts_with("cannot ") || start.starts_with("the command could not start")
@@ -894,12 +912,12 @@ mod tests {
     fn the_prefixes_of_a_tool_that_answers_ok_with_an_error_text_are_failures() {
         let kind = |tool: &str, text: &str| fail_of(tool, text, true).map(|f| f["kind"].as_str().unwrap().to_string());
         // One case per prefix of `error_prefix`.
-        assert_eq!(kind("fetch", "error: pathspec 'x' did not match").as_deref(), Some("tool_error"));
-        assert_eq!(kind("fetch", "Error: connection refused").as_deref(), Some("tool_error"));
+        assert_eq!(kind("git_commit", "error: pathspec 'x' did not match").as_deref(), Some("tool_error"));
+        assert_eq!(kind("undo", "Error: connection refused").as_deref(), Some("tool_error"));
         assert_eq!(kind("run", "NOT run. The command names a protected folder.").as_deref(), Some("tool_error"));
         assert_eq!(kind("write", "NOT written: a.txt is in the state folder of Penelope.").as_deref(), Some("tool_error"));
         assert_eq!(kind("read", "NOT read. big.bin has 40 MB.").as_deref(), Some("tool_error"));
-        assert_eq!(kind("handle_show", "E:HandleGone $h1: its content is gone.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("write", "E:HandleGone $h1: its content is gone.").as_deref(), Some("tool_error"));
         assert_eq!(kind("read", "cannot read a.txt: No such file or directory").as_deref(), Some("tool_error"));
         assert_eq!(kind("run", "the command could not start: No such file or directory").as_deref(), Some("tool_error"));
         assert_eq!(kind("run", "STOPPED: no output for 60 s. The command was killed.").as_deref(), Some("tool_error"));
@@ -914,6 +932,12 @@ mod tests {
         assert_eq!(kind("read", "1\terror: in a file"), None);
         assert_eq!(kind("grep", "E: appears in a log"), None);
         assert_eq!(kind("fetch", "Nothing was NOT found here"), None);
+        // Content tools: a body that starts like an error is content, and only `ok: false` is a failure.
+        for (tool, body) in [("handle_show", "NOT a failure: the text of a page"), ("json_query", "error: a string value"), ("fetch", "Error: 404 page text"),
+                             ("mcp_call", "NOT found in the other server's answer"), ("http_request", "E:Teapot is a joke code"), ("git_diff", "cannot be merged says the diff")] {
+            assert_eq!(kind(tool, body), None, "{} {}", tool, body);
+            assert!(fail_of(tool, body, false).is_some(), "{} with ok false", tool);
+        }
         assert_eq!(kind("read", "exit code 1 is the text of a file"), None, "only run has an exit code");
         // The earlier kinds win: a gate refusal that comes back as ok stays a gate.
         assert_eq!(kind("run", "NOT run. E:TaintedSink shell: x").as_deref(), Some("gate"));
@@ -963,5 +987,15 @@ mod tests {
         assert_eq!(l[3]["fail"]["kind"], json!("tool_error"), "a missing file is a failed step: {:?}", l[3]);
         crate::gates::set_live_session("");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_session_names_that_differ_only_in_a_dropped_character_get_two_files() {
+        assert_ne!(safe_name("a/b"), safe_name("a_b"));
+        assert_eq!(safe_name("a_b"), "a_b");
+        let long = "x".repeat(120);
+        let once = safe_name(&long);
+        assert!(once.len() <= 80 && safe_name(&once) == once, "{}", once);
+        assert_eq!(safe_name(&safe_name("a/b")), safe_name("a/b"));
     }
 }
