@@ -78,6 +78,8 @@ pub mod mcpauth;
 pub mod mcpclient;
 pub mod mapdb;
 pub mod mcpmem;
+pub mod merkle_mem;
+pub mod logindex;
 pub mod mcpserv;
 pub mod mcpvet;
 pub mod memory;
