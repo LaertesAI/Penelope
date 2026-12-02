@@ -5,7 +5,7 @@
   <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-D2693F?style=flat-square&labelColor=181818" alt="35 providers"></a>
   <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-D2693F?style=flat-square&labelColor=181818" alt="83 MCP tools"></a>
   <a href="core/src/"><img src="https://img.shields.io/badge/tests-1340%2B_passing-6FA58C?style=flat-square&labelColor=181818" alt="1340+ tests passing"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-D2693F?style=flat-square&labelColor=181818" alt="license MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Non--Commercial_(No_Derivatives)-D2693F?style=flat-square&labelColor=181818" alt="Non-Commercial Non-Derivative"></a>
 </p>
 
 # Penelope
@@ -56,7 +56,7 @@ A graphical window on the same core is in development. It has no release and is 
 |---|---|
 | Version | 0.12.0, set in [`cli/Cargo.toml`](cli/Cargo.toml) and [`core/Cargo.toml`](core/Cargo.toml) |
 | Stage | alpha: one developer, one PC. `main` holds work after the 0.12.0 tag, listed in [`DEVLOG.md`](docs/DEVLOG.md). |
-| Licence | MIT, see [`LICENSE`](LICENSE) |
+| Licence | Source-Available, Non-Commercial, Non-Derivative (free download), see [`LICENSE`](LICENSE) |
 | Providers | 35 entries and 32 catalog models, generated from the code: [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
 | Tools | 73 MCP tools, see [`docs/PARTS.md`](docs/PARTS.md) |
 | Platform | Linux. Background jobs read `/proc`. |
@@ -123,4 +123,4 @@ Pictures: [`docs/screens/`](docs/screens) holds the screens, [`docs/charts/`](do
 
 ## Licence and name
 
-MIT, see [`LICENSE`](LICENSE). In the Odyssey Penelope weaves a shroud for Laertes and undoes part of it every night. `penelope memory unravel` takes notes back the same way. Versions before 0.5.0 were called Kate (`katecli`) and Strix Forgery (`strix`).
+Laertes Source-Available Non-Commercial Non-Derivative License 1.0 (free to download and run for personal/research use; no modifications, derivative works, or commercial use), see [`LICENSE`](LICENSE). In the Odyssey Penelope weaves a shroud for Laertes and undoes part of it every night. `penelope memory unravel` takes notes back the same way. Versions before 0.5.0 were called Kate (`katecli`) and Strix Forgery (`strix`).

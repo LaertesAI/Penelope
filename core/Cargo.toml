@@ -3,7 +3,7 @@ name = "penelope-core"
 version = "0.12.0"
 edition = "2021"
 description = "The shared core of Penelope: settings, sessions, models, tools, clusters, memory and cost. No user interface."
-license = "MIT"
+license-file = "../LICENSE"
 
 [lib]
 name = "penelope_core"
