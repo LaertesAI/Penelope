@@ -1,18 +1,22 @@
 <p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="70%"></p>
 
 <p align="center">
-  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.12.0-C4623E?style=flat-square&labelColor=1C1A17" alt="version 0.12.0"></a>
-  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-C4623E?style=flat-square&labelColor=1C1A17" alt="35 providers"></a>
-  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-C4623E?style=flat-square&labelColor=1C1A17" alt="83 MCP tools"></a>
-  <a href="docs/ROADMAP.md"><img src="https://img.shields.io/badge/status-alpha-C4623E?style=flat-square&labelColor=1C1A17" alt="status alpha"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-C4623E?style=flat-square&labelColor=1C1A17" alt="licence MIT"></a>
+  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.12.0-D2693F?style=flat-square&labelColor=181818" alt="version 0.12.0"></a>
+  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-D2693F?style=flat-square&labelColor=181818" alt="35 providers"></a>
+  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-D2693F?style=flat-square&labelColor=181818" alt="83 MCP tools"></a>
+  <a href="core/src/"><img src="https://img.shields.io/badge/tests-1340%2B_passing-6FA58C?style=flat-square&labelColor=181818" alt="1340+ tests passing"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-D2693F?style=flat-square&labelColor=181818" alt="license MIT"></a>
 </p>
 
 # Penelope
 
-Penelope is a coding agent for the terminal, written in Rust. It sends searches and long tool output to a cheaper model, keeps notes in a memory map, and asks before every change to a file. You choose the model for every role: the `claude` command with your own login, one of 35 providers, or a local server.
+Penelope is a modular AI agent harness for the terminal (and [Penelope Desktop](https://github.com/LaertesAI/Penelope-Desktop)), written in Rust. It sends searches and long tool output to a cheaper model, keeps notes in a causal memory graph, repairs malformed tool calls deterministically in `<50 µs`, and asks before every risky change. You choose the model for every role: the `claude` command with your own login, one of 35 providers, or a local specialist model like **Nostos 0.6B**.
 
 <p align="center"><img src="docs/screens/home.png" alt="Start screen of penelope in kitty with the painted picture of Penelope at the loom and the input box" width="80%"></p>
+
+## Modular Architecture (`v0.12`)
+
+<p align="center"><img src="docs/architecture.svg" alt="Penelope Core v0.12 Modular Agent Harness Architecture" width="95%"></p>
 
 ## Install
 
