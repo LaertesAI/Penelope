@@ -13,7 +13,7 @@ pub struct Ctx {
 pub fn default_config() -> Value {
     json!({
         "main": {"kind": "claude-cli", "model": "sonnet", "effort": "high"},
-        "weak": {"kind": "claude-cli", "model": "haiku", "effort": "high"},
+        "weak": {"kind": "claude-cli", "model": "haiku", "effort": "low"},
         "route": "fixed",
         "route_context_limit": 100000,
         "run_policy": "safe",

@@ -2089,7 +2089,7 @@ pub fn skill_index_compact(ctx: &Ctx) -> String {
     out
 }
 
-/// The skills whose name or description share words with the request, best first, with their description.
+/// The skills (learned + plugins) whose name or description share words with the request, best first.
 pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
     let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(String::from).collect();
     if words.is_empty() {
@@ -2097,6 +2097,13 @@ pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
     }
     let reg = active(ctx);
     let mut scored: Vec<(usize, String)> = Vec::new();
+    for (name, description) in crate::skills::list(ctx) {
+        let hay = format!("{} {}", name, description).to_lowercase();
+        let score: usize = words.iter().map(|w| if name.to_lowercase().contains(w.as_str()) { 3 } else if hay.contains(w.as_str()) { 1 } else { 0 }).sum();
+        if score > 0 {
+            scored.push((score + 1, format!("- {}: {} (learned)\n", name, description.chars().take(90).collect::<String>())));
+        }
+    }
     for p in reg["plugins"].as_array().unwrap() {
         for s in p["skills"].as_array().unwrap() {
             let name = s["name"].as_str().unwrap_or("?");
@@ -2104,7 +2111,7 @@ pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
             let hay = format!("{} {}", name, description).to_lowercase();
             let score: usize = words.iter().map(|w| if name.to_lowercase().contains(w.as_str()) { 3 } else if hay.contains(w.as_str()) { 1 } else { 0 }).sum();
             if score > 0 {
-                scored.push((score, format!("- {}: {}\n", name, description.chars().take(160).collect::<String>())));
+                scored.push((score, format!("- {}: {}\n", name, description.chars().take(90).collect::<String>())));
             }
         }
     }

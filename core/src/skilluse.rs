@@ -195,6 +195,41 @@ pub(crate) fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     a.intersection(b).count() as f64 / a.union(b).count() as f64
 }
 
+/// Tokenizes text into normalized words (length >= 3) for topic-shift comparison.
+pub(crate) fn turn_words(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(String::from)
+        .collect()
+}
+
+/// Mid-session auto-match: finds a proven learned skill not yet loaded in this session that scores at or above the
+/// auto-load threshold. Returns `(name, body)`.
+pub fn for_turn(ctx: &Ctx, request: &str, already: &BTreeSet<String>) -> Option<(String, String)> {
+    if crate::skills::list(ctx).is_empty() {
+        return None;
+    }
+    let (high, low) = thresholds(ctx);
+    let graph = graph_pointers(ctx, request);
+    let hits = score_skills(ctx, request, &graph, low);
+    let hit = hits.into_iter().find(|h| h.score >= high && h.proven && !already.contains(&h.name))?;
+    let body = crate::skills::body(ctx, &hit.name)?;
+    crate::skillcare::touch(ctx, &hit.name);
+    Some((hit.name, body.chars().take(12_000).collect()))
+}
+
+/// Zero-cost error-triggered skill lookup: when a tool fails, returns a 1-line hint if a proven learned skill matches.
+pub fn hint_for_error(ctx: &Ctx, error_text: &str) -> Option<String> {
+    if crate::skills::list(ctx).is_empty() {
+        return None;
+    }
+    let first = error_text.lines().next().unwrap_or(error_text);
+    let hits = score_skills(ctx, first, &[], 0.5);
+    let hit = hits.into_iter().find(|h| h.proven)?;
+    Some(format!("[skill hint: \"{}\" matches this error — call skill(name=\"{}\")]", hit.name, hit.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

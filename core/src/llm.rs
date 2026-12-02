@@ -25,6 +25,8 @@ pub struct Reply {
     /// The message as the history keeps it: every block the provider sent, in its order.
     pub message: Value,
     pub tokens_in: u64,
+    pub cache_read_in: u64,
+    pub cache_write_in: u64,
     pub tokens_out: u64,
     /// `stop_reason` or `finish_reason` of the provider.
     pub stop: String,
@@ -36,12 +38,51 @@ pub struct Reply {
 #[derive(Default)]
 pub struct Usage {
     pub tokens_in: u64,
+    pub cache_read_in: u64,
+    pub cache_write_in: u64,
     pub tokens_out: u64,
     pub steps: u64,
     /// The largest input of one request in the loop: the context at its fullest.
     pub max_in: u64,
     /// True when some token count of the loop is an estimate, because a stream carried no usage or broke off.
     pub estimated: bool,
+}
+
+impl Usage {
+    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x, cache writes at 1.25x).
+    pub fn billed_in(&self) -> u64 {
+        if self.cache_read_in == 0 && self.cache_write_in == 0 {
+            return self.tokens_in;
+        }
+        let uncached = self.tokens_in.saturating_sub(self.cache_read_in + self.cache_write_in);
+        uncached + (self.cache_write_in.saturating_mul(5) / 4) + (self.cache_read_in / 10)
+    }
+}
+
+/// Clones `history` and attaches an Anthropic ephemeral cache breakpoint on the last user/tool_result message
+/// once the conversation has at least 2 messages (multi-round tool loops and multi-turn chats).
+fn with_history_cache(history: &[Value]) -> Vec<Value> {
+    let mut msgs = history.to_vec();
+    if msgs.len() < 2 {
+        return msgs;
+    }
+    if let Some(last_user) = msgs.iter_mut().rev().find(|m| m["role"] == "user") {
+        match &mut last_user["content"] {
+            Value::String(s) if !s.is_empty() => {
+                let text = s.clone();
+                last_user["content"] = json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]);
+            }
+            Value::Array(blocks) => {
+                if let Some(last_block) = blocks.last_mut() {
+                    if last_block.is_object() {
+                        last_block["cache_control"] = json!({"type": "ephemeral"});
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    msgs
 }
 
 pub fn is_api(kind: &str) -> bool {
@@ -299,9 +340,21 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     if kind_of(model) == "anthropic" {
         let base = model["base_url"].as_str().unwrap_or("https://api.anthropic.com").trim_end_matches('/');
         let limit = model["max_tokens"].as_u64().unwrap_or(MAX_TOKENS);
-        let mut body = json!({"model": name, "max_tokens": limit, "messages": history});
+        let mut body = json!({"model": name, "max_tokens": limit, "messages": with_history_cache(history)});
         if !system.is_empty() {
-            body["system"] = json!(system);
+            let blocks = match system.split_once(DYNAMIC_SPLIT) {
+                Some((stable, dynamic)) if !dynamic.trim().is_empty() => json!([
+                    {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": dynamic}
+                ]),
+                Some((stable, _)) => json!([
+                    {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}}
+                ]),
+                None => json!([
+                    {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+                ]),
+            };
+            body["system"] = blocks;
         }
         if let Some(level) = effort(model) {
             // Claude 5 turns thinking on with adaptive thinking and takes its depth from output_config.effort.
@@ -310,7 +363,13 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
             body["output_config"] = json!({"effort": level});
         }
         if !tools.is_empty() {
-            body["tools"] = tools.iter().map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]})).collect();
+            let mut api_tools: Vec<Value> = tools.iter()
+                .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]}))
+                .collect();
+            if let Some(last) = api_tools.last_mut() {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+            body["tools"] = Value::Array(api_tools);
         }
         let mut headers = vec![("anthropic-version", model["api_version"].as_str().unwrap_or(ANTHROPIC_VERSION).to_string())];
         if let Some(extra) = model["headers"].as_object() {
@@ -343,15 +402,21 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
             text = rest;
         }
         let u = &v["usage"];
-        let tokens_in = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
+        let raw_in = u["input_tokens"].as_u64().unwrap_or(0);
+        let cache_write_in = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        let cache_read_in = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        let tokens_in = raw_in + cache_write_in + cache_read_in;
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
-        return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
+        return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, cache_read_in, cache_write_in,
+                          tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
                           stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
     let mut messages = Vec::new();
     if !system.is_empty() {
-        messages.push(json!({"role": "system", "content": system}));
+        // Stable prefix comes first so OpenAI/DeepSeek/vLLM automatic prefix caching hits on the entire stable block.
+        let plain = system.replace(DYNAMIC_SPLIT, "\n\n");
+        messages.push(json!({"role": "system", "content": plain}));
     }
     messages.extend(history.iter().cloned());
     let mut body = json!({"model": name, "messages": messages});
@@ -405,8 +470,11 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         calls = found;
         text = rest;
     }
+    let prompt_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
     Ok(Reply { text, calls, message,
-               tokens_in: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+               tokens_in: prompt_tokens, cache_read_in: cached_tokens, cache_write_in: 0,
+               tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
                stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
 }
 
@@ -474,7 +542,8 @@ pub fn text_tool_calls_with(content: &str, templates: bool) -> (Vec<ToolCall>, S
 /// into a number, bool, array or object where the tool's schema asks for one. None when the body does not start with
 /// a tool name or holds text that is no pair.
 pub fn glm_call(body: &str) -> Option<(String, Value)> {
-    let name_re = regex::Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap();
+    static NAME_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let name_re = NAME_RE.get_or_init(|| regex::Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap());
     let m = name_re.captures(body)?;
     let name = m[1].to_string();
     let mut rest = body[m.get(0)?.end()..].trim();
@@ -486,7 +555,8 @@ pub fn glm_call(body: &str) -> Option<(String, Value)> {
             return Some((name, Value::Object(o)));
         }
     }
-    let key = regex::Regex::new(r#"(?:^|<arg_key>|</arg_value>|"\s+)\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?\s*(?:</arg_key>\s*<arg_value>|"\s*:\s*|:\s*|=\s*)"#).unwrap();
+    static KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key = KEY_RE.get_or_init(|| regex::Regex::new(r#"(?:^|<arg_key>|</arg_value>|"\s+)\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?\s*(?:</arg_key>\s*<arg_value>|"\s*:\s*|:\s*|=\s*)"#).unwrap());
     let keys: Vec<regex::Captures> = key.captures_iter(rest).collect();
     if keys.is_empty() {
         return rest.trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace()).is_empty().then(|| (name, json!({})));
@@ -522,7 +592,10 @@ fn loose_value(raw: &str) -> String {
     v.strip_suffix('"').unwrap_or(v).to_string()
 }
 
-/// The marker of DeepSeek's own text template for tool calls (fullwidth bars).
+/// Marker separating the cacheable stable system prompt from per-turn dynamic context.
+pub const DYNAMIC_SPLIT: &str = "\n\n<!-- penelope:dynamic -->\n\n";
+
+/// Marker of DeepSeek's own text template for tool calls (fullwidth bars).
 pub const DSML: &str = "\u{ff5c}DSML\u{ff5c}";
 
 /// Tool calls in DeepSeek's DSML template, which DeepSeek V4 writes when no API tool field is set:
@@ -535,8 +608,10 @@ pub fn dsml_tool_calls(content: &str) -> (Vec<ToolCall>, String) {
     let bar = "\u{ff5c}";
     let open = format!("<{}DSML{}", bar, bar);
     let close = format!("</{}DSML{}", bar, bar);
-    let invoke = regex::Regex::new(&format!(r#"<{b}DSML{b}\s*invoke\s+name="([^"]+)"\s*>"#, b = bar)).unwrap();
-    let param = regex::Regex::new(&format!(r#"<{b}DSML{b}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>"#, b = bar)).unwrap();
+    static INVOKE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PARAM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let invoke = INVOKE_RE.get_or_init(|| regex::Regex::new(&format!(r#"<{b}DSML{b}\s*invoke\s+name="([^"]+)"\s*>"#, b = bar)).unwrap());
+    let param = PARAM_RE.get_or_init(|| regex::Regex::new(&format!(r#"<{b}DSML{b}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>"#, b = bar)).unwrap());
     let starts: Vec<regex::Captures> = invoke.captures_iter(content).collect();
     let mut calls = Vec::new();
     for (i, m) in starts.iter().enumerate() {
@@ -630,6 +705,8 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         };
         usage.estimated |= reply.estimated;
         usage.tokens_in += reply.tokens_in;
+        usage.cache_read_in += reply.cache_read_in;
+        usage.cache_write_in += reply.cache_write_in;
         usage.max_in = usage.max_in.max(reply.tokens_in);
         usage.tokens_out += reply.tokens_out;
         if let Some(stop) = tick(usage) {
@@ -692,6 +769,10 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
             }
         }
         history.extend(result_messages(&kind, &results));
+        // Only clip mid-loop when approaching the real context limit so the sliding history cache stays hot.
+        if round >= 2 && usage.max_in >= 120_000 {
+            crate::compact::clip_old_results(history, false);
+        }
         if let Some(stop) = stop_text {
             let final_reply = match chat_stream(model, system, history, &[], cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
                 Ok(reply) => reply,

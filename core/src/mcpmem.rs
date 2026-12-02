@@ -293,8 +293,20 @@ fn find(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
 
 fn get(ctx: &Ctx, allow_person: bool, a: &Value) -> Result<Reply, Fail> {
     let id = text_arg(a, "id")?;
+    // Support project (`p:PATH`) and global (`g:PATH`) note pointers returned by `memory_find`.
+    if let Some(rest) = id.strip_prefix("p:").or_else(|| id.strip_prefix("g:")) {
+        if !allow_person {
+            return Err(Fail::Refused("NOT shown. Notes of the person (level 3) require --allow-person.".into()));
+        }
+        let mem = if id.starts_with("g:") { crate::memory::shared(ctx) } else { crate::memory::Memory::open(&ctx.root) };
+        let text = mem.branch(rest.trim(), 4000);
+        if text.is_empty() {
+            return Err(Fail::Refused(format!("NOT found. No note stored at {}.", id)));
+        }
+        return reply(json!({"id": id, "L": 3, "text": text}), 3);
+    }
     let Some((cluster, line)) = id.rsplit_once(':') else {
-        return Err(Fail::Params("id must look like CLUSTER:LINE".into()));
+        return Err(Fail::Params("id must look like CLUSTER:LINE, p:PATH or g:PATH".into()));
     };
     let line: usize = line.parse().ok().filter(|n| *n >= 1).ok_or_else(|| Fail::Params("id must end in a line number from 1".into()))?;
     let cluster = cluster_name(cluster)?;
