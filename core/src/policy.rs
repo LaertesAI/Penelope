@@ -362,6 +362,8 @@ pub struct Policy {
     pub problems: Vec<String>,
     /// The policy files that were read: layer and path.
     pub files: Vec<(Layer, PathBuf)>,
+    /// The span assist (`spans.rs`): the first file that switches it on sets it. A later file cannot switch it off.
+    pub assist: Option<crate::spans::Assist>,
 }
 
 /// What a file says about the built-in rules: nothing, all off, or some off by id.
@@ -376,6 +378,7 @@ enum DefaultsSpec {
 struct Raw {
     rules: Vec<Rule>,
     defaults: DefaultsSpec,
+    assist: Option<crate::spans::Assist>,
 }
 
 fn parse_raw(v: &Value, layer: Layer) -> Result<Raw, String> {
@@ -405,7 +408,11 @@ fn parse_raw(v: &Value, layer: Layer) -> Result<Raw, String> {
         }
         Some(_) => return Err("`defaults` is true, false or a list of built-in rule ids to switch off".to_string()),
     };
-    Ok(Raw { rules, defaults })
+    let assist = match v.get("assist") {
+        None => None,
+        Some(a) => crate::spans::parse(a)?,
+    };
+    Ok(Raw { rules, defaults, assist })
 }
 
 fn defaults() -> Vec<Rule> {
@@ -464,6 +471,7 @@ impl Policy {
             }
         }
         let mut rules: Vec<Rule> = Vec::new();
+        let assist = parts.iter().filter_map(|(_, r)| r.as_ref()).find_map(|r| r.assist.clone());
         for (layer, raw) in parts {
             let Some(raw) = raw else { continue };
             for r in raw.rules {
@@ -474,7 +482,7 @@ impl Policy {
             }
         }
         rules.extend(defaults().into_iter().filter(|r| !off.contains(&r.id)));
-        Policy { rules, problems, files: Vec::new() }
+        Policy { rules, problems, files: Vec::new(), assist }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -714,6 +722,12 @@ pub fn outbound_labeled(ctx: &Ctx, text: &str, source: &str) -> Result<String, S
 /// Penelope cannot read. With a policy the model reaches those tools through Penelope (`mcp_call`, `screen`).
 pub fn direct_servers_ok(ctx: &Ctx) -> bool {
     load(ctx).map(|p| p.files.is_empty()).unwrap_or(false)
+}
+
+/// The span assist of the policy, when a file switched it on. A policy that does not load means no assist (the callers
+/// refuse the text for that reason anyway).
+pub fn assist(ctx: &Ctx) -> Option<crate::spans::Assist> {
+    load(ctx).ok().and_then(|p| p.assist.clone())
 }
 
 /// The `redact` and `replace` rules over a text, and the number of matches.
@@ -1162,6 +1176,21 @@ fn show(ctx: &Ctx) -> Result<String, String> {
     for p in &policy.problems {
         out.push_str(&format!("ignored: {}\n", p));
     }
+    match &policy.assist {
+        Some(a) => {
+            let inactive = if ctx.cfg["privacy"].as_str() == Some("off") {
+                Some("privacy is off")
+            } else if !crate::route::model_for(ctx, "filter").map_or(false, |m| m["model"].is_string() && crate::crew::family_of(m).is_none()) {
+                Some("no filter model")
+            } else {
+                None
+            };
+            out.push_str(&format!("assist: spans{} (a model of roles.filter proposes extra spans, the rules redact them; longest span {} characters, timeout {} ms, on failure {}; reads the first {} bytes of a text)\n",
+                                  inactive.map(|w| format!(" (inactive: {})", w)).unwrap_or_default(), a.max_span, a.timeout_ms,
+                                  if a.on_failure == crate::spans::OnFailure::Block { "block" } else { "pass" }, crate::spans::READ_LIMIT));
+        }
+        None => out.push_str("assist: off\n"),
+    }
     out.push_str("The values of a rule are not printed.\n");
     Ok(out)
 }
@@ -1235,6 +1264,20 @@ mod tests {
     fn pol(v: Value) -> Policy {
         let raw = parse_raw(&v, Layer::User).unwrap();
         Policy::assemble(vec![(Layer::User, Some(raw))])
+    }
+
+    #[test]
+    fn the_span_assist_is_set_by_the_first_file_and_a_later_file_cannot_switch_it_off() {
+        let org = parse_raw(&json!({"assist": {"mode": "spans", "max_span": 40}}), Layer::Org).unwrap();
+        let user = parse_raw(&json!({"assist": "off"}), Layer::User).unwrap();
+        let project = parse_raw(&json!({"assist": {"mode": "spans", "timeout_ms": 3000}}), Layer::Project).unwrap();
+        let p = Policy::assemble(vec![(Layer::Org, Some(org)), (Layer::User, Some(user)), (Layer::Project, Some(project))]);
+        assert_eq!(p.assist, Some(crate::spans::Assist { max_span: 40, timeout_ms: 8000, ..Default::default() }), "the organization file decides");
+        let only_user = Policy::assemble(vec![(Layer::User, Some(parse_raw(&json!({"assist": "off"}), Layer::User).unwrap())),
+                                              (Layer::Project, Some(parse_raw(&json!({"assist": "spans"}), Layer::Project).unwrap()))]);
+        assert!(only_user.assist.is_some(), "a project file may switch it on, off in the user file is no decision");
+        assert!(Policy::defaults_only().assist.is_none());
+        assert!(parse_raw(&json!({"assist": "rewrite"}), Layer::User).is_err());
     }
 
     #[test]

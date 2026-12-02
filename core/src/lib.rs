@@ -106,6 +106,7 @@ pub mod policy;
 pub mod marketplace;
 pub mod plugins;
 pub mod privacy_bench;
+pub mod spans;
 pub mod privacy;
 pub mod proof;
 pub mod providers;
