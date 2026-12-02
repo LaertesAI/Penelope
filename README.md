@@ -1,126 +1,148 @@
-<p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="70%"></p>
+<p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="68%"></p>
 
 <p align="center">
-  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/version-0.12.0-D2693F?style=flat-square&labelColor=181818" alt="version 0.12.0"></a>
-  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-D2693F?style=flat-square&labelColor=181818" alt="35 providers"></a>
-  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-D2693F?style=flat-square&labelColor=181818" alt="83 MCP tools"></a>
+  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/v0.12.0-alpha-D2693F?style=flat-square&labelColor=181818" alt="v0.12.0 alpha"></a>
+  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-262626?style=flat-square&labelColor=181818" alt="35 providers"></a>
+  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-262626?style=flat-square&labelColor=181818" alt="83 MCP tools"></a>
   <a href="core/src/"><img src="https://img.shields.io/badge/tests-1340%2B_passing-6FA58C?style=flat-square&labelColor=181818" alt="1340+ tests passing"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Non--Commercial_(No_Derivatives)-D2693F?style=flat-square&labelColor=181818" alt="Non-Commercial Non-Derivative"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Source--Available_(Non--Commercial)-D2693F?style=flat-square&labelColor=181818" alt="Source-Available Non-Commercial"></a>
 </p>
 
 # Penelope
 
-Penelope is a modular AI agent harness for the terminal (and [Penelope Desktop](https://github.com/LaertesAI/Penelope-Desktop)), written in Rust. It sends searches and long tool output to a cheaper model, keeps notes in a causal memory graph, repairs malformed tool calls deterministically in `<50 µs`, and asks before every risky change. You choose the model for every role: the `claude` command with your own login, one of 35 providers, or a local specialist model like **Nostos 0.6B**.
+**Build your AI out of parts — not one monolithic black box.**
 
-<p align="center"><img src="docs/screens/home.png" alt="Start screen of penelope in kitty with the painted picture of Penelope at the loom and the input box" width="80%"></p>
+Penelope is a local-first AI agent harness written in Rust, powering both the terminal TUI and [Penelope Desktop](https://github.com/LaertesAI/Penelope-Desktop). Instead of sending every file read, schema retry, and privacy check to a single expensive frontier model, Penelope splits the work across specialized roles: your `claude` CLI login, any of 35 API providers, or a local 0.6B specialist like **Nostos** trained with [Panto Engine](https://github.com/LaertesAI/Panto-Engine).
 
-## Modular Architecture (`v0.12`)
+<p align="center"><img src="docs/screens/home.png" alt="Penelope start screen in kitty showing the painted Penelope artwork and prompt bar" width="82%"></p>
 
-<p align="center"><img src="docs/architecture.svg" alt="Penelope Core v0.12 Modular Agent Harness Architecture" width="95%"></p>
+## Why Penelope
 
-## Install
+| Problem in typical harnesses | How Penelope handles it |
+|---|---|
+| **Wasted round-trips on trivial JSON typos** (`"42"` instead of `42`, `file_path` instead of `path`) | **Typestate-Eurykleia (`core/src/eurykleia.rs`):** deterministic `<50 µs` schema repair and protocol preconditions before the tool runs — zero extra LLM retries. |
+| **Parallel agents clobbering each other's files** | **Mitos v2 + Ariadne-MVCC (`core/src/mitosbridge.rs`):** key-scoped optimistic concurrency so workers editing disjoint files never false-conflict. |
+| **Leaking secrets & PII to cloud models** | **Local Privacy Filter (`core/src/privacy.rs`):** strips API keys, bearer tokens, DB-URI passwords, and PII locally before payloads leave the machine. |
+| **Blind spending & runaway agent loops** | **Explicit approval gates**, causal memory graph (`penelope memory`), token/cost ledger, plus library-ready `cascade.rs`, `sisyphus.rs`, and `budget.rs` controllers. |
 
-No packaged release exists yet. Build from source on Linux with a Rust toolchain (edition 2021) and one model source: the `claude` command, an API key in an environment variable, or a local model server.
+## Architecture (`v0.12`)
+
+<p align="center"><img src="docs/architecture.svg" alt="Penelope Core v0.12 Modular Agent Harness Architecture" width="96%"></p>
+
+## Quickstart (Build from Source)
+
+> **Status:** Early alpha (`v0.12.0`). No prebuilt binaries yet. Linux is the primary tested platform (background jobs read `/proc`); Windows and macOS pass CI checks and clippy.
+
+Requirements: Rust stable (edition 2021) and at least one model source (`claude` CLI, an API key in env, or a local server).
 
 ```bash
-git clone https://github.com/LaertesAI/Penelope
+git clone https://github.com/LaertesAI/Penelope.git
 cd Penelope
 cargo build --release -p penelope-cli
-./target/release/penelope doctor    # one line per program and setting Penelope depends on
+
+# Verify local tools, environment, and configuration
+./target/release/penelope doctor
 ```
 
-`cargo test --workspace` runs the tests. No test needs a key or a model call. CI runs tests and clippy on Linux, Windows and macOS. The Windows and macOS branches were never run by hand.
-
-## First start
+First run inside a project directory:
 
 ```bash
-penelope setup --here    # makes .penelope/ in this folder and asks seven questions
-penelope                 # opens the full screen interface
+penelope setup --here             # creates .penelope/ and asks 7 setup questions
+penelope                          # opens the full-screen terminal UI
 penelope ask "Run the tests and tell me what fails"
-penelope provider use groq    # pick another provider, see docs/PROVIDERS.md
+penelope provider use groq        # switch provider (see docs/PROVIDERS.md)
 ```
 
-<p align="center"><img src="docs/screens/chat.png" alt="penelope in kitty: transcript on the left, the painted picture and the session numbers on the right" width="100%"></p>
+Run the offline test suite (zero API keys or network calls required):
 
-The screens above are pictures of kitty on a virtual display from version 0.10.0. The chat screen shows the stored transcript of the run of 2026-11-24.
+```bash
+cargo test --workspace
+```
 
-## Penelope Desktop
+<p align="center"><img src="docs/screens/chat.png" alt="Penelope terminal chat view with transcript on the left and session metrics on the right" width="96%"></p>
 
-A graphical window on the same core is in development. It has no release and is not part of this repository. See [`docs/DESKTOP.md`](docs/DESKTOP.md).
+## At a Glance
 
-<p align="center"><img src="docs/screens/desktop-code.png" alt="Penelope Desktop, Code mode, empty start screen with a project folder demo and three suggestions; the UI is German" width="80%"></p>
-
-## At a glance
-
-| | |
+| Property | Value |
 |---|---|
-| Version | 0.12.0, set in [`cli/Cargo.toml`](cli/Cargo.toml) and [`core/Cargo.toml`](core/Cargo.toml) |
-| Stage | alpha: one developer, one PC. `main` holds work after the 0.12.0 tag, listed in [`DEVLOG.md`](docs/DEVLOG.md). |
-| Licence | Source-Available, Non-Commercial, Non-Derivative (free download), see [`LICENSE`](LICENSE) |
-| Providers | 35 entries and 32 catalog models, generated from the code: [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
-| Tools | 73 MCP tools, see [`docs/PARTS.md`](docs/PARTS.md) |
-| Platform | Linux. Background jobs read `/proc`. |
-| Settings folder | `.penelope/` in the project, else `~/.penelope/` |
-| Measured | one run per arm so far, failures included: [`docs/RESEARCH.md`](docs/RESEARCH.md) |
-
-## Hosted factories
-
-`penelope factory new NAME --cloud --every 3h --goal "..."` creates a factory on a Laertes server through your account
-instead of a local timer. `penelope cloud login|status|plans|factories` and `penelope cloud factory stop|start|rm NAME`
-manage them; the key is read from stdin and saved with mode 0600. On the server, `penelope cloud agent` turns the wishes
-of the backend into local factories. Payment and the real hoster are not built yet. See [`docs/CLOUD.md`](docs/CLOUD.md).
+| **Version** | `0.12.0` (`penelope-core` + `penelope-cli`) |
+| **Workspace** | [`core/`](core) (shared Rust library), [`cli/`](cli) (ratatui TUI & CLI), [`apps/`](apps) (sample apps) |
+| **Providers** | 35 providers & 32 catalog models ([`docs/PROVIDERS.md`](docs/PROVIDERS.md)) |
+| **Tools** | 83 MCP tools ([`docs/PARTS.md`](docs/PARTS.md)) |
+| **Config folder** | `.penelope/` in project root, falling back to `~/.penelope/` |
+| **Desktop UI** | [LaertesAI/Penelope-Desktop](https://github.com/LaertesAI/Penelope-Desktop) (native Tauri 2 shell on the same `penelope-core`) |
+| **Training Engine** | [LaertesAI/Panto-Engine](https://github.com/LaertesAI/Panto-Engine) (Apache 2.0 — Day/Night training for local specialist models) |
 
 ## Documentation
 
-| Page | What it covers |
+<details>
+<summary><strong>Core Usage, CLI & Providers</strong></summary>
+
+| Document | Covers |
 |---|---|
-| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | the 35 providers and 32 catalog models, how each connects, generated from `core/src/providers.rs` |
-| [`docs/MODES.md`](docs/MODES.md) | work modes, policy presets, access levels, approvals and run policy |
-| [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) | allow, ask or deny per group of tools |
-| [`docs/MEMORY-GRAPH.md`](docs/MEMORY-GRAPH.md) | the memory map, notes, the knowledge graph and the Obsidian export |
-| [`docs/CLUSTERS.md`](docs/CLUSTERS.md) | orchestrator, profiles, cascade, factories, apps and mods at a glance |
-| [`docs/MITOS.md`](docs/MITOS.md) | the MCP extension with a tool index and attachments |
-| [`docs/CLI.md`](docs/CLI.md) | every command and flag, the keys and slash commands |
-| [`docs/DESKTOP.md`](docs/DESKTOP.md) | the desktop window, in development |
-| [`docs/CLOUD.md`](docs/CLOUD.md) | hosted factories through a Laertes account and the server agent |
-| [`docs/RESEARCH.md`](docs/RESEARCH.md) | measured results with dates, and the runs that failed |
-| [`docs/SETTINGS.md`](docs/SETTINGS.md) | every key of `config.json` |
-| [`docs/PARTS.md`](docs/PARTS.md) | every part with its version and real use, and the 83 tools |
-| [`docs/AGENTS.md`](docs/AGENTS.md) | agents written with `$name(...)` and the eight model families |
-| [`docs/SEARCH.md`](docs/SEARCH.md) | web search engines, ranking, the scraper and research |
-| [`docs/SERVER.md`](docs/SERVER.md) | the local HTTP API: search, read, embed, rerank, redact |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | what is built, what is next, the known limits |
-| [`docs/MITOS-BRIDGE.md`](docs/MITOS-BRIDGE.md) | Mitos in front of any MCP server |
-| [`docs/MCP-SERVERS.md`](docs/MCP-SERVERS.md) | the MCP servers Penelope offers |
-| [`docs/TOOL-SCAN.md`](docs/TOOL-SCAN.md) | the scan of tool descriptions for hidden orders |
-| [`docs/KERKIS-GATES.md`](docs/KERKIS-GATES.md) | gates that stop outside text from starting risky calls |
-| [`docs/WHITEBOARD.md`](docs/WHITEBOARD.md) | short-term memory shared by the parts of a project |
-| [`docs/MEMORY.md`](docs/MEMORY.md) | memory speed and quality on synthetic stores |
-| [`docs/ROUTING.md`](docs/ROUTING.md) | the cost mode with automatic escalation |
-| [`docs/CHECKER.md`](docs/CHECKER.md) | the executable checker for code tasks |
-| [`docs/CALIBRATION.md`](docs/CALIBRATION.md) | self-calibration per model |
+| [`docs/CLI.md`](docs/CLI.md) | Commands, flags, keybindings, and slash commands |
+| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | All 35 providers and 32 catalog models (generated from `core/src/providers.rs`) |
+| [`docs/MODES.md`](docs/MODES.md) | Work modes, policy presets, access levels, and approvals |
+| [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) | Allow / ask / deny rules per tool group |
+| [`docs/SETTINGS.md`](docs/SETTINGS.md) | Every key in `config.json` |
+| [`docs/CLAUDE-BACKEND.md`](docs/CLAUDE-BACKEND.md) | Driving the `claude` CLI with your existing login |
+| [`docs/SESSIONS.md`](docs/SESSIONS.md) | Stored sessions, resume, and replay |
+| [`docs/QUESTIONS.md`](docs/QUESTIONS.md) | Structured user clarification prompts before guessing |
+
+</details>
+
+<details>
+<summary><strong>Architecture, Memory, Mitos & Security</strong></summary>
+
+| Document | Covers |
+|---|---|
+| [`docs/PARTS.md`](docs/PARTS.md) | All components, versions, and the 83 MCP tools |
+| [`docs/MEMORY-GRAPH.md`](docs/MEMORY-GRAPH.md) | Memory map, notes, knowledge graph, and Obsidian export |
+| [`docs/MITOS.md`](docs/MITOS.md) | Mitos MCP extension (tool index & attachments) |
+| [`docs/MITOS-BRIDGE.md`](docs/MITOS-BRIDGE.md) | Running Mitos in front of any third-party MCP server |
+| [`docs/KERKIS-GATES.md`](docs/KERKIS-GATES.md) | Gates preventing untrusted external text from triggering risky tools |
+| [`docs/TOOL-SCAN.md`](docs/TOOL-SCAN.md) | Scanning tool descriptions for prompt injections |
+| [`docs/CLUSTERS.md`](docs/CLUSTERS.md) | Orchestrator, profiles, cascade, factories, apps, and mods |
+| [`docs/AGENTS.md`](docs/AGENTS.md) | Agents written with `$name(...)` and the eight model families |
+| [`docs/WORKFLOWS.md`](docs/WORKFLOWS.md) | Multi-agent steering scripts |
+| [`docs/WHITEBOARD.md`](docs/WHITEBOARD.md) | Shared short-term project memory |
+| [`docs/ROUTING.md`](docs/ROUTING.md) | Cost-aware routing with automatic escalation |
+| [`docs/CLOUD.md`](docs/CLOUD.md) | Hosted factories blueprint (`penelope factory new --cloud`, hoster not live yet) |
+
+</details>
+
+<details>
+<summary><strong>Benchmarks, Evals & Local API</strong></summary>
+
+| Document | Covers |
+|---|---|
+| [`docs/RESEARCH.md`](docs/RESEARCH.md) | Measured runs with dates, including failures |
+| [`docs/RUNS.md`](docs/RUNS.md) | Full run ledger with raw numbers |
 | [`docs/EVAL.md`](docs/EVAL.md) | `penelope eval` and `penelope replay` |
-| [`docs/RUNS.md`](docs/RUNS.md) | every real run with its numbers |
-| [`docs/PRIVACY-FACTORY.md`](docs/PRIVACY-FACTORY.md) | the privacy filter measured on synthetic documents |
-| [`docs/DEEP-RESEARCH.md`](docs/DEEP-RESEARCH.md) | the multi-round research method |
-| [`docs/WORKFLOWS.md`](docs/WORKFLOWS.md) | scripts that steer several agents |
-| [`docs/MODS.md`](docs/MODS.md) | mods: theme, labels, panels |
-| [`docs/INBOX.md`](docs/INBOX.md) | inbox, messages and notifications |
-| [`docs/SESSIONS.md`](docs/SESSIONS.md) | stored sessions |
-| [`docs/QUESTIONS.md`](docs/QUESTIONS.md) | questions to the user before Penelope guesses |
-| [`docs/CONTROL.md`](docs/CONTROL.md) | controls and displays |
-| [`docs/CLAUDE-BACKEND.md`](docs/CLAUDE-BACKEND.md) | how Penelope drives the `claude` command |
-| [`docs/WORKSPACE.md`](docs/WORKSPACE.md) | the workspace: `core/` and `cli/` |
-| [`docs/AUTOUPDATE.md`](docs/AUTOUPDATE.md) | the updater blueprint |
-| [`docs/SERVER-APIS.md`](docs/SERVER-APIS.md) | the server-side APIs behind search and reading |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | draft of the Design feature |
-| [`docs/CLUSTER-IDEAS.md`](docs/CLUSTER-IDEAS.md) | building blocks for the cluster layer |
-| [`docs/FEATURES-BUGS.md`](docs/FEATURES-BUGS.md) | features, bugs and open goals |
-| [`docs/PLAN.md`](docs/PLAN.md), [`docs/PLAN-0.12.md`](docs/PLAN-0.12.md), [`docs/PLAN-0.13.md`](docs/PLAN-0.13.md), [`docs/PLAN-DEEPSEEK.md`](docs/PLAN-DEEPSEEK.md), [`docs/NEXT.md`](docs/NEXT.md) | plans, in order of age |
-| [`docs/DEVLOG.md`](docs/DEVLOG.md), [`docs/Penelope 0.11.0 Devlog.pdf`](docs/Penelope%200.11.0%20Devlog.pdf) | the devlog of 0.11.0 and what came after |
+| [`docs/MEMORY.md`](docs/MEMORY.md) | Memory speed and quality benchmarks |
+| [`docs/PRIVACY-FACTORY.md`](docs/PRIVACY-FACTORY.md) | Privacy filter measurements on synthetic documents |
+| [`docs/CHECKER.md`](docs/CHECKER.md) | Executable verification checker for code tasks |
+| [`docs/CALIBRATION.md`](docs/CALIBRATION.md) | Per-model self-calibration |
+| [`docs/SERVER.md`](docs/SERVER.md) | Local HTTP API (search, read, embed, rerank, redact) |
+| [`docs/SEARCH.md`](docs/SEARCH.md) | Web search engines, ranking, scraper, and deep research ([`docs/DEEP-RESEARCH.md`](docs/DEEP-RESEARCH.md)) |
 
-Pictures: [`docs/screens/`](docs/screens) holds the screens, [`docs/charts/`](docs/charts) the two charts of the measurements. [`brand/`](brand) holds the mark and the lockup, see [`BRAND.md`](brand/BRAND.md). The workspace has the library [`core/`](core), the command [`cli/`](cli) and two sample apps in [`apps/`](apps).
+</details>
 
-## Licence and name
+<details>
+<summary><strong>Roadmap, Devlogs & Brand</strong></summary>
 
-Laertes Source-Available Non-Commercial Non-Derivative License 1.0 (free to download and run for personal/research use; no modifications, derivative works, or commercial use), see [`LICENSE`](LICENSE). In the Odyssey Penelope weaves a shroud for Laertes and undoes part of it every night. `penelope memory unravel` takes notes back the same way. Versions before 0.5.0 were called Kate (`katecli`) and Strix Forgery (`strix`).
+| Document | Covers |
+|---|---|
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Built vs. planned capabilities and known limits |
+| [`docs/DEVLOG.md`](docs/DEVLOG.md) | Engineering changelog after `v0.11.0` |
+| [`docs/WORKSPACE.md`](docs/WORKSPACE.md) | Workspace structure (`core/` and `cli/`) |
+| [`docs/DESKTOP.md`](docs/DESKTOP.md) | Desktop companion overview |
+| [`brand/BRAND.md`](brand/BRAND.md) | Brand mark, lockup, and visual guidelines |
+
+</details>
+
+## License & Name
+
+Penelope is released under the **Laertes Source-Available Non-Commercial Non-Derivative License 1.0** — free to download, inspect, and run for personal, educational, and non-commercial research use. No modifications, derivative works, redistribution, or commercial use without written permission. See [`LICENSE`](LICENSE). *(The companion training engine [Panto Engine](https://github.com/LaertesAI/Panto-Engine) is open source under Apache 2.0.)*
+
+In the Odyssey, Penelope weaves a shroud for Laertes by day and unravels part of it by night (`penelope memory unravel` takes notes back the same way). Releases prior to `0.5.0` were named Kate (`katecli`) and Strix Forgery (`strix`).
