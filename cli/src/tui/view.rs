@@ -14,7 +14,9 @@ use ratatui::Frame;
 /// Added lines. The palette of a mod has no green, so this one stays fixed.
 const GREEN: art::Rgb = (0x7F, 0xD1, 0x8B);
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Loom shuttle pulse frames (replaces generic Braille spinner and respects reduced motion & ASCII mode).
+const LOOM_PULSE: [&str; 4] = ["◆", "◈", "◇", "◈"];
+const LOOM_PULSE_ASCII: [&str; 4] = ["@", "*", "o", "*"];
 
 pub(super) fn fg(c: art::Rgb) -> Style {
     Style::default().fg(col(c))
@@ -54,7 +56,11 @@ pub(super) fn fill(f: &mut Frame, area: Rect, bg: art::Rgb) {
 }
 
 fn spinner(app: &App) -> &'static str {
-    SPINNER[(app.tick as usize) % SPINNER.len()]
+    let frames = if weave::ascii(&app.ctx.cfg) { &LOOM_PULSE_ASCII } else { &LOOM_PULSE };
+    if weave::reduced(&app.ctx.cfg) {
+        return frames[0];
+    }
+    frames[((app.tick / 2) as usize) % frames.len()]
 }
 
 fn model_line(app: &App, weak: bool) -> (String, String) {
@@ -553,8 +559,6 @@ fn finished_steps(app: &App) -> usize {
 /// look different. Below it the tail of the model's thinking, when the provider streams it.
 pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
     let look = look_of(app);
-    let params = weave::Params { look, tick: app.tick, width: w.saturating_sub(2), steps: finished_steps(app), reduced: weave::reduced(&app.ctx.cfg), ascii: weave::ascii(&app.ctx.cfg) };
-    let rows = weave::frame(&params);
     let phase = match look {
         Look::Waiting => "waiting for you".to_string(),
         Look::Tool => "a tool runs".to_string(),
@@ -562,12 +566,16 @@ pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
         Look::Error => "a thread broke".to_string(),
         Look::Thinking => LOOM_PHASES[(secs / 3) as usize % LOOM_PHASES.len()].to_string(),
     };
+    let label = format!("  {} · {}s", phase, secs);
+    let loom_w = w.saturating_sub(width(&label) + 2).max(12);
+    let params = weave::Params { look, tick: app.tick, width: loom_w, steps: finished_steps(app), reduced: weave::reduced(&app.ctx.cfg), ascii: weave::ascii(&app.ctx.cfg) };
+    let rows = weave::frame(&params);
     let mut out: Vec<Line<'static>> = Vec::new();
     let shed = if rows.len() == 1 { 0 } else { 1 };
     for (i, row) in rows.iter().enumerate() {
         let mut spans = weave_line(row);
         if i == shed {
-            spans.push(Span::styled(format!("  {} · {}s", phase, secs), fg(ASH)));
+            spans.push(Span::styled(label.clone(), fg(ASH)));
         }
         out.push(Line::from(spans));
     }
@@ -647,7 +655,7 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
         if !collapsed {
             for (key, value, colour) in rows {
                 put(f, inner, x, y, &key, on(ASH, NIGHT));
-                let vx = x + if key.is_empty() { 0 } else { 9 };
+                let vx = x + if key.is_empty() { 0 } else { 10 };
                 put(f, inner, vx, y, &clip(&value, (inner.right().saturating_sub(vx)) as usize), on(colour, NIGHT));
                 y += 1;
             }
@@ -1129,10 +1137,10 @@ fn api_key_dialog(f: &mut Frame, app: &App, area: Rect, label: &str, input: &[ch
     } else {
         let first: String = input.iter().take(4).collect();
         let rest = input.len().saturating_sub(4).min(32);
-        format!("{}{}", first, "•".repeat(rest.max(1)))
+        format!("{}{}", first, "•".repeat(rest))
     };
     put(f, inner, inner.x, inner.y + 2, &masked, on(if input.is_empty() { DIM } else { PAPER }, RAISED));
-    let at = (cursor.min(input.len()).min(4)) as u16;
+    let at = (cursor.min(input.len()).min(36)) as u16;
     f.set_cursor_position(Position::new(inner.x + at, inner.y + 2));
     if !error.is_empty() {
         put(f, inner, inner.x, inner.y + 4, &clip(error, inner.width as usize), on(RED, RAISED));
@@ -1243,14 +1251,14 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             for l in lines {
                 rows.extend(wrap_plain(l, inner.width as usize));
             }
-            let h = inner.height as usize;
+            let h = inner.height.saturating_sub(1).max(1) as usize;
             let start = (*scroll).min(rows.len().saturating_sub(h));
             for (i, row) in rows.iter().skip(start).take(h).enumerate() {
                 put(f, inner, inner.x, inner.y + i as u16, row, on(PAPER, RAISED));
             }
             if rows.len() > h {
                 let more = format!("{} to {} of {} · up and down scroll", start + 1, (start + h).min(rows.len()), rows.len());
-                put(f, inner, inner.x, inner.bottom(), &more, on(DIM, RAISED));
+                put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip(&more, inner.width as usize), on(DIM, RAISED));
             }
         }
         Overlay::Question { question, options, sel, .. } => {
@@ -1281,14 +1289,14 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             let lines: Vec<&str> = body.lines().collect();
             let widest = lines.iter().map(|l| width(l)).max().unwrap_or(40) as u16;
             let inner = dialog(f, area, "The brain · the memory map as a graph", (widest + 6).clamp(56, 104), lines.len() as u16 + 7);
-            let h = inner.height as usize;
+            let h = inner.height.saturating_sub(1).max(1) as usize;
             let start = (*scroll).min(lines.len().saturating_sub(h));
             for (i, line) in lines.iter().skip(start).take(h).enumerate() {
                 let colour = if line.contains('●') { CLAY } else if line.contains('○') { DIM }
                     else if line.contains("waypoints") { SEA } else if line.starts_with("The same") { SEA } else { ASH };
                 put(f, inner, inner.x, inner.y + i as u16, &clip(line, inner.width as usize), on(colour, RAISED));
             }
-            put(f, inner, inner.x, inner.bottom(), "w writes an Obsidian vault · up/down scroll · a full note: penelope memory go", on(DIM, RAISED));
+            put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip("w writes an Obsidian vault · up/down scroll · a full note: penelope memory go", inner.width as usize), on(DIM, RAISED));
         }
         Overlay::Approve { command, cwd, file, diff, .. } => {
             let widest = diff.iter().map(|l| width(l)).max().unwrap_or(0) as u16;

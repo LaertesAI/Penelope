@@ -10,12 +10,13 @@ use serde_json::Value;
 use std::fs;
 use std::io::Read;
 
-/// A three-part version as numbers. A suffix such as `-beta.1` is lower than the release with the same numbers.
-pub fn version(text: &str) -> (u64, u64, u64, bool) {
+/// A three-part version as numbers plus optional prerelease tag. A prerelease such as `-beta.1` is lower than the
+/// release with the same numbers, and `-beta.2` is newer than `-beta.1`.
+pub fn version(text: &str) -> (u64, u64, u64, bool, String) {
     let clean = text.trim().trim_start_matches('v');
     let (core, pre) = clean.split_once('-').map(|(a, b)| (a, Some(b))).unwrap_or((clean, None));
     let mut parts = core.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().unwrap_or(0));
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0), pre.is_none())
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0), pre.is_none(), pre.unwrap_or("").to_string())
 }
 
 pub fn is_newer(remote: &str, local: &str) -> bool {
@@ -96,10 +97,10 @@ Set update.url in config.json, for example https://updates.laertes.ai/penelope, 
     let local = env!("CARGO_PKG_VERSION");
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let fits = v["platform"].as_str().map(|p| p == platform).unwrap_or(true);
-    Ok(format!("installed {} · newest {} · channel {} · platform {} {}\n{}\n{}", local, remote,
+    Ok(format!("installed {} · newest {} · channel {} · platform {} {}\n{}\nmanifest: {}", local, remote,
                v["channel"].as_str().unwrap_or("stable"), platform, if fits { "(fits)" } else { "(no artifact for this platform)" },
                if is_newer(remote, local) { "an update is available: penelope update" } else { "this is the newest version" },
-               if url.is_empty() { String::new() } else { format!("manifest: {}", url) }))
+               url))
 }
 
 /// Downloads and installs the manifest at `update.url`. A checksum is mandatory; a minisign signature is checked when
@@ -132,24 +133,33 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
     if got != want {
         return Err(format!("the checksum does not match. Expected {}, got {}. Nothing was installed.", want, got));
     }
-    if let Some(sig) = v["signature"].as_str().filter(|s| !s.is_empty()) {
+    let key = ctx.cfg["update"]["public_key"].as_str().unwrap_or("").trim();
+    let sig = v["signature"].as_str().filter(|s| !s.is_empty());
+    if !key.is_empty() && sig.is_none() {
+        return Err("update.public_key is set, but the manifest has no signature. Nothing was installed.".to_string());
+    }
+    if let Some(sig) = sig {
         if crate::config::which("minisign").is_none() {
             return Err("the manifest is signed, but minisign is not installed. Nothing was installed.".to_string());
+        }
+        if key.is_empty() {
+            return Err("the manifest is signed, but update.public_key is empty. Nothing was installed.".to_string());
         }
         let dir = std::env::temp_dir().join(format!("penelope-update-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let (file, sigfile) = (dir.join("penelope.new"), dir.join("penelope.new.minisig"));
-        fs::write(&file, &bytes).map_err(|e| e.to_string())?;
-        fs::write(&sigfile, sig).map_err(|e| e.to_string())?;
-        let key = ctx.cfg["update"]["public_key"].as_str().unwrap_or("");
-        if key.is_empty() {
-            return Err("the manifest is signed, but update.public_key is empty. Nothing was installed.".to_string());
-        }
-        let out = std::process::Command::new("minisign").args(["-Vm", &file.to_string_lossy(), "-x", &sigfile.to_string_lossy(), "-P", key]).output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("the signature is not valid: {}. Nothing was installed.", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        let verify_res = (|| -> Result<(), String> {
+            fs::write(&file, &bytes).map_err(|e| e.to_string())?;
+            fs::write(&sigfile, sig).map_err(|e| e.to_string())?;
+            let out = std::process::Command::new("minisign").args(["-Vm", &file.to_string_lossy(), "-x", &sigfile.to_string_lossy(), "-P", key]).output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("the signature is not valid: {}. Nothing was installed.", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        verify_res?;
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = if cfg!(windows) { exe.with_file_name("penelope.new.exe") } else { exe.with_file_name("penelope.new") };
@@ -181,9 +191,10 @@ mod tests {
     fn versions_and_the_checksum_are_exact() {
         assert!(is_newer("0.12.0", "0.11.9") && is_newer("1.0.0", "0.99.99") && !is_newer("0.11.0", "0.11.0"));
         assert!(!is_newer("0.12.0-beta.1", "0.12.0"));
+        assert!(is_newer("0.12.0-beta.2", "0.12.0-beta.1"));
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(version("v1.2.3"), (1, 2, 3, true));
-        assert_eq!(version("0.12.0-beta.1"), (0, 12, 0, false));
+        assert_eq!(version("v1.2.3"), (1, 2, 3, true, String::new()));
+        assert_eq!(version("0.12.0-beta.1"), (0, 12, 0, false, "beta.1".to_string()));
     }
 }

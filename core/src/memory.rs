@@ -306,7 +306,7 @@ impl Memory {
         rows.sort();
         let mut out = String::new();
         for (id, n) in rows.into_iter().take(max) {
-            out.push_str(&format!("{} ({} notes) · memory_go \"{}\"\n", id, n, id.replace('/', " ")));
+            out.push_str(&format!("{} ({} {}) · memory_go \"{}\"\n", id, n, if n == 1 { "note" } else { "notes" }, id.replace('/', " ")));
         }
         out
     }
@@ -683,7 +683,7 @@ impl Memory {
         while let Some((id, depth)) = stack.pop() {
             let notes = read_text(&self.note_file(&id)).map(|b| b.lines().filter(|l| l.starts_with("- ")).count()).unwrap_or(0);
             let title = if id.is_empty() { "start".to_string() } else { id.rsplit('/').next().unwrap().to_string() };
-            out.push_str(&format!("{}{} ({} notes)\n", "  ".repeat(depth), title, notes));
+            out.push_str(&format!("{}{} ({} {})\n", "  ".repeat(depth), title, notes, if notes == 1 { "note" } else { "notes" }));
             let mut kids = self.children(&id);
             kids.sort();
             for k in kids.into_iter().rev() {
@@ -691,7 +691,7 @@ impl Memory {
             }
         }
         let n = self.paths.as_object().map(|m| m.len()).unwrap_or(0);
-        out.push_str(&format!("{} stored walks\n", n));
+        out.push_str(&format!("{} stored {}\n", n, if n == 1 { "walk" } else { "walks" }));
         out
     }
 }
@@ -729,7 +729,7 @@ mod tests {
         m.note("rust/errors", "No unwrap in library code.");
         m.note("rust/build", "cargo test --release is the fast check.");
         let index = m.index(10);
-        assert!(index.contains("rust/errors (2 notes)") && index.contains("rust/build (1 notes)") && !index.contains("anyhow"), "{}", index);
+        assert!(index.contains("rust/errors (2 notes)") && index.contains("rust/build (1 note)") && !index.contains("anyhow"), "{}", index);
         assert_eq!(m.forget("No unwrap in library code.").as_deref(), Some("rust/errors"));
         assert!(!m.notes_at("rust/errors").iter().any(|n| n.contains("unwrap")));
         assert!(m.forget("not there").is_none());
