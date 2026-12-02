@@ -33,10 +33,11 @@ fn fold(p: &Path, insensitive: bool) -> PathBuf {
 const CONVERSATION_DIRS: [&str; 2] = ["teams", "agents"];
 
 /// The folders of a `.penelope` folder that hold text the model never saw: stored tool results (`attachments/`, which also
-/// keeps the text of handles with C < 2), the raw output of runs (`runs/`) and the cache of web searches (`search/`).
-const STORE_DIRS: [&str; 3] = ["attachments", "runs", "search"];
+/// keeps the text of handles with C < 2), the raw output of runs (`runs/`), the cache of web searches (`search/`) and the
+/// handle tables with the text of the handles with C >= 2 (`gates/handles/`).
+const STORE_DIRS: [&str; 4] = ["attachments", "runs", "search", "gates/handles"];
 
-/// True for a path inside `attachments/`, `runs/` or `search/` of a `.penelope` folder, like `is_conversation_path`. A
+/// True for a path inside `attachments/`, `runs/`, `search/` or `gates/handles/` of a `.penelope` folder, like `is_conversation_path`. A
 /// read of such a path puts text into the context that a handle kept out of it, so it counts as outside text.
 pub fn is_store_path(ctx: &Ctx, p: &Path) -> bool {
     let real = crate::files::real_target(p);
@@ -49,6 +50,7 @@ pub fn is_store_path(ctx: &Ctx, p: &Path) -> bool {
     }
     let parts: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
     parts.windows(2).any(|w| w[0] == ".penelope" && STORE_DIRS.contains(&w[1].as_str()))
+        || parts.windows(3).any(|w| w[0] == ".penelope" && w[1] == "gates" && w[2] == "handles")
 }
 
 /// True when a command line or a pattern names a path of those folders: the folder of the state with a store folder
@@ -61,7 +63,7 @@ pub fn names_store_path(ctx: &Ctx, text: &str) -> bool {
         roots.push(n.to_string_lossy().to_string());
     }
     roots.retain(|r| !r.is_empty());
-    flat.contains("attachments/") || roots.iter().any(|r| STORE_DIRS.iter().any(|d| flat.contains(&format!("{}/{}", r.trim_end_matches('/'), d))))
+    flat.contains("attachments/") || flat.contains("gates/handles") || roots.iter().any(|r| STORE_DIRS.iter().any(|d| flat.contains(&format!("{}/{}", r.trim_end_matches('/'), d))))
 }
 
 /// True for a path inside the `teams/` or `agents/` folder of a `.penelope` folder: the one of this project, the one in
@@ -79,6 +81,16 @@ pub fn is_conversation_path(ctx: &Ctx, p: &Path) -> bool {
     parts.windows(2).any(|w| w[0] == ".penelope" && CONVERSATION_DIRS.contains(&w[1].as_str()))
 }
 
+/// True for a path inside `gates/handles/`. The tables there hold the key of the tags and the text of the handles with
+/// C >= 2: a model that wrote a table could mint a handle with any label.
+fn is_handle_table_path(ctx: &Ctx, p: &Path) -> bool {
+    let real = crate::files::real_target(p);
+    let own = crate::files::real_target(&ctx.root);
+    real.starts_with(own.join("gates").join("handles"))
+        || real.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().windows(3)
+            .any(|w| w[0] == ".penelope" && w[1] == "gates" && w[2] == "handles")
+}
+
 /// True for a path in the state folder, the conversation folders, or one of the deciding files of a project. Both
 /// sides are resolved through every existing folder first, so `x/../state/...` and a symlink in the project give the
 /// same answer as the plain path.
@@ -89,7 +101,7 @@ pub fn is_protected_path(ctx: &Ctx, p: &Path) -> bool {
 fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     let real = fold(&crate::files::real_target(p), insensitive);
     let state = fold(&crate::files::real_target(&crate::autoroute::state_dir()), insensitive);
-    if real.starts_with(&state) || is_conversation_path(ctx, p) {
+    if real.starts_with(&state) || is_conversation_path(ctx, p) || is_handle_table_path(ctx, p) {
         return true;
     }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
@@ -126,7 +138,7 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
     let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
                                   ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json",
-                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault"].iter().map(|s| s.to_string()).collect();
+                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault", "gates/handles"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
     for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
