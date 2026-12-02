@@ -144,24 +144,28 @@ pub(crate) fn short_name(name: &str) -> String {
 }
 
 /// The one argument of a tool call a person wants to read: the command, the address, the query.
+/// Always masked via `privacy::mask` so secrets in commands/URLs never leak into UI events or logs.
 pub(crate) fn tool_detail(input: &Value) -> String {
-    if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
+    let raw = if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
-        return format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default());
-    }
-    if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
-        return format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(160).collect();
-    }
-    for key in ["command", "url", "query", "task", "question", "path", "name", "text", "ref", "pattern"] {
-        if let Some(s) = input[key].as_str().filter(|s| !s.is_empty()) {
-            return s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default())
+    } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
+        format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
+    } else {
+        let mut found = None;
+        for key in ["command", "url", "query", "task", "question", "path", "name", "text", "ref", "pattern"] {
+            if let Some(s) = input[key].as_str().filter(|s| !s.is_empty()) {
+                found = Some(s.split_whitespace().collect::<Vec<_>>().join(" "));
+                break;
+            }
         }
-    }
-    match input.as_object() {
-        Some(o) if !o.is_empty() => input.to_string().chars().take(160).collect(),
-        _ => String::new(),
-    }
+        found.unwrap_or_else(|| match input.as_object() {
+            Some(o) if !o.is_empty() => input.to_string(),
+            _ => String::new(),
+        })
+    };
+    crate::privacy::mask(&raw).0.chars().take(160).collect()
 }
 
 pub(crate) fn first_line(text: &str) -> String {
@@ -227,7 +231,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
 a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person sees what runs and decides. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
-11. Answer briefly. Today is {today} (UTC). \
+11. Answer briefly: skip narration between tool calls, never echo raw tool output or diffs, and prefer short bullets over long paragraphs. Today is {today} (UTC). \
 12. Write plainly in the language of the user: the first sentence answers, claims carry a number or a name, no em dashes, \
 no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" },
@@ -535,6 +539,14 @@ pub struct Chat {
     /// The skill that the lookup at the start of the session loaded (`skilluse.rs`), and whether that lookup ran.
     skill_start: Option<String>,
     skill_checked: bool,
+    /// Skills already auto-loaded during this session, plus word set of the previous turn for topic-shift detection.
+    loaded_skills: std::collections::BTreeSet<String>,
+    last_turn_words: std::collections::BTreeSet<String>,
+    /// Last injected lessons & memory index in claude-cli mode, to avoid duplicating unchanged blocks on every turn.
+    last_lessons: String,
+    last_memory_index: String,
+    /// Per-session cache of unchanged read-only file lookups `(tool, args_json) -> (turn, file_mtime)`.
+    read_cache: std::collections::HashMap<(String, String), (u64, Option<std::time::SystemTime>)>,
     /// The messages of the last turn that failed (a round cap, a provider error). The history drops them; the
     /// calibration runner stores them, so a cap hit can be read afterwards.
     pub failed_turn: Vec<Value>,
@@ -578,6 +590,7 @@ impl Chat {
             return false;
         }
         self.history = messages;
+        self.read_cache.clear();          // compacted history dropped earlier file contents, so allow re-reads
         // The size of the last request is stale now; without this the next turn compacts the fresh summary again.
         self.context_tokens = crate::compact::estimate_tokens(&self.history);
         self.compacted = Some(crate::compact::mark(&self.history));
@@ -609,7 +622,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_lessons: String::new(), last_memory_index: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -667,7 +680,9 @@ impl Chat {
         if let Some(id) = &self.session {
             crate::sessions::set_state(ctx, id, "running");
         }
+        let started = std::time::Instant::now();
         let out = self.turn_with_inner(ctx, user, memory, on);
+        crate::reports::slow_turn(started.elapsed().as_secs());
         if let Some(id) = &self.session {
             let state = match &out {
                 Ok(_) => "done",
@@ -684,6 +699,7 @@ impl Chat {
         // scout, a cluster part or a subagent is no request of the person.
         self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
         // The first request of a session looks for a fitting skill and runs the daily skill care (`skilluse.rs`).
+        let cur_words = crate::skilluse::turn_words(user);
         if self.turns == 0 && !self.skill_checked && crate::ask::main_turn_here() {
             self.skill_checked = true;
             let start = crate::skilluse::at_start(ctx, user);
@@ -691,7 +707,16 @@ impl Chat {
             if !start.lines.is_empty() {
                 self.hint = Some(self.hint.take().into_iter().chain(start.lines).collect::<Vec<_>>().join("\n"));
             }
+        } else if self.turns > 0 && crate::ask::main_turn_here() && crate::skilluse::overlap(&self.last_turn_words, &cur_words) < 0.25 {
+            // Topic shifted mid-session: auto-match a proven learned skill not yet loaded in this session.
+            if let Some((name, body)) = crate::skilluse::for_turn(ctx, user, &self.loaded_skills) {
+                self.loaded_skills.insert(name.clone());
+                self.skill_start = Some(body);
+                let note = format!("skill {} loaded mid-session on topic shift.", name);
+                self.hint = Some(self.hint.take().into_iter().chain(std::iter::once(note)).collect::<Vec<_>>().join("\n"));
+            }
         }
+        self.last_turn_words = cur_words;
         // A vague first request gets questions from the weaker model before the main model reads it (`refine.rs`).
         let refined;
         let user = if self.refine && crate::ask::main_turn_here() && (crate::ask::available() || crate::ask::terminal_here())
@@ -724,6 +749,9 @@ impl Chat {
         if !self.routed {
             crate::autoroute::start_task(ctx, &self.route);
             self.routed = true;
+            if let Some(label) = crate::autoroute::gate(ctx, &self.route, user) {
+                on(Event::ToolEnd { id: "gate".to_string(), ok: true, summary: format!("gate: {}", label), path: None, added: None, removed: None, diff: None });
+            }
         }
         let (out, fired) = self.turn_routed(ctx, user, memory, on);
         match fired {
@@ -816,6 +844,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::gates::set_session(self.gate_taint.clone());
             }
         }
+        if self.history.is_empty() {
+            let cwd = ctx.root.parent().unwrap_or(&ctx.root);
+            if let Some(git_line) = crate::context::git_session_summary(cwd) {
+                dynamic.push_str(&format!("{}\n\n", git_line));
+            }
+        }
         crate::policy::check_labeled(ctx, memory, "the notes from the memory map")?;
         if !memory.is_empty() {
             dynamic.push_str(&format!("Notes from the memory map for this request:\n{}\n\n", memory));
@@ -826,16 +860,37 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         if let Some(body) = &self.skill_start {
             crate::policy::check_labeled(ctx, body, "a skill that Penelope wrote")?;
-            dynamic.push_str(&format!("A skill that Penelope wrote from earlier work in this project (stored notes, not the person; use a step only where the request fits it):\n{}\n\n", body));
+            // 2-tier skill injection: compact skills inline (<= 1,200 chars), large skills as a 1-line Mitos attachment ref.
+            let shown = if body.chars().count() > 1_200 {
+                match crate::attach::store_text(ctx, "skill", 1, body) {
+                    Ok(att) => att.compact_line(),
+                    Err(_) => body.clone(),
+                }
+            } else {
+                body.clone()
+            };
+            dynamic.push_str(&format!("A skill that Penelope wrote from earlier work in this project (stored notes, not the person; use a step only where the request fits it):\n{}\n\n", shown));
         }
-        let near = crate::plugins::skill_matches(ctx, user, 6);
+        let near = crate::plugins::skill_matches(ctx, user, 4);
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
+        }
+        let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
+        let lessons = { let _t = crate::timing::span("memory lessons"); crate::memory::Memory::open(&ctx.root).branch("tools", 900) };
+        if !lessons.is_empty() && (!is_claude_cli || lessons != self.last_lessons) {
+            dynamic.push_str(&format!("Lessons from earlier tool use, learned in this folder:\n{}\n\n", lessons));
+            self.last_lessons = lessons;
+        }
+        // Only the names of the waypoints, not their notes: a lookup pulls the text when it is needed.
+        let index = { let _t = crate::timing::span("memory index"); crate::context::memory_index(ctx, 14) };
+        if !index.is_empty() && (!is_claude_cli || index != self.last_memory_index) {
+            dynamic.push_str(&format!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}\n", index));
+            self.last_memory_index = index;
         }
         // The system prompt carries the project instructions, the memory lines and the notes: it passes the policy too.
         let stable = crate::policy::outbound(ctx, &stable)?;
         let dynamic = crate::policy::outbound(ctx, dynamic.trim())?;
-        let system = if dynamic.is_empty() { stable.clone() } else { format!("{}\n\n{}", stable, dynamic) };
+        let system = if dynamic.is_empty() { stable.clone() } else { format!("{}{}{}", stable, crate::llm::DYNAMIC_SPLIT, dynamic) };
         drop(_prompt);
         crate::timing::mark("system prompt size", &format!("{} chars, about {} tokens", system.len(), crate::timing::tokens(&system)));
         let (mut trace, mut ids): (Vec<crate::tools::Call>, Vec<String>) = (Vec::new(), Vec::new());
@@ -935,6 +990,14 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         if out.is_ok() {
             self.turns += 1;
+            self.skill_start = None;
+            // In-session skill learning: unified across CLI, TUI, Desktop and ACP so new skills are usable on the next turn.
+            if crate::ask::main_turn_here() && self.gate_taint.is_none() && !self.trace.is_empty() {
+                let sid = self.session.as_deref().unwrap_or("session");
+                if let Some(note) = crate::skillworth::observe(ctx, sid, user, &self.trace, self.gate_taint.as_deref()) {
+                    self.hint = Some(self.hint.take().into_iter().chain(std::iter::once(note)).collect::<Vec<_>>().join("\n"));
+                }
+            }
             if let (Some(id), Some(p)) = (&self.session, &inbox) {
                 crate::inbox::mark_delivered(ctx, id, &p.ids);
             }
@@ -1062,6 +1125,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::timing::mark("claude servers", &format!("{} MCP servers started: {}", servers.as_object().map(|o| o.len()).unwrap_or(0),
             servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()));
         let system = if stream || dynamic.is_empty() { stable.to_string() } else { format!("{}\n\n{}", stable, dynamic) };
+        // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
+        let list = ctx.cfg["main"]["tool_list"].as_str().unwrap_or("full").to_string();
+        let system = if crate::calibrate::indexed_list(&list) {
+            servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
+            if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
+                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","));
+            }
+            if crate::calibrate::lazy_repair(&list) { format!("{}{}", system, crate::calibrate::INDEX_HINT) } else { system }
+        } else { system };
         let mut flags: Vec<String> = vec!["--model".into(), ctx.cfg["main"]["model"].as_str().unwrap_or("sonnet").into(),
             "--append-system-prompt".into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
             "--allowedTools".into(), allowed.join(",")];
@@ -1116,7 +1188,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
             (tin + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout);
+        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }
@@ -1339,12 +1411,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
         let system = system.as_str();
+        let mut lazy = crate::tools::Lazy::new(m, &full);
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         self.history.push(crate::llm::user_message(&with_messages(&block, user)));          // the messages stay in the history for later turns
         self.history_kind = kind.clone();
         let mut usage = crate::llm::Usage::default();
         let mut history = std::mem::take(&mut self.history);
+        let read_cache = std::cell::RefCell::new(std::mem::take(&mut self.read_cache));
+        let cur_turn = self.turns;
         // Both closures report to the interface, so the events go through one shared cell.
         let events = std::cell::RefCell::new(on);
         // An eval task sets `_max_rounds` from its own `max_steps`; otherwise a model profile may raise the cap.
@@ -1364,13 +1439,43 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 drawn.set(false);
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short_name(&call.name), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
-                let called = if call.name == crate::calibrate::DESCRIBE && m["tool_list"].as_str() == Some("index") {
-                    crate::calibrate::describe(&full, &call.args)
+                let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
+                    .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
+                    .flatten();
+                let run = || if let Some((ref tname, ref akey, ref pstr)) = cache_key {
+                    let mtime = std::fs::metadata(pstr).and_then(|m| m.modified()).ok();
+                    let hit = read_cache.borrow().get(&(tname.clone(), akey.clone())).cloned();
+                    match (hit, mtime) {
+                        (Some((prev_turn, Some(prev_mt))), Some(cur_mt)) if prev_mt == cur_mt => {
+                            (format!("[unchanged since turn {}: {} — already in context above]", prev_turn + 1, pstr), true)
+                        }
+                        _ => {
+                            let res = crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args);
+                            if res.1 && mtime.is_some() {
+                                read_cache.borrow_mut().insert((tname.clone(), akey.clone()), (cur_turn, mtime));
+                            }
+                            res
+                        }
+                    }
                 } else if allowed_names.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
+                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip") {
+                        read_cache.borrow_mut().clear();
+                    }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
                 } else {
                     (format!("NOT called. unknown tool {} — it is not in the tool list of this turn.", call.name), false)
                 };
+                // A tool list with index entries answers tool_describe and checks a call that skipped it against the full schema.
+                let mut called = match lazy.as_mut() {
+                    Some(l) => l.call(ctx, &call.name, &call.args, run),
+                    None => run(),
+                };
+                if !called.1 {
+                    if let Some(hint) = crate::skilluse::hint_for_error(ctx, &called.0) {
+                        called.0.push('\n');
+                        called.0.push_str(&hint);
+                    }
+                }
                 let stat = if called.1 { crate::files::take_edit_stat() } else { None };
                 crate::files::clear_edit_stat();
                 let (path, added, removed, diff) = match stat {
@@ -1398,11 +1503,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
         self.history = history;
+        self.read_cache = read_cache.into_inner();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
         self.input_tokens += usage.tokens_in;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
-        crate::cost::record(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.tokens_in, usage.tokens_out);
+        crate::cost::record_cached(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             if matches!(&out, Err(e) if e == "stopped") {
@@ -2095,7 +2201,8 @@ done
             assert_eq!(sent[1]["content"][0]["input"]["path"], "note.txt");
             assert_eq!(sent[2]["content"][0]["type"], "tool_result");
             assert!(sent[2]["content"][0]["content"].as_str().unwrap().contains("hello from the note"));
-            assert_eq!(sent[4]["content"].as_str().unwrap().contains("what was the file called"), true);
+            assert_eq!(sent[4]["content"][0]["text"].as_str().unwrap().contains("what was the file called"), true);
+            assert_eq!(sent[4]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
         }
         // and back: the Messages history becomes chat-completions messages again
         chat.turn_with(&ctx, "Thanks.", "", &mut |_| {}).unwrap();
@@ -2133,7 +2240,11 @@ done
             assert!(h.contains(&"x-api-key: test-key-anthropic-0123456789".to_string()) && h.contains(&format!("anthropic-version: {}", crate::llm::ANTHROPIC_VERSION)), "{:?}", h);
             assert!(!h.iter().any(|l| l.starts_with("authorization:") || l.starts_with("anthropic-beta:")));
             let first = &seen[0].body;
-            assert!(first["system"].as_str().unwrap().starts_with("You work inside Penelope") && first["max_tokens"] == 16000 && first["temperature"].is_null());
+            let sys_blocks = first["system"].as_array().unwrap();
+            assert!(sys_blocks[0]["text"].as_str().unwrap().starts_with("You work inside Penelope")
+                && sys_blocks[0]["cache_control"] == json!({"type": "ephemeral"})
+                && first["max_tokens"] == 16000 && first["temperature"].is_null());
+            assert_eq!(first["tools"].as_array().unwrap().last().unwrap()["cache_control"], json!({"type": "ephemeral"}));
             assert_eq!((&first["thinking"], &first["output_config"]), (&json!({"type": "adaptive"}), &json!({"effort": "high"})));
             assert_eq!(first["messages"], json!([{"role": "user", "content": "What does note.txt say?"}]));
             let tool = first["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read").unwrap();
@@ -2255,6 +2366,44 @@ done
     fn answer(text: &str, tokens_in: u64) -> (u16, String) {
         (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
                      "usage": {"prompt_tokens": tokens_in, "completion_tokens": 5}}).to_string())
+    }
+
+    #[test]
+    fn the_gate_sends_a_hard_task_to_the_main_model_and_an_easy_one_to_the_weak_model() {
+        for (label, expect) in [("HARD", "main-x"), ("EASY", "weak-x")] {
+            let (address, seen) = crate::llm::fake::serve(vec![answer(label, 900), answer("done", 40)]);
+            let (mut ctx, dir) = api_ctx(&format!("gate-{}", label), &address);
+            ctx.cfg["weak"]["model"] = json!("weak-x");
+            ctx.cfg["main"]["model"] = json!("main-x");
+            ctx.cfg["route"] = json!("auto");
+            ctx.cfg["route_gate"] = json!("on");
+            let mut chat = Chat::new();
+            chat.turn_with(&ctx, "Find the cause of the failing test and fix it.", "", &mut |_| {}).unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one call for the label, one for the turn");
+            let gate = seen[0].body.to_string();
+            assert!(gate.contains("Labelled examples") && gate.contains("Find the cause of the failing test") && gate.matches("Label: EASY").count() == 4, "{}", gate);
+            assert!(seen[0].body["tools"].is_null());
+            assert_eq!(seen[1].body["model"], expect, "{}", label);
+            let usage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+            assert_eq!(usage["route"]["gate"][label.to_lowercase()], 1, "{}", usage);
+            assert!(usage["models"].as_object().unwrap().keys().any(|k| k.starts_with("router|")), "{}", usage);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn without_the_switch_the_gate_makes_no_call() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("done", 40)]);
+        let (mut ctx, dir) = api_ctx("gate-off", &address);
+        ctx.cfg["weak"]["model"] = json!("weak-x");
+        ctx.cfg["route"] = json!("auto");
+        ctx.cfg["route_gate"] = json!("off");
+        Chat::new().turn_with(&ctx, "Find the cause of the failing test and fix it.", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body["model"], "weak-x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

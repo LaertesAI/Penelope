@@ -1088,6 +1088,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         "clipboard" => if args["action"].as_str() == Some("read") { 0 } else { 1 },
         // Entries of the whiteboard that came from outside text keep level 0 for whoever opens them.
         "board_read" => crate::board::read_level(ctx, args),
+        "attachment_read" => crate::attach::result_level(ctx, name, args),
         _ if is_forge(ctx, name) => 0,
         _ => crate::mitos::origin_level(name),
     }

@@ -16,6 +16,7 @@
 use crate::config::Ctx;
 use crate::mitos::{self, EXTENSION_ID};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -200,10 +201,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
-/// A variable that probably holds a secret: `*_API_KEY` and `PENELOPE_*_TOKEN`.
+/// A variable that probably holds a secret (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `DATABASE_URL`, etc.).
 fn is_secret_env(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
-    up.ends_with("_API_KEY") || up == "API_KEY" || (up.starts_with("PENELOPE_") && up.ends_with("_TOKEN"))
+    up == "API_KEY"
+        || up == "DATABASE_URL"
+        || up == "REDIS_URL"
+        || up == "PRIVATE_KEY"
+        || up.ends_with("_API_KEY")
+        || up.ends_with("_ACCESS_KEY")
+        || up.ends_with("_TOKEN")
+        || up.ends_with("_SECRET")
+        || up.ends_with("_PASSWORD")
+        || up.ends_with("_PASSWD")
+        || up.ends_with("_PRIVATE_KEY")
 }
 
 /// The child's stderr file: appended to, owner only, cut when it grows past 10 MB.
@@ -516,6 +527,10 @@ pub struct Bridge {
     writing: AtomicUsize,
     reading: AtomicUsize,
     revision: AtomicU64,
+    /// Ariadne-MVCC (Paper 103): per-resource revision table so disjoint parallel writes never false-conflict.
+    key_revisions: RwLock<HashMap<String, u64>>,
+    /// Highest revision of any unscoped write (where no resource key could be extracted).
+    global_write_rev: AtomicU64,
     clients: AtomicUsize,
     stop: AtomicBool,
     /// Who owns the job documents of this bridge: the shared name, or a hash of the command line.
@@ -558,6 +573,34 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// Ariadne-MVCC (Paper 103): extracts a normalized resource key from a tool call's arguments.
+/// Returns `None` for unscoped calls (which fall back to the global revision barrier).
+pub fn resource_key(_tool: &str, args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    const PATH_KEYS: &[&str] = &["path", "file", "file_path", "filePath", "filepath"];
+    for k in PATH_KEYS {
+        if let Some(raw) = obj.get(*k).and_then(|v| v.as_str()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let norm = trimmed.replace('\\', "/");
+                let norm = norm.trim_end_matches('/');
+                let norm = if norm.is_empty() { "/" } else { norm };
+                return Some(format!("path:{}", norm));
+            }
+        }
+    }
+    const RES_KEYS: &[&str] = &["uri", "url", "key", "id", "cluster", "target"];
+    for k in RES_KEYS {
+        if let Some(raw) = obj.get(*k).and_then(|v| v.as_str()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("{}:{}", k, trimmed));
+            }
+        }
+    }
+    None
+}
+
 fn stopping() -> Raw {
     Raw::Refused("NOT run. The bridge is stopping.".to_string(), 1)
 }
@@ -598,14 +641,26 @@ impl Bridge {
             slots.push(Mutex::new(Some(Child::spawn(&opts, &changed)?)));
         }
         let jobs_dir = opts.jobs.clone().unwrap_or_else(|| ctx.root.join("mitos").join("jobs"));
-        // The revision survives a restart, so a client that holds an old one is still refused.
-        let revision = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("state.json")).ok())
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["revision"].as_u64()).unwrap_or(0);
+        // The revision (and Ariadne-MVCC key table) survives a restart, so a client that holds an old one is still refused.
+        let saved_state = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("state.json")).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let revision = saved_state.as_ref().and_then(|v| v["revision"].as_u64()).unwrap_or(0);
+        let global_write_rev = saved_state.as_ref().and_then(|v| v["globalWriteRev"].as_u64()).unwrap_or(revision);
+        let mut key_revisions = HashMap::new();
+        if let Some(map) = saved_state.as_ref().and_then(|v| v["keyRevisions"].as_object()) {
+            for (k, v) in map {
+                if let Some(r) = v.as_u64() {
+                    key_revisions.insert(k.clone(), r);
+                }
+            }
+        }
         let shared = opts.shared.is_some();
         let bridge = Arc::new(Bridge {
             ctx: ctx.clone(), opts, specs: RwLock::new(specs), instructions, slots, busy: Mutex::new(vec![false; pool]), freed: Condvar::new(),
             changed, writes: Mutex::new(None), reads: Mutex::new(None), waiting: AtomicUsize::new(0), writing: AtomicUsize::new(0),
-            reading: AtomicUsize::new(0), revision: AtomicU64::new(revision), clients: AtomicUsize::new(0), stop: AtomicBool::new(false),
+            reading: AtomicUsize::new(0), revision: AtomicU64::new(revision),
+            key_revisions: RwLock::new(key_revisions), global_write_rev: AtomicU64::new(global_write_rev),
+            clients: AtomicUsize::new(0), stop: AtomicBool::new(false),
             identity, jobs_dir, job_seq: AtomicU64::new(0), active_jobs: AtomicUsize::new(0), dir,
         });
         let (tx, rx) = channel();
@@ -639,6 +694,19 @@ impl Bridge {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Ariadne-MVCC: returns the effective revision for a single resource key (or global revision if unscoped).
+    pub fn key_revision(&self, key: &str) -> u64 {
+        let krev = self.key_revisions.read().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0);
+        krev.max(self.global_write_rev.load(Ordering::SeqCst))
+    }
+
+    fn effective_revision(&self, key: Option<&str>) -> u64 {
+        match key {
+            Some(k) => self.key_revision(k),
+            None => self.revision(),
+        }
     }
 
     fn specs(&self) -> Vec<Value> {
@@ -743,9 +811,14 @@ impl Bridge {
                 continue;
             }
             self.writing.store(1, Ordering::SeqCst);
+            let res_key = resource_key(&job.name, &job.args);
+            let eff_rev = self.effective_revision(res_key.as_deref());
             let executed = match job.if_revision {
-                Some(r) if r < current => Executed {
-                    raw: Raw::Refused(format!("NOT run. ifRevision {} is older than the current revision {}. Read the new state, then send the write again with ifRevision {}.", r, current, current), 1),
+                Some(r) if r < eff_rev => Executed {
+                    raw: Raw::Refused(match &res_key {
+                        Some(k) => format!("NOT run. ifRevision {} is older than the current revision {} for resource {}. Read the new state, then send the write again with ifRevision {}.", r, eff_rev, k, current),
+                        None => format!("NOT run. ifRevision {} is older than the current revision {}. Read the new state, then send the write again with ifRevision {}.", r, current, current),
+                    }, 1),
                     revision: current,
                 },
                 _ => {
@@ -758,7 +831,7 @@ impl Bridge {
                         Raw::Rpc(..) => false,
                         Raw::Refused(..) => true,
                     };
-                    let revision = if changed { self.bump() } else { self.revision() };
+                    let revision = if changed { self.bump_for(res_key.as_deref()) } else { self.revision() };
                     Executed { raw, revision }
                 }
             };
@@ -767,21 +840,36 @@ impl Bridge {
         }
     }
 
-    /// One finished write raises the revision.
-    fn bump(&self) -> u64 {
+    /// One finished write raises the global revision and records the Ariadne-MVCC key revision.
+    fn bump_for(&self, key: Option<&str>) -> u64 {
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        match key {
+            Some(k) => {
+                self.key_revisions.write().unwrap_or_else(|e| e.into_inner()).insert(k.to_string(), revision);
+            }
+            None => {
+                self.global_write_rev.store(revision, Ordering::SeqCst);
+            }
+        }
         if let Some(dir) = &self.dir {
-            let _ = write_private(&dir.join("state.json"), json!({"revision": revision}).to_string().as_bytes());
+            let keys_snapshot = self.key_revisions.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let state = json!({
+                "revision": revision,
+                "globalWriteRev": self.global_write_rev.load(Ordering::SeqCst),
+                "keyRevisions": keys_snapshot,
+            });
+            let _ = write_private(&dir.join("state.json"), state.to_string().as_bytes());
         }
         revision
     }
 
     /// The answer to `mitos/status`: what `penelope mitos status NAME` prints.
     fn status_json(&self) -> Value {
+        let key_revs = self.key_revisions.read().unwrap_or_else(|e| e.into_inner()).len();
         json!({"name": self.opts.shared, "pid": std::process::id(), "queue": self.waiting.load(Ordering::SeqCst),
                "writing": self.writing.load(Ordering::SeqCst), "reading": self.reading.load(Ordering::SeqCst),
-               "revision": self.revision(), "clients": self.clients.load(Ordering::SeqCst), "pool": self.slots.len(),
-               "jobs": self.active_jobs.load(Ordering::SeqCst)})
+               "revision": self.revision(), "keyRevisions": key_revs, "clients": self.clients.load(Ordering::SeqCst),
+               "pool": self.slots.len(), "jobs": self.active_jobs.load(Ordering::SeqCst)})
     }
 
     /// Queues one call. `done` runs once with the result, on the thread that ran the call. A read-only call goes to
@@ -3522,6 +3610,57 @@ if mode.endswith("stubborn"):
             std::thread::sleep(Duration::from_millis(20));
         }
         c.close();
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn ariadne_mvcc_resource_key_normalizes_paths_and_ids() {
+        assert_eq!(resource_key("edit", &json!({"path": "src\\lib.rs/"})), Some("path:src/lib.rs".to_string()));
+        assert_eq!(resource_key("write", &json!({"file_path": "/a/b/c.txt"})), Some("path:/a/b/c.txt".to_string()));
+        assert_eq!(resource_key("put", &json!({"uri": "mem://notes/1"})), Some("uri:mem://notes/1".to_string()));
+        assert_eq!(resource_key("bump", &json!({"text": "no-resource-key"})), None);
+    }
+
+    #[test]
+    fn ariadne_mvcc_allows_disjoint_parallel_writes_and_blocks_overlapping_stale_writes() {
+        let dir = temp("ariadne_mvcc");
+        let ctx = ctx_in(&dir);
+        let bridge = start(&ctx, job_options(&dir));
+        // Both workers read at revision 0.
+        assert_eq!(bridge.revision(), 0);
+
+        // Worker A writes to path:alpha.rs with ifRevision=0 -> succeeds, global revision becomes 1.
+        let r1 = bridge.execute("append", json!({"path": "src/alpha.rs", "line": "a"}), Some(0));
+        assert!(matches!(r1.raw, Raw::Child(_)));
+        assert_eq!(r1.revision, 1);
+        assert_eq!(bridge.key_revision("path:src/alpha.rs"), 1);
+        assert_eq!(bridge.key_revision("path:src/beta.rs"), 0);
+
+        // Worker B writes to DISJOINT path:beta.rs with stale global ifRevision=0 -> SUCCEEDS (no false conflict!).
+        let r2 = bridge.execute("append", json!({"path": "src/beta.rs", "line": "b"}), Some(0));
+        assert!(matches!(r2.raw, Raw::Child(_)));
+        assert_eq!(r2.revision, 2);
+        assert_eq!(bridge.key_revision("path:src/beta.rs"), 2);
+
+        // Worker C writes to OVERLAPPING path:alpha.rs with stale ifRevision=0 -> REFUSED!
+        let r3 = bridge.execute("append", json!({"path": "src/alpha.rs", "line": "c"}), Some(0));
+        match r3.raw {
+            Raw::Refused(msg, _) => {
+                assert!(msg.contains("path:src/alpha.rs"), "expected resource key in refusal: {}", msg);
+            }
+            _ => panic!("expected refusal for stale overlapping write on alpha.rs"),
+        }
+
+        // Unscoped write (no resource key) advances global_write_rev barrier to 3.
+        let r4 = bridge.execute("append", json!({"line": "global"}), Some(2));
+        assert!(matches!(r4.raw, Raw::Child(_)));
+        assert_eq!(r4.revision, 3);
+        assert_eq!(bridge.key_revision("path:src/gamma.rs"), 3);
+
+        // Subsequent scoped write on gamma.rs with ifRevision=2 is refused because of global barrier at 3.
+        let r5 = bridge.execute("append", json!({"path": "src/gamma.rs", "line": "g"}), Some(2));
+        assert!(matches!(r5.raw, Raw::Refused(_, _)));
+
         bridge.shutdown();
     }
 }

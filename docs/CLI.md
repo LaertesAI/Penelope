@@ -61,7 +61,7 @@ penelope diff                 what changed since the last commit
 penelope tools                every tool with its arguments and the roles that may call it
 penelope tool list            the tools Penelope wrote for this project
 penelope tool call NAME JSON  call one tool through the same gate a model uses
-penelope route                the roles, their tools and their models
+penelope route                the roles, their tools and their models (config `route_gate`: `on` labels each task EASY or HARD with 8 examples before the first turn in `route: auto`; default `off`, see Paper 110)
 penelope mode [NAME]          auto, manual, safe, review, privacy or power
 ```
 
@@ -100,7 +100,7 @@ penelope research --deep [--max-rounds N] [--budget EUR] QUESTION
                               deep research: plan, parallel researchers, gap loop, cited report, re-check, assumptions
 penelope scout TASK           let the weaker model look something up with its own tool calls
 penelope run [--ask QUESTION] COMMAND
-                              run a command, long output condensed by the weaker model
+                              run a command; long cargo, pytest, jest/npm, tsc and go output is shortened by rules (config `condense`: `rules` default or `model`), other formats by the weaker model; with --ask the weaker model answers the question from the rules text, and falls back to the rules text if it is not reachable; the full output is saved in a file whose project-relative path is returned
 penelope screen tools         the tools ScreenCodec really offers
 penelope screen demo URL      open a page and read it as text in one process
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
@@ -242,7 +242,7 @@ penelope message TO TEXT      leave a message for another session; TO is a sessi
 ```text
 penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
-penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox]
+penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox] [--no-save]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store
                               the best as .penelope/models/PROVIDER__MODEL.json; --validate compares it with the default, paired
 penelope replay ID --model MODEL

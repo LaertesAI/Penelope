@@ -11,19 +11,103 @@
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Failed calls of one tool after which the watcher closes it for the turn.
 pub const MAX_STRIKES: usize = 3;
 
+/// Typestate-Eurykleia (Paper 106): linear per-turn protocol state tracking read/observe preconditions.
+#[derive(Debug, Default, Clone)]
+pub struct ProtocolState {
+    read_files: HashSet<String>,
+    screen_frames: u64,
+    tree_listed: bool,
+}
+
+impl ProtocolState {
+    fn norm_path(p: &str) -> String {
+        let s = p.trim().replace('\\', "/");
+        let s = s.trim_start_matches("./").trim_end_matches('/');
+        s.to_string()
+    }
+
+    pub fn record_success(&mut self, tool: &str, args: &Value) {
+        match tool {
+            "read" | "outline" => {
+                if let Some(p) = args["path"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.read_files.insert(Self::norm_path(p));
+                }
+            }
+            "tree" => {
+                self.tree_listed = true;
+            }
+            "screen" => {
+                let act = args["action"].as_str().unwrap_or("view");
+                if matches!(act, "view" | "capture" | "snap" | "state" | "inspect" | "observe") {
+                    self.screen_frames += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn has_read(&self, path: &str) -> bool {
+        self.read_files.contains(&Self::norm_path(path))
+    }
+
+    pub fn screen_frames(&self) -> u64 {
+        self.screen_frames
+    }
+
+    pub fn tree_listed(&self) -> bool {
+        self.tree_listed
+    }
+
+    pub fn check_precondition(&self, tool: &str, args: &Value) -> Result<(), Fail> {
+        match tool {
+            "edit" => {
+                if let Some(p) = args["path"].as_str().filter(|s| !s.trim().is_empty()) {
+                    if !self.has_read(p) {
+                        return Err(fail("E_STATE", "path", format!("read {} before editing it.", p)));
+                    }
+                }
+            }
+            "screen" => {
+                let act = args["action"].as_str().unwrap_or("");
+                if matches!(act, "click" | "double_click" | "right_click" | "type" | "drag") && self.screen_frames == 0 {
+                    return Err(fail("E_STATE", "action", format!("observe the screen before running {}.", act)));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 thread_local! {
     /// Failed calls per tool name in the current user turn on this thread.
     static STRIKES: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+    /// Linear protocol state for Typestate-Eurykleia in the current user turn.
+    static PROTOCOL: RefCell<ProtocolState> = RefCell::new(ProtocolState::default());
 }
 
-/// Starts a new user turn: every tool is open again.
+/// Starts a new user turn: every tool is open again and protocol state resets.
 pub fn begin_turn() {
     STRIKES.with(|s| s.borrow_mut().clear());
+    PROTOCOL.with(|p| *p.borrow_mut() = ProtocolState::default());
+}
+
+/// Records a successful tool call in the current turn's Typestate-Eurykleia protocol state.
+pub fn note_success(name: &str, args: &Value) {
+    PROTOCOL.with(|p| p.borrow_mut().record_success(name, args));
+}
+
+pub fn typestate_enabled(ctx: &Ctx) -> bool {
+    match &ctx.cfg["eurykleia_typestate"] {
+        Value::Bool(b) => *b,
+        Value::String(s) => matches!(s.as_str(), "on" | "true" | "yes" | "1"),
+        _ => false,
+    }
 }
 
 /// One failed check: the code, the argument it names and the line the model reads.
@@ -329,6 +413,215 @@ fn check_mcp(ctx: &Ctx, args: &Value) -> Result<(), Fail> {
     })
 }
 
+/// Deterministic Levenshtein edit distance for short ASCII/UTF-8 argument keys.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn known_alias(key: &str) -> Option<&'static str> {
+    match key {
+        "file_path" | "filepath" | "filePath" | "file" => Some("path"),
+        "command" => Some("cmd"),
+        "query" => Some("pattern"),
+        "max_lines" => Some("limit"),
+        _ => None,
+    }
+}
+
+/// Typestate-Eurykleia (Paper 106): deterministic, lossless, zero-roundtrip argument repair.
+/// Repairs only 100% unambiguous cases:
+/// - Exact scalar coercion (`"42"` -> `42`, `42.0` -> `42`, `"3.14"` -> `3.14`, `"true"` -> `true`)
+/// - Unique case-insensitive enum match (`"HIGH"` -> `"high"`)
+/// - Unique known alias or Levenshtein-1 key rename when target key is missing
+/// Returns `Some((repaired, log))` iff at least one repair was applied.
+pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)> {
+    let mut out = args.clone();
+    let mut log = Vec::new();
+    repair_walk(schema, &mut out, "", &mut log);
+    if log.is_empty() { None } else { Some((out, log)) }
+}
+
+fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<String>) {
+    let kind = schema["type"].as_str().unwrap_or("");
+    match kind {
+        "integer" => {
+            if let Some(s) = value.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    *value = json!(n);
+                    log.push(format!("{}: string->integer ({})", path, n));
+                }
+            } else if let Some(f) = value.as_f64().filter(|_| value.as_i64().is_none() && value.as_u64().is_none()) {
+                if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+                    let n = f as i64;
+                    *value = json!(n);
+                    log.push(format!("{}: float->integer ({})", path, n));
+                }
+            }
+        }
+        "number" => {
+            if let Some(s) = value.as_str() {
+                if let Some(f) = s.trim().parse::<f64>().ok().filter(|f| f.is_finite()) {
+                    *value = json!(f);
+                    log.push(format!("{}: string->number ({})", path, f));
+                }
+            }
+        }
+        "boolean" => {
+            if let Some(s) = value.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => {
+                        *value = json!(true);
+                        log.push(format!("{}: string->boolean (true)", path));
+                    }
+                    "false" => {
+                        *value = json!(false);
+                        log.push(format!("{}: string->boolean (false)", path));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let (Some(list), Some(s)) = (schema["enum"].as_array(), value.as_str()) {
+        if !list.iter().any(|v| v.as_str() == Some(s)) {
+            let matches: Vec<&str> = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|cand| cand.eq_ignore_ascii_case(s))
+                .collect();
+            if matches.len() == 1 {
+                let fixed = matches[0].to_string();
+                log.push(format!("{}: enum '{}'->'{}'", path, s, fixed));
+                *value = json!(fixed);
+            }
+        }
+    }
+
+    match value {
+        Value::Object(obj) => {
+            if let Some(props) = schema["properties"].as_object() {
+                let open = matches!(schema["additionalProperties"], Value::Bool(true) | Value::Object(_));
+                if !open {
+                    let unknown: Vec<String> = obj.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
+                    for bad in unknown {
+                        let candidate = known_alias(&bad)
+                            .filter(|t| props.contains_key(*t) && !obj.contains_key(*t))
+                            .map(str::to_string)
+                            .or_else(|| {
+                                if bad.len() < 3 {
+                                    return None;
+                                }
+                                let close: Vec<&String> = props
+                                    .keys()
+                                    .filter(|k| k.len() >= 3 && !obj.contains_key(*k) && levenshtein(&bad, k) == 1)
+                                    .collect();
+                                if close.len() == 1 { Some(close[0].clone()) } else { None }
+                            });
+                        if let Some(target) = candidate {
+                            if let Some(v) = obj.remove(&bad) {
+                                obj.insert(target.clone(), v);
+                                log.push(format!("{}: key '{}'->'{}'", join(path, &target), bad, target));
+                            }
+                        }
+                    }
+                }
+                for (key, sub) in props {
+                    if let Some(v) = obj.get_mut(key) {
+                        if !v.is_null() {
+                            repair_walk(sub, v, &join(path, key), log);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(sub) = schema.get("items").filter(|s| s.is_object()) {
+                for (i, item) in items.iter_mut().enumerate() {
+                    repair_walk(sub, item, &format!("{}[{}]", path, i), log);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gate + deterministic zero-roundtrip repair + optional linear typestate check.
+/// Returns `Ok((Some(repaired), log))` when arguments were losslessly repaired, `Ok((None, vec![]))`
+/// when arguments passed as-is, or `Err(refusal)` when the call must not run.
+pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<Value>, Vec<String>), String> {
+    if !enabled(ctx) {
+        return Ok((None, Vec::new()));
+    }
+    let before = STRIKES.with(|s| s.borrow().get(name).copied().unwrap_or(0));
+    if before >= MAX_STRIKES {
+        record(ctx, Some("E_STRIKES"));
+        return Err(strikes_text(name, None));
+    }
+    let check_state = |a: &Value| -> Result<(), Fail> {
+        if typestate_enabled(ctx) {
+            PROTOCOL.with(|p| p.borrow().check_precondition(name, a))
+        } else {
+            Ok(())
+        }
+    };
+    match check(ctx, name, args).and_then(|_| check_state(args)) {
+        Ok(()) => {
+            record(ctx, None);
+            Ok((None, Vec::new()))
+        }
+        Err(f) => {
+            if f.code != "E_STATE" {
+                if let Some(schema) = schema_of(ctx, name) {
+                    if let Some((repaired, log)) = repair_args(&schema, args) {
+                        if check(ctx, name, &repaired).and_then(|_| check_state(&repaired)).is_ok() {
+                            record_repaired(ctx);
+                            return Ok((Some(repaired), log));
+                        }
+                    }
+                }
+            }
+            record(ctx, Some(f.code));
+            let now = before + 1;
+            STRIKES.with(|s| s.borrow_mut().insert(name.to_string(), now));
+            if now >= MAX_STRIKES {
+                crate::autoroute::note_strikes(ctx);
+                return Err(strikes_text(name, Some(&f)));
+            }
+            Err(f.text)
+        }
+    }
+}
+
+fn record_repaired(ctx: &Ctx) {
+    if !ctx.root.is_dir() {
+        return;
+    }
+    let path = ctx.root.join("stats.json");
+    let mut v: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+    let e = &mut v["eurykleia"];
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    e["checks"] = json!(n(&e["checks"]) + 1);
+    e["passes"] = json!(n(&e["passes"]) + 1);
+    e["repaired"] = json!(n(&e["repaired"]) + 1);
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
 /// The gate in front of a tool call. `None` lets the call run. `Some(text)` is the refusal the model reads; the call
 /// does not run. Counts the check in `stats.json`.
 pub fn guard(ctx: &Ctx, name: &str, args: &Value) -> Option<String> {
@@ -569,5 +862,57 @@ mod tests {
                 assert!(f.arg.contains('[') || f.arg.contains('.'), "{}: {}", t.name, f.text);
             }
         }
+    }
+
+    #[test]
+    fn typestate_eurykleia_repairs_scalars_enums_and_unique_aliases() {
+        let schema = json!({
+            "type": "object",
+            "required": ["path", "limit"],
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "integer"},
+                "dry_run": {"type": "boolean"},
+                "mode": {"type": "string", "enum": ["fast", "deep"]}
+            }
+        });
+        let raw = json!({"file_path": "src/main.rs", "limit": "42", "dry_run": "true", "mode": "FAST"});
+        let (repaired, log) = repair_args(&schema, &raw).expect("should repair");
+        assert_eq!(repaired, json!({"path": "src/main.rs", "limit": 42, "dry_run": true, "mode": "fast"}));
+        assert_eq!(log.len(), 4);
+        assert!(check_schema("demo", &schema, &repaired).is_ok());
+
+        // Ambiguous Levenshtein-1 key must NOT be guessed.
+        let ambig_schema = json!({
+            "type": "object",
+            "properties": {
+                "cat": {"type": "string"},
+                "cut": {"type": "string"}
+            }
+        });
+        assert!(repair_args(&ambig_schema, &json!({"cot": "x"})).is_none());
+    }
+
+    #[test]
+    fn typestate_eurykleia_guard_and_repair_saves_roundtrip_and_enforces_protocol() {
+        let mut c = ctx("typestate");
+        c.cfg["eurykleia_typestate"] = json!(true);
+        begin_turn();
+
+        // Zero-roundtrip repair: `file_path` -> `path` and `"25"` -> `25` on `read` succeeds without strike!
+        let (repaired, log) = guard_and_repair(&c, "read", &json!({"file_path": "src/lib.rs", "limit": "25"})).unwrap();
+        let fixed = repaired.expect("expected repaired args");
+        assert_eq!(fixed["path"], json!("src/lib.rs"));
+        assert_eq!(fixed["limit"], json!(25));
+        assert!(!log.is_empty());
+
+        // Typestate: editing before `note_success("read", ...)` is refused with E_STATE.
+        let edit_args = json!({"path": "src/lib.rs", "edits": [{"old": "a", "new": "b"}]});
+        let err = guard_and_repair(&c, "edit", &edit_args).unwrap_err();
+        assert!(err.starts_with("NOT run. E_STATE path:"), "{}", err);
+
+        // After recording the read, the edit passes!
+        note_success("read", &json!({"path": "./src/lib.rs"}));
+        assert!(guard_and_repair(&c, "edit", &edit_args).is_ok());
     }
 }
