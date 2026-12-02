@@ -350,6 +350,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     c.cfg["_session"] = json!(session.clone());
     c.cfg["_agent"] = json!(name);
     crate::gates::begin_turn();
+    crate::recorder::begin_turn(&c, text);
     crate::gates::set_session(crate::gates::load_session(ctx, &session));
     // Text that models wrote (team lines, a message from a tainted session) is outside text for this turn.
     if let (Some(source), None) = (outside, crate::gates::snapshot()) {

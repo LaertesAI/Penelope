@@ -29,7 +29,7 @@ Der Kernel liegt in `penelope-core`. Die CLI und ein Desktop sprechen mit dersel
 |---|---|
 | Zustand und Config | `config`, `sessions`, `cost`, `route`, `autoroute`, `mode`, `weak`, `startup`, `setup`, `doctor`, `theme` |
 | Modelle | `providers`, `llm`, `backend`, `auth`, `crew`, `spec`, `pii`, `privacy_bench` |
-| Werkzeuge | `tools`, `mcp`, `mcpclient`, `mcpmem`, `mcpserv`, `mcpvet`, `toolscan`, `mitos`, `attach`, `eurykleia`, `proof`, `files`, `work`, `search`, `scrape`, `net`, `lsp`, `skills`, `toolsearch`, `deepresearch` |
+| Werkzeuge | `tools`, `mcp`, `mcpclient`, `mcpmem`, `mcpserv`, `mcpvet`, `toolscan`, `mitos`, `attach`, `eurykleia`, `recorder`, `proof`, `files`, `work`, `search`, `scrape`, `net`, `lsp`, `skills`, `toolsearch`, `deepresearch` |
 | Agenten | `clusters`, `agents`, `advise`, `clarify`, `notes`, `memory`, `graph`, `context`, `brain`, `scout`, `research`, `loom`, `forge`, `audit` |
 | Aufgaben | `eval`, `brief`, `jobs`, `factories`, `apps`, `mods`, `plugins`, `vet`, `checker`, `gates` |
 | Gerät | `screen`, `cursor`, `privacy`, `platform` |

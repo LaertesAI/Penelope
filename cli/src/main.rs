@@ -43,6 +43,15 @@ penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--o
                               the best as .penelope/models/PROVIDER__MODEL.json; --validate compares it with the default, paired
 penelope replay ID --model MODEL
                               re-run the stored prompts of an eval run read-only; no file changed, no command or check run
+penelope replay sessions      list the recordings of the flight recorder (config `recorder`: \"on\"): session, steps, failures
+penelope replay show SESSION [--until STEP]
+                              print the recorded steps up to STEP with their stored results; no network, no tool runs
+penelope replay checkpoints [--session S] [--out FILE] [--owner]
+                              write one checkpoint per failed step as JSONL for offline analysis; source is \"local\",
+                              or \"owner\" with --owner
+penelope replay verify --checkpoint FILE --call JSON [--index N]
+                              check an alternative call offline: exit 0 known tool, schema met, not the failed call;
+                              exit 1 refused; exit 3 the failure was a test, only a test run can settle it
 penelope input [install|enable|status]
                               a native Wayland pointer for ScreenCodec, without ydotool
 
@@ -1031,6 +1040,42 @@ fn main() {
         },
         "calibrate-one" => {
             if let Err(e) = calibrate::one(&ctx) { loom::warn(&e); std::process::exit(2); }
+        }
+        "replay" if matches!(args.get(1).map(String::as_str), Some("sessions" | "show" | "checkpoints" | "verify")) => {
+            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+            let usage = |text: &str| -> ! { loom::warn(&format!("usage: {}", text)); std::process::exit(2) };
+            match args[1].as_str() {
+                "sessions" => print!("{}", recorder::sessions(&ctx)),
+                "show" => {
+                    let Some(session) = args.get(2).filter(|a| !a.starts_with('-')) else { usage("penelope replay show SESSION [--until STEP]") };
+                    let until = flag("--until").map(|n| n.parse::<u64>().unwrap_or_else(|_| usage("penelope replay show SESSION [--until STEP]")));
+                    match recorder::show(&ctx, session, until) {
+                        Ok(text) => print!("{}", text),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "checkpoints" => {
+                    let text = match recorder::checkpoints(&ctx, flag("--session").as_deref(), args.iter().any(|a| a == "--owner")) {
+                        Ok(t) => t,
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    };
+                    match flag("--out") {
+                        Some(file) => {
+                            if let Err(e) = recorder::write_private(std::path::Path::new(&file), &text) { loom::warn(&e); std::process::exit(2); }
+                            println!("{} checkpoint{} written to {}", text.lines().count(), if text.lines().count() == 1 { "" } else { "s" }, file);
+                        }
+                        None => print!("{}", text),
+                    }
+                }
+                _ => {
+                    let (Some(file), Some(call)) = (flag("--checkpoint"), flag("--call")) else { usage("penelope replay verify --checkpoint FILE --call JSON [--index N]") };
+                    let index = flag("--index").map(|n| n.parse::<usize>().unwrap_or_else(|_| usage("penelope replay verify --checkpoint FILE --call JSON [--index N]"))).unwrap_or(0);
+                    match recorder::verify_cli(&ctx, &file, &call, index) {
+                        Ok((code, line)) => { println!("{}", line); std::process::exit(code); }
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+            }
         }
         "replay" => {
             let id = args.get(1).cloned().unwrap_or_default();
@@ -2373,6 +2418,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn help_names_the_recorder_forms_of_replay() {
+        for form in ["penelope replay sessions", "penelope replay show SESSION [--until STEP]",
+                     "penelope replay checkpoints [--session S] [--out FILE] [--owner]",
+                     "penelope replay verify --checkpoint FILE --call JSON [--index N]"] {
+            assert!(HELP.contains(form), "{} missing in {}", form, HELP);
+        }
+        assert!(HELP.contains("penelope replay ID --model MODEL"));
+    }
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {

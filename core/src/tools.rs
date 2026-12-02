@@ -718,6 +718,7 @@ fn after_edit(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value, text:
 /// command of this project.
 pub fn dispatch_retry(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> (String, bool) {
     let (text, ok) = dispatch_retry_plain(ctx, role, name, args);
+    crate::recorder::note(ctx, name, args, &text, ok);          // one append when the config `recorder` is on
     (crate::attach::for_model(ctx, name, text), ok)
 }
 
