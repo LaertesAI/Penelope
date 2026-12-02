@@ -100,7 +100,7 @@ penelope research --deep [--max-rounds N] [--budget EUR] QUESTION
                               deep research: plan, parallel researchers, gap loop, cited report, re-check, assumptions
 penelope scout TASK           let the weaker model look something up with its own tool calls
 penelope run [--ask QUESTION] COMMAND
-                              run a command; long cargo, pytest, jest/npm, tsc and go output is shortened by rules (config `condense`: `rules` default or `model`), other formats by the weaker model; the full output is saved in a file whose path is returned
+                              run a command; long cargo, pytest, jest/npm, tsc and go output is shortened by rules (config `condense`: `rules` default or `model`), other formats by the weaker model; with --ask the weaker model answers the question from the rules text, and falls back to the rules text if it is not reachable; the full output is saved in a file whose project-relative path is returned
 penelope screen tools         the tools ScreenCodec really offers
 penelope screen demo URL      open a page and read it as text in one process
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
