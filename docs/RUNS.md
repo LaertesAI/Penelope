@@ -180,7 +180,7 @@ The research answer cited the docs.rs page, a tutorial and a blog, named the mis
 
 ## Eval runner (2026-11-25)
 
-`penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]` writes its measured table here. The schema, the
+`penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check]` writes its measured table here. The schema, the
 three setups and the replay guarantee are in [`EVAL.md`](EVAL.md).
 
 **No real eval run is in this file yet.** The runner, the table and `penelope replay ID --model MODEL` were tested

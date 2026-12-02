@@ -95,7 +95,7 @@ fn the_fifty_task_set_has_three_setups_and_fifty_checks() {
 fn help_lists_eval_and_replay() {
     let (ok, out, err) = run_bin(&["--help"]);
     assert!(ok, "{} {}", out, err);
-    assert!(out.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]"), "{}", out);
+    assert!(out.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check]"), "{}", out);
     assert!(out.contains("penelope replay ID --model MODEL"), "{}", out);
 }
 

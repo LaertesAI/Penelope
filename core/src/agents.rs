@@ -1084,7 +1084,8 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     }
     let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out);
+    let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out })
 }
 

@@ -39,7 +39,7 @@ penelope audit                look for keys and plain-http leaks in the settings
 penelope reports on|off|status|show
                               error reports to Laertes: on or off (off deletes the queue), the state, the queued reports;
                               PENELOPE_REPORTS=0 always switches them off; never used for training
-penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
+penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]
                               run the eval tasks, measure checks, tokens, euro and wall time; writes docs/RUNS.md
 penelope calibrate MODEL [--provider P] [--tasks FILE] [--n N] [--validate] [--out DIR] [--variants A,B] [--no-sandbox] [--no-save]
                               run the tasks in each variant (tool format, tool list, effort, prompt, round cap) and store
@@ -1030,7 +1030,7 @@ fn main() {
                 }
             }
             let (Some(file), Some(setup)) = (file, setup) else {
-                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]");
+                loom::warn("usage: penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check] [--runs PATH]");
                 std::process::exit(2);
             };
             // The project around .penelope keeps its runs in docs/RUNS.md even when the command is called from a subfolder.
@@ -2466,7 +2466,7 @@ mod tests {
 
     #[test]
     fn help_names_the_eval_and_replay_commands() {
-        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|agent-subagents|orchestrator|all [--hide-check]"), "{}", HELP);
+        assert!(HELP.contains("penelope eval TASKS.jsonl --setup large|large-subagents|cluster|cluster-cascade|cluster-split|agent-subagents|orchestrator|all [--hide-check]"), "{}", HELP);
         assert!(HELP.contains("penelope replay ID --model MODEL"), "{}", HELP);
         assert!(HELP.contains("penelope cluster run GOAL [--profile NAME] [--shadow PROFILE] [--dry] [--sequential]"), "{}", HELP);
         assert!(HELP.contains("a shadow profile runs beside the first"), "{}", HELP);

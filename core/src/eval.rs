@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The setups the runner knows.
-pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "agent-subagents", "orchestrator"];
+pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "cluster-split", "agent-subagents", "orchestrator"];
 
 /// The setups `--setup all` runs. The cascade and the two setups where the model decides about delegation are not part
 /// of it, so `all` keeps its cost and its three comparable arms; name them to measure them.
@@ -44,7 +44,12 @@ const CASCADE_PROFILE: &str = "eval-small-cascade";
 
 /// True for the two setups that run a cluster on the weak model.
 fn is_cluster_setup(setup: &str) -> bool {
-    setup == "cluster" || setup == "cluster-cascade"
+    setup == "cluster" || setup == "cluster-cascade" || setup == "cluster-split"
+}
+
+/// True for the setups whose profile escalates a failed part to the main model.
+fn is_cascade_setup(setup: &str) -> bool {
+    setup == "cluster-cascade" || setup == "cluster-split"
 }
 
 /// True for the two setups whose model may start subagents or clusters on its own. Their task text does not carry the
@@ -182,7 +187,7 @@ impl SetupResult {
     }
     /// `N of M` for the cascade setup, `-` for a setup that cannot escalate.
     pub fn escalated_text(&self) -> String {
-        if self.setup == "cluster-cascade" { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
+        if is_cascade_setup(&self.setup) { format!("{} of {}", self.escalated(), self.tasks.len()) } else { "-".to_string() }
     }
     pub fn wall_ms(&self) -> u128 {
         self.tasks.iter().map(|t| t.wall_ms).sum()
@@ -402,7 +407,10 @@ fn task_text(task: &Task, workdir: &Path, setup: &str) -> String {
     } else {
         format!("The check command that judges the result is `{}`.", task.check)
     };
-    let tail = if !may_delegate(setup) {
+    let tail = if setup == "cluster-split" {
+        "Split the task into independent clusters when it has independent parts; use the profile eval-small-cascade for every cluster. \
+Do not start a cluster or a subagent of your own beyond that."
+    } else if !may_delegate(setup) {
         "Do not start a cluster or a subagent of your own; do the task here and then stop."
     } else if setup == "orchestrator" {
         "Cluster profiles for this task: eval-worker (one worker part), eval-checked (one worker part and one validator part) \
@@ -583,6 +591,18 @@ fn delegation_config(cfg: &mut Value, fallback: &Value, setup: &str) {
     }
 }
 
+/// The price table of an eval: the owner's entries for models the defaults do not know, the list prices of
+/// `config::default_prices` for every model they know. The defaults win, so no setup is priced from an override.
+fn list_prices(owner: &Value) -> Value {
+    let mut table = owner.as_object().cloned().unwrap_or_default();
+    if let Some(defaults) = crate::config::default_prices().as_object() {
+        for (name, price) in defaults {
+            table.insert(name.clone(), price.clone());
+        }
+    }
+    Value::Object(table)
+}
+
 fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     let mut run = ctx.clone();
     // An eval is unattended: a change must happen without a person at the interface. The eval folder is a scratch copy.
@@ -599,6 +619,9 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     // use subagents is the exception (`delegation_config`). `delegate` does not gate the `agent` tool, which the lead
     // sees in every mode, and it does not gate the cluster tools.
     run.cfg["delegate"] = json!("off");
+    // One price table for every setup: the list prices of `config::default_prices`. A price override in the owner's
+    // config (for example 0.8/4.0 on the alias `haiku`) would price the weak arm and the main arm from different sources.
+    run.cfg["prices"] = list_prices(&ctx.cfg["prices"]);
     if may_delegate(setup) {
         let fallback = ctx.cfg.clone();
         delegation_config(&mut run.cfg, &fallback, setup);
@@ -626,7 +649,7 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
 
 fn setup_model(ctx: &Ctx, setup: &str) -> String {
     let model = match setup {
-        "cluster" | "cluster-cascade" | "orchestrator" => &ctx.cfg["weak"],
+        "cluster" | "cluster-cascade" | "cluster-split" | "orchestrator" => &ctx.cfg["weak"],
         _ => &ctx.cfg["main"],
     };
     model["model"].as_str().unwrap_or("?").to_string()
@@ -745,6 +768,11 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
         "cluster-cascade" => {
             crate::clusters::orchestrate(ctx, &prompt, Some(CASCADE_PROFILE), false)
         }
+        // No hint: the planner on the weak model splits the task into 1 to 4 clusters that run in parallel. The task
+        // text tells it to use the cascade profile for every cluster, so every part is cheap and may escalate.
+        "cluster-split" => {
+            crate::clusters::orchestrate(ctx, &prompt, None, true)
+        }
         other => Err(format!("unknown setup {} (use {})", other, SETUPS.join(", "))),
     }
 }
@@ -766,7 +794,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
         return Err(format!("unknown setup {} (use {} or all)", setup, SETUPS.join(", ")));
     }
     if is_cluster_setup(setup) {
-        ensure_cluster_profile(ctx, setup == "cluster-cascade")?;
+        ensure_cluster_profile(ctx, is_cascade_setup(setup))?;
     }
     if setup == "orchestrator" {
         ensure_orchestrator_profiles(ctx)?;
@@ -939,12 +967,12 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
         text.push_str(&format!("\nCheck command in the task text ({}): shown in {} of {} tasks, hidden in {}. A task without `hide_check` shows it, which leaks the check to the model.\n",
                                r.setup, r.check_shown, r.tasks.len(), hidden));
     }
-    for r in results.iter().filter(|r| r.setup == "cluster-cascade") {
+    for r in results.iter().filter(|r| is_cascade_setup(&r.setup)) {
         text.push_str(&format!("\nCascade: escalated {} of {} tasks ({}); the other tasks stayed at the small-model price.\n",
                                r.escalated(), r.tasks.len(), r.setup));
     }
     text.push_str("\nPassed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`\n");
-    text.push_str("during the task, so every subagent, scout and cluster part the model started is inside them; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.\n");
+    text.push_str("during the task, so every subagent, scout and cluster part the model started is inside them; euro uses one list price table for every setup (the defaults of `config.rs`, not the owner's overrides), counts cache-read tokens at 0.1 of the input price, and marks an unpriced model as 0.0000 rather than guessing.\n");
     text.push_str("`subagents` counts `agent` runs and scout tasks (failed ones too), `clusters` the clusters started and the parts that ran; both are counted in agent-subagents and orchestrator, `-` is a setup that does not count them.\n");
     text.push_str("The chat-path setups (large, agent-subagents, orchestrator) stop after the task's `max_steps` rounds of the model (default 12). Before this change they all stopped after 12 whatever the task said, so `large` runs with a smaller or larger `max_steps` are not comparable with older ones.\n");
     fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?
@@ -1294,6 +1322,20 @@ mod tests {
     }
 
     #[test]
+    fn both_arms_are_priced_from_the_list_table_not_from_an_owner_override() {
+        let (mut ctx, d) = ctx("one-price-table");
+        // The owner's config prices the alias `haiku` at 0.8/4.0 and knows a private model.
+        ctx.cfg["prices"] = json!({"haiku": [0.8, 4.0], "sonnet": [3.0, 15.0], "test-model": [1.0, 2.0]});
+        let large = eval_context(&ctx, "large");
+        let split = eval_context(&ctx, "cluster-split");
+        assert_eq!(large.cfg["prices"], split.cfg["prices"]);
+        assert_eq!(large.cfg["prices"]["haiku"], json!([0.1, 0.5]));
+        assert_eq!(large.cfg["prices"]["claude-sonnet-5-5"], json!([2.0, 10.0]));
+        assert_eq!(large.cfg["prices"]["test-model"], json!([1.0, 2.0]), "a model the defaults do not know keeps its price");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_eval_widens_the_root_config_and_restores_it() {
         let (ctx, d) = ctx("config-guard");
         let path = ctx.root.join("config.json");
@@ -1427,6 +1469,17 @@ mod tests {
         let plain = SetupResult { setup: "cluster".into(), tasks: vec![TaskResult::default()], ..Default::default() };
         assert_eq!(plain.escalated_text(), "-");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_split_setup_lets_the_planner_split_and_names_the_cascade_profile() {
+        assert!(SETUPS.contains(&"cluster-split") && !ALL_SETUPS.contains(&"cluster-split"));
+        assert!(is_cluster_setup("cluster-split") && is_cascade_setup("cluster-split") && !is_cascade_setup("cluster"));
+        let task = Task { id: "t".into(), prompt: "do it".into(), repo: PathBuf::from("."), cwd: String::new(), copy: true,
+                          check: "true".into(), check_timeout_seconds: 5, max_steps: 1, base_commit: String::new(), hide_check: true };
+        let text = task_text(&task, Path::new("/w"), "cluster-split");
+        assert!(text.contains(CASCADE_PROFILE) && text.contains("independent clusters"), "{}", text);
+        assert!(!task_text(&task, Path::new("/w"), "cluster-cascade").contains("independent clusters"));
     }
 
     #[test]
