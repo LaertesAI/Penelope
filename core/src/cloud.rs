@@ -1332,6 +1332,11 @@ pub fn quota_info() -> Option<QuotaInfo> {
 /// The notice for a state change, else `None`: the state `warn` or `critical` that differs from the state the person
 /// was last told about. A change back to `ok` re-arms it, so a second `warn` later is announced again.
 pub fn take_notice() -> Option<String> {
+    // The quota, the notice state and the switch are process-wide. While a test holds `switch_test` and runs a turn, every
+    // other test that runs a turn in parallel reaches this line too, with the switch on and the quota set, and would take
+    // the notice away. Under test only the thread that holds the switch takes a notice.
+    #[cfg(test)]
+    if !switch_test::held_here() { return None; }
     if !server_enabled() { return None; }
     let info = QUOTA.lock().ok().and_then(|q| q.clone())?;
     let mut noted = NOTED.lock().ok()?;
@@ -1386,9 +1391,17 @@ fn reset_quota() {
 #[cfg(test)]
 pub(crate) mod switch_test {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local! {
+        static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// True on the thread of the test that holds the switch.
+    pub fn held_here() -> bool {
+        HELD.with(|h| h.get())
+    }
     pub struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     pub fn set(enabled: bool, url: Option<&str>) -> Guard {
         let guard = Guard(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        HELD.with(|h| h.set(true));
         super::reset_quota();
         std::env::set_var("LAERTES_SERVER_ENABLED", if enabled { "1" } else { "0" });
         match url { Some(u) => std::env::set_var("LAERTES_MESSAGES_API_URL", u), None => std::env::remove_var("LAERTES_MESSAGES_API_URL") }
@@ -1396,6 +1409,7 @@ pub(crate) mod switch_test {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            HELD.with(|h| h.set(false));
             std::env::remove_var("LAERTES_SERVER_ENABLED");
             std::env::remove_var("LAERTES_MESSAGES_API_URL");
         }

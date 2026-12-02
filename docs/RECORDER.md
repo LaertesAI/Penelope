@@ -28,7 +28,7 @@ turn. A step line:
 - `level` is the origin level of the result.
 - `fail` is `null` or `{kind, detail}`. Kinds: `schema` (the Eurykleia gate refused the call), `test` (the test command
   after a write or edit failed, or `verify_fix` came back red), `screen` (a `screen` call failed), `gate` (a
-  refusal by a security rule such as `E:TaintedSink` or a privacy policy rule; never a checkpoint, `verify` answers 3), `tool_error` (any other call with `ok` false).
+  refusal by a security rule such as `E:TaintedSink` or a privacy policy rule; never a checkpoint, `verify` answers 3), `tool_error` (any other call with `ok` false, and a call with `ok` true whose text starts with an error prefix, see below).
 - Secrets are replaced by `[redacted]` before the line is written: header and argument names such as Authorization,
   Cookie, token, secret, password and api_key, bearer and basic values, well-known token prefixes, and anything the
   privacy filter masks. Results and user text pass the privacy filter before they are stored.
@@ -38,8 +38,29 @@ A turn line comes first in each turn: `{"turn": n, "t": ..., "user": "<text, at 
 
 The cost is one append per call. After the first call of a process, no earlier line is read.
 
-Gap: only the tool loops of Penelope itself record (`dispatch_retry`). Tools that a `claude` turn runs through the MCP
-server are not recorded.
+Both ways into a tool record, each call once. The recording sits at the end of `tools::dispatch_retry_plain`, which the
+model loops reach through `dispatch_retry` and the MCP server reaches directly. A `claude -p` turn (backend `claude-cli`)
+starts a new `penelope mcp serve` per turn. That process has no `_session`: it takes the session id from the live turn
+file (`gates::live_session`), and it opens a turn line when the live file carries a new `seq` (`refresh_live` returns the
+user text). Its step counter and turn counter continue from the file, so the numbers run on across processes.
+Without a live turn file (the server started by hand) the process writes to `main-<pid>.jsonl`.
+
+Error prefixes. Tools often answer a failure as `ok: true` with a text that explains it. `fail_of` reads the first words
+of that text and, for these prefixes only, writes `fail: {kind: "tool_error"}` (`screen` for the tool `screen`):
+
+| Prefix | Example |
+|---|---|
+| `error:` (any case) | `error: pathspec 'x' did not match` |
+| `NOT ` | `NOT run. ...`, `NOT written: ...`, `NOT read. ...`, `NOT changed. ...` |
+| `E:` and a capital letter | `E:HandleGone $h1: ...` |
+| `cannot ` | `cannot read a.txt: No such file or directory` |
+| `the command could not start` | `the command could not start: ...` |
+| `STOPPED:` | `run` killed the command at its limit |
+| `exit code N`, N other than 0, first line of `run` only | `exit code 1`, `exit code 127. 80 lines of output ...` |
+
+The kinds `schema`, `test` and `gate` are tested first, so a refusal by a security rule stays a `gate`. No word is
+searched in the body: a test log that prints "error" with `exit code 0` is no failure. A tool that fails in a way no
+prefix names still shows `fail: null`.
 
 ## Read it back
 
