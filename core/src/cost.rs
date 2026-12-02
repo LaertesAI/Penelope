@@ -191,7 +191,7 @@ Raise it with \"session_budget_eur\" in .penelope/config.json, or set it to 0 fo
 
 /// `budget_stop` for the tool loop of a turn: the usage of the loop so far is priced with the model of the turn.
 pub fn turn_stop(ctx: &Ctx, model: &str, usage: &crate::llm::Usage, session_before: f64) -> Option<String> {
-    budget_stop(ctx, euro_for(ctx, model, usage.tokens_in, usage.tokens_out).unwrap_or(0.0), session_before)
+    budget_stop(ctx, euro_for(ctx, model, usage.billed_in(), usage.tokens_out).unwrap_or(0.0), session_before)
 }
 
 /// All tokens in and out of this folder, from the usage file.

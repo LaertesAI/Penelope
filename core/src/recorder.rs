@@ -51,7 +51,16 @@ fn session_id(ctx: &Ctx) -> String {
 
 fn safe_name(raw: &str) -> String {
     let s: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect();
-    if s.is_empty() { "main".to_string() } else { s }
+    if s.is_empty() {
+        return "main".to_string();
+    }
+    if s == raw {
+        return s;
+    }
+    // A name that was changed (`a/b` and `a_b` both give `a_b`) gets six hex digits of the original, so two sessions never
+    // share a file. The result is safe and short enough to pass through here again unchanged.
+    let kept: String = s.chars().take(70).collect();
+    format!("{}-{}", kept, &crate::brief::sha256_hex(raw.as_bytes())[..6])
 }
 
 fn dir(ctx: &Ctx) -> PathBuf {
@@ -175,6 +184,44 @@ fn is_gate(text: &str, first: &str) -> bool {
         || first.starts_with("NOT run. Every command asks the user first")
 }
 
+/// True when a tool that answered with `ok: true` still says in its first words that the call did not work. Tools return
+/// `Ok(text)` for a refusal or a failure they explain to the model, so `ok` alone misses most failures. The list is
+/// explicit and short, taken from the texts the tools write:
+/// - `error:` (any case), the line a command line program or a search engine puts first;
+/// - `NOT ` (`NOT run.`, `NOT written:`, `NOT read.`, `NOT changed.`, `NOT called.`): the tool did not do the work;
+/// - `E:` and an upper case letter (`E:HandleGone`, `E:HandleUnknown`): a code of the data plane;
+/// - `cannot ` (`cannot read`, `cannot write`, `cannot undo`) and `the command could not start`;
+/// - `STOPPED:` (`run` killed the command at its limit);
+/// - for `run` only, `exit code N` with N other than 0 as the first line.
+/// The tools in `CONTENT_TOOLS` (pages, JSON values, handles, diffs, other servers) count as failed only with `ok: false`.
+/// Nothing else counts: no word searched in the body, so a test log that mentions "error" is no failure.
+const CONTENT_TOOLS: &[&str] = &["handle_show", "json_query", "regex_extract", "diff_handles", "fetch", "http_request", "mcp_call", "web_search",
+                                 "research", "deep_research", "git_diff", "outline", "scout", "scouts", "skill", "session_search"];
+
+fn error_prefix(tool: &str, text: &str) -> bool {
+    // These tools hand back text of a page, a file diff, a JSON value, a handle or another server. Their own errors come
+    // with `ok: false`; a body that starts with "error:" or "NOT " is content.
+    if CONTENT_TOOLS.contains(&tool) {
+        return false;
+    }
+    let start = text.trim_start();
+    let head = |n: usize| start.get(..n).unwrap_or("");
+    if head(6).eq_ignore_ascii_case("error:") || start.starts_with("NOT ") || start.starts_with("cannot ") || start.starts_with("the command could not start")
+        || start.starts_with("STOPPED:") {
+        return true;
+    }
+    if start.starts_with("E:") && start[2..].chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return true;
+    }
+    if tool == "run" {
+        if let Some(code) = start.lines().next().and_then(|l| l.strip_prefix("exit code ")) {
+            let digits: String = code.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+            return digits.parse::<i64>().map(|n| n != 0).unwrap_or(false);
+        }
+    }
+    false
+}
+
 /// What failed in one finished call, from the tool name and the text it answered.
 pub fn fail_of(tool: &str, text: &str, ok: bool) -> Option<Value> {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -195,7 +242,7 @@ pub fn fail_of(tool: &str, text: &str, ok: bool) -> Option<Value> {
     if tool == "verify_fix" && text.trim_start().starts_with("CHECK FAILED") {
         return Some(json!({"kind": "test", "detail": detail(first)}));
     }
-    if ok {
+    if ok && !error_prefix(tool, text) {
         return None;
     }
     if tool == "screen" {
@@ -859,5 +906,96 @@ mod tests {
         assert_eq!(verify_cli(&c, &f, r#"{"tool":"write","args":{"path":"p","text":"t"}}"#, 1).unwrap().0, 3);
         assert!(verify_cli(&c, &f, "{}", 9).is_err());
         assert!(verify_cli(&c, &f, "not json", 0).is_err());
+    }
+
+    #[test]
+    fn the_prefixes_of_a_tool_that_answers_ok_with_an_error_text_are_failures() {
+        let kind = |tool: &str, text: &str| fail_of(tool, text, true).map(|f| f["kind"].as_str().unwrap().to_string());
+        // One case per prefix of `error_prefix`.
+        assert_eq!(kind("git_commit", "error: pathspec 'x' did not match").as_deref(), Some("tool_error"));
+        assert_eq!(kind("undo", "Error: connection refused").as_deref(), Some("tool_error"));
+        assert_eq!(kind("run", "NOT run. The command names a protected folder.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("write", "NOT written: a.txt is in the state folder of Penelope.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("read", "NOT read. big.bin has 40 MB.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("write", "E:HandleGone $h1: its content is gone.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("read", "cannot read a.txt: No such file or directory").as_deref(), Some("tool_error"));
+        assert_eq!(kind("run", "the command could not start: No such file or directory").as_deref(), Some("tool_error"));
+        assert_eq!(kind("run", "STOPPED: no output for 60 s. The command was killed.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("run", "exit code 1\nboom").as_deref(), Some("tool_error"));
+        assert_eq!(kind("run", "exit code 127. 80 lines of output, condensed by the weaker model.").as_deref(), Some("tool_error"));
+        assert_eq!(kind("screen", "NOT run. no display").as_deref(), Some("screen"), "a failed screen call keeps its own kind");
+        assert_eq!(fail_of("run", "exit code 2\nx", true).unwrap()["detail"], json!("exit code 2"));
+        // What stays a success: a zero exit code, a body that only mentions an error, `E:` with no code, a lower case "not".
+        assert_eq!(kind("run", "exit code 0\n3 tests passed"), None);
+        assert_eq!(kind("run", "exit code 0\nerror: expected in the log, test passed"), None);
+        assert_eq!(kind("run", "exit code 0. 120 lines of output, condensed by the weaker model."), None);
+        assert_eq!(kind("read", "1\terror: in a file"), None);
+        assert_eq!(kind("grep", "E: appears in a log"), None);
+        assert_eq!(kind("fetch", "Nothing was NOT found here"), None);
+        // Content tools: a body that starts like an error is content, and only `ok: false` is a failure.
+        for (tool, body) in [("handle_show", "NOT a failure: the text of a page"), ("json_query", "error: a string value"), ("fetch", "Error: 404 page text"),
+                             ("mcp_call", "NOT found in the other server's answer"), ("http_request", "E:Teapot is a joke code"), ("git_diff", "cannot be merged says the diff")] {
+            assert_eq!(kind(tool, body), None, "{} {}", tool, body);
+            assert!(fail_of(tool, body, false).is_some(), "{} with ok false", tool);
+        }
+        assert_eq!(kind("read", "exit code 1 is the text of a file"), None, "only run has an exit code");
+        // The earlier kinds win: a gate refusal that comes back as ok stays a gate.
+        assert_eq!(kind("run", "NOT run. E:TaintedSink shell: x").as_deref(), Some("gate"));
+        assert_eq!(kind("run", "NOT run. E_REQUIRED command: missing").as_deref(), Some("schema"));
+    }
+
+    #[test]
+    fn both_dispatch_paths_record_one_line_per_call() {
+        let c = ctx("paths", true);
+        let cwd = c.root.to_string_lossy().to_string();
+        std::fs::write(c.root.join("a.txt"), "hello\n").unwrap();
+        crate::tools::begin_turn();
+        begin_turn(&c, "two paths");
+        let args = json!({"path": "a.txt", "cwd": cwd});
+        let (_, ok1) = crate::tools::dispatch_retry(&c, "lead", "read", &args);
+        let (_, ok2) = crate::tools::dispatch_retry_plain(&c, "lead", "read", &args);
+        assert!(ok1 && ok2);
+        let steps: Vec<Value> = lines(&c).into_iter().filter(|l| l["step"].is_u64()).collect();
+        assert_eq!(steps.iter().map(|l| l["step"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1, 2], "{:?}", steps);
+        assert!(steps.iter().all(|l| l["tool"] == json!("read") && l["fail"].is_null()));
+    }
+
+    #[test]
+    fn an_mcp_child_records_through_the_live_session_and_opens_a_turn_per_live_turn() {
+        // The child has no `_session`; the live turn file names the session. `mcp.rs` calls `begin_turn` when the live
+        // file starts a turn (`refresh_live` returns its user text).
+        let root = std::env::temp_dir().join(format!("penelope-recorder-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut c = crate::config::load(&root);
+        c.cfg["recorder"] = json!("on");
+        let cwd = root.to_string_lossy().to_string();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        crate::gates::set_live_session("claude-live-1");
+        begin_turn(&c, "first live turn");
+        let (_, ok) = crate::tools::dispatch_retry_plain(&c, "lead", "read", &json!({"path": "a.txt", "cwd": cwd}));
+        assert!(ok);
+        // The next turn starts a new process: its counters come from the file.
+        let path = file_of(&c, "claude-live-1");
+        STATES.lock().unwrap().as_mut().unwrap().remove(&path);
+        begin_turn(&c, "second live turn");
+        let _ = crate::tools::dispatch_retry_plain(&c, "lead", "read", &json!({"path": "missing.txt", "cwd": cwd}));
+        let l = read_lines(&c, "claude-live-1");
+        assert_eq!(l.iter().map(|x| (x["turn"].as_u64(), x["step"].as_u64(), x["user"].as_str().map(str::to_string))).collect::<Vec<_>>(),
+                   vec![(Some(1), None, Some("first live turn".to_string())), (Some(1), Some(1), None),
+                        (Some(2), None, Some("second live turn".to_string())), (Some(2), Some(2), None)], "{:?}", l);
+        assert_eq!(l[3]["fail"]["kind"], json!("tool_error"), "a missing file is a failed step: {:?}", l[3]);
+        crate::gates::set_live_session("");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_session_names_that_differ_only_in_a_dropped_character_get_two_files() {
+        assert_ne!(safe_name("a/b"), safe_name("a_b"));
+        assert_eq!(safe_name("a_b"), "a_b");
+        let long = "x".repeat(120);
+        let once = safe_name(&long);
+        assert!(once.len() <= 80 && safe_name(&once) == once, "{}", once);
+        assert_eq!(safe_name(&safe_name("a/b")), safe_name("a/b"));
     }
 }

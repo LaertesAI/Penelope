@@ -3,7 +3,7 @@ name = "penelope-cli"
 version = "0.12.0"
 edition = "2021"
 description = "Penelope: a small agent harness with a memory map, routed tool output and ScreenCodec as its eyes"
-license = "MIT"
+license-file = "../LICENSE"
 
 [[bin]]
 name = "penelope"

@@ -212,8 +212,9 @@ pub fn read_live_taint(path: &Path, nonce: &str) -> Option<String> {
     (v["sig"].as_str()? == sign(nonce, seq, v["user"].as_str().unwrap_or(""), taint, v["session"].as_str().unwrap_or(""))).then(|| taint.map(str::to_string))?
 }
 
-/// Server side, before each call: a new `seq` in the live file starts a new turn in this process.
-pub fn refresh_live() {
+/// Server side, before each call: a new `seq` in the live file starts a new turn in this process. Returns the user text of
+/// that turn when one started, so that the caller can open the turn line of the flight recorder.
+pub fn refresh_live() -> Option<String> {
     let live = LIVE.get_or_init(|| {
         let path = std::env::var_os("PENELOPE_GATES_LIVE").map(PathBuf::from)?;
         let nonce = std::env::var("PENELOPE_GATES_NONCE").ok()?;
@@ -221,20 +222,18 @@ pub fn refresh_live() {
         std::env::remove_var("PENELOPE_GATES_NONCE");
         Some((path, nonce))
     });
-    if let Some((path, nonce)) = live {
-        apply_live(path, nonce);
-    }
+    live.as_ref().and_then(|(path, nonce)| apply_live(path, nonce))
 }
 
-fn apply_live(path: &Path, nonce: &str) {
-    let Some(v) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
-    let (Some(seq), user, taint) = (v["seq"].as_u64(), v["user"].as_str().unwrap_or(""), v["taint"].as_str()) else { return };
+fn apply_live(path: &Path, nonce: &str) -> Option<String> {
+    let v = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())?;
+    let (Some(seq), user, taint) = (v["seq"].as_u64(), v["user"].as_str().unwrap_or(""), v["taint"].as_str()) else { return None };
     let session = v["session"].as_str().unwrap_or("");
     if v["sig"].as_str() != Some(sign(nonce, seq, user, taint, session).as_str()) {
-        return;                                      // forged or damaged: the state of the last good turn stays
+        return None;                                 // forged or damaged: the state of the last good turn stays
     }
     if seq <= LIVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
+        return None;
     }
     LIVE_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
     crate::tools::begin_turn();
@@ -244,6 +243,7 @@ fn apply_live(path: &Path, nonce: &str) {
     }
     LIVE_SESSION.with(|s| *s.borrow_mut() = session.to_string());
     write_private(path, &json!({"seq": seq, "user": "", "taint": taint, "session": session, "sig": sign(nonce, seq, "", taint, session)}).to_string());
+    Some(user.to_string())
 }
 
 /// Reads `PENELOPE_GATES_TURN` once, before the mode check, so the variable never reaches a command the server starts.
@@ -1088,6 +1088,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         "clipboard" => if args["action"].as_str() == Some("read") { 0 } else { 1 },
         // Entries of the whiteboard that came from outside text keep level 0 for whoever opens them.
         "board_read" => crate::board::read_level(ctx, args),
+        "attachment_read" => crate::attach::result_level(ctx, name, args),
         _ if is_forge(ctx, name) => 0,
         _ => crate::mitos::origin_level(name),
     }
@@ -1256,14 +1257,14 @@ mod tests {
         let path = dir.join("live.json");
         let nonce = "0123456789abcdef0123456789abcdef";
         assert!(write_live(&path, nonce, 7, "Fix the typo in README", Some("fetch http://x")));
-        apply_live(&path, nonce);
+        assert_eq!(apply_live(&path, nonce).as_deref(), Some("Fix the typo in README"), "a new seq returns the user text for the recorder's turn line");
         assert_eq!(user_text(), "Fix the typo in README");
         assert_eq!(snapshot().map(|t| t.source), Some("fetch http://x".to_string()));
         let left: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(left["user"] == "" && left["seq"] == 7, "the user text leaves the file once it is read: {}", left);
         assert_eq!(read_live_taint(&path, nonce), Some("fetch http://x".to_string()), "the server's rewrite is signed");
         LIFTED.with(|l| l.set(true));
-        apply_live(&path, nonce);                             // the same seq: nothing starts again
+        assert_eq!(apply_live(&path, nonce), None);           // the same seq: nothing starts again
         assert!(LIFTED.with(|l| l.get()));
         assert!(write_live(&path, nonce, 8, "Run the tests", None));
         apply_live(&path, nonce);                             // a new seq: the lifted rule and the old text are gone

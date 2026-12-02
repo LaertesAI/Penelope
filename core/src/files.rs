@@ -983,7 +983,7 @@ fn walk(root: &Path) -> Vec<String> {
             let name = e.file_name().to_string_lossy().to_string();
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
-                if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) {
+                if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) && !crate::protect::is_handle_dir(&e.path()) {
                     stack.push((e.path(), sets.clone()));
                 }
             } else if (kind.is_file() || kind.is_symlink()) && crate::mcpauth::is_secret_path(&e.path()) {

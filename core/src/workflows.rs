@@ -1078,8 +1078,10 @@ fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String,
     // The project of this ctx: the child finds the same .penelope folder.
     if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
     cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
-    let child = cmd.spawn().map_err(|e| format!("cannot start the run: {}", e))?;
-    Ok(format!("workflow {} started as process {} · log {} · penelope workflow runs shows its state", name, child.id(), log_path.display()))
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start the run: {}", e))?;
+    let pid = child.id();
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(format!("workflow {} started as process {} · log {} · penelope workflow runs shows its state", name, pid, log_path.display()))
 }
 
 #[cfg(test)]

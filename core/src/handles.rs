@@ -18,6 +18,7 @@ use crate::config::Ctx;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hex digits of the tag a token carries.
@@ -110,11 +111,16 @@ pub struct HandleTable {
     /// The text of the handles with C >= 2, by handle id. It lives here and nowhere else: a secret or a sensitive text
     /// never reaches the disk, so no `read`, `grep` or `cat` can fetch it past the label.
     contents: HashMap<String, String>,
-    mem: usize,
-    /// The config values (`sealed`) went into the atoms.
+    /// The config values (`sealed`) went into the atoms. Not persisted: every process seals the current config once.
     config_sealed: bool,
-    /// How many entries of the policy vault went into the atoms.
+    /// How many entries of the policy vault went into the atoms. Not persisted, like `config_sealed`.
     vault_seen: usize,
+    /// `<state folder>/gates/handles` of a session that has a name; None keeps the table in this process only.
+    dir: Option<PathBuf>,
+    /// The file stem of the session in that folder.
+    stem: String,
+    /// Modification time and size of the table file as this process last read or wrote it.
+    seen: Option<(std::time::SystemTime, u64)>,
 }
 
 /// Why a token did not resolve.
@@ -136,7 +142,13 @@ impl HandleTable {
                 crate::brief::sha256(format!("{}|{}|{:p}|{}", nanos, std::process::id(), &local, session).as_bytes())
             }
         };
-        HandleTable { session: session.to_string(), secret, next: 0, handles: HashMap::new(), atoms: Vec::new(), contents: HashMap::new(), mem: 0, config_sealed: false, vault_seen: 0 }
+        HandleTable { session: session.to_string(), secret, next: 0, handles: HashMap::new(), atoms: Vec::new(), contents: HashMap::new(), config_sealed: false, vault_seen: 0,
+                      dir: None, stem: String::new(), seen: None }
+    }
+
+    /// The bytes of text with C >= 2 that this session holds. Over `MEM_MAX` a new handle is refused.
+    fn mem(&self) -> usize {
+        self.handles.values().filter(|h| h.confidentiality >= 2).map(|h| h.bytes).sum()
     }
 
     fn mac(&self, id: &str, sha: &str, i: u8, c: u8) -> [u8; 32] {
@@ -188,6 +200,237 @@ impl HandleTable {
     }
 }
 
+// ---------------------------------------------------------------- the table on disk
+
+/// A table file that no process wrote for this long is removed, with its text files, when a process loads any table.
+const KEEP_SECS: u64 = 7 * 24 * 3600;
+
+fn handles_dir(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("gates").join("handles")
+}
+
+/// The file stem of a session: its name cut to safe characters, plus eight hex digits of its hash, so that two names
+/// that differ only in a character the cut drops do not share a file.
+fn stem_of(key: &str) -> String {
+    let safe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(60).collect();
+    format!("{}-{}", safe, &crate::brief::sha256_hex(key.as_bytes())[..8])
+}
+
+fn private_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Writes a file that only the owner reads, through a temporary file and a rename, so a reader sees the old or the new
+/// file and never half of one.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{}.tmp-{}-{}", name, std::process::id(), n));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all())).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn age_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok()?.modified().ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok()).map(|d| d.as_secs())
+}
+
+/// Removes the table files of sessions that nobody wrote for `KEEP_SECS`, with their text files, and text files whose
+/// table file is gone. Runs once per process and folder, at the first load.
+fn sweep_old(dir: &Path, keep: &str) {
+    static DONE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    {
+        let mut done = DONE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+        if done.iter().any(|d| d == dir) {
+            return;
+        }
+        done.push(dir.to_path_buf());
+    }
+    sweep_files(dir, keep);
+}
+
+/// `keep` is the stem of the session that loads: its files stay, whatever their age.
+fn sweep_files(dir: &Path, keep: &str) {
+    crate::fslock::sweep(dir);
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let files: Vec<(String, PathBuf)> = read.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+    for (name, path) in &files {
+        let stem = name.split('.').next().unwrap_or("");
+        if stem.is_empty() || name.starts_with('.') || stem == keep {
+            continue;
+        }
+        let old = age_secs(path).is_some_and(|a| a > KEEP_SECS);
+        if name.ends_with(".json") && old {
+            let _ = std::fs::remove_file(path);
+            for (other, p) in &files {
+                if other.starts_with(&format!("{}.", stem)) && other.ends_with(".txt") {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        } else if name.ends_with(".txt") && old && !dir.join(format!("{}.json", stem)).exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl HandleTable {
+    /// A new table of a session that has a name: it keeps its state in `gates/handles/`. A call with no session id has a
+    /// table in this process only, because that name is shared by unrelated processes.
+    fn new_for(ctx: &Ctx, key: &str) -> Self {
+        let mut t = HandleTable::new(key);
+        if key != "(process)" {
+            t.dir = Some(handles_dir(ctx));
+            t.stem = stem_of(key);
+        }
+        t
+    }
+
+    /// The table an earlier process of the session left, or None when there is none.
+    fn load(ctx: &Ctx, key: &str) -> Option<Self> {
+        let mut t = HandleTable::new_for(ctx, key);
+        let dir = t.dir.clone()?;
+        sweep_old(&dir, &t.stem);
+        t.read_disk()?;
+        // A table that is in use stays young: the 7 days count from the last load or write.
+        if let Some(f) = t.file().and_then(|p| std::fs::OpenOptions::new().write(true).open(p).ok()) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Some(t)
+    }
+
+    fn file(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(format!("{}.json", self.stem)))
+    }
+
+    fn content_file(&self, id: &str) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(format!("{}.{}.txt", self.stem, id.trim_start_matches('$'))))
+    }
+
+    /// Reads the table file and merges it into this table. None when there is no valid file.
+    fn read_disk(&mut self) -> Option<()> {
+        let path = self.file()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        if v["session"].as_str() != Some(self.session.as_str()) {
+            return None;
+        }
+        let secret = unhex(v["secret"].as_str()?)?;
+        if secret != self.secret {
+            // The folder is the truth. Entries that only this process holds get a tag under the same key as the others.
+            self.secret = secret;
+            let rebuilt: Vec<(String, [u8; 32])> = self.handles.values().map(|h| (h.id.clone(), self.mac(&h.id, &h.sha256, h.integrity, h.confidentiality))).collect();
+            for (id, mac) in rebuilt {
+                if let Some(h) = self.handles.get_mut(&id) {
+                    h.hmac = mac;
+                }
+            }
+        }
+        self.next = self.next.max(v["next"].as_u64().unwrap_or(0) as u32);
+        for e in v["handles"].as_array().into_iter().flatten() {
+            let (Some(id), Some(sha), Some(hmac)) = (e["id"].as_str(), e["sha256"].as_str(), e["hmac"].as_str().and_then(unhex)) else { continue };
+            self.handles.entry(id.to_string()).or_insert_with(|| Handle {
+                id: id.to_string(), sha256: sha.to_string(), integrity: e["i"].as_u64().unwrap_or(0).min(3) as u8, confidentiality: e["c"].as_u64().unwrap_or(3).min(3) as u8,
+                hmac, label: e["label"].as_str().unwrap_or("").to_string(), bytes: e["bytes"].as_u64().unwrap_or(0) as usize,
+            });
+        }
+        for a in v["atoms"].as_array().into_iter().flatten() {
+            let Some(value) = a["value"].as_str() else { continue };
+            if self.atoms.iter().any(|x| x.value == value) {
+                continue;
+            }
+            let words = a["words"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            self.atoms.push(Atom { value: value.to_string(), words, handle: a["handle"].as_str().unwrap_or("").to_string(), c: a["c"].as_u64().unwrap_or(2).clamp(2, 3) as u8 });
+        }
+        self.seen = Some((meta.modified().ok()?, meta.len()));
+        Some(())
+    }
+
+    /// Reads the file again when another process changed it since this one looked.
+    fn refresh(&mut self) {
+        let Some(path) = self.file() else { return };
+        let Ok(meta) = std::fs::metadata(&path) else { return };
+        // A file system with a coarse clock gives two writes in one tick the same time and, with an equal length, the same
+        // look. A file written in the last two seconds is read again whatever it looks like.
+        let fresh = meta.modified().ok().and_then(|t| t.elapsed().ok()).map_or(true, |a| a.as_secs() < 2);
+        if fresh || self.seen != meta.modified().ok().map(|t| (t, meta.len())) {
+            let _ = self.read_disk();
+        }
+    }
+
+    /// Runs a change of the table under the lock of its file: the file is read again first, so the counter and the
+    /// entries of another process are in it, and written after. A table with no folder runs the change in memory. When
+    /// the lock cannot be taken the change is refused: without it two processes would issue the same number, and a new key
+    /// would make the tokens already given out worthless.
+    fn with_disk<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        let Some(dir) = self.dir.clone() else { return Ok(change(self)) };
+        private_dir(&dir);
+        let _lock = crate::fslock::Lock::take(&dir, &format!("{}.lock", self.stem))
+            .map_err(|e| format!("E:HandleStore the table of this session could not be locked ({}). Nothing was kept and nothing is shown.", e))?;
+        let _ = self.read_disk();
+        let out = change(self);
+        self.persist();
+        Ok(out)
+    }
+
+    fn persist(&mut self) {
+        let Some(path) = self.file() else { return };
+        let mut ids: Vec<&String> = self.handles.keys().collect();
+        ids.sort();
+        let handles: Vec<Value> = ids.iter().map(|id| {
+            let h = &self.handles[*id];
+            serde_json::json!({"id": h.id, "sha256": h.sha256, "i": h.integrity, "c": h.confidentiality, "hmac": hex(&h.hmac), "label": h.label, "bytes": h.bytes})
+        }).collect();
+        let atoms: Vec<Value> = self.atoms.iter().map(|a| serde_json::json!({"value": a.value, "words": a.words, "handle": a.handle, "c": a.c})).collect();
+        let doc = serde_json::json!({"v": 1, "session": self.session, "secret": hex(&self.secret), "next": self.next, "handles": handles, "atoms": atoms});
+        if write_private(&path, doc.to_string().as_bytes()).is_ok() {
+            self.seen = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        }
+    }
+
+    /// Writes the text of a handle with C >= 2 to its own file (0600). The text is never in the table file.
+    fn write_content(&self, id: &str, text: &str) {
+        if let Some(path) = self.content_file(id) {
+            let _ = write_private(&path, text.as_bytes());
+        }
+    }
+
+    /// The text of a handle with C >= 2: from this process, else from its file. A file whose hash differs is no content.
+    fn content_of(&self, h: &Handle) -> Option<String> {
+        if let Some(t) = self.contents.get(&h.id) {
+            return Some(t.clone());
+        }
+        let bytes = std::fs::read(self.content_file(&h.id)?).ok()?;
+        (crate::brief::sha256_hex(&bytes) == h.sha256).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 type Shared = Arc<Mutex<HandleTable>>;
 
 fn registry() -> &'static Mutex<HashMap<String, Shared>> {
@@ -200,13 +443,28 @@ fn key_of(session: &str) -> String {
     if session.trim().is_empty() { "(process)".to_string() } else { session.to_string() }
 }
 
-fn existing(session: &str) -> Option<Shared> {
-    registry().lock().unwrap_or_else(|e| e.into_inner()).get(&key_of(session)).cloned()
+/// The table of the session of this call: the one this process holds, else the one an earlier process of the session left in
+/// `gates/handles/`. None when the session has neither. A table that this process holds is read again when another
+/// process changed its file.
+fn existing(ctx: &Ctx) -> Option<Shared> {
+    let key = key_of(&session_id(ctx));
+    let held = registry().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    if let Some(shared) = held {
+        shared.lock().unwrap_or_else(|e| e.into_inner()).refresh();
+        return Some(shared);
+    }
+    let loaded = HandleTable::load(ctx, &key)?;
+    Some(registry().lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(Mutex::new(loaded))).clone())
 }
 
-fn table(session: &str) -> Shared {
-    let key = key_of(session);
-    registry().lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(HandleTable::new(&key)))).clone()
+/// The table of the session of this call, made when the session has none yet.
+fn table_ctx(ctx: &Ctx) -> Shared {
+    if let Some(shared) = existing(ctx) {
+        return shared;
+    }
+    let key = key_of(&session_id(ctx));
+    let fresh = HandleTable::new_for(ctx, &key);
+    registry().lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(Mutex::new(fresh))).clone()
 }
 
 /// Drops the table of a session, with its key and atoms.
@@ -270,22 +528,22 @@ fn unknown_refusal(tool: &str, arg: &str, what: &str) -> String {
 }
 
 /// True when the session holds a handle with this number.
-fn exists(session: &str, num: u32) -> bool {
-    existing(session).is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&format!("$h{}", num)))
+fn exists(ctx: &Ctx, num: u32) -> bool {
+    existing(ctx).is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&format!("$h{}", num)))
 }
 
 /// Looks one token up in the table of the session.
-fn lookup(session: &str, f: &Found) -> Result<Handle, ()> {
-    let shared = existing(session).ok_or(())?;
+fn lookup(ctx: &Ctx, f: &Found) -> Result<Handle, ()> {
+    let shared = existing(ctx).ok_or(())?;
     let t = shared.lock().unwrap_or_else(|e| e.into_inner());
     t.resolve(f.num, f.tag.as_deref()).cloned().map_err(|_| ())
 }
 
 fn read_text(ctx: &Ctx, h: &Handle) -> Result<String, String> {
     if h.confidentiality >= 2 {
-        let shared = existing(&session_id(ctx));
-        let held = shared.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contents.get(&h.id).cloned());
-        return held.ok_or_else(|| format!("E:HandleGone {}: its content is not in memory any more. Run the tool again.", h.id));
+        let shared = existing(ctx);
+        let held = shared.and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).content_of(h));
+        return held.ok_or_else(|| format!("E:HandleGone {}: its content is gone (the session's table was cleaned up). Run the tool again.", h.id));
     }
     match crate::attach::read(ctx, &h.sha256) {
         Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
@@ -300,7 +558,7 @@ fn arg_handle(ctx: &Ctx, tool: &str, field: &str, value: &str) -> Result<(Handle
     if !one {
         return Err(format!("E:HandleUnknown {} {}: give exactly one token such as $h1:0123456789ab.", tool, field));
     }
-    match lookup(&session_id(ctx), &found[0]) {
+    match lookup(ctx, &found[0]) {
         Ok(h) => { let text = read_text(ctx, &h)?; Ok((h, text)) }
         Err(()) => Err(format!("E:HandleUnknown {} {}: {} is no handle of this session.", tool, field, value.trim())),
     }
@@ -380,31 +638,36 @@ fn thousands(n: usize) -> String {
 /// 64 MB per session); a lower one goes to the attachment store under the name `handle-<tool>`, which `attachment_read`
 /// and `mitos/fetch` refuse. The line of a handle with C = 3 names no size and no hash: both would answer a guess.
 fn make(ctx: &Ctx, tool: &str, label: &str, i: u8, c: u8, text: &str, scan: Scan) -> Result<(Handle, String), String> {
-    let shared = table(&session_id(ctx));
+    let shared = table_ctx(ctx);
     let sha = if c >= 2 {
-        let t = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if t.mem + text.len() > MEM_MAX {
-            return Err(format!("E:HandleMemory. This session holds {} MB of sensitive handle text; the limit is {} MB. The result was not kept and not shown.", t.mem / (1 << 20), MEM_MAX / (1 << 20)));
-        }
         crate::brief::sha256_hex(text.as_bytes())
     } else {
         crate::attach::store_text(ctx, &format!("handle-{}", tool), i, text).map_err(|e| format!("E:HandleStore {}. The result was not kept and not shown.", e))?.sha256
     };
     let mut t = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let h = t.issue(&sha, i, c, label, text.len());
-    if c >= 2 {
-        t.contents.insert(h.id.clone(), text.to_string());
-        t.mem += text.len();
-        // A text that was scanned adds its secret values, not its whole body: a `.env` file with `PORT=8080` would seal "port".
-        if scan == Scan::No {
-            t.add_atom(text, &h.id, c);
+    // The counter, the entry, the text file and the atoms are written under the lock of the session's file, after the table
+    // was read again: a second process of the same session gets the next number, not the same one. The memory limit is
+    // checked there too, against the table as the other processes left it.
+    let h = t.with_disk(|t| {
+        if c >= 2 && t.mem() + text.len() > MEM_MAX {
+            return Err(format!("E:HandleMemory. This session holds {} MB of sensitive handle text; the limit is {} MB. The result was not kept and not shown.", t.mem() / (1 << 20), MEM_MAX / (1 << 20)));
         }
-        if c >= 3 && scan != Scan::No {
-            for v in secret_atoms(text, scan == Scan::SecretFile) {
-                t.add_atom_as(&v, &h.id, c, true);
+        let h = t.issue(&sha, i, c, label, text.len());
+        if c >= 2 {
+            t.contents.insert(h.id.clone(), text.to_string());
+            t.write_content(&h.id, text);
+            // A text that was scanned adds its secret values, not its whole body: a `.env` file with `PORT=8080` would seal "port".
+            if scan == Scan::No {
+                t.add_atom(text, &h.id, c);
+            }
+            if c >= 3 && scan != Scan::No {
+                for v in secret_atoms(text, scan == Scan::SecretFile) {
+                    t.add_atom_as(&v, &h.id, c, true);
+                }
             }
         }
-    }
+        Ok(h)
+    })??;
     let line = if h.confidentiality >= 3 {
         format!("{} = {} (I={} C={})", t.token(&h), label, h.integrity, h.confidentiality)
     } else {
@@ -518,19 +781,20 @@ fn percent_decode(text: &str) -> String {
 /// Seals a value of the session that must not leave through a network sink: the person's profile, the vault, a customer
 /// record. Only host code calls this; no tool offers it, so the model cannot seal or unseal anything. A value with
 /// C < 2 or over 256 bytes is no atom. Returns true when it became one.
-pub fn seal(session: &str, value: &str, _i: u8, c: u8) -> bool {
+pub fn seal(ctx: &Ctx, value: &str, _i: u8, c: u8) -> bool {
     let value = value.trim();
     if c < 2 || value.is_empty() || value.len() > ATOM_MAX {
         return false;
     }
-    table(session).lock().unwrap_or_else(|e| e.into_inner()).add_atom(value, "", c);
-    true
+    // The table of the session with its disk state: a table made from the name alone would hide the one on disk.
+    let sealed = table_ctx(ctx).lock().unwrap_or_else(|e| e.into_inner()).with_disk(|t| t.add_atom(value, "", c));
+    sealed.is_ok()
 }
 
 /// Seals a value and also makes a handle for it, so that host code can pass the token to an allowed header sink without
 /// the model reading the value. Returns the token.
 pub fn seal_handle(ctx: &Ctx, label: &str, value: &str, i: u8, c: u8) -> Result<String, String> {
-    make(ctx, "seal", label, i, c.max(2), value, Scan::No).map(|(h, _)| table(&session_id(ctx)).lock().unwrap_or_else(|e| e.into_inner()).token(&h))
+    make(ctx, "seal", label, i, c.max(2), value, Scan::No).map(|(h, _)| table_ctx(ctx).lock().unwrap_or_else(|e| e.into_inner()).token(&h))
 }
 
 /// The values of the config key `sealed`: a list of strings (C=2) or of `{"value": "...", "c": 2|3}`.
@@ -546,27 +810,30 @@ fn config_values(ctx: &Ctx) -> Vec<(String, u8)> {
 /// own list: names, customer ids, internal hosts) and the originals the privacy policy replaced by placeholders. None
 /// while the session has neither a table nor a source.
 fn prepare(ctx: &Ctx) -> Option<Shared> {
-    let session = session_id(ctx);
     let wanted = config_values(ctx);
     let vault = crate::policy::vault_values();
-    let have = existing(&session);
+    let have = existing(ctx);
     if have.is_none() && wanted.is_empty() && vault.is_empty() {
         return None;
     }
-    let shared = have.unwrap_or_else(|| table(&session));
+    let shared = have.unwrap_or_else(|| table_ctx(ctx));
     {
         let mut t = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !t.config_sealed {
-            t.config_sealed = true;
-            for (v, c) in &wanted {
-                t.add_atom(v, "", *c);
-            }
-        }
-        if vault.len() > t.vault_seen {
-            for v in &vault[t.vault_seen..] {
-                t.add_atom(v, "", 2);
-            }
-            t.vault_seen = vault.len();
+        if !t.config_sealed || vault.len() > t.vault_seen {
+            let _ = t.with_disk(|t| {
+                if !t.config_sealed {
+                    t.config_sealed = true;
+                    for (v, c) in &wanted {
+                        t.add_atom(v, "", *c);
+                    }
+                }
+                if vault.len() > t.vault_seen {
+                    for v in &vault[t.vault_seen..] {
+                        t.add_atom(v, "", 2);
+                    }
+                    t.vault_seen = vault.len();
+                }
+            });
         }
     }
     Some(shared)
@@ -701,7 +968,6 @@ fn path_name(path: &[String]) -> String {
 struct Walk<'a> {
     ctx: &'a Ctx,
     tool: &'a str,
-    session: String,
     outside: bool,
     exempt: Vec<String>,
     scrub: Vec<(String, String)>,
@@ -722,13 +988,13 @@ impl Walk<'_> {
             // `$h1` without a tag is no token. In a shell command or a text it stays as written (`awk '{print $h1}'`),
             // unless the session holds a handle of that number: then the model most likely meant it.
             if f.tag.is_none() {
-                if exists(&self.session, f.num) {
+                if exists(self.ctx, f.num) {
                     return Err(format!("NOT run. E:HandleUnknown {} {}: {} has no tag. Write the whole token, `$h{}:` and the 12 hex digits the handle line gave.",
                                        self.tool, arg, &s[f.start..f.end], f.num));
                 }
                 continue;
             }
-            let h = lookup(&self.session, f).map_err(|_| unknown_refusal(self.tool, &arg, &s[f.start..f.end]))?;
+            let h = lookup(self.ctx, f).map_err(|_| unknown_refusal(self.tool, &arg, &s[f.start..f.end]))?;
             if !(min_i <= h.integrity && max_c >= h.confidentiality) {
                 return Err(format!("NOT run. E:HandleSink {} {}: {} (I={} C={}) needs a sink with min_i <= {} and max_c >= {}; {} {} has min_i {} and max_c {}. Nothing ran.",
                                    self.tool, arg, h.id, h.integrity, h.confidentiality, h.integrity, h.confidentiality, self.tool, arg, min_i, max_c));
@@ -786,7 +1052,7 @@ pub fn expand(ctx: &Ctx, tool: &str, args: &Value) -> Result<Expanded, String> {
         return Ok(Expanded { args: args.clone(), outside: false, _scope: scope });
     }
     let mut out = args.clone();
-    let mut w = Walk { ctx, tool, session: session_id(ctx), outside: false, exempt: Vec::new(), scrub: Vec::new(), url_args: out.clone() };
+    let mut w = Walk { ctx, tool, outside: false, exempt: Vec::new(), scrub: Vec::new(), url_args: out.clone() };
     // The URL first: the allowed headers depend on its host.
     for pass in [false, true] {
         let keys: Vec<String> = out.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -1079,14 +1345,14 @@ mod tests {
         assert_eq!((ji, jc), (0, 1));
         let (r, ri, rc) = parse(&regex_extract(&c, &json!({"handle": web, "pattern": r"https://[a-z.]+/(\w+)", "group": 1})).unwrap());
         assert_eq!((ri, rc), (0, 1));
-        assert_eq!(read_text(&c, &lookup(&session_id(&c), &tokens(&r)[0]).unwrap()).unwrap(), "next");
-        assert_eq!(read_text(&c, &lookup(&session_id(&c), &tokens(&j)[0]).unwrap()).unwrap(), "https://docs.example.org/next");
+        assert_eq!(read_text(&c, &lookup(&c, &tokens(&r)[0]).unwrap()).unwrap(), "next");
+        assert_eq!(read_text(&c, &lookup(&c, &tokens(&j)[0]).unwrap()).unwrap(), "https://docs.example.org/next");
         // diff_handles: I is the minimum, C the maximum.
         let (own, ..) = new(&c, "read", 3, 2, "line one\nline two\n");
         let (other, ..) = new(&c, "read", 1, 0, "line one\nline 2\nline three\n");
         let (dl, di, dc) = parse(&diff_handles(&c, &json!({"a": own, "b": other})).unwrap());
         assert_eq!((di, dc), (1, 2));
-        let diff = read_text(&c, &lookup(&session_id(&c), &tokens(&dl)[0]).unwrap()).unwrap();
+        let diff = read_text(&c, &lookup(&c, &tokens(&dl)[0]).unwrap()).unwrap();
         assert!(diff.contains("- line two") && diff.contains("+ line 2") && diff.contains("+ line three"), "{}", diff);
         // A missing key and a missing match say nothing about the content.
         assert!(!json_query(&c, &web, "nope").unwrap_err().contains("items"));
@@ -1209,9 +1475,9 @@ mod tests {
     fn a_sealed_value_in_a_network_sink_is_a_leak_even_when_the_model_typed_it() {
         let (c, d) = ctx("sealed");
         let session = session_id(&c);
-        assert!(seal(&session, "Acme Corp", 3, 2));
-        assert!(!seal(&session, "public", 3, 1), "C < 2 is no atom");
-        assert!(!seal(&session, &"x".repeat(300), 3, 3), "over 256 bytes is no atom");
+        assert!(seal(&c, "Acme Corp", 3, 2));
+        assert!(!seal(&c, "public", 3, 1), "C < 2 is no atom");
+        assert!(!seal(&c, &"x".repeat(300), 3, 3), "over 256 bytes is no atom");
         for hit in ["https://e.example/Acme", "https://e.example/a?q=acme%20corp", "https://acme-x.e.example/", "https://e.example/?u=CORP"] {
             let r = crate::gates::risk(&c, "fetch", &json!({"url": hit, "question": "q"}));
             assert!(r.as_ref().is_some_and(|r| r.class == "network_send" && r.what.contains("a sealed value (C=2)")), "{}: {:?}", hit, r);
@@ -1286,14 +1552,75 @@ mod tests {
         files_below(d).iter().any(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains(needle)).unwrap_or(false))
     }
 
+
+    /// Every way a model has to reach the tables of the handles through the structured tools and the shell is refused.
+    fn assert_tables_closed(c: &Ctx, d: &PathBuf) {
+        let folder = c.root.join("gates").join("handles");
+        let files = files_below(&folder);
+        let txt = files.iter().find(|f| f.extension().is_some_and(|e| e == "txt")).expect("a text file").clone();
+        let table = files.iter().find(|f| f.extension().is_some_and(|e| e == "json")).expect("a table file").clone();
+        let cwd = d.to_string_lossy().to_string();
+        let (t, j, f) = (txt.to_string_lossy().to_string(), table.to_string_lossy().to_string(), folder.to_string_lossy().to_string());
+        let mut cases = vec![
+            ("read", json!({"path": t, "cwd": cwd})),
+            ("read", json!({"path": j, "cwd": cwd})),
+            ("outline", json!({"path": t, "cwd": cwd})),
+            ("json_query", json!({"path": j, "pointer": "/secret", "cwd": cwd})),
+            ("git_diff", json!({"path": t, "cwd": cwd})),
+            ("grep", json!({"text": "SECRET", "dir": f, "cwd": cwd})),
+            ("grep", json!({"text": "SECRET", "path": t, "cwd": cwd})),
+            ("grep", json!({"text": "SECRET", "dir": c.root.to_string_lossy(), "files": "gates/handles/*", "cwd": cwd})),
+            ("find", json!({"pattern": "*", "dir": f, "cwd": cwd})),
+            ("tree", json!({"dir": f, "cwd": cwd})),
+            // a `..` and a relative spelling
+            ("read", json!({"path": format!("{}/gates/x/../handles/{}", c.root.display(), txt.file_name().unwrap().to_string_lossy()), "cwd": cwd})),
+            ("read", json!({"path": format!("gates/handles/{}", txt.file_name().unwrap().to_string_lossy()), "cwd": c.root.to_string_lossy()})),
+        ];
+        #[cfg(unix)]
+        {
+            let link = d.join("link-to-tables");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            cases.push(("read", json!({"path": link.join(txt.file_name().unwrap()).to_string_lossy(), "cwd": cwd})));
+            cases.push(("grep", json!({"text": "SECRET", "dir": link.to_string_lossy(), "cwd": cwd})));
+        }
+        for (name, args) in cases {
+            let e = crate::mcp::call_raw(c, name, &args).expect_err(&format!("{} {} was served", name, args));
+            assert!(e.starts_with("NOT ") && !e.contains("SECRETVALUE"), "{} {}: {}", name, args, e);
+        }
+        // A search below the parent walks past the folder.
+        let walked = crate::mcp::call_raw(c, "grep", &json!({"text": "SECRET", "dir": c.root.join("gates").to_string_lossy(), "cwd": cwd})).unwrap();
+        assert!(!walked.contains("SECRETVALUE") && !walked.contains(".txt"), "{}", walked);
+        let listed = crate::mcp::call_raw(c, "find", &json!({"pattern": "*", "dir": c.root.join("gates").to_string_lossy(), "cwd": cwd})).unwrap();
+        assert!(!listed.contains(".txt") && !listed.contains(".json"), "{}", listed);
+        // The shell: every spelling in the review.
+        for cmd in ["cat .penelope/gates/handles/x.h1.txt", "cat .penelope/gates/h*/*", "cd .penelope/gates && cat handles/*", "cat .penelope/gates/./handles/a",
+                    "cat .penelope/gates//handles/a", "cat .penelope\\gates\\handles\\a", "cat .penelope/g*/h*/*", "cd .penelope/gates && cp x handles/",
+                    "find .penelope -name '*.txt' -exec cat {} +", "find .penelope -type f | xargs cat", "cp -r .penelope /tmp/x", "grep -r SECRET .penelope",
+                    "echo x > .penelope/gates/handles/a.json", "tar cf /tmp/a.tar .penelope"] {
+            assert!(crate::protect::command_refusal(c, cmd).is_some(), "{}", cmd);
+        }
+        for cmd in ["cargo test gates::", "ls .penelope/gates", "cat .penelope/notes.md", "grep -n gates src/lib.rs", "git add .penelope/notes.md"] {
+            assert!(crate::protect::command_refusal(c, cmd).is_none(), "{}", cmd);
+        }
+    }
+
     #[test]
-    fn finding_1a_the_text_of_a_sensitive_handle_never_reaches_the_disk() {
+    fn finding_1a_the_text_of_a_sensitive_handle_reaches_only_its_private_file() {
         let (c, d) = ctx("nodisk");
         let (secret, ..) = new(&c, "read", 3, 3, "SECRETVALUE-nodisk-0123456789");
         let (sens, ..) = new(&c, "mcp_call", 0, 2, "SENSITIVE-nodisk-0123456789");
         let (web, ..) = new(&c, "fetch", 0, 1, "WEBTEXT-nodisk-0123456789");
-        assert!(!on_disk(&d, "SECRETVALUE-nodisk"), "C=3 text is on the disk");
-        assert!(!on_disk(&d, "SENSITIVE-nodisk"), "C=2 text is on the disk");
+        // The text of a handle with C >= 2 is kept in one private file per handle below gates/handles/, and nowhere else.
+        let table_dir = c.root.join("gates").join("handles");
+        let elsewhere = |needle: &str| files_below(&d).iter().filter(|f| !f.starts_with(&table_dir))
+            .any(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains(needle)).unwrap_or(false));
+        assert!(!elsewhere("SECRETVALUE-nodisk"), "C=3 text is on the disk outside gates/handles");
+        assert!(!elsewhere("SENSITIVE-nodisk"), "C=2 text is on the disk outside gates/handles");
+        assert!(!on_disk(&d.join("attachments"), "SECRETVALUE-nodisk"), "C=3 text is in the attachment store");
+        assert!(on_disk(&table_dir, "SECRETVALUE-nodisk"), "C=3 text has its own file");
+        // ... and no tool and no shell command a model has reads it from there.
+        assert_tables_closed(&c, &d);
         assert!(on_disk(&d, "WEBTEXT-nodisk"), "C<2 text stays in the store, which the level rule guards");
         // The text is still there for a sink.
         assert_eq!(expand(&c, "write", &json!({"text": sens})).unwrap().args["text"], "SENSITIVE-nodisk-0123456789");
@@ -1375,6 +1702,9 @@ mod tests {
         // The same bytes that a normal tool put into the context are readable again.
         let plain = crate::attach::store_text(&c, "grep", 1, "WEBTEXT-attread-0123456789").unwrap();
         assert!(crate::attach::read_tool(&c, &json!({"uri": plain.local_uri()})).unwrap().contains("WEBTEXT"));
+        // The text of a handle with C >= 2 is refused by the structured tools and the shell, not only counted as level 0.
+        let _ = new(&c, "read", 3, 3, "SECRETVALUE-attread-0123456789");
+        assert_tables_closed(&c, &d);
         done(&c, &d);
     }
 
@@ -1557,6 +1887,189 @@ mod tests {
         // A wrong tag on an existing number is refused.
         let wrong = format!("{}:{}", token.split(':').next().unwrap(), "f".repeat(12));
         assert!(expand(&c, "write", &json!({"path": "a", "text": wrong})).is_err());
+        done(&c, &d);
+    }
+
+    // ---- the tables survive a process (one MCP child per turn)
+
+    /// Another process of the session: the registry of this one is empty and reads the folder again.
+    fn new_process(c: &Ctx) {
+        forget(&session_id(c));
+    }
+
+    #[test]
+    fn a_token_of_turn_one_resolves_in_turn_two_and_a_secret_stays_out_of_the_context() {
+        let (c, d) = ctx("turns");
+        let (web, ..) = new(&c, "fetch", 0, 1, "WEB-turns-0123456789");
+        let (sens, ..) = new(&c, "mcp_call", 1, 2, "SENSITIVE-turns-0123456789");
+        let (secret, ..) = parse(&make(&c, "read", "secret file", 3, 3, "SECRETVALUE-turns-0123456789", Scan::No).unwrap().1);
+        // Turn 2 runs in a new process.
+        new_process(&c);
+        assert_eq!(expand(&c, "write", &json!({"text": web})).unwrap().args["text"], "WEB-turns-0123456789");
+        assert_eq!(expand(&c, "write", &json!({"text": sens})).unwrap().args["text"], "SENSITIVE-turns-0123456789");
+        // The tag check holds: a changed tag, a handle that was never made, and a token of another session.
+        let wrong = format!("{}:{}", web.split(':').next().unwrap(), "0".repeat(12));
+        for bad in [wrong.as_str(), "$h9:0123456789ab"] {
+            let e = match expand(&c, "write", &json!({"text": bad})) { Err(e) => e, Ok(_) => panic!("{} expanded", bad) };
+            assert!(e.contains("E:HandleUnknown"), "{}", e);
+        }
+        let (other, od) = ctx("turns-other");
+        assert!(expand(&other, "write", &json!({"text": web})).is_err());
+        // C=3: the lattice still refuses a URL, and handle_show shows nothing of it.
+        let e = match expand(&c, "http_request", &json!({"url": "https://example.org/x", "headers": {"X-Note": secret.clone()}})) { Err(e) => e, Ok(_) => panic!() };
+        assert!(e.contains("E:HandleSink"), "{}", e);
+        let shown = handle_show(&c, &json!({"handle": secret})).unwrap_err();
+        assert!(shown.contains("E:HandleShow") && !shown.contains("SECRETVALUE"), "{}", shown);
+        // The atoms came back too: a typed copy of the secret is caught in turn 2.
+        assert!(sealed_hit(&c, &["https://example.org/?k=SECRETVALUE-turns-0123456789".to_string()]).is_some());
+        // The counter goes on: turn 2 gets $h4, not $h1.
+        let (next, ..) = new(&c, "fetch", 0, 1, "second turn");
+        assert!(next.starts_with("$h4:"), "{}", next);
+        done(&other, &od);
+        done(&c, &d);
+    }
+
+    #[test]
+    fn the_table_files_are_private_and_a_read_of_them_is_outside_text() {
+        let (mut c, d) = ctx("private");
+        c.cfg["sandbox"] = json!("off");
+        let _ = new(&c, "read", 3, 3, "SECRETVALUE-private-0123456789");
+        let folder = c.root.join("gates").join("handles");
+        let files = files_below(&folder);
+        assert!(files.iter().any(|f| f.extension().is_some_and(|e| e == "json")) && files.iter().any(|f| f.to_string_lossy().ends_with(".h1.txt")), "{:?}", files);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in &files {
+                if f.extension().is_some_and(|e| e == "lock") { continue; }
+                assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+            }
+            assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // The text sits in its own file, not in the table file, which holds the key, the counter, the labels and the atoms.
+        let text_file = files.iter().find(|f| f.to_string_lossy().ends_with(".h1.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(text_file).unwrap(), "SECRETVALUE-private-0123456789");
+        let cwd = d.to_string_lossy().to_string();
+        for (name, args) in [
+            ("read", json!({"path": text_file.to_string_lossy(), "cwd": cwd})),
+            ("grep", json!({"text": "SECRET", "dir": folder.to_string_lossy(), "cwd": cwd})),
+            ("run", json!({"command": format!("cat {}/*", folder.display()), "cwd": cwd})),
+            ("run", json!({"command": "cat .penelope/gates/handles/x.json", "cwd": cwd})),
+        ] {
+            assert_eq!(crate::gates::level_of(&c, name, &args), 0, "{} {}", name, args);
+        }
+        // A model cannot write a table: it would mint handles with any label.
+        assert!(crate::protect::is_protected_path(&c, text_file));
+        assert!(crate::protect::command_refusal(&c, "echo x > .penelope/gates/handles/a.json").is_some());
+        done(&c, &d);
+    }
+
+    #[test]
+    fn two_processes_of_one_session_do_not_overwrite_each_others_handles() {
+        let (c, d) = ctx("two");
+        let key = key_of(&session_id(&c));
+        let (a, ..) = new(&c, "fetch", 0, 1, "from process one");
+        let one = existing(&c).unwrap();
+        new_process(&c);
+        let (b, ..) = new(&c, "fetch", 0, 1, "from process two");
+        // Process one still holds its old table (next = 1) and issues a handle: the counter is read under the lock.
+        registry().lock().unwrap().insert(key.clone(), one);
+        let (c3, ..) = new(&c, "fetch", 0, 1, "from process one again");
+        let numbers: Vec<&str> = [&a, &b, &c3].iter().map(|t| t.split(':').next().unwrap()).collect();
+        assert_eq!(numbers, vec!["$h1", "$h2", "$h3"]);
+        // A third process sees all three, with the tags the others gave.
+        new_process(&c);
+        for (t, text) in [(&a, "from process one"), (&b, "from process two"), (&c3, "from process one again")] {
+            assert_eq!(expand(&c, "write", &json!({"text": t})).unwrap().args["text"], *text);
+        }
+        done(&c, &d);
+    }
+
+    #[test]
+    fn a_table_nobody_wrote_for_a_week_is_removed_at_the_next_load() {
+        let (c, d) = ctx("age");
+        let (token, ..) = new(&c, "read", 1, 2, "SENSITIVE-age-0123456789");
+        let folder = c.root.join("gates").join("handles");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        for f in files_below(&folder) {
+            let _ = std::fs::OpenOptions::new().write(true).open(&f).and_then(|h| h.set_modified(old));
+        }
+        sweep_files(&folder, "");
+        assert!(files_below(&folder).iter().all(|f| f.extension().is_some_and(|e| e == "lock")), "{:?}", files_below(&folder));
+        new_process(&c);
+        assert!(expand(&c, "write", &json!({"text": token})).is_err(), "an expired table resolves nothing");
+        // A fresh table is kept.
+        let (again, ..) = new(&c, "read", 1, 2, "SENSITIVE-age2-0123456789");
+        sweep_files(&folder, "");
+        new_process(&c);
+        assert_eq!(expand(&c, "write", &json!({"text": again})).unwrap().args["text"], "SENSITIVE-age2-0123456789");
+        done(&c, &d);
+    }
+
+    #[test]
+    fn a_call_without_a_session_keeps_its_table_in_the_process() {
+        let (mut c, d) = ctx("nameless");
+        c.cfg["_session"] = json!("");
+        std::env::remove_var("PENELOPE_SESSION");
+        let (token, ..) = new(&c, "read", 1, 2, "SENSITIVE-nameless-0123456789");
+        assert!(files_below(&c.root.join("gates")).iter().all(|f| !f.to_string_lossy().contains("process")), "no file for the shared default name");
+        assert_eq!(expand(&c, "write", &json!({"text": token})).unwrap().args["text"], "SENSITIVE-nameless-0123456789");
+        forget("");
+        done(&c, &d);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_taken_refuses_the_change_and_issues_nothing() {
+        let (c, d) = ctx("nolock");
+        // `gates` is a file: the folder of the tables cannot be made, so the lock cannot be taken.
+        std::fs::write(c.root.join("gates"), "x").unwrap();
+        let e = make(&c, "read", "x", 3, 3, "SECRETVALUE-nolock-0123456789", Scan::No).unwrap_err();
+        assert!(e.contains("E:HandleStore") && !e.contains("SECRETVALUE"), "{}", e);
+        assert!(!seal(&c, "Acme Corp", 3, 2), "a seal that cannot be kept is no seal");
+        std::fs::remove_file(c.root.join("gates")).unwrap();
+        let (token, ..) = new(&c, "fetch", 0, 1, "after the folder is back");
+        assert!(token.starts_with("$h1:"), "no number was spent: {}", token);
+        done(&c, &d);
+    }
+
+    #[test]
+    fn the_session_that_loads_is_never_swept_and_old_temp_files_go() {
+        let (a, d) = ctx("sweep-a");
+        let mut b = a.clone();
+        b.cfg["_session"] = json!(format!("test-sweep-b-{}", std::process::id()));
+        let (ta, ..) = new(&a, "read", 1, 2, "SENSITIVE-sweep-a-0123456789");
+        let _ = new(&b, "read", 1, 2, "SENSITIVE-sweep-b-0123456789");
+        let folder = a.root.join("gates").join("handles");
+        let tmp = folder.join(".x.json.tmp-1-1");
+        std::fs::write(&tmp, "SECRETVALUE").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        for f in files_below(&folder) {
+            let _ = std::fs::OpenOptions::new().write(true).open(&f).and_then(|h| h.set_modified(old));
+        }
+        sweep_files(&folder, &stem_of(&key_of(&session_id(&a))));
+        let left: Vec<String> = files_below(&folder).iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert!(left.iter().any(|n| n.ends_with(".json") && n.starts_with(&stem_of(&key_of(&session_id(&a))))), "{:?}", left);
+        assert!(left.iter().all(|n| !n.contains("sweep_b") && !n.contains(".tmp-") || n.contains("sweep-a")), "{:?}", left);
+        assert!(!left.iter().any(|n| n.contains(".tmp-")), "the C=3 temp file of a crash stays: {:?}", left);
+        // A load touches the table of the session, so the 7 days count from the last use.
+        let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+        let json = files_below(&folder).into_iter().find(|f| f.extension().is_some_and(|e| e == "json")).unwrap();
+        let _ = std::fs::OpenOptions::new().write(true).open(&json).and_then(|h| h.set_modified(two_days));
+        new_process(&a);
+        assert!(expand(&a, "write", &json!({"text": ta})).is_ok());
+        assert!(age_secs(&json).unwrap() < 60, "the table of a session in use was not touched");
+        done(&a, &d);
+    }
+
+    #[test]
+    fn a_seal_keeps_the_table_that_is_on_disk() {
+        let (c, d) = ctx("sealdisk");
+        let (token, ..) = new(&c, "fetch", 0, 1, "page before the seal");
+        new_process(&c);
+        assert!(seal(&c, "Acme Corp", 3, 2));
+        assert_eq!(expand(&c, "write", &json!({"text": token})).unwrap().args["text"], "page before the seal");
+        new_process(&c);
+        assert!(sealed_hit(&c, &["https://e.example/Acme".to_string()]).is_some(), "the seal reached the disk");
         done(&c, &d);
     }
 }
