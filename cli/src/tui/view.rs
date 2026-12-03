@@ -14,9 +14,9 @@ use ratatui::Frame;
 /// Added lines. The palette of a mod has no green, so this one stays fixed.
 const GREEN: art::Rgb = (0x7F, 0xD1, 0x8B);
 
-/// Loom shuttle pulse frames (replaces generic Braille spinner and respects reduced motion & ASCII mode).
-const LOOM_PULSE: [&str; 4] = ["◆", "◈", "◇", "◈"];
-const LOOM_PULSE_ASCII: [&str; 4] = ["@", "*", "o", "*"];
+/// Smooth Loom shuttle wave frames (replaces generic Braille spinner and respects reduced motion & ASCII mode).
+const LOOM_PULSE: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▄", "▂"];
+const LOOM_PULSE_ASCII: [&str; 8] = ["~", "-", "=", "^", "=", "-", "_", "-"];
 
 pub(super) fn fg(c: art::Rgb) -> Style {
     Style::default().fg(col(c))
@@ -270,7 +270,15 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
         used = width(&text) + 4;
     } else if let Some(since) = app.busy {
         let working = app.mood() == Mood::Working;
-        let text = format!("{} {} {}s", spinner(app), if working { "a tool runs" } else { "Penelope thinks" }, since.elapsed().as_secs());
+        let est_tok = app.live_chars / 4;
+        let tok_part = if est_tok > 0 { format!(" · ~{} tok", num(est_tok)) } else { String::new() };
+        let text = format!(
+            "{} {} {}s{}",
+            spinner(app),
+            if working { "a tool runs" } else { "Penelope thinks" },
+            since.elapsed().as_secs(),
+            tok_part
+        );
         put(f, area, area.x + 2, area.y, &text, fg(SEA));
         put(f, area, area.x + 4 + width(&text) as u16, area.y, "esc stops", fg(DIM));
         used = width(&text) + 15;
