@@ -314,6 +314,8 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub tokens: (u64, u64),
+    /// Characters streamed during the active turn (for live ~token estimation next to the thinking wave).
+    pub live_chars: u64,
     pub turns: u64,
     pub tool_calls: u64,
     pub trail: Vec<String>,
@@ -545,7 +547,7 @@ impl App {
             palette: art::Palette::DEFAULT, layout: mods::Layout::Side, keys: mods::Keys::default(), mod_name: None, mod_restore: None, mod_startup: None, ui: mods::Ui::default(), panel: panel::Panel::default(), panel_focus: 0,
             panel_hits: std::cell::RefCell::new(Vec::new()), turn_base: (0, 0),
             chat: Some(person_chat()), cancel: Arc::new(AtomicBool::new(false)), announced_clicks: std::collections::HashSet::new(), pid: Arc::new(AtomicU32::new(0)), tx, rx,
-            tokens: (0, 0), turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(),
+            tokens: (0, 0), live_chars: 0, turns: 0, tool_calls: 0, trail: Vec::new(), learned: Vec::new(), side: Side::default(),
             approve_dir, allow_all: false, seen: HashSet::new(), shot: false, quit: false, session_id: None, tabs: Vec::new(), setup: false,
             intro: Instant::now(), context_refs: Vec::new(), login: None, delete_armed: None, tip: 0,
             plugin_rows: Vec::new(), plugin_armed: None, model_cache: HashMap::new(), model_source: String::new(), models_fetching: HashSet::new(),
@@ -1778,6 +1780,7 @@ impl App {
         }
         self.save_checkpoint();
         self.turn_base = self.tokens;
+        self.live_chars = 0;
         let mut chat = self.chat.take().unwrap_or_else(person_chat);
         self.cancel = chat.cancel.clone();
         self.pid = chat.pid.clone();
@@ -1945,11 +1948,13 @@ impl App {
                     self.note("◆", "memory", way, art::SEA);
                 }
                 Msg::Turn(TurnEvent::Thinking(t)) => {
+                    self.live_chars = self.live_chars.saturating_add(t.chars().count() as u64);
                     self.thinking.push_str(&text::clean(&t));
                     let excess = self.thinking.chars().count().saturating_sub(600);
                     if excess > 0 { self.thinking = self.thinking.chars().skip(excess).collect(); }
                 }
                 Msg::Turn(TurnEvent::Delta(t)) => {
+                    self.live_chars = self.live_chars.saturating_add(t.chars().count() as u64);
                     let clean = text::clean(&t);
                     self.thinking.clear();
                     match self.items.last_mut() {
@@ -2091,7 +2096,9 @@ impl App {
                         self.adopt_checkpoints(&id);
                     }
                     self.chat = Some(*chat);
+                    let elapsed_secs = self.busy.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                     self.busy = None;
+                    self.live_chars = 0;
                     self.streaming = false;
                     if self.turns > 0 && self.turns % 4 == 0 { self.show_tip(); }
                     let failed = result.is_err();
@@ -2117,6 +2124,30 @@ impl App {
                     }
                     if let Some(line) = self.edit_summary() {
                         self.note("◆", "edits", line, art::SEA);
+                    }
+                    if !failed {
+                        let turn_in = self.tokens.0.saturating_sub(self.turn_base.0);
+                        let turn_out = self.tokens.1.saturating_sub(self.turn_base.1);
+                        let dur = if elapsed_secs >= 60 {
+                            let mins = elapsed_secs / 60;
+                            let rem = elapsed_secs % 60;
+                            if rem > 0 { format!("{} Min. {} s", mins, rem) } else { format!("{} Min.", mins) }
+                        } else if elapsed_secs == 0 {
+                            "< 1 s".to_string()
+                        } else {
+                            format!("{} s", elapsed_secs)
+                        };
+                        self.note(
+                            "◆",
+                            "worked",
+                            format!("Penelope hat gearbeitet für {} · {} ein · {} aus", dur, turn_in, turn_out),
+                            art::ASH,
+                        );
+                        if !cfg!(test) && self.ctx.cfg["sound"].as_bool().unwrap_or(true) {
+                            use std::io::Write;
+                            let _ = std::io::stdout().write_all(b"\x07");
+                            let _ = std::io::stdout().flush();
+                        }
                     }
                     self.scroll = 0;
                     // The lasting rules of this session go to the shared memory at its end, without a model call.
@@ -4371,6 +4402,16 @@ mod tests {
         let mut a = app();
         let text = screen(&mut a, 120, 40);
         assert!(text.contains("P E N E L O P E"), "{}", text);
+    }
+
+    #[test]
+    fn active_turn_shows_live_token_counter_beside_thinking_wave() {
+        let mut a = app();
+        a.items.push(Item::User("ping".into()));
+        a.busy = Some(Instant::now());
+        a.live_chars = 480; // ~120 tok
+        let out = screen(&mut a, 120, 40);
+        assert!(out.contains("Penelope thinks") && out.contains("~120 tok"), "{}", out);
     }
 
     #[test]
