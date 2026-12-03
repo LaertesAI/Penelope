@@ -1296,9 +1296,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
         Overlay::Ask { dialog, .. } => super::ask::draw(f, area, dialog, penelope_core::ask::now_secs()),
         Overlay::Sessions { sel, archived, ask } => super::sessions_ui::draw(f, area, app, *sel, *archived, ask),
         Overlay::Graph(view) => super::graph::draw(f, area, view),
-        Overlay::Brain { scroll } => {
-            let body = penelope_core::brain::ascii(&app.ctx);
-            let lines: Vec<&str> = body.lines().collect();
+        Overlay::Brain { lines, scroll } => {
             let widest = lines.iter().map(|l| width(l)).max().unwrap_or(40) as u16;
             let inner = dialog(f, area, "The brain · the memory map as a graph", (widest + 6).clamp(56, 104), lines.len() as u16 + 7);
             let h = inner.height.saturating_sub(1).max(1) as usize;

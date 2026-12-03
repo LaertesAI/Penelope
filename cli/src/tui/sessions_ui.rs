@@ -130,7 +130,7 @@ impl App {
                     text.pop();
                     set(self, sel, archived, Ask::Rename(text));
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if !key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL) && !key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::ALT) => {
                     text.push(c);
                     set(self, sel, archived, Ask::Rename(text));
                 }
