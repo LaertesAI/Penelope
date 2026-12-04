@@ -217,9 +217,9 @@ pub fn decode_bytes(frame: &[u8]) -> Result<DecodedFrame, String> {
             "LTP frame payload_len {payload_len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
         ));
     }
-    if frame.len() < HEADER_LEN + payload_len {
+    if frame.len() != HEADER_LEN + payload_len {
         return Err(format!(
-            "truncated LTP payload: got {}, expected {}",
+            "LTP frame length mismatch: got {} payload bytes, expected {}",
             frame.len() - HEADER_LEN,
             payload_len
         ));
@@ -385,5 +385,22 @@ mod tests {
         let secs = start.elapsed().as_secs_f64().max(1e-6);
         let fps = (frames as f64) / secs;
         assert!(fps > 5_000.0, "expected fast codec even in unoptimized debug build, got {fps:.0} fps");
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() {
+        let pkt = KnowledgePacket::new(
+            "t-trail",
+            0,
+            2,
+            "utis",
+            "orchestrator",
+            None,
+            serde_json::json!({"ok": true}),
+        );
+        let mut frame = encode_packet(MsgKind::TaskDispatch, &pkt, false).expect("encode");
+        frame.extend_from_slice(&[0xDE, 0xAD]);
+        let err = decode_bytes(&frame).unwrap_err();
+        assert!(err.contains("length mismatch"), "unexpected err: {err}");
     }
 }
