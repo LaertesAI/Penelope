@@ -1230,7 +1230,9 @@ mod tests {
     use super::*;
 
     fn ctx(tag: &str) -> Ctx {
-        let root = std::env::temp_dir().join(format!("penelope-board-{}-{}", tag, std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("penelope-board-{}-{}-{}", tag, std::process::id(), n));
         let _ = fs::remove_dir_all(&root);
         let mut c = crate::config::load(&root);
         // The shared memory of the test lives in its own folder, never in the home of the person who runs the tests.

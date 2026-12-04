@@ -40,8 +40,12 @@ fn model(input: &mut dyn BufRead, out: &mut dyn Write, title: &str, cfg: &Value,
     options.push(("custom", "another address in the format of OpenAI"));
     let chosen = choose(input, out, &format!("{}: where does it run?", title), &options, now);
     if chosen == "claude-cli" {
-        let current = if now == "claude-cli" { cfg["model"].as_str().unwrap_or(names[0].0) } else { names[0].0 };
+        let same = now == "claude-cli";
+        let current = if same { cfg["model"].as_str().unwrap_or(names[0].0) } else { names[0].0 };
         let name = choose(input, out, &format!("{}: which model?", title), names, current);
+        if same && name == current {
+            return cfg.clone();
+        }
         let mut v = json!({"kind": "claude-cli", "model": name});
         let level = providers::default_effort("claude-cli", &name);
         if !level.is_empty() { v["effort"] = json!(level); }

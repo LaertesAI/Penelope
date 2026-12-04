@@ -42,6 +42,7 @@ pub mod hooks;
 pub mod checker;
 pub mod claudecli;
 pub mod config;
+pub mod coop;
 pub mod cron;
 pub mod context;
 pub mod create;

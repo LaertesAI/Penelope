@@ -1354,7 +1354,8 @@ mod tests {
 
     #[test]
     fn the_cluster_eval_lowers_the_weak_effort() {
-        let (ctx, d) = ctx("weak-effort");
+        let (mut ctx, d) = ctx("weak-effort");
+        ctx.cfg["weak"]["effort"] = json!("high");
         let cluster = eval_context(&ctx, "cluster");
         assert_eq!(cluster.cfg["weak"]["effort"].as_str(), Some("low"));
         let large = eval_context(&ctx, "large");

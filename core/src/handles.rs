@@ -1474,7 +1474,6 @@ mod tests {
     #[test]
     fn a_sealed_value_in_a_network_sink_is_a_leak_even_when_the_model_typed_it() {
         let (c, d) = ctx("sealed");
-        let session = session_id(&c);
         assert!(seal(&c, "Acme Corp", 3, 2));
         assert!(!seal(&c, "public", 3, 1), "C < 2 is no atom");
         assert!(!seal(&c, &"x".repeat(300), 3, 3), "over 256 bytes is no atom");
