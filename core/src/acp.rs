@@ -588,6 +588,7 @@ fn run_turn_in(ctx: &Ctx, session: &Session, session_id: &str, text: &str, proto
             backend::Event::Tools { .. } => {}
             backend::Event::Compact { .. } => {}      // the compaction shows as its tool call; the note stays in the memory
             backend::Event::Notice(text) => eprintln!("penelope acp: {}", text),
+            backend::Event::Plan(_) | backend::Event::Steered(_) => {}
             backend::Event::Masked(n) => eprintln!("penelope acp: the privacy filter masked {} items in the request", n),
             backend::Event::MaskedAnswer(n) => eprintln!("penelope acp: the privacy filter masked {} items in the answer", n),
             backend::Event::Delta(_) => {

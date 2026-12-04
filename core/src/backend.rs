@@ -63,6 +63,10 @@ pub enum Event {
     Compact { note: String, path: String, before: u64, after: u64 },
     /// A short hint for the person, for example the credits of the Laertes server running low. Never part of the answer.
     Notice(String),
+    /// The live task checklist written by the `plan` tool.
+    Plan(Vec<Value>),
+    /// A user message injected into the running turn between tool calls.
+    Steered(String),
 }
 
 /// The shell tools whose result goes out as `ToolOutput`.
@@ -223,7 +227,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 1. Use the tool run for every shell command. Long output comes back condensed by a weaker model. Ask run_detail for raw lines only when you need them. \
 {} \
 3. Use read for a file you are about to change, then edit for a part of it or write for the whole file. A change waits for the user's yes.{tests} \
-4. For a task with three steps or more, keep the list of steps current with plan. \
+4. For a task with three steps or more, call plan at the start to create the checklist and update plan whenever a step moves to doing or done. \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. At the start of a task, look up the topic with memory_go. \
 6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
 7. {clarify} \
@@ -259,6 +263,8 @@ struct Parse {
     edits: Vec<(String, crate::files::EditStat)>,
     /// The short tool name of each call of this turn, by id: a shell tool's result goes out whole (`ToolOutput`).
     names: Vec<(String, String)>,
+    /// Normalized checklist items for pending `plan` tool calls, keyed by tool call id.
+    plans: Vec<(String, Vec<Value>)>,
     /// The state of Penelope's own MCP server in the `init` line of this turn, as the claude command reports it.
     penelope_tools: Option<String>,
 }
@@ -316,13 +322,17 @@ impl Parse {
                         "tool_use" => {
                             if c["name"].as_str().unwrap_or("").starts_with("mcp__screencodec__") { self.screen_calls += 1; }
                             let name = short_name(c["name"].as_str().unwrap_or(""));
-                            self.names.push((c["id"].as_str().unwrap_or("").to_string(), name.clone()));
+                            let id = c["id"].as_str().unwrap_or("").to_string();
+                            self.names.push((id.clone(), name.clone()));
+                            if name == "plan" {
+                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&c["input"]["items"])));
+                            }
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
-                                self.edits.push((c["id"].as_str().unwrap_or("").to_string(), stat));
+                                self.edits.push((id.clone(), stat));
                             }
-                            if crate::timing::on() { self.tool_at.push((c["id"].as_str().unwrap_or("").to_string(), std::time::Instant::now())); }
-                            on(Event::ToolStart { id: c["id"].as_str().unwrap_or("").to_string(), name, detail: tool_detail(&c["input"]) })
+                            if crate::timing::on() { self.tool_at.push((id.clone(), std::time::Instant::now())); }
+                            on(Event::ToolStart { id, name, detail: tool_detail(&c["input"]) })
                         }
                         _ => {}
                     }
@@ -349,7 +359,11 @@ impl Parse {
                             _ => (None, None, None, None),
                         };
                         let shell = self.names.iter().any(|(nid, n)| *nid == id && OUTPUT_TOOLS.contains(&n.as_str()));
+                        let plan_items = self.plans.iter().position(|(pid, _)| *pid == id).map(|i| self.plans.remove(i).1);
                         on(Event::ToolEnd { id: id.clone(), ok, summary: crate::policy::restore(&first_line(&text)), path, added, removed, diff });
+                        if let (true, Some(items)) = (ok, plan_items) {
+                            on(Event::Plan(items));
+                        }
                         if shell {
                             on(Event::ToolOutput { id, text: output_text(&text) });
                         }
@@ -504,9 +518,12 @@ pub struct Chat {
     history_kind: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cached_tokens: u64,
     pub turns: u64,
     /// Set by another thread to stop the running turn.
     pub cancel: Arc<AtomicBool>,
+    /// Queue of user messages injected mid-turn without interrupting the running tool loop.
+    pub steer: Arc<std::sync::Mutex<Vec<String>>>,
     /// Process id of the running claude command, 0 when none runs.
     pub pid: Arc<AtomicU32>,
     /// The tool calls of the last turn, for the lessons the weaker model draws from them.
@@ -621,9 +638,19 @@ impl Chat {
     }
 
     pub fn new() -> Chat {
-        Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, turns: 0,
-               cancel: Arc::new(AtomicBool::new(false)), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
+        Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0,
+               cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
                eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_lessons: String::new(), last_memory_index: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+    }
+
+    /// Queues a user message to be incorporated between rounds of the currently running turn.
+    pub fn push_steer(&self, text: impl Into<String>) {
+        let trimmed = text.into().trim().to_string();
+        if !trimmed.is_empty() {
+            if let Ok(mut q) = self.steer.lock() {
+                q.push(trimmed);
+            }
+        }
     }
 
     /// The outside text a hand-off carries into its sub-session.
@@ -1182,14 +1209,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             self.session = Some(s.to_string());
         }
         let tin = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        let tcached = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
         let tout = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
         self.input_tokens += tin;
+        self.cached_tokens += tcached;
         self.output_tokens += tout;
         // The result sums every step; the context is the fullest single step. Without step records, the mean per step.
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
-            (tin + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)) / v["num_turns"].as_u64().unwrap_or(1).max(1)
+            (tin + tcached) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
+        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, tcached);
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }
@@ -1423,18 +1452,23 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let cur_turn = self.turns;
         // Both closures report to the interface, so the events go through one shared cell.
         let events = std::cell::RefCell::new(on);
-        // An eval task sets `_max_rounds` from its own `max_steps`; otherwise env, config `max_rounds`, or model profile raises the cap.
+        // An eval task sets `_max_rounds` from its own `max_steps`; explicit 0 means unlimited tool rounds.
         let env_rounds = std::env::var("PENELOPE_MAX_ROUNDS").ok().and_then(|s| s.parse::<u64>().ok());
-        let rounds = ctx.cfg["_max_rounds"].as_u64().filter(|r| (1..=200).contains(r))
-            .or_else(|| env_rounds.filter(|r| (1..=200).contains(r)))
-            .or_else(|| ctx.cfg["max_rounds"].as_u64().filter(|r| (1..=200).contains(r)))
-            .or_else(|| m["max_rounds"].as_u64().filter(|r| (1..=200).contains(r)))
-            .unwrap_or(32) as usize;
+        let raw_rounds = ctx.cfg["_max_rounds"].as_u64()
+            .or(env_rounds)
+            .or_else(|| ctx.cfg["max_rounds"].as_u64())
+            .or_else(|| m["max_rounds"].as_u64());
+        let rounds: usize = match raw_rounds {
+            Some(0) => usize::MAX,
+            Some(n) => n.clamp(1, 1000) as usize,
+            None => 32,
+        };
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
         let eur_base = self.eur_base.unwrap_or(0.0);
         // True while pieces of an answer are on the screen that no finished block has replaced yet.
         let drawn = std::cell::Cell::new(false);
-        let out = crate::llm::run_loop_stream(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
+        let steer_queue = Arc::clone(&self.steer);
+        let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
             &mut |call| {
@@ -1442,7 +1476,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
                 drawn.set(false);
-                (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short_name(&call.name), detail: tool_detail(&call.args) });
+                let short = short_name(&call.name);
+                (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
                 let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
@@ -1488,6 +1523,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     None => (None, None, None, None),
                 };
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: crate::policy::restore(&first_line(&called.0)), path, added, removed, diff });
+                if short == "plan" && called.1 {
+                    (*events.borrow_mut())(Event::Plan(crate::tools::read_plan_items(ctx)));
+                }
                 if OUTPUT_TOOLS.contains(&call.name.as_str()) {
                     (*events.borrow_mut())(Event::ToolOutput { id: call.id.clone(), text: output_text(&called.0) });
                 }
@@ -1498,7 +1536,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
-            }));
+            }),
+            &mut || steer_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default(),
+            &mut |msg| { (*events.borrow_mut())(Event::Steered(msg.to_string())); });
         // The Messages API reported that the credits run low: one hint per change of state, also when the turn failed.
         if let Some(note) = crate::cloud::take_notice() {
             (*events.borrow_mut())(Event::Notice(note));
@@ -1511,6 +1551,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.read_cache = read_cache.into_inner();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
         self.input_tokens += usage.tokens_in;
+        self.cached_tokens += usage.cached;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
         crate::cost::record_cached(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out, usage.cached, 0);
@@ -2122,8 +2163,36 @@ done
             Event::Tools { state, .. } => format!("tools {}", state),
             Event::Compact { note, before, after, .. } => format!("compact {} {} {}", note, before, after),
             Event::Notice(t) => format!("notice {}", t),
+            Event::Plan(items) => format!("plan {}", items.len()),
+            Event::Steered(t) => format!("steered {}", t),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
+    }
+
+    #[test]
+    fn max_rounds_zero_means_unlimited_and_emits_plan_events() {
+        std::env::set_var("PENELOPE_TEST_KEY_UNLIM_PLAN", "test-key-unlim-plan-0123456789");
+        let mut replies: Vec<(u16, String)> = vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "p1", "type": "function", "function": {"name": "plan", "arguments": "{\"items\":[{\"text\":\"step 1\",\"state\":\"doing\"}]}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string()),
+        ];
+        for i in 0..35 {
+            replies.push((200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": format!("t{}", i), "type": "function", "function": {"name": "tree", "arguments": "{}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()));
+        }
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "all 36 done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3}}).to_string()));
+        let (address, _) = crate::llm::fake::serve(replies);
+        let (mut ctx, dir) = endpoint("openai", "openai", &format!("{}/v1", address), "PENELOPE_TEST_KEY_UNLIM_PLAN");
+        ctx.cfg["_max_rounds"] = json!(0);
+        let mut chat = Chat::new();
+        let mut events = Vec::new();
+        let answer = chat.turn_with(&ctx, "work", "", &mut collect(&mut events)).unwrap();
+        assert_eq!(answer, "all 36 done");
+        assert!(events.iter().any(|e| e == "plan 1"), "{:?}", events);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -738,7 +738,41 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
 pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
                        tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
                        exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
-                       mut on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
+                       on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
+    run_loop_stream_steered(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, on_piece, &mut Vec::new, &mut |_| {})
+}
+
+fn append_steer_message(history: &mut Vec<Value>, kind: &str, text: &str) {
+    let prompt = format!("[User message injected during the active run — incorporate this and continue]:\n{}", text);
+    if kind == "anthropic" {
+        if let Some(last) = history.last_mut() {
+            if last["role"] == "user" {
+                match &mut last["content"] {
+                    Value::Array(blocks) => {
+                        blocks.push(json!({"type": "text", "text": prompt}));
+                        return;
+                    }
+                    Value::String(s) => {
+                        s.push_str("\n\n");
+                        s.push_str(&prompt);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    history.push(user_message(&prompt));
+}
+
+/// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
+/// before returning a final reply so injecting a message continues the run instead of aborting it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
+                               tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
+                               exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
+                               mut on_piece: Option<&mut dyn FnMut(Piece)>,
+                               take_steer: &mut dyn FnMut() -> Vec<String>, on_steered: &mut dyn FnMut(&str)) -> Result<String, String> {
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { kind_of(model).to_string() };
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
@@ -797,7 +831,7 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         if reply.calls.is_empty() {
             // A code edit without a check gets one reminder, but only while a round is left for the answer to it.
-            if round + 1 < rounds {
+            if round.saturating_add(1) < rounds {
                 if let Some(reminder) = crate::checker::before_final() {
                     if !reply.text.is_empty() {
                         on_text(&reply.text);          // this text is no answer; the one after the reminder is
@@ -805,6 +839,16 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
                     history.push(user_message(&reminder));
                     continue;
                 }
+            }
+            let steered = take_steer();
+            if !steered.is_empty() && round.saturating_add(1) < rounds {
+                if !reply.text.is_empty() {
+                    on_text(&reply.text);
+                }
+                let joined = steered.join("\n\n");
+                append_steer_message(history, &kind, &joined);
+                on_steered(&joined);
+                continue;
             }
             return Ok(reply.text);
         }
@@ -857,6 +901,12 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         if let Some(done) = after_round() {
             return Ok(done);
+        }
+        let steered = take_steer();
+        if !steered.is_empty() {
+            let joined = steered.join("\n\n");
+            append_steer_message(history, &kind, &joined);
+            on_steered(&joined);
         }
     }
     Err(format!("stopped after {} rounds of tool calls", rounds))
@@ -1056,6 +1106,55 @@ mod tests {
         assert_eq!(seen.len(), 2);
         let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
         assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
+    }
+
+    #[test]
+    fn run_loop_stream_steered_injects_message_and_continues_to_completion() {
+        std::env::set_var("PENELOPE_TEST_KEY_STEER", "test-key-steer-0123456789");
+        let (address, seen) = fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string()),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "incorporated steer"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 6}}).to_string()),
+        ]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_STEER"});
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        let mut pending = vec!["also check tests".to_string()];
+        let mut events = Vec::new();
+        let out = run_loop_stream_steered(
+            &model, "", &mut history, &[], usize::MAX, None, &mut usage,
+            &mut |_| None, &mut || None,
+            &mut |_| ("file contents".to_string(), true), &mut |_| {}, None,
+            &mut || std::mem::take(&mut pending),
+            &mut |msg| events.push(msg.to_string()),
+        ).unwrap();
+        assert_eq!(out, "incorporated steer");
+        assert_eq!(events, vec!["also check tests"]);
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let second_msgs = sent[1].body["messages"].as_array().unwrap();
+        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")));
+    }
+
+    #[test]
+    fn unlimited_rounds_runs_past_32_tool_rounds() {
+        std::env::set_var("PENELOPE_TEST_KEY_UNLIM", "test-key-unlim-0123456789");
+        let mut replies: Vec<(u16, String)> = (0..36).map(|i| {
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "read", "arguments": "{}"}}]}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2}}).to_string())
+        }).collect();
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "finished 36 rounds"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, _) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_UNLIM"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        assert_eq!(out, "finished 36 rounds");
+        assert_eq!(usage.steps, 36);
     }
 
     #[test]

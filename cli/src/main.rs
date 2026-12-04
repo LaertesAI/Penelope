@@ -1797,6 +1797,8 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Compact { note, path, before, after } =>
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
+        backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
+        backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
