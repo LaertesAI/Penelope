@@ -5,6 +5,8 @@
 //! ultra-fast integrity-checked binary framing format with content-addressed storage and a
 //! crash-safe Merkle journal.
 
+pub mod metrics;
+pub mod pipeline;
 pub mod protocol;
 pub mod roles;
 pub mod store;
