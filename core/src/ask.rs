@@ -353,12 +353,17 @@ pub fn ask_in(dir: &Path, qs: &[Question], timeout: u64, confirm: bool) -> Reply
             let _ = fs::remove_file(&req);
             return parse_reply(&answer, qs.len());
         }
+        if crate::modes::current_cancel().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            let _ = fs::remove_file(&req);
+            let _ = fs::remove_file(&ans);
+            return Reply::Closed;
+        }
         if started.elapsed().as_secs() >= timeout {
             let _ = fs::remove_file(&req);
             let _ = fs::remove_file(&ans);          // an answer that came in the same moment is late
             return Reply::TimedOut(timeout);
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

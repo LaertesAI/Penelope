@@ -814,6 +814,9 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         let mut results = Vec::new();
         let mut stop_text: Option<String> = None;
         for call in &reply.calls {
+            if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("stopped".to_string());
+            }
             let (text, ok) = if call.args.is_null() {
                 ("the arguments of this call were no valid JSON. Send the call again with a JSON object.".to_string(), false)
             } else {
