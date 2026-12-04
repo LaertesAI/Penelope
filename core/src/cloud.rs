@@ -33,10 +33,30 @@ pub fn valid_agent_token(token: &str) -> bool {
     token.len() == 44 && token.starts_with("lai_") && token[4..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// `lae_` and the first 8 characters. The rest never reaches a screen or a log.
+/// `pen_desk_` scoped desktop login token (48..=64 URL-safe chars).
+pub fn valid_desktop_token(token: &str) -> bool {
+    token.starts_with("pen_desk_")
+        && (48..=64).contains(&token.len())
+        && token[9..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Interactive customer API key (`lae_`) or scoped desktop login token (`pen_desk_`).
+pub fn valid_customer_token(token: &str) -> bool {
+    valid_key(token) || valid_desktop_token(token)
+}
+
+/// Prefix (`lae_`, `lai_`, or `pen_desk_`) and first 8 body chars. The rest never reaches a screen or log.
 pub fn mask(key: &str) -> String {
-    let head: String = key.chars().skip(4).take(8).collect();
-    format!("lae_{}...", head)
+    if let Some(rest) = key.strip_prefix("pen_desk_") {
+        let head: String = rest.chars().take(8).collect();
+        format!("pen_desk_{}...", head)
+    } else if let Some(rest) = key.strip_prefix("lai_") {
+        let head: String = rest.chars().take(8).collect();
+        format!("lai_{}...", head)
+    } else {
+        let head: String = key.chars().skip(4).take(8).collect();
+        format!("lae_{}...", head)
+    }
 }
 
 /// The address of the backend: environment `LAERTES_API`, then the field `url` of the user file
@@ -191,7 +211,7 @@ pub fn gateway_key() -> Option<String> {
 }
 
 fn gateway_key_from(env_key: Option<String>, file_key: Option<String>, env_token: Option<String>, file_token: Option<String>) -> Option<String> {
-    let key = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_key(s));
+    let key = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_customer_token(s));
     let token = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_agent_token(s));
     key(env_key).or_else(|| key(file_key)).or_else(|| token(env_token)).or_else(|| token(file_token))
 }
@@ -258,9 +278,9 @@ pub fn load_key() -> Option<String> {
 }
 
 fn need_key() -> Result<String, String> {
-    let key = load_key().ok_or_else(|| "no key. Run `penelope cloud login` in a terminal, or set LAERTES_API_KEY.".to_string())?;
-    if !valid_key(&key) {
-        return Err(format!("the key {} is not a Laertes key (lae_ and 40 letters or digits). Run `penelope cloud login`.", mask(&key)));
+    let key = load_key().ok_or_else(|| "no key. Run `penelope cloud login` or `penelope cloud device-login` in a terminal, or set LAERTES_API_KEY.".to_string())?;
+    if !valid_customer_token(&key) {
+        return Err(format!("the key {} is not a valid Laertes key (lae_... or pen_desk_...). Run `penelope cloud login`.", mask(&key)));
     }
     Ok(key)
 }
@@ -406,21 +426,26 @@ fn plans_text(base: &str, v: &Value) -> String {
 /// Reads one key from `input`, checks the format and the account, and saves it.
 fn login_with(base: &str, input: &mut dyn BufRead, path: &Path, prompt: bool) -> Result<String, String> {
     if prompt {
-        eprint!("Laertes key (lae_...): ");
+        eprint!("Laertes key (lae_... or pen_desk_...): ");
         let _ = std::io::stderr().flush();
     }
     let mut line = String::new();
     input.read_line(&mut line).map_err(|e| format!("cannot read the key: {}", e))?;
     let key = line.trim().to_string();
     if key.is_empty() {
-        return Err("no key given. Pipe it in (`penelope cloud login < keyfile`) or type it at the prompt. A key is never a command line argument.".to_string());
+        return Err("no key given. Pipe it in (`penelope cloud login < keyfile`), use `penelope cloud device-login`, or type it at the prompt.".to_string());
     }
-    if !valid_key(&key) {
-        return Err("that is not a Laertes key. A key is lae_ and 40 letters or digits.".to_string());
+    if !valid_customer_token(&key) {
+        return Err("that is not a Laertes key (expected lae_... or pen_desk_...).".to_string());
     }
-    let account = get(base, "/cloud", Some(&key))?;
+    let account = if valid_desktop_token(&key) {
+        call("GET", &format!("{}/api/desktop/me", base), Some(&key), None).map_err(|e| explain(&e))?
+    } else {
+        get(base, "/cloud", Some(&key))?
+    };
     write_key_file(path, &key)?;
-    Ok(format!("logged in with key {} · plan {} · saved to {}\n", mask(&key), s(&account["plan"], "name"), path.display()))
+    let plan = account["plan"]["name"].as_str().or_else(|| account["plan"].as_str()).unwrap_or("");
+    Ok(format!("logged in with key {} · plan {} · saved to {}\n", mask(&key), plan, path.display()))
 }
 
 pub fn login(_ctx: &Ctx) -> Result<String, String> {
@@ -430,11 +455,108 @@ pub fn login(_ctx: &Ctx) -> Result<String, String> {
     login_with(&base_url()?, &mut stdin.lock(), &key_file(), terminal)
 }
 
+/// RFC 8628 browser device-code login (`POST /api/desktop/device/code` -> poll `/api/desktop/device/token`).
+pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
+    let base = base_url()?;
+    let started = call(
+        "POST",
+        &format!("{}/api/desktop/device/code", base),
+        None,
+        Some(&json!({"client_id": "penelope-desktop"})),
+    )
+    .map_err(|e| explain(&e))?;
+    let device_code = s(&started, "device_code");
+    let user_code = s(&started, "user_code");
+    let verify_uri = s(&started, "verification_uri");
+    if device_code.is_empty() || user_code.is_empty() || verify_uri.is_empty() {
+        return Err("the server sent an incomplete device authorization response".to_string());
+    }
+    let mut interval = started["interval"].as_u64().unwrap_or(5).max(1);
+    let expires_in = started["expires_in"].as_u64().unwrap_or(600).max(30);
+    eprintln!("Open in your browser: {}\nEnter device code: {}", verify_uri, user_code);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_in);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err("device authorization timed out before approval".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+        let poll = crate::net::agent(15)
+            .post(&format!("{}/api/desktop/device/token", base))
+            .set("Accept", "application/json")
+            .send_json(json!({
+                "device_code": device_code,
+                "client_id": "penelope-desktop",
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            }));
+        match poll {
+            Ok(resp) => {
+                let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+                let token = s(&body, "access_token");
+                if !valid_customer_token(token) {
+                    return Err("server returned an invalid desktop access token".to_string());
+                }
+                let path = key_file();
+                write_key_file(&path, token)?;
+                let email = body["user"]["email"].as_str().unwrap_or("");
+                return Ok(format!("logged in as {} ({}) · saved to {}\n", email, mask(token), path.display()));
+            }
+            Err(ureq::Error::Status(_, resp)) => {
+                let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+                match s(&body, "error") {
+                    "authorization_pending" => continue,
+                    "slow_down" => {
+                        interval = body["interval"].as_u64().unwrap_or(interval + 5).max(interval + 1).min(30);
+                        continue;
+                    }
+                    "access_denied" => return Err("device login denied on website".to_string()),
+                    "expired_token" => return Err("device code expired — run `penelope cloud device-login` again".to_string()),
+                    other => {
+                        let desc = s(&body, "error_description");
+                        return Err(if desc.is_empty() { format!("device login failed ({})", other) } else { desc.to_string() });
+                    }
+                }
+            }
+            Err(e) => return Err(format!("device token poll failed: {}", e)),
+        }
+    }
+}
+
+pub fn whoami(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
+    let (base, key) = (base_url()?, need_key()?);
+    if valid_desktop_token(&key) {
+        let me = call("GET", &format!("{}/api/desktop/me", base), Some(&key), None).map_err(|e| explain(&e))?;
+        let email = me["email"].as_str().unwrap_or("-");
+        let plan = me["plan"]["name"].as_str().or_else(|| me["plan"].as_str()).unwrap_or("-");
+        Ok(format!("account {} · plan {} · token {} · {}\n", email, plan, mask(&key), base))
+    } else {
+        let account = get(&base, "/cloud", Some(&key))?;
+        let email = account["email"].as_str().unwrap_or("-");
+        let plan = account["plan"]["name"].as_str().unwrap_or("-");
+        Ok(format!("account {} · plan {} · key {} · {}\n", email, plan, mask(&key), base))
+    }
+}
+
 pub fn logout() -> Result<String, String> {
     require_server()?;
     let path = key_file();
+    let mut remote_note = String::new();
+    if let Some(key) = read_key_file(&path).filter(|k| valid_desktop_token(k)) {
+        if let Ok(base) = base_url() {
+            match crate::net::agent(5)
+                .post(&format!("{}/api/desktop/logout", base))
+                .set("Accept", "application/json")
+                .set("Authorization", &format!("Bearer {}", key))
+                .send_json(json!({}))
+            {
+                Ok(_) => remote_note = " (remote token revoked)".to_string(),
+                Err(_) => remote_note = " (remote revocation offline/skipped)".to_string(),
+            }
+        }
+    }
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(format!("key file {} deleted\n", path.display())),
+        Ok(()) => Ok(format!("key file {} deleted{}\n", path.display(), remote_note)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("no key file. Nothing to delete.\n".to_string()),
         Err(e) => Err(format!("cannot delete {}: {}", path.display(), e)),
     }
@@ -637,7 +759,9 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if !matches!(verb, "" | "help" | "--help" | "-h") { require_server()?; }          // the help text stays local
     match verb {
         "" | "help" | "--help" | "-h" => Ok(help_text()),
-        "login" => login(ctx),
+        "login" => if rest.contains(&"--device") { login_device(ctx) } else { login(ctx) },
+        "device-login" => login_device(ctx),
+        "whoami" => whoami(ctx),
         "logout" => logout(),
         "status" => status(ctx),
         "plans" => plans(ctx),
@@ -1838,9 +1962,12 @@ mod tests {
 
     #[test]
     fn keys_and_tokens_have_a_fixed_shape() {
+        const DESK: &str = "pen_desk_abcdefgh0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-01";
         assert_eq!(KEY.len(), 44);
         assert!(valid_key(KEY) && !valid_key("lae_short") && !valid_key(TOKEN));
         assert!(valid_agent_token(TOKEN) && !valid_agent_token(KEY));
+        assert!(valid_desktop_token(DESK) && !valid_desktop_token("pen_desk_short"));
+        assert!(valid_customer_token(KEY) && valid_customer_token(DESK));
         assert!(!valid_key(&format!("lae_{}!", &KEY[4..43])));
     }
 
@@ -1849,6 +1976,8 @@ mod tests {
         let m = mask(KEY);
         assert_eq!(m, "lae_abcdefgh...");
         assert!(!m.contains("ABCDEFGHIJ"));
+        assert_eq!(mask(TOKEN), "lai_abcdefgh...");
+        assert_eq!(mask("pen_desk_abcdefgh0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-01"), "pen_desk_abcdefgh...");
     }
 
     #[test]
@@ -1933,6 +2062,13 @@ mod tests {
         assert_eq!(seen[0].path, "/api/v1/cloud");
         assert!(seen[0].headers.contains(&format!("authorization: bearer {}", KEY.to_lowercase())), "{:?}", seen[0].headers);
         drop(seen);
+        // Desktop token routes verification to /api/desktop/me.
+        const DESK: &str = "pen_desk_abcdefgh0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-01";
+        let (base2, seen2) = crate::llm::fake::serve(vec![(200, json!({"email": "u@laertes.ai", "plan": {"name": "Pro"}}).to_string())]);
+        let path2 = d.join("cloud-desk.json");
+        let out2 = login_with(&base2, &mut Cursor::new(format!("{}\n", DESK)), &path2, false).unwrap();
+        assert!(out2.contains("pen_desk_abcdefgh...") && !out2.contains(DESK), "{}", out2);
+        assert_eq!(seen2.lock().unwrap()[0].path, "/api/desktop/me");
         // A refused key is not saved.
         let path2 = d.join("other.json");
         let (base, _) = crate::llm::fake::serve(vec![(401, json!({"error": "Unknown key."}).to_string())]);
