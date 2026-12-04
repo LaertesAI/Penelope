@@ -1473,6 +1473,7 @@ pub fn read_plan_items(ctx: &Ctx) -> Vec<serde_json::Value> {
 pub fn plan(ctx: &Ctx, items: &serde_json::Value) -> String {
     let out = normalize_plan_items(items);
     let done = out.iter().filter(|i| i["state"] == "done").count();
+    let _ = fs::create_dir_all(&ctx.root);
     let _ = fs::write(ctx.root.join("plan.json"), serde_json::to_string_pretty(&out).unwrap());
     if out.is_empty() { "plan cleared".to_string() } else { format!("plan stored: {} steps, {} done", out.len(), done) }
 }
