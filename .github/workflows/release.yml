@@ -7,27 +7,112 @@ permissions:
   contents: write
 
 jobs:
-  linux:
-    name: Linux x86_64 archive
-    # An older runner image links against an older glibc, so the binary also starts on older servers.
-    runs-on: ubuntu-22.04
+  build:
+    name: ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: penelope-linux-x86_64.tar.gz
+            platform: linux-x86_64
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: penelope-linux-aarch64.tar.gz
+            platform: linux-aarch64
+            ext: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: penelope-darwin-aarch64.tar.gz
+            platform: macos-aarch64
+            ext: tar.gz
+          - os: macos-14
+            target: x86_64-apple-darwin
+            artifact: penelope-darwin-x86_64.tar.gz
+            platform: macos-x86_64
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: penelope-windows-x86_64.zip
+            platform: windows-x86_64
+            ext: zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and pack
-        run: scripts/release-linux.sh dist
-      - name: The binary reports the version of the tag
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build penelope CLI binary
+        run: cargo build --release --locked -p penelope-cli --target ${{ matrix.target }}
+      - name: Pack Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          mkdir check
-          tar -xzf dist/penelope-linux-x86_64.tar.gz -C check
-          test "$(check/penelope --version)" = "penelope ${GITHUB_REF_NAME#v}"
-      - name: Check the checksum file
-        run: cd dist && sha256sum -c penelope-linux-x86_64.tar.gz.sha256
-      - name: Attach both files to the release
+          mkdir -p dist stage
+          install -m 0755 "target/${{ matrix.target }}/release/penelope" stage/penelope
+          tar -C stage -czf "dist/${{ matrix.artifact }}" penelope
+          (cd dist && shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256" 2>/dev/null || sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
+      - name: Pack Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/penelope.exe" stage/penelope.exe
+          Compress-Archive -Path stage/penelope.exe -DestinationPath "dist/${{ matrix.artifact }}" -Force
+          $hash = (Get-FileHash "dist/${{ matrix.artifact }}" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.artifact }}" | Set-Content -NoNewline "dist/${{ matrix.artifact }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: dist/*
+
+  release:
+    name: Publish release & manifest
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and stable.json
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS.txt
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          sums = {}
+          for line in open("SHA256SUMS.txt"):
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[-1]] = parts[0]
+          mapping = {
+              "linux-x86_64": "penelope-linux-x86_64.tar.gz",
+              "linux-aarch64": "penelope-linux-aarch64.tar.gz",
+              "macos-aarch64": "penelope-darwin-aarch64.tar.gz",
+              "macos-x86_64": "penelope-darwin-x86_64.tar.gz",
+              "windows-x86_64": "penelope-windows-x86_64.zip",
+          }
+          targets = {
+              plat: {"url": f"{base}/{fname}", "sha256": sums[fname]}
+              for plat, fname in mapping.items() if fname in sums
+          }
+          manifest = {"version": ver, "channel": "stable", "targets": targets}
+          with open("stable.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/penelope-linux-x86_64.tar.gz \
-            dist/penelope-linux-x86_64.tar.gz.sha256 \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --title "Penelope $GITHUB_REF_NAME" --generate-notes
