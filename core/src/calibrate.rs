@@ -45,7 +45,7 @@ pub const DESCRIBE: &str = "tool_describe";
 /// run 100 %, write 20 %, edit 16 %, read 14 %, check 12 %, memory_go 6 %). These tasks overlap neither `hard_calib` nor
 /// `hard_holdout`. An earlier set of 14 tools came from 312 runs of the hard tasks and was tuned on the hold-out it was
 /// judged on. The hybrid list keeps full schemas for the tools below; the config `main.core_tools` (a list of names) adds more.
-pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "check", "memory_go"];
+pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "check", "memory_go", "plan"];
 
 /// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools.
 pub fn indexed_list(list: &str) -> bool {

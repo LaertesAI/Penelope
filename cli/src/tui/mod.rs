@@ -2001,6 +2001,12 @@ impl App {
                 Msg::Turn(TurnEvent::Notice(text)) => {
                     self.note("◆", "credits", text, art::GOLD);
                 }
+                Msg::Turn(TurnEvent::Plan(_)) => {
+                    self.refresh_side();
+                }
+                Msg::Turn(TurnEvent::Steered(text)) => {
+                    self.note("→", "steer", text, art::SEA);
+                }
                 Msg::Turn(TurnEvent::MaskedAnswer(n)) => {
                     self.note("◆", "utis", format!("{} masked in the answer before it was drawn and stored", if n == 1 { "1 item".to_string() } else { format!("{} items", n) }), art::SEA);
                     self.refresh_side();
