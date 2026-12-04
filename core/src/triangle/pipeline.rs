@@ -75,6 +75,19 @@ fn parse_json_or_raw(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(stripped).ok()
 }
 
+fn sanitize_relative_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && Path::new(trimmed)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        trimmed.to_string()
+    } else {
+        "src/lib.rs".to_string()
+    }
+}
+
 fn infer_target_path(payload: &Value) -> &str {
     payload["target"]
         .as_str()
@@ -85,6 +98,42 @@ fn infer_target_path(payload: &Value) -> &str {
                 .and_then(|t| t.split_whitespace().find(|w| w.contains('/') || w.ends_with(".rs") || w.ends_with(".js") || w.ends_with(".py")))
         })
         .unwrap_or("src/lib.rs")
+}
+
+fn safe_workspace_preview(store_root: &Path, rel_target: &str) -> String {
+    if !Path::new(rel_target)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return String::new();
+    }
+    let work_root = if store_root.file_name().and_then(|s| s.to_str()) == Some("triangle")
+        && store_root.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(".penelope")
+    {
+        store_root.parent().and_then(Path::parent)
+    } else {
+        store_root.parent()
+    };
+    let Some(root_canon) = work_root.and_then(|w| std::fs::canonicalize(w).ok()) else {
+        return String::new();
+    };
+    let candidate = root_canon.join(rel_target);
+    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return String::new();
+    }
+    let Ok(cand_canon) = std::fs::canonicalize(&candidate) else {
+        return String::new();
+    };
+    if !cand_canon.starts_with(&root_canon) {
+        return String::new();
+    }
+    std::fs::read_to_string(&cand_canon)
+        .ok()
+        .map(|s| s.chars().take(512).collect::<String>())
+        .unwrap_or_default()
 }
 
 fn resolve_triangle_role_model(ctx: &crate::config::Ctx, role: TriangleRole) -> Value {
@@ -578,14 +627,11 @@ impl TrianglePipeline {
         let mut local_retries = 0u8;
         let mut prev_error: Option<String> = None;
 
-        // Populate SpeculativeCache dynamically from the orchestrator's target path
-        let target_path = infer_target_path(&p1.payload).to_string();
+        // Populate SpeculativeCache dynamically from validated relative orchestrator target path
+        let target_path = sanitize_relative_target(infer_target_path(&p1.payload));
         let ro_args = json!({ "path": target_path });
         if spec_cache.take_valid("read", &ro_args).is_none() {
-            let preview = std::fs::read_to_string(&target_path)
-                .ok()
-                .map(|s| s.chars().take(512).collect::<String>())
-                .unwrap_or_default();
+            let preview = safe_workspace_preview(self.store.root(), &target_path);
             spec_cache.store("read", &ro_args, json!({ "path": target_path, "preview": preview }));
         }
 
@@ -597,6 +643,8 @@ impl TrianglePipeline {
             hop += 1;
             let cached_read = spec_cache.take_valid("read", &ro_args);
             let dispatch_payload = json!({
+                "task": p0.payload["task"].clone(),
+                "plan": p1.payload["plan"].clone(),
                 "target": target_path,
                 "attempt": attempt,
                 "prev_error": prev_error.clone(),
@@ -640,6 +688,12 @@ impl TrianglePipeline {
                 break;
             }
             hop += 1;
+            let verify_shield = self.shield.sanitize_for_cloud(&json!({
+                "passed": outcome.passed,
+                "output": outcome.output,
+                "tool_calls": outcome.tool_calls,
+            }));
+            _shield_guard.track(verify_shield.redaction_id.clone());
             let mut verify_pkt = KnowledgePacket::new(
                 task_id,
                 hop,
@@ -647,9 +701,9 @@ impl TrianglePipeline {
                 "nostos",
                 "orchestrator",
                 Some(last_hash.clone()),
-                json!({"passed": outcome.passed, "output": outcome.output, "tool_calls": outcome.tool_calls}),
+                verify_shield.value,
             );
-            verify_pkt.utis_redaction_id = Some(shielded.redaction_id.clone());
+            verify_pkt.utis_redaction_id = Some(verify_shield.redaction_id);
             emit(MsgKind::VerifyResult, &verify_pkt, &mut frame_latencies_us, &mut emitted_frames)?;
             last_hash = verify_pkt.content_hash.clone();
 
@@ -814,9 +868,12 @@ mod tests {
         struct SecretLeakSim;
         impl WorkerBackend for SecretLeakSim {
             fn plan(&self, _t: &KnowledgePacket) -> Result<(Value, u64), String> {
-                Ok((json!({"plan": "inspect config", "target": "src/main.rs"}), 120))
+                Ok((json!({"plan": "inspect config", "target": "../../../etc/passwd"}), 120))
             }
-            fn telemach_patch(&self, _p: &KnowledgePacket, _r: &Value, _e: Option<&str>, attempt: u8) -> Result<(Value, u64), String> {
+            fn telemach_patch(&self, _p: &KnowledgePacket, restored: &Value, _e: Option<&str>, attempt: u8) -> Result<(Value, u64), String> {
+                assert_eq!(restored["target"], json!("src/lib.rs"), "unsafe target traversal must normalize");
+                assert!(restored["task"].as_str().unwrap_or("").contains("alice@example.com"), "restored task must reach telemach");
+                assert_eq!(restored["plan"], json!("inspect config"), "orchestrator plan must reach telemach");
                 Ok((json!({"diff": "noop", "attempt": attempt}), 90))
             }
             fn nostos_verify(&self, _p: &KnowledgePacket, _d: &Value) -> Result<(VerifyOutcome, u64), String> {
@@ -843,6 +900,11 @@ mod tests {
         let res = pipe.run(Arc::new(SecretLeakSim), "t-leak", json!({"task": "check alice@example.com auth"})).unwrap();
         assert!(res.metrics.escalated);
         assert_eq!(pipe.shield.table_len(), 0, "UtisShield tables must be evicted after run()");
+        let entries = pipe.store().journal().replay_and_recover().unwrap();
+        let verify_entry = entries.iter().find(|e| e.0 == MsgKind::VerifyResult).expect("verify journal frame");
+        let verify_out = verify_entry.1.payload["output"].as_str().unwrap_or("");
+        assert!(!verify_out.contains("bob@secret.org"), "raw email persisted in journal: {verify_out}");
+        assert!(!verify_out.contains("sk-proj-1234567890"), "raw secret persisted in journal: {verify_out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
