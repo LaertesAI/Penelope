@@ -133,6 +133,18 @@ impl UtisShield {
         walk_restore(value, &table)
     }
 
+    /// Frees local redaction placeholders after a Triangle turn finishes cleanly.
+    pub fn evict(&self, redaction_id: &str) {
+        if let Ok(mut guard) = self.tables.lock() {
+            guard.remove(redaction_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_len(&self) -> usize {
+        self.tables.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     pub fn mask_string_fail_closed(&self, text: &str, redaction_id: &str, table: &mut Vec<(String, String)>) -> (String, usize) {
         // 1. Reversible local PII spans first
         let found = pii::spans(text);

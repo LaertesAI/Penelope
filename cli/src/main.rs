@@ -104,7 +104,7 @@ penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope coop status|opt-in|opt-out|wash-preview TEXT|pool|vote CAUSE
                               opt-in Data Co-op (P-Points), local Utis 27B wash preview & 15% community voting
-penelope triangle [status|bench|simulate TEXT|journal] [--json]
+penelope triangle [status|bench|run TEXT|simulate TEXT|journal] [--json]
                               inspect, benchmark & run the LTP v1 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
 
 Permissions, Git, Apps & Sessions

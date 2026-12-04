@@ -8,8 +8,11 @@ use crate::triangle::protocol::{
 };
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn ensure_not_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
@@ -21,9 +24,11 @@ fn ensure_not_symlink(path: &Path) -> Result<(), String> {
 }
 
 fn check_ancestors_no_symlink(base: &Path) -> Result<(), String> {
-    ensure_not_symlink(base)?;
-    if let Some(p) = base.parent() {
-        ensure_not_symlink(p)?;
+    for anc in base.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        ensure_not_symlink(anc)?;
     }
     Ok(())
 }
@@ -64,7 +69,8 @@ impl ArtifactStore {
         let target = self.blobs_dir.join(&hash);
         ensure_not_symlink(&target)?;
         if !target.exists() {
-            let tmp = self.blobs_dir.join(format!(".tmp-{}-{hash}", std::process::id()));
+            let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = self.blobs_dir.join(format!(".tmp-{}-{seq}-{hash}", std::process::id()));
             {
                 let mut f = File::create(&tmp)
                     .map_err(|e| format!("create temp blob {}: {e}", tmp.display()))?;
@@ -202,7 +208,7 @@ impl LtpJournal {
         fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Helper for tests / diagnostics to seek end cleanly.
+    /// Counts complete valid length-prefixed records in a single streaming pass without decoding payloads twice.
     pub fn count(&self) -> Result<usize, String> {
         let mut f = match File::open(&self.path) {
             Ok(f) => f,
@@ -213,10 +219,22 @@ impl LtpJournal {
             return Ok(0);
         }
         f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        drop(buf);
-        Ok(self.replay_and_recover()?.len())
+        let mut n = 0usize;
+        let mut pos = 0u64;
+        let mut len_buf = [0u8; 4];
+        while pos + 4 <= end {
+            if std::io::Read::read_exact(&mut f, &mut len_buf).is_err() {
+                break;
+            }
+            let frame_len = u32::from_be_bytes(len_buf) as u64;
+            if frame_len == 0 || frame_len > (MAX_FRAME_BYTES as u64) + 64 || pos + 4 + frame_len > end {
+                break;
+            }
+            f.seek(SeekFrom::Current(frame_len as i64)).map_err(|e| e.to_string())?;
+            pos += 4 + frame_len;
+            n += 1;
+        }
+        Ok(n)
     }
 }
 

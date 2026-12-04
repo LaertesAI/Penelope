@@ -118,6 +118,56 @@ pub(crate) fn safe_update_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub(crate) fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("redirect response contained an empty Location header".to_string());
+    }
+    let resolved = if loc.starts_with("https://") || loc.starts_with("http://") {
+        loc.to_string()
+    } else if loc.starts_with("//") {
+        let scheme = base.split("://").next().unwrap_or("https");
+        format!("{scheme}:{loc}")
+    } else {
+        let (scheme, after_scheme) = base
+            .split_once("://")
+            .ok_or_else(|| format!("invalid base URL for redirect: {base:?}"))?;
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(format!("missing host in base URL: {base:?}"));
+        }
+        let origin = format!("{scheme}://{authority}");
+        if loc.starts_with('/') {
+            format!("{origin}{loc}")
+        } else {
+            let path_part = after_scheme.split(['?', '#']).next().unwrap_or("");
+            let base_dir = match path_part.rfind('/') {
+                Some(idx) if idx > authority.len() => &path_part[authority.len()..=idx],
+                _ => "/",
+            };
+            format!("{origin}{base_dir}{loc}")
+        }
+    };
+    safe_update_url(&resolved)
+}
+
+fn fetch_allowed_url(start_url: &str, timeout: std::time::Duration) -> Result<ureq::Response, String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).build();
+    let mut current = safe_update_url(start_url)?;
+    for _ in 0..=5 {
+        let resp = agent.get(&current).call().map_err(|e| e.to_string())?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| format!("redirect {} from {} had no Location header", resp.status(), current))?;
+            current = resolve_redirect_url(&current, loc)?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(format!("too many redirects (>5) while fetching {}", start_url))
+}
+
 fn user_update_config() -> Value {
     let path = penelope_core::platform::penelope_home().join("config.json");
     let Ok(raw) = fs::read_to_string(path) else { return Value::Null; };
@@ -269,7 +319,7 @@ pub fn check(ctx: &Ctx) -> Result<String, String> {
         return Ok("No update server is set. The blueprint is in docs/AUTOUPDATE.md.\n\
 Set update.url in ~/.config/penelope/config.json, for example https://updates.laertes.ai/penelope, then run penelope update --check.".to_string());
     }
-    let body = ureq::get(&url).timeout(std::time::Duration::from_secs(20)).call()
+    let body = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
         .map_err(|e| format!("the update manifest could not be read from {}: {}", url, e))?
         .into_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("the manifest is no JSON: {}", e))?;
@@ -289,7 +339,7 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
     if url.is_empty() {
         return Err("No update server is set in ~/.config/penelope/config.json.".to_string());
     }
-    let body = ureq::get(&url).timeout(std::time::Duration::from_secs(20)).call()
+    let body = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
         .map_err(|e| format!("the manifest could not be read: {}", e))?.into_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("the manifest is no JSON: {}", e))?;
     let remote = v["version"].as_str().ok_or("the manifest has no version")?;
@@ -300,7 +350,7 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let (artifact, want, sig) = resolve_target_artifact(&v, &platform)?;
     let mut bytes = Vec::new();
-    ureq::get(&artifact).timeout(std::time::Duration::from_secs(120)).call()
+    fetch_allowed_url(&artifact, std::time::Duration::from_secs(120))
         .map_err(|e| format!("the artifact could not be read: {}", e))?
         .into_reader().take((MAX_UPDATE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_UPDATE_BYTES {
@@ -431,5 +481,32 @@ mod tests {
         let mut link = ustar_entry("penelope", b'2', b"");
         link.extend_from_slice(&[0u8; 1024]);
         assert!(extract_ustar_single_binary(&link, "penelope").is_err());
+
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/LaertesAI/Penelope/releases/download/v1/penelope.tar.gz",
+                "https://objects.githubusercontent.com/github-production-release-asset/123"
+            ).unwrap(),
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        );
+        assert!(
+            resolve_redirect_url(
+                "https://github.com/LaertesAI/Penelope/releases/download/v1/penelope.tar.gz",
+                "https://evil.example/payload.tar.gz"
+            ).is_err()
+        );
+        assert!(
+            resolve_redirect_url(
+                "https://github.com/LaertesAI/Penelope/releases/download/v1/penelope.tar.gz",
+                "http://github.com/downgrade.tar.gz"
+            ).is_err()
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://updates.laertes.ai/penelope/stable.json",
+                "/penelope/v0.13.1/penelope.tar.gz"
+            ).unwrap(),
+            "https://updates.laertes.ai/penelope/v0.13.1/penelope.tar.gz"
+        );
     }
 }

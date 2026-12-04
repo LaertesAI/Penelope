@@ -10,11 +10,12 @@ use crate::sisyphus::{SisyphusMonitor, StepRecord, StrategyAction};
 use crate::speculate::SpeculativeCache;
 use crate::triangle::metrics::TriangleMetrics;
 use crate::triangle::protocol::{decode_packet, encode_packet, KnowledgePacket, MsgKind};
-use crate::triangle::roles::UtisShield;
+use crate::triangle::roles::{resolve_slot, TriangleRole, UtisShield};
 use crate::triangle::store::{ArtifactStore, LtpJournal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,6 +57,257 @@ pub trait WorkerBackend: Send + Sync {
         restored_diff: &Value,
     ) -> Result<(VerifyOutcome, u64), String>;
     fn orchestrator_resolve(&self, escalation: &KnowledgePacket) -> Result<(Value, u64), String>;
+}
+
+const SYSTEM_PLAN: &str = "You are the Laertes-Dreieck Orchestrator. Produce a concise JSON plan {\"plan\": \"...\", \"target\": \"relative/path\"} for the local stateless surgeon Telemach.";
+const SYSTEM_TELEMACH: &str = "You are Telemach, a stateless 4k-context local code surgeon. Given the target and error context, output the concrete minimal patch/solution.";
+const SYSTEM_NOSTOS: &str = "You are Nostos, a stateless local verification hand. Respond with JSON {\"passed\": true|false, \"output\": \"brief reason\"}.";
+const SYSTEM_RESOLVE: &str = "You are the Laertes-Dreieck Orchestrator resolving an escalated task after local retries failed. Provide the final verified solution.";
+
+fn parse_json_or_raw(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    serde_json::from_str::<Value>(stripped).ok()
+}
+
+fn infer_target_path(payload: &Value) -> &str {
+    payload["target"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            payload["task"]
+                .as_str()
+                .and_then(|t| t.split_whitespace().find(|w| w.contains('/') || w.ends_with(".rs") || w.ends_with(".js") || w.ends_with(".py")))
+        })
+        .unwrap_or("src/lib.rs")
+}
+
+fn resolve_triangle_role_model(ctx: &crate::config::Ctx, role: TriangleRole) -> Value {
+    let spec = resolve_slot(ctx, role);
+    if spec.starts_with("local:") {
+        return json!({ "slot": spec, "model": spec });
+    }
+    if role == TriangleRole::Orchestrator && spec == "deep" {
+        if ctx.cfg["roles"]["deep"]["model"].is_string() {
+            return ctx.cfg["roles"]["deep"].clone();
+        }
+        return crate::route::model_for(ctx, "lead")
+            .cloned()
+            .unwrap_or_else(|| ctx.cfg["main"].clone());
+    }
+    let mut base = if role == TriangleRole::Orchestrator {
+        crate::route::model_for(ctx, "lead")
+            .cloned()
+            .unwrap_or_else(|| ctx.cfg["main"].clone())
+    } else {
+        ctx.cfg["weak"].clone()
+    };
+    if !spec.trim().is_empty() && spec != role.default_slot() {
+        base["model"] = json!(spec);
+    }
+    base
+}
+
+/// Live LLM + optional local verification command backend for `penelope triangle run`.
+#[derive(Debug, Clone)]
+pub struct LiveWorkerBackend {
+    pub orchestrator_model: Value,
+    pub telemach_model: Value,
+    pub nostos_model: Value,
+    pub work_root: PathBuf,
+    pub verify_cmd: Option<String>,
+}
+
+impl LiveWorkerBackend {
+    /// Builds a live backend from the active Penelope context (`Ctx`) and workspace root.
+    pub fn from_ctx(ctx: &crate::config::Ctx, verify_cmd: Option<String>) -> Self {
+        let work_root = ctx
+            .root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.root.clone());
+        Self {
+            orchestrator_model: resolve_triangle_role_model(ctx, TriangleRole::Orchestrator),
+            telemach_model: resolve_triangle_role_model(ctx, TriangleRole::Telemach),
+            nostos_model: resolve_triangle_role_model(ctx, TriangleRole::Nostos),
+            work_root,
+            verify_cmd: verify_cmd.filter(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+impl WorkerBackend for LiveWorkerBackend {
+    fn plan(&self, shielded_task: &KnowledgePacket) -> Result<(Value, u64), String> {
+        let prompt = serde_json::to_string_pretty(&shielded_task.payload).unwrap_or_default();
+        let reply = crate::llm::chat(
+            &self.orchestrator_model,
+            SYSTEM_PLAN,
+            &[crate::llm::user_message(&prompt)],
+            &[],
+        )?;
+        let tokens = reply.tokens_in + reply.tokens_out;
+        let fallback_target = infer_target_path(&shielded_task.payload);
+        let plan_val = match parse_json_or_raw(&reply.text) {
+            Some(mut obj) if obj.is_object() => {
+                if obj["target"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    obj["target"] = json!(fallback_target);
+                }
+                if obj["plan"].is_null() {
+                    obj["plan"] = json!(reply.text);
+                }
+                obj
+            }
+            _ => json!({ "plan": reply.text, "target": fallback_target }),
+        };
+        Ok((plan_val, tokens))
+    }
+
+    fn telemach_patch(
+        &self,
+        _packet: &KnowledgePacket,
+        restored_input: &Value,
+        prev_error: Option<&str>,
+        attempt: u8,
+    ) -> Result<(Value, u64), String> {
+        let prompt = format!(
+            "Attempt: {attempt}\nTarget: {}\nPrevious error: {}\nInput: {}",
+            restored_input["target"].as_str().unwrap_or("src/lib.rs"),
+            prev_error.unwrap_or("none"),
+            serde_json::to_string(restored_input).unwrap_or_default()
+        );
+        let reply = crate::llm::chat(
+            &self.telemach_model,
+            SYSTEM_TELEMACH,
+            &[crate::llm::user_message(&prompt)],
+            &[],
+        )?;
+        let tokens = reply.tokens_in + reply.tokens_out;
+        Ok((
+            json!({
+                "diff": reply.text,
+                "attempt": attempt,
+                "target": restored_input["target"].as_str().unwrap_or("src/lib.rs"),
+            }),
+            tokens,
+        ))
+    }
+
+    fn nostos_verify(
+        &self,
+        _packet: &KnowledgePacket,
+        restored_diff: &Value,
+    ) -> Result<(VerifyOutcome, u64), String> {
+        if let Some(cmd) = &self.verify_cmd {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(&self.work_root)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("verify command failed to start: {e}"))?;
+            let passed = out.status.success();
+            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let clipped: String = combined.trim().chars().take(1200).collect();
+            return Ok((
+                VerifyOutcome {
+                    passed,
+                    output: if clipped.is_empty() {
+                        format!("command `{cmd}` exited with {:?}", out.status.code())
+                    } else {
+                        clipped
+                    },
+                    tool_calls: 1,
+                    confidence_logits: if passed { [4.5, 0.2] } else { [1.8, 1.4] },
+                },
+                0,
+            ));
+        }
+
+        let prompt = format!(
+            "Verify this proposed change JSON:\n{}",
+            serde_json::to_string(restored_diff).unwrap_or_default()
+        );
+        let reply = crate::llm::chat(
+            &self.nostos_model,
+            SYSTEM_NOSTOS,
+            &[crate::llm::user_message(&prompt)],
+            &[],
+        )?;
+        let tokens = reply.tokens_in + reply.tokens_out;
+        let parsed = parse_json_or_raw(&reply.text);
+        let passed = parsed
+            .as_ref()
+            .and_then(|v| v["passed"].as_bool())
+            .unwrap_or_else(|| !reply.text.to_ascii_lowercase().contains("fail"));
+        let output = parsed
+            .as_ref()
+            .and_then(|v| v["output"].as_str())
+            .map(str::to_string)
+            .unwrap_or(reply.text);
+        Ok((
+            VerifyOutcome {
+                passed,
+                output,
+                tool_calls: 1,
+                confidence_logits: if passed { [4.2, 0.4] } else { [1.9, 1.3] },
+            },
+            tokens,
+        ))
+    }
+
+    fn orchestrator_resolve(&self, escalation: &KnowledgePacket) -> Result<(Value, u64), String> {
+        let prompt = serde_json::to_string_pretty(&escalation.payload).unwrap_or_default();
+        let reply = crate::llm::chat(
+            &self.orchestrator_model,
+            SYSTEM_RESOLVE,
+            &[crate::llm::user_message(&prompt)],
+            &[],
+        )?;
+        let tokens = reply.tokens_in + reply.tokens_out;
+        Ok((
+            json!({
+                "resolved_by": "orchestrator",
+                "reason": escalation.payload["reason"].clone(),
+                "patch": reply.text,
+            }),
+            tokens,
+        ))
+    }
+}
+
+struct ShieldEvictGuard<'a> {
+    shield: &'a UtisShield,
+    ids: Vec<String>,
+}
+
+impl<'a> ShieldEvictGuard<'a> {
+    fn new(shield: &'a UtisShield, id: String) -> Self {
+        Self { shield, ids: vec![id] }
+    }
+
+    fn track(&mut self, id: String) {
+        self.ids.push(id);
+    }
+}
+
+impl Drop for ShieldEvictGuard<'_> {
+    fn drop(&mut self) {
+        for id in &self.ids {
+            self.shield.evict(id);
+        }
+    }
 }
 
 /// Built-in deterministic simulator backend used by `penelope triangle simulate` and QA fixtures.
@@ -204,6 +456,7 @@ impl TrianglePipeline {
 
         // Stage 1: Utis fail-closed sanitization (Local -> Cloud)
         let shielded = self.shield.sanitize_for_cloud(&raw_input);
+        let mut _shield_guard = ShieldEvictGuard::new(&self.shield, shielded.redaction_id.clone());
         local_tokens_used += 180;
         let mut p0 = KnowledgePacket::new(
             task_id,
@@ -325,10 +578,16 @@ impl TrianglePipeline {
         let mut local_retries = 0u8;
         let mut prev_error: Option<String> = None;
 
-        // Populate SpeculativeCache once for read-only repo status check
-        let ro_args = json!({"path": "src/lib.rs"});
-        spec_cache.store("read", &ro_args, json!({"cached": true}));
-        let _ = spec_cache.take_valid("read", &ro_args);
+        // Populate SpeculativeCache dynamically from the orchestrator's target path
+        let target_path = infer_target_path(&p1.payload).to_string();
+        let ro_args = json!({ "path": target_path });
+        if spec_cache.take_valid("read", &ro_args).is_none() {
+            let preview = std::fs::read_to_string(&target_path)
+                .ok()
+                .map(|s| s.chars().take(512).collect::<String>())
+                .unwrap_or_default();
+            spec_cache.store("read", &ro_args, json!({ "path": target_path, "preview": preview }));
+        }
 
         for attempt in 1..=self.max_local_retries.max(1) {
             if hop >= self.max_hops || budget_regime == BudgetRegime::HardStop {
@@ -336,10 +595,12 @@ impl TrianglePipeline {
                 break;
             }
             hop += 1;
+            let cached_read = spec_cache.take_valid("read", &ro_args);
             let dispatch_payload = json!({
-                "target": p1.payload["target"].clone(),
+                "target": target_path,
                 "attempt": attempt,
                 "prev_error": prev_error.clone(),
+                "spec_cached": cached_read.is_some(),
             });
             let mut req_pkt = KnowledgePacket::new(
                 task_id,
@@ -436,15 +697,20 @@ impl TrianglePipeline {
 
         if escalated && !succeeded && hop < self.max_hops {
             hop += 1;
-            let esc_pkt = KnowledgePacket::new(
+            // Fail-closed re-sanitization before sending any local error text back to Cloud Orchestrator.
+            let raw_reason = prev_error.clone().unwrap_or_else(|| "confidence/retry limit".into());
+            let esc_shield = self.shield.sanitize_for_cloud(&json!({ "reason": raw_reason }));
+            _shield_guard.track(esc_shield.redaction_id.clone());
+            let mut esc_pkt = KnowledgePacket::new(
                 task_id,
                 hop,
                 self.max_hops,
                 "telemach",
                 "orchestrator",
                 Some(last_hash),
-                json!({"reason": prev_error.clone().unwrap_or_else(|| "confidence/retry limit".into())}),
+                esc_shield.value,
             );
+            esc_pkt.utis_redaction_id = Some(esc_shield.redaction_id);
             emit(MsgKind::Escalation, &esc_pkt, &mut frame_latencies_us, &mut emitted_frames)?;
             let (head_val, head_tok) = backend.orchestrator_resolve(&esc_pkt)?;
             cloud_tokens_used += head_tok;
@@ -539,6 +805,44 @@ mod tests {
         assert_eq!(res.metrics.packet_loss_count, 0);
         assert!(res.metrics.cascade_escalations >= 1);
         assert_eq!(res.final_answer["resolved_by"], json!("orchestrator"));
+        assert_eq!(pipe.shield.table_len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalation_resanitizes_local_secrets_and_evicts_shield_tables() {
+        struct SecretLeakSim;
+        impl WorkerBackend for SecretLeakSim {
+            fn plan(&self, _t: &KnowledgePacket) -> Result<(Value, u64), String> {
+                Ok((json!({"plan": "inspect config", "target": "src/main.rs"}), 120))
+            }
+            fn telemach_patch(&self, _p: &KnowledgePacket, _r: &Value, _e: Option<&str>, attempt: u8) -> Result<(Value, u64), String> {
+                Ok((json!({"diff": "noop", "attempt": attempt}), 90))
+            }
+            fn nostos_verify(&self, _p: &KnowledgePacket, _d: &Value) -> Result<(VerifyOutcome, u64), String> {
+                Ok((
+                    VerifyOutcome {
+                        passed: false,
+                        output: "local test failed for bob@secret.org with key sk-proj-1234567890abcdefghijklmnop".to_string(),
+                        tool_calls: 1,
+                        confidence_logits: [1.0, 0.9],
+                    },
+                    60,
+                ))
+            }
+            fn orchestrator_resolve(&self, esc: &KnowledgePacket) -> Result<(Value, u64), String> {
+                let reason = esc.payload["reason"].as_str().unwrap_or("");
+                assert!(!reason.contains("bob@secret.org"), "raw email leaked into escalation: {reason}");
+                assert!(!reason.contains("sk-proj-1234567890"), "raw secret leaked into escalation: {reason}");
+                Ok((json!({"resolved_by": "orchestrator", "reason": reason}), 150))
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("esc-sanitize");
+        let pipe = pipe.with_limits(6, 1);
+        let res = pipe.run(Arc::new(SecretLeakSim), "t-leak", json!({"task": "check alice@example.com auth"})).unwrap();
+        assert!(res.metrics.escalated);
+        assert_eq!(pipe.shield.table_len(), 0, "UtisShield tables must be evicted after run()");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
