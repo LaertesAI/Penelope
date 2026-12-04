@@ -79,7 +79,8 @@ fn api(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     let mut history = vec![crate::llm::user_message(task)];
     let mut usage = crate::llm::Usage::default();
     IN_LOOP.with(|f| f.set(true));
-    let out = crate::route::with_role("scout", || crate::llm::run_loop(model(ctx), SYSTEM, &mut history, &tools, 10, None, &mut usage, &mut |call| {
+    let cancel = crate::modes::current_cancel();
+    let out = crate::route::with_role("scout", || crate::llm::run_loop(model(ctx), SYSTEM, &mut history, &tools, 10, cancel.as_deref(), &mut usage, &mut |call| {
         let mut args = call.args.clone();
         if args["cwd"].is_null() && !cwd.is_empty() {
             args["cwd"] = json!(cwd);
