@@ -159,7 +159,7 @@ pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<V
     }
     let digest = sha256(raw_payload);
     let mut flags = if urgent { FLAG_URGENT } else { 0 };
-    let mut compressed_buf = Vec::new();
+    let compressed_buf;
     let wire_slice: &[u8] = if raw_payload.len() >= COMPRESS_THRESHOLD {
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(raw_payload)
