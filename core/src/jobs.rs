@@ -86,6 +86,9 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sh -c \"$0\"; echo $? > \"$1\"").arg(command).arg(folder.join("exit"))
+            .env_remove("PENELOPE_APPROVE_DIR")
+            .env_remove("PENELOPE_ASK_DIR")
+            .env_remove("PENELOPE_DESKTOP")
             .stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
         if !cwd.is_empty() {
             cmd.current_dir(cwd);

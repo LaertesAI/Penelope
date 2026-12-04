@@ -430,19 +430,24 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[bc.len()]
 }
 
-fn known_alias(key: &str) -> Option<&'static str> {
+fn known_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "file_path" | "filepath" | "filePath" | "file" => Some("path"),
-        "command" => Some("cmd"),
-        "query" => Some("pattern"),
-        "max_lines" => Some("limit"),
-        _ => None,
+        "file_path" | "filepath" | "filePath" | "file" => &["path"],
+        "command" => &["cmd"],
+        "cmd" | "shell" | "bash" => &["command"],
+        "content" | "body" => &["text"],
+        "old_string" | "old_text" => &["old"],
+        "new_string" | "new_text" => &["new"],
+        "query" => &["pattern"],
+        "max_lines" => &["limit"],
+        _ => &[],
     }
 }
 
 /// Typestate-Eurykleia (Paper 106): deterministic, lossless, zero-roundtrip argument repair.
 /// Repairs only 100% unambiguous cases:
 /// - Exact scalar coercion (`"42"` -> `42`, `42.0` -> `42`, `"3.14"` -> `3.14`, `"true"` -> `true`)
+/// - Double-encoded JSON array/object string coercion (`"[...]"` -> `[...]`, `"{...}"` -> `{...}`)
 /// - Unique case-insensitive enum match (`"HIGH"` -> `"high"`)
 /// - Unique known alias or Levenshtein-1 key rename when target key is missing
 /// Returns `Some((repaired, log))` iff at least one repair was applied.
@@ -456,6 +461,28 @@ pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)>
 fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<String>) {
     let kind = schema["type"].as_str().unwrap_or("");
     match kind {
+        "array" => {
+            if let Some(s) = value.as_str() {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[') {
+                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+                        log.push(format!("{}: string->array ({} items)", path, items.len()));
+                        *value = Value::Array(items);
+                    }
+                }
+            }
+        }
+        "object" => {
+            if let Some(s) = value.as_str() {
+                let trimmed = s.trim();
+                if trimmed.starts_with('{') {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                        log.push(format!("{}: string->object ({} keys)", path, map.len()));
+                        *value = Value::Object(map);
+                    }
+                }
+            }
+        }
         "integer" => {
             if let Some(s) = value.as_str() {
                 if let Ok(n) = s.trim().parse::<i64>() {
@@ -518,8 +545,10 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                 if !open {
                     let unknown: Vec<String> = obj.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
                     for bad in unknown {
-                        let candidate = known_alias(&bad)
-                            .filter(|t| props.contains_key(*t) && !obj.contains_key(*t))
+                        let candidate = known_aliases(&bad)
+                            .iter()
+                            .copied()
+                            .find(|t| props.contains_key(*t) && !obj.contains_key(*t))
                             .map(str::to_string)
                             .or_else(|| {
                                 if bad.len() < 3 {
@@ -914,5 +943,44 @@ mod tests {
         // After recording the read, the edit passes!
         note_success("read", &json!({"path": "./src/lib.rs"}));
         assert!(guard_and_repair(&c, "edit", &edit_args).is_ok());
+    }
+
+    #[test]
+    fn repairs_double_encoded_arrays_objects_and_reverse_aliases() {
+        let ask_schema = json!({
+            "type": "object",
+            "required": ["questions"],
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["question", "options"],
+                        "properties": {
+                            "header": {"type": "string"},
+                            "question": {"type": "string"},
+                            "options": {"type": "array"}
+                        }
+                    }
+                }
+            }
+        });
+        let raw_ask = json!({"questions": "[{\"header\":\"Scope\",\"question\":\"Which?\",\"options\":[\"A\",\"B\"]}]"});
+        let (repaired_ask, _) = repair_args(&ask_schema, &raw_ask).expect("should coerce JSON string array");
+        assert!(check_schema("ask_user", &ask_schema, &repaired_ask).is_ok());
+
+        let run_schema = json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {"type": "string"},
+                "meta": {"type": "object"}
+            }
+        });
+        let raw_run = json!({"cmd": "ls -la", "meta": "{\"cwd\":\"/tmp\"}"});
+        let (repaired_run, _) = repair_args(&run_schema, &raw_run).expect("should alias cmd->command and coerce object");
+        assert_eq!(repaired_run["command"], json!("ls -la"));
+        assert_eq!(repaired_run["meta"]["cwd"], json!("/tmp"));
+        assert!(check_schema("run", &run_schema, &repaired_run).is_ok());
     }
 }

@@ -187,15 +187,16 @@ You have no search tools of your own, only tree and outline for a first look.",
     }
 }
 
-/// How often the model asks back, from `ask.clarify`: `often` (default), `normal` or `rare`. Every level asks with
+/// How often the model asks back, from `ask.clarify`: `normal` (default), `often` or `rare`. Every level asks with
 /// guessed answers, the most logical one first and marked (Recommended), so one click answers.
 pub fn clarify_rule(ctx: &Ctx) -> &'static str {
-    match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("often") {
+    match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("normal") {
         "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
-        "normal" => "When two readings of a request lead to different work, ask with ask_user before you guess. Offer your guesses as options, the most logical first with (Recommended) at the end of its label.",
-        _ => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
+        "often" => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
 all questions in one call. Each question gets 2 to 4 options that are your best guesses, the most logical first with (Recommended) at the end of its label, \
 and a description of what the choice leads to. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
+        _ => "When the user already gave a concrete plan, file path, checklist, or clear multi-step task, start executing immediately without calling ask_user for redundant confirmations. \
+Only ask with ask_user when a genuine ambiguity would cause destructive or contradictory work; offer 2 to 4 concrete options, the most logical first with (Recommended) at the end of its label.",
     }
 }
 
@@ -1422,9 +1423,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let cur_turn = self.turns;
         // Both closures report to the interface, so the events go through one shared cell.
         let events = std::cell::RefCell::new(on);
-        // An eval task sets `_max_rounds` from its own `max_steps`; otherwise a model profile may raise the cap.
-        let rounds = ctx.cfg["_max_rounds"].as_u64().filter(|r| (1..=64).contains(r))
-            .or_else(|| m["max_rounds"].as_u64().filter(|r| (1..=64).contains(r))).unwrap_or(12) as usize;
+        // An eval task sets `_max_rounds` from its own `max_steps`; otherwise env, config `max_rounds`, or model profile raises the cap.
+        let env_rounds = std::env::var("PENELOPE_MAX_ROUNDS").ok().and_then(|s| s.parse::<u64>().ok());
+        let rounds = ctx.cfg["_max_rounds"].as_u64().filter(|r| (1..=200).contains(r))
+            .or_else(|| env_rounds.filter(|r| (1..=200).contains(r)))
+            .or_else(|| ctx.cfg["max_rounds"].as_u64().filter(|r| (1..=200).contains(r)))
+            .or_else(|| m["max_rounds"].as_u64().filter(|r| (1..=200).contains(r)))
+            .unwrap_or(32) as usize;
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
         let eur_base = self.eur_base.unwrap_or(0.0);
         // True while pieces of an answer are on the screen that no finished block has replaced yet.
