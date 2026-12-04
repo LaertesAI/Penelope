@@ -134,6 +134,16 @@ pub fn triangle_local_slot(spec: &str) -> Option<Value> {
     }
 }
 
+/// Resolves a configured model value if it names a local Triangle slot (`local:utis|telemach|nostos`).
+pub fn resolve_local_slot(model: &Value) -> Option<Value> {
+    for candidate in [model["slot"].as_str(), model["model"].as_str()].into_iter().flatten() {
+        if let Some(slot) = triangle_local_slot(candidate) {
+            return Some(slot);
+        }
+    }
+    None
+}
+
 /// The table entry a model setting belongs to: same kind and same address. An Alibaba address matches with any workspace.
 pub fn of(model: &Value) -> Option<&'static Provider> {
     if is_gateway(model) {
@@ -293,6 +303,9 @@ pub fn list(ctx: &Ctx) -> String {
 /// The model setting for one provider. `workspace` fills the workspace part of an Alibaba address.
 pub fn setting(p: &Provider, model: Option<&str>, workspace: Option<&str>, base_url: Option<&str>) -> Result<Value, String> {
     let model = model.filter(|m| !m.trim().is_empty()).unwrap_or(p.model).trim();
+    if let Some(slot) = triangle_local_slot(model) {
+        return Ok(slot);
+    }
     if p.kind == "claude-cli" {
         let mut v = json!({"kind": "claude-cli", "model": model});
         let level = default_effort(p.name, model);

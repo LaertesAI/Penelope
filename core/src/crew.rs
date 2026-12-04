@@ -33,6 +33,9 @@ fn safe(name: &str) -> String {
 
 /// The family of a model setting, if it names one of the eight in-training families.
 pub fn family_of(model: &Value) -> Option<&'static str> {
+    if model["slot"].as_str().map(|s| s.starts_with("local:")).unwrap_or(false) {
+        return None;
+    }
     if model["kind"].as_str() == Some("laertes") {
         let said = model["family"].as_str().unwrap_or("").to_lowercase();
         return FAMILIES.iter().copied().find(|f| f.to_lowercase() == said);

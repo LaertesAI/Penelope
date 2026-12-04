@@ -344,7 +344,10 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
 fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                      on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
     let resolved;
-    let model = if crate::providers::is_gateway(model) {
+    let model = if let Some(slot) = crate::providers::resolve_local_slot(model) {
+        resolved = slot;
+        &resolved
+    } else if crate::providers::is_gateway(model) {
         resolved = crate::providers::gateway_setting(model)?;
         &resolved
     } else {
