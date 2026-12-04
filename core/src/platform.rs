@@ -83,18 +83,24 @@ fn launchable(exe: PathBuf, proc_exe: &str, exists: impl Fn(&std::path::Path) ->
 /// understand; with `/S` cmd removes only the outer pair of quotes and keeps the rest of the line as written.
 pub fn shell(command: &str) -> Command {
     #[cfg(windows)]
-    {
+    let mut c = {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
         c.raw_arg(format!("/S /C \"{}\"", command));
         c
-    }
+    };
     #[cfg(not(windows))]
-    {
+    let mut c = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
         c
-    }
+    };
+    // Child commands (including `cargo test`) must never inherit the Desktop approval/question sockets,
+    // otherwise unit tests that exercise dialog flows leak fake question sheets into the live Desktop UI.
+    c.env_remove("PENELOPE_APPROVE_DIR")
+        .env_remove("PENELOPE_ASK_DIR")
+        .env_remove("PENELOPE_DESKTOP");
+    c
 }
 
 /// One word for the line of `shell`: single quotes for sh, double quotes for cmd.
@@ -372,5 +378,21 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "penelope-platform");
         assert!(!process_alive(0, "x"));
+    }
+
+    #[test]
+    fn a_shell_strips_desktop_dialog_env_vars() {
+        let c = shell("true");
+        let removed: Vec<&std::ffi::OsStr> = c
+            .get_envs()
+            .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
+            .collect();
+        for key in ["PENELOPE_APPROVE_DIR", "PENELOPE_ASK_DIR", "PENELOPE_DESKTOP"] {
+            assert!(
+                removed.iter().any(|k| *k == std::ffi::OsStr::new(key)),
+                "{} must be explicitly removed on shell()",
+                key
+            );
+        }
     }
 }

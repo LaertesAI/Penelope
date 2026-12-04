@@ -502,8 +502,7 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
         id: c["id"].as_str().unwrap_or("").to_string(), name: c["function"]["name"].as_str().unwrap_or("").to_string(),
         // The arguments arrive as a JSON text. A text that does not parse becomes Null and the loop reports it to the model.
         args: match &c["function"]["arguments"] {
-            Value::String(s) if s.trim().is_empty() => json!({}),
-            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+            Value::String(s) => parse_tool_args(s),
             Value::Object(o) => Value::Object(o.clone()),
             _ => json!({}),
         } }).collect();
@@ -524,6 +523,21 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
                tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
                cached: v["usage"]["prompt_cache_hit_tokens"].as_u64().or_else(|| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()).or_else(|| v["usage"]["cached_tokens"].as_u64()).unwrap_or(0),
                stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
+}
+
+fn parse_tool_args(s: &str) -> Value {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return v;
+    }
+    // Recover first valid JSON value when streamed chunks arrive concatenated (e.g. `{"command":"ls"}{}`).
+    if let Some(Ok(v)) = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>().next() {
+        return v;
+    }
+    Value::Null
 }
 
 /// Tool calls written as text in the Qwen and Hermes format: one JSON object with `name` and `arguments` between
@@ -558,7 +572,7 @@ pub fn text_tool_calls_with(content: &str, templates: bool) -> (Vec<ToolCall>, S
             Ok(v) if v["name"].as_str().map(|n| !n.is_empty()).unwrap_or(false) => {
                 let args = match &v["arguments"] {
                     Value::Object(o) => Value::Object(o.clone()),
-                    Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                    Value::String(s) => parse_tool_args(s),
                     Value::Null => json!({}),
                     _ => Value::Null,
                 };
@@ -951,6 +965,14 @@ mod text_call_tests {
         let (calls, rest) = text_tool_calls("<tool_call>\n{\"name\": \"read\"");
         assert!(calls.is_empty());
         assert!(rest.starts_with("<tool_call>"));
+    }
+
+    #[test]
+    fn parse_tool_args_recovers_empty_valid_and_concatenated_chunks() {
+        assert_eq!(parse_tool_args("   "), json!({}));
+        assert_eq!(parse_tool_args(r#"{"path":"README.md"}"#), json!({"path": "README.md"}));
+        assert_eq!(parse_tool_args(r#"{"command":"ls"}{}"#), json!({"command": "ls"}));
+        assert_eq!(parse_tool_args("not json"), Value::Null);
     }
 }
 

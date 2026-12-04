@@ -541,7 +541,61 @@ pub fn clear_allowed(ctx: &Ctx) -> String {
     "the project allow list is empty".to_string()
 }
 
+pub fn desktop_external_browser_refusal(command: &str) -> Option<String> {
+    if std::env::var("PENELOPE_DESKTOP").as_deref() != Ok("1") {
+        return None;
+    }
+    desktop_external_browser_refusal_check(command)
+}
+
+fn desktop_external_browser_refusal_check(command: &str) -> Option<String> {
+    const LAUNCHERS: &[&str] = &["xdg-open", "gnome-open", "kde-open", "sensible-browser", "x-www-browser"];
+    const BROWSERS: &[&str] = &[
+        "firefox", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+        "brave", "brave-browser", "vivaldi", "microsoft-edge", "opera", "zen-browser", "epiphany",
+    ];
+    for seg in command.split(['\n', ';']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
+        let tokens: Vec<String> = seg
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')')).to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        // Skip env assignments like `DISPLAY=:0` or wrapper `env`.
+        let mut idx = 0;
+        while idx < tokens.len() && (tokens[idx] == "env" || tokens[idx].contains('=')) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let bin = tokens[idx].rsplit('/').next().unwrap_or(&tokens[idx]).to_ascii_lowercase();
+        let rest = &tokens[idx + 1..];
+        let has_url = rest.iter().any(|t| {
+            let low = t.to_ascii_lowercase();
+            low.starts_with("http://") || low.starts_with("https://")
+        });
+        let is_headless = rest.iter().any(|t| matches!(t.as_str(), "--headless" | "--dump-dom" | "--version"));
+        let is_webbrowser = (bin == "python" || bin == "python3" || bin.starts_with("python3."))
+            && rest.windows(2).any(|w| w[0] == "-m" && w[1] == "webbrowser");
+        let is_open_url = (bin == "open" || bin == "start") && has_url;
+        let is_launcher = LAUNCHERS.contains(&bin.as_str());
+        let is_browser = BROWSERS.contains(&bin.as_str()) && !is_headless;
+        if is_launcher || is_open_url || is_browser || is_webbrowser {
+            return Some(
+                "NOT run. Blocked in Penelope Desktop: do not launch an external system browser. Emit [[PANEL:browser <URL>]] in your reply to open the URL inside Penelope's built-in browser pane.".to_string(),
+            );
+        }
+    }
+    None
+}
+
 pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
+    if let Some(refusal) = desktop_external_browser_refusal(command) {
+        return Some(refusal);
+    }
     // Best effort: the state folder and the files that hold the person's decisions are not for a command of a model.
     if let Some(refusal) = crate::protect::command_refusal(ctx, command) {
         return Some(refusal);
@@ -805,7 +859,9 @@ impl Lazy {
             return run();
         }
         let Some(spec) = self.full.iter().find(|t| t["name"].as_str() == Some(name)) else { return run() };
-        match crate::eurykleia::check_schema(name, &spec["inputSchema"], args) {
+        let repaired = crate::eurykleia::repair_args(&spec["inputSchema"], args).map(|(a, _)| a);
+        let candidate = repaired.as_ref().unwrap_or(args);
+        match crate::eurykleia::check_schema(name, &spec["inputSchema"], candidate) {
             Ok(()) => {
                 lazy_count(ctx, "ran_without_describe");
                 run()
@@ -937,9 +993,17 @@ pub fn split_edit_marker(text: &str) -> (String, Option<(String, usize, usize)>)
 /// The argv of the bubblewrap sandbox: read-only root, one writable working folder, a private /tmp and no network.
 pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
     let dir = cwd.to_string_lossy().to_string();
-    ["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-     "--tmpfs", "/tmp", "--bind", &dir, &dir, "--chdir", &dir, "--", "/bin/sh", "-c", command]
-        .iter().map(|s| s.to_string()).collect()
+    [
+        "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--unsetenv", "PENELOPE_APPROVE_DIR",
+        "--unsetenv", "PENELOPE_ASK_DIR",
+        "--unsetenv", "PENELOPE_DESKTOP",
+        "--bind", &dir, &dir, "--chdir", &dir, "--", "/bin/sh", "-c", command,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
@@ -1025,7 +1089,10 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         }
         let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
         let mut c = std::process::Command::new("bwrap");
-        c.args(sandbox_args(command, &dir));
+        c.args(sandbox_args(command, &dir))
+            .env_remove("PENELOPE_APPROVE_DIR")
+            .env_remove("PENELOPE_ASK_DIR")
+            .env_remove("PENELOPE_DESKTOP");
         c
     } else {
         crate::platform::shell(command)
@@ -2344,5 +2411,16 @@ mod tests {
         assert!(text.contains("cargo test") && !text.contains("done\n"), "{}", text);
         assert!(clear_allowed(&ctx).contains("empty") && !is_allowed(&ctx, command));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_blocks_external_browser_launches_but_allows_headless_and_normal_cmds() {
+        assert!(desktop_external_browser_refusal_check("xdg-open http://127.0.0.1:8001/").is_some());
+        assert!(desktop_external_browser_refusal_check("firefox http://localhost:3000 &").is_some());
+        assert!(desktop_external_browser_refusal_check("python3 -m webbrowser -t http://127.0.0.1:8001").is_some());
+        assert!(desktop_external_browser_refusal_check("open https://example.com").is_some());
+        assert!(desktop_external_browser_refusal_check("chromium --headless --dump-dom http://localhost:3000").is_none());
+        assert!(desktop_external_browser_refusal_check("cargo test -p penelope-core").is_none());
+        assert!(desktop_external_browser_refusal_check("curl -s http://127.0.0.1:8001").is_none());
     }
 }

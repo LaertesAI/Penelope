@@ -104,7 +104,23 @@ fn parse_option(v: &Value) -> Option<Opt> {
 
 /// Reads the `questions` list of an `ask_user` call (or of a request file). Every fault names the question and the rule.
 pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
-    let list = v.as_array().ok_or("questions must be a list of 1 to 6 questions")?;
+    let parsed_string;
+    let target = if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('[') {
+            if let Ok(arr @ Value::Array(_)) = serde_json::from_str::<Value>(trimmed) {
+                parsed_string = arr;
+                &parsed_string
+            } else {
+                v
+            }
+        } else {
+            v
+        }
+    } else {
+        v
+    };
+    let list = target.as_array().ok_or("questions must be a list of 1 to 6 questions")?;
     if list.is_empty() || list.len() > MAX_QUESTIONS {
         return Err(format!("give 1 to {} questions, got {}", MAX_QUESTIONS, list.len()));
     }
@@ -963,5 +979,13 @@ mod tests {
             assert!(shown.contains("Install x?") && shown.ends_with("Install, tools denied? [y/N] "), "{:?}", shown);
         }
         assert_eq!(ask_terminal_in(&mut std::io::Cursor::new(Vec::new()), &mut Vec::new(), &[]), Reply::Nobody);
+    }
+
+    #[test]
+    fn parse_questions_accepts_json_encoded_array_and_rejects_plain_string() {
+        let raw = json!([q(1, false, true)]).to_string();
+        let parsed = parse_questions(&Value::String(raw)).expect("JSON-encoded array should parse");
+        assert_eq!(parsed.len(), 1);
+        assert!(parse_questions(&Value::String("Which?".to_string())).is_err());
     }
 }
