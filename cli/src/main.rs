@@ -1,6 +1,7 @@
 //! penelope: the Laertes harness on the command line.
 
 mod input;
+mod triangle_cmd;
 mod tui;
 mod update;
 
@@ -101,6 +102,8 @@ penelope cloud factory stop|start|rm NAME
                               stop, start or delete a hosted factory
 penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
+penelope triangle [status|bench|simulate TEXT|journal] [--json]
+                              inspect, benchmark & run the LTP v1 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
 
 Permissions, Git, Apps & Sessions
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
@@ -785,6 +788,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "cloud" => match penelope_core::cloud::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "triangle" => match triangle_cmd::run(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
