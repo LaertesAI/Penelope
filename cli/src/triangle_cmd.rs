@@ -2,7 +2,7 @@
 
 use penelope_core::config::Ctx;
 use penelope_core::triangle::metrics::run_benchmark;
-use penelope_core::triangle::pipeline::{SimulatorBackend, TrianglePipeline};
+use penelope_core::triangle::pipeline::{LiveWorkerBackend, SimulatorBackend, TrianglePipeline, TriangleRunResult};
 use penelope_core::triangle::roles::{resolve_slot, TriangleRole};
 use penelope_core::triangle::store::{ArtifactStore, LtpJournal};
 use serde_json::json;
@@ -34,6 +34,14 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             };
             cmd_simulate(ctx, &task_str, fail_local, want_json)
         }
+        "run" => {
+            let check_cmd = flag_value(args, "--check");
+            let task = collect_positional(&args[1..], &["--check"]);
+            if task.trim().is_empty() {
+                return Err(format!("missing task text for `penelope triangle run`\n{}", usage()));
+            }
+            cmd_run(ctx, &task, check_cmd, want_json)
+        }
         "journal" => cmd_journal(ctx, want_json),
         "--help" | "-h" | "help" => Ok(usage().to_string()),
         other => Err(format!("unknown triangle subcommand `{other}`\n{}", usage())),
@@ -41,7 +49,7 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 }
 
 fn usage() -> &'static str {
-    "usage: penelope triangle <status|bench|simulate|journal> [--json]\n  status                     show configured Utis/Orchestrator/Telemach/Nostos slots & LTP journal health\n  bench [--frames N]         measure raw codec, bounded mpsc transport & fsync journal throughput\n  simulate TEXT [--fail N]   run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]           replay & verify Merkle lineage on .penelope/triangle/journal.ltp"
+    "usage: penelope triangle <status|bench|run|simulate|journal> [--json]\n  status                     show configured Utis/Orchestrator/Telemach/Nostos slots & LTP journal health\n  bench [--frames N]         measure raw codec, bounded mpsc transport & fsync journal throughput\n  run TEXT [--check CMD]     execute live Laertes-Dreieck pipeline via Orchestrator + Telemach + Nostos\n  simulate TEXT [--fail N]   run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]           replay & verify Merkle lineage on .penelope/triangle/journal.ltp"
 }
 
 fn flag_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
@@ -140,6 +148,40 @@ fn cmd_bench(frames: usize, want_json: bool) -> Result<String, String> {
     ))
 }
 
+fn format_run_result(res: &TriangleRunResult, want_json: bool) -> String {
+    if want_json {
+        return serde_json::to_string_pretty(res).unwrap_or_default();
+    }
+    format!(
+        "{}\n  Cloud tokens: {} (baseline {}, saved {} / {:.1}%)\n  Local tokens: {} · Hops: {} · Retries: {} · Sisyphus: {} · Cascade: {} · Speculate hits: {} · Loss: {}\n",
+        res.summary,
+        res.metrics.cloud_tokens_used,
+        res.metrics.monolith_baseline_tokens,
+        res.metrics.saved_tokens,
+        res.metrics.saved_pct,
+        res.metrics.local_tokens_used,
+        res.metrics.hops,
+        res.metrics.local_retries,
+        res.metrics.sisyphus_interventions,
+        res.metrics.cascade_escalations,
+        res.metrics.speculate_hits,
+        res.metrics.packet_loss_count
+    )
+}
+
+fn cmd_run(ctx: &Ctx, task: &str, check_cmd: Option<&str>, want_json: bool) -> Result<String, String> {
+    let store_dir = ctx.root.join("triangle");
+    let pipe = TrianglePipeline::open(&store_dir)?;
+    let backend = Arc::new(LiveWorkerBackend::from_ctx(ctx, check_cmd.map(str::to_string)));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let task_id = format!("tri-{}", nanos % 1_000_000);
+    let res = pipe.run(backend, &task_id, json!({ "task": task }))?;
+    Ok(format_run_result(&res, want_json))
+}
+
 fn cmd_simulate(ctx: &Ctx, task: &str, fail_local_attempts: u8, want_json: bool) -> Result<String, String> {
     let store_dir = ctx.root.join("triangle");
     let pipe = TrianglePipeline::open(&store_dir)?;
@@ -154,24 +196,7 @@ fn cmd_simulate(ctx: &Ctx, task: &str, fail_local_attempts: u8, want_json: bool)
         .as_nanos();
     let task_id = format!("sim-{}", nanos % 1_000_000);
     let res = pipe.run(sim, &task_id, json!({ "task": task }))?;
-    if want_json {
-        return Ok(serde_json::to_string_pretty(&res).unwrap_or_default());
-    }
-    Ok(format!(
-        "{}\n  Cloud tokens: {} (baseline {}, saved {} / {:.1}%)\n  Local tokens: {} · Hops: {} · Retries: {} · Sisyphus: {} · Cascade: {} · Speculate hits: {} · Loss: {}\n",
-        res.summary,
-        res.metrics.cloud_tokens_used,
-        res.metrics.monolith_baseline_tokens,
-        res.metrics.saved_tokens,
-        res.metrics.saved_pct,
-        res.metrics.local_tokens_used,
-        res.metrics.hops,
-        res.metrics.local_retries,
-        res.metrics.sisyphus_interventions,
-        res.metrics.cascade_escalations,
-        res.metrics.speculate_hits,
-        res.metrics.packet_loss_count
-    ))
+    Ok(format_run_result(&res, want_json))
 }
 
 fn cmd_journal(ctx: &Ctx, want_json: bool) -> Result<String, String> {
@@ -220,6 +245,12 @@ mod tests {
         let j: Value = serde_json::from_str(&run(&ctx, &["journal".into(), "verify".into(), "--json".into()]).unwrap()).unwrap();
         assert_eq!(j["lineage_verified"], true);
         assert!(j["records"].as_u64().unwrap() >= 4);
+
+        let err = run(&ctx, &["run".into()]).unwrap_err();
+        assert!(err.contains("missing task text"), "{err}");
+        let live = LiveWorkerBackend::from_ctx(&ctx, Some("true".into()));
+        assert_eq!(live.telemach_model["slot"], "local:telemach");
+        assert_eq!(live.nostos_model["slot"], "local:nostos");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
