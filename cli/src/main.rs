@@ -102,6 +102,8 @@ penelope cloud factory stop|start|rm NAME
                               stop, start or delete a hosted factory
 penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
+penelope coop status|opt-in|opt-out|wash-preview TEXT|pool|vote CAUSE
+                              opt-in Data Co-op (P-Points), local Utis 27B wash preview & 15% community voting
 penelope triangle [status|bench|simulate TEXT|journal] [--json]
                               inspect, benchmark & run the LTP v1 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
 
@@ -788,6 +790,10 @@ fn main() {
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "cloud" => match penelope_core::cloud::cli(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "coop" => match penelope_core::coop::cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
@@ -2166,6 +2172,13 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         "route" => print!("{}", route_text(ctx)),
         "agents" => print!("{}", agents::list(ctx)),
         "plugins" => print!("{}", plugins::list(ctx)),
+        "coop" => {
+            let args: Vec<String> = if rest.is_empty() { vec!["status".to_string()] } else { rest.split_whitespace().map(str::to_string).collect() };
+            match penelope_core::coop::cli(ctx, &args) {
+                Ok(text) => print!("{}", text),
+                Err(e) => loom::warn(&e),
+            }
+        }
         "note" | "btw" if !rest.is_empty() => println!("{}", tools::memory_note_scope(ctx, "", rest, "project")),
         "rules" if !rest.is_empty() => println!("{}", tools::memory_note_scope(ctx, "rules", rest, "global")),
         "rules" => println!("{}", tools::memory_go(ctx, "rules")),
@@ -2193,6 +2206,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
              /rules, /cost       shared rules or token/euro cost report\n\
              /tools, /route      tool table or role routing\n\
              /agents, /plugins   registered agents or plugins\n\
+             /coop [opt-in|...]  Laertes Data Co-op (P-Points) status, wash preview, voting\n\
              /doctor, /quit      diagnostics or exit (run 'penelope --help' for CLI commands)"
         ),
         other => loom::warn(&format!("no command /{} in the plain chat (use the full screen interface)", other)),
@@ -2417,7 +2431,7 @@ fn format_agents_table(ctx: &config::Ctx) -> String {
 
 const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
-    "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "permissions",
+    "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
     "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
@@ -2700,6 +2714,18 @@ mod reports_tests {
         assert!(reports::cli(&mut ctx, &["bogus".to_string()]).is_err());
         assert!(HELP.contains("penelope reports on|off|status|show"));
         std::env::remove_var("PENELOPE_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coop_cli_subcommand_reports_opt_in_default_and_wash_preview() {
+        let dir = home("coop-cli");
+        let ctx = ctx_in(&dir);
+        let status = penelope_core::coop::cli(&ctx, &["status".to_string()]).unwrap();
+        assert!(status.contains("opt_in: false") && status.contains("utis-27b"));
+        let preview = penelope_core::coop::cli(&ctx, &["wash-preview".to_string(), "alice@example.org /home/alice/repo".to_string()]).unwrap();
+        assert!(!preview.contains("alice@example.org") && !preview.contains("/home/alice"));
+        assert!(HELP.contains("penelope coop status"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
