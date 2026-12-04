@@ -6,4 +6,5 @@
 //! crash-safe Merkle journal.
 
 pub mod protocol;
+pub mod roles;
 pub mod store;
