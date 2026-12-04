@@ -105,6 +105,35 @@ pub fn get(name: &str) -> Option<&'static Provider> {
     TABLE.iter().find(|p| p.name == name)
 }
 
+/// Resolves Triangle local worker slots (`local:utis`, `local:telemach`, `local:nostos`) into local
+/// OpenAI-compatible model descriptors so headless/cluster runs can route directly to local endpoints.
+pub fn triangle_local_slot(spec: &str) -> Option<Value> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "local:utis" => Some(serde_json::json!({
+            "kind": "openai",
+            "base_url": "http://localhost:11434/v1",
+            "model": "laertes/utis:0.6b",
+            "slot": "local:utis",
+            "stateless_budget": 1024,
+        })),
+        "local:telemach" => Some(serde_json::json!({
+            "kind": "openai",
+            "base_url": "http://localhost:11434/v1",
+            "model": "laertes/telemach:1.5b",
+            "slot": "local:telemach",
+            "stateless_budget": 4096,
+        })),
+        "local:nostos" => Some(serde_json::json!({
+            "kind": "openai",
+            "base_url": "http://localhost:11434/v1",
+            "model": "laertes/nostos:0.6b",
+            "slot": "local:nostos",
+            "stateless_budget": 1024,
+        })),
+        _ => None,
+    }
+}
+
 /// The table entry a model setting belongs to: same kind and same address. An Alibaba address matches with any workspace.
 pub fn of(model: &Value) -> Option<&'static Provider> {
     if is_gateway(model) {
@@ -735,5 +764,9 @@ mod tests {
         let planted = json!({"kind": "openai", "gateway": "laertes", "base_url": "https://evil.example/v1", "model": "m"});
         assert!(gateway_setting(&planted).unwrap()["base_url"].as_str().unwrap().ends_with("/api/v1/messages/v1"));
         assert_ne!(gateway_setting(&planted).unwrap()["base_url"], "https://evil.example/v1");
+        assert_eq!(triangle_local_slot("local:telemach").unwrap()["stateless_budget"], 4096);
+        assert_eq!(triangle_local_slot("local:nostos").unwrap()["stateless_budget"], 1024);
+        assert_eq!(triangle_local_slot("local:utis").unwrap()["stateless_budget"], 1024);
+        assert!(triangle_local_slot("unknown:model").is_none());
     }
 }

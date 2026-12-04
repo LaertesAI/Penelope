@@ -133,6 +133,7 @@ pub mod timing;
 pub mod tools;
 pub mod toolscan;
 pub mod toolsearch;
+pub mod triangle;
 pub mod vet;
 pub mod weak;
 pub mod workflows;
