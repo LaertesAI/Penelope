@@ -15,6 +15,7 @@ pub const DEFAULT_SITE: &str = "https://laertes.ai";
 pub const DEFAULT_UTIS_PASSES: u8 = 2;
 pub const DEFAULT_POOL_SHARE_PCT: u8 = 20;
 pub const DEFAULT_THRESHOLD_BPS: u32 = 1_500;
+pub const MAX_BATCH_RECORDS: usize = 2_000;
 
 pub const CRASH_LOG_SEPARATION_NOTICE: &str =
     "Crash logs and error diagnostics stay strictly separate for stability fixes only — they are never included in Data Co-op batches or sold.";
@@ -125,6 +126,16 @@ pub fn wash_local(text: &str) -> WashReport {
     }
 }
 
+fn residual_pii_regexes() -> &'static [Regex] {
+    static RE: OnceLock<Vec<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        vec![
+            Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+            Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9 ]{11,30}\b").unwrap(),
+        ]
+    })
+}
+
 /// Checks whether a scrubbed string still contains common secret prefixes or attribution markers.
 pub fn has_residual_identifiers(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -133,7 +144,7 @@ pub fn has_residual_identifiers(text: &str) -> bool {
             return true;
         }
     }
-    false
+    residual_pii_regexes().iter().any(|re| re.is_match(text))
 }
 
 /// Packages Stage-1 scrubbed texts into a strictly zero-attribution batch ready for
@@ -141,6 +152,9 @@ pub fn has_residual_identifiers(text: &str) -> bool {
 pub fn build_anonymous_batch(raw_records: &[String]) -> Result<Value, String> {
     if raw_records.is_empty() {
         return Err("Data Co-op batch cannot be empty.".to_string());
+    }
+    if raw_records.len() > MAX_BATCH_RECORDS {
+        return Err(format!("Data Co-op batch exceeds maximum {} records.", MAX_BATCH_RECORDS));
     }
     let contract = UtisWashContract::default();
     let mut cleaned = Vec::with_capacity(raw_records.len());
@@ -555,5 +569,14 @@ mod tests {
         assert_eq!(qualified_count, 3);
         let sum: u64 = res.allocations.iter().map(|a| a.payout_cents).sum();
         assert_eq!(sum, 9_000);
+    }
+
+    #[test]
+    fn rejects_batches_over_max_limit_and_catches_residual_pii() {
+        let too_many = vec!["clean row".to_string(); MAX_BATCH_RECORDS + 1];
+        assert!(build_anonymous_batch(&too_many).is_err());
+        assert!(has_residual_identifiers("still has alice@example.com inside"));
+        assert!(has_residual_identifiers("DE89370400440532013000"));
+        assert!(!has_residual_identifiers("clean washed text [masked:email]"));
     }
 }
