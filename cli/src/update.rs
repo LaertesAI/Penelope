@@ -69,25 +69,205 @@ fn sha256_hex(bytes: &[u8]) -> String {
     h.iter().map(|n| format!("{:08x}", n)).collect()
 }
 
-fn manifest_url(ctx: &Ctx) -> String {
-    let base = ctx.cfg["update"]["url"].as_str().unwrap_or("").trim().to_string();
-    if base.is_empty() {
-        return String::new();
+const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
+const ALLOWED_HTTPS_SUFFIXES: &[&str] = &[
+    "laertes.ai",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+fn host_from_url(url: &str) -> Result<(bool, String), String> {
+    let url = url.trim();
+    let bad = || format!("the update address {:?} is refused: must use https:// on a trusted Laertes/GitHub host", url);
+    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => return Err(bad()),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace) || url.chars().any(char::is_whitespace) {
+        return Err(bad());
     }
-    let channel = ctx.cfg["update"]["channel"].as_str().unwrap_or("stable");
-    if base.ends_with(".json") {
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    }.to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(bad());
+    }
+    Ok((secure, host))
+}
+
+pub(crate) fn safe_update_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty update URL".to_string());
+    }
+    let (secure, host) = host_from_url(trimmed)?;
+    let is_local = host == "localhost" || host == "127.0.0.1";
+    if !secure && !is_local {
+        return Err(format!("plain http:// updater URL is refused for non-local host {}", host));
+    }
+    if secure && !is_local {
+        let trusted = ALLOWED_HTTPS_SUFFIXES.iter().any(|suf| host == *suf || host.ends_with(&format!(".{suf}")));
+        if !trusted {
+            return Err(format!("updater host {} is not in the trusted allowlist", host));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn user_update_config() -> Value {
+    let path = penelope_core::platform::penelope_home().join("config.json");
+    let Ok(raw) = fs::read_to_string(path) else { return Value::Null; };
+    serde_json::from_str(&raw).unwrap_or(Value::Null)
+}
+
+fn manifest_url(_ctx: &Ctx) -> Result<String, String> {
+    // Security rule: read update settings strictly from user-global ~/.config/penelope/config.json,
+    // never project .penelope/config.json which a cloned repo could control.
+    let ucfg = user_update_config();
+    let base = ucfg["update"]["url"].as_str().unwrap_or("").trim().to_string();
+    if base.is_empty() {
+        return Ok(String::new());
+    }
+    let channel = ucfg["update"]["channel"].as_str().unwrap_or("stable").trim();
+    if channel.is_empty() || channel.contains(['/', '\\', '.']) {
+        return Err("invalid update.channel in user config".to_string());
+    }
+    let url = if base.ends_with(".json") {
         base
     } else {
         format!("{}/{}.json", base.trim_end_matches('/'), channel)
+    };
+    safe_update_url(&url)
+}
+
+fn resolve_target_artifact(v: &Value, platform: &str) -> Result<(String, String, Option<String>), String> {
+    if let Some(target) = v["targets"].as_object().and_then(|t| t.get(platform)) {
+        let url = target["url"].as_str().ok_or_else(|| format!("target {} has no url", platform))?;
+        let sha = target["sha256"].as_str().ok_or_else(|| format!("target {} has no sha256", platform))?.to_lowercase();
+        let sig = target["signature"].as_str().or_else(|| v["signature"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        return Ok((safe_update_url(url)?, sha, sig));
+    }
+    if let Some(p) = v["platform"].as_str() {
+        if p != platform {
+            return Err(format!("the manifest is for {}, this PC is {}", p, platform));
+        }
+    } else if v["targets"].is_object() {
+        return Err(format!("the manifest has no release artifact for platform {}", platform));
+    }
+    let url = v["url"].as_str().ok_or("the manifest has no url")?;
+    let sha = v["sha256"].as_str().ok_or("the manifest has no sha256. An update without a checksum is refused.")?.to_lowercase();
+    let sig = v["signature"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    Ok((safe_update_url(url)?, sha, sig))
+}
+
+fn validate_archive_entry_name(name: &str) -> Result<&str, String> {
+    let clean = name.trim_matches('\0').trim();
+    if clean.is_empty() || clean.starts_with('/') || clean.starts_with('\\') || clean.contains('\\') || clean.contains('\0') {
+        return Err(format!("unsafe archive entry path rejected: {:?}", name));
+    }
+    if clean.split('/').any(|seg| seg == "..") {
+        return Err(format!("path traversal entry rejected: {:?}", name));
+    }
+    Ok(clean.rsplit('/').next().unwrap_or(clean))
+}
+
+fn extract_ustar_single_binary(tar_bytes: &[u8], expected_name: &str) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let mut found: Option<Vec<u8>> = None;
+    while pos + 512 <= tar_bytes.len() {
+        let hdr = &tar_bytes[pos..pos + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = std::str::from_utf8(&hdr[..name_end]).map_err(|_| "non-utf8 tar name")?;
+        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = std::str::from_utf8(&hdr[345..345 + prefix_end]).map_err(|_| "non-utf8 tar prefix")?;
+        let full_name = if prefix.is_empty() { name.to_string() } else { format!("{}/{}", prefix, name) };
+        let size_str = std::str::from_utf8(&hdr[124..136])
+            .map_err(|_| "invalid tar size")?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = if size_str.is_empty() { 0usize } else { usize::from_str_radix(size_str, 8).map_err(|_| "bad octal tar size")? };
+        if size > MAX_UPDATE_BYTES {
+            return Err("tar entry exceeds update size cap".to_string());
+        }
+        let kind = hdr[156];
+        let base = validate_archive_entry_name(&full_name)?;
+        pos += 512;
+        let data_end = pos.checked_add(size).ok_or("tar size overflow")?;
+        if data_end > tar_bytes.len() {
+            return Err("truncated tar archive".to_string());
+        }
+        if (kind == b'0' || kind == 0) && base == expected_name {
+            if found.is_some() {
+                return Err(format!("duplicate binary '{}' in tar archive", expected_name));
+            }
+            found = Some(tar_bytes[pos..data_end].to_vec());
+        } else if kind == b'1' || kind == b'2' {
+            return Err("symlinks/hardlinks inside update archive are refused".to_string());
+        }
+        let padded = (size + 511) & !511;
+        pos = pos.checked_add(padded).ok_or("tar padding overflow")?;
+    }
+    found.filter(|b| !b.is_empty()).ok_or_else(|| format!("binary '{}' not found inside .tar.gz archive", expected_name))
+}
+
+fn extract_zip_single_binary(bytes: &[u8], expected_name: &str) -> Result<Vec<u8>, String> {
+    let mut arch = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut found: Option<Vec<u8>> = None;
+    for i in 0..arch.len() {
+        let entry = arch.by_index(i).map_err(|e| format!("zip read: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.is_symlink() {
+            return Err("symlinks inside update zip archive are refused".to_string());
+        }
+        let raw_name = entry.name().map_err(|e| format!("zip entry name: {e}"))?.to_string();
+        let base = validate_archive_entry_name(&raw_name)?.to_string();
+        if base == expected_name {
+            if entry.size() > MAX_UPDATE_BYTES as u64 {
+                return Err("zip entry exceeds update size cap".to_string());
+            }
+            if found.is_some() {
+                return Err(format!("duplicate binary '{}' in zip archive", expected_name));
+            }
+            let mut out = Vec::new();
+            entry.take((MAX_UPDATE_BYTES + 1) as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
+            if out.len() > MAX_UPDATE_BYTES {
+                return Err("extracted binary exceeds size limit".to_string());
+            }
+            found = Some(out);
+        }
+    }
+    found.filter(|b| !b.is_empty()).ok_or_else(|| format!("binary '{}' not found inside .zip archive", expected_name))
+}
+
+pub(crate) fn extract_single_binary(url: &str, bytes: &[u8], expected_name: &str) -> Result<Vec<u8>, String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
+        let tar = penelope_core::triangle::protocol::gunzip_limited(bytes, MAX_UPDATE_BYTES)?;
+        extract_ustar_single_binary(&tar, expected_name)
+    } else if path.ends_with(".zip") {
+        extract_zip_single_binary(bytes, expected_name)
+    } else if bytes.is_empty() || bytes.len() > MAX_UPDATE_BYTES {
+        Err("invalid update binary payload size".to_string())
+    } else {
+        Ok(bytes.to_vec())
     }
 }
 
 /// Checks the manifest and says what would happen. No file is written.
 pub fn check(ctx: &Ctx) -> Result<String, String> {
-    let url = manifest_url(ctx);
+    let url = manifest_url(ctx)?;
     if url.is_empty() {
         return Ok("No update server is set. The blueprint is in docs/AUTOUPDATE.md.\n\
-Set update.url in config.json, for example https://updates.laertes.ai/penelope, then run penelope update --check.".to_string());
+Set update.url in ~/.config/penelope/config.json, for example https://updates.laertes.ai/penelope, then run penelope update --check.".to_string());
     }
     let body = ureq::get(&url).timeout(std::time::Duration::from_secs(20)).call()
         .map_err(|e| format!("the update manifest could not be read from {}: {}", url, e))?
@@ -96,19 +276,18 @@ Set update.url in config.json, for example https://updates.laertes.ai/penelope, 
     let remote = v["version"].as_str().ok_or("the manifest has no version")?;
     let local = env!("CARGO_PKG_VERSION");
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let fits = v["platform"].as_str().map(|p| p == platform).unwrap_or(true);
+    let fits = resolve_target_artifact(&v, &platform).is_ok();
     Ok(format!("installed {} · newest {} · channel {} · platform {} {}\n{}\nmanifest: {}", local, remote,
                v["channel"].as_str().unwrap_or("stable"), platform, if fits { "(fits)" } else { "(no artifact for this platform)" },
                if is_newer(remote, local) { "an update is available: penelope update" } else { "this is the newest version" },
                url))
 }
 
-/// Downloads and installs the manifest at `update.url`. A checksum is mandatory; a minisign signature is checked when
-/// the manifest carries one. No server exists yet, so this path has only run against a local test server.
+/// Downloads and installs the manifest from user-global `update.url`. Mandatory SHA-256 + safe archive extraction.
 pub fn install(ctx: &Ctx) -> Result<String, String> {
-    let url = manifest_url(ctx);
+    let url = manifest_url(ctx)?;
     if url.is_empty() {
-        return Err("No update server is set. The blueprint is in docs/AUTOUPDATE.md.".to_string());
+        return Err("No update server is set in ~/.config/penelope/config.json.".to_string());
     }
     let body = ureq::get(&url).timeout(std::time::Duration::from_secs(20)).call()
         .map_err(|e| format!("the manifest could not be read: {}", e))?.into_string().map_err(|e| e.to_string())?;
@@ -119,26 +298,24 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
         return Ok(format!("no update: {} is not newer than {}", remote, local));
     }
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    if let Some(p) = v["platform"].as_str() {
-        if p != platform {
-            return Err(format!("the manifest is for {}, this PC is {}", p, platform));
-        }
-    }
-    let artifact = v["url"].as_str().ok_or("the manifest has no url")?;
-    let want = v["sha256"].as_str().ok_or("the manifest has no sha256. An update without a checksum is refused.")?.to_lowercase();
+    let (artifact, want, sig) = resolve_target_artifact(&v, &platform)?;
     let mut bytes = Vec::new();
-    ureq::get(artifact).timeout(std::time::Duration::from_secs(120)).call()
-        .map_err(|e| format!("the artifact could not be read: {}", e))?.into_reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    ureq::get(&artifact).timeout(std::time::Duration::from_secs(120)).call()
+        .map_err(|e| format!("the artifact could not be read: {}", e))?
+        .into_reader().take((MAX_UPDATE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_UPDATE_BYTES {
+        return Err("update archive exceeds 128 MiB limit".to_string());
+    }
     let got = sha256_hex(&bytes);
     if got != want {
         return Err(format!("the checksum does not match. Expected {}, got {}. Nothing was installed.", want, got));
     }
-    let key = ctx.cfg["update"]["public_key"].as_str().unwrap_or("").trim();
-    let sig = v["signature"].as_str().filter(|s| !s.is_empty());
+    let ucfg = user_update_config();
+    let key = ucfg["update"]["public_key"].as_str().unwrap_or("").trim();
     if !key.is_empty() && sig.is_none() {
         return Err("update.public_key is set, but the manifest has no signature. Nothing was installed.".to_string());
     }
-    if let Some(sig) = sig {
+    if let Some(sig) = sig.as_deref() {
         if crate::config::which("minisign").is_none() {
             return Err("the manifest is signed, but minisign is not installed. Nothing was installed.".to_string());
         }
@@ -161,9 +338,11 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
         let _ = fs::remove_dir_all(&dir);
         verify_res?;
     }
+    let expected_bin = if cfg!(windows) { "penelope.exe" } else { "penelope" };
+    let bin_bytes = extract_single_binary(&artifact, &bytes, expected_bin)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = if cfg!(windows) { exe.with_file_name("penelope.new.exe") } else { exe.with_file_name("penelope.new") };
-    fs::write(&new, &bytes).map_err(|e| format!("cannot write {}: {}", new.display(), e))?;
+    fs::write(&new, &bin_bytes).map_err(|e| format!("cannot write {}: {}", new.display(), e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -196,5 +375,61 @@ mod tests {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(version("v1.2.3"), (1, 2, 3, true, String::new()));
         assert_eq!(version("0.12.0-beta.1"), (0, 12, 0, false, "beta.1".to_string()));
+    }
+
+    fn ustar_entry(name: &str, kind: u8, data: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(sz.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = kind;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let cs = format!("{:06o}\0 ", cksum);
+        hdr[148..156].copy_from_slice(cs.as_bytes());
+        let mut out = Vec::from(hdr);
+        out.extend_from_slice(data);
+        while out.len() % 512 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn updater_enforces_host_allowlist_and_extracts_single_binary_safely() {
+        assert!(safe_update_url("https://github.com/LaertesAI/Penelope/releases/download/v1/penelope-linux-x86_64.tar.gz").is_ok());
+        assert!(safe_update_url("https://updates.laertes.ai/penelope/stable.json").is_ok());
+        assert!(safe_update_url("http://127.0.0.1:9000/stable.json").is_ok());
+        assert!(safe_update_url("http://github.com/file.tar.gz").is_err());
+        assert!(safe_update_url("https://evil.example/penelope.tar.gz").is_err());
+
+        let m = serde_json::json!({
+            "version": "1.0.0",
+            "targets": {
+                "linux-x86_64": { "url": "https://github.com/LaertesAI/Penelope/releases/download/v1.0.0/penelope-linux-x86_64.tar.gz", "sha256": "abc" }
+            }
+        });
+        let (u, s, _) = resolve_target_artifact(&m, "linux-x86_64").unwrap();
+        assert!(u.ends_with(".tar.gz") && s == "abc");
+        assert!(resolve_target_artifact(&m, "plan9-mips").is_err());
+
+        let mut tar = ustar_entry("penelope", b'0', b"ELF_BIN_OK");
+        tar.extend_from_slice(&[0u8; 1024]);
+        assert_eq!(extract_ustar_single_binary(&tar, "penelope").unwrap(), b"ELF_BIN_OK");
+
+        let mut evil = ustar_entry("../penelope", b'0', b"EVIL");
+        evil.extend_from_slice(&[0u8; 1024]);
+        assert!(extract_ustar_single_binary(&evil, "penelope").is_err());
+
+        let mut link = ustar_entry("penelope", b'2', b"");
+        link.extend_from_slice(&[0u8; 1024]);
+        assert!(extract_ustar_single_binary(&link, "penelope").is_err());
     }
 }

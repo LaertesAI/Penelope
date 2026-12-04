@@ -271,6 +271,19 @@ pub fn decode_packet(frame: &[u8]) -> Result<(MsgKind, KnowledgePacket), String>
     Ok((dec.kind, packet))
 }
 
+/// Bounded gzip decompression (bomb-safe helper shared by CLI release updater).
+pub fn gunzip_limited(bytes: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    let gz = flate2::read::GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    gz.take((max_out + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gzip decompress: {e}"))?;
+    if out.len() > max_out {
+        return Err(format!("decompressed gzip archive exceeds {max_out} byte limit"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
