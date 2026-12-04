@@ -1,0 +1,376 @@
+//! LTP v1 binary wire framing & canonical `KnowledgePacket` model.
+
+use crate::brief::{sha256, sha256_hex};
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{Read, Write};
+
+pub const LTP_MAGIC: [u8; 4] = *b"LTP1";
+pub const LTP_VERSION: u8 = 1;
+pub const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 + 32; // 43 bytes
+pub const FLAG_COMPRESSED: u8 = 0x01;
+pub const FLAG_URGENT: u8 = 0x02;
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const COMPRESS_THRESHOLD: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MsgKind {
+    TaskDispatch = 1,
+    ToolBatch = 2,
+    DiffProposal = 3,
+    VerifyResult = 4,
+    Escalation = 5,
+    ContextDelta = 6,
+    Heartbeat = 7,
+    Ack = 8,
+}
+
+impl MsgKind {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            1 => Ok(Self::TaskDispatch),
+            2 => Ok(Self::ToolBatch),
+            3 => Ok(Self::DiffProposal),
+            4 => Ok(Self::VerifyResult),
+            5 => Ok(Self::Escalation),
+            6 => Ok(Self::ContextDelta),
+            7 => Ok(Self::Heartbeat),
+            8 => Ok(Self::Ack),
+            _ => Err(format!("unknown LTP MsgKind: {v}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRef {
+    pub hash: String,
+    pub kind: String,
+    pub label: String,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetGuard {
+    pub max_cloud_tokens: u64,
+    pub max_local_retries: u8,
+}
+
+impl Default for BudgetGuard {
+    fn default() -> Self {
+        Self {
+            max_cloud_tokens: 24_000,
+            max_local_retries: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgePacket {
+    pub task_id: String,
+    pub hop_index: u16,
+    pub max_hops: u16,
+    pub from_role: String,
+    pub to_role: String,
+    pub content_hash: String,
+    pub parent_hash: Option<String>,
+    pub context_refs: Vec<ContextRef>,
+    pub utis_redaction_id: Option<String>,
+    pub budget_guard: BudgetGuard,
+    pub payload: Value,
+}
+
+impl KnowledgePacket {
+    pub fn new(
+        task_id: impl Into<String>,
+        hop_index: u16,
+        max_hops: u16,
+        from_role: impl Into<String>,
+        to_role: impl Into<String>,
+        parent_hash: Option<String>,
+        payload: Value,
+    ) -> Self {
+        let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+        let content_hash = sha256_hex(&canonical);
+        Self {
+            task_id: task_id.into(),
+            hop_index,
+            max_hops,
+            from_role: from_role.into(),
+            to_role: to_role.into(),
+            content_hash,
+            parent_hash,
+            context_refs: Vec::new(),
+            utis_redaction_id: None,
+            budget_guard: BudgetGuard::default(),
+            payload,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.task_id.trim().is_empty() {
+            return Err("packet task_id cannot be empty".into());
+        }
+        if self.hop_index > self.max_hops {
+            return Err(format!("hop limit exceeded: {} > {}", self.hop_index, self.max_hops));
+        }
+        if !is_sha256_hex(&self.content_hash) {
+            return Err(format!("invalid content_hash: {}", self.content_hash));
+        }
+        if let Some(ref p) = self.parent_hash {
+            if !is_sha256_hex(p) {
+                return Err(format!("invalid parent_hash: {p}"));
+            }
+        }
+        for c in &self.context_refs {
+            if !is_sha256_hex(&c.hash) {
+                return Err(format!("invalid context_ref hash: {}", c.hash));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub version: u8,
+    pub flags: u8,
+    pub kind: MsgKind,
+    pub digest: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+/// Encodes raw bytes into an LTP v1 binary frame with SHA-256 integrity and optional DEFLATE compression.
+pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<Vec<u8>, String> {
+    if raw_payload.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "uncompressed payload exceeds MAX_DECOMPRESSED_BYTES ({} > {})",
+            raw_payload.len(),
+            MAX_DECOMPRESSED_BYTES
+        ));
+    }
+    let digest = sha256(raw_payload);
+    let mut flags = if urgent { FLAG_URGENT } else { 0 };
+    let mut compressed_buf = Vec::new();
+    let wire_slice: &[u8] = if raw_payload.len() >= COMPRESS_THRESHOLD {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw_payload)
+            .map_err(|e| format!("ltp deflate write: {e}"))?;
+        compressed_buf = enc.finish().map_err(|e| format!("ltp deflate finish: {e}"))?;
+        if compressed_buf.len() < raw_payload.len() {
+            flags |= FLAG_COMPRESSED;
+            &compressed_buf
+        } else {
+            raw_payload
+        }
+    } else {
+        raw_payload
+    };
+
+    if wire_slice.len() > MAX_FRAME_BYTES {
+        return Err(format!(
+            "encoded payload exceeds MAX_FRAME_BYTES ({} > {})",
+            wire_slice.len(),
+            MAX_FRAME_BYTES
+        ));
+    }
+
+    let mut out = Vec::with_capacity(HEADER_LEN + wire_slice.len());
+    out.extend_from_slice(&LTP_MAGIC);
+    out.push(LTP_VERSION);
+    out.push(flags);
+    out.push(kind as u8);
+    out.extend_from_slice(&(wire_slice.len() as u32).to_be_bytes());
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(wire_slice);
+    Ok(out)
+}
+
+/// Decodes and verifies a single LTP v1 binary frame, enforcing allocation & zip-bomb caps.
+pub fn decode_bytes(frame: &[u8]) -> Result<DecodedFrame, String> {
+    if frame.len() < HEADER_LEN {
+        return Err(format!("truncated LTP header: {} bytes", frame.len()));
+    }
+    if frame[0..4] != LTP_MAGIC {
+        return Err("invalid LTP magic bytes".into());
+    }
+    let version = frame[4];
+    if version != LTP_VERSION {
+        return Err(format!("unsupported LTP version: {version}"));
+    }
+    let flags = frame[5];
+    if flags & !(FLAG_COMPRESSED | FLAG_URGENT) != 0 {
+        return Err(format!("unknown LTP flags: {flags:#x}"));
+    }
+    let kind = MsgKind::from_u8(frame[6])?;
+    let payload_len = u32::from_be_bytes([frame[7], frame[8], frame[9], frame[10]]) as usize;
+    if payload_len > MAX_FRAME_BYTES {
+        return Err(format!(
+            "LTP frame payload_len {payload_len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+        ));
+    }
+    if frame.len() < HEADER_LEN + payload_len {
+        return Err(format!(
+            "truncated LTP payload: got {}, expected {}",
+            frame.len() - HEADER_LEN,
+            payload_len
+        ));
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&frame[11..43]);
+    let wire_slice = &frame[HEADER_LEN..HEADER_LEN + payload_len];
+
+    let payload = if flags & FLAG_COMPRESSED != 0 {
+        let decoder = DeflateDecoder::new(wire_slice);
+        let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES as u64) + 1);
+        let mut decompressed = Vec::new();
+        limited
+            .read_to_end(&mut decompressed)
+            .map_err(|e| format!("ltp deflate decode: {e}"))?;
+        if decompressed.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "decompressed payload exceeds MAX_DECOMPRESSED_BYTES ({MAX_DECOMPRESSED_BYTES})"
+            ));
+        }
+        decompressed
+    } else {
+        wire_slice.to_vec()
+    };
+
+    if sha256(&payload) != digest {
+        return Err("LTP SHA-256 integrity mismatch".into());
+    }
+    Ok(DecodedFrame {
+        version,
+        flags,
+        kind,
+        digest,
+        payload,
+    })
+}
+
+pub fn encode_packet(kind: MsgKind, packet: &KnowledgePacket, urgent: bool) -> Result<Vec<u8>, String> {
+    packet.validate()?;
+    let bytes = serde_json::to_vec(packet).map_err(|e| format!("serialize packet: {e}"))?;
+    encode_bytes(kind, &bytes, urgent)
+}
+
+pub fn decode_packet(frame: &[u8]) -> Result<(MsgKind, KnowledgePacket), String> {
+    let dec = decode_bytes(frame)?;
+    let packet: KnowledgePacket =
+        serde_json::from_slice(&dec.payload).map_err(|e| format!("deserialize packet: {e}"))?;
+    packet.validate()?;
+    Ok((dec.kind, packet))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round_trip_uncompressed_and_compressed_packets() {
+        let small = KnowledgePacket::new(
+            "task-1",
+            0,
+            6,
+            "utis",
+            "orchestrator",
+            None,
+            json!({"ask": "fix parser"}),
+        );
+        let raw_frame = encode_packet(MsgKind::TaskDispatch, &small, false).unwrap();
+        assert_eq!(raw_frame[5] & FLAG_COMPRESSED, 0, "small payload stays uncompressed");
+        let (kind, decoded) = decode_packet(&raw_frame).unwrap();
+        assert_eq!(kind, MsgKind::TaskDispatch);
+        assert_eq!(decoded, small);
+
+        // Large repetitive payload triggers compression automatically
+        let big_text = "repetitive context block for ltp compression ".repeat(40);
+        let big = KnowledgePacket::new(
+            "task-2",
+            1,
+            6,
+            "orchestrator",
+            "telemach",
+            Some(small.content_hash.clone()),
+            json!({"blob": big_text}),
+        );
+        let comp_frame = encode_packet(MsgKind::DiffProposal, &big, true).unwrap();
+        assert_ne!(comp_frame[5] & FLAG_COMPRESSED, 0, "compressible >= 512B compresses");
+        assert_ne!(comp_frame[5] & FLAG_URGENT, 0);
+        let (k2, d2) = decode_packet(&comp_frame).unwrap();
+        assert_eq!(k2, MsgKind::DiffProposal);
+        assert_eq!(d2, big);
+    }
+
+    #[test]
+    fn rejects_corrupted_digest_bad_magic_oversized_frame_and_zip_bomb() {
+        let pkt = KnowledgePacket::new("t-err", 0, 6, "utis", "nostos", None, json!({"ok": true}));
+        let mut frame = encode_packet(MsgKind::Ack, &pkt, false).unwrap();
+
+        // Flip payload bit -> SHA-256 mismatch
+        let last = frame.len() - 1;
+        frame[last] ^= 0x55;
+        assert!(decode_packet(&frame).is_err());
+
+        // Oversized header declared before reading
+        let mut oversized = vec![0u8; HEADER_LEN];
+        oversized[0..4].copy_from_slice(&LTP_MAGIC);
+        oversized[4] = LTP_VERSION;
+        oversized[6] = MsgKind::Ack as u8;
+        let too_big = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
+        oversized[7..11].copy_from_slice(&too_big);
+        let err = decode_bytes(&oversized).unwrap_err();
+        assert!(err.contains("MAX_FRAME_BYTES"), "{err}");
+
+        // Bad magic
+        let mut bad_magic = oversized.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert!(decode_bytes(&bad_magic).is_err());
+
+        // Hop limit violation rejected at packet validation
+        let bad_hop = KnowledgePacket::new("t-hop", 7, 6, "telemach", "nostos", None, json!({}));
+        assert!(encode_packet(MsgKind::Escalation, &bad_hop, false).is_err());
+
+        // Decompression bomb craft: compress (MAX_DECOMPRESSED_BYTES + 1024) zero bytes
+        let bomb_raw = vec![0u8; MAX_DECOMPRESSED_BYTES + 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&bomb_raw).unwrap();
+        let bomb_comp = enc.finish().unwrap();
+        assert!(bomb_comp.len() < MAX_FRAME_BYTES);
+        let mut bomb_frame = Vec::with_capacity(HEADER_LEN + bomb_comp.len());
+        bomb_frame.extend_from_slice(&LTP_MAGIC);
+        bomb_frame.push(LTP_VERSION);
+        bomb_frame.push(FLAG_COMPRESSED);
+        bomb_frame.push(MsgKind::ContextDelta as u8);
+        bomb_frame.extend_from_slice(&(bomb_comp.len() as u32).to_be_bytes());
+        bomb_frame.extend_from_slice(&sha256(&bomb_raw));
+        bomb_frame.extend_from_slice(&bomb_comp);
+        let bomb_err = decode_bytes(&bomb_frame).unwrap_err();
+        assert!(bomb_err.contains("MAX_DECOMPRESSED_BYTES"), "{bomb_err}");
+    }
+
+    #[test]
+    fn raw_frame_codec_throughput_benchmark_sanity() {
+        let payload = br#"{"task":"t-bench","op":"run_tests","files":["src/lib.rs"]}"#;
+        let frames = 2_000usize;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            let f = encode_bytes(MsgKind::ToolBatch, payload, false).unwrap();
+            let dec = decode_bytes(&f).unwrap();
+            assert_eq!(dec.payload, payload);
+        }
+        let secs = start.elapsed().as_secs_f64().max(1e-6);
+        let fps = (frames as f64) / secs;
+        assert!(fps > 5_000.0, "expected fast codec even in unoptimized debug build, got {fps:.0} fps");
+    }
+}
