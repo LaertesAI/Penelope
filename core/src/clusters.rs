@@ -51,20 +51,30 @@ thread_local! {
     static ACTIVE_PART: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Runs a block of work as a part of one cluster. Nested clusters restore the parent id when they return.
-pub fn with_cluster<T>(id: &str, f: impl FnOnce() -> T) -> T {
-    let before = ACTIVE_CLUSTER.with(|c| c.replace(Some(id.to_string())));
-    let out = f();
-    ACTIVE_CLUSTER.with(|c| *c.borrow_mut() = before);
-    out
+struct RestoreGuard<T: 'static> {
+    slot: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    prev: Option<T>,
 }
 
-/// Runs a block as one named part of the cluster. The previous part is restored when the block returns.
+impl<T: 'static> Drop for RestoreGuard<T> {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = self.slot.try_with(|c| c.replace(prev));
+    }
+}
+
+/// Runs a block of work as a part of one cluster. Nested clusters restore the parent id when they return or unwind.
+pub fn with_cluster<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    let prev = ACTIVE_CLUSTER.with(|c| c.replace(Some(id.to_string())));
+    let _guard = RestoreGuard { slot: &ACTIVE_CLUSTER, prev };
+    f()
+}
+
+/// Runs a block as one named part of the cluster. The previous part is restored when the block returns or unwinds.
 pub fn with_part<T>(name: &str, f: impl FnOnce() -> T) -> T {
-    let before = ACTIVE_PART.with(|c| c.replace(Some(name.to_string())));
-    let out = f();
-    ACTIVE_PART.with(|c| *c.borrow_mut() = before);
-    out
+    let prev = ACTIVE_PART.with(|c| c.replace(Some(name.to_string())));
+    let _guard = RestoreGuard { slot: &ACTIVE_PART, prev };
+    f()
 }
 
 /// The part that is running: set by `with_part`, or by `PENELOPE_PART` in the MCP server of a Claude CLI part.
@@ -75,12 +85,11 @@ pub fn current_part() -> Option<String> {
     std::env::var("PENELOPE_PART").ok().filter(|name| !name.trim().is_empty())
 }
 
-/// Runs a block at one origin level. A file written inside inherits this level.
+/// Runs a block at one origin level. A file written inside inherits this level and restores cleanly on unwind.
 pub fn with_level<T>(level: u8, f: impl FnOnce() -> T) -> T {
-    let before = ACTIVE_LEVEL.with(|c| c.replace(Some(level.min(3))));
-    let out = f();
-    ACTIVE_LEVEL.with(|c| *c.borrow_mut() = before);
-    out
+    let prev = ACTIVE_LEVEL.with(|c| c.replace(Some(level.min(3))));
+    let _guard = RestoreGuard { slot: &ACTIVE_LEVEL, prev };
+    f()
 }
 
 /// The origin level of the running part: the explicit level, otherwise 1 inside a cluster and 3 outside.
@@ -7311,5 +7320,24 @@ mod tests {
         let text = part_tail(&ctx, &c.id, "coder", 5).unwrap();
         assert!(!text.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_local_cluster_part_and_level_restore_after_panic() {
+        let _ = std::panic::catch_unwind(|| {
+            with_cluster("c-panic", || {
+                with_part("p-panic", || {
+                    with_level(1, || {
+                        assert_eq!(current_cluster().as_deref(), Some("c-panic"));
+                        assert_eq!(current_part().as_deref(), Some("p-panic"));
+                        assert_eq!(current_level(), 1);
+                        panic!("simulated failure inside cluster closure");
+                    });
+                });
+            });
+        });
+        assert_eq!(current_cluster(), None);
+        assert_eq!(current_part(), None);
+        assert_eq!(current_level(), 3);
     }
 }
