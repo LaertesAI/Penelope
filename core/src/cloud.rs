@@ -1413,6 +1413,7 @@ pub fn note_model(name: &str) {
     if let Ok(mut m) = LAST_MODEL.lock() { *m = name.to_string(); }
 }
 
+#[cfg(not(test))]
 fn quota_file() -> PathBuf {
     crate::platform::penelope_home().join("laertes-quota.json")
 }
