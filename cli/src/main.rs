@@ -83,7 +83,10 @@ penelope cluster cards | send TO TEXT | veto ID | switch [N]
 penelope factory new NAME --profile P (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") [--goal TEXT] [--dry] [--yes]
                               copy a cluster profile into a factory and show its operating-system timer; a cron schedule
                               takes numbers, lists 1,3, ranges 1-5, steps */15 and the names mon-fri and jan-dec
+penelope factory templates   the built-in templates and signed starter factories
 penelope factory list        the factories, schedules, runs and armed state
+penelope factory canary NAME [--runs N]
+                              verify SHA-256 signature and run Shadow-Canary + Clopper-Pearson gate
 penelope factory install NAME [--dry] [--yes]
                               show the unit files; --yes writes them and enables the timer
 penelope factory run NAME    run one factory now, through `cluster run`, without the interface

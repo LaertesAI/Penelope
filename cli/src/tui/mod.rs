@@ -172,7 +172,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "/tasks", help: "durable task board: /tasks [list|add TITLE|show ID|run ID|tick|done ID|graph]", key: "", takes_text: true },
     Cmd { name: "/runs", help: "all running work: clusters, tasks, workflows, factories with status and cost", key: "f8", takes_text: false },
     Cmd { name: "/board", help: "shared project whiteboard: /board [show ID|consolidate]", key: "", takes_text: true },
-    Cmd { name: "/factory", help: "factories: new NAME --profile P --every 3h|--at HH:MM|--cron \"0 9 * * 1-5\", list, install, run, stop, permissions", key: "", takes_text: true },
+    Cmd { name: "/factory", help: "factories: new NAME --profile P --every 3h|--at HH:MM|--cron \"0 9 * * 1-5\", templates, canary, list, install, run, stop, permissions", key: "", takes_text: true },
     Cmd { name: "/access", help: "access level: full, dangerous (ask before dangerous commands) or every (ask before every command)", key: "", takes_text: true },
     Cmd { name: "/cloud", help: "hosted factories: status, plans, factories, factory stop|start|rm NAME (login is `penelope cloud login` in a terminal)", key: "", takes_text: true },
     Cmd { name: "/permissions", help: "tool groups allow, ask or deny: web, subagents, shell, write, computer, create, mcp, memory", key: "", takes_text: true },
