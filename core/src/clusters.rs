@@ -2982,6 +2982,7 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
         append_memory(ctx, &c, &format!("\n## before prompt · {}\n\nthe task was rewritten by the {} cluster before the worker parts started. The original and the rewritten text are in prompt.txt.\n", before, before));
     }
     if !c.worktree.is_empty() { append_memory(ctx, &c, &format!("\nWorktree: {} · branch {}\n", c.worktree, c.branch)); }
+    append_prefetch_to_memory(ctx, &c);
     report(ctx, &c, "start", "");
     let before = crate::cost::total_eur(ctx);
     let limits = Limits { cluster: profile.budget_eur, cluster_before: before,
@@ -3568,6 +3569,97 @@ pub fn orchestrate_with(ctx: &Ctx, goal: &str, hint: Option<&str>, parallel: boo
 /// `orchestrate_with` plus the confirmed clarification spec. The spec is written for every top-level cluster before
 /// the first model call, so `apply_spec_limits` sees it. Writing it after the run, as the first version did, was too
 /// late.
+/// Structured context prefetched concurrently during the planner phase (`P1.4`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PrefetchPack {
+    pub repo_map: String,
+    pub located: String,
+    pub graph_claims: Vec<String>,
+    pub evidence_hash: String,
+    pub elapsed_ms: u64,
+}
+
+/// Collects RepoGraph structure, goal-symbol locations, and Master Graph reflections without waiting on an LLM.
+pub fn prefetch_project_context(ctx: &Ctx, goal: &str) -> PrefetchPack {
+    let started = std::time::Instant::now();
+    let cwd = ctx.root.parent()
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !cwd.is_empty() {
+        let _ = crate::repomap::refresh_in(ctx, &cwd);
+    }
+    let repo_map = crate::repomap::map_text_in(ctx, 20, &cwd);
+    let mut located_parts: Vec<String> = Vec::new();
+    let mut seen_kw: Vec<String> = Vec::new();
+    for raw_kw in goal.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let kw = raw_kw.trim();
+        if kw.len() < 3 { continue; }
+        let low = kw.to_lowercase();
+        if seen_kw.iter().any(|s| s == &low) { continue; }
+        seen_kw.push(low);
+        let hit = crate::repomap::locate_in(ctx, kw, &cwd);
+        if !hit.trim().is_empty() && !hit.contains("no symbol matching") {
+            located_parts.push(hit.lines().take(6).collect::<Vec<_>>().join("\n"));
+        }
+        if located_parts.len() >= 3 { break; }
+    }
+    let located = located_parts.join("\n");
+    let graph_claims: Vec<String> = crate::graph::blob_top_k(ctx, "orchestrator", goal, 5)
+        .into_iter()
+        .map(|t| format!("[{}] {}: {} -> {}", t.scope, t.trigger, t.cause, t.rule))
+        .collect();
+    let combined = format!("{}\n{}\n{}", repo_map, located, graph_claims.join("\n"));
+    let evidence_hash = crate::brief::sha256_hex(combined.as_bytes());
+    PrefetchPack {
+        repo_map,
+        located,
+        graph_claims,
+        evidence_hash,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+/// Runs `prefetch_project_context` on a background thread so it overlaps planner LLM latency (`P1.4`).
+pub fn spawn_prefetch(ctx: &Ctx, goal: &str) -> std::thread::JoinHandle<PrefetchPack> {
+    let ctx = ctx.clone();
+    let goal = goal.to_string();
+    crate::eval::spawn_in_task(move || prefetch_project_context(&ctx, &goal))
+}
+
+fn write_prefetch_into_cluster(ctx: &Ctx, id: &str, pack: &PrefetchPack) {
+    let dir = cluster_dir(ctx, id);
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(bytes) = serde_json::to_vec_pretty(pack) {
+        let _ = crate::fslock::write_atomic(&dir.join("prefetch.json"), &bytes);
+    }
+}
+
+fn append_prefetch_to_memory(ctx: &Ctx, c: &Cluster) {
+    let path = cluster_dir(ctx, &c.id).join("prefetch.json");
+    let Ok(raw) = fs::read_to_string(&path) else { return };
+    let Ok(pack) = serde_json::from_str::<PrefetchPack>(&raw) else { return };
+    let mut section = format!(
+        "\n## Prefetched Project Context (evidence={}, {}ms)\n",
+        &pack.evidence_hash[..12.min(pack.evidence_hash.len())],
+        pack.elapsed_ms
+    );
+    if !pack.located.trim().is_empty() {
+        section.push_str(&format!("\n### Located Symbols\n{}\n", pack.located.trim()));
+    }
+    if !pack.graph_claims.is_empty() {
+        section.push_str("\n### Master Graph Claims\n");
+        for claim in &pack.graph_claims {
+            section.push_str(&format!("- {}\n", claim));
+        }
+    }
+    if !pack.repo_map.trim().is_empty() {
+        let excerpt: String = pack.repo_map.lines().take(24).collect::<Vec<_>>().join("\n");
+        section.push_str(&format!("\n### RepoMap\n{}\n", excerpt));
+    }
+    append_memory(ctx, c, &section);
+}
+
 fn orchestrate_with_spec(
     ctx: &Ctx,
     goal: &str,
@@ -3577,6 +3669,8 @@ fn orchestrate_with_spec(
     spec: Option<&Value>,
 ) -> Result<String, String> {
     if goal.trim().is_empty() { return Err("NOT started. The cluster goal is empty.".to_string()); }
+    // Overlap project RepoGraph + Knowledge Graph prefetch concurrently with planner routing (P1.4).
+    let prefetch_handle = spawn_prefetch(ctx, goal.trim());
     let plan = plan(ctx, goal.trim(), hint);
     // A bad explicit shadow is refused before a cluster file is written or a model is called.
     if let Some(name) = shadow.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3586,6 +3680,24 @@ fn orchestrate_with_spec(
         }
     }
     let created = create_plan(ctx, &plan)?;
+    if let Ok(pack) = prefetch_handle.join() {
+        let top_ids: Vec<String> = created.iter().filter(|(_, p)| p.parent.is_none()).map(|(id, _)| id.clone()).collect();
+        for id in &top_ids {
+            write_prefetch_into_cluster(ctx, id, &pack);
+        }
+        if !top_ids.is_empty() && (!pack.located.trim().is_empty() || !pack.graph_claims.is_empty()) {
+            let short_hash = &pack.evidence_hash[..12.min(pack.evidence_hash.len())];
+            let summary = format!(
+                "Prefetch (evidence={}): {} located, {} graph claims ({}ms)",
+                short_hash,
+                pack.located.lines().count(),
+                pack.graph_claims.len(),
+                pack.elapsed_ms
+            );
+            let refs: Vec<String> = top_ids.into_iter().take(4).collect();
+            let _ = crate::board::write(ctx, "fact", &summary, &refs);
+        }
+    }
     // The agreed limits must exist before the first model call. A top-level cluster gets clusters/ID/spec.json; a
     // child inherits the parent profile and does not need its own copy.
     if let Some(spec) = spec {
@@ -7339,5 +7451,31 @@ mod tests {
         assert_eq!(current_cluster(), None);
         assert_eq!(current_part(), None);
         assert_eq!(current_level(), 3);
+    }
+
+    #[test]
+    fn prefetch_overlaps_and_injects_context_into_cluster_memory() {
+        let (ctx, dir) = ctx();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/billing.rs"), "pub fn settle_route_tariff(cost: i64) -> i64 { cost }\n").unwrap();
+        for _ in 0..3 {
+            let _ = crate::graph::record_blob_reflection(&ctx, "orchestrator", "settle_route_tariff", "avoid double billing", "always check ma_route tariff");
+        }
+        let handle = spawn_prefetch(&ctx, "fix settle_route_tariff");
+        let pack = handle.join().unwrap();
+        assert!(!pack.evidence_hash.is_empty());
+        assert!(pack.located.contains("settle_route_tariff"), "located={}", pack.located);
+        assert!(!pack.graph_claims.is_empty(), "expected shared graph claim");
+
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "pre", "fix settle_route_tariff", None, Vec::new(), 0).unwrap();
+        write_prefetch_into_cluster(&ctx, &c.id, &pack);
+        assert!(cluster_dir(&ctx, &c.id).join("prefetch.json").is_file());
+        // Simulate run_cluster_body memory initialization followed by prefetch injection.
+        let _ = fs::write(memory_path(&ctx, &c.id), "# Cluster pre\n");
+        append_prefetch_to_memory(&ctx, &c);
+        let mem = fs::read_to_string(memory_path(&ctx, &c.id)).unwrap();
+        assert!(mem.contains("Prefetched Project Context") && mem.contains("settle_route_tariff") && mem.contains("always check ma_route tariff"), "{}", mem);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

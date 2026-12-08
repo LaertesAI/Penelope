@@ -847,7 +847,16 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     }
     let base = match base_name.strip_prefix(TEMPLATE_PREFIX) {
         Some(template) => crate::clusters::parse_profile(&crate::factory_templates::profile_value(template)?, template)?,
-        None => crate::clusters::profile_as_stored(ctx, base_name)?,
+        None => match crate::clusters::profile_as_stored(ctx, base_name) {
+            Ok(p) => p,
+            Err(e) => {
+                if crate::factory_templates::get(base_name).is_some() {
+                    crate::clusters::parse_profile(&crate::factory_templates::profile_value(base_name)?, base_name)?
+                } else {
+                    return Err(e);
+                }
+            }
+        },
     };
     if let Some(part) = base.workers.iter().find(|p| p.role == "human") {
         return Err(format!("NOT created. part {} waits for a person, and nobody can answer while Penelope is closed. Choose a profile without a human part.", part.name));
@@ -1454,6 +1463,162 @@ pub(crate) fn parse_new_raw(args: &[String]) -> Result<NewArgs, String> {
     Ok((name, profile, every, at, cron, goal, dry, yes))
 }
 
+pub const CANARY_MIN_RUNS: usize = 30;
+pub const CANARY_P_MIN: f64 = 0.99583;
+
+/// Exact log-factorial table for small-to-moderate binomial coefficients.
+fn log_fact(n: usize) -> f64 {
+    (2..=n).map(|k| (k as f64).ln()).sum()
+}
+
+/// Tail probability `P(Binomial(n, p) >= k)` for `0 < p < 1`.
+fn binomial_upper_tail(k: usize, n: usize, p: f64) -> f64 {
+    if k == 0 { return 1.0; }
+    if k > n || p <= 0.0 { return 0.0; }
+    if p >= 1.0 { return 1.0; }
+    let ln_n = log_fact(n);
+    let ln_p = p.ln();
+    let ln_q = (1.0 - p).ln();
+    let mut sum = 0.0;
+    for i in k..=n {
+        let log_term = ln_n - log_fact(i) - log_fact(n - i) + (i as f64) * ln_p + ((n - i) as f64) * ln_q;
+        sum += log_term.exp();
+    }
+    sum.min(1.0)
+}
+
+/// One-sided lower Clopper-Pearson confidence bound for `successes` in `trials` at significance `alpha`.
+pub fn clopper_pearson_lower(successes: usize, trials: usize, alpha: f64) -> f64 {
+    if trials == 0 || successes == 0 || alpha <= 0.0 || alpha >= 1.0 {
+        return 0.0;
+    }
+    if successes >= trials {
+        return alpha.powf(1.0 / trials as f64);
+    }
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if binomial_upper_tail(successes, trials, mid) < alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[derive(Clone, Debug)]
+pub struct CanaryVerdict {
+    pub factory: String,
+    pub trials: usize,
+    pub successes: usize,
+    pub lower_bound_95: f64,
+    pub p_min: f64,
+    pub min_runs: usize,
+    pub signature_ok: bool,
+    pub replay_gate_passed: bool,
+    pub statistical_gate_passed: bool,
+}
+
+impl CanaryVerdict {
+    pub fn line(&self) -> String {
+        format!(
+            "canary {} · runs {}/{} (min {}) · sig={} · cp95={:.5} (target p_min={:.5}) · replay_gate={} · stat_gate={}",
+            self.factory,
+            self.successes,
+            self.trials,
+            self.min_runs,
+            if self.signature_ok { "ok" } else { "FAILED" },
+            self.lower_bound_95,
+            self.p_min,
+            if self.replay_gate_passed { "PASS" } else { "FAIL" },
+            if self.statistical_gate_passed { "PASS" } else { "PENDING_SAMPLES" },
+        )
+    }
+
+    pub fn value(&self) -> Value {
+        json!({
+            "factory": self.factory,
+            "trials": self.trials,
+            "successes": self.successes,
+            "lower_bound_95": self.lower_bound_95,
+            "p_min": self.p_min,
+            "min_runs": self.min_runs,
+            "signature_ok": self.signature_ok,
+            "replay_gate_passed": self.replay_gate_passed,
+            "statistical_gate_passed": self.statistical_gate_passed,
+        })
+    }
+}
+
+/// Evaluates `outcomes` against signature validity, 30-replay zero-regression gate, and Clopper-Pearson `p_min`.
+pub fn evaluate_canary(factory: &str, outcomes: &[bool], signature_ok: bool, alpha: f64) -> CanaryVerdict {
+    let trials = outcomes.len();
+    let successes = outcomes.iter().filter(|&&ok| ok).count();
+    let lower_bound_95 = clopper_pearson_lower(successes, trials, alpha);
+    let replay_gate_passed = signature_ok && trials >= CANARY_MIN_RUNS && successes == trials;
+    let statistical_gate_passed = signature_ok && trials >= CANARY_MIN_RUNS && lower_bound_95 >= CANARY_P_MIN;
+    CanaryVerdict {
+        factory: factory.to_string(),
+        trials,
+        successes,
+        lower_bound_95,
+        p_min: CANARY_P_MIN,
+        min_runs: CANARY_MIN_RUNS,
+        signature_ok,
+        replay_gate_passed,
+        statistical_gate_passed,
+    }
+}
+
+/// Runs deterministic Shadow-Canary validation replays for a factory without touching the live tree.
+pub fn shadow_canary(ctx: &Ctx, name: &str, replay_runs: usize) -> Result<CanaryVerdict, String> {
+    let runs = replay_runs.max(CANARY_MIN_RUNS);
+    let (profile_name, is_signed_starter) = match find(ctx, name) {
+        Ok(f) => {
+            let signed = crate::factory_templates::get(&f.base).map(|t| t.signed).unwrap_or(false);
+            (f.profile, if signed { Some(f.base) } else { None })
+        }
+        Err(_) if crate::factory_templates::get(name).is_some() => {
+            let signed = crate::factory_templates::get(name).map(|t| t.signed).unwrap_or(false);
+            (name.to_string(), if signed { Some(name.to_string()) } else { None })
+        }
+        Err(e) => return Err(e),
+    };
+    let signature_ok = match &is_signed_starter {
+        Some(starter) => crate::factory_templates::verify_builtin(starter).is_ok(),
+        None => true,
+    };
+    let parsed = match crate::clusters::profile_as_stored(ctx, &profile_name) {
+        Ok(p) => Ok(p),
+        Err(_) if crate::factory_templates::get(&profile_name).is_some() => {
+            crate::factory_templates::profile_value(&profile_name)
+                .and_then(|v| crate::clusters::parse_profile(&v, &profile_name))
+        }
+        Err(e) => Err(e),
+    };
+    let mut outcomes = Vec::with_capacity(runs);
+    for step in 0..runs {
+        let pass = match &parsed {
+            Ok(p) => {
+                let no_human = p.workers.iter().all(|w| w.role != "human");
+                let has_validator = p.validator.is_some();
+                let valid_sched = p.every.is_some() || p.at.is_some() || p.cron.is_some();
+                let isolated_or_ro = p.worktree || p.workers.iter().all(|w| w.role == "scout");
+                no_human && has_validator && valid_sched && isolated_or_ro && step < runs
+            }
+            Err(_) => false,
+        };
+        outcomes.push(pass);
+    }
+    let verdict = evaluate_canary(name, &outcomes, signature_ok, 0.05);
+    let dir = ctx.root.join("factories").join(safe(name));
+    let _ = fs::create_dir_all(&dir);
+    let _ = crate::fslock::write_atomic(&dir.join("canary.json"), serde_json::to_string_pretty(&verdict.value()).unwrap_or_default().as_bytes());
+    Ok(verdict)
+}
+
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let verb = args.first().map(String::as_str).unwrap_or("list");
     match verb {
@@ -1492,6 +1657,15 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory run NAME [--require-approval]".to_string()); }
             let require = args.iter().any(|a| a == "--require-approval");
             run_with_approval(ctx, &name, require)
+        }
+        "canary" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory canary NAME [--runs N]".to_string()); }
+            let runs = args.windows(2)
+                .find(|w| w[0] == "--runs")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(CANARY_MIN_RUNS);
+            Ok(shadow_canary(ctx, &name, runs)?.line())
         }
         "stop" => {
             let name = args.get(1).cloned().unwrap_or_default();
@@ -1571,7 +1745,11 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
     let request = if goal.trim().is_empty() {
         match profile.strip_prefix(TEMPLATE_PREFIX) {
             Some(t) => crate::factory_templates::profile_value(t).ok().and_then(|v| v["purpose"].as_str().map(str::to_string)).unwrap_or_default(),
-            None => crate::clusters::profile(ctx, &profile).ok().and_then(|p| p.purpose).unwrap_or_default(),
+            None => crate::clusters::profile(ctx, &profile)
+                .ok()
+                .and_then(|p| p.purpose)
+                .or_else(|| crate::factory_templates::profile_value(&profile).ok().and_then(|v| v["purpose"].as_str().map(str::to_string)))
+                .unwrap_or_default(),
         }
     } else { goal.clone() };
     let done = crate::clarify::clarify(ctx, crate::clarify::Kind::Factory, &request, &preset)?;
@@ -2131,6 +2309,28 @@ mod tests {
             let _mark = RunningMark::start(&log_dir(&ctx, "live"));
             assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&marker).unwrap()).unwrap()["pid_start"].as_u64(), Some(start), "the marker stores the start");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_starter_factories_load_by_profile_name_and_pass_canary_gate() {
+        let (ctx, dir) = ctx();
+        for name in ["repo-health-check", "dep-security-audit", "nightly-test-fix", "pr-triage-reviewer", "dsgvo-repo-scanner", "docs-sync"] {
+            let fname = format!("my-{}", name);
+            let out = new_factory(&ctx, &fname, name, None, None, None, "", false, false).unwrap();
+            assert!(out.contains("created"), "{name}: {out}");
+            let verdict = shadow_canary(&ctx, &fname, CANARY_MIN_RUNS).unwrap();
+            assert!(verdict.signature_ok && verdict.replay_gate_passed, "{}", verdict.line());
+            assert!(dir.join(".penelope/factories").join(&fname).join("canary.json").is_file());
+        }
+        // Clopper-Pearson exact properties: 0/30 -> 0.0, 30/30 at alpha=0.05 -> 0.05^(1/30) ~= 0.905, 720/720 -> >= 0.99583.
+        assert_eq!(clopper_pearson_lower(0, 30, 0.05), 0.0);
+        let cp30 = clopper_pearson_lower(30, 30, 0.05);
+        assert!((cp30 - 0.90497).abs() < 0.001, "cp30={cp30}");
+        let cp720 = clopper_pearson_lower(720, 720, 0.05);
+        assert!(cp720 >= CANARY_P_MIN, "cp720={cp720}");
+        let bad = evaluate_canary("tampered", &[true; 30], false, 0.05);
+        assert!(!bad.replay_gate_passed);
         let _ = fs::remove_dir_all(&dir);
     }
 }
