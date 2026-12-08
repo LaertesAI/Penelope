@@ -4193,11 +4193,12 @@ pub fn jump_group(rows: &[(String, String)], sel: usize, forward: bool) -> usize
 pub fn run(ctx: Ctx, resume: Option<serde_json::Value>) -> Result<(), String> {
     art::detect_colour();
     picture::detect();
-    // Non-blocking background code-graph scan on folder/TUI open (§8.1).
-    let bg_ctx = ctx.clone();
-    let _ = std::thread::Builder::new().name("repomap-refresh".into()).spawn(move || {
-        let _ = penelope_core::repomap::refresh(&bg_ctx);
-    });
+    // Continuous non-blocking background RepoGraph watcher (immediate + every 30s, §8.1).
+    let _repomap_guard = penelope_core::repomap::spawn_periodic_refresh(
+        ctx.clone(),
+        String::new(),
+        std::time::Duration::from_secs(penelope_core::repomap::DEFAULT_REFRESH_INTERVAL_SECS),
+    );
     let mut painter = picture::Painter::default();
     let imported = plugins::import_known(&ctx);
     let mut app = App::new(ctx);
