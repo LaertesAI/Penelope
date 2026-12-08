@@ -1036,7 +1036,7 @@ fn other_dialog(ctx: &Ctx, name: &str, args: &Value) -> bool {
                 _ => !crate::tools::is_safe(&command) && !crate::tools::is_allowed(ctx, &command),
             }
         }
-        "write" | "edit" | "unzip" => ctx.cfg["edit_policy"].as_str().unwrap_or("ask") != "all",
+        "write" | "edit" | "unzip" => !matches!(ctx.cfg["edit_policy"].as_str().unwrap_or("ask"), "all" | "worktree"),
         _ => false,
     }
 }

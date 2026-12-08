@@ -54,6 +54,63 @@ pub fn project_dir(ctx: &Ctx) -> Result<PathBuf, String> {
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
+/// True when `path` sits inside a turn worktree (`.penelope/worktrees/turn-*`).
+pub fn is_in_turn_worktree(ctx: &Ctx, path: &Path) -> bool {
+    let Ok(project) = project_dir(ctx) else { return false };
+    let wt_base = crate::files::real_target(&project.join(".penelope").join("worktrees"));
+    let target = crate::files::real_target(path);
+    let Ok(rel) = target.strip_prefix(&wt_base) else { return false };
+    matches!(
+        rel.components().next(),
+        Some(std::path::Component::Normal(name)) if name.to_string_lossy().starts_with("turn-")
+    )
+}
+
+/// Maps `path` and `cwd` into the active turn worktree when `edit_policy: "worktree"` is active.
+/// Fails closed if no turn worktree exists, and rewrites absolute paths inside the live project tree.
+pub fn redirect_path(ctx: &Ctx, chat_session: Option<&str>, path: &str, cwd: &str) -> Result<(String, String), String> {
+    if !active(ctx) {
+        return Ok((path.to_string(), cwd.to_string()));
+    }
+    let cwd_trimmed = cwd.trim();
+    if !cwd_trimmed.is_empty() && is_in_turn_worktree(ctx, Path::new(cwd_trimmed)) {
+        return Ok((path.to_string(), cwd.to_string()));
+    }
+    let p_trimmed = path.trim();
+    if !p_trimmed.is_empty() && Path::new(p_trimmed).is_absolute() && is_in_turn_worktree(ctx, Path::new(p_trimmed)) {
+        return Ok((path.to_string(), cwd.to_string()));
+    }
+    let project = project_dir(ctx)?;
+    let tree = project.join(".penelope/worktrees").join(turn_name(chat_session));
+    if !tree.is_dir() {
+        return Err("NOT isolated. No turn worktree is active; refusing live-tree write under edit_policy: worktree.".to_string());
+    }
+    let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+    let new_cwd = if cwd_trimmed.is_empty() {
+        tree.display().to_string()
+    } else {
+        let c_real = crate::files::real_target(Path::new(cwd_trimmed));
+        if c_real == canonical_project {
+            tree.display().to_string()
+        } else if let Ok(rel) = c_real.strip_prefix(&canonical_project) {
+            tree.join(rel).display().to_string()
+        } else {
+            cwd.to_string()
+        }
+    };
+    let new_path = if p_trimmed.is_empty() || !Path::new(p_trimmed).is_absolute() {
+        path.to_string()
+    } else {
+        let p_real = crate::files::real_target(Path::new(p_trimmed));
+        if let Ok(rel) = p_real.strip_prefix(&canonical_project) {
+            tree.join(rel).display().to_string()
+        } else {
+            path.to_string()
+        }
+    };
+    Ok((new_path, new_cwd))
+}
+
 /// Maps an empty or project `cwd` to the turn worktree once it exists.
 /// Absolute paths elsewhere (for example `/tmp`) stay as they are.
 pub fn redirect_cwd(ctx: &Ctx, chat_session: Option<&str>, cwd: &str) -> String {
@@ -155,6 +212,13 @@ mod tests {
         assert!(said.starts_with("done"), "{}", said);
         assert!(turn_diff(&ctx, Some("sess-1")).contains("b.txt"));
         assert!(!dir.join("b.txt").exists(), "the live tree is untouched");
+        // Fail closed when a session has no turn worktree, and rewrite absolute live paths cleanly.
+        assert!(redirect_path(&ctx, Some("other"), "b.txt", "").unwrap_err().contains("No turn worktree"));
+        let abs_live = dir.join("nested/c.txt").to_string_lossy().to_string();
+        let (rw_path, rw_cwd) = redirect_path(&ctx, Some("sess-1"), &abs_live, "").unwrap();
+        assert!(is_in_turn_worktree(&ctx, Path::new(&rw_path)), "{}", rw_path);
+        assert!(is_in_turn_worktree(&ctx, Path::new(&rw_cwd)), "{}", rw_cwd);
+        assert!(!is_in_turn_worktree(&ctx, &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

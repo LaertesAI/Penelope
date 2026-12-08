@@ -138,6 +138,7 @@ struct FileEntry {
     mtime: u64,
     size: u64,
     symbols: Vec<(u64, String)>,
+    refs: Vec<String>,
 }
 
 /// The cached index: path -> entry.
@@ -152,6 +153,7 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
             symbols: e["symbols"].as_array().map(|a| a.iter().filter_map(|s| {
                 Some((s["line"].as_u64()?, s["text"].as_str()?.to_string()))
             }).collect()).unwrap_or_default(),
+            refs: e["refs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
         });
     }
     out
@@ -160,18 +162,15 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
 fn save_index(ctx: &Ctx, index: &HashMap<String, FileEntry>) {
     let mut v = serde_json::Map::new();
     for (path, e) in index {
-        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size,
+        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size, "refs": e.refs,
             "symbols": e.symbols.iter().map(|(l, t)| json!({"line": l, "text": t})).collect::<Vec<_>>()}));
     }
     let path = ctx.root.join(INDEX_FILE);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_string(&Value::Object(v)).unwrap_or_default();
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::fslock::write_atomic(&path, body.as_bytes());
 }
 
 fn mtime_size(path: &Path) -> Option<(u64, u64)> {
@@ -180,10 +179,25 @@ fn mtime_size(path: &Path) -> Option<(u64, u64)> {
     Some((mtime, meta.len()))
 }
 
+fn root_for(ctx: &Ctx, cwd: &str) -> PathBuf {
+    let trimmed = cwd.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    real_root(ctx)
+}
+
 /// Walks the project (skipping dot folders, target, node_modules and the state
 /// folder itself) and refreshes the index. Returns `(files, symbols)`.
 pub fn refresh(ctx: &Ctx) -> (usize, usize) {
-    let root = real_root(ctx);
+    refresh_in(ctx, "")
+}
+
+pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
+    let root = root_for(ctx, cwd);
     let mut index = load_index(ctx);
     let before_len = index.len();
     let mut changed = !ctx.root.join(INDEX_FILE).exists();
@@ -208,18 +222,18 @@ pub fn refresh(ctx: &Ctx) -> (usize, usize) {
                 continue;
             }
             let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-            if index.len() + seen.len() >= MAX_FILES {
+            if seen.len() >= MAX_FILES {
                 continue;
             }
             seen.insert(rel.clone());
             let Some((mtime, size)) = mtime_size(&path) else { continue };
-            if index.get(&rel).map(|e| e.mtime == mtime && e.size == size).unwrap_or(false) {
+            if index.get(&rel).map(|e| e.mtime == mtime && e.size == size && (!e.refs.is_empty() || e.symbols.is_empty())).unwrap_or(false) {
                 continue;
             }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let openers = opener_for(&ext).unwrap_or(&[]);
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            index.insert(rel, FileEntry { mtime, size, symbols: symbols_of(&text, openers) });
+            index.insert(rel, FileEntry { mtime, size, symbols: symbols_of(&text, openers), refs: refs_of(&text) });
             changed = true;
         }
     }
@@ -243,25 +257,13 @@ fn real_root(ctx: &Ctx) -> PathBuf {
     }
 }
 
-/// The ranking: files with symbols, ordered by reference count then symbol count.
-pub fn rank(ctx: &Ctx) -> Vec<(String, usize, usize)> {
-    let root = real_root(ctx);
-    let index = load_index(ctx);
+fn rank_from_index(index: &HashMap<String, FileEntry>) -> Vec<(String, usize, usize)> {
     if index.is_empty() {
         return Vec::new();
     }
-    // Count references: for every file, whose symbols does it name?
     let mut hits: HashMap<String, usize> = HashMap::new();
-    let mut texts: HashMap<String, String> = HashMap::new();
-    for path in index.keys() {
-        if let Ok(text) = std::fs::read_to_string(root.join(path)) {
-            texts.insert(path.clone(), text);
-        }
-    }
-    for (path, text) in &texts {
-        for r in refs_of(text) {
-            // A ref counts for the file whose path or stem it names:
-            // `crate::util::helper` hits `src/util.rs` via the `util` segment.
+    for (path, entry) in index {
+        for r in &entry.refs {
             let norm = r.replace("::", "/");
             let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
             for cand in index.keys() {
@@ -282,15 +284,24 @@ pub fn rank(ctx: &Ctx) -> Vec<(String, usize, usize)> {
     rows
 }
 
+/// The ranking: files with symbols, ordered by reference count then symbol count.
+pub fn rank(ctx: &Ctx) -> Vec<(String, usize, usize)> {
+    rank_from_index(&load_index(ctx))
+}
+
 /// The compact repo map: the top files with their symbol counts and first symbols.
 pub fn map_text(ctx: &Ctx, limit: usize) -> String {
-    let (files, symbols) = refresh(ctx);
-    let rows = rank(ctx);
+    map_text_in(ctx, limit, "")
+}
+
+pub fn map_text_in(ctx: &Ctx, limit: usize, cwd: &str) -> String {
+    let (files, symbols) = refresh_in(ctx, cwd);
+    let index = load_index(ctx);
+    let rows = rank_from_index(&index);
     if rows.is_empty() {
         return format!("repo map: {} files, {} symbols, no ranked file.", files, symbols);
     }
     let mut out = format!("repo map: {} files, {} symbols\n\n", files, symbols);
-    let index = load_index(ctx);
     for (path, refs, count) in rows.into_iter().take(limit.max(1).min(60)) {
         out.push_str(&format!("{} ({} symbols, {} refs)\n", path, count, refs));
         if let Some(e) = index.get(&path) {
@@ -304,11 +315,15 @@ pub fn map_text(ctx: &Ctx, limit: usize) -> String {
 
 /// Locates matching symbol definitions in the cached code graph and shows 1-hop referencing files.
 pub fn locate(ctx: &Ctx, symbol: &str) -> String {
+    locate_in(ctx, symbol, "")
+}
+
+pub fn locate_in(ctx: &Ctx, symbol: &str, cwd: &str) -> String {
     let needle = symbol.trim();
     if needle.is_empty() {
         return "NOT searched. graph_locate needs a symbol name.".to_string();
     }
-    let _ = refresh(ctx);
+    let _ = refresh_in(ctx, cwd);
     let index = load_index(ctx);
     if index.is_empty() {
         return "no source files indexed in code graph.".to_string();
@@ -335,22 +350,15 @@ pub fn locate(ctx: &Ctx, symbol: &str) -> String {
     if hits.is_empty() {
         return format!("no symbol matching '{}' in code graph ({} indexed files).", needle, index.len());
     }
-    let root = real_root(ctx);
-    let mut file_refs: HashMap<String, Vec<String>> = HashMap::new();
-    for path in index.keys() {
-        if let Ok(text) = std::fs::read_to_string(root.join(path)) {
-            file_refs.insert(path.clone(), refs_of(&text));
-        }
-    }
     let shown: Vec<_> = hits.iter().take(15).cloned().collect();
     let mut out = format!("graph_locate '{}': {} match{} ({} indexed files)\n", needle, hits.len(), if hits.len() == 1 { "" } else { "es" }, index.len());
     for (path, line, text) in &shown {
         out.push_str(&format!("{}:{}  {}\n", path, line, text.chars().take(110).collect::<String>()));
         let cpath = path.replace('\\', "/");
         let stem = cpath.rsplit('/').next().unwrap_or(&cpath).split('.').next().unwrap_or(&cpath);
-        let mut refs: Vec<&str> = file_refs.iter()
+        let mut refs: Vec<&str> = index.iter()
             .filter(|(other, _)| *other != path)
-            .filter(|(_, rlist)| rlist.iter().any(|r| {
+            .filter(|(_, other_entry)| other_entry.refs.iter().any(|r| {
                 let norm = r.replace("::", "/");
                 norm == cpath || norm.ends_with(&format!("/{}", cpath)) || norm.split('/').any(|seg| seg == stem)
             }))
