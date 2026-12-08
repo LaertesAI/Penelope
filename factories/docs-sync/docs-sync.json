@@ -1,0 +1,22 @@
+{
+  "name": "docs-sync",
+  "purpose": "Worktree-isolated documentation drift checker that compares recent commits and CLI/help output against README and docs/*.md.",
+  "workers": [
+    {
+      "name": "doc_auditor",
+      "role": "worker",
+      "model": "worker",
+      "task": "Compare recent git commits and CLI commands against README.md and docs/. In the isolated worktree, propose concise factual doc updates for any verified drift."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Verify every documented flag, command, or path in the worktree diff exists in the current code."
+  },
+  "max_models": 2,
+  "max_steps": 8,
+  "retries": 1,
+  "worktree": true
+}

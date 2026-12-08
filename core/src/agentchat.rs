@@ -452,7 +452,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
         let recent: Vec<Value> = conversation(ctx, name, 14);
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
-        let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone() };
+        let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
         let out = crate::agents::claude_task(&c, &system_spec, &step, &model, &digest);
         match out {

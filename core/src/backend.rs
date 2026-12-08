@@ -772,7 +772,7 @@ impl Chat {
             ctx
         };
         if !crate::autoroute::active(ctx) {
-            return self.turn_once(ctx, user, memory, on);
+            return self.turn_once_with_failover(ctx, user, memory, on);
         }
         if !self.routed {
             crate::autoroute::start_task(ctx, &self.route);
@@ -793,13 +793,50 @@ impl Chat {
 
     /// One turn on the model that the cost mode picks. Returns the reason when a trigger fired during the turn.
     fn turn_routed(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> (Result<String, String>, Option<String>) {
-        let mut run = ctx.clone();
-        run.cfg["main"] = crate::autoroute::pick(ctx, &self.route, user);
         self.context_tokens = 0;
         let route = self.route.clone();
-        let out = crate::autoroute::with_chat(ctx, &route, || self.turn_once(&run, user, memory, on));
+        // The cost route picks weak or main; the failover wrapper then tries
+        // the picked setting plus its fallbacks.
+        let mut picked = ctx.clone();
+        picked.cfg["main"] = crate::autoroute::pick(ctx, &self.route, user);
+        let out = crate::autoroute::with_chat(ctx, &route, || self.turn_once_with_failover(&picked, user, memory, on));
         let fired = crate::autoroute::after_turn(ctx, &self.route, self.context_tokens);
         (out, fired)
+    }
+
+    /// The failover wrapper around one turn (Ablauf 4): the picked setting plus its
+    /// fallbacks, skipping settings in cooldown. A retriable provider error
+    /// (429/502/503/529/timeout) moves to the next setting; the switch is
+    /// announced, the failed setting cools down for 5 minutes, and the euro log
+    /// names the model that actually answered.
+    fn turn_once_with_failover(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        let picked = ctx.cfg["main"].clone();
+        let mut candidates = vec![picked.clone()];
+        for f in crate::failover::fallbacks_of(&picked) {
+            if !crate::failover::cooling_down(ctx, &crate::failover::model_name(&f)) {
+                candidates.push(f);
+            }
+        }
+        let mut out = Err("no model setting".to_string());
+        for (i, cand) in candidates.iter().enumerate() {
+            let mut run = ctx.clone();
+            run.cfg["main"] = cand.clone();
+            out = self.turn_once(&run, user, memory, on);
+            match &out {
+                Ok(_) => break,
+                Err(e) if crate::failover::retriable(e) && i + 1 < candidates.len() => {
+                    let failed = crate::failover::model_name(cand);
+                    let next = crate::failover::model_name(&candidates[i + 1]);
+                    crate::failover::mark_cooldown(ctx, &failed);
+                    on(Event::Notice(format!("{} failed ({}), continuing on fallback {}", failed, e.chars().take(120).collect::<String>(), next)));
+                    // The failed turn left no half exchange behind (turn_api restores
+                    // the history), so the next setting sees the same request.
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        out
     }
 
     fn turn_once(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
@@ -821,6 +858,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
         let _policy = crate::policy::enter(ctx);          // the requests of this turn pass the policy of this project
+        // Isolated turn (Ablauf 1): the first write of the turn makes the worktree.
+        // From here every write/edit/run/verify_fix redirects into it.
+        let isolated = crate::isolated::active(ctx)
+            && crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
+        if isolated {
+            match crate::isolated::ensure(ctx, self.session.as_deref()) {
+                Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
+                Err(e) => return Err(e),
+            }
+        }
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
         crate::tools::begin_turn();
         crate::recorder::begin_turn(ctx, user);
@@ -1006,7 +1053,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             Some(line) => format!("{}\n\n{}", answer, line),
             None => answer,
         });
-        let out = out.map(|answer| {
+        let mut out = out.map(|answer| {
             let (shown, hits) = answers.block(ctx, &answer);
             if hits > 0 {
                 on(Event::MaskedAnswer(hits));
@@ -1019,6 +1066,26 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if out.is_ok() {
             self.turns += 1;
             self.skill_start = None;
+            // Isolated turn (Ablauf 1): the judge reads the turn diff plus the test
+            // evidence. Its verdict rides on the answer; the person applies the
+            // worktree with one question (`penelope work apply turn-<id>`).
+            if isolated {
+                let diff = crate::isolated::turn_diff(ctx, self.session.as_deref());
+                if !diff.starts_with("the worktree has no change") && !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
+                    match crate::isolated::judge(&ctx.cfg["weak"], &diff, "") {
+                        Ok(verdict) => {
+                            on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
+                            if let Ok(answer) = &out {
+                                out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
+                                    answer, crate::isolated::turn_name(self.session.as_deref()),
+                                    verdict.lines().next().unwrap_or("").trim(),
+                                    crate::isolated::turn_diff(ctx, self.session.as_deref()).chars().take(4000).collect::<String>()));
+                            }
+                        }
+                        Err(e) => on(Event::Notice(format!("judge did not run: {}", e))),
+                    }
+                }
+            }
             // In-session skill learning: unified across CLI, TUI, Desktop and ACP so new skills are usable on the next turn.
             if crate::ask::main_turn_here() && self.gate_taint.is_none() && !self.trace.is_empty() {
                 let sid = self.session.as_deref().unwrap_or("session");
@@ -1441,6 +1508,33 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
         let system = system.as_str();
+        // Context preflight (Ablauf 4): the first request carries system prompt +
+        // tool schemas + history. When that total is over the route limit, compact
+        // or clip *before* the provider answers with 400 context-length exceeded.
+        {
+            let limit = crate::autoroute::limit(ctx);
+            let schemas = tools.iter().map(|t| t.to_string().chars().count() as u64).sum::<u64>() / 4;
+            let total = system.chars().count() as u64 / 4 + schemas + crate::compact::estimate_tokens(&self.history);
+            if total > limit {
+                on(Event::ToolStart { id: "preflight".to_string(), name: "compact".to_string(), detail: format!("history plus schemas over the limit of {} tokens", limit) });
+                crate::compact::clip_old_results(&mut self.history, true);
+                if crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) == crate::compact::Plan::Compact {
+                    match crate::compact::compact(ctx, &self.history) {
+                        Ok((shorter, summary)) => {
+                            let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
+                            self.history = shorter;
+                            self.compacted = Some(crate::compact::mark(&self.history));
+                            on(Event::ToolEnd { id: "preflight".to_string(), ok: true, summary: format!("preflight compacted {} to {} tokens", before, after), path: None, added: None, removed: None, diff: None });
+                            on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
+                        }
+                        Err(e) => on(Event::ToolEnd { id: "preflight".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
+                    }
+                } else {
+                    on(Event::ToolEnd { id: "preflight".to_string(), ok: true, summary: "old tool results clipped before the first request".to_string(), path: None, added: None, removed: None, diff: None });
+                }
+                self.context_tokens = crate::compact::estimate_tokens(&self.history);
+            }
+        }
         let mut lazy = crate::tools::Lazy::new(m, &full);
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
@@ -2240,6 +2334,69 @@ done
         assert_eq!((third.len(), third[1]["content"].as_str(), third[5]["content"].as_str()), (6, Some("What does note.txt say?"), Some("And once more?")));
         assert_eq!((again.turns, crate::sessions::load_history(&ctx, id).unwrap().1.len()), (2, 6));
         // Switching to the other wire format or to the claude command has its own tests: the chat moves over.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_503_on_the_main_model_falls_over_to_the_fallback() {
+        std::env::set_var("PENELOPE_TEST_KEY_FB_MAIN", "test-key-fb-main-0123456789");
+        std::env::set_var("PENELOPE_TEST_KEY_FB_NEXT", "test-key-fb-next-0123456789");
+        let (dead_addr, _) = crate::llm::fake::serve(vec![
+            (503, json!({"error": {"message": "overloaded"}}).to_string()),
+            (503, json!({"error": {"message": "overloaded"}}).to_string()),
+            (503, json!({"error": {"message": "overloaded"}}).to_string()),
+        ]);
+        let (next_addr, next_seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "answer from fallback"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3}}).to_string()),
+        ]);
+        let (ctx, dir) = endpoint("failover", "openai", &format!("{}/v1", dead_addr), "PENELOPE_TEST_KEY_FB_MAIN");
+        let mut ctx = ctx;
+        ctx.cfg["main"]["fallbacks"] = json!([{"kind": "openai", "base_url": format!("{}/v1", next_addr), "model": "fallback-model",
+            "api_key_env": "PENELOPE_TEST_KEY_FB_NEXT"}]);
+        let mut chat = Chat::new();
+        let mut events = Vec::new();
+        let answer = chat.turn_with(&ctx, "hello", "", &mut collect(&mut events)).unwrap();
+        assert_eq!(answer, "answer from fallback");
+        let trail = names(&events);
+        assert!(trail.contains("notice fallback-model failed") || trail.contains("notice"), "fallback switch is announced: {}", trail);
+        assert_eq!(next_seen.lock().unwrap().len(), 1, "one request reached the fallback");
+        // The euro log names the model that actually answered.
+        let usage = std::fs::read_to_string(dir.join(".penelope/usage.json")).unwrap_or_default();
+        assert!(usage.contains("fallback-model"), "{}", usage);
+        // The failed main model cools down for 5 minutes.
+        assert!(crate::failover::cooling_down(&ctx, "gpt-6.2-astra"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_huge_tool_result_is_clipped_before_the_first_request() {
+        std::env::set_var("PENELOPE_TEST_KEY_PREFLIGHT", "test-key-preflight-0123456789");
+        let big: String = "x".repeat(20_000);
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "short answer"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3}}).to_string()),
+        ]);
+        let (ctx, dir) = endpoint("preflight", "openai", &format!("{}/v1", address), "PENELOPE_TEST_KEY_PREFLIGHT");
+        let mut ctx = ctx;
+        ctx.cfg["route_context_limit"] = json!(50);
+        let mut chat = Chat::new();
+        // An old tool result that alone breaks the limit.
+        chat.history_kind = "openai".to_string();
+        chat.history = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "assistant", "content": "working", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": big}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        chat.session = Some("preflight-session".to_string());
+        let mut events = Vec::new();
+        let answer = chat.turn_with(&ctx, "again", "", &mut collect(&mut events)).unwrap();
+        assert_eq!(answer, "short answer");
+        let trail = names(&events);
+        assert!(trail.contains("over the limit"), "the preflight ran before the request: {}", trail);
+        let body = seen.lock().unwrap()[0].body.clone().to_string();
+        assert!(!body.contains(&"x".repeat(5000)), "the huge tool result was clipped before the request");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -80,7 +80,7 @@ pub fn parse(answer: &str) -> Vec<Question> {
         first.label = format!("{} (Recommended)", first.label);
         opts.insert(0, first);
         let header = q["header"].as_str().unwrap_or("Frage").trim().chars().take(24).collect();
-        out.push(Question { question: question.chars().take(300).collect(), header, options: opts, multi_select: false, allow_text: true });
+        out.push(Question::plain(question.chars().take(300).collect(), header, opts, false, true));
     }
     out
 }

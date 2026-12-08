@@ -315,14 +315,23 @@ fn verify_anthropic_chat(base: &str, model: &str, key: &str) -> Result<String, S
 
 /// `penelope auth verify [main|weak|scout]`: one real request per model setting. It verifies the login, not the bill.
 pub fn verify(ctx: &Ctx, only: Option<&str>) -> String {
+    let all = matches!(only.map(str::trim), Some("--all") | Some("all"));
     let roles: Vec<&str> = match only.map(str::trim).filter(|s| !s.is_empty()) {
         Some(role @ ("main" | "weak" | "scout")) => vec![role],
-        Some(other) => return format!("verify takes main, weak or scout, not {}", other),
-        None => vec!["main", "weak", "scout"],
+        Some("--all") | Some("all") | None => vec!["main", "weak", "scout"],
+        Some(other) => return format!("verify takes main, weak, scout or --all, not {}", other),
     };
     let mut out = format!("{} \n", claude_status());
     for role in roles {
         out.push_str(&verify_one(ctx, role));
+        out.push('\n');
+    }
+    if all {
+        out.push_str("search and reader keys\n");
+        for (name, env) in crate::search::SEARCH_KEYS {
+            let present = std::env::var(env).ok().filter(|v| !v.trim().is_empty()).is_some() || has(name);
+            out.push_str(&format!(" {}: {}\n", name, if present { "key set" } else { "no key (penelope login NAME stores it)" }));
+        }
         out.push('\n');
     }
     out.push_str("\nA verify call uses the Claude auth status, or asks an HTTP provider for its model list (a one-token ping when there is no list). It sends no prompt of yours.\n");
@@ -405,6 +414,22 @@ mod tests {
         assert!(said.starts_with("main: ok"), "{}", said);
         assert!(said.contains("2 models") && !said.contains("secret-verify-key"), "{}", said);
         std::env::remove_var("PENELOPE_VERIFY_TEST_KEY");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_all_lists_the_search_and_reader_key_states() {
+        let dir = std::env::temp_dir().join(format!("penelope-auth-verify-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        std::env::set_var("PENELOPE_VERIFY_ALL_TEST_TAVILY", "tavily-test-key-0123456789");
+        std::env::set_var("TAVILY_API_KEY", "tavily-test-key-0123456789");
+        let said = verify(&ctx, Some("--all"));
+        assert!(said.contains("search and reader keys"), "{}", said);
+        assert!(said.contains("tavily: key set"), "{}", said);
+        assert!(!said.contains("tavily-test-key-0123456789"), "no key value is printed: {}", said);
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("PENELOPE_VERIFY_ALL_TEST_TAVILY");
         let _ = fs::remove_dir_all(&dir);
     }
 }

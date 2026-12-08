@@ -1,0 +1,22 @@
+{
+  "name": "dsgvo-repo-scanner",
+  "purpose": "Read-only DSGVO/PII and secret leak scanner over repository files and configuration.",
+  "workers": [
+    {
+      "name": "scanner",
+      "role": "scout",
+      "model": "weak",
+      "task": "Run non-destructive privacy and secret checks (penelope audit / privacy scan) and search for accidental personal data, hardcoded tokens, or plain-http URLs. Never print raw secrets; report masked counts and locations only."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Verify zero raw secrets or unmasked PII values appear in the summary and confirm all flagged paths were actually inspected."
+  },
+  "max_models": 2,
+  "max_steps": 6,
+  "retries": 0,
+  "worktree": false
+}

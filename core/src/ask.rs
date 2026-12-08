@@ -33,6 +33,35 @@ pub struct Question {
     pub options: Vec<Opt>,
     pub multi_select: bool,
     pub allow_text: bool,
+    /// An optional diff or detail text shown with the question (uniform approval protocol).
+    pub diff: String,
+    /// The working folder the question is about; frontends may show it.
+    pub cwd: String,
+}
+
+impl Question {
+    /// A plain question without detail text or folder.
+    pub fn plain(question: String, header: String, options: Vec<Opt>, multi_select: bool, allow_text: bool) -> Question {
+        Question { question, header, options, multi_select, allow_text, diff: String::new(), cwd: String::new() }
+    }
+    /// A yes/no approval with the uniform Once/Session/Always/Deny choices, plus
+    /// the folder and the detail text every frontend shows the same way.
+    pub fn approval(question: &str, cwd: &str, diff: &str) -> Question {
+        Question {
+            question: short(question, 4000),
+            header: "Approval".to_string(),
+            options: vec![
+                Opt { label: "Once".to_string(), description: "allow this once".to_string() },
+                Opt { label: "Session".to_string(), description: "allow for this session".to_string() },
+                Opt { label: "Always".to_string(), description: "remember for this project".to_string() },
+                Opt { label: "Deny".to_string(), description: "do not do it".to_string() },
+            ],
+            multi_select: false,
+            allow_text: false,
+            diff: short(diff, 4000),
+            cwd: short(cwd, 500),
+        }
+    }
 }
 
 /// The answer to one question: chosen labels, a typed text, or closed.
@@ -148,6 +177,8 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             options,
             multi_select: q["multi_select"].as_bool().unwrap_or(false),
             allow_text: q["allow_text"].as_bool().unwrap_or(true),
+            diff: short(q["diff"].as_str().unwrap_or(""), 4000),
+            cwd: short(q["cwd"].as_str().unwrap_or(""), 500),
         });
     }
     Ok(out)
@@ -156,8 +187,43 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
 pub fn questions_to_value(qs: &[Question]) -> Value {
     Value::Array(qs.iter().map(|q| json!({
         "question": q.question, "header": q.header, "multi_select": q.multi_select, "allow_text": q.allow_text,
+        "diff": q.diff, "cwd": q.cwd,
         "options": q.options.iter().map(|o| json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
     })).collect())
+}
+
+/// Appends one approval line to `.penelope/approvals.jsonl`: time, question, folder,
+/// answer and source. Every frontend shares this file, so the audit is one place.
+pub fn audit(ctx: &Ctx, question: &str, cwd: &str, answer: &str, source: &str) {
+    audit_at(&ctx.root, question, cwd, answer, source);
+}
+
+/// The same audit without a context: the project root is the nearest ancestor of
+/// `cwd` (or the current folder) that holds a `.penelope` folder.
+pub fn audit_at(start: &std::path::Path, question: &str, cwd: &str, answer: &str, source: &str) {
+    let mut root = if start.is_absolute() { start.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(start) };
+    loop {
+        if root.join(".penelope").is_dir() { break; }
+        match root.parent() {
+            Some(p) if p != root => root = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let line = json!({"t": now_secs(), "question": short(question, 300), "cwd": short(cwd, 300),
+        "answer": short(answer, 30), "source": short(source, 30)});
+    let path = root.join(".penelope/approvals.jsonl");
+    let mut text = serde_json::to_string(&line).unwrap_or_default();
+    text.push('\n');
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        // Keep the audit small: the last 500 lines stay.
+        let keep: Vec<&str> = old.lines().rev().take(499).collect();
+        let mut trimmed = keep.into_iter().rev().collect::<Vec<_>>().join("\n");
+        if !trimmed.is_empty() { trimmed.push('\n'); }
+        let _ = std::fs::write(&path, format!("{}{}", trimmed, text));
+    } else {
+        let _ = std::fs::write(&path, text);
+    }
 }
 
 /// How a question set ended.
@@ -974,8 +1040,8 @@ mod tests {
 
     #[test]
     fn the_terminal_question_defaults_to_no() {
-        let q = Question { question: "Install x?".to_string(), header: "Plugin".to_string(), multi_select: false, allow_text: false,
-            options: vec![Opt { label: "No".to_string(), description: String::new() }, Opt { label: "Install, tools denied".to_string(), description: String::new() }] };
+        let q = Question::plain("Install x?".to_string(), "Plugin".to_string(),
+            vec![Opt { label: "No".to_string(), description: String::new() }, Opt { label: "Install, tools denied".to_string(), description: String::new() }], false, false);
         for (typed, label) in [("y\n", "Install, tools denied"), ("YES\n", "Install, tools denied"), ("\n", "No"), ("n\n", "No"), ("", "No"), ("yeah\n", "No")] {
             let mut out: Vec<u8> = Vec::new();
             let reply = ask_terminal_in(&mut std::io::Cursor::new(typed.as_bytes().to_vec()), &mut out, std::slice::from_ref(&q));
@@ -992,5 +1058,26 @@ mod tests {
         let parsed = parse_questions(&Value::String(raw)).expect("JSON-encoded array should parse");
         assert_eq!(parsed.len(), 1);
         assert!(parse_questions(&Value::String("Which?".to_string())).is_err());
+    }
+
+    #[test]
+    fn approval_carries_diff_and_cwd_and_the_audit_is_one_file() {
+        let q = Question::approval("run make?", "/tmp/proj", "diff --git a");
+        assert_eq!((q.header.as_str(), q.cwd.as_str(), q.diff.as_str()), ("Approval", "/tmp/proj", "diff --git a"));
+        assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+            vec!["Once", "Session", "Always", "Deny"]);
+        let v = questions_to_value(std::slice::from_ref(&q));
+        assert_eq!((v[0]["diff"].as_str(), v[0]["cwd"].as_str()), (Some("diff --git a"), Some("/tmp/proj")));
+        let back = parse_questions(&v).unwrap();
+        assert_eq!((back[0].diff.as_str(), back[0].cwd.as_str()), ("diff --git a", "/tmp/proj"));
+        let dir = std::env::temp_dir().join(format!("penelope-ask-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        audit(&ctx, "run make?", "/tmp/proj", "yes", "dialog");
+        audit(&ctx, "run make?", "/tmp/proj", "no", "terminal");
+        let text = std::fs::read_to_string(dir.join(".penelope/approvals.jsonl")).unwrap();
+        assert!(text.lines().count() == 2 && text.contains("\"answer\":\"yes\"") && text.contains("\"source\":\"terminal\""), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

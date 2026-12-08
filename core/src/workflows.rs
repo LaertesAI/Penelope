@@ -1001,20 +1001,18 @@ pub fn new_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crat
     if !can_ask { return "NOT saved. Only the main turn with a dialog can save a workflow.".to_string(); }
     let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
     let agents = count_agents(script);
-    let q = crate::ask::Question {
-        question: format!("Penelope wrote the workflow {}{}.\nAgent calls: at least {} · loops: {} · budget of a run: {} · script: {} lines\nPrompts:\n{}\n\n\
+    let q = crate::ask::Question::plain(format!("Penelope wrote the workflow {}{}.\nAgent calls: at least {} · loops: {} · budget of a run: {} · script: {} lines\nPrompts:\n{}\n\n\
 Which fits: \"{}\" if you want to read the file before it runs, \"{}\" if the prompts above are what you want now, \"{}\" if they are not.",
                           name, if description.is_empty() { String::new() } else { format!(" ({})", description) }, agents,
                           script.matches("loop_until(").count(), if budget > 0.0 { format!("{:.2} EUR", budget) } else { "no euro limit".to_string() },
                           script.lines().count(), prompt_list(script), WF_SAVE, WF_SAVE_RUN, WF_NO),
-        header: "Workflow".to_string(),
-        options: vec![
+        "Workflow".to_string(),
+        vec![
             crate::ask::Opt { label: WF_NO.to_string(), description: "nothing is saved".to_string() },
             crate::ask::Opt { label: WF_SAVE.to_string(), description: format!("save .penelope/workflows/{}.rhai", name) },
             crate::ask::Opt { label: WF_SAVE_RUN.to_string(), description: "save and start a run in the background".to_string() },
         ],
-        multi_select: false, allow_text: false,
-    };
+        false, false);
     let choice = answer_label(&ask(std::slice::from_ref(&q)));
     if choice != WF_SAVE && choice != WF_SAVE_RUN {
         return format!("NOT saved. The person did not agree to the workflow {}.", name);
@@ -1048,16 +1046,14 @@ pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crat
     let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
     if !can_ask { return format!("NOT started. Nobody can confirm here. The person starts it with penelope workflow run {}.", name); }
     let plan = plan_text(&path, budget).unwrap_or_default();
-    let q = crate::ask::Question {
-        question: format!("Start this workflow in the background?\n{}{}\n\nWhich fits: \"{}\" if the prompts above are what you want, \"{}\" if not.", plan,
+    let q = crate::ask::Question::plain(format!("Start this workflow in the background?\n{}{}\n\nWhich fits: \"{}\" if the prompts above are what you want, \"{}\" if not.", plan,
                           if args["args"].is_object() { format!("\n  args: {}", args["args"]) } else { String::new() }, WF_RUN, WF_NO),
-        header: "Workflow run".to_string(),
-        options: vec![
+        "Workflow run".to_string(),
+        vec![
             crate::ask::Opt { label: WF_NO.to_string(), description: "nothing runs".to_string() },
             crate::ask::Opt { label: WF_RUN.to_string(), description: "start it; it keeps running after this turn".to_string() },
         ],
-        multi_select: false, allow_text: false,
-    };
+        false, false);
     if answer_label(&ask(std::slice::from_ref(&q))) != WF_RUN {
         return format!("NOT started. The person did not agree to run {}.", name);
     }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "cli"]
+members = ["core", "cli", "crates/laertes-pii"]
 
 [profile.release]
 opt-level = 2

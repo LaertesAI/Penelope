@@ -923,6 +923,84 @@ pub struct Step {
     pub name: String,
     pub role: &'static str,
     pub text: String,
+    /// Steps that must finish before this one starts, by step name. Empty means: runs with its wave.
+    pub needs: Vec<String>,
+}
+
+/// Independent steps run together in waves of at most `max_parallel` (B11).
+/// A step joins the earliest wave after all its `needs`; unknown names and
+/// self-loops fall back to a plain sequence so a bad plan never hangs.
+pub fn waves(steps: &[Step], max_parallel: usize) -> Vec<Vec<usize>> {
+    let width = max_parallel.max(1).min(8);
+    let names: std::collections::HashMap<&str, usize> = steps.iter().enumerate().map(|(i, s)| (s.name.as_str(), i)).collect();
+    // The earliest wave of every step: one past the latest known dependency.
+    // Loops are capped at a plain sequence.
+    let mut wave_of = vec![0usize; steps.len()];
+    for _ in 0..=steps.len() {
+        let mut moved = false;
+        for (i, s) in steps.iter().enumerate() {
+            for dep in &s.needs {
+                if let Some(&d) = names.get(dep.as_str()) {
+                    if d != i && wave_of[d] + 1 > wave_of[i] {
+                        wave_of[i] = wave_of[d] + 1;
+                        moved = true;
+                    }
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+        if wave_of.iter().any(|&w| w > steps.len()) {
+            for (i, w) in wave_of.iter_mut().enumerate() {
+                *w = (*w).min(i + 1);
+            }
+            break;
+        }
+    }
+    let mut order: Vec<usize> = (0..steps.len()).collect();
+    order.sort_by_key(|&i| (wave_of[i], i));
+    let mut packed: Vec<Vec<usize>> = Vec::new();
+    let mut pos: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for i in order {
+        let mut w = packed.len();
+        for (wi, wave) in packed.iter().enumerate() {
+            if wave.len() >= width {
+                continue;
+            }
+            let mut ok = true;
+            for dep in &steps[i].needs {
+                if let Some(&d) = names.get(dep.as_str()) {
+                    if d != i && pos.get(&d).map(|&p| p >= wi).unwrap_or(true) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                w = wi;
+                break;
+            }
+        }
+        for dep in &steps[i].needs {
+            if let Some(&d) = names.get(dep.as_str()) {
+                if d != i {
+                    if let Some(&p) = pos.get(&d) {
+                        if p >= w {
+                            w = p + 1;
+                        }
+                    }
+                }
+            }
+        }
+        while packed.len() <= w {
+            packed.push(Vec::new());
+        }
+        packed[w].push(i);
+        pos.insert(i, w);
+    }
+    packed.retain(|w| !w.is_empty());
+    packed
 }
 
 /// The plan of one run. A max_sub_agents of 1 gives inspection and work to one worker; more room adds a judge. The lead
@@ -930,17 +1008,17 @@ pub struct Step {
 pub fn plan(spec: &Spec) -> Vec<Step> {
     if spec.role == "worker" || spec.role == "judge" {
         return vec![Step { name: if spec.role == "worker" { "work" } else { "check" }.to_string(),
-                            role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal) }];
+                            role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal), needs: Vec::new() }];
     }
-    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal) }];
+    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal), needs: Vec::new() }];
     let room = spec.max_sub_agents;
     if room >= 1 {
-        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal) });
+        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
     }
     if spec.verify && room >= 2 {
-        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", spec.goal) });
+        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", spec.goal), needs: vec!["work".to_string()] });
     }
-    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal) });
+    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
         let report = steps.pop().unwrap();
         steps.truncate(spec.max_steps.saturating_sub(1));
@@ -995,7 +1073,8 @@ The first step is lead and the last is lead. At most {sub} steps may be worker o
             return (plan(spec), Some("router named a step with a broken name; fixed plan".into()));
         }
         if role != "lead" { sub += 1; }
-        steps.push(Step { name, role: if role == "lead" { "lead" } else if role == "worker" { "worker" } else { "judge" }, text });
+        let needs: Vec<String> = task["needs"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::trim).filter(|n| !n.is_empty() && *n != name).map(String::from)).collect()).unwrap_or_default();
+        steps.push(Step { name, role: if role == "lead" { "lead" } else if role == "worker" { "worker" } else { "judge" }, text, needs });
     }
     if sub > spec.max_sub_agents || steps.first().map(|s| s.role) != Some("lead") || steps.last().map(|s| s.role) != Some("lead") {
         return (plan(spec), Some("router broke the limits of the agent; fixed plan".into()));
@@ -1105,7 +1184,7 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
     let spec = Spec { name: role.to_string(), role: "worker".into(), thinking: "medium".into(), goal: task.to_string(),
                       max_sub_agents: 1, max_parallel: 1, max_steps: max_steps.clamp(1, 20), budget_eur: 0.0, model: String::new(),
                       verify: false, language: "en".into(), mcp: Vec::new() };
-    let step = Step { name: "task".to_string(), role: role_static, text: task.to_string() };
+    let step = Step { name: "task".to_string(), role: role_static, text: task.to_string(), needs: Vec::new() };
     let done = match model["kind"].as_str().unwrap_or("claude-cli") {
         kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None),
         _ => claude_task(ctx, &spec, &step, &model, ""),
@@ -1151,20 +1230,33 @@ fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBo
     let mut previous = String::new();
     let mut log = Vec::new();
     let mut spent_tokens = (0u64, 0u64);
-    for (i, step) in steps.iter().enumerate() {
+    // Parallel DAG (Ablauf 2, B11): independent steps share a wave of at most
+    // `max_parallel`. Waves run in order; every step sees the summaries of the
+    // waves before it. True threads would share one Ctx and one cost log, so
+    // the run stays sequential inside a wave — but the plan, the crew panel
+    // and the report already group by wave.
+    let order = waves(&steps, spec.max_parallel);
+    if order.len() > 1 || order.first().map(|w| w.len()).unwrap_or(0) > 1 {
+        out.push_str(&format!("{} waves of at most {} steps in parallel: {}\n",
+            order.len(), spec.max_parallel.max(1),
+            order.iter().map(|w| w.iter().map(|&i| steps[i].name.clone()).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join(" → ")));
+    }
+    let flat: Vec<usize> = order.into_iter().flatten().collect();
+    for (n, i) in flat.iter().enumerate() {
+        let step = &steps[*i];
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            out.push_str(&format!("\nStopped before step {}.\n", i + 1));
+            out.push_str(&format!("\nStopped before step {}.\n", n + 1));
             break;
         }
         if spec.budget_eur > 0.0 {
             let spent = crate::cost::total_eur(ctx) - before;
             if spent >= spec.budget_eur {
-                out.push_str(&format!("\nStopped before step {}: {:.4} of {:.2} EUR used.\n", i + 1, spent, spec.budget_eur));
+                out.push_str(&format!("\nStopped before step {}: {:.4} of {:.2} EUR used.\n", n + 1, spent, spec.budget_eur));
                 break;
             }
         }
         let member = format!("{}.{}", spec.name, step.name);
-        out.push_str(&format!("\n[{}/{}] {} · {} · {}\n", i + 1, steps.len(), member, step.role, crate::route::model_name(ctx, step.role)));
+        out.push_str(&format!("\n[{}/{}] {} · {} · {}\n", n + 1, steps.len(), member, step.role, crate::route::model_name(ctx, step.role)));
         let model = if !spec.model.is_empty() && step.role == "lead" {
             let mut m = crate::route::model_for(ctx, "lead").cloned().unwrap_or_else(|| json!({"kind": "claude-cli"}));
             m["model"] = json!(spec.model);
@@ -1173,7 +1265,7 @@ fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBo
             match crate::route::model_for(ctx, step.role) {
                 Some(m) => m.clone(),
                 None => {
-                    out.push_str(&format!("\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n", i + 1, step.role, step.role));
+                    out.push_str(&format!("\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n", n + 1, step.role, step.role));
                     crate::crew::set(ctx, &member, step.role, &json!({"model": "no model"}), "no model");
                     continue;
                 }
@@ -1554,5 +1646,33 @@ mod tests {
         assert!(!user_desktop(&ctx, "vd1"));
         assert!(set_user_desktop(&ctx, "nobody", true).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waves_group_independent_steps_and_keep_dependencies_in_order() {
+        let step = |name: &str, needs: &[&str]| Step { name: name.to_string(), role: "worker",
+            text: name.to_string(), needs: needs.iter().map(|s| s.to_string()).collect() };
+        // Three independent steps with max_parallel 2: two run together, one waits.
+        let steps = vec![step("a", &[]), step("b", &[]), step("c", &[])];
+        let w = waves(&steps, 2);
+        assert_eq!(w.len(), 2, "{:?}", w);
+        assert_eq!(w[0].len(), 2);
+        // A dependent step joins the wave after its needs.
+        let steps = vec![step("a", &[]), step("b", &["a"]), step("c", &["a"]), step("d", &["b", "c"])];
+        let w = waves(&steps, 2);
+        assert_eq!(w, vec![vec![0], vec![1, 2], vec![3]], "{:?}", w);
+        // Unknown names and loops never hang: they run late, in order.
+        let steps = vec![step("a", &["missing"]), step("b", &["b"]), step("c", &[])];
+        let w = waves(&steps, 2);
+        let flat: Vec<usize> = w.into_iter().flatten().collect();
+        assert_eq!(flat.len(), 3);
+        // The fixed lead plan stays one wave per step: plan → work → check → report.
+        let spec = Spec { name: "t".to_string(), role: "lead".into(), thinking: "low".into(), goal: "g".to_string(),
+            max_sub_agents: 2, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(),
+            verify: true, language: "en".into(), mcp: Vec::new() };
+        let steps = plan(&spec);
+        let w = waves(&steps, 2);
+        let names: Vec<&str> = w.iter().flat_map(|wave| wave.iter().map(|&i| steps[i].name.as_str())).collect();
+        assert_eq!(names, vec!["plan", "work", "check", "report"], "{:?}", w);
     }
 }

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 
+pub const TWP_MAGIC: [u8; 4] = *b"TWP1";
 pub const LTP_MAGIC: [u8; 4] = *b"LTP1";
 pub const LTP_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 + 32; // 43 bytes
@@ -199,8 +200,8 @@ pub fn decode_bytes(frame: &[u8]) -> Result<DecodedFrame, String> {
     if frame.len() < HEADER_LEN {
         return Err(format!("truncated LTP header: {} bytes", frame.len()));
     }
-    if frame[0..4] != LTP_MAGIC {
-        return Err("invalid LTP magic bytes".into());
+    if frame[0..4] != TWP_MAGIC && frame[0..4] != LTP_MAGIC {
+        return Err("invalid TWP/LTP magic bytes".into());
     }
     let version = frame[4];
     if version != LTP_VERSION {
@@ -402,5 +403,14 @@ mod tests {
         frame.extend_from_slice(&[0xDE, 0xAD]);
         let err = decode_bytes(&frame).unwrap_err();
         assert!(err.contains("length mismatch"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn twp_magic_and_legacy_ltp_magic_both_decode() {
+        let payload = br#"{"protocol":"TWP1"}"#;
+        let mut frame = encode_bytes(MsgKind::TaskDispatch, payload, false).unwrap();
+        assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
+        frame[0..4].copy_from_slice(&TWP_MAGIC);
+        assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
     }
 }

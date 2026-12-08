@@ -480,15 +480,13 @@ fn confirm_rights(ctx: &Ctx, req: &Request) -> Result<(), String> {
     if req.by_person || extra.is_empty() || ctx.cfg["modes"]["confirm_rights"].as_bool() == Some(false) {
         return Ok(());
     }
-    let question = crate::ask::Question {
-        question: format!("Mode {} wants to hand a task to mode {}, which can also use: {}.\nTask: {}", req.from, req.to, extra.join(", "),
+    let question = crate::ask::Question::plain(
+        format!("Mode {} wants to hand a task to mode {}, which can also use: {}.\nTask: {}", req.from, req.to, extra.join(", "),
                           req.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()),
-        header: "Hand-off".to_string(),
-        options: vec![crate::ask::Opt { label: "No, do not hand off".to_string(), description: "nothing runs".to_string() },
-                      crate::ask::Opt { label: "Yes, hand it off".to_string(), description: format!("mode {} runs the task", req.to) }],
-        multi_select: false,
-        allow_text: false,
-    };
+        "Hand-off".to_string(),
+        vec![crate::ask::Opt { label: "No, do not hand off".to_string(), description: "nothing runs".to_string() },
+             crate::ask::Opt { label: "Yes, hand it off".to_string(), description: format!("mode {} runs the task", req.to) }],
+        false, false);
     if !crate::clarify::can_ask() {
         return Err(format!("NOT handed off. Mode {} has tools mode {} lacks ({}), and nobody can confirm here. Ask the person to type /send {} TASK.", req.to, req.from, extra.join(", "), req.to));
     }

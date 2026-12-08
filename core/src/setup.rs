@@ -106,7 +106,8 @@ pub fn wizard(input: &mut dyn BufRead, out: &mut dyn Write, mut cfg: Value) -> V
     cfg["run_policy"] = json!(choose(input, out, "Which commands run without a question?",
         &[("safe", "read-only and build commands, every other command asks"), ("all", "every command")], &cur(&cfg, "run_policy", "safe")));
     cfg["edit_policy"] = json!(choose(input, out, "May the main model change files without a question?",
-        &[("ask", "every change asks, one answer can allow all in the session"), ("all", "every change happens at once")], &cur(&cfg, "edit_policy", "ask")));
+        &[("ask", "every change asks, one answer can allow all in the session"), ("all", "every change happens at once"),
+          ("worktree", "changes go to a turn worktree; one judge verdict plus one apply question at the end")], &cur(&cfg, "edit_policy", "ask")));
     let search = choose(input, out, "Which source answers a web search?",
         &[("auto", "the search tool of the claude command if the weaker model runs there, else DuckDuckGo"), ("claude", "the search tool of the claude command"),
           ("duckduckgo", "no key, refuses after a few queries"), ("searxng", "your own SearXNG instance"), ("brave", "the Brave Search API with a key"), ("off", "no web search")],

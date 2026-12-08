@@ -18,6 +18,7 @@
 use crate::config::Ctx;
 use crate::memory::Memory;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -469,6 +470,7 @@ impl Graph {
         }
         let _t_entries = crate::timing::span("graph build: cluster logs");
         let mut entries = cluster_nodes(ctx, opts.log_tail);
+        entries.extend(blob_nodes(ctx));
         drop(_t_entries);
         entries.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.id.cmp(&b.id)));
         let total = nodes.len() + entries.len();
@@ -2044,4 +2046,161 @@ pub mod tests {
         assert_eq!(crate::inbox::list(&ctx, false, None, 10).len(), 1, "no change, no second line");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn blob_reflections_isolate_namespaces_and_auto_promote_to_shared() {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-graph-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        let t1 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        assert_eq!(t1.scope, "blob:reviewer");
+        assert_eq!(t1.uses, 1);
+        assert!(blob_top_k(&ctx, "coder", "cargo fixture", 5).is_empty(), "unpromoted node stays isolated");
+        assert_eq!(blob_top_k(&ctx, "reviewer", "cargo fixture", 5).len(), 1);
+
+        let _ = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        let t3 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        assert_eq!(t3.uses, 3);
+        assert!(t3.utility >= 0.80, "utility {}", t3.utility);
+        assert_eq!(t3.scope, "shared", "repeated confirmed triple auto-promotes to shared");
+
+        let shared_for_coder = blob_top_k(&ctx, "coder", "cargo fixture", 5);
+        assert_eq!(shared_for_coder.len(), 1);
+        assert_eq!(shared_for_coder[0].scope, "shared");
+
+        let g = Graph::build(&ctx);
+        assert!(g.nodes.iter().any(|n| n.id.starts_with("blob:") && n.text.contains("run fixture check")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Episodic Blob self-reflection triple stored in the Master Knowledge Graph (§8.2).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BlobTriple {
+    pub trigger: String,
+    pub cause: String,
+    pub rule: String,
+    pub uses: u32,
+    pub utility: f64,
+    pub scope: String,
+    pub updated_at: u64,
+}
+
+fn blob_reflections_path(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("memory").join("blob-reflections.json")
+}
+
+fn load_blob_reflections(ctx: &Ctx) -> Vec<BlobTriple> {
+    fs::read_to_string(blob_reflections_path(ctx))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<BlobTriple>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_blob_reflections(ctx: &Ctx, list: &[BlobTriple]) -> Result<(), String> {
+    let path = blob_reflections_path(ctx);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create memory dir: {}", e))?;
+    }
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(list).unwrap_or_default().as_bytes())
+        .map_err(|e| format!("cannot save blob reflections: {}", e))
+}
+
+/// Records and deduplicates one Blob self-reflection triple `(trigger, cause, rule)`.
+/// Confirmed rules (`uses >= 3 && utility >= 0.80`) automatically promote from `blob:<name>` to `shared`.
+pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str, rule: &str) -> Result<BlobTriple, String> {
+    let b = blob.trim().trim_start_matches('$').to_lowercase();
+    let tr = trigger.trim();
+    let ca = cause.trim();
+    let ru = rule.trim();
+    if b.is_empty() || tr.is_empty() || ru.is_empty() {
+        return Err("blob, trigger and rule must be non-empty".to_string());
+    }
+    let _lock = crate::fslock::Lock::take(&ctx.root, "blob-reflections.lock")?;
+    let mut all = load_blob_reflections(ctx);
+    let ts = now();
+    let own_scope = format!("blob:{}", b);
+    let idx = all.iter().position(|x| {
+        (x.scope == own_scope || x.scope == "shared")
+            && x.trigger.eq_ignore_ascii_case(tr)
+            && x.rule.eq_ignore_ascii_case(ru)
+    });
+    let updated = if let Some(i) = idx {
+        let entry = &mut all[i];
+        entry.uses = entry.uses.saturating_add(1);
+        entry.utility = (entry.utility * 0.85 + 0.35).min(1.0);
+        if !ca.is_empty() {
+            entry.cause = ca.to_string();
+        }
+        entry.updated_at = ts;
+        if entry.uses >= 3 && entry.utility >= 0.80 {
+            entry.scope = "shared".to_string();
+        }
+        entry.clone()
+    } else {
+        let item = BlobTriple {
+            trigger: tr.to_string(),
+            cause: ca.to_string(),
+            rule: ru.to_string(),
+            uses: 1,
+            utility: 0.60,
+            scope: own_scope,
+            updated_at: ts,
+        };
+        all.push(item.clone());
+        item
+    };
+    save_blob_reflections(ctx, &all)?;
+    Ok(updated)
+}
+
+/// Returns up to `k` highest-scoring Blob reflection triples visible to `blob` (its namespace plus `shared`),
+/// weighted by time-decayed utility and query token overlap.
+pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTriple> {
+    let b = blob.trim().trim_start_matches('$').to_lowercase();
+    let own_scope = format!("blob:{}", b);
+    let ts = now();
+    let q_words: HashSet<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut scored: Vec<(f64, BlobTriple)> = load_blob_reflections(ctx)
+        .into_iter()
+        .filter(|t| t.scope == own_scope || t.scope == "shared")
+        .map(|t| {
+            let age_days = ts.saturating_sub(t.updated_at) as f64 / (DAY as f64);
+            let decayed = t.utility * 0.99_f64.powf(age_days.max(0.0));
+            let hay = format!("{} {} {}", t.trigger, t.cause, t.rule).to_lowercase();
+            let hits = q_words.iter().filter(|w| hay.contains(w.as_str())).count() as f64;
+            let score = decayed + 0.25 * hits;
+            (score, t)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(k.clamp(1, 20)).map(|(_, t)| t).collect()
+}
+
+fn blob_nodes(ctx: &Ctx) -> Vec<Node> {
+    let rel_path = blob_reflections_path(ctx).to_string_lossy().to_string();
+    load_blob_reflections(ctx)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let shared = t.scope == "shared";
+            Node {
+                id: format!("blob:{}:{}", t.scope, i + 1),
+                title: t.trigger.clone(),
+                kind: if shared { Kind::Rule } else { Kind::Note },
+                scope: if shared { Scope::Global } else { Scope::Project },
+                level: if shared { 3 } else { 2 },
+                uses: t.uses as u64,
+                added: t.updated_at,
+                changed: t.updated_at,
+                text: format!("Trigger: {}\nCause: {}\nRule: {} (utility {:.2}, scope {})", t.trigger, t.cause, t.rule, t.utility, t.scope),
+                path: rel_path.clone(),
+            }
+        })
+        .collect()
 }
