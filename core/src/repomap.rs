@@ -9,6 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -16,6 +19,9 @@ use crate::config::Ctx;
 
 const INDEX_FILE: &str = "index/symbols.json";
 const MAX_FILES: usize = 4000;
+/// Default interval between background RepoGraph scans in interactive hosts (TUI / Desktop).
+pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
+static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 /// A file extension and the marker that opens a definition line, shared with
 /// the `outline` tool (`OPENERS` in `files.rs` plus classes and interfaces).
@@ -139,6 +145,7 @@ struct FileEntry {
     size: u64,
     symbols: Vec<(u64, String)>,
     refs: Vec<String>,
+    refs_cached: bool,
 }
 
 /// The cached index: path -> entry.
@@ -154,6 +161,7 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
                 Some((s["line"].as_u64()?, s["text"].as_str()?.to_string()))
             }).collect()).unwrap_or_default(),
             refs: e["refs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
+            refs_cached: e.get("refs").is_some(),
         });
     }
     out
@@ -175,8 +183,15 @@ fn save_index(ctx: &Ctx, index: &HashMap<String, FileEntry>) {
 
 fn mtime_size(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().min(u64::MAX as u128) as u64;
     Some((mtime, meta.len()))
+}
+
+fn index_entry(path: &Path, mtime: u64, size: u64) -> FileEntry {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let openers = opener_for(&ext).unwrap_or(&[]);
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    FileEntry { mtime, size, symbols: symbols_of(&text, openers), refs: refs_of(&text), refs_cached: true }
 }
 
 fn root_for(ctx: &Ctx, cwd: &str) -> PathBuf {
@@ -197,6 +212,7 @@ pub fn refresh(ctx: &Ctx) -> (usize, usize) {
 }
 
 pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = root_for(ctx, cwd);
     let mut index = load_index(ctx);
     let before_len = index.len();
@@ -227,13 +243,10 @@ pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
             }
             seen.insert(rel.clone());
             let Some((mtime, size)) = mtime_size(&path) else { continue };
-            if index.get(&rel).map(|e| e.mtime == mtime && e.size == size && (!e.refs.is_empty() || e.symbols.is_empty())).unwrap_or(false) {
+            if index.get(&rel).map(|e| e.mtime == mtime && e.size == size && e.refs_cached).unwrap_or(false) {
                 continue;
             }
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            let openers = opener_for(&ext).unwrap_or(&[]);
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            index.insert(rel, FileEntry { mtime, size, symbols: symbols_of(&text, openers), refs: refs_of(&text) });
+            index.insert(rel, index_entry(&path, mtime, size));
             changed = true;
         }
     }
@@ -247,6 +260,84 @@ pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
         save_index(ctx, &index);
     }
     (files, symbols)
+}
+
+/// Incrementally refreshes a single changed or removed source file inside `root_for(ctx, cwd)`.
+pub fn refresh_file(ctx: &Ctx, file_path: &Path, cwd: &str) -> bool {
+    if !is_source(file_path) {
+        return false;
+    }
+    let root = root_for(ctx, cwd);
+    let rel_path = match file_path.strip_prefix(&root) {
+        Ok(p) => p.to_path_buf(),
+        Err(_) => {
+            let Ok(canon_root) = std::fs::canonicalize(&root) else { return false };
+            let target = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+            let Ok(p) = target.strip_prefix(&canon_root) else { return false };
+            p.to_path_buf()
+        }
+    };
+    for comp in rel_path.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                return false;
+            }
+        }
+    }
+    let rel = rel_path.display().to_string();
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = load_index(ctx);
+    let Some((mtime, size)) = mtime_size(file_path) else {
+        if index.remove(&rel).is_some() {
+            save_index(ctx, &index);
+            return true;
+        }
+        return false;
+    };
+    index.insert(rel, index_entry(file_path, mtime, size));
+    save_index(ctx, &index);
+    true
+}
+
+/// Handle returned by `spawn_periodic_refresh` that stops the background RepoGraph thread cleanly on drop.
+pub struct RefreshGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Starts a background thread that refreshes the RepoGraph immediately and then on every `interval`.
+pub fn spawn_periodic_refresh(ctx: Ctx, cwd: String, interval: Duration) -> RefreshGuard {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("repomap-periodic".into())
+        .spawn(move || {
+            let _ = refresh_in(&ctx, &cwd);
+            let step = Duration::from_millis(200);
+            let mut last = Instant::now();
+            while !stop_bg.load(Ordering::SeqCst) {
+                std::thread::sleep(step.min(interval));
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if last.elapsed() >= interval {
+                    let _ = refresh_in(&ctx, &cwd);
+                    last = Instant::now();
+                }
+            }
+        })
+        .ok();
+    RefreshGuard { stop, handle }
 }
 
 fn real_root(ctx: &Ctx) -> PathBuf {
@@ -422,6 +513,49 @@ mod tests {
         assert!(locate(&ctx, "handle_req").contains("src/api.rs:1"));
         assert!(locate(&ctx, "check_sig").contains("src/api.rs:2"));
         assert!(locate(&ctx, "poll_queue").contains("worker.py:1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_file_updates_symbols_immediately_even_within_same_second() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src/live.rs");
+        std::fs::write(&file, "pub fn old_symbol_v1() {}\n").unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        refresh(&ctx);
+        assert!(locate(&ctx, "old_symbol_v1").contains("src/live.rs:1"));
+
+        // Wait >= 2ms so ns mtime advances even within the same calendar second, keeping byte length identical.
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&file, "pub fn new_symbol_v2() {}\n").unwrap();
+        assert!(refresh_file(&ctx, &file, ""));
+        assert!(locate(&ctx, "new_symbol_v2").contains("src/live.rs:1"));
+        assert!(locate(&ctx, "old_symbol_v1").contains("no symbol matching"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn periodic_refresh_picks_up_new_files_and_stops_cleanly_on_drop() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-periodic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha_fn() {}\n").unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let guard = spawn_periodic_refresh(ctx.clone(), dir.to_string_lossy().into_owned(), Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(60));
+        std::fs::write(dir.join("src/b.rs"), "pub fn beta_periodic_fn() {}\n").unwrap();
+        let mut found = false;
+        for _ in 0..25 {
+            if locate_in(&ctx, "beta_periodic_fn", &dir.to_string_lossy()).contains("src/b.rs:1") {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(guard);
+        assert!(found, "periodic refresh did not index newly written src/b.rs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -606,6 +606,11 @@ pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
     match extract_zip(&file, &target) {
         Ok(u) => {
             crate::gates::note_tree(ctx, &u.target, &file);
+            let bg_ctx = ctx.clone();
+            let bg_cwd = cwd.to_string();
+            let _ = std::thread::Builder::new().name("repomap-unzip".into()).spawn(move || {
+                let _ = crate::repomap::refresh_in(&bg_ctx, &bg_cwd);
+            });
             let names: Vec<String> = plan.names.iter().take(5).cloned().collect();
             let size = if u.bytes >= 1024 { format!("{} KB", u.bytes / 1024) } else { format!("{} bytes", u.bytes) };
             format!("unpacked {} files, {} folders ({}) into {}{}", u.files, u.folders, size, show(&u.target),
@@ -670,6 +675,7 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
         Ok(()) => {
             crate::gates::note(ctx, &p, crate::gates::writer_level());
             record_edit(&p, before.as_deref().unwrap_or(""), text);
+            let _ = crate::repomap::refresh_file(ctx, &p, cwd);
             format!("done: {}", what)
         }
         Err(e) => { crate::gates::diff_cancel(); format!("cannot write {}: {}", show(&p), e) }
@@ -877,6 +883,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
         Ok(()) => {
             crate::gates::note(ctx, &p, level);
             record_edit(&p, &text, &counted);
+            let _ = crate::repomap::refresh_file(ctx, &p, cwd);
             if tolerant.is_empty() {
                 format!("done: {}", what)
             } else {
