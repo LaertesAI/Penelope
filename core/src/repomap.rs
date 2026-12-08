@@ -1,0 +1,419 @@
+//! The repo map (Ablauf 5): a compact symbol index without tree-sitter.
+//!
+//! A full tree-sitter index would need a new native dependency per language.
+//! Instead the map scans the same definition lines `outline` already finds
+//! (functions, types, classes, sections), stores them mtime-cached under
+//! `.penelope/index/symbols.json`, and ranks files by import/reference graph:
+//! a file that many others import comes first. `repo_map` prints the top of
+//! that ranking; the `code` mode summary is one or two kilobytes.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::config::Ctx;
+
+const INDEX_FILE: &str = "index/symbols.json";
+const MAX_FILES: usize = 4000;
+
+/// A file extension and the marker that opens a definition line, shared with
+/// the `outline` tool (`OPENERS` in `files.rs` plus classes and interfaces).
+fn opener_for(ext: &str) -> Option<&'static [&'static str]> {
+    match ext {
+        "rs" => Some(&[
+            "fn ", "async fn ", "struct ", "enum ", "trait ", "impl ", "mod ", "type ",
+            "pub fn ", "pub async fn ", "pub(crate) fn ", "pub(crate) async fn ",
+            "pub struct ", "pub(crate) struct ", "pub enum ", "pub trait ", "pub type ",
+        ]),
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" => Some(&[
+            "function ", "async function ", "class ", "interface ",
+            "export function ", "export async function ", "export class ", "export const ", "export interface ",
+        ]),
+        "py" => Some(&["def ", "async def ", "class "]),
+        "go" => Some(&["func ", "type ", "const ", "var "]),
+        "md" | "markdown" | "txt" => Some(&["#"]),
+        _ => None,
+    }
+}
+
+fn is_source(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    opener_for(&ext).is_some()
+}
+
+/// The symbols of one file: `(line, text)` of every definition line.
+fn symbols_of(text: &str, openers: &[&str]) -> Vec<(u64, String)> {
+    text.lines().enumerate().filter(|(_, l)| {
+        let t = l.trim_start();
+        let indent = l.len() - t.len();
+        if indent > 8 {
+            return false;
+        }
+        openers.iter().any(|o| t.starts_with(o))
+    }).map(|(i, l)| (i as u64 + 1, l.trim_end().chars().take(160).collect())).collect()
+}
+
+fn push_ref(out: &mut Vec<String>, s: String) {
+    let s = s.trim().trim_matches(|c| matches!(c, '.' | '/' | ':')).to_string();
+    if !s.is_empty() && s.len() < 120 && !out.contains(&s) && out.len() < 40 {
+        out.push(s);
+    }
+}
+
+/// The import/reference edges out of one file: module paths from use/mod/import/from/require lines.
+fn refs_of(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let t = line.trim_start_matches(|c| matches!(c, ' ' | '\t'));
+        let is_ref_line = t.starts_with("use ")
+            || t.starts_with("pub use ")
+            || t.starts_with("mod ")
+            || t.starts_with("pub mod ")
+            || t.starts_with("import ")
+            || t.starts_with("from ")
+            || t.contains("require(");
+        if !is_ref_line {
+            continue;
+        }
+        // Quoted module paths: "crate::x", "./y", "../z", "pkg/file".
+        let mut chars = t.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' || c == '\'' {
+                let mut s = String::new();
+                for c in chars.by_ref() {
+                    if c == '"' || c == '\'' {
+                        break;
+                    }
+                    s.push(c);
+                }
+                let clean = s.trim().trim_start_matches(|c| c == '.' || c == '/').to_string();
+                if clean.contains('/') || clean.contains("::") || clean.contains('.') {
+                    push_ref(&mut out, clean);
+                }
+            }
+        }
+        // Bare Rust paths: `use crate::util::helper;` or `mod util;`
+        if let Some(rest) = t.strip_prefix("pub use ").or_else(|| t.strip_prefix("use ")) {
+            let rest = rest.split(';').next().unwrap_or("").trim().trim_start_matches("crate::").trim_start_matches("super::");
+            let bare: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == ':' || *c == '_' || *c == '/').collect();
+            let bare = bare.trim_matches(':').to_string();
+            if bare.contains("::") || bare.contains('/') {
+                push_ref(&mut out, bare);
+            }
+        } else if let Some(rest) = t.strip_prefix("pub mod ").or_else(|| t.strip_prefix("mod ")) {
+            if rest.ends_with(';') {
+                let name = rest.trim_end_matches(';').trim();
+                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    push_ref(&mut out, name.to_string());
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("from ") {
+            if let Some(mod_part) = rest.split_whitespace().next() {
+                let norm = mod_part.trim_start_matches('.').replace('.', "/");
+                if !norm.is_empty() {
+                    push_ref(&mut out, norm);
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("import ") {
+            if !rest.starts_with('"') && !rest.starts_with('\'') && !rest.contains(" from ") {
+                for item in rest.split(',') {
+                    let mod_part = item.split_whitespace().next().unwrap_or("");
+                    let norm = mod_part.replace('.', "/");
+                    if !norm.is_empty() {
+                        push_ref(&mut out, norm);
+                    }
+                }
+            }
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileEntry {
+    mtime: u64,
+    size: u64,
+    symbols: Vec<(u64, String)>,
+}
+
+/// The cached index: path -> entry.
+fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
+    let mut out = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(ctx.root.join(INDEX_FILE)) else { return out };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return out };
+    for (path, e) in v.as_object().map(|o| o.iter().collect::<Vec<_>>()).unwrap_or_default() {
+        out.insert(path.clone(), FileEntry {
+            mtime: e["mtime"].as_u64().unwrap_or(0),
+            size: e["size"].as_u64().unwrap_or(0),
+            symbols: e["symbols"].as_array().map(|a| a.iter().filter_map(|s| {
+                Some((s["line"].as_u64()?, s["text"].as_str()?.to_string()))
+            }).collect()).unwrap_or_default(),
+        });
+    }
+    out
+}
+
+fn save_index(ctx: &Ctx, index: &HashMap<String, FileEntry>) {
+    let mut v = serde_json::Map::new();
+    for (path, e) in index {
+        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size,
+            "symbols": e.symbols.iter().map(|(l, t)| json!({"line": l, "text": t})).collect::<Vec<_>>()}));
+    }
+    let path = ctx.root.join(INDEX_FILE);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string(&Value::Object(v)).unwrap_or_default();
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn mtime_size(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some((mtime, meta.len()))
+}
+
+/// Walks the project (skipping dot folders, target, node_modules and the state
+/// folder itself) and refreshes the index. Returns `(files, symbols)`.
+pub fn refresh(ctx: &Ctx) -> (usize, usize) {
+    let root = real_root(ctx);
+    let mut index = load_index(ctx);
+    let before_len = index.len();
+    let mut changed = !ctx.root.join(INDEX_FILE).exists();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                if path == ctx.root {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !is_source(&path) {
+                continue;
+            }
+            let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+            if index.len() + seen.len() >= MAX_FILES {
+                continue;
+            }
+            seen.insert(rel.clone());
+            let Some((mtime, size)) = mtime_size(&path) else { continue };
+            if index.get(&rel).map(|e| e.mtime == mtime && e.size == size).unwrap_or(false) {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let openers = opener_for(&ext).unwrap_or(&[]);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            index.insert(rel, FileEntry { mtime, size, symbols: symbols_of(&text, openers) });
+            changed = true;
+        }
+    }
+    index.retain(|k, _| seen.contains(k));
+    if index.len() != before_len {
+        changed = true;
+    }
+    let symbols: usize = index.values().map(|e| e.symbols.len()).sum();
+    let files = index.len();
+    if changed {
+        save_index(ctx, &index);
+    }
+    (files, symbols)
+}
+
+fn real_root(ctx: &Ctx) -> PathBuf {
+    if ctx.root.is_absolute() {
+        ctx.root.parent().map(PathBuf::from).filter(|p| p.join(".git").exists() || p.join(".penelope").is_dir()).unwrap_or_else(|| ctx.root.clone())
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    }
+}
+
+/// The ranking: files with symbols, ordered by reference count then symbol count.
+pub fn rank(ctx: &Ctx) -> Vec<(String, usize, usize)> {
+    let root = real_root(ctx);
+    let index = load_index(ctx);
+    if index.is_empty() {
+        return Vec::new();
+    }
+    // Count references: for every file, whose symbols does it name?
+    let mut hits: HashMap<String, usize> = HashMap::new();
+    let mut texts: HashMap<String, String> = HashMap::new();
+    for path in index.keys() {
+        if let Ok(text) = std::fs::read_to_string(root.join(path)) {
+            texts.insert(path.clone(), text);
+        }
+    }
+    for (path, text) in &texts {
+        for r in refs_of(text) {
+            // A ref counts for the file whose path or stem it names:
+            // `crate::util::helper` hits `src/util.rs` via the `util` segment.
+            let norm = r.replace("::", "/");
+            let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+            for cand in index.keys() {
+                if cand == path {
+                    continue;
+                }
+                let cpath = cand.replace('\\', "/");
+                let stem = cpath.rsplit('/').next().unwrap_or(&cpath);
+                let stem = stem.split('.').next().unwrap_or(stem);
+                if norm == cpath || norm.ends_with(&format!("/{}", cpath)) || segs.iter().any(|s| *s == stem) {
+                    *hits.entry(cand.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut rows: Vec<(String, usize, usize)> = index.iter().map(|(p, e)| (p.clone(), *hits.get(p).unwrap_or(&0), e.symbols.len())).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    rows
+}
+
+/// The compact repo map: the top files with their symbol counts and first symbols.
+pub fn map_text(ctx: &Ctx, limit: usize) -> String {
+    let (files, symbols) = refresh(ctx);
+    let rows = rank(ctx);
+    if rows.is_empty() {
+        return format!("repo map: {} files, {} symbols, no ranked file.", files, symbols);
+    }
+    let mut out = format!("repo map: {} files, {} symbols\n\n", files, symbols);
+    let index = load_index(ctx);
+    for (path, refs, count) in rows.into_iter().take(limit.max(1).min(60)) {
+        out.push_str(&format!("{} ({} symbols, {} refs)\n", path, count, refs));
+        if let Some(e) = index.get(&path) {
+            for (line, text) in e.symbols.iter().take(8) {
+                out.push_str(&format!("  {:>5}  {}\n", line, text.chars().take(100).collect::<String>()));
+            }
+        }
+    }
+    out
+}
+
+/// Locates matching symbol definitions in the cached code graph and shows 1-hop referencing files.
+pub fn locate(ctx: &Ctx, symbol: &str) -> String {
+    let needle = symbol.trim();
+    if needle.is_empty() {
+        return "NOT searched. graph_locate needs a symbol name.".to_string();
+    }
+    let _ = refresh(ctx);
+    let index = load_index(ctx);
+    if index.is_empty() {
+        return "no source files indexed in code graph.".to_string();
+    }
+    let mut hits: Vec<(String, u64, String)> = Vec::new();
+    for (path, entry) in &index {
+        for (line, text) in &entry.symbols {
+            if text.contains(needle) {
+                hits.push((path.clone(), *line, text.clone()));
+            }
+        }
+    }
+    if hits.is_empty() {
+        let low = needle.to_lowercase();
+        for (path, entry) in &index {
+            for (line, text) in &entry.symbols {
+                if text.to_lowercase().contains(&low) {
+                    hits.push((path.clone(), *line, text.clone()));
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    if hits.is_empty() {
+        return format!("no symbol matching '{}' in code graph ({} indexed files).", needle, index.len());
+    }
+    let root = real_root(ctx);
+    let mut file_refs: HashMap<String, Vec<String>> = HashMap::new();
+    for path in index.keys() {
+        if let Ok(text) = std::fs::read_to_string(root.join(path)) {
+            file_refs.insert(path.clone(), refs_of(&text));
+        }
+    }
+    let shown: Vec<_> = hits.iter().take(15).cloned().collect();
+    let mut out = format!("graph_locate '{}': {} match{} ({} indexed files)\n", needle, hits.len(), if hits.len() == 1 { "" } else { "es" }, index.len());
+    for (path, line, text) in &shown {
+        out.push_str(&format!("{}:{}  {}\n", path, line, text.chars().take(110).collect::<String>()));
+        let cpath = path.replace('\\', "/");
+        let stem = cpath.rsplit('/').next().unwrap_or(&cpath).split('.').next().unwrap_or(&cpath);
+        let mut refs: Vec<&str> = file_refs.iter()
+            .filter(|(other, _)| *other != path)
+            .filter(|(_, rlist)| rlist.iter().any(|r| {
+                let norm = r.replace("::", "/");
+                norm == cpath || norm.ends_with(&format!("/{}", cpath)) || norm.split('/').any(|seg| seg == stem)
+            }))
+            .map(|(other, _)| other.as_str())
+            .collect();
+        refs.sort();
+        refs.truncate(5);
+        if !refs.is_empty() {
+            out.push_str(&format!("  1-hop refs: {}\n", refs.join(", ")));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_finds_definitions_and_ranks_imported_files_first() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "mod util;\nuse crate::util::helper;\nfn main() {\n    helper();\n}\n").unwrap();
+        std::fs::write(dir.join("src/util.rs"), "pub fn helper() {}\npub struct Config {}\n").unwrap();
+        std::fs::write(dir.join("app.py"), "import os\nfrom services.auth import verify_token\ndef serve():\n    pass\nclass App:\n    pass\n").unwrap();
+        let py_refs = refs_of(&std::fs::read_to_string(dir.join("app.py")).unwrap());
+        assert!(py_refs.contains(&"services/auth".to_string()) && py_refs.contains(&"os".to_string()), "{:?}", py_refs);
+        let rs_refs = refs_of(&std::fs::read_to_string(dir.join("src/main.rs")).unwrap());
+        assert!(rs_refs.contains(&"util".to_string()), "{:?}", rs_refs);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let (files, symbols) = refresh(&ctx);
+        assert_eq!(files, 3, "two Rust files plus one Python file");
+        assert!(symbols >= 6, "{}", symbols);
+        let rows = rank(&ctx);
+        assert!(!rows.is_empty());
+        // util.rs is imported by main.rs, so it ranks first among the Rust files.
+        let rust: Vec<&str> = rows.iter().filter(|(p, _, _)| p.ends_with(".rs")).map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(rust.first().copied().unwrap_or(""), "src/util.rs", "{:?}", rust);
+        let text = map_text(&ctx, 10);
+        assert!(text.contains("repo map") && text.contains("src/util.rs") && text.contains("helper"), "{}", text);
+        let located = locate(&ctx, "helper");
+        assert!(located.contains("src/util.rs:1") && located.contains("1-hop refs: src/main.rs"), "{}", located);
+        // Unchanged files are not re-read: the index stays.
+        let (files2, symbols2) = refresh(&ctx);
+        assert_eq!((files, symbols), (files2, symbols2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_and_crate_visible_symbols_are_indexed() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/api.rs"), "pub async fn handle_req() {}\npub(crate) fn check_sig() {}\npub enum Mode { Fast }\n").unwrap();
+        std::fs::write(dir.join("worker.py"), "async def poll_queue():\n    pass\n").unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let (files, symbols) = refresh(&ctx);
+        assert_eq!(files, 2);
+        assert_eq!(symbols, 4);
+        assert!(locate(&ctx, "handle_req").contains("src/api.rs:1"));
+        assert!(locate(&ctx, "check_sig").contains("src/api.rs:2"));
+        assert!(locate(&ctx, "poll_queue").contains("worker.py:1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -373,11 +373,13 @@ pub fn git_diff(ctx: &Ctx) -> String {
 }
 
 /// None if the change may happen, else the text of the refusal. `diff` holds the changed lines for the question.
+/// With `edit_policy: "worktree"` the change runs in the turn worktree and never asks per edit:
+/// one judge verdict plus one apply question at the end replace every intermediate prompt.
 fn permit(ctx: &Ctx, what: &str, cwd: &str, diff: &str) -> Option<String> {
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
         return Some("NOT changed. The mode is safe: file changes are refused. Switch with /mode auto or penelope mode auto.".to_string());
     }
-    if ctx.cfg["edit_policy"].as_str() == Some("all") {
+    if ctx.cfg["edit_policy"].as_str() == Some("all") || ctx.cfg["edit_policy"].as_str() == Some("worktree") {
         return None;
     }
     match crate::tools::ask_person(what, cwd, "file", diff) {
@@ -618,6 +620,12 @@ or ask the person to write that line.", show(p), now - was))
 
 /// Creates a file or replaces its whole content.
 pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let cwd_owned;
+    let cwd = if crate::isolated::active(ctx) {
+        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
+        cwd_owned.as_str()
+    } else { cwd };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
@@ -767,6 +775,12 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
 /// the next try: if exactly one place matches, with the same offset on every line, it is replaced, the new text moves
 /// by the same offset, and the answer says so. Two places or more, or an offset that varies, change nothing.
 pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let cwd_owned;
+    let cwd = if crate::isolated::active(ctx) {
+        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
+        cwd_owned.as_str()
+    } else { cwd };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));

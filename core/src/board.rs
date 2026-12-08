@@ -105,6 +105,10 @@ pub struct Entry {
     pub claimed_by: String,
     /// The readers (`CLUSTER/PART`) whose mailbox already showed this entry.
     pub delivered: Vec<String>,
+    /// Monotonic Lamport clock of this claim card (`Mnemosyne-DAG`, P1.4).
+    pub lamport: u64,
+    /// Deterministic SHA-256 hash over `(kind, text, refs)` for claim verification.
+    pub evidence_hash: String,
 }
 
 impl Entry {
@@ -127,6 +131,8 @@ struct State {
     index: HashMap<String, usize>,
     /// Write events in the file, evicted ones included: the `n` of the next id.
     writes: usize,
+    /// Highest observed Lamport clock across board events.
+    clock: u64,
 }
 
 impl State {
@@ -138,12 +144,23 @@ impl State {
                 if id.is_empty() || self.index.contains_key(id) {
                     return;
                 }
+                let kind = ev["kind"].as_str().unwrap_or("fact").to_string();
+                let text = ev["text"].as_str().unwrap_or("").to_string();
+                let refs: Vec<String> = ev["refs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
+                let ev_lamport = ev["lamport"].as_u64().unwrap_or(0);
+                let lamport = if ev_lamport > 0 { ev_lamport } else { self.clock };
+                self.clock = self.clock.max(lamport);
+                let evidence_hash = ev["evidence_hash"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| compute_evidence_hash(&kind, &text, &refs));
                 self.index.insert(id.to_string(), self.entries.len());
                 self.entries.push(Entry {
                     id: id.to_string(),
-                    kind: ev["kind"].as_str().unwrap_or("fact").to_string(),
-                    text: ev["text"].as_str().unwrap_or("").to_string(),
-                    refs: ev["refs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
+                    kind: kind.clone(),
+                    text,
+                    refs,
                     author: ev["author"].as_str().unwrap_or("session").to_string(),
                     level: ev["level"].as_u64().unwrap_or(1).min(3) as u8,
                     t: ev["t"].as_u64().unwrap_or(0),
@@ -153,9 +170,11 @@ impl State {
                     evicted: false,
                     to: ev["to"].as_str().unwrap_or("").to_string(),
                     blocked_by: ev["blocked_by"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
-                    state: if ev["kind"].as_str() == Some("task") { "open".to_string() } else { String::new() },
+                    state: if kind == "task" { "open".to_string() } else { String::new() },
                     claimed_by: String::new(),
                     delivered: Vec::new(),
+                    lamport: ev_lamport,
+                    evidence_hash,
                 });
             }
             other => {
@@ -379,10 +398,42 @@ fn prepare_unchecked(ctx: &Ctx, kind: &str, text: &str, refs: &[String]) -> Resu
     Ok(Prepared { kind, text: masked, refs: clean_refs, hits, to: String::new(), blocked_by: Vec::new() })
 }
 
+/// Deterministic SHA-256 evidence digest for one Mnemosyne-DAG claim card (`kind`, `text`, `refs`).
+pub fn compute_evidence_hash(kind: &str, text: &str, refs: &[String]) -> String {
+    let payload = json!({"kind": kind, "text": text, "refs": refs});
+    crate::brief::sha256_hex(serde_json::to_string(&payload).unwrap_or_default().as_bytes())
+}
+
+/// True when `e.evidence_hash` matches the recomputed SHA-256 digest of the entry's contents.
+pub fn verify_entry_evidence(e: &Entry) -> bool {
+    !e.evidence_hash.is_empty() && e.evidence_hash == compute_evidence_hash(&e.kind, &e.text, &e.refs)
+}
+
+/// Deterministic Mnemosyne-DAG conflict resolution: returns the highest `(lamport, t, id)` live entry of `kind`.
+pub fn latest_claim<'a>(entries: &'a [Entry], kind: &str) -> Option<&'a Entry> {
+    entries
+        .iter()
+        .filter(|e| !e.evicted && !e.resolved && (kind.is_empty() || e.kind == kind))
+        .max_by(|a, b| (a.lamport, a.t, &a.id).cmp(&(b.lamport, b.t, &b.id)))
+}
+
 /// Adds the write event of a prepared entry and returns its id.
 fn push_write(tx: &mut Tx, p: &Prepared, author: &str, level: u8, at: u64) -> String {
     let id = format!("b-{}-{}", at, tx.state.writes + 1);
-    let mut ev = json!({"e": "write", "id": id, "kind": p.kind, "text": p.text, "refs": p.refs, "author": author, "level": level.min(3), "t": at});
+    let lamport = tx.state.clock.saturating_add(1);
+    let evidence_hash = compute_evidence_hash(&p.kind, &p.text, &p.refs);
+    let mut ev = json!({
+        "e": "write",
+        "id": id,
+        "kind": p.kind,
+        "text": p.text,
+        "refs": p.refs,
+        "author": author,
+        "level": level.min(3),
+        "t": at,
+        "lamport": lamport,
+        "evidence_hash": evidence_hash,
+    });
     if !p.to.is_empty() { ev["to"] = json!(p.to); }
     if !p.blocked_by.is_empty() { ev["blocked_by"] = json!(p.blocked_by); }
     tx.push(ev);
@@ -1888,5 +1939,19 @@ mod tests {
         set_state_as(&c, &b.id, "vetoed", "session", true, 17).unwrap();
         let said = tool_claim(&c, &json!({"id": dep.id})).unwrap();
         assert!(said.starts_with("claimed ") && said.contains("did not end done") && said.contains(&format!("{} (failed)", a.id)) && said.contains(&format!("{} (vetoed)", b.id)), "{}", said);
+    }
+
+    #[test]
+    fn mnemosyne_claim_cards_carry_monotonic_lamport_clock_and_verifiable_evidence_hash() {
+        let mut c = ctx("mnemosyne");
+        c.cfg["board"]["enabled"] = json!(true);
+        let (e1, _, _) = write_as(&c, "fact", "Use TWP1 frame header", &["core/src/triangle/protocol.rs:11".into()], "c1/w1", 2, 100).unwrap();
+        let (e2, _, _) = write_as(&c, "fact", "Accept LTP1 and TWP1 frames", &["core/src/triangle/protocol.rs:202".into()], "c1/w2", 2, 100).unwrap();
+        assert_eq!(e1.lamport, 1);
+        assert_eq!(e2.lamport, 2);
+        assert!(verify_entry_evidence(&e1) && verify_entry_evidence(&e2));
+        let state = load(&c);
+        let winner = latest_claim(&state.entries, "fact").unwrap();
+        assert_eq!(winner.id, e2.id);
     }
 }

@@ -174,6 +174,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "scout" => Ok(crate::scout::run(ctx, &s("task"), &s("cwd"))),
         "tree" => Ok(crate::files::tree(&s("dir"), n("depth"), &s("cwd"))),
         "outline" => Ok(crate::files::outline(ctx, &s("path"), &s("cwd"))),
+        "repo_map" => Ok(tools::guard(ctx, &crate::repomap::map_text(ctx, a["limit"].as_u64().unwrap_or(20) as usize))),
+        "graph_locate" => Ok(tools::guard(ctx, &crate::repomap::locate(ctx, &s("symbol")))),
         "lsp" => {
             // The eval task folder is the default cwd, as for every file tool.
             let mut args = a.clone();
@@ -201,7 +203,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Do not retry. Keep the procedure in your answer or in a memory_note; the person can set skills.allow_skill_new to true to let a model write a skill by hand.".to_string()),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
         "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
-        "pr_create" => Ok(tools::pr_create(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"))),
+        "pr_create" => Ok(tools::pr_create_full(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"), a["push"].as_bool().unwrap_or(false))),
         "pr_view" => Ok(crate::git::pr_view_tool(ctx, &s("pr"), &s("cwd"))),
         "pr_merge" => Ok(crate::git::pr_merge_tool(ctx, &s("pr"), &s("method"), &s("cwd"))),
         "check" => Ok(tools::check(ctx, &s("claim"), &s("evidence"))),
@@ -276,7 +278,7 @@ pub fn set_root_given(given: bool) {
 
 /// Tools that take a file or folder in `path`, `dir`, `cwd`, `test` or `files`.
 const PATH_TOOLS: &[&str] = &[
-    "read", "find", "grep", "tree", "outline", "lsp", "json_query", "git_diff", "git_commit",
+    "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "json_query", "git_diff", "git_commit",
     "write", "edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
     "scout", "scouts",
 ];

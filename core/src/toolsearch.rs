@@ -516,7 +516,7 @@ pub fn install_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[
     let q = crate::ask::Question {
         question: format!("Penelope wants to add the MCP server {} ({}).{}\nIt will {}", c.name, sanitize(&c.line, 160), why, plan),
         header: "MCP server".to_string(), options, multi_select: false, allow_text: false,
-    };
+                diff: String::new(), cwd: String::new() };
     let choice = match ask(std::slice::from_ref(&q)) {
         crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default(),
         _ => String::new(),

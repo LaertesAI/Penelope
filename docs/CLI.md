@@ -157,11 +157,14 @@ penelope skills               the skills Penelope wrote for this project
 penelope run-agent NAME --goal TEXT
                               run one stored agent
 penelope orchestrate TEXT      run an agent from a $name(...) call or from a plain goal
-penelope work new NAME        make a git worktree for one task under .penelope/worktrees
+penelope work new NAME [--isolated]   make a git worktree for one task under .penelope/worktrees
 penelope work list            the worktrees and how many files changed
 penelope work diff NAME       the patch the worker made, without touching the live tree
 penelope work apply NAME      apply that patch to the live tree
 penelope work remove NAME     remove the worktree (--force discards changes)
+penelope ask --isolated TEXT  run one turn with `"edit_policy": "worktree"`: writes go to
+                              `.penelope/worktrees/turn-<id>`, the judge reads the diff,
+                              one apply question replaces every per-edit prompt
 ```
 
 ### Plugins, apps, mods and MCP
@@ -189,7 +192,7 @@ penelope plugin list          show the registered plugins and whether the tools 
 penelope plugin allow NAME    put the tools of a plugin's MCP servers on the allow list of the main model
 penelope plugin deny NAME     take them off the allow list (the state of a new plugin)
 penelope plugin update NAME   pull a git plugin, or re-read a local or ZIP plugin
-penelope plugin remove NAME   take a plugin out of the registry; the folder stays
+penelope plugin remove NAME [--delete]   take a plugin out of the registry; --delete also removes the folder
 penelope plugin commands [NAME]
                               the slash commands of the plugins
 penelope plugin command NAME [ARGS]
@@ -203,7 +206,8 @@ penelope acp                  serve the Agent Client Protocol to Zed or Neovim o
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
 penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_find, memory_get, memory_add, memory_conflicts, memory_status)
 penelope mcp serve vet [--scan-root DIR]     serve the skill and plugin scanner (vet_scan_path, vet_scan_text)
-penelope mcp add NAME COMMAND [ARGS...] [--allow]
+penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow]
+penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]
                               register a standalone MCP server
 penelope mcp remove NAME      remove a standalone MCP server
 penelope mcp allow|deny NAME  put its tools on or off the allow list; allow reads and scans its tool list

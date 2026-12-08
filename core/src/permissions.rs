@@ -236,19 +236,17 @@ pub fn question(tool: &str, args: &Value) -> crate::ask::Question {
     let g = group_of(tool);
     let label = g.map(|g| g.label).unwrap_or("Tool");
     let detail = args_line(args);
-    crate::ask::Question {
-        question: format!("Penelope wants to use {} ({}).{}", tool, label.to_lowercase(),
+    crate::ask::Question::plain(
+        format!("Penelope wants to use {} ({}).{}", tool, label.to_lowercase(),
                           if detail.is_empty() { String::new() } else { format!("\n{}", detail) }),
-        header: label.chars().take(16).collect(),
-        options: vec![
+        label.chars().take(16).collect(),
+        vec![
             crate::ask::Opt { label: NO.to_string(), description: "the call does not run; the model is told so".to_string() },
             crate::ask::Opt { label: ONCE.to_string(), description: "only this call".to_string() },
             crate::ask::Opt { label: SESSION_YES.to_string(), description: format!("every {} call in this chat", label.to_lowercase()) },
             crate::ask::Opt { label: ALWAYS.to_string(), description: "writes allow into the settings".to_string() },
         ],
-        multi_select: false,
-        allow_text: false,
-    }
+        false, false)
 }
 
 /// The key a session grant is stored under: the group, or the tool when it has no group.
@@ -352,7 +350,7 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
         ],
         multi_select: false,
         allow_text: false,
-    };
+                diff: String::new(), cwd: String::new() };
     if let crate::ask::Reply::Answers(a) = ask(&[q]) {
         match a.first().and_then(|a| a.labels.first()).map(String::as_str) {
             Some(WEB_FOR_HELPER) => grant_session_in(ctx, "web"),

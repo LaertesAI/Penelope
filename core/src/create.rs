@@ -657,14 +657,10 @@ fn inspect_factory(ctx: &Ctx, req: &Req, f: &FactoryReq) -> Result<Vec<String>, 
 }
 
 fn confirm(header: &str, text: &str, yes: &str, no: &str) -> Question {
-    Question {
-        question: text.chars().take(3800).collect(),
-        header: header.to_string(),
-        options: vec![Opt { label: format!("No, {}", no), description: "nothing is registered".to_string() },
-                      Opt { label: format!("Yes, {}", yes), description: String::new() }],
-        multi_select: false,
-        allow_text: false,
-    }
+    Question::plain(text.chars().take(3800).collect(), header.to_string(),
+        vec![Opt { label: format!("No, {}", no), description: "nothing is registered".to_string() },
+             Opt { label: format!("Yes, {}", yes), description: String::new() }],
+        false, false)
 }
 
 fn said_yes(reply: &Reply) -> bool {

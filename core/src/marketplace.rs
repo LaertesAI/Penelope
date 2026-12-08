@@ -481,7 +481,7 @@ pub fn install_tool_fetch(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&
     let q = crate::ask::Question {
         question: format!("Penelope wants to install the plugin {}.{}\n{}\nThe scan found nothing suspicious in the files it read.", staged.name, why, describe(ctx, &staged)),
         header: "Plugin".to_string(), options, multi_select: false, allow_text: false,
-    };
+                diff: String::new(), cwd: String::new() };
     let choice = match ask(std::slice::from_ref(&q)) {
         crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default(),
         _ => String::new(),

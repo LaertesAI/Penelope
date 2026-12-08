@@ -345,11 +345,16 @@ pub fn ask_person(command: &str, cwd: &str, kind: &str, diff: &str) -> Option<bo
             if let Ok(answer) = fs::read_to_string(&ans) {
                 let _ = fs::remove_file(&ans);
                 let _ = fs::remove_file(&req);
-                return Some(answer.trim() == "yes");
+                let yes = answer.trim() == "yes";
+                let start = if cwd.is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(cwd) };
+                crate::ask::audit_at(&start, command, cwd, if yes { "yes" } else { "no" }, "approve-dir");
+                return Some(yes);
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         let _ = fs::remove_file(&req);
+        let start = if cwd.is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(cwd) };
+        crate::ask::audit_at(&start, command, cwd, "timeout-no", "approve-dir");
         return Some(false);
     }
     // Outside the TUI (ACP editors with PENELOPE_ASK_DIR, or interactive plain CLI with PENELOPE_TERMINAL=1),
@@ -359,37 +364,43 @@ pub fn ask_person(command: &str, cwd: &str, kind: &str, diff: &str) -> Option<bo
         return None;
     }
     let header = if kind == "file" { "File" } else { "Command" };
-    let mut prompt = if cwd.is_empty() {
+    let core = if cwd.is_empty() {
         format!("{}: {}", header, command)
     } else {
         format!("{}: {} (in {})", header, command, cwd)
     };
+    // The terminal shows the same preview; the diff rides along for every frontend.
+    let mut prompt = core.clone();
     if !diff.is_empty() {
         let preview: String = diff.lines().take(24).collect::<Vec<_>>().join("\n");
         prompt.push_str("\n\n");
         prompt.push_str(&preview);
     }
-    let q = crate::ask::Question {
-        header: header.to_string(),
-        question: prompt,
-        options: vec![
-            crate::ask::Opt { label: "No".to_string(), description: "Refuse this action.".to_string() },
-            crate::ask::Opt { label: "Yes".to_string(), description: "Allow this action once.".to_string() },
-        ],
-        multi_select: false,
-        allow_text: false,
-    };
+    let mut q = crate::ask::Question::approval(&prompt, cwd, diff);
+    q.header = header.to_string();
+    q.options = vec![
+        crate::ask::Opt { label: "No".to_string(), description: "Refuse this action.".to_string() },
+        crate::ask::Opt { label: "Yes".to_string(), description: "Allow this action once.".to_string() },
+    ];
     let reply = match target {
         crate::ask::Where::Dialog => crate::ask::ask_confirm(&[q], 120),
         crate::ask::Where::Terminal => crate::ask::ask_terminal(&[q]),
         crate::ask::Where::Nowhere => return None,
     };
-    match reply {
+    let answer = match reply {
         crate::ask::Reply::Answers(a) => Some(a.first().and_then(|x| x.labels.first()).map(String::as_str) == Some("Yes")),
         crate::ask::Reply::Text(t) => Some(matches!(t.trim().to_ascii_lowercase().as_str(), "y" | "yes")),
         crate::ask::Reply::Closed | crate::ask::Reply::TimedOut(_) => Some(false),
         crate::ask::Reply::Nobody => None,
+    };
+    // Every frontend shares one audit file: who was asked what, where, and how it ended.
+    if target != crate::ask::Where::Nowhere {
+        let start = if cwd.is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(cwd) };
+        crate::ask::audit_at(&start, &core, cwd,
+            answer.map(|yes| if yes { "yes" } else { "no" }).unwrap_or("nobody"),
+            match target { crate::ask::Where::Dialog => "dialog", crate::ask::Where::Terminal => "terminal", crate::ask::Where::Nowhere => "nowhere" });
     }
+    answer
 }
 
 /// Puts a question with fixed answers to the person at the interface. Returns the chosen answer, an empty text if the
@@ -1079,6 +1090,12 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
 }
 
 pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let cwd_owned;
+    let cwd = if crate::isolated::active(ctx) {
+        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
+        cwd_owned.as_str()
+    } else { cwd };
     if let Some(refusal) = permit_command(ctx, command, cwd) {
         return refusal;
     }
@@ -1157,7 +1174,7 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         }
     }
     // Avoid spending weak-model LLM tokens to "condense" small outputs when no specific question was asked.
-    if question.trim().is_empty() && text.len() <= 2500 {
+    if keep && question.trim().is_empty() && text.len() <= 2500 && lines <= 100 {
         return format!("exit code {}\n{}", code, text.trim_end());
     }
     let system = "You condense the output of a shell command for a coding agent. Answer in at most 12 short lines. Keep every error \
@@ -1727,11 +1744,40 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
 
 /// Opens a pull request with gh after a question. It never pushes; the branch must already be on the remote.
 pub fn pr_create(ctx: &Ctx, title: &str, body: &str, base: &str, cwd: &str) -> String {
+    pr_create_full(ctx, title, body, base, cwd, false)
+}
+
+/// Opens a pull request with `gh`. It never pushes unless `push` is true — and then
+/// only after its own explicit yes, because pushing publishes the branch.
+/// The model tool exposes no push; the CLI wires `--push`.
+pub fn pr_create_full(ctx: &Ctx, title: &str, body: &str, base: &str, cwd: &str, push: bool) -> String {
     if title.trim().is_empty() || body.trim().is_empty() {
         return "NOT opened. A pull request needs a title and a body.".to_string();
     }
     if crate::config::which("gh").is_none() {
         return "NOT opened. The gh command is not on the PATH.".to_string();
+    }
+    if push {
+        let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+        if ctx.cfg["edit_policy"].as_str() != Some("all") {
+            let what = "git push -u origin HEAD (publish the branch before opening the pull request)".to_string();
+            match ask_person(&what, &dir.display().to_string(), "command", "") {
+                Some(true) => {}
+                Some(false) => return "NOT opened. The user declined the push.".to_string(),
+                None => return "NOT opened. Outside the full screen interface nobody can answer the question. Push the branch by hand, then open the pull request.".to_string(),
+            }
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["push", "-u", "origin", "HEAD"]);
+        if !cwd.is_empty() { cmd.current_dir(cwd); }
+        match cmd.output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                return format!("NOT opened. git push failed: {}", guard(ctx, &err).trim().chars().take(400).collect::<String>());
+            }
+            Err(e) => return format!("NOT opened. git could not start: {}", e),
+        }
     }
     let what = format!("Open a pull request: {} (base {})", title, if base.is_empty() { "default" } else { base });
     if ctx.cfg["edit_policy"].as_str() != Some("all") {
@@ -2465,6 +2511,31 @@ mod tests {
         let said = run(&ctx, "cat files.txt", "", &dir.to_string_lossy());
         assert!(said.starts_with("exit code 0\n"), "{}", said);
         assert!(said.contains("file_55.rs") && !said.contains("condensed") && !said.contains("weaker model failed"), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_create_push_fails_cleanly_without_a_remote_and_empty_fields_are_refused() {
+        let dir = std::env::temp_dir().join(format!("penelope-pr-push-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| { std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap(); };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.org"]);
+        run(&["config", "user.name", "T"]);
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "a"]);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        // No title or body: refused before anything runs.
+        assert!(pr_create_full(&ctx, "", "body", "", &dir.to_string_lossy(), true).starts_with("NOT opened. A pull request needs"));
+        // edit_policy all skips the question; without a remote the push fails cleanly.
+        ctx.cfg["edit_policy"] = serde_json::json!("all");
+        let said = pr_create_full(&ctx, "T", "B", "", &dir.to_string_lossy(), true);
+        assert!(said.starts_with("NOT opened. git push failed"), "{}", said);
+        // Backwards path: without push the old refusal stays (no gh or no pushed branch).
+        let said = pr_create(&ctx, "", "", "", &dir.to_string_lossy());
+        assert!(said.starts_with("NOT opened. A pull request needs"), "{}", said);
         let _ = fs::remove_dir_all(&dir);
     }
 }

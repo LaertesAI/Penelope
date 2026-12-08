@@ -17,7 +17,7 @@ fn cli_mode_allowed(name: &str) -> bool {
 
 const HELP: &str = "Start & Environments (run 'penelope help <command>' or 'penelope <command> --help' for one topic)
 penelope                      start the Code environment in the full screen interface
-penelope agents               start the Agents environment (or: list | archive NAME | unarchive NAME | import)
+penelope agents               start the Agents environment (or: list | new NAME | archive NAME | unarchive NAME | import)
 penelope chat --plain         line-by-line Code REPL, without the full screen interface
 penelope chat --resume N      go on with session N of the list
 penelope ask \"TEXT\"           one question, one answer (piped stdin is added as a fenced block)
@@ -34,7 +34,7 @@ penelope providers            list the provider table and say per entry whether 
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
 penelope auth                 the login status of Claude and the providers
-penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
+penelope auth verify [ROLE|--all]   one real request per model setting, --all also lists search/reader keys
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope reports on|off|status|show
@@ -146,6 +146,8 @@ penelope agents chat NAME \"TEXT\"
                               one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory
 penelope agents add FILE|DIR [--desktop] [--mcp]
                               store an agent from a JSON file (a folder reads agent.json); --desktop asks for its virtual desktop, --mcp lets it name MCP servers
+penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]
+                              create and store a new agent (roles: orchestrator, lead, worker, judge; thinking: max, high, medium, low)
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
 penelope teams new NAME --members a,b
@@ -214,7 +216,7 @@ penelope plugin allow NAME|--all
                               put the tools of a plugin's MCP servers on the allow list of the main model
 penelope plugin deny NAME     take them off the allow list (the state of a new plugin)
 penelope plugin update NAME   pull a git plugin, or re-read a local or ZIP plugin
-penelope plugin remove NAME   take a plugin out of the registry; the folder stays
+penelope plugin remove NAME [--delete]   take a plugin out of the registry; --delete also removes the folder
 penelope plugin commands [NAME]
                               the slash commands of the plugins
 penelope plugin command NAME [ARGS]
@@ -262,8 +264,10 @@ penelope acp                  serve the Agent Client Protocol to Zed or Neovim o
 penelope mcp [--root DIR]     serve Penelope's tools as an MCP server on stdin and stdout
 penelope mcp serve kerkis [--allow-person]   serve the Kerkis memory (memory_search, memory_find, memory_get, memory_add, memory_conflicts, memory_status)
 penelope mcp serve vet [--scan-root DIR]     serve the skill and plugin scanner (vet_scan_path, vet_scan_text)
-penelope mcp add NAME COMMAND [ARGS...] [--allow]
+penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow]
                               register a standalone MCP server
+penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]
+                              register a remote MCP server (https, or http on localhost)
 penelope mcp remove NAME      remove a standalone MCP server
 penelope mcp allow|deny NAME  put its tools on or off the allow list; allow reads and scans its tool list
 penelope mcp scan NAME        scan the tool names, descriptions and schemas of a server for hidden orders
@@ -868,6 +872,10 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "agents" if args.get(1).map(String::as_str) == Some("new") => match agents_new_cli(&ctx, &args[2..]) {
+            Ok(text) => println!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "agents" if args.get(1).map(String::as_str) == Some("add") => {
             let Some(file) = args.get(2).filter(|a| !a.starts_with("--")) else {
                 loom::warn("usage: penelope agents add FILE|DIR [--desktop] [--mcp]");
@@ -1199,9 +1207,21 @@ fn main() {
             }
         },
         "mcp" if args.get(1).map(String::as_str) == Some("add") && args.len() >= 4 => {
-            let allow = args[4..].iter().any(|a| a == "--allow");
-            let extra: Vec<String> = args[4..].iter().filter(|a| *a != "--allow").cloned().collect();
-            let said = plugins::mcp_add(&ctx, &args[2], &args[3], &extra, allow);
+            // mcp add NAME [COMMAND ARGS...] [--url URL] [--env K=V]... [--header K=V]... [--cwd DIR] [--allow].
+            // A remote server needs no COMMAND: `penelope mcp add web --url https://host/mcp --allow`.
+            let (cmd_args, allow, opts) = plugins::mcp_add_parse(&args[4..].iter().cloned().collect::<Vec<_>>());
+            if opts.url.is_none() && cmd_args.is_empty() {
+                println!("usage: penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow] | penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]");
+                std::process::exit(2);
+            }
+            // A remote server needs no COMMAND: `penelope mcp add web --url https://host/mcp --allow`.
+            let said = if opts.url.is_some() {
+                plugins::mcp_add_full(&ctx, &args[2], "", &cmd_args, &opts, allow)
+            } else {
+                let command = cmd_args.first().cloned().unwrap_or_default();
+                let extra: Vec<String> = cmd_args.iter().skip(1).cloned().collect();
+                plugins::mcp_add_full(&ctx, &args[2], &command, &extra, &opts, allow)
+            };
             println!("{}", if allow { toolscan::after_allow(&ctx, &args[2], &said) } else { said });
         }
         "mcp" if args.get(1).map(String::as_str) == Some("remove") && args.len() >= 3 => {
@@ -1304,19 +1324,21 @@ fn main() {
             println!("{}", tools::run(&ctx, &rest.join(" "), &question, ""));
         }
         "ask" => {
-            let (mut json, mut cont, mut quiet, mut after_dash, mut mode_set) = (false, false, false, false, false);
+            let (mut json, mut cont, mut quiet, mut after_dash, mut mode_set, mut isolated) = (false, false, false, false, false, false);
             let mut words = Vec::new();
             let (mut work_mode, mut resume_key) = (String::new(), None::<String>);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 if !after_dash && (arg == "-h" || arg == "--help") {
-                    println!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--mode {}] \"TEXT\"", CLI_MODES.join("|"));
+                    println!("usage: penelope ask [--json] [-q|--quiet] [--continue | --resume ID] [--isolated] [--mode {}] \"TEXT\"", CLI_MODES.join("|"));
+                    println!("--isolated runs writes in a turn worktree; one judge verdict plus one apply question replace every per-edit prompt.");
                     println!("Piped stdin is added to TEXT as a fenced block. Use -- before a prompt starting with '-'.");
                     return;
                 } else if !after_dash && arg == "--" { after_dash = true; }
                 else if !after_dash && arg == "--json" { json = true; }
                 else if !after_dash && (arg == "-q" || arg == "--quiet") { quiet = true; }
                 else if !after_dash && arg == "--continue" { cont = true; }
+                else if !after_dash && arg == "--isolated" { isolated = true; }
                 else if !after_dash && arg == "--resume" { resume_key = Some(rest.next().cloned().unwrap_or_default()); }
                 else if !after_dash && arg == "--mode" { mode_set = true; work_mode = rest.next().cloned().unwrap_or_default(); }
                 else if !after_dash && arg.starts_with('-') {
@@ -1368,6 +1390,9 @@ fn main() {
                 None => backend::Chat::new(),
             };
             chat.mode = work_mode;
+            if isolated {
+                ctx.cfg["edit_policy"] = serde_json::json!("worktree");
+            }
             let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer_opts(&ctx, &mut chat, &text, quiet) };
             if !ok { std::process::exit(1); }
         }
@@ -1541,7 +1566,7 @@ fn main() {
             }
             Some(verb @ ("allow" | "deny")) => print_checked(plugins::set_allow(&ctx, &args[2], verb == "allow")),
             Some("update") => print_checked(plugins::update(&ctx, &args[2])),
-            Some("remove") => print_checked(plugins::remove(&ctx, &args[2])),
+            Some("remove") => print_checked(plugins::remove_full(&ctx, &args[2], args.iter().any(|a| a == "--delete"))),
             Some("status") => print!("{}", plugins::status(&ctx, args.iter().any(|a| a == "--probe"))),
             Some("commands") => print!("{}", plugins::command_index(&ctx, args.get(2).map(String::as_str))),
             Some("command") => match plugins::expand_command(&ctx, &args[2], &args[3..].join(" ")) {
@@ -2431,6 +2456,83 @@ fn format_agents_table(ctx: &config::Ctx) -> String {
     out
 }
 
+/// Parses `penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]`
+/// and stores the validated agent in `.penelope/agents.json` (plus standing goal in its `memory.md`).
+fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
+    let mut name: Option<String> = None;
+    let mut role = "orchestrator".to_string();
+    let mut thinking = "high".to_string();
+    let mut model = String::new();
+    let mut goal = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--role" | "--thinking" | "--model" | "--goal" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for {}", a));
+                };
+                match a {
+                    "--role" => role = val.clone(),
+                    "--thinking" => thinking = val.clone(),
+                    "--model" => model = val.clone(),
+                    "--goal" => goal = val.clone(),
+                    _ => {}
+                }
+                i += 2;
+            }
+            "--help" | "-h" => {
+                return Err("usage: penelope agents new NAME [--role orchestrator|lead|worker|judge] [--thinking max|high|medium|low] [--model MODEL] [--goal TEXT]".to_string());
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown flag '{}' for `penelope agents new`", flag));
+            }
+            pos if name.is_none() => {
+                name = Some(pos.trim_start_matches('$').to_lowercase());
+                i += 1;
+            }
+            extra => {
+                return Err(format!("unexpected argument '{}' (usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT])", extra));
+            }
+        }
+    }
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return Err("usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]".to_string());
+    };
+    if agents::entry(ctx, &name).is_some() {
+        return Err(format!("NOT created. An agent named ${} exists.", name));
+    }
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut parts = vec![
+        format!("role=\"{}\"", esc(&role)),
+        format!("thinking=\"{}\"", esc(&thinking)),
+    ];
+    if !model.trim().is_empty() {
+        parts.push(format!("model=\"{}\"", esc(model.trim())));
+    }
+    if !goal.trim().is_empty() {
+        parts.push(format!("goal=\"{}\"", esc(goal.trim())));
+    }
+    let spec = agents::parse(&format!("${}({})", name, parts.join(",")))?;
+    agents::save(ctx, &spec)?;
+    if !spec.goal.is_empty() {
+        let dir = penelope_core::agentchat::agent_dir(ctx, &spec.name);
+        let _ = std::fs::create_dir_all(&dir);
+        let seed: String = format!("Standing goal: {}", spec.goal)
+            .chars()
+            .take(penelope_core::agentchat::MEMORY_MAX)
+            .collect();
+        let _ = std::fs::write(dir.join("memory.md"), seed);
+    }
+    Ok(format!(
+        "created ${} (role {}, thinking {}{})",
+        spec.name,
+        spec.role,
+        spec.thinking,
+        if spec.model.is_empty() { String::new() } else { format!(", model {}", spec.model) }
+    ))
+}
+
 const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
@@ -2728,6 +2830,25 @@ mod reports_tests {
         let preview = penelope_core::coop::cli(&ctx, &["wash-preview".to_string(), "alice@example.org /home/alice/repo".to_string()]).unwrap();
         assert!(!preview.contains("alice@example.org") && !preview.contains("/home/alice"));
         assert!(HELP.contains("penelope coop status"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_new_cli_creates_agent_and_seeds_goal() {
+        let dir = home("agents-new-cli");
+        let ctx = ctx_in(&dir);
+        let out = agents_new_cli(&ctx, &[
+            "lumi".into(), "--role".into(), "lead".into(), "--thinking".into(), "max".into(),
+            "--model".into(), "deepseek-v4.1-flash".into(), "--goal".into(), "Review codebase cleanly".into(),
+        ]).unwrap();
+        assert!(out.contains("created $lumi") && out.contains("role lead"), "{}", out);
+        let entry = agents::entry(&ctx, "lumi").expect("stored agent");
+        assert_eq!(entry["role"], "lead");
+        assert_eq!(entry["thinking"], "max");
+        assert_eq!(entry["model"], "deepseek-v4.1-flash");
+        let mem = std::fs::read_to_string(penelope_core::agentchat::agent_dir(&ctx, "lumi").join("memory.md")).unwrap();
+        assert!(mem.contains("Standing goal: Review codebase cleanly"), "{}", mem);
+        assert!(agents_new_cli(&ctx, &["lumi".into()]).unwrap_err().contains("exists"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

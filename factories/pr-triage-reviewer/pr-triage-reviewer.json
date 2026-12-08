@@ -1,0 +1,22 @@
+{
+  "name": "pr-triage-reviewer",
+  "purpose": "Read-only triage and risk review of recent branches, diffs, or open pull requests.",
+  "workers": [
+    {
+      "name": "reviewer",
+      "role": "scout",
+      "model": "weak",
+      "task": "Inspect git diff, changed files, test coverage gaps, and open PR metadata via read-only tools. Produce a prioritized risk triage summary without modifying files."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Confirm every cited file path, line range, and risk item appears in the actual diff or PR inspection output."
+  },
+  "max_models": 2,
+  "max_steps": 6,
+  "retries": 0,
+  "worktree": false
+}

@@ -44,7 +44,8 @@ live run on this PC backs it.
 
 | ID | Severity | What is wrong | Evidence | Workaround / next |
 |---|---|---|---|---|
-| B01 | high | A worker still changes the live tree. `work` creates a worktree and applies a patch, but no agent runs inside it and no judge gate exists yet. | `work.rs` has no model call | Run the worker manually with `cwd` in the worktree; next: judge + apply |
+| B01 | high | Isolated turn + judge landed (2026-12-04): `edit_policy: "worktree"` / `penelope ask --isolated` runs writes in `turn-<id>`, the weak judge rates diff + evidence, one apply question replaces per-edit prompts. | `isolated.rs`, `backend.rs` | `penelope work apply turn-<id>` after the judge verdict |
+| B02 | high | Keyless search stops when Startpage/DuckDuckGo/Bing rate-limit. | DuckDuckGo returned “refuses automated searches” in probes | Add a SearXNG pool; `search instances add` |
 | B02 | high | Keyless search stops when Startpage/DuckDuckGo/Bing rate-limit. | DuckDuckGo returned “refuses automated searches” in probes | Add a SearXNG pool; `search instances add` |
 | B03 | low | The test suite failed once with 105/109 and then passed. The failing test was never identified; 20 complete runs in a row now pass. | one old run; 20/20 green on 2026-11-25 | Nightly 20× job; isolate process/port/temp tests |
 | B04 | medium | Windows/macOS code paths are not run on hardware. CI marks them experimental. | no runner here | GitHub Actions matrix, fix failures |
@@ -54,17 +55,17 @@ live run on this PC backs it.
 | B08 | medium | No model endpoints on the server: `/chat/completions`, `/route`, `/check`, `/filter`, `/train`. | `SERVER-APIS.md` | 0.13 |
 | B09 | medium | No OAuth device flow for API providers; keys are pasted. | `auth.rs` | Auth broker (0.13) |
 | B10 | medium | Server has no TLS, multi-user auth or audit log; one bearer token only. | `server.rs` | Reverse proxy + 0.13 |
-| B11 | medium | `max_parallel` is stored but steps run in order. | `agents.rs` | DAG scheduler (0.13) |
-| B12 | medium | No model failover. The session and monthly budget stop a chat turn, and a long history is compacted at `compact_at` percent of `route_context_limit`, default 80 (audit A7, A15). | `config.rs` | 0.13 |
+| B11 | medium | Fixed 2026-12-04: `agents::waves()` packs independent steps into waves of `max_parallel`; `needs` chains plan → work → check → report. | `agents.rs` waves test | True thread-parallel execution open |
+| B12 | medium | Fixed 2026-12-04: `main.fallbacks` + 5-min cooldown + preflight against `route_context_limit` before the first request. | `failover.rs`, `backend.rs` | — |
 | B13 | low | `unzip` handles ZIP only, not `.tar.gz`, `.7z`, `.docx`. | `files.rs` | 1.0 |
 | B14 | low | Embeddings are feature hashes and rerank is BM25, not semantic. | `server.rs` | Local embedding model (1.0) |
-| B15 | low | Plugin `remove` leaves the folder; no `--delete`. | `plugins.rs` | 1.0 |
-| B16 | low | `auth verify` covers main/weak/scout, not search/reader keys. | `auth.rs` | 0.11.1 |
+| B15 | low | Fixed 2026-12-04: `plugin remove NAME [--delete]` deletes the folder inside plugin home/project, refuses outside. | `plugins.rs` | — |
+| B16 | low | Fixed 2026-12-04: `auth verify --all` lists search/reader key states without printing values. | `auth.rs` | — |
 | B17 | low | `search probe` needs a cron/systemd timer; nothing schedules it. | `search.rs` | Add unit file in deploy docs |
 | B18 | low | A scanned PDF still needs OCR. | `scrape.rs` | reader API or OCR |
-| B19 | low | `mcp add` has no `env`/`cwd`/remote transport. | `plugins.rs` | 0.13 |
+| B19 | low | Fixed 2026-12-04: `mcp add --url/--env/--header/--cwd`; remote entries are `{"type": "http", ...}` with https/loopback rule. | `plugins.rs` | — |
 | B20 | low | The website account/admin views are real for login only; downloads and full admin pages are still mock. | `Laertes/website` | Website 0.12 |
-| B23 | medium | No tree-sitter repo index; grep and tree are the only overview. | no tree-sitter dependency | Index files and symbols at start |
+| B23 | medium | Fixed 2026-12-04 without tree-sitter: mtime-cached `index/symbols.json` + `repo_map` tool (reference-ranked), multi-LSP (rust-analyzer, typescript-language-server, pyright, gopls). | `repomap.rs`, `lsp.rs` | Graceful fallback when a binary is absent |
 | B24 | medium | The eval runner and read-only replay exist; no real 20-task run with three models has been made yet. | `eval.rs`, `docs/EVAL.md` | First real table in `docs/RUNS.md` |
 | B26 | medium | The Laertes provider is a placeholder without a plan key or a model list. | `providers.rs` | Add the plan endpoint and models |
 | B27 | low | `/rewind` restores the transcript and files but starts a fresh chat history; the next HTTP turn does not see the rewound messages. The file side is per session now (audit A3): the TUI has to call `files::rewind_session(ctx, session, turn)` or set `_session` in the config; checkpoints are still named by turn number only. | `rewind` in TUI | Rebuild the model history from the checkpoint; key the checkpoint files by session |
@@ -73,7 +74,7 @@ live run on this PC backs it.
 | B31 | low | Plugin commands expand `$ARGUMENTS`, `$@` and `$1` to `$9`; Claude command features such as `!` bash execution and `@file` in the body are not interpreted. | `plugins::expand_args` | Add the safe subset after a permission check |
 | B32 | low | Search "clustering" is dedupe, scoring and domain diversity, not semantic grouping; the agent steps share one `previous` text, not a message bus. | `search::rank`, `agents::run_with_cancel` | Embedding clusters and a real message log (0.13) |
 | B33 | medium | The first cluster layer runs workers inside one cluster in order, keeps coding clusters in the live tree, cannot spawn a subcluster while running, and does not enforce the zombie watch yet. | `clusters.rs`, CLUSTERS.md open points | Parallel workers, worktree isolation, dynamic subclusters, zombie watch |
-| B30 | low | `pr_create` needs `gh` and an already pushed branch; it never pushes. | `tools.rs` | Add a push step with its own question |
+| B30 | low | Fixed 2026-12-04: `pr_create` with `push: true` asks its own explicit push question, then `git push -u origin HEAD`. | `tools.rs` | Model tool only; no CLI flag |
 
 ## Core audit, 2026-11-29
 

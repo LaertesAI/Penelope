@@ -1,0 +1,9 @@
+[package]
+name = "laertes-pii"
+version = "0.1.0"
+edition = "2021"
+description = "Shared German business PII detector and masker for Penelope and Laertes Messages API (P0.3)."
+
+[dependencies]
+memchr = "2"
+regex = "1"

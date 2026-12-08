@@ -86,11 +86,11 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         "lead" => return all,
         // A scout changes nothing outside its own reading: no screen action that clicks or types, no HTTP method
         // beyond GET, no MCP call.
-        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
-        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "lsp", "memory_go", "memory_find", "memory_lookup",
+        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
+        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "memory_go", "memory_find", "memory_lookup",
                       "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "regex_extract", "diff_handles", "handle_show", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done", "skill",
                       "team_read", "team_post", "agent_note", "agent_create"],
-        "judge" => &["read", "grep", "tree", "outline", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note"],
+        "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note"],
         "tool" => &["screen", "cursor", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree"],
         _ => &[],
     };

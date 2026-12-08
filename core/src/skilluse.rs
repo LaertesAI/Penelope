@@ -132,7 +132,7 @@ pub fn question(ctx: &Ctx, hit: &Hit) -> Question {
         options: if closer_to_high { vec![yes, no] } else { vec![no, yes] },
         multi_select: false,
         allow_text: false,
-    }
+                diff: String::new(), cwd: String::new() }
 }
 
 /// True when the reply chose "Ja, nutzen".
