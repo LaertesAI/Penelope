@@ -58,7 +58,7 @@ pub const ACTIVITIES: [&str; 9] = ["thinking", "reading", "looking", "writing", 
 /// The coarse activity of a tool call, for the animations.
 pub fn activity_of(tool: &str, args: &Value) -> &'static str {
     match tool {
-        "read" | "grep" | "find" | "tree" | "outline" | "lsp" | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "memory_go" | "memory_find" | "memory_map" | "web_search" | "fetch"
+        "read" | "grep" | "find" | "tree" | "outline" | "repo_map" | "graph_locate" | "lsp" | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "memory_go" | "memory_find" | "memory_map" | "web_search" | "fetch"
         | "research" | "deep_research" | "session_search" | "board_read" | "attachment_read" | "git_diff" | "run_detail" | "job_read" | "skill"
         | "team_read" | "agent_replies" | "task_list" | "scout" | "scouts" | "tool_search" | "mcp_servers" | "pr_view" => "reading",
         "screen" => match args["action"].as_str().unwrap_or("") {
@@ -244,7 +244,7 @@ fn save_history(ctx: &Ctx, name: &str, kind: &str, model: &str, messages: &[Valu
     let _ = crate::fslock::write_atomic(&history_path(ctx, name), v.to_string().as_bytes());
 }
 
-fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
+fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str, query: &str) -> String {
     let memory = memory_of(ctx, &spec.name);
     let teams = crate::teams::teams_of(ctx, &spec.name);
     let mut s = format!("You are the agent ${} of Penelope, role {}. {}\nThis conversation stays open. The person gives you new tasks over time; work on the task of each message and answer with facts, paths and command output. Answer in the language {}. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\n",
@@ -252,6 +252,13 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
+    }
+    let reflections = crate::graph::blob_top_k(ctx, &spec.name, query, 5);
+    if !reflections.is_empty() {
+        s.push_str("Learned reflections (Master Graph):\n");
+        for r in reflections {
+            s.push_str(&format!("- [{}] {}: {}\n", r.scope, r.trigger, r.rule));
+        }
     }
     for t in &teams {
         let mates: Vec<String> = crate::teams::members(ctx, t).into_iter().filter(|m| *m != spec.name).collect();
@@ -269,7 +276,7 @@ fn frame(from: &str, person: bool, text: &str) -> String {
 /// The tools of a turn that a message starts (team pump, inbox): enough to look at a project, change a file, run a check,
 /// answer in the team chat and keep a note. Everything else (web, memory, board, clusters, screen, git, MCP) costs about
 /// 5,000 tokens of schema per request and is not what a telegraphic team turn does.
-pub const LEAN_TOOLS: [&str; 8] = ["read", "grep", "edit", "write", "run", "team_post", "team_read", "agent_note"];
+pub const LEAN_TOOLS: [&str; 10] = ["read", "grep", "repo_map", "graph_locate", "edit", "write", "run", "team_post", "team_read", "agent_note"];
 
 /// The tool names a turn is narrowed to, or None for every tool. `agents.tools` wins; without it a turn that a person did
 /// not type is lean, plus `screen` and `cursor` for an agent that needs the screen.
@@ -389,7 +396,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
-        let (tools, system) = crate::calibrate::shape_tools(&model, full.clone(), system_prompt(ctx, &spec, role));
+        let (tools, system) = crate::calibrate::shape_tools(&model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
         let mut lazy = crate::tools::Lazy::new(&model, &full);
         let before = history.len();
         history.push(crate::llm::user_message(&user_text));

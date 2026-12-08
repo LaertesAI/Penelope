@@ -185,7 +185,7 @@ pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<V
     }
 
     let mut out = Vec::with_capacity(HEADER_LEN + wire_slice.len());
-    out.extend_from_slice(&LTP_MAGIC);
+    out.extend_from_slice(&TWP_MAGIC);
     out.push(LTP_VERSION);
     out.push(flags);
     out.push(kind as u8);
@@ -409,8 +409,9 @@ mod tests {
     fn twp_magic_and_legacy_ltp_magic_both_decode() {
         let payload = br#"{"protocol":"TWP1"}"#;
         let mut frame = encode_bytes(MsgKind::TaskDispatch, payload, false).unwrap();
+        assert_eq!(&frame[0..4], &TWP_MAGIC);
         assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
-        frame[0..4].copy_from_slice(&TWP_MAGIC);
+        frame[0..4].copy_from_slice(&LTP_MAGIC);
         assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
     }
 }

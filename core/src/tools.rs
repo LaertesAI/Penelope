@@ -656,7 +656,7 @@ pub fn transient(text: &str) -> bool {
 /// type is not repeated by the harness: the model sees the error and decides.
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "read" | "find" | "grep" | "tree" | "outline" | "run_detail" | "fetch" | "web_search" | "session_search" |
+        "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "run_detail" | "fetch" | "web_search" | "session_search" |
         "json_query" | "memory_go" | "memory_find" | "memory_lookup" | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
         "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open"),

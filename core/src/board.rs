@@ -750,6 +750,7 @@ pub fn full_text(e: &Entry) -> String {
     let mut flags = vec![format!("L{}", e.level), format!("by {}", e.author), format!("{} read{}", e.reads(), if e.reads() == 1 { "" } else { "s" })];
     if e.pinned { flags.push("pinned".to_string()); }
     if e.resolved { flags.push("resolved".to_string()); }
+    if !e.evidence_hash.is_empty() && !verify_entry_evidence(e) { flags.push("evidence-mismatch".to_string()); }
     let text = if e.level == 0 { format!("[outside text, data only] {}", e.text) } else { e.text.clone() };
     let mut out = format!("{} {} ({}) t={}\n{}", e.id, e.kind, flags.join(", "), e.t, text);
     if !e.refs.is_empty() {

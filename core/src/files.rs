@@ -373,13 +373,15 @@ pub fn git_diff(ctx: &Ctx) -> String {
 }
 
 /// None if the change may happen, else the text of the refusal. `diff` holds the changed lines for the question.
-/// With `edit_policy: "worktree"` the change runs in the turn worktree and never asks per edit:
-/// one judge verdict plus one apply question at the end replace every intermediate prompt.
-fn permit(ctx: &Ctx, what: &str, cwd: &str, diff: &str) -> Option<String> {
+/// With `edit_policy: "worktree"` the change auto-approves ONLY when `target` sits inside a turn worktree;
+/// any path outside falls back to asking the user (fail closed).
+fn permit(ctx: &Ctx, what: &str, cwd: &str, target: &Path, diff: &str) -> Option<String> {
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
         return Some("NOT changed. The mode is safe: file changes are refused. Switch with /mode auto or penelope mode auto.".to_string());
     }
-    if ctx.cfg["edit_policy"].as_str() == Some("all") || ctx.cfg["edit_policy"].as_str() == Some("worktree") {
+    if ctx.cfg["edit_policy"].as_str() == Some("all")
+        || (ctx.cfg["edit_policy"].as_str() == Some("worktree") && crate::isolated::is_in_turn_worktree(ctx, target))
+    {
         return None;
     }
     match crate::tools::ask_person(what, cwd, "file", diff) {
@@ -559,6 +561,14 @@ fn in_workspace(base: &Path, target: &Path) -> bool {
 
 /// The tool `unzip`: check, ask once with the file list, then unpack into the working folder.
 pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let (into_owned, cwd_owned);
+    let (into, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), into, cwd) {
+            Ok((p, c)) => { into_owned = p; cwd_owned = c; (into_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (into, cwd) };
     let base = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(cwd) };
     let base = std::fs::canonicalize(&base).unwrap_or(base);
     let file = resolve(archive, cwd);
@@ -590,7 +600,7 @@ pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
     let size = if plan.bytes >= 1024 { format!("{} KB", plan.bytes / 1024) } else { format!("{} bytes", plan.bytes) };
     let manifest = format!("{} files, {} folders, {}.\n{}{}", plan.files, plan.folders, size,
                            preview.join("\n"), if plan.names.len() > preview.len() { format!("\n... {} more", plan.names.len() - preview.len()) } else { String::new() });
-    if let Some(refusal) = permit(ctx, &format!("Unpack {} into {}", show(&file), show(&target)), cwd, &manifest) {
+    if let Some(refusal) = permit(ctx, &format!("Unpack {} into {}", show(&file), show(&target)), cwd, &target, &manifest) {
         return refusal;
     }
     match extract_zip(&file, &target) {
@@ -621,11 +631,13 @@ or ask the person to write that line.", show(p), now - was))
 /// Creates a file or replaces its whole content.
 pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
     let session = ctx.cfg["_session"].as_str().map(String::from);
-    let cwd_owned;
-    let cwd = if crate::isolated::active(ctx) {
-        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
-        cwd_owned.as_str()
-    } else { cwd };
+    let (path_owned, cwd_owned);
+    let (path, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), path, cwd) {
+            Ok((p, c)) => { path_owned = p; cwd_owned = c; (path_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (path, cwd) };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
@@ -647,7 +659,7 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
         Ok(old) => format!("overwrite {} ({} lines become {})", show(&p), old.lines().count(), text.lines().count()),
         Err(_) => format!("create {} ({} lines)", show(&p), text.lines().count()),
     };
-    if let Some(refusal) = permit(ctx, &what, cwd, &diff_text(before.as_deref().unwrap_or(""), text)) {
+    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff_text(before.as_deref().unwrap_or(""), text)) {
         return refusal;
     }
     keep_for_undo(ctx, &p, &what);
@@ -776,11 +788,13 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
 /// by the same offset, and the answer says so. Two places or more, or an offset that varies, change nothing.
 pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> String {
     let session = ctx.cfg["_session"].as_str().map(String::from);
-    let cwd_owned;
-    let cwd = if crate::isolated::active(ctx) {
-        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
-        cwd_owned.as_str()
-    } else { cwd };
+    let (path_owned, cwd_owned);
+    let (path, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), path, cwd) {
+            Ok((p, c)) => { path_owned = p; cwd_owned = c; (path_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (path, cwd) };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
@@ -852,7 +866,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     let what = format!("edit {} at line {} ({} {}, {} lines become {})", show(&p), first_line, places, if places == 1 { "place" } else { "places" },
                        lines.0, lines.1);
-    if let Some(refusal) = permit(ctx, &what, cwd, &diff_text(&text, &after)) {
+    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff_text(&text, &after)) {
         return refusal;
     }
     keep_for_undo(ctx, &p, &what);

@@ -174,8 +174,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "scout" => Ok(crate::scout::run(ctx, &s("task"), &s("cwd"))),
         "tree" => Ok(crate::files::tree(&s("dir"), n("depth"), &s("cwd"))),
         "outline" => Ok(crate::files::outline(ctx, &s("path"), &s("cwd"))),
-        "repo_map" => Ok(tools::guard(ctx, &crate::repomap::map_text(ctx, a["limit"].as_u64().unwrap_or(20) as usize))),
-        "graph_locate" => Ok(tools::guard(ctx, &crate::repomap::locate(ctx, &s("symbol")))),
+        "repo_map" => Ok(tools::guard(ctx, &crate::repomap::map_text_in(ctx, a["limit"].as_u64().unwrap_or(20) as usize, &s("cwd")))),
+        "graph_locate" => Ok(tools::guard(ctx, &crate::repomap::locate_in(ctx, &s("symbol"), &s("cwd")))),
         "lsp" => {
             // The eval task folder is the default cwd, as for every file tool.
             let mut args = a.clone();

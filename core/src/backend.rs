@@ -860,8 +860,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let _policy = crate::policy::enter(ctx);          // the requests of this turn pass the policy of this project
         // Isolated turn (Ablauf 1): the first write of the turn makes the worktree.
         // From here every write/edit/run/verify_fix redirects into it.
-        let isolated = crate::isolated::active(ctx)
-            && crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
+        let isolated = crate::isolated::active(ctx);
         if isolated {
             match crate::isolated::ensure(ctx, self.session.as_deref()) {
                 Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
@@ -1072,14 +1071,22 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if isolated {
                 let diff = crate::isolated::turn_diff(ctx, self.session.as_deref());
                 if !diff.starts_with("the worktree has no change") && !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
-                    match crate::isolated::judge(&ctx.cfg["weak"], &diff, "") {
+                    let evidence: String = self.trace.iter()
+                        .filter(|(n, ..)| matches!(n.as_str(), "run" | "verify_fix" | "check"))
+                        .map(|(n, detail, ok, sum)| format!("{} ({}): {} -> {}", n, if *ok { "ok" } else { "fail" }, detail, sum))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .chars()
+                        .take(4000)
+                        .collect();
+                    match crate::isolated::judge(&ctx.cfg["weak"], &diff, &evidence) {
                         Ok(verdict) => {
                             on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
                             if let Ok(answer) = &out {
                                 out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
                                     answer, crate::isolated::turn_name(self.session.as_deref()),
                                     verdict.lines().next().unwrap_or("").trim(),
-                                    crate::isolated::turn_diff(ctx, self.session.as_deref()).chars().take(4000).collect::<String>()));
+                                    diff.chars().take(4000).collect::<String>()));
                             }
                         }
                         Err(e) => on(Event::Notice(format!("judge did not run: {}", e))),

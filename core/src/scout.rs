@@ -8,7 +8,7 @@ use std::fs;
 use std::process::Stdio;
 
 /// The tools a scout may call: everything that looks, nothing that changes a file.
-pub const TOOLS: &[&str] = &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "run", "run_detail", "memory_go", "memory_find", "memory_lookup"];
+pub const TOOLS: &[&str] = &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "run", "run_detail", "memory_go", "memory_find", "memory_lookup"];
 
 const SYSTEM: &str = "You are the scout of a coding agent. You get one lookup task. Find the answer with the tools: web_search and fetch \
 for the web, tree, find, grep, outline and read for files, run for read-only commands of the safe list (a command that changes something is refused: say in the report that it is needed). Batch independent lookups in parallel so you finish in few steps. Use as few steps as you can. Then write a report of at most 15 \
