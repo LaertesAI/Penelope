@@ -244,6 +244,19 @@ fn save_history(ctx: &Ctx, name: &str, kind: &str, model: &str, messages: &[Valu
     let _ = crate::fslock::write_atomic(&history_path(ctx, name), v.to_string().as_bytes());
 }
 
+/// Records one deduplicated Blob self-reflection triple `(trigger, cause, rule)` after a turn (§8.2).
+pub(crate) fn record_turn_reflection(ctx: &Ctx, blob: &str, user_text: &str, result: &Result<String, String>, failed_tools: &[String]) {
+    let (ok, detail, output) = if let Some(first_fail) = failed_tools.first() {
+        (false, first_fail.as_str(), "")
+    } else {
+        match result {
+            Ok(ans) => (true, "", ans.as_str()),
+            Err(err) => (false, err.as_str(), ""),
+        }
+    };
+    crate::graph::record_outcome_reflection(ctx, blob, user_text, ok, detail, output);
+}
+
 fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str, query: &str) -> String {
     let memory = memory_of(ctx, &spec.name);
     let teams = crate::teams::teams_of(ctx, &spec.name);
@@ -403,6 +416,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let mut usage = crate::llm::Usage::default();
         let rounds = spec.max_steps.clamp(2, 30);
         let drawn = std::cell::Cell::new(false);
+        let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let out = crate::route::with_role(role, || crate::llm::run_loop_stream(&model, &system, &mut history, &tools, rounds, cancel, &mut usage,
             &mut |_| None, &mut || None,
             &mut |call| {
@@ -428,6 +442,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                     None => run(),
                 };
                 let summary = crate::backend::first_line(&called.0);
+                if !called.1 {
+                    failed_tools.borrow_mut().push(format!("{}: {}", short, summary));
+                }
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
                 log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(120).collect::<String>(), "ok": called.1, "summary": summary}));
                 activity(ctx, name, "thinking", "");
@@ -454,6 +471,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 save_history(ctx, name, &kind, &model_name, &history);
             }
         }
+        record_turn_reflection(ctx, name, &user_text, &out, &failed_tools.borrow());
         out
     } else {
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
@@ -462,7 +480,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
         let out = crate::agents::claude_task(&c, &system_spec, &step, &model, &digest);
-        match out {
+        let mapped = match out {
             Ok(d) => {
                 report.tokens_in = d.tokens_in;
                 report.tokens_out = d.tokens_out;
@@ -470,7 +488,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 Ok(d.text)
             }
             Err(e) => Err(e),
-        }
+        };
+        record_turn_reflection(ctx, name, &user_text, &mapped, &[]);
+        mapped
     };
     crate::gates::save_session(ctx, &session, crate::gates::snapshot().as_ref().map(|t| t.source.as_str()));
     report.eur = crate::cost::euro_for(ctx, &model_name, report.tokens_in, report.tokens_out).unwrap_or_else(|| (crate::cost::total_eur(ctx) - before_eur).max(0.0));
@@ -1522,5 +1542,20 @@ mod tests {
         let rep = pump_team(&ctx, "cf", 1, None, &mut |_| {}).unwrap();
         let block = crate::teams::read_lines(&ctx, "cf").into_iter().find(|l| l.from == "penelope").expect("a block line");
         assert!(block.text.contains("read position") && block.to == "session-cli", "{:?} {}", block, rep);
+    }
+
+    #[test]
+    fn turn_reflection_records_and_auto_promotes_shared_rule() {
+        let (ctx, _) = project("reflect", vec![]);
+        store(&ctx, &["vera", "walt"]);
+        let fail = vec!["run: missing DATABASE_URL fixture".to_string()];
+        for _ in 0..3 {
+            record_turn_reflection(&ctx, "vera", "Run integration suite", &Ok("ok".into()), &fail);
+        }
+        // After 3 identical reflections the rule promotes to `shared` so `walt` receives it via Master Graph.
+        let shared = crate::graph::blob_top_k(&ctx, "walt", "integration DATABASE_URL", 5);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].scope, "shared");
+        assert!(shared[0].rule.contains("missing DATABASE_URL fixture"), "{:?}", shared[0]);
     }
 }

@@ -46,7 +46,7 @@ pub fn default_config() -> Value {
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},
                   "work": {"model": "", "effort": "", "route": ""},
                   "agents": {"model": "", "effort": "", "route": ""},
-                  "code": {"model": "", "effort": "", "route": ""}},
+                  "code": {"model": "", "effort": "", "route": "", "edit_policy": "worktree"}},
         "agent_verify": true,
         "roles": {},
         "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},

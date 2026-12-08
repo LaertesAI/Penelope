@@ -2155,6 +2155,37 @@ pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str,
     Ok(updated)
 }
 
+/// Shared outcome-to-triple helper for post-turn (`agentchat`) and post-part (`clusters`) reflection (§8.2).
+pub fn record_outcome_reflection(ctx: &Ctx, blob: &str, task: &str, ok: bool, failure_detail: &str, output: &str) {
+    let trigger: String = task
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+    if trigger.is_empty() {
+        return;
+    }
+    let fail = failure_detail.trim();
+    let (cause, rule) = if !ok || !fail.is_empty() {
+        if fail == "stopped" {
+            return;
+        }
+        let c: String = crate::backend::first_line(if fail.is_empty() { "step failed" } else { fail }).chars().take(160).collect();
+        let r: String = format!("verify preconditions before retrying: {}", c).chars().take(180).collect();
+        (c, r)
+    } else {
+        let line: String = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect();
+        if line.len() < 16 {
+            return;
+        }
+        ("completed cleanly".to_string(), line)
+    };
+    let _ = record_blob_reflection(ctx, blob, &trigger, &cause, &rule);
+}
+
 /// Returns up to `k` highest-scoring Blob reflection triples visible to `blob` (its namespace plus `shared`),
 /// weighted by time-decayed utility and query token overlap.
 pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTriple> {
