@@ -186,6 +186,13 @@ pub fn effective(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
     };
     out.cfg["_mode"] = json!(name);
     out.cfg["_mode_depth"] = json!(depth);
+    // Default edit_policy to "worktree" for code mode inside git repos unless explicitly overridden (P1.2).
+    if out.cfg["edit_policy"].as_str() == Some("ask")
+        && out.cfg["modes"][name]["edit_policy"].as_str() == Some("worktree")
+        && crate::isolated::project_dir(ctx).is_ok()
+    {
+        out.cfg["edit_policy"] = json!("worktree");
+    }
     out
 }
 
@@ -1134,5 +1141,20 @@ mod tests {
         card_write(&c, &json!({"id": "hc-live1", "to": "code", "state": "running", "started": 1, "summary": "", "pid": std::process::id()}));
         assert_eq!(card_of(&c, "hc-live1").unwrap()["state"], "running");
         assert!(cards_text(&c).contains("process ended"));
+    }
+
+    #[test]
+    fn code_mode_defaults_to_worktree_in_git_repo_and_respects_overrides() {
+        let dir = std::env::temp_dir().join(format!("penelope-mode-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        assert_eq!(ctx.cfg["edit_policy"].as_str(), Some("ask"));
+        assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("worktree"));
+        assert_eq!(effective(&ctx, "work", 0).cfg["edit_policy"].as_str(), Some("ask"));
+        ctx.cfg["edit_policy"] = json!("never");
+        assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("never"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

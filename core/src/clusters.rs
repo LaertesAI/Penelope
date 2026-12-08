@@ -2466,6 +2466,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     c.parts[i].state = "done".to_string();
                     c.parts[i].output = text.clone();
                     c.parts[i].error.clear();
+                    record_part_reflection(ctx, &part.name, &c.task, "done", "", &text);
                     c.output.push_str(&format!("\n--- {} ({}) ---\n{}\n", part.name, part.slot, text));
                     write_part_note(ctx, c, profile, &part, Some(&text), crate::notes::Status::Open);
                     memory_line(ctx, c, &part, &model, &text, "done");
@@ -2526,6 +2527,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     c.parts[i].state = "failed".to_string();
                     c.parts[i].error = e.clone();
                     all_ok = false;
+                    record_part_reflection(ctx, &part.name, &c.task, "failed", &e, "");
                     write_part_note(ctx, c, profile, &part, Some(&format!("NOT done: {}", e)), crate::notes::Status::Open);
                     memory_line(ctx, c, &part, &model, &format!("NOT done: {}", e), "failed");
                     c.error = format!("{}: {}", part.name, e);
@@ -3633,6 +3635,10 @@ fn write_prefetch_into_cluster(ctx: &Ctx, id: &str, pack: &PrefetchPack) {
     if let Ok(bytes) = serde_json::to_vec_pretty(pack) {
         let _ = crate::fslock::write_atomic(&dir.join("prefetch.json"), &bytes);
     }
+}
+
+fn record_part_reflection(ctx: &Ctx, part_name: &str, task: &str, state: &str, err: &str, output: &str) {
+    crate::graph::record_outcome_reflection(ctx, part_name, task, state == "done", err, output);
 }
 
 fn append_prefetch_to_memory(ctx: &Ctx, c: &Cluster) {
@@ -7476,6 +7482,11 @@ mod tests {
         append_prefetch_to_memory(&ctx, &c);
         let mem = fs::read_to_string(memory_path(&ctx, &c.id)).unwrap();
         assert!(mem.contains("Prefetched Project Context") && mem.contains("settle_route_tariff") && mem.contains("always check ma_route tariff"), "{}", mem);
+        for _ in 0..3 {
+            record_part_reflection(&ctx, "reviewer", "audit routes", "failed", "missing mock route", "");
+        }
+        let shared = crate::graph::blob_top_k(&ctx, "coder", "mock route audit", 5);
+        assert!(shared.iter().any(|r| r.scope == "shared" && r.rule.contains("missing mock route")), "{:?}", shared);
         let _ = fs::remove_dir_all(&dir);
     }
 }
