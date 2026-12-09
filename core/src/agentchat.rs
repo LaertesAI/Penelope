@@ -67,8 +67,8 @@ pub fn activity_of(tool: &str, args: &Value) -> &'static str {
         },
         "computer" | "cursor" | "clipboard" => "looking",
         "write" | "edit" | "undo" | "unzip" | "memory_note" | "memory_forget" | "board_write" | "board_pin" | "board_resolve" | "agent_note"
-        | "skill_new" | "tool_new" | "git_commit" | "pr_create" | "task_add" | "task_done" | "plan" | "agent_create" => "writing",
-        "team_post" | "team_send" | "agent_send" | "board_send" | "session_message" | "hand_off" | "cluster_ask" => "talking",
+        | "skill_new" | "tool_new" | "git_commit" | "pr_create" | "task_add" | "task_done" | "plan" | "agent_create" | "agent_configure" | "team_create" => "writing",
+        "team_post" | "team_send" | "agent_send" | "mesh_request" | "board_send" | "session_message" | "hand_off" | "cluster_ask" => "talking",
         "ask_user" => "waiting",
         _ => "running",
     }
@@ -954,13 +954,175 @@ pub fn tool_note(ctx: &Ctx, a: &Value) -> Result<String, String> {
 // Which tools a caller sees
 // ---------------------------------------------------------------------------------------------------------------
 
+/// `agent_configure`: safely updates an existing Blob's default model, thinking depth, role, budget, steps, or goal.
+/// Security switches (`permissions`, `user_desktop`) are never touched here.
+pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    if actor.kind == "agent" {
+        return Err("NOT called. An agent cannot reconfigure agents. Use a session or orchestrator.".to_string());
+    }
+    let name = a["name"].as_str().unwrap_or("").trim().trim_start_matches('$').to_lowercase();
+    if name.is_empty() {
+        return Err("NOT configured. name is required.".to_string());
+    }
+    let mut spec = crate::agents::load(ctx, &name).ok_or_else(|| format!("NOT configured. No stored agent '{}'.", name))?;
+    if let Some(m) = a["model"].as_str() {
+        spec.model = m.trim().chars().take(80).collect();
+    }
+    if let Some(th) = a["thinking"].as_str().map(|s| s.trim().to_lowercase()) {
+        if !matches!(th.as_str(), "max" | "high" | "medium" | "low") {
+            return Err("NOT configured. thinking must be max, high, medium, or low.".to_string());
+        }
+        spec.thinking = th;
+    }
+    if let Some(r) = a["role"].as_str().map(|s| s.trim().to_lowercase()) {
+        if !matches!(r.as_str(), "orchestrator" | "lead" | "worker" | "judge") {
+            return Err("NOT configured. role must be orchestrator, lead, worker, or judge.".to_string());
+        }
+        spec.role = r;
+    }
+    if let Some(g) = a["goal"].as_str() {
+        spec.goal = g.trim().chars().take(2000).collect();
+    }
+    if let Some(b) = a["budget_eur"].as_f64().filter(|x| x.is_finite()) {
+        spec.budget_eur = b.clamp(0.0, 100.0);
+    }
+    if let Some(st) = a["max_steps"].as_u64() {
+        spec.max_steps = (st as usize).clamp(2, 30);
+    }
+    crate::agents::save(ctx, &spec)?;
+    Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR.",
+               spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur))
+}
+
+fn mirror_mesh_note(ctx: &Ctx, topic: &str, text: &str) {
+    let masked = crate::privacy::mask(text).0;
+    let clipped: String = masked.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(650).collect();
+    if clipped.is_empty() {
+        return;
+    }
+    let mut mem = crate::memory::Memory::open(&ctx.root);
+    if mem.try_note(topic, &clipped).is_ok() {
+        crate::mapdb::refresh(&ctx.root.join("memory"));
+    }
+}
+
+/// `mesh_request`: unified any-to-any bridge connecting modes (`mode:code|work|chat`), agents (`agent:<name>`),
+/// teams (`team:<name>`), workflows (`workflow:<name>`), and the shared Wissenskarte (`graph:<path>`).
+pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let target = a["target"].as_str().unwrap_or("").trim();
+    if target.is_empty() {
+        return Err("NOT dispatched. target is required (mode:code|work|chat, agent:<name>, team:<name>, workflow:<name>, graph:<path>).".to_string());
+    }
+    let task = a["task"].as_str().or_else(|| a["text"].as_str()).unwrap_or("").trim();
+    let extra_ctx = a["context"].as_str().unwrap_or("").trim();
+    let via_graph = a["via_graph"].as_bool().unwrap_or(true);
+    let actor = crate::cursor::current();
+    let caller = if actor.kind == "agent" { format!("${}", actor.name) }
+                 else if actor.kind == "factory" { format!("factory-{}", actor.name) }
+                 else { crate::teams::session_label(ctx) };
+
+    let (kind_raw, raw_id) = target.split_once(':').unwrap_or(("mode", target));
+    let kind = kind_raw.trim().to_lowercase();
+    let id = raw_id.trim();
+
+    match kind.as_str() {
+        "mode" => {
+            let mode = id.to_lowercase();
+            if !crate::modes::valid(&mode) {
+                return Err(format!("NOT dispatched. '{}' is not a valid mode (code, work, chat, agents).", mode));
+            }
+            if task.is_empty() {
+                return Err("NOT dispatched. task is required when querying a mode.".to_string());
+            }
+            if crate::modes::depth(ctx) >= 2 {
+                return Err("NOT dispatched. Cross-mode mesh_request depth limit reached (max 2).".to_string());
+            }
+            let from = crate::modes::current(ctx).unwrap_or_else(|| caller.clone());
+            let req = crate::modes::Request {
+                from: from.clone(),
+                to: mode.clone(),
+                task: crate::privacy::mask(task).0,
+                context: crate::privacy::mask(extra_ctx).0,
+                by_person: actor.kind == "person",
+                fork: false,
+            };
+            let out = crate::modes::run(ctx, &req, None)?;
+            if via_graph {
+                mirror_mesh_note(ctx, &format!("mesh/{}", mode), &format!("[{} -> {}] {}: {}", caller, mode, task, out.summary));
+            }
+            Ok(out.result())
+        }
+        "agent" => {
+            let name = id.trim_start_matches('$').to_lowercase();
+            if name.is_empty() || task.is_empty() {
+                return Err("NOT dispatched. agent:<name> and task are required.".to_string());
+            }
+            if actor.kind == "agent" && actor.name == name {
+                return Err("NOT dispatched. An agent cannot send a mesh_request to itself.".to_string());
+            }
+            let entry = crate::agents::entry(ctx, &name).ok_or_else(|| format!("NOT dispatched. No stored agent '{}'.", name))?;
+            if entry["archived"].as_bool().unwrap_or(false) {
+                return Err(format!("NOT dispatched. ${} is archived.", name));
+            }
+            let full_text = if extra_ctx.is_empty() { task.to_string() } else { format!("{}\n\n[Kontext]\n{}", task, extra_ctx) };
+            let masked: String = crate::privacy::mask(&full_text).0.chars().take(MESSAGE_MAX).collect();
+            let taint = crate::gates::snapshot().map(|t| t.source);
+            append_jsonl(&agent_dir(ctx, &name).join("inbox.jsonl"), &json!({"from": caller, "text": masked, "t": now(), "taint": taint}));
+            wake_agent(ctx, &name);
+            if via_graph {
+                mirror_mesh_note(ctx, &format!("mesh/{}", name), &format!("[{} -> ${}] {}", caller, name, task));
+            }
+            Ok(format!("Mesh queued for ${} from {}.", name, caller))
+        }
+        "team" => {
+            let team = id.to_lowercase();
+            if team.is_empty() || task.is_empty() {
+                return Err("NOT dispatched. team:<name> and task are required.".to_string());
+            }
+            let msg_id = crate::teams::post(ctx, &team, &caller, "*", "ask", task)?;
+            wake_team(ctx, &team);
+            if via_graph {
+                mirror_mesh_note(ctx, &format!("mesh/team-{}", team), &format!("[{} -> team {}] {}", caller, team, task));
+            }
+            Ok(format!("Mesh M:{} posted to team {} as {}.", msg_id, team, caller))
+        }
+        "workflow" => {
+            if id.is_empty() {
+                return Err("NOT dispatched. workflow:<name> is required.".to_string());
+            }
+            let mut wf_args = json!({"name": id, "yes": true});
+            if a["args"].is_object() {
+                wf_args["args"] = a["args"].clone();
+            } else if !task.is_empty() {
+                wf_args["args"] = json!({"task": task});
+            }
+            Ok(crate::workflows::run_tool(ctx, &wf_args))
+        }
+        "graph" => {
+            let path_key = if id.is_empty() { "mesh/shared" } else { id };
+            let action = a["action"].as_str().unwrap_or(if task.is_empty() { "read" } else { "write" });
+            if action == "read" {
+                Ok(crate::graph::find_text(ctx, path_key, 8))
+            } else {
+                if task.is_empty() {
+                    return Err("NOT written. task is required to write into graph:<path>.".to_string());
+                }
+                mirror_mesh_note(ctx, path_key, &format!("[{}] {}", caller, task));
+                Ok(format!("Graph node '{}' updated and indexed for all instances.", path_key))
+            }
+        }
+        other => Err(format!("NOT dispatched. Unknown mesh target kind '{}'.", other)),
+    }
+}
+
 pub const SESSION_ONLY: [&str; 3] = ["agent_send", "agent_replies", "team_send"];
 pub const AGENT_ONLY: [&str; 2] = ["team_post", "agent_note"];
 
 /// False for a tool of the agent and team family that the current caller must not see. An agent outside a team has no
 /// team tool and no tool that reaches another agent; a session has no `team_post`. Other tools are not touched.
 pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
-    if !matches!(tool, "agent_send" | "agent_replies" | "team_send" | "team_read" | "team_post" | "agent_note" | "agent_create") {
+    if !matches!(tool, "agent_send" | "agent_replies" | "team_send" | "team_read" | "team_post" | "agent_note" | "agent_create" | "agent_configure" | "team_create") {
         return true;
     }
     let actor = crate::cursor::current();
@@ -969,7 +1131,7 @@ pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
         "team_read" => actor.kind != "agent" || !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "team_post" => actor.kind == "agent" && !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "agent_note" => actor.kind == "agent",
-        "agent_create" => actor.kind == "factory" || (actor.kind != "agent" && !matches!(role, "worker" | "judge")),
+        "agent_create" | "agent_configure" | "team_create" => actor.kind == "factory" || (actor.kind != "agent" && !matches!(role, "worker" | "judge")),
         _ => true,
     }
 }
@@ -1557,5 +1719,53 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].scope, "shared");
         assert!(shared[0].rule.contains("missing DATABASE_URL fixture"), "{:?}", shared[0]);
+    }
+
+    #[test]
+    fn agent_configure_updates_blob_default_model_and_thinking() {
+        let (ctx, _) = project("cfgblob", vec![]);
+        store(&ctx, &["eins"]);
+        let res = tool_configure(&ctx, &json!({
+            "name": "eins",
+            "model": "gpt-4o-mini",
+            "thinking": "low",
+            "budget_eur": 3.5
+        })).unwrap();
+        assert!(res.contains("gpt-4o-mini"), "{res}");
+        let loaded = crate::agents::load(&ctx, "eins").unwrap();
+        assert_eq!(loaded.model, "gpt-4o-mini");
+        assert_eq!(loaded.thinking, "low");
+        assert!((loaded.budget_eur - 3.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn mesh_request_connects_agent_to_code_team_and_graph() {
+        let (mut ctx, _) = project("mesh", vec![say("Code-Antwort: Auth-Middleware liegt in src/auth.rs")]);
+        ctx.cfg["agents"]["wake"] = json!(false);
+        store(&ctx, &["eins", "zwei"]);
+
+        // 1. Write & read via shared graph
+        let w = tool_mesh_request(&ctx, &json!({"target": "graph:mesh/spec", "task": "API v2 Schema festgelegt", "action": "write"})).unwrap();
+        assert!(w.contains("mesh/spec"), "{w}");
+        let r = tool_mesh_request(&ctx, &json!({"target": "graph:mesh/spec", "action": "read"})).unwrap();
+        assert!(r.contains("API v2 Schema festgelegt"), "{r}");
+
+        // 2. Team creation & delivery via mesh_request
+        let t_ok = crate::teams::tool_create(&ctx, &json!({"name": "alpha", "members": ["eins", "zwei"]})).unwrap();
+        assert!(t_ok.contains("alpha"), "{t_ok}");
+        let m_team = tool_mesh_request(&ctx, &json!({"target": "team:alpha", "task": "Koordiniert Build"})).unwrap();
+        assert!(m_team.contains("team alpha"), "{m_team}");
+
+        // 3. Agent `eins` queries `mode:code` and gets result back + persisted to graph
+        let _g = enter(Actor::agent("eins", None));
+        let self_err = tool_mesh_request(&ctx, &json!({"target": "agent:eins", "task": "loop"})).unwrap_err();
+        assert!(self_err.contains("itself"), "{self_err}");
+
+        let code_reply = tool_mesh_request(&ctx, &json!({
+            "target": "mode:code",
+            "task": "Wo liegt die Auth-Middleware?",
+            "via_graph": true
+        })).unwrap();
+        assert!(code_reply.contains("src/auth.rs"), "reply={code_reply}");
     }
 }

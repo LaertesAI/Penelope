@@ -973,7 +973,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
         "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "agent_create"
-            | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
+            | "agent_configure" | "team_create" | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
         // The decision for input on a screen: the click, typing, key and scroll actions on the agent's own virtual display,
         // or under the person's release of the cursor, are no TaintedSink. Outside text can steer the model, but not the
         // gate that matters on a screen: ScreenCodec asks for a code on every risky click (payment, transfer, messages),
@@ -1010,6 +1010,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
                                                                     arg(args, "text").chars().take(80).collect::<String>()) }),
         "team_send" => Some(Risk { class: "delegate", what: format!("write to team {} with text from this session: {}", arg(args, "team"),
                                                                    arg(args, "text").chars().take(80).collect::<String>()) }),
+        "mesh_request" => Some(Risk { class: "delegate", what: format!("dispatch cross-instance mesh request to {} with text: {}", arg(args, "target"),
+                                                                      arg(args, "task").chars().take(80).collect::<String>()) }),
         // The memory file of an agent outlives the turn and goes into every later prompt.
         "agent_note" => Some(Risk { class: "memory", what: "write the memory file of this agent".to_string() }),
         // A card runs later as a turn of its own with this text; outside text must not travel that way unasked.
