@@ -19,6 +19,8 @@ pub enum TriangleRole {
     Orchestrator,
     Telemach,
     Nostos,
+    #[serde(rename = "cloud_worker", alias = "cloud-worker", alias = "cloud:fast")]
+    CloudWorker,
 }
 
 impl TriangleRole {
@@ -28,6 +30,7 @@ impl TriangleRole {
             Self::Orchestrator => "orchestrator",
             Self::Telemach => "telemach",
             Self::Nostos => "nostos",
+            Self::CloudWorker => "cloud_worker",
         }
     }
 
@@ -36,6 +39,7 @@ impl TriangleRole {
             Self::Utis => 1_024,
             Self::Nostos => 1_024,
             Self::Telemach => 4_096,
+            Self::CloudWorker => 16_384,
             Self::Orchestrator => 200_000,
         }
     }
@@ -50,6 +54,7 @@ impl TriangleRole {
             Self::Orchestrator => "deep",
             Self::Telemach => "local:telemach",
             Self::Nostos => "local:nostos",
+            Self::CloudWorker => "cloud:fast",
         }
     }
 
@@ -59,6 +64,7 @@ impl TriangleRole {
             "orchestrator" | "head" | "kopf" | "deep" => Some(Self::Orchestrator),
             "telemach" | "local:telemach" => Some(Self::Telemach),
             "nostos" | "local:nostos" => Some(Self::Nostos),
+            "cloud_worker" | "cloud-worker" | "cloud:fast" | "cloudworker" => Some(Self::CloudWorker),
             _ => None,
         }
     }
@@ -233,12 +239,16 @@ mod tests {
         assert!(TriangleRole::Utis.is_stateless());
         assert!(TriangleRole::Nostos.is_stateless());
         assert!(TriangleRole::Telemach.is_stateless());
+        assert!(TriangleRole::CloudWorker.is_stateless());
         assert!(!TriangleRole::Orchestrator.is_stateless());
         assert_eq!(TriangleRole::Utis.context_budget_tokens(), 1_024);
         assert_eq!(TriangleRole::Nostos.context_budget_tokens(), 1_024);
         assert_eq!(TriangleRole::Telemach.context_budget_tokens(), 4_096);
+        assert_eq!(TriangleRole::CloudWorker.context_budget_tokens(), 16_384);
         assert_eq!(TriangleRole::Orchestrator.context_budget_tokens(), 200_000);
         assert_eq!(TriangleRole::from_name("local:telemach"), Some(TriangleRole::Telemach));
+        assert_eq!(TriangleRole::from_name("cloud:fast"), Some(TriangleRole::CloudWorker));
+        assert_eq!(TriangleRole::CloudWorker.default_slot(), "cloud:fast");
     }
 
     #[test]

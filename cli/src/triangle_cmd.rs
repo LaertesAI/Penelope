@@ -97,20 +97,32 @@ fn cmd_status(ctx: &Ctx, want_json: bool) -> Result<String, String> {
     } else {
         (0, true)
     };
+    let last_metrics: Option<penelope_core::triangle::metrics::TriangleMetrics> =
+        std::fs::read(store_dir.join("last_metrics.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
 
     if want_json {
         return Ok(serde_json::to_string_pretty(&json!({
-            "protocol": "LTP v1",
+            "protocol": "LTP v2",
+            "preset": "laertes-triangle",
             "max_hops": 6,
-            "max_local_retries": 2,
+            "max_local_retries": 1,
+            "escalation_scope": "single-slot",
             "slots": slots,
             "journal_records": records,
             "lineage_ok": lineage_ok,
+            "local_slots_passed": last_metrics.as_ref().map(|m| m.local_slots_passed).unwrap_or(0),
+            "micro_repaired_slots": last_metrics.as_ref().map(|m| m.micro_repaired_slots).unwrap_or(0),
+            "escalated_slots": last_metrics.as_ref().map(|m| m.escalated_slots).unwrap_or(0),
+            "local_tokens": last_metrics.as_ref().map(|m| m.local_tokens_used).unwrap_or(0),
+            "cloud_tokens": last_metrics.as_ref().map(|m| m.cloud_tokens_used).unwrap_or(0),
+            "saved_pct": last_metrics.as_ref().map(|m| m.saved_pct).unwrap_or(0.0),
         }))
         .unwrap_or_default());
     }
     Ok(format!(
-        "Laertes-Dreieck (LTP v1)\n  Utis (Privacy):     {} (1k stateless)\n  Orchestrator:       {} (200k stateful head)\n  Telemach (Surgeon): {} (4k stateless)\n  Nostos (Tools):     {} (1k stateless)\n  Journal:            {} records (Merkle lineage: {})\n",
+        "Laertes-Dreieck (LTP v2 · max_local_retries=1 · scope=single-slot)\n  Utis (Privacy):     {} (1k stateless)\n  Orchestrator:       {} (200k stateful head)\n  Telemach (Surgeon): {} (4k stateless)\n  Nostos (Tools):     {} (1k stateless)\n  Journal:            {} records (Merkle lineage: {})\n",
         slots["utis"]["model"].as_str().unwrap_or("local:utis"),
         slots["orchestrator"]["model"].as_str().unwrap_or("deep"),
         slots["telemach"]["model"].as_str().unwrap_or("local:telemach"),
@@ -230,7 +242,9 @@ mod tests {
         let ctx = penelope_core::config::load(&dir.join(".penelope"));
 
         let st: Value = serde_json::from_str(&run(&ctx, &["status".into(), "--json".into()]).unwrap()).unwrap();
-        assert_eq!(st["protocol"], "LTP v1");
+        assert_eq!(st["protocol"], "LTP v2");
+        assert_eq!(st["max_local_retries"], 1);
+        assert_eq!(st["escalation_scope"], "single-slot");
         assert_eq!(st["slots"]["telemach"]["budget_tokens"], 4096);
 
         let b: Value = serde_json::from_str(&run(&ctx, &["bench".into(), "--frames".into(), "200".into(), "--json".into()]).unwrap()).unwrap();

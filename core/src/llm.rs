@@ -428,6 +428,9 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
             body["thinking"] = json!({"type": "adaptive"});
             body["output_config"] = json!({"effort": level});
         }
+        if !model["stop"].is_null() {
+            body["stop_sequences"] = model["stop"].clone();
+        }
         if !tools.is_empty() {
             let mut api_tools: Vec<Value> = tools.iter()
                 .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]}))
@@ -489,7 +492,7 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     if !tools.is_empty() {
         body["tools"] = tools.iter().map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}})).collect();
     }
-    for field in ["temperature", "max_tokens"] {          // sent only when the setting names them, some models refuse a temperature
+    for field in ["temperature", "max_tokens", "stop"] {          // sent only when the setting names them, some models refuse a temperature
         if !model[field].is_null() {
             body[field] = model[field].clone();
         }
