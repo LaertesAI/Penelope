@@ -297,7 +297,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -672,6 +672,27 @@ pub fn set_user_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<(), Stri
     })
 }
 
+/// Returns whether automatic token-saving routing to a smaller model (`weak`) is enabled for this Blob.
+/// Enabled by default; can be turned off per Blob or globally via `agents.auto_route = false`.
+pub fn auto_route(ctx: &Ctx, name: &str) -> bool {
+    let clean = name.trim().trim_start_matches('$').to_lowercase();
+    entry(ctx, &clean)
+        .and_then(|e| e["auto_route"].as_bool())
+        .unwrap_or_else(|| ctx.cfg["agents"]["auto_route"].as_bool().unwrap_or(true))
+}
+
+/// Turns per-Blob automatic token-saving routing on or off in `agents.json`.
+pub fn set_auto_route(ctx: &Ctx, name: &str, enabled: bool) -> Result<(), String> {
+    let clean = name.trim().trim_start_matches('$').to_lowercase();
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["auto_route"] = json!(enabled);
+        Ok(())
+    })
+}
+
 /// Configures an agent's default registration email, mail client access, and host policy (`local` vs `hosted`).
 /// On `local` PCs, only explicitly listed `allowed_apps` may run without asking; `hosted` machines allow all apps.
 pub fn set_policy(
@@ -819,6 +840,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "max_steps": a["max_steps"].as_u64().unwrap_or(12),
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
             "model": a["model"].as_str().unwrap_or(""),
+            "auto_route": a["auto_route"].as_bool().unwrap_or_else(|| ctx.cfg["agents"]["auto_route"].as_bool().unwrap_or(true)),
             "verify": a["verify"].as_bool().unwrap_or(true),
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
@@ -1108,9 +1130,32 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
-    let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, spec.max_steps, cancel, &mut usage, &mut |call| {
+    let rounds = if crate::eval::in_eval_task() {
+        spec.max_steps.max(2)
+    } else if spec.max_steps == 0 || spec.max_steps == 12 {
+        80
+    } else {
+        spec.max_steps.clamp(2, 200)
+    };
+    let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
         crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args)
     }, &mut |_| {}));
+    let out = match out {
+        Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
+            history.push(crate::llm::user_message(
+                "Round limit reached. Do not call more tools. Summarize all observed findings, edited files, and open points concisely now."
+            ));
+            match crate::llm::chat_cancel(&model, &system, &history, &[], cancel) {
+                Ok(reply) if !reply.text.trim().is_empty() => {
+                    usage.tokens_in += reply.tokens_in;
+                    usage.tokens_out += reply.tokens_out;
+                    Ok(reply.text)
+                }
+                _ => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps)),
+            }
+        }
+        other => other,
+    };
     crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
 }
