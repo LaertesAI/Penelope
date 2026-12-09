@@ -544,6 +544,28 @@ pub fn tool_send(ctx: &Ctx, a: &Value) -> Result<String, String> {
     Ok(format!("M:{} sent to team {} as {}. The members answer in the chat; team_read reads the answers.", id, team, from))
 }
 
+/// `team_create`: creates a new team of existing stored agents so callers can coordinate multi-agent tasks.
+pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    let team = sarg(a, "team").if_empty_then(|| sarg(a, "name")).to_lowercase();
+    let members: Vec<String> = a["members"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(|s| s.trim().trim_start_matches('$').to_lowercase()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let who = if actor.kind == "agent" { actor.name.clone() } else if actor.kind == "factory" { format!("factory-{}", actor.name) } else { "person".to_string() };
+    create(ctx, &team, &members, &who)?;
+    Ok(format!("Created team {} with {} member(s): {}.", team, members.len(), members.join(", ")))
+}
+
+trait StrIfEmpty {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
+}
+impl StrIfEmpty for String {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
+        if self.is_empty() { f() } else { self }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The decoder: chat.krk to chat.md, no model
 // ---------------------------------------------------------------------------------------------------------------
