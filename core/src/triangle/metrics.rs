@@ -33,6 +33,40 @@ pub struct TriangleMetrics {
     pub telemach_tokens: u64,
     #[serde(default)]
     pub nostos_tokens: u64,
+    #[serde(default)]
+    pub cloud_worker_tokens: u64,
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    #[serde(default = "default_escalation_scope")]
+    pub escalation_scope: String,
+    #[serde(default)]
+    pub local_slots_passed: usize,
+    #[serde(default)]
+    pub micro_repaired_slots: usize,
+    #[serde(default)]
+    pub escalated_slots: usize,
+    #[serde(default)]
+    pub continuations_used: usize,
+    #[serde(default)]
+    pub syntax_rollbacks: usize,
+    #[serde(default)]
+    pub git_checkpoints: usize,
+    #[serde(default)]
+    pub dag_nodes_completed: usize,
+    #[serde(default)]
+    pub dag_nodes_total: usize,
+    #[serde(default)]
+    pub module_gates_passed: usize,
+    #[serde(default)]
+    pub module_gates_total: usize,
+}
+
+fn default_protocol() -> String {
+    "LTP v2".to_string()
+}
+
+fn default_escalation_scope() -> String {
+    "single-slot".to_string()
 }
 
 impl TriangleMetrics {

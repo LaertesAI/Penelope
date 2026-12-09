@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 pub const TWP_MAGIC: [u8; 4] = *b"TWP1";
 pub const LTP_MAGIC: [u8; 4] = *b"LTP1";
 pub const LTP_VERSION: u8 = 1;
+pub const LTP_V2_PROTOCOL: &str = "LTP v2";
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 + 32; // 43 bytes
 pub const FLAG_COMPRESSED: u8 = 0x01;
 pub const FLAG_URGENT: u8 = 0x02;
@@ -70,6 +71,19 @@ impl Default for BudgetGuard {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTelemetry {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    pub escalated: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgePacket {
     pub task_id: String,
@@ -82,6 +96,8 @@ pub struct KnowledgePacket {
     pub context_refs: Vec<ContextRef>,
     pub utis_redaction_id: Option<String>,
     pub budget_guard: BudgetGuard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<FrameTelemetry>,
     pub payload: Value,
 }
 
@@ -108,8 +124,14 @@ impl KnowledgePacket {
             context_refs: Vec::new(),
             utis_redaction_id: None,
             budget_guard: BudgetGuard::default(),
+            telemetry: None,
             payload,
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: FrameTelemetry) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -413,5 +435,60 @@ mod tests {
         assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
         frame[0..4].copy_from_slice(&LTP_MAGIC);
         assert_eq!(decode_bytes(&frame).unwrap().payload, payload);
+    }
+
+    #[test]
+    fn v2_frame_telemetry_persists_in_journal_with_valid_merkle_lineage() {
+        let dir = std::env::temp_dir().join(format!(
+            "penelope-ltp-v2-tele-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = crate::triangle::store::ArtifactStore::open(&dir).unwrap();
+        let journal = store.journal();
+        let p0 = KnowledgePacket::new("t-v2", 0, 8, "utis", "orchestrator", None, json!({"ok": true}))
+            .with_telemetry(FrameTelemetry {
+                role: "utis".into(),
+                slot_id: None,
+                in_tokens: 120,
+                out_tokens: 45,
+                escalated: false,
+                latency_ms: 4,
+                contract_hash: None,
+            });
+        let p1 = KnowledgePacket::new(
+            "t-v2",
+            1,
+            8,
+            "telemach",
+            "nostos",
+            Some(p0.content_hash.clone()),
+            json!({"slot": "models.py::User.validate"}),
+        )
+        .with_telemetry(FrameTelemetry {
+            role: "telemach".into(),
+            slot_id: Some("models.py::User.validate".into()),
+            in_tokens: 340,
+            out_tokens: 112,
+            escalated: false,
+            latency_ms: 195,
+            contract_hash: Some("a".repeat(64)),
+        });
+        journal.append(MsgKind::TaskDispatch, &p0, false).unwrap();
+        journal.append(MsgKind::DiffProposal, &p1, false).unwrap();
+        let entries = journal.replay_and_recover().unwrap();
+        crate::triangle::store::LtpJournal::verify_lineage(&entries).unwrap();
+        assert_eq!(entries.len(), 2);
+        let t1 = entries[1].1.telemetry.as_ref().expect("telemetry preserved");
+        assert_eq!(t1.role, "telemach");
+        assert_eq!(t1.slot_id.as_deref(), Some("models.py::User.validate"));
+        assert_eq!(t1.in_tokens, 340);
+        assert_eq!(t1.out_tokens, 112);
+        assert!(!t1.escalated);
+        assert_eq!(t1.latency_ms, 195);
+        assert_eq!(t1.contract_hash.as_deref(), Some("a".repeat(64).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
