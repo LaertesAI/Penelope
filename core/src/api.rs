@@ -510,6 +510,10 @@ pub fn route_state(ctx: &Ctx) -> Value {
 
 /// The line under the composer: fixed, or auto with the model and the escalation.
 pub fn route_label(ctx: &Ctx, chat: Option<&backend::Chat>) -> String {
+    if ctx.cfg["route"].as_str().map(|s| s.trim().eq_ignore_ascii_case("triangle")).unwrap_or(false) {
+        let m = ctx.cfg["main"]["model"].as_str().unwrap_or("orchestrator");
+        return format!("triangle · {}", m);
+    }
     autoroute::label(ctx, chat.map(|c| c.route_id())).unwrap_or_else(|| {
         format!(
             "fixed · {} {}",
