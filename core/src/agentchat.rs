@@ -35,6 +35,25 @@ fn effective_blob_rounds(max_steps: usize) -> usize {
     }
 }
 
+/// Decides whether a Blob turn should automatically use the smaller token-saving model (`weak`).
+pub fn should_use_small_model(text: &str, history_len: usize, auto_route_on: bool, explicit_model: &str) -> bool {
+    if !auto_route_on || !explicit_model.trim().is_empty() {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || crate::autoroute::is_retry(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("/escalate") || lower.starts_with("!escalate") {
+        return false;
+    }
+    if trimmed.chars().count() > 2_400 || history_len >= 24 {
+        return false;
+    }
+    true
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -353,7 +372,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     }
     let spec = crate::agents::load(ctx, name).ok_or_else(|| format!("NOT run. No stored agent '{}'.", name))?;
     let role = step_role(&spec.role);
-    let mut model = crate::route::model_for(ctx, role).cloned().ok_or_else(|| format!("NOT run. No model is set for the role {} (penelope provider use NAME --role {}).", role, role))?;
+    let base_model = crate::route::model_for(ctx, role).cloned().ok_or_else(|| format!("NOT run. No model is set for the role {} (penelope provider use NAME --role {}).", role, role))?;
+    let blob_auto_route = crate::agents::auto_route(ctx, name);
+    let mut model = base_model.clone();
     if !spec.model.is_empty() {
         model["model"] = json!(spec.model);
     }
@@ -393,7 +414,6 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let user_text = frame(from, person, text);
     log_item(ctx, name, json!({"role": "user", "from": from, "text": text.chars().take(MESSAGE_MAX).collect::<String>()}));
     activity(ctx, name, "thinking", "");
-    crate::crew::set(ctx, name, role, &model, "working");
     let events = std::cell::RefCell::new(on);
     let mut report = Report::default();
     let result: Result<String, String> = if crate::llm::is_api(&kind) {
@@ -407,6 +427,24 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 Err(_) => { crate::compact::clip_old_results(&mut history, true); }
             }
         }
+        // Automatically save tokens on routine Blob turns by routing to the smaller `weak` API model when enabled.
+        let mut using_small = false;
+        let weak_candidate = if spec.model.is_empty() && should_use_small_model(text, history.len(), blob_auto_route, &spec.model) {
+            crate::route::model_for(ctx, "weak").cloned().filter(|w| crate::llm::is_api(crate::llm::kind_of(w)))
+        } else {
+            None
+        };
+        if let Some(mut weak_m) = weak_candidate {
+            weak_m["effort"] = json!("low");
+            model = weak_m;
+            using_small = true;
+        }
+        let active_model_name = model["model"].as_str().unwrap_or(&model_name).to_string();
+        let active_kind = crate::llm::kind_of(&model).to_string();
+        if using_small && old_kind != active_kind && !history.is_empty() {
+            history = crate::histconv::convert(&history, &old_kind, &active_kind).unwrap_or_default();
+        }
+        crate::crew::set(ctx, name, role, &model, "working");
         let mut full: Vec<Value> = crate::mcp::tool_specs_for(&c, role).as_array().cloned().unwrap_or_default();
         // Every request of a turn carries the schema of every tool, about 13,500 input tokens for the whole set, against
         // about 100 tokens for the team lines. A turn that a message starts (a team pump, the inbox) therefore gets the lean
@@ -464,6 +502,51 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}
             })));
+        // Auto-escalate once from smaller model to main model if small model hit a non-cancel failure or >= 3 tool errors.
+        let mut final_kind = active_kind;
+        let mut final_model_name = active_model_name;
+        let needs_escalate = using_small
+            && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false)
+            && (matches!(&out, Err(e) if !e.starts_with("stopped after ")) || failed_tools.borrow().len() >= 3);
+        let out = if needs_escalate {
+            history.truncate(before);
+            let esc_kind = crate::llm::kind_of(&base_model).to_string();
+            let esc_name = base_model["model"].as_str().unwrap_or(&model_name).to_string();
+            if esc_kind != final_kind && !history.is_empty() {
+                history = crate::histconv::convert(&history, &final_kind, &esc_kind).unwrap_or_default();
+            }
+            history.push(crate::llm::user_message(&user_text));
+            final_kind = esc_kind;
+            final_model_name = esc_name;
+            crate::crew::set(ctx, name, role, &base_model, "working");
+            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&base_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
+            crate::route::with_role(role, || crate::llm::run_loop_stream(&base_model, &esc_sys, &mut history, &esc_tools, rounds, cancel, &mut usage,
+                &mut |_| None, &mut || None,
+                &mut |call| {
+                    let typed;
+                    let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
+                    let detail = crate::backend::tool_detail(&call.args);
+                    let short = crate::backend::short_name(&call.name);
+                    (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
+                    let called = if allowed.iter().any(|n| n == &call.name) {
+                        crate::tools::dispatch_retry(&c, role, &call.name, &call.args)
+                    } else {
+                        (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
+                    };
+                    let summary = crate::backend::first_line(&called.0);
+                    (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
+                    log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(260).collect::<String>(), "ok": called.1, "summary": summary}));
+                    called
+                },
+                &mut |t| { drawn.set(false); (*events.borrow_mut())(Event::Text(t.to_string())) },
+                Some(&mut |piece| match piece {
+                    crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
+                    crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
+                    crate::llm::Piece::Usage { .. } => {}
+                })))
+        } else {
+            out
+        };
         let out = match out {
             Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
                 history.push(crate::llm::user_message(
@@ -495,17 +578,18 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         report.tokens_in = usage.tokens_in;
         report.tokens_out = usage.tokens_out;
-        crate::cost::record(ctx, role, &model_name, usage.tokens_in, usage.tokens_out);
+        crate::cost::record(ctx, role, &final_model_name, usage.tokens_in, usage.tokens_out);
         match &out {
-            Ok(_) => save_history(ctx, name, &kind, &model_name, &history),
+            Ok(_) => save_history(ctx, name, &final_kind, &final_model_name, &history),
             Err(_) => {
                 history.truncate(before);
-                save_history(ctx, name, &kind, &model_name, &history);
+                save_history(ctx, name, &final_kind, &final_model_name, &history);
             }
         }
         record_turn_reflection(ctx, name, &user_text, &out, &failed_tools.borrow());
         out
     } else {
+        crate::crew::set(ctx, name, role, &model, "working");
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
         let recent: Vec<Value> = conversation(ctx, name, 14);
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
@@ -1023,8 +1107,11 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
         spec.max_steps = (st as usize).clamp(2, 200);
     }
     crate::agents::save(ctx, &spec)?;
-    Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR.",
-               spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur))
+    if let Some(ar) = a["auto_route"].as_bool() {
+        crate::agents::set_auto_route(ctx, &name, ar)?;
+    }
+    Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR, auto_route={}.",
+               spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur, crate::agents::auto_route(ctx, &name)))
 }
 
 fn mirror_mesh_note(ctx: &Ctx, topic: &str, text: &str) {
@@ -1809,5 +1896,25 @@ mod tests {
         assert_eq!(effective_blob_rounds(999), 200);
         assert!(MESSAGE_MAX >= 12_000);
         assert!(REPLY_MAX >= 10_000);
+    }
+
+    #[test]
+    fn blob_auto_route_defaults_on_and_toggles_cleanly() {
+        let (mut ctx, _) = project("autoroute", vec![]);
+        store(&ctx, &["eins"]);
+        assert!(crate::agents::auto_route(&ctx, "eins"), "auto_route defaults to true");
+        assert!(should_use_small_model("Pruefe README.md", 0, true, ""));
+        assert!(!should_use_small_model("/escalate arch", 0, true, ""));
+        assert!(!should_use_small_model("nochmal", 0, true, ""));
+        assert!(!should_use_small_model("Pruefe README.md", 0, false, ""));
+        assert!(!should_use_small_model("Pruefe README.md", 0, true, "claude-opus"));
+
+        let res = tool_configure(&ctx, &json!({"name": "eins", "auto_route": false})).unwrap();
+        assert!(res.contains("auto_route=false"), "{res}");
+        assert!(!crate::agents::auto_route(&ctx, "eins"));
+
+        ctx.cfg["agents"]["auto_route"] = json!(false);
+        crate::agents::save(&ctx, &crate::agents::parse("$zwei(role=worker)").unwrap()).unwrap();
+        assert!(!crate::agents::auto_route(&ctx, "zwei"));
     }
 }

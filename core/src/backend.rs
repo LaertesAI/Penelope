@@ -1562,7 +1562,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let rounds: usize = match raw_rounds {
             Some(0) => usize::MAX,
             Some(n) => n.clamp(1, 1000) as usize,
-            None => 32,
+            None => usize::MAX,
         };
         let mut stop = crate::calibrate::StopGreen::load(ctx, m);          // calibration variant stop-green only
         let eur_base = self.eur_base.unwrap_or(0.0);
