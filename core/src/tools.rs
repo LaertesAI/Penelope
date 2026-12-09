@@ -1464,10 +1464,24 @@ pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
 pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for item in items.as_array().cloned().unwrap_or_default().iter().take(12) {
-        let text: String = item["text"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
-        let state = match item["state"].as_str().unwrap_or("pending") {
-            "done" => "done",
-            "doing" => "doing",
+        let raw_text = item["text"]
+            .as_str()
+            .or_else(|| item["title"].as_str())
+            .or_else(|| item["step"].as_str())
+            .unwrap_or("");
+        let text: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        let raw_state = item["state"]
+            .as_str()
+            .or_else(|| item["status"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let state = match raw_state.as_str() {
+            "done" | "completed" | "finished" | "erledigt" => "done",
+            "doing" | "in_progress" | "running" | "active" | "working" => "doing",
+            "skipped" | "cancelled" => "skipped",
+            "failed" | "error" | "blocked" => "failed",
+            _ if item["done"].as_bool() == Some(true) => "done",
             _ => "pending",
         };
         if !text.is_empty() {
@@ -1901,6 +1915,9 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
     if tasks.len() < 2 {
         return "NOT started. Give 2 to 4 tasks. One task belongs to the tool scout.".to_string();
     }
+    if let Err(refusal) = crate::scout::confirm_session(ctx, &tasks, cwd) {
+        return refusal;
+    }
     let mut handles = Vec::new();
     for (i, task) in tasks.iter().cloned().enumerate() {
         crate::crew::set(ctx, &format!("scout-{}", i + 1), "scout", crate::scout::model(ctx), "working");
@@ -1908,7 +1925,7 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
         let cwd = cwd.to_string();
         let asked = task.clone();
         let taint = crate::gates::snapshot();
-        handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run(&ctx, &asked, &cwd) })));
+        handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run_confirmed(&ctx, &asked, &cwd) })));
     }
     let mut out = format!("{} lookups side by side, each on the weaker model.\n", tasks.len());
     for (i, task, h) in handles {
@@ -2537,5 +2554,25 @@ mod tests {
         let said = pr_create(&ctx, "", "", "", &dir.to_string_lossy());
         assert!(said.starts_with("NOT opened. A pull request needs"), "{}", said);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_plan_items_handles_state_status_skipped_and_failed() {
+        let items = serde_json::json!([
+            {"title": "Schritt 1", "status": "completed"},
+            {"step": "Schritt 2", "state": "in_progress"},
+            {"text": "Schritt 3", "status": "skipped"},
+            {"text": "Schritt 4", "state": "failed"},
+            {"text": "Schritt 5", "done": true},
+            {"text": "Schritt 6"}
+        ]);
+        let norm = normalize_plan_items(&items);
+        assert_eq!(norm.len(), 6);
+        assert_eq!(norm[0], serde_json::json!({"text": "Schritt 1", "state": "done"}));
+        assert_eq!(norm[1], serde_json::json!({"text": "Schritt 2", "state": "doing"}));
+        assert_eq!(norm[2], serde_json::json!({"text": "Schritt 3", "state": "skipped"}));
+        assert_eq!(norm[3], serde_json::json!({"text": "Schritt 4", "state": "failed"}));
+        assert_eq!(norm[4], serde_json::json!({"text": "Schritt 5", "state": "done"}));
+        assert_eq!(norm[5], serde_json::json!({"text": "Schritt 6", "state": "pending"}));
     }
 }
