@@ -476,7 +476,7 @@ const RIGHTS: &[&str] = &["git_commit", "pr_create", "pr_merge", "computer", "sc
 
 /// The rights the target mode has and the calling mode lacks.
 pub fn extra_rights(ctx: &Ctx, from: &str, to: &str) -> Vec<&'static str> {
-    let have = if valid(from) { tool_list(ctx, from) } else { crate::spec::names() };
+    let have: Vec<&str> = if valid(from) { tool_list(ctx, from) } else { Vec::new() };
     let gets = tool_list(ctx, to);
     RIGHTS.iter().copied().filter(|r| gets.contains(r) && !have.contains(r)).collect()
 }
@@ -1156,5 +1156,13 @@ mod tests {
         ctx.cfg["edit_policy"] = json!("never");
         assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("never"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_rights_fails_closed_for_non_mode_callers() {
+        let c = ctx("failclosed");
+        let missing = extra_rights(&c, "$judge_bot", "code");
+        assert!(!missing.is_empty(), "non-mode caller must not inherit all mode tools");
+        assert!(missing.contains(&"write") || missing.contains(&"git_commit"));
     }
 }

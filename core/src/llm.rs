@@ -101,6 +101,38 @@ pub fn user_message(text: &str) -> Value {
     json!({"role": "user", "content": text})
 }
 
+pub(crate) fn assistant_message(wire_kind: &str, text: &str) -> Value {
+    if wire_kind == "anthropic" {
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    } else {
+        json!({"role": "assistant", "content": text})
+    }
+}
+
+/// Appends a user message or merges a text block into the trailing user message when using Anthropic wire format,
+/// preventing illegal two-consecutive-user-message turns after `tool_result` blocks.
+pub(crate) fn append_user_or_merge(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
+    if wire_kind == "anthropic" {
+        if let Some(last) = history.last_mut() {
+            if last["role"] == "user" {
+                match &mut last["content"] {
+                    Value::Array(blocks) => {
+                        blocks.push(json!({"type": "text", "text": text}));
+                        return;
+                    }
+                    Value::String(s) => {
+                        s.push_str("\n\n");
+                        s.push_str(text);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    history.push(user_message(text));
+}
+
 /// The messages that carry tool results back, in the format of the kind. The Messages API takes all results of one
 /// answer in a single user message. Chat completions take one message with the role `tool` per call.
 pub fn result_messages(kind: &str, results: &[(String, String, bool)]) -> Vec<Value> {
@@ -742,27 +774,9 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
     run_loop_stream_steered(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, on_piece, &mut Vec::new, &mut |_| {})
 }
 
-fn append_steer_message(history: &mut Vec<Value>, kind: &str, text: &str) {
+fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
     let prompt = format!("[User message injected during the active run — incorporate this and continue]:\n{}", text);
-    if kind == "anthropic" {
-        if let Some(last) = history.last_mut() {
-            if last["role"] == "user" {
-                match &mut last["content"] {
-                    Value::Array(blocks) => {
-                        blocks.push(json!({"type": "text", "text": prompt}));
-                        return;
-                    }
-                    Value::String(s) => {
-                        s.push_str("\n\n");
-                        s.push_str(&prompt);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    history.push(user_message(&prompt));
+    append_user_or_merge(history, wire_kind, &prompt);
 }
 
 /// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
@@ -773,7 +787,8 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                                exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
                                mut on_piece: Option<&mut dyn FnMut(Piece)>,
                                take_steer: &mut dyn FnMut() -> Vec<String>, on_steered: &mut dyn FnMut(&str)) -> Result<String, String> {
-    let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { kind_of(model).to_string() };
+    let wire_kind = kind_of(model).to_string();
+    let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -840,15 +855,17 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                     continue;
                 }
             }
-            let steered = take_steer();
-            if !steered.is_empty() && round.saturating_add(1) < rounds {
-                if !reply.text.is_empty() {
-                    on_text(&reply.text);
+            if round.saturating_add(1) < rounds {
+                let steered = take_steer();
+                if !steered.is_empty() {
+                    if !reply.text.is_empty() {
+                        on_text(&reply.text);
+                    }
+                    let joined = steered.join("\n\n");
+                    append_steer_message(history, &wire_kind, &joined);
+                    on_steered(&joined);
+                    continue;
                 }
-                let joined = steered.join("\n\n");
-                append_steer_message(history, &kind, &joined);
-                on_steered(&joined);
-                continue;
             }
             return Ok(reply.text);
         }
@@ -902,11 +919,13 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         if let Some(done) = after_round() {
             return Ok(done);
         }
-        let steered = take_steer();
-        if !steered.is_empty() {
-            let joined = steered.join("\n\n");
-            append_steer_message(history, &kind, &joined);
-            on_steered(&joined);
+        if round.saturating_add(1) < rounds {
+            let steered = take_steer();
+            if !steered.is_empty() {
+                let joined = steered.join("\n\n");
+                append_steer_message(history, &wire_kind, &joined);
+                on_steered(&joined);
+            }
         }
     }
     Err(format!("stopped after {} rounds of tool calls", rounds))
@@ -1223,6 +1242,22 @@ mod tests {
         assert_eq!((q.left_5h, q.left_7d, q.left_month), (Some(crate::cloud::Credits::Count(1200)), Some(crate::cloud::Credits::Unlimited), Some(crate::cloud::Credits::Count(90000))));
         assert_eq!((q.reset_5h, q.reset_7d, q.reset_month, q.payg_spent, q.payg_limit), (1_900_000_000, 0, 1_900_500_000, 40, 500));
         assert_eq!(q.reason, "");
+    }
+
+    #[test]
+    fn append_user_or_merge_merges_trailing_anthropic_tool_result() {
+        let mut hist = vec![
+            user_message("hi"),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]}),
+        ];
+        hist.extend(result_messages("anthropic", &[("t1".into(), "ok".into(), true)]));
+        assert_eq!(hist.len(), 3);
+        append_user_or_merge(&mut hist, "anthropic", "Wrap up now.");
+        assert_eq!(hist.len(), 3, "must merge into trailing user array rather than creating two user messages");
+        let blocks = hist[2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], json!("text"));
+        assert_eq!(blocks[1]["text"], json!("Wrap up now."));
     }
 
     #[test]

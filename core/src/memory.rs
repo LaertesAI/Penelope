@@ -130,9 +130,21 @@ fn default_map() -> Value {
     json!({"": {"title": "start", "signs": [], "children": []}})
 }
 
-/// The clean id of a path: lower case, spaces as dashes, empty parts dropped.
-fn clean_id(path: &str) -> String {
-    path.split('/').map(|p| p.trim().to_lowercase().replace(' ', "-")).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+/// The clean id of a path: lower case, spaces as dashes, empty/traversal/control parts dropped.
+pub(crate) fn clean_id(path: &str) -> String {
+    path.replace('\\', "/")
+        .split('/')
+        .map(|p| {
+            p.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_lowercase()
+                .replace(' ', "-")
+        })
+        .filter(|p| !p.is_empty() && p != "." && p != "..")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Creates the node and every missing parent in a map. Returns the clean id.
@@ -411,7 +423,8 @@ impl Memory {
     }
 
     fn note_file(&self, id: &str) -> PathBuf {
-        let name = if id.is_empty() { "start".to_string() } else { id.replace('/', "__") };
+        let safe = clean_id(id);
+        let name = if safe.is_empty() { "start".to_string() } else { safe.replace('/', "__") };
         self.dir.join("notes").join(format!("{}.md", name))
     }
 

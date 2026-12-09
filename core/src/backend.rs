@@ -1569,6 +1569,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // True while pieces of an answer are on the screen that no finished block has replaced yet.
         let drawn = std::cell::Cell::new(false);
         let steer_queue = Arc::clone(&self.steer);
+        let last_call_sig = std::cell::RefCell::new(String::new());
+        let repeat_calls = std::cell::Cell::new(0usize);
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
@@ -1580,6 +1582,24 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let short = short_name(&call.name);
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
+                let sig = format!("{}\0{}", call.name, call.args);
+                let repeats = if *last_call_sig.borrow() == sig {
+                    let n = repeat_calls.get() + 1;
+                    repeat_calls.set(n);
+                    n
+                } else {
+                    *last_call_sig.borrow_mut() = sig;
+                    repeat_calls.set(1);
+                    1
+                };
+                if rounds == usize::MAX && repeats >= 8 {
+                    let msg = format!(
+                        "NOT called. Identical tool call '{}' repeated {} times in a row — stop repeating it and either change approach or conclude.",
+                        call.name, repeats
+                    );
+                    (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: false, summary: first_line(&msg), path: None, added: None, removed: None, diff: None });
+                    return (msg, false);
+                }
                 let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
                     .flatten();
