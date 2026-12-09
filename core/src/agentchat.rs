@@ -24,8 +24,16 @@ pub const MEMORY_MAX: usize = 1500;
 /// The money limit of an agent that a session or a factory creates when it names none, and the most it may name.
 const CREATE_BUDGET_DEFAULT: f64 = 2.0;
 const CREATE_BUDGET_MAX: f64 = 10.0;
-const MESSAGE_MAX: usize = 2000;
-const REPLY_MAX: usize = 1500;
+const MESSAGE_MAX: usize = 16_000;
+const REPLY_MAX: usize = 12_000;
+
+fn effective_blob_rounds(max_steps: usize) -> usize {
+    if max_steps == 0 || max_steps == 12 {
+        80
+    } else {
+        max_steps.clamp(2, 200)
+    }
+}
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -414,7 +422,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let before = history.len();
         history.push(crate::llm::user_message(&user_text));
         let mut usage = crate::llm::Usage::default();
-        let rounds = spec.max_steps.clamp(2, 30);
+        let rounds = effective_blob_rounds(spec.max_steps);
         let drawn = std::cell::Cell::new(false);
         let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let out = crate::route::with_role(role, || crate::llm::run_loop_stream(&model, &system, &mut history, &tools, rounds, cancel, &mut usage,
@@ -446,7 +454,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                     failed_tools.borrow_mut().push(format!("{}: {}", short, summary));
                 }
                 (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
-                log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(120).collect::<String>(), "ok": called.1, "summary": summary}));
+                log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(260).collect::<String>(), "ok": called.1, "summary": summary}));
                 activity(ctx, name, "thinking", "");
                 called
             },
@@ -456,6 +464,30 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}
             })));
+        let out = match out {
+            Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
+                history.push(crate::llm::user_message(
+                    "Du hast das Tool-Rundenlimit für diesen Zug erreicht. Rufe keine weiteren Werkzeuge auf. Fasse jetzt alle bereits gewonnenen Ergebnisse, geänderten Dateien und ggf. offenen Punkte klar und vollständig zusammen."
+                ));
+                match crate::llm::chat_stream(&model, &system, &history, &[], cancel, Some(&mut |piece| match piece {
+                    crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())); }
+                    crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
+                    crate::llm::Piece::Usage { .. } => {}
+                })) {
+                    Ok(reply) if !reply.text.trim().is_empty() => {
+                        usage.tokens_in += reply.tokens_in;
+                        usage.tokens_out += reply.tokens_out;
+                        history.push(reply.message);
+                        Ok(reply.text)
+                    }
+                    _ => Ok(format!(
+                        "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
+                        rounds, usage.steps
+                    )),
+                }
+            }
+            other => other,
+        };
         // The finished text replaces the pieces on the screen; a model that does not stream gets its answer here.
         if let Ok(answer) = &out {
             let _ = drawn.get();
@@ -988,7 +1020,7 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
         spec.budget_eur = b.clamp(0.0, 100.0);
     }
     if let Some(st) = a["max_steps"].as_u64() {
-        spec.max_steps = (st as usize).clamp(2, 30);
+        spec.max_steps = (st as usize).clamp(2, 200);
     }
     crate::agents::save(ctx, &spec)?;
     Ok(format!("Configured ${}: model='{}', thinking='{}', role='{}', budget={} EUR.",
@@ -1365,7 +1397,7 @@ mod tests {
             (json!({"name": "x1", "role": "lead", "user_desktop": true}), "switches of the person"),
             (json!({"name": "x1", "role": "lead", "execution_host": "hosted"}), "needs the person"),
             (json!({"name": "x1", "role": "lead", "allowed_apps": ["terminal"]}), "browser_sandbox"),
-            (json!({"name": "x1", "role": "lead", "max_steps": 99}), "max_steps is between"),
+            (json!({"name": "x1", "role": "lead", "max_steps": 999}), "max_steps is between"),
         ] {
             assert!(tool_create(&ctx, &args).unwrap_err().contains(want), "{} -> {:?}", args, tool_create(&ctx, &args));
             assert!(crate::agents::entry(&ctx, "x1").is_none());
@@ -1767,5 +1799,15 @@ mod tests {
             "via_graph": true
         })).unwrap();
         assert!(code_reply.contains("src/auth.rs"), "reply={code_reply}");
+    }
+
+    #[test]
+    fn resilient_blob_round_budget_upgrades_legacy_12_and_avoids_truncation() {
+        assert_eq!(effective_blob_rounds(12), 80);
+        assert_eq!(effective_blob_rounds(0), 80);
+        assert_eq!(effective_blob_rounds(150), 150);
+        assert_eq!(effective_blob_rounds(999), 200);
+        assert!(MESSAGE_MAX >= 12_000);
+        assert!(REPLY_MAX >= 10_000);
     }
 }
