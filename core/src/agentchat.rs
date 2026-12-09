@@ -66,6 +66,17 @@ pub fn should_use_small_model(text: &str, history_len: usize, auto_route_on: boo
     if trimmed.chars().count() > 2_400 || history_len >= 24 {
         return false;
     }
+    // Follow-up questions referencing prior turns, unfinished steps, or errors must not be downgraded to a weak model.
+    if history_len > 0 {
+        const FOLLOWUP_CUES: &[&str] = &[
+            "rest", "weiter", "was gerade", "nicht ging", "ging nicht", "fehl", "fehler",
+            "warum", "kaputt", "falsch", "daran", "davon", "noch offen", "offen", "vorher",
+            "gerade eben", "eben ", "letzte", "resume", "continue", "remaining",
+        ];
+        if FOLLOWUP_CUES.iter().any(|cue| lower.contains(cue)) {
+            return false;
+        }
+    }
     true
 }
 
@@ -286,6 +297,69 @@ fn save_history(ctx: &Ctx, name: &str, kind: &str, model: &str, messages: &[Valu
     let _ = crate::fslock::write_atomic(&history_path(ctx, name), v.to_string().as_bytes());
 }
 
+/// Surfaces recent visible `conversation.jsonl` turns/inbox messages that are missing from `history.json`
+/// (e.g., from older failed turns or delegated messages), so existing Blobs retain seamless continuity.
+fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], current_user_raw: &str) -> Option<String> {
+    let items = conversation(ctx, name, 16);
+    if items.is_empty() {
+        return None;
+    }
+    let hist_blob = serde_json::to_string(history).unwrap_or_default();
+    let cur_trimmed = current_user_raw.trim();
+    let mut skipped_trailing_cur = false;
+    let mut lines: Vec<String> = Vec::new();
+    for item in items.iter().rev() {
+        let role = item["role"].as_str().unwrap_or("");
+        if role != "user" && role != "agent" {
+            continue;
+        }
+        let text = item["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !skipped_trailing_cur && role == "user" && text == cur_trimmed {
+            skipped_trailing_cur = true;
+            continue;
+        }
+        let needle: String = text.chars().take(48).collect();
+        if !needle.is_empty() && hist_blob.contains(&needle) {
+            continue;
+        }
+        let who = if role == "user" {
+            let from = item["from"].as_str().unwrap_or("person");
+            if from == "person" { "Nutzer".to_string() } else { format!("Auftrag von {}", from) }
+        } else {
+            "Antwort/Status".to_string()
+        };
+        let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(360).collect();
+        lines.push(format!("- {}: {}", who, snippet));
+        if lines.len() >= 8 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let joined = lines.join("\n");
+    let capped: String = joined.chars().take(2_400).collect();
+    Some(format!(
+        "[Sichtbarer Vorverlauf aus diesem Chat (ergänzt für Kontinuität) — bitte nahtlos daran anknüpfen]:\n{}",
+        capped
+    ))
+}
+
+/// Formats a concise synthetic assistant summary for failed/partial turns so `history.json` stays aligned with `conversation.jsonl`.
+fn failed_turn_history_summary(err: &str, executed_tools: &[String]) -> String {
+    let mut s = format!("[Unvollständiger vorheriger Schritt — Fehler: {}.", err.trim());
+    if !executed_tools.is_empty() {
+        let sample: Vec<&str> = executed_tools.iter().rev().take(6).rev().map(String::as_str).collect();
+        s.push_str(&format!(" Ausgeführte Werkzeuge ({} gesamt, zuletzt: {}).", executed_tools.len(), sample.join(", ")));
+    }
+    s.push_str(" Bitte nutze diese Information als Kontext bei Rückfragen.]");
+    s
+}
+
 /// Records one deduplicated Blob self-reflection triple `(trigger, cause, rule)` after a turn (§8.2).
 pub(crate) fn record_turn_reflection(ctx: &Ctx, blob: &str, user_text: &str, result: &Result<String, String>, failed_tools: &[String]) {
     let (ok, detail, output) = if let Some(first_fail) = failed_tools.first() {
@@ -435,9 +509,14 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let mut active_model = model.clone();
     let result: Result<String, String> = if crate::llm::is_api(&kind) {
         let (old_kind, mut history) = load_history(ctx, name);
+        let continuity = recent_conversation_continuity(ctx, name, &history, text);
         // Decide weak small-model auto-routing BEFORE converting history so conversion runs once in the target wire format.
+        // Never downgrade if recent visible chat history had to be healed for continuity (e.g. a prior failed turn).
         let mut using_small = false;
-        let weak_candidate = if spec.model.is_empty() && should_use_small_model(text, history.len(), blob_auto_route, &spec.model) {
+        let weak_candidate = if spec.model.is_empty()
+            && continuity.is_none()
+            && should_use_small_model(text, history.len(), blob_auto_route, &spec.model)
+        {
             let w = &ctx.cfg["weak"];
             let valid = w["model"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
                 && crate::llm::is_api(crate::llm::kind_of(w))
@@ -476,15 +555,21 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
-        let (tools, mut active_system) = crate::calibrate::shape_tools(&active_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
+        let mut base_sys = system_prompt(ctx, &spec, role, &user_text);
+        if let Some(cont) = &continuity {
+            base_sys.push('\n');
+            base_sys.push_str(cont);
+        }
+        let (tools, mut active_system) = crate::calibrate::shape_tools(&active_model, full.clone(), base_sys.clone());
         let mut before = history.len();
-        history.push(crate::llm::user_message(&user_text));
+        crate::llm::append_user_or_merge(&mut history, &active_kind, &user_text);
         let mut usage = crate::llm::Usage::default();
         let mut prior_in = 0u64;
         let mut prior_out = 0u64;
         let rounds = effective_blob_rounds(spec.max_steps);
         let drawn = std::cell::Cell::new(false);
         let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let executed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let exec_tool = |call: &crate::llm::ToolCall, lazy: &mut Option<crate::tools::Lazy>| {
             drawn.set(false);
             let typed;
@@ -496,6 +581,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             }
             let detail = crate::backend::tool_detail(&call.args);
             let short = crate::backend::short_name(&call.name);
+            executed_tools.borrow_mut().push(if detail.is_empty() { short.clone() } else { format!("{}({})", short, detail.chars().take(40).collect::<String>()) });
             (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
             activity(ctx, name, activity_of(&call.name, &call.args), &format!("{} {}", short, detail));
             let run = || if allowed.iter().any(|n| n == &call.name) {
@@ -538,6 +624,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
             usage = crate::llm::Usage::default();
             failed_tools.borrow_mut().clear();
+            executed_tools.borrow_mut().clear();
 
             history.truncate(before);
             let esc_kind = crate::llm::kind_of(&base_model).to_string();
@@ -546,12 +633,12 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 history = crate::histconv::convert(&history, &active_kind, &esc_kind).unwrap_or_default();
             }
             before = history.len();
-            history.push(crate::llm::user_message(&user_text));
+            crate::llm::append_user_or_merge(&mut history, &esc_kind, &user_text);
             active_model = base_model.clone();
             active_kind = esc_kind;
             active_model_name = esc_name;
             crate::crew::set(ctx, name, role, &active_model, "working");
-            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&active_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
+            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&active_model, full.clone(), base_sys);
             active_system = esc_sys;
             let mut esc_lazy = crate::tools::Lazy::new(&active_model, &full);
             crate::route::with_role(role, || crate::llm::run_loop_stream(&active_model, &active_system, &mut history, &esc_tools, rounds, cancel, &mut usage,
@@ -619,8 +706,12 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
             Ok(_) => save_history(ctx, name, &active_kind, &active_model_name, &history),
-            Err(_) => {
+            Err(err_msg) => {
+                // Preserve a clean user+assistant summary pair so failed/aborted turns remain in Blob memory.
                 history.truncate(before);
+                crate::llm::append_user_or_merge(&mut history, &active_kind, &user_text);
+                let summary = failed_turn_history_summary(err_msg, &executed_tools.borrow());
+                history.push(crate::llm::assistant_message(&active_kind, &summary));
                 save_history(ctx, name, &active_kind, &active_model_name, &history);
             }
         }
@@ -2078,5 +2169,46 @@ mod tests {
         // Graph path traversal rejected
         let trav_err = tool_mesh_request(&ctx, &json!({"target": "graph:..\\..\\escape", "task": "x", "action": "write"})).unwrap_err();
         assert!(trav_err.contains("traversal"), "{trav_err}");
+    }
+
+    #[test]
+    fn failed_turn_preserves_summary_and_heals_continuity_and_skips_weak_downgrade_for_followups() {
+        assert!(!should_use_small_model("Der rest das was gerade nicht ging?", 2, true, ""));
+        assert!(should_use_small_model("Pruefe README.md", 0, true, ""));
+
+        let (mut ctx, seen) = project("failcont", vec![
+            (400, r#"{"error":{"message":"bad request"}}"#.to_string()),
+            (400, r#"{"error":{"message":"bad request"}}"#.to_string()),
+            say("Hier ist der fehlende Rest aus deinem vorherigen Auftrag."),
+        ]);
+        store(&ctx, &["eins"]);
+
+        // 1. Failed turn preserves a clean user+assistant summary pair in history.json instead of wiping it.
+        let err = send_message(&ctx, "eins", "Bewerte den Prototypen von 1 bis 10", None, &mut |_| {}).unwrap_err();
+        assert!(err.contains("bad request") || !err.is_empty(), "{err}");
+        let (_, hist) = load_history(&ctx, "eins");
+        assert_eq!(hist.len(), 2, "failed turn must preserve user+assistant summary pair: {:?}", hist);
+        assert!(hist[0]["content"].as_str().unwrap_or("").contains("Bewerte den Prototypen"));
+        assert!(hist[1]["content"].as_str().unwrap_or("").contains("Unvollständiger vorheriger Schritt"));
+
+        // 2. recent_conversation_continuity surfaces missing entries when history.json is empty/out-of-sync.
+        save_history(&ctx, "eins", "openai", "main-pro", &[]);
+        let cont = recent_conversation_continuity(&ctx, "eins", &[], "Der rest das was gerade nicht ging?")
+            .expect("missing conversation.jsonl turns should produce continuity summary");
+        assert!(cont.contains("Bewerte den Prototypen"), "{cont}");
+
+        // 3. Follow-up turn receives continuity context in system prompt and succeeds cleanly.
+        ctx.cfg["weak"] = json!({
+            "kind": "openai",
+            "base_url": ctx.cfg["main"]["base_url"],
+            "model": "weak-tiny",
+            "api_key_env": ""
+        });
+        let r = send_message(&ctx, "eins", "Der rest das was gerade nicht ging?", None, &mut |_| {}).unwrap();
+        assert!(r.contains("fehlende Rest"), "{r}");
+        let reqs = seen.lock().unwrap();
+        let last_req = &reqs[reqs.len() - 1];
+        let body_str = last_req.body.to_string();
+        assert!(body_str.contains("Bewerte den Prototypen"), "follow-up should include healed continuity: {}", body_str);
     }
 }
