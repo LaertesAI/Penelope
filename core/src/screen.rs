@@ -28,10 +28,14 @@ struct Bridge {
     tools: Vec<Value>,
 }
 
-/// One ScreenCodec process per signature. The signature holds the display and the actor, so two agents on two
-/// displays do not kill each other's process, and a call of one actor never waits for the call of another.
+/// One shared ScreenCodec process per display/configuration signature. The signature excludes the caller
+/// actor slug so all Agents / Blobs sharing a display reuse a single ScreenCodec process and shared snapshot cache,
+/// supporting arbitrarily many concurrent cursors without multiplying processes.
 type Slot = Arc<Mutex<Option<Bridge>>>;
 static BRIDGES: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+static SHARED_READ_CACHE: Mutex<Option<HashMap<String, (std::time::Instant, String)>>> = Mutex::new(None);
+
+const SHARED_READ_TTL: Duration = Duration::from_millis(750);
 
 fn slot_for(signature: &str) -> Slot {
     let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,10 +76,10 @@ fn command_of(ctx: &Ctx) -> Option<(String, Vec<String>)> {
 
 fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
-    format!("{}|{}|{}|{}|{}|{}|{}|display={}|actor={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
+    format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
             ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""), ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off"),
             ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off"),
-            ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default(), actor.slug())
+            ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default())
 }
 
 /// The environment of a program on an agent's display: that X display only, no Wayland, no Hyprland. An empty
@@ -90,6 +94,10 @@ fn on_display(cmd: &mut Command, display: &str) {
 /// The folder of the second confirmation channel of one actor.
 pub fn confirm_dir_of(actor: &Actor) -> PathBuf {
     crate::autoroute::state_dir().join("screen-confirm").join(actor.slug())
+}
+
+pub fn shared_cache_dir() -> PathBuf {
+    crate::autoroute::state_dir().join("screencodec-cache")
 }
 
 fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
@@ -121,9 +129,12 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         on_display(&mut cmd, display);
         cmd.env("SDL_MCP_SHOW", "1");
     }
+    let cache_dir = shared_cache_dir();
+    let _ = std::fs::create_dir_all(&cache_dir);
     cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
         .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
         .env("SDL_MCP_INPUT_CMD", input_cmd)
+        .env("SDL_MCP_CACHE_DIR", &cache_dir)
         .env("SDL_MCP_CONFIRM_DIR", &confirm)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}", command, e))?;
@@ -229,18 +240,50 @@ pub fn tools(ctx: &Ctx) -> Result<Vec<(String, String)>, String> {
     with_bridge(ctx, &mut |b| Ok(b.tools.iter().map(|t| (t["name"].as_str().unwrap_or("").to_string(), t["description"].as_str().unwrap_or("").to_string())).collect()))
 }
 
-/// Calls one ScreenCodec tool by its own name. The tool has to be on the list of the server.
+/// Calls one ScreenCodec tool by its own name on the shared per-display instance.
+/// Read-only `screen` / `desktop` snapshots are briefly shared across concurrent actors (750ms) and invalidated on input.
 pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
     if name.is_empty() {
         return Err("NOT done. Give the ScreenCodec tool name.".to_string());
     }
-    with_bridge(ctx, &mut |b| {
+    let actor = crate::cursor::current();
+    let cache_key = format!("{}|{}|{}", actor.display.as_deref().unwrap_or("default"), name, args);
+    let is_read = matches!(name, "screen" | "desktop")
+        && !args["full"].as_bool().unwrap_or(false)
+        && args["code"].as_str().unwrap_or("").is_empty();
+    let is_mutating = matches!(name, "click" | "type" | "select" | "key" | "scroll" | "desktop_click" | "open" | "confirm");
+
+    if is_read {
+        let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, cached)) = map.get_or_insert_with(HashMap::new).get(&cache_key) {
+            if ts.elapsed() < SHARED_READ_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    if is_mutating {
+        let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut() {
+            m.clear();
+        }
+    }
+
+    let out = with_bridge(ctx, &mut |b| {
         if !b.tools.iter().any(|t| t["name"].as_str() == Some(name)) {
             let names = b.tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ");
             return Err(format!("NOT done. ScreenCodec has no tool {}. Its tools: {}.", name, names));
         }
         b.call(name, args.clone())
-    })
+    });
+
+    if is_read {
+        if let Ok(ref txt) = out {
+            let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_or_insert_with(HashMap::new)
+                .insert(cache_key, (std::time::Instant::now(), txt.clone()));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1439,6 +1482,24 @@ for line in sys.stdin:
         assert!(!Path::new(&format!("/tmp/.X11-unix/X{}", name.trim_start_matches(':'))).exists(), "the socket of {} is still there", name);
         let state: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("agents/desktops/xvfbtest/state.json")).unwrap()).unwrap();
         assert!(state["display"].is_null() && state["pid"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actors_on_same_display_share_single_screencodec_signature() {
+        let dir = std::env::temp_dir().join(format!("penelope-shared-sc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        let blob_a = Actor::agent("blob-alpha", None);
+        let blob_b = Actor::agent("blob-beta", None);
+        let virt_a = Actor::agent("virt-a", Some(":98".into()));
+        let virt_b = Actor::agent("virt-b", Some(":99".into()));
+
+        assert_eq!(signature_of(&ctx, &blob_a), signature_of(&ctx, &blob_b));
+        assert_ne!(signature_of(&ctx, &virt_a), signature_of(&ctx, &virt_b));
+        assert_ne!(signature_of(&ctx, &blob_a), signature_of(&ctx, &virt_a));
         let _ = fs::remove_dir_all(&dir);
     }
 }
