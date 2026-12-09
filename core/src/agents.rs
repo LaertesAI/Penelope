@@ -297,7 +297,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing", "auto_route"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -1132,7 +1132,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let mut usage = crate::llm::Usage::default();
     let rounds = if crate::eval::in_eval_task() {
         spec.max_steps.max(2)
-    } else if spec.max_steps == 0 || spec.max_steps == 12 {
+    } else if spec.max_steps == 0 {
         80
     } else {
         spec.max_steps.clamp(2, 200)
@@ -1142,16 +1142,27 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     }, &mut |_| {}));
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
-            history.push(crate::llm::user_message(
-                "Round limit reached. Do not call more tools. Summarize all observed findings, edited files, and open points concisely now."
-            ));
+            crate::llm::append_user_or_merge(
+                &mut history,
+                crate::llm::kind_of(&model),
+                "Round limit reached. Do not call more tools. Summarize all observed findings, edited files, and open points concisely now.",
+            );
             match crate::llm::chat_cancel(&model, &system, &history, &[], cancel) {
-                Ok(reply) if !reply.text.trim().is_empty() => {
+                Ok(reply) => {
                     usage.tokens_in += reply.tokens_in;
+                    usage.cache_read_in += reply.cache_read_in;
+                    usage.cache_write_in += reply.cache_write_in;
                     usage.tokens_out += reply.tokens_out;
-                    Ok(reply.text)
+                    if !reply.text.trim().is_empty() {
+                        Ok(reply.text)
+                    } else {
+                        Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps))
+                    }
                 }
-                _ => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps)),
+                Err(e2) if e2 == "stopped" || cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
+                    Err("stopped".to_string())
+                }
+                Err(_) => Ok(format!("Partial summary after {} rounds ({} steps completed).", rounds, usage.steps)),
             }
         }
         other => other,
@@ -1719,5 +1730,21 @@ mod tests {
         let w = waves(&steps, 2);
         let names: Vec<&str> = w.iter().flat_map(|wave| wave.iter().map(|&i| steps[i].name.as_str())).collect();
         assert_eq!(names, vec!["plan", "work", "check", "report"], "{:?}", w);
+    }
+
+    #[test]
+    fn save_preserves_last_sync_and_auto_route() {
+        let dir = std::env::temp_dir().join(format!("penelope-agent-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let spec = parse("$host1(role=worker)").unwrap();
+        save(&ctx, &spec).unwrap();
+        set_auto_route(&ctx, "host1", false).unwrap();
+        patch_entry(&ctx, "host1", |e| { e["last_sync"] = json!(1_700_000_123u64); }).unwrap();
+        save(&ctx, &spec).unwrap();
+        let ent = entry(&ctx, "host1").unwrap();
+        assert_eq!(ent["last_sync"], json!(1_700_000_123u64));
+        assert_eq!(ent["auto_route"], json!(false));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -354,7 +354,7 @@ fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str
     if list.is_empty() {
         return Err(format!("NOT posted. No team '{}'.", team));
     }
-    if !harness && (from == HARNESS || (!list.iter().any(|m| m == from) && !from.starts_with("session-"))) {
+    if !harness && (from == HARNESS || (!list.iter().any(|m| m == from) && !from.starts_with("session-") && !from.starts_with("factory-"))) {
         return Err(format!("NOT posted. '{}' is not in team '{}'.", from, team));
     }
     let to = to.trim();

@@ -35,6 +35,21 @@ fn effective_blob_rounds(max_steps: usize) -> usize {
     }
 }
 
+thread_local! {
+    /// Tracks cross-agent `mesh_request` forwarding hops so `A -> B -> A` cannot loop indefinitely.
+    static MESH_HOP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn with_mesh_hop<T>(hop: u32, f: impl FnOnce() -> T) -> T {
+    let prev = MESH_HOP.with(|c| { let p = c.get(); c.set(hop); p });
+    struct Reset(u32);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_HOP.with(|c| c.set(self.0)); }
+    }
+    let _g = Reset(prev);
+    f()
+}
+
 /// Decides whether a Blob turn should automatically use the smaller token-saving model (`weak`).
 pub fn should_use_small_model(text: &str, history_len: usize, auto_route_on: bool, explicit_model: &str) -> bool {
     if !auto_route_on || !explicit_model.trim().is_empty() {
@@ -416,10 +431,33 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     activity(ctx, name, "thinking", "");
     let events = std::cell::RefCell::new(on);
     let mut report = Report::default();
+    let mut prior_eur = 0.0f64;
+    let mut active_model = model.clone();
     let result: Result<String, String> = if crate::llm::is_api(&kind) {
         let (old_kind, mut history) = load_history(ctx, name);
-        if !history.is_empty() && old_kind != kind {
-            history = crate::histconv::convert(&history, &old_kind, &kind).unwrap_or_default();
+        // Decide weak small-model auto-routing BEFORE converting history so conversion runs once in the target wire format.
+        let mut using_small = false;
+        let weak_candidate = if spec.model.is_empty() && should_use_small_model(text, history.len(), blob_auto_route, &spec.model) {
+            let w = &ctx.cfg["weak"];
+            let valid = w["model"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
+                && crate::llm::is_api(crate::llm::kind_of(w))
+                && crate::crew::family_of(w).is_none();
+            let distinct = w["model"] != base_model["model"]
+                || crate::llm::kind_of(w) != crate::llm::kind_of(&base_model)
+                || w["base_url"] != base_model["base_url"];
+            (valid && distinct).then(|| w.clone())
+        } else {
+            None
+        };
+        if let Some(mut weak_m) = weak_candidate {
+            weak_m["effort"] = json!("low");
+            active_model = weak_m;
+            using_small = true;
+        }
+        let mut active_kind = crate::llm::kind_of(&active_model).to_string();
+        let mut active_model_name = active_model["model"].as_str().unwrap_or(&model_name).to_string();
+        if !history.is_empty() && old_kind != active_kind {
+            history = crate::histconv::convert(&history, &old_kind, &active_kind).unwrap_or_default();
         }
         if crate::compact::over_threshold(ctx, &history) {
             match crate::compact::compact(ctx, &history) {
@@ -427,24 +465,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 Err(_) => { crate::compact::clip_old_results(&mut history, true); }
             }
         }
-        // Automatically save tokens on routine Blob turns by routing to the smaller `weak` API model when enabled.
-        let mut using_small = false;
-        let weak_candidate = if spec.model.is_empty() && should_use_small_model(text, history.len(), blob_auto_route, &spec.model) {
-            crate::route::model_for(ctx, "weak").cloned().filter(|w| crate::llm::is_api(crate::llm::kind_of(w)))
-        } else {
-            None
-        };
-        if let Some(mut weak_m) = weak_candidate {
-            weak_m["effort"] = json!("low");
-            model = weak_m;
-            using_small = true;
-        }
-        let active_model_name = model["model"].as_str().unwrap_or(&model_name).to_string();
-        let active_kind = crate::llm::kind_of(&model).to_string();
-        if using_small && old_kind != active_kind && !history.is_empty() {
-            history = crate::histconv::convert(&history, &old_kind, &active_kind).unwrap_or_default();
-        }
-        crate::crew::set(ctx, name, role, &model, "working");
+        crate::crew::set(ctx, name, role, &active_model, "working");
         let mut full: Vec<Value> = crate::mcp::tool_specs_for(&c, role).as_array().cloned().unwrap_or_default();
         // Every request of a turn carries the schema of every tool, about 13,500 input tokens for the whole set, against
         // about 100 tokens for the team lines. A turn that a message starts (a team pump, the inbox) therefore gets the lean
@@ -455,89 +476,87 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
-        let (tools, system) = crate::calibrate::shape_tools(&model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
-        let mut lazy = crate::tools::Lazy::new(&model, &full);
-        let before = history.len();
+        let (tools, mut active_system) = crate::calibrate::shape_tools(&active_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
+        let mut before = history.len();
         history.push(crate::llm::user_message(&user_text));
         let mut usage = crate::llm::Usage::default();
+        let mut prior_in = 0u64;
+        let mut prior_out = 0u64;
         let rounds = effective_blob_rounds(spec.max_steps);
         let drawn = std::cell::Cell::new(false);
         let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let out = crate::route::with_role(role, || crate::llm::run_loop_stream(&model, &system, &mut history, &tools, rounds, cancel, &mut usage,
+        let exec_tool = |call: &crate::llm::ToolCall, lazy: &mut Option<crate::tools::Lazy>| {
+            drawn.set(false);
+            let typed;
+            let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
+            if call.name == crate::calibrate::DESCRIBE {
+                if let Some(l) = lazy.as_mut() {
+                    return l.call(ctx, &call.name, &call.args, || (String::new(), false));
+                }
+            }
+            let detail = crate::backend::tool_detail(&call.args);
+            let short = crate::backend::short_name(&call.name);
+            (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
+            activity(ctx, name, activity_of(&call.name, &call.args), &format!("{} {}", short, detail));
+            let run = || if allowed.iter().any(|n| n == &call.name) {
+                crate::tools::dispatch_retry(&c, role, &call.name, &call.args)
+            } else {
+                (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
+            };
+            let called = match lazy.as_mut() {
+                Some(l) => l.call(ctx, &call.name, &call.args, run),
+                None => run(),
+            };
+            let summary = crate::backend::first_line(&called.0);
+            if !called.1 {
+                failed_tools.borrow_mut().push(format!("{}: {}", short, summary));
+            }
+            (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
+            log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(260).collect::<String>(), "ok": called.1, "summary": summary}));
+            activity(ctx, name, "thinking", "");
+            called
+        };
+        let mut lazy = crate::tools::Lazy::new(&active_model, &full);
+        let out = crate::route::with_role(role, || crate::llm::run_loop_stream(&active_model, &active_system, &mut history, &tools, rounds, cancel, &mut usage,
             &mut |_| None, &mut || None,
-            &mut |call| {
-                drawn.set(false);
-                let typed;
-                let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
-                if call.name == crate::calibrate::DESCRIBE {
-                    if let Some(l) = lazy.as_mut() {
-                        return l.call(ctx, &call.name, &call.args, || (String::new(), false));
-                    }
-                }
-                let detail = crate::backend::tool_detail(&call.args);
-                let short = crate::backend::short_name(&call.name);
-                (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
-                activity(ctx, name, activity_of(&call.name, &call.args), &format!("{} {}", short, detail));
-                let run = || if allowed.iter().any(|n| n == &call.name) {
-                    crate::tools::dispatch_retry(&c, role, &call.name, &call.args)
-                } else {
-                    (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
-                };
-                let called = match lazy.as_mut() {
-                    Some(l) => l.call(ctx, &call.name, &call.args, run),
-                    None => run(),
-                };
-                let summary = crate::backend::first_line(&called.0);
-                if !called.1 {
-                    failed_tools.borrow_mut().push(format!("{}: {}", short, summary));
-                }
-                (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
-                log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(260).collect::<String>(), "ok": called.1, "summary": summary}));
-                activity(ctx, name, "thinking", "");
-                called
-            },
+            &mut |call| exec_tool(call, &mut lazy),
             &mut |t| { drawn.set(false); (*events.borrow_mut())(Event::Text(t.to_string())) },
             Some(&mut |piece| match piece {
                 crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}
             })));
-        // Auto-escalate once from smaller model to main model if small model hit a non-cancel failure or >= 3 tool errors.
-        let mut final_kind = active_kind;
-        let mut final_model_name = active_model_name;
+        // Auto-escalate once from smaller model to main model when small model fails (without discarding a completed Ok reply).
+        let is_cancelled = || cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
         let needs_escalate = using_small
-            && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false)
-            && (matches!(&out, Err(e) if !e.starts_with("stopped after ")) || failed_tools.borrow().len() >= 3);
+            && !is_cancelled()
+            && matches!(&out, Err(e) if !e.starts_with("stopped after ") && e != "stopped");
         let out = if needs_escalate {
+            crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
+            prior_in += usage.tokens_in;
+            prior_out += usage.tokens_out;
+            prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
+            usage = crate::llm::Usage::default();
+            failed_tools.borrow_mut().clear();
+
             history.truncate(before);
             let esc_kind = crate::llm::kind_of(&base_model).to_string();
             let esc_name = base_model["model"].as_str().unwrap_or(&model_name).to_string();
-            if esc_kind != final_kind && !history.is_empty() {
-                history = crate::histconv::convert(&history, &final_kind, &esc_kind).unwrap_or_default();
+            if esc_kind != active_kind && !history.is_empty() {
+                history = crate::histconv::convert(&history, &active_kind, &esc_kind).unwrap_or_default();
             }
+            before = history.len();
             history.push(crate::llm::user_message(&user_text));
-            final_kind = esc_kind;
-            final_model_name = esc_name;
-            crate::crew::set(ctx, name, role, &base_model, "working");
-            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&base_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
-            crate::route::with_role(role, || crate::llm::run_loop_stream(&base_model, &esc_sys, &mut history, &esc_tools, rounds, cancel, &mut usage,
+            active_model = base_model.clone();
+            active_kind = esc_kind;
+            active_model_name = esc_name;
+            crate::crew::set(ctx, name, role, &active_model, "working");
+            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&active_model, full.clone(), system_prompt(ctx, &spec, role, &user_text));
+            active_system = esc_sys;
+            let mut esc_lazy = crate::tools::Lazy::new(&active_model, &full);
+            crate::route::with_role(role, || crate::llm::run_loop_stream(&active_model, &active_system, &mut history, &esc_tools, rounds, cancel, &mut usage,
                 &mut |_| None, &mut || None,
-                &mut |call| {
-                    let typed;
-                    let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
-                    let detail = crate::backend::tool_detail(&call.args);
-                    let short = crate::backend::short_name(&call.name);
-                    (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: detail.clone() });
-                    let called = if allowed.iter().any(|n| n == &call.name) {
-                        crate::tools::dispatch_retry(&c, role, &call.name, &call.args)
-                    } else {
-                        (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
-                    };
-                    let summary = crate::backend::first_line(&called.0);
-                    (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: called.1, summary: summary.clone(), path: None, added: None, removed: None, diff: None });
-                    log_item(ctx, name, json!({"role": "tool", "name": short, "detail": detail.chars().take(260).collect::<String>(), "ok": called.1, "summary": summary}));
-                    called
-                },
+                &mut |call| exec_tool(call, &mut esc_lazy),
                 &mut |t| { drawn.set(false); (*events.borrow_mut())(Event::Text(t.to_string())) },
                 Some(&mut |piece| match piece {
                     crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
@@ -548,25 +567,43 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             out
         };
         let out = match out {
-            Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
-                history.push(crate::llm::user_message(
-                    "Du hast das Tool-Rundenlimit für diesen Zug erreicht. Rufe keine weiteren Werkzeuge auf. Fasse jetzt alle bereits gewonnenen Ergebnisse, geänderten Dateien und ggf. offenen Punkte klar und vollständig zusammen."
-                ));
-                match crate::llm::chat_stream(&model, &system, &history, &[], cancel, Some(&mut |piece| match piece {
+            Err(e) if e.starts_with("stopped after ") && !is_cancelled() => {
+                crate::llm::append_user_or_merge(
+                    &mut history,
+                    &active_kind,
+                    "Du hast das Tool-Rundenlimit für diesen Zug erreicht. Rufe keine weiteren Werkzeuge auf. Fasse jetzt alle bereits gewonnenen Ergebnisse, geänderten Dateien und ggf. offenen Punkte klar und vollständig zusammen.",
+                );
+                match crate::llm::chat_stream(&active_model, &active_system, &history, &[], cancel, Some(&mut |piece| match piece {
                     crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())); }
                     crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                     crate::llm::Piece::Usage { .. } => {}
                 })) {
-                    Ok(reply) if !reply.text.trim().is_empty() => {
+                    Ok(reply) => {
                         usage.tokens_in += reply.tokens_in;
+                        usage.cache_read_in += reply.cache_read_in;
+                        usage.cache_write_in += reply.cache_write_in;
                         usage.tokens_out += reply.tokens_out;
-                        history.push(reply.message);
-                        Ok(reply.text)
+                        if !reply.text.trim().is_empty() {
+                            history.push(reply.message);
+                            Ok(reply.text)
+                        } else {
+                            let fb = format!(
+                                "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
+                                rounds, usage.steps
+                            );
+                            history.push(crate::llm::assistant_message(&active_kind, &fb));
+                            Ok(fb)
+                        }
                     }
-                    _ => Ok(format!(
-                        "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
-                        rounds, usage.steps
-                    )),
+                    Err(e2) if e2 == "stopped" || is_cancelled() => Err("stopped".to_string()),
+                    Err(_) => {
+                        let fb = format!(
+                            "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
+                            rounds, usage.steps
+                        );
+                        history.push(crate::llm::assistant_message(&active_kind, &fb));
+                        Ok(fb)
+                    }
                 }
             }
             other => other,
@@ -576,26 +613,27 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             let _ = drawn.get();
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
-        report.tokens_in = usage.tokens_in;
-        report.tokens_out = usage.tokens_out;
-        crate::cost::record(ctx, role, &final_model_name, usage.tokens_in, usage.tokens_out);
+        report.tokens_in = prior_in + usage.tokens_in;
+        report.tokens_out = prior_out + usage.tokens_out;
+        crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
+        prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
-            Ok(_) => save_history(ctx, name, &final_kind, &final_model_name, &history),
+            Ok(_) => save_history(ctx, name, &active_kind, &active_model_name, &history),
             Err(_) => {
                 history.truncate(before);
-                save_history(ctx, name, &final_kind, &final_model_name, &history);
+                save_history(ctx, name, &active_kind, &active_model_name, &history);
             }
         }
         record_turn_reflection(ctx, name, &user_text, &out, &failed_tools.borrow());
         out
     } else {
-        crate::crew::set(ctx, name, role, &model, "working");
+        crate::crew::set(ctx, name, role, &active_model, "working");
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
         let recent: Vec<Value> = conversation(ctx, name, 14);
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
         let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
-        let out = crate::agents::claude_task(&c, &system_spec, &step, &model, &digest);
+        let out = crate::agents::claude_task(&c, &system_spec, &step, &active_model, &digest);
         let mapped = match out {
             Ok(d) => {
                 report.tokens_in = d.tokens_in;
@@ -609,7 +647,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         mapped
     };
     crate::gates::save_session(ctx, &session, crate::gates::snapshot().as_ref().map(|t| t.source.as_str()));
-    report.eur = crate::cost::euro_for(ctx, &model_name, report.tokens_in, report.tokens_out).unwrap_or_else(|| (crate::cost::total_eur(ctx) - before_eur).max(0.0));
+    report.eur = if prior_eur > 0.0 { prior_eur } else { (crate::cost::total_eur(ctx) - before_eur).max(0.0) };
     LAST_USAGE.with(|c| c.set((report.tokens_in, report.tokens_out, report.eur)));
     if spec.budget_eur > 0.0 {
         let spent = fs::read_to_string(agent_dir(ctx, name).join("spent.json")).ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
@@ -619,14 +657,14 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     match result {
         Ok(answer) => {
             log_item(ctx, name, json!({"role": "agent", "text": answer}));
-            crate::crew::set(ctx, name, role, &model, "done");
+            crate::crew::set(ctx, name, role, &active_model, "done");
             activity(ctx, name, "idle", "");
             report.text = answer;
             Ok(report)
         }
         Err(e) => {
             log_item(ctx, name, json!({"role": "agent", "text": format!("NOT done: {}", e), "failed": true}));
-            crate::crew::set(ctx, name, role, &model, "failed");
+            crate::crew::set(ctx, name, role, &active_model, "failed");
             activity(ctx, name, if e == "stopped" { "idle" } else { "failed" }, &e);
             Err(e)
         }
@@ -737,7 +775,8 @@ pub fn drain_inbox(ctx: &Ctx, name: &str) -> Result<String, String> {
     let text = pending.iter().map(|m| format!("{}: {}", m["from"].as_str().unwrap_or("?"), m["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
     let from = senders.join(", ");
     let outside = pending.iter().find_map(|m| m["taint"].as_str().map(String::from));
-    let report = match run_turn(ctx, name, &from, &text, false, outside.as_deref(), true, None, &mut |_| {}) {
+    let max_hop = pending.iter().filter_map(|m| m["hop"].as_u64()).max().unwrap_or(0) as u32;
+    let report = match with_mesh_hop(max_hop, || run_turn(ctx, name, &from, &text, false, outside.as_deref(), true, None, &mut |_| {})) {
         Ok(r) => r,
         Err(e) => {
             // The position moved already: tell each sender that the message was not handled, so it does not wait for ever.
@@ -1101,12 +1140,33 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
         spec.goal = g.trim().chars().take(2000).collect();
     }
     if let Some(b) = a["budget_eur"].as_f64().filter(|x| x.is_finite()) {
+        if actor.kind != "person" && !(b > 0.0 && b <= CREATE_BUDGET_MAX) {
+            return Err(format!("NOT configured. budget_eur must be > 0 and <= {:.2} EUR.", CREATE_BUDGET_MAX));
+        }
         spec.budget_eur = b.clamp(0.0, 100.0);
     }
     if let Some(st) = a["max_steps"].as_u64() {
-        spec.max_steps = (st as usize).clamp(2, 200);
+        spec.max_steps = st.clamp(2, 200) as usize;
     }
     crate::agents::save(ctx, &spec)?;
+    if !spec.goal.is_empty() {
+        let mem_path = agent_dir(ctx, &name).join("memory.md");
+        if let Some(dir) = mem_path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let existing_mem = fs::read_to_string(&mem_path).unwrap_or_default();
+        let goal_line = format!("- Ziel: {}", spec.goal.replace('\n', " "));
+        if !existing_mem.contains(&goal_line) {
+            let mut updated = existing_mem;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(&goal_line);
+            updated.push('\n');
+            let clipped: String = updated.chars().take(MEMORY_MAX).collect();
+            let _ = fs::write(&mem_path, clipped);
+        }
+    }
     if let Some(ar) = a["auto_route"].as_bool() {
         crate::agents::set_auto_route(ctx, &name, ar)?;
     }
@@ -1114,16 +1174,16 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
                spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur, crate::agents::auto_route(ctx, &name)))
 }
 
-fn mirror_mesh_note(ctx: &Ctx, topic: &str, text: &str) {
+fn mirror_mesh_note(ctx: &Ctx, topic: &str, text: &str) -> Result<(), String> {
     let masked = crate::privacy::mask(text).0;
     let clipped: String = masked.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(650).collect();
     if clipped.is_empty() {
-        return;
+        return Err("NOT written. note text is empty.".to_string());
     }
     let mut mem = crate::memory::Memory::open(&ctx.root);
-    if mem.try_note(topic, &clipped).is_ok() {
-        crate::mapdb::refresh(&ctx.root.join("memory"));
-    }
+    mem.try_note(topic, &clipped)?;
+    crate::mapdb::refresh(&ctx.root.join("memory"));
+    Ok(())
 }
 
 /// `mesh_request`: unified any-to-any bridge connecting modes (`mode:code|work|chat`), agents (`agent:<name>`),
@@ -1154,6 +1214,13 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             if task.is_empty() {
                 return Err("NOT dispatched. task is required when querying a mode.".to_string());
             }
+            if actor.kind == "agent" && matches!(mode.as_str(), "code" | "agents") {
+                if let Some(sp) = crate::agents::load(ctx, &actor.name) {
+                    if matches!(sp.role.as_str(), "worker" | "judge") {
+                        return Err(format!("NOT dispatched. Agent role '{}' cannot escalate into mode '{}'.", sp.role, mode));
+                    }
+                }
+            }
             if crate::modes::depth(ctx) >= 2 {
                 return Err("NOT dispatched. Cross-mode mesh_request depth limit reached (max 2).".to_string());
             }
@@ -1168,7 +1235,7 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             };
             let out = crate::modes::run(ctx, &req, None)?;
             if via_graph {
-                mirror_mesh_note(ctx, &format!("mesh/{}", mode), &format!("[{} -> {}] {}: {}", caller, mode, task, out.summary));
+                let _ = mirror_mesh_note(ctx, &format!("mesh/{}", mode), &format!("[{} -> {}] {}: {}", caller, mode, task, out.summary));
             }
             Ok(out.result())
         }
@@ -1180,6 +1247,10 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             if actor.kind == "agent" && actor.name == name {
                 return Err("NOT dispatched. An agent cannot send a mesh_request to itself.".to_string());
             }
+            let cur_hop = MESH_HOP.with(|c| c.get());
+            if cur_hop >= 2 {
+                return Err("NOT dispatched. Cross-agent mesh_request hop limit reached (max 2).".to_string());
+            }
             let entry = crate::agents::entry(ctx, &name).ok_or_else(|| format!("NOT dispatched. No stored agent '{}'.", name))?;
             if entry["archived"].as_bool().unwrap_or(false) {
                 return Err(format!("NOT dispatched. ${} is archived.", name));
@@ -1187,10 +1258,10 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             let full_text = if extra_ctx.is_empty() { task.to_string() } else { format!("{}\n\n[Kontext]\n{}", task, extra_ctx) };
             let masked: String = crate::privacy::mask(&full_text).0.chars().take(MESSAGE_MAX).collect();
             let taint = crate::gates::snapshot().map(|t| t.source);
-            append_jsonl(&agent_dir(ctx, &name).join("inbox.jsonl"), &json!({"from": caller, "text": masked, "t": now(), "taint": taint}));
+            append_jsonl(&agent_dir(ctx, &name).join("inbox.jsonl"), &json!({"from": caller, "text": masked, "t": now(), "taint": taint, "hop": cur_hop + 1}));
             wake_agent(ctx, &name);
             if via_graph {
-                mirror_mesh_note(ctx, &format!("mesh/{}", name), &format!("[{} -> ${}] {}", caller, name, task));
+                let _ = mirror_mesh_note(ctx, &format!("mesh/{}", name), &format!("[{} -> ${}] {}", caller, name, task));
             }
             Ok(format!("Mesh queued for ${} from {}.", name, caller))
         }
@@ -1199,10 +1270,11 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             if team.is_empty() || task.is_empty() {
                 return Err("NOT dispatched. team:<name> and task are required.".to_string());
             }
-            let msg_id = crate::teams::post(ctx, &team, &caller, "*", "ask", task)?;
+            let team_from = if actor.kind == "agent" { actor.name.as_str() } else { caller.as_str() };
+            let msg_id = crate::teams::post(ctx, &team, team_from, "*", "ask", task)?;
             wake_team(ctx, &team);
             if via_graph {
-                mirror_mesh_note(ctx, &format!("mesh/team-{}", team), &format!("[{} -> team {}] {}", caller, team, task));
+                let _ = mirror_mesh_note(ctx, &format!("mesh/team-{}", team), &format!("[{} -> team {}] {}", caller, team, task));
             }
             Ok(format!("Mesh M:{} posted to team {} as {}.", msg_id, team, caller))
         }
@@ -1210,24 +1282,34 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             if id.is_empty() {
                 return Err("NOT dispatched. workflow:<name> is required.".to_string());
             }
-            let mut wf_args = json!({"name": id, "yes": true});
+            let mut wf_args = json!({"name": id});
             if a["args"].is_object() {
                 wf_args["args"] = a["args"].clone();
             } else if !task.is_empty() {
                 wf_args["args"] = json!({"task": task});
             }
-            Ok(crate::workflows::run_tool(ctx, &wf_args))
+            let out = crate::workflows::run_tool(ctx, &wf_args);
+            if out.starts_with("NOT ") {
+                return Err(out);
+            }
+            Ok(out)
         }
         "graph" => {
-            let path_key = if id.is_empty() { "mesh/shared" } else { id };
+            let path_raw = if id.is_empty() { "mesh/shared" } else { id };
+            if path_raw.contains("..") || path_raw.contains('\\') || path_raw.chars().any(|c| c.is_control()) {
+                return Err("NOT dispatched. Invalid graph path (traversal characters are not allowed).".to_string());
+            }
+            let clean_path = crate::memory::clean_id(path_raw);
+            let path_key = if clean_path.is_empty() { "mesh/shared" } else { clean_path.as_str() };
             let action = a["action"].as_str().unwrap_or(if task.is_empty() { "read" } else { "write" });
             if action == "read" {
-                Ok(crate::graph::find_text(ctx, path_key, 8))
+                let raw = crate::graph::find_text(ctx, path_key, 8);
+                Ok(crate::tools::guard(ctx, &raw))
             } else {
                 if task.is_empty() {
                     return Err("NOT written. task is required to write into graph:<path>.".to_string());
                 }
-                mirror_mesh_note(ctx, path_key, &format!("[{}] {}", caller, task));
+                mirror_mesh_note(ctx, path_key, &format!("[{}] {}", caller, task))?;
                 Ok(format!("Graph node '{}' updated and indexed for all instances.", path_key))
             }
         }
@@ -1876,6 +1958,13 @@ mod tests {
         assert!(m_team.contains("team alpha"), "{m_team}");
 
         // 3. Agent `eins` queries `mode:code` and gets result back + persisted to graph
+        ctx.cfg["modes"]["confirm_rights"] = json!(false);
+        {
+            crate::agents::save(&ctx, &crate::agents::parse("$judge1(role=judge, max_steps=6)").unwrap()).unwrap();
+            let _gj = enter(Actor::agent("judge1", None));
+            let deny = tool_mesh_request(&ctx, &json!({"target": "mode:code", "task": "edit file"})).unwrap_err();
+            assert!(deny.contains("cannot escalate into mode 'code'"), "{deny}");
+        }
         let _g = enter(Actor::agent("eins", None));
         let self_err = tool_mesh_request(&ctx, &json!({"target": "agent:eins", "task": "loop"})).unwrap_err();
         assert!(self_err.contains("itself"), "{self_err}");
@@ -1916,5 +2005,78 @@ mod tests {
         ctx.cfg["agents"]["auto_route"] = json!(false);
         crate::agents::save(&ctx, &crate::agents::parse("$zwei(role=worker)").unwrap()).unwrap();
         assert!(!crate::agents::auto_route(&ctx, "zwei"));
+    }
+
+    #[test]
+    fn blob_auto_route_selects_weak_and_escalates_cleanly() {
+        let (mut ctx, main_seen) = project("weakesc", vec![say("Hauptmodell übernimmt sauber.")]);
+        let (weak_addr, weak_seen) = crate::llm::fake::serve(vec![
+            say("Schnelle Weak-Antwort."),
+            (500, r#"{"error":{"message":"weak failed"}}"#.to_string()),
+        ]);
+        ctx.cfg["main"]["model"] = json!("main-pro");
+        ctx.cfg["roles"]["lead"]["model"] = json!("main-pro");
+        ctx.cfg["weak"] = json!({
+            "kind": "openai",
+            "base_url": format!("{}/v1", weak_addr),
+            "model": "weak-flash",
+            "api_key_env": ""
+        });
+        store(&ctx, &["eins"]);
+
+        // 1. First routine turn hits `weak`
+        let r1 = send_message(&ctx, "eins", "Pruefe README.md", None, &mut |_| {}).unwrap();
+        assert_eq!(r1, "Schnelle Weak-Antwort.");
+        assert_eq!(weak_seen.lock().unwrap().len(), 1);
+        assert_eq!(main_seen.lock().unwrap().len(), 0);
+
+        // 2. Second turn hits weak 500 -> escalates cleanly to main model
+        let r2 = send_message(&ctx, "eins", "Analysiere config.rs", None, &mut |_| {}).unwrap();
+        assert_eq!(r2, "Hauptmodell übernimmt sauber.");
+        assert_eq!(weak_seen.lock().unwrap().len(), 2);
+        assert_eq!(main_seen.lock().unwrap().len(), 1);
+        let (_, hist) = load_history(&ctx, "eins");
+        assert!(hist.len() >= 4, "history preserved across escalation: {}", hist.len());
+    }
+
+    #[test]
+    fn tool_configure_enforces_budget_cap_and_persists_goal() {
+        let (ctx, _) = project("cfgsec", vec![]);
+        store(&ctx, &["eins"]);
+        {
+            let _g = enter(Actor::factory("f1"));
+            let err0 = tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 0.0})).unwrap_err();
+            assert!(err0.contains("budget_eur"), "{err0}");
+            let err50 = tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 50.0})).unwrap_err();
+            assert!(err50.contains("budget_eur"), "{err50}");
+        }
+        tool_configure(&ctx, &json!({"name": "eins", "budget_eur": 4.0, "goal": "Prüfe alle PRs"})).unwrap();
+        let mem = fs::read_to_string(agent_dir(&ctx, "eins").join("memory.md")).unwrap();
+        assert!(mem.contains("Prüfe alle PRs"), "{mem}");
+    }
+
+    #[test]
+    fn mesh_request_edge_cases_hop_limit_team_workflow_and_graph_traversal() {
+        let (mut ctx, _) = project("meshedge", vec![]);
+        ctx.cfg["agents"]["wake"] = json!(false);
+        store(&ctx, &["eins", "zwei"]);
+        crate::teams::tool_create(&ctx, &json!({"name": "alpha", "members": ["eins", "zwei"]})).unwrap();
+
+        let _g = enter(Actor::agent("eins", None));
+        // Team post without `$` prefix works for agent callers
+        let post_ok = tool_mesh_request(&ctx, &json!({"target": "team:alpha", "task": "Status OK", "via_graph": false})).unwrap();
+        assert!(post_ok.contains("team alpha"), "{post_ok}");
+
+        // Hop limit blocks A -> B -> A ping-pong at depth >= 2
+        let hop_err = with_mesh_hop(2, || tool_mesh_request(&ctx, &json!({"target": "agent:zwei", "task": "ping"}))).unwrap_err();
+        assert!(hop_err.contains("hop limit"), "{hop_err}");
+
+        // Missing workflow returns Err instead of Ok("NOT started...")
+        let wf_err = tool_mesh_request(&ctx, &json!({"target": "workflow:does_not_exist", "task": "run"})).unwrap_err();
+        assert!(wf_err.starts_with("NOT "), "{wf_err}");
+
+        // Graph path traversal rejected
+        let trav_err = tool_mesh_request(&ctx, &json!({"target": "graph:..\\..\\escape", "task": "x", "action": "write"})).unwrap_err();
+        assert!(trav_err.contains("traversal"), "{trav_err}");
     }
 }
