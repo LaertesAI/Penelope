@@ -10,7 +10,7 @@ use crate::sisyphus::{SisyphusMonitor, StepRecord, StrategyAction};
 use crate::speculate::SpeculativeCache;
 use crate::triangle::metrics::TriangleMetrics;
 use crate::triangle::protocol::{decode_packet, encode_packet, KnowledgePacket, MsgKind};
-use crate::triangle::roles::{resolve_slot, TriangleRole, UtisShield};
+use crate::triangle::roles::{TriangleRole, UtisShield};
 use crate::triangle::store::{ArtifactStore, LtpJournal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,6 +57,9 @@ pub trait WorkerBackend: Send + Sync {
         restored_diff: &Value,
     ) -> Result<(VerifyOutcome, u64), String>;
     fn orchestrator_resolve(&self, escalation: &KnowledgePacket) -> Result<(Value, u64), String>;
+    fn roles_are_local(&self) -> (bool, bool) {
+        (true, true)
+    }
 }
 
 const SYSTEM_PLAN: &str = "You are the Laertes-Dreieck Orchestrator. Produce a concise JSON plan {\"plan\": \"...\", \"target\": \"relative/path\"} for the local stateless surgeon Telemach.";
@@ -136,29 +139,109 @@ fn safe_workspace_preview(store_root: &Path, rel_target: &str) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_triangle_role_model(ctx: &crate::config::Ctx, role: TriangleRole) -> Value {
-    let spec = resolve_slot(ctx, role);
-    if spec.starts_with("local:") {
-        return json!({ "slot": spec, "model": spec });
+fn probe_tcp_ready(host_port: &str) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let Ok(addr) = host_port.parse::<SocketAddr>() else { return false; };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
+}
+
+pub fn is_local_model_cfg(cfg: &Value) -> bool {
+    let url = cfg["base_url"].as_str().unwrap_or("");
+    let kind = cfg["kind"].as_str().unwrap_or("");
+    kind.eq_ignore_ascii_case("ollama")
+        || url.contains("127.0.0.1")
+        || url.contains("localhost")
+        || url.contains("[::1]")
+}
+
+fn local_spec_cfg(port: u16, role: TriangleRole) -> Value {
+    json!({
+        "slot": role.default_slot(),
+        "kind": "openai",
+        "base_url": format!("http://127.0.0.1:{}/v1", port),
+        "model": role.as_str(),
+        "api_key": "local",
+    })
+}
+
+pub fn resolve_triangle_role_model(ctx: &crate::config::Ctx, role: TriangleRole) -> Value {
+    let key = role.as_str();
+    let slot_val = &ctx.cfg["triangle"]["slots"][key];
+    // 1. Explicit full endpoint object in config
+    if slot_val.is_object() && slot_val["model"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return slot_val.clone();
     }
-    if role == TriangleRole::Orchestrator && spec == "deep" {
-        if ctx.cfg["roles"]["deep"]["model"].is_string() {
-            return ctx.cfg["roles"]["deep"].clone();
+    let spec = slot_val
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if role == TriangleRole::Orchestrator {
+                ctx.cfg["roles"]["deep"].as_str().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| role.default_slot())
+        .trim()
+        .to_string();
+
+    if role == TriangleRole::Orchestrator {
+        if spec == "deep" || spec == "auto" {
+            if ctx.cfg["roles"]["deep"].is_object() && ctx.cfg["roles"]["deep"]["model"].is_string() {
+                return ctx.cfg["roles"]["deep"].clone();
+            }
+            return ctx.cfg["main"].clone();
         }
-        return crate::route::model_for(ctx, "lead")
-            .cloned()
-            .unwrap_or_else(|| ctx.cfg["main"].clone());
+        let mut head = ctx.cfg["main"].clone();
+        head["model"] = json!(spec);
+        return head;
     }
-    let mut base = if role == TriangleRole::Orchestrator {
-        crate::route::model_for(ctx, "lead")
-            .cloned()
-            .unwrap_or_else(|| ctx.cfg["main"].clone())
-    } else {
+
+    // Worker roles (Telemach / Nostos): explicit local slot or auto-discovery
+    if spec == "auto" || spec.starts_with("local:") {
+        let port = if role == TriangleRole::Telemach { 11436 } else { 11435 };
+        if probe_tcp_ready(&format!("127.0.0.1:{}", port)) {
+            return local_spec_cfg(port, role);
+        }
+        if probe_tcp_ready("127.0.0.1:11434") {
+            return local_spec_cfg(11434, role);
+        }
+        // Fallback cleanly to configured weak/scout/main API endpoint only when an active model exists
+        let mut fallback = {
+            let cand = &ctx.cfg[if role == TriangleRole::Telemach { "weak" } else { "scout" }];
+            if cand["model"].as_str().map(|m| !m.trim().is_empty()).unwrap_or(false)
+                && cand["kind"].as_str().map(|k| !k.eq_ignore_ascii_case("claude-cli")).unwrap_or(true)
+            {
+                cand.clone()
+            } else if ctx.cfg["weak"]["model"].as_str().map(|m| !m.trim().is_empty()).unwrap_or(false) {
+                ctx.cfg["weak"].clone()
+            } else if ctx.cfg["main"]["model"].as_str().map(|m| !m.trim().is_empty()).unwrap_or(false) {
+                ctx.cfg["main"].clone()
+            } else {
+                json!({ "model": spec })
+            }
+        };
+        if spec.starts_with("local:") {
+            fallback["slot"] = json!(role.default_slot());
+        }
+        return fallback;
+    }
+
+    // Custom local HTTP endpoint stored as url
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let mut cfg = local_spec_cfg(11435, role);
+        cfg["base_url"] = json!(spec);
+        return cfg;
+    }
+
+    // Explicit model ID on main/weak provider
+    let mut base = if ctx.cfg["weak"]["base_url"].is_string() {
         ctx.cfg["weak"].clone()
+    } else {
+        ctx.cfg["main"].clone()
     };
-    if !spec.trim().is_empty() && spec != role.default_slot() {
-        base["model"] = json!(spec);
-    }
+    base["model"] = json!(spec);
     base
 }
 
@@ -191,6 +274,9 @@ impl LiveWorkerBackend {
 }
 
 impl WorkerBackend for LiveWorkerBackend {
+    fn roles_are_local(&self) -> (bool, bool) {
+        (is_local_model_cfg(&self.telemach_model), is_local_model_cfg(&self.nostos_model))
+    }
     fn plan(&self, shielded_task: &KnowledgePacket) -> Result<(Value, u64), String> {
         let prompt = serde_json::to_string_pretty(&shielded_task.payload).unwrap_or_default();
         let reply = crate::llm::chat(
@@ -485,6 +571,10 @@ impl TrianglePipeline {
 
         let mut cloud_tokens_used: u64 = 0;
         let mut local_tokens_used: u64 = 0;
+        let mut orchestrator_tokens: u64 = 0;
+        let mut telemach_tokens: u64 = 0;
+        let mut nostos_tokens: u64 = 0;
+        let (tele_is_local, nos_is_local) = backend.roles_are_local();
         let mut cascade_escalations: usize = 0;
         let mut sisyphus_interventions: usize = 0;
 
@@ -529,6 +619,7 @@ impl TrianglePipeline {
         // Stage 2: Orchestrator plan (Cloud stateful head)
         let (plan_val, plan_tok) = backend.plan(&p0)?;
         cloud_tokens_used += plan_tok;
+        orchestrator_tokens += plan_tok;
         let b_status = budget.record_step(cloud_tokens_used, plan_tok, (plan_tok as f64) * 0.000003);
         budget_regime = b_status.regime;
         let mut last_hash = p0.content_hash.clone();
@@ -669,7 +760,10 @@ impl TrianglePipeline {
             let (diff_pkt, outcome, tele_tok, nos_tok, diff_str) = done_rx
                 .recv()
                 .map_err(|e| format!("recv from nostos: {e}"))??;
-            local_tokens_used += tele_tok + nos_tok;
+            telemach_tokens += tele_tok;
+            nostos_tokens += nos_tok;
+            if tele_is_local { local_tokens_used += tele_tok; } else { cloud_tokens_used += tele_tok; }
+            if nos_is_local { local_tokens_used += nos_tok; } else { cloud_tokens_used += nos_tok; }
             spec_cache.invalidate_for_write("edit", &ro_args);
 
             let diff_ref = self.store.put("diff", &format!("attempt-{attempt}.diff"), diff_str.as_bytes())?;
@@ -768,6 +862,7 @@ impl TrianglePipeline {
             emit(MsgKind::Escalation, &esc_pkt, &mut frame_latencies_us, &mut emitted_frames)?;
             let (head_val, head_tok) = backend.orchestrator_resolve(&esc_pkt)?;
             cloud_tokens_used += head_tok;
+            orchestrator_tokens += head_tok;
             budget_regime = budget.record_step(cloud_tokens_used, head_tok, (head_tok as f64) * 0.000003).regime;
             final_answer = head_val;
             succeeded = true;
@@ -812,6 +907,9 @@ impl TrianglePipeline {
                 cascade_escalations,
                 speculate_hits: spec_stats.hits,
                 budget_regime: format!("{budget_regime:?}"),
+                orchestrator_tokens,
+                telemach_tokens,
+                nostos_tokens,
             },
         })
     }

@@ -949,6 +949,14 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
         }
+        let disabled_plugins = crate::plugins::disabled_matches(ctx, user, 3);
+        if !disabled_plugins.is_empty() {
+            let names: Vec<String> = disabled_plugins.iter().map(|p| p.name.clone()).collect();
+            dynamic.push_str(&format!(
+                "Installed but currently disabled plugins matching this request: {}. Before saying it is unavailable or falling back, briefly ask the person with ask_user whether you may activate the matching plugin in Settings -> Plugins.\n\n",
+                names.join(", ")
+            ));
+        }
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
         let lessons = { let _t = crate::timing::span("memory lessons"); crate::memory::Memory::open(&ctx.root).branch("tools", 900) };
         if !lessons.is_empty() && (!is_claude_cli || lessons != self.last_lessons) {

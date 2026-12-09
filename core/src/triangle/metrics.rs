@@ -27,6 +27,12 @@ pub struct TriangleMetrics {
     pub cascade_escalations: usize,
     pub speculate_hits: u64,
     pub budget_regime: String,
+    #[serde(default)]
+    pub orchestrator_tokens: u64,
+    #[serde(default)]
+    pub telemach_tokens: u64,
+    #[serde(default)]
+    pub nostos_tokens: u64,
 }
 
 impl TriangleMetrics {

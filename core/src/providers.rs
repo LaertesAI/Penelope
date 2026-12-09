@@ -134,8 +134,12 @@ pub fn triangle_local_slot(spec: &str) -> Option<Value> {
     }
 }
 
-/// Resolves a configured model value if it names a local Triangle slot (`local:utis|telemach|nostos`).
+/// Resolves a configured model value if it names a local Triangle slot (`local:utis|telemach|nostos`),
+/// ONLY when no explicit `base_url` is already provided (never clobbering 11435/11436 or cloud fallbacks).
 pub fn resolve_local_slot(model: &Value) -> Option<Value> {
+    if model["base_url"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return None;
+    }
     for candidate in [model["slot"].as_str(), model["model"].as_str()].into_iter().flatten() {
         if let Some(slot) = triangle_local_slot(candidate) {
             return Some(slot);
@@ -781,5 +785,8 @@ mod tests {
         assert_eq!(triangle_local_slot("local:nostos").unwrap()["stateless_budget"], 1024);
         assert_eq!(triangle_local_slot("local:utis").unwrap()["stateless_budget"], 1024);
         assert!(triangle_local_slot("unknown:model").is_none());
+        // Explicit base_url (e.g. local_spec_cfg :11436 or cloud fallback) must not be clobbered by 11434 default
+        assert!(resolve_local_slot(&json!({"base_url": "http://127.0.0.1:11436/v1", "slot": "local:telemach", "model": "telemach"})).is_none());
+        assert_eq!(resolve_local_slot(&json!({"model": "local:telemach"})).unwrap()["base_url"], "http://localhost:11434/v1");
     }
 }
