@@ -200,7 +200,7 @@ pub fn parse(text: &str) -> Result<Spec, String> {
             }
             "max_sub_agents" => spec.max_sub_agents = number(value, 1.0, 8.0)? as usize,
             "max_parallel" => spec.max_parallel = number(value, 1.0, 4.0)? as usize,
-            "max_steps" => spec.max_steps = number(value, 2.0, 30.0)? as usize,
+            "max_steps" => spec.max_steps = number(value, 2.0, 200.0)? as usize,
             "budget_eur" => spec.budget_eur = number(value, 0.0, 100.0)?,
             "model" => spec.model = unquote(value),
             "verify" => spec.verify = matches!(unquote(value).to_lowercase().as_str(), "true" | "yes" | "1" | "on"),
