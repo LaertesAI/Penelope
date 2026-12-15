@@ -144,6 +144,12 @@ impl KnowledgePacket {
         if !is_sha256_hex(&self.content_hash) {
             return Err(format!("invalid content_hash: {}", self.content_hash));
         }
+        // The hash must belong to this payload: an edited payload with a re-framed frame digest would
+        // otherwise pass replay and the Merkle lineage check.
+        let canonical = serde_json::to_vec(&self.payload).map_err(|e| format!("payload json: {e}"))?;
+        if sha256_hex(&canonical) != self.content_hash {
+            return Err(format!("content_hash does not match payload: {}", self.content_hash));
+        }
         if let Some(ref p) = self.parent_hash {
             if !is_sha256_hex(p) {
                 return Err(format!("invalid parent_hash: {p}"));
