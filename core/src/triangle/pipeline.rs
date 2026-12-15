@@ -1141,7 +1141,11 @@ Do NOT write function implementations inside skeleton_code (use `pass` stubs). K
 
             let mut effective_skeleton = mod_plan.skeleton.clone();
             effective_skeleton.skeleton_code = merged_skeleton.clone();
+            // The DAG node path is the validated file that `init_file` wrote; the orchestrator's
+            // skeleton/slot paths may differ or be unsafe, so every later patch, test and gate uses it.
+            effective_skeleton.file_path = node.path.clone();
             for slot in &mut effective_skeleton.slots {
+                slot.file_path = node.path.clone();
                 if let Some(real_indent) =
                     crate::triangle::ast_patch::detect_slot_indent(&merged_skeleton, slot)
                 {
