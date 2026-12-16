@@ -141,6 +141,25 @@ pub fn turn_diff(ctx: &Ctx, chat_session: Option<&str>) -> String {
     crate::work::diff(ctx, &project.display().to_string(), &turn_name(chat_session), false)
 }
 
+/// Removes the turn worktree and its branch when the turn changed nothing: no file differs and the branch has no
+/// commit that HEAD lacks. Every `ask` of a new session makes a fresh `turn-pid<N>`, so empty ones would pile up.
+/// Returns true when it removed one.
+pub fn drop_if_clean(ctx: &Ctx, chat_session: Option<&str>) -> bool {
+    let Ok(project) = project_dir(ctx) else { return false };
+    let name = turn_name(chat_session);
+    match crate::work::patch_of(&project, &name) {
+        Ok(bytes) if bytes.is_empty() => {}
+        _ => return false,
+    }
+    let ahead = std::process::Command::new("git").arg("-C").arg(&project)
+        .args(["rev-list", "--count", &format!("HEAD..agent/{}", name)]).output();
+    match ahead {
+        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0" => {}
+        _ => return false,
+    }
+    crate::work::remove_with_branch(&project, &name).is_ok()
+}
+
 /// Applies the turn worktree to the live tree. Refuses on dirty files in the
 /// live tree, so no change is lost.
 pub fn apply(ctx: &Ctx, chat_session: Option<&str>) -> String {
@@ -219,6 +238,14 @@ mod tests {
         assert!(is_in_turn_worktree(&ctx, Path::new(&rw_path)), "{}", rw_path);
         assert!(is_in_turn_worktree(&ctx, Path::new(&rw_cwd)), "{}", rw_cwd);
         assert!(!is_in_turn_worktree(&ctx, &dir));
+        // A turn with a change keeps its worktree; a turn without one loses it and its branch.
+        assert!(!drop_if_clean(&ctx, Some("sess-1")));
+        assert!(tree.is_dir());
+        let empty = ensure(&ctx, Some("sess-2")).unwrap();
+        assert!(drop_if_clean(&ctx, Some("sess-2")));
+        assert!(!empty.exists());
+        let branches = std::process::Command::new("git").arg("-C").arg(&dir).args(["branch", "--list", "agent/turn-sess-2"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
