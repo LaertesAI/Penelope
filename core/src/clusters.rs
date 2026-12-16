@@ -2482,15 +2482,86 @@ fn gegenprobe_round(ctx: &Ctx, c: &Cluster, adversary: &Part, part: &Part, syste
     }
 }
 
+fn cluster_cp_ranks(workers: &[Part]) -> Vec<u64> {
+    let n = workers.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    for (i, w) in workers.iter().enumerate() {
+        for need in &w.depends_on {
+            if let Some(d) = workers.iter().position(|p| &p.name == need) {
+                if d != i && !succ[d].contains(&i) {
+                    succ[d].push(i);
+                    indeg[i] += 1;
+                }
+            }
+        }
+    }
+    let mut q: std::collections::VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut topo = Vec::with_capacity(n);
+    while let Some(u) = q.pop_front() {
+        topo.push(u);
+        for &v in &succ[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    let mut ranks = vec![1u64; n];
+    for &u in topo.iter().rev() {
+        let max_succ = succ[u].iter().map(|&v| ranks[v]).max().unwrap_or(0);
+        ranks[u] = 1 + max_succ;
+    }
+    ranks
+}
+
 fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, extra_task: &str, skip: &[usize],
                limits: Limits, cancel: &Arc<AtomicBool>, watch: &Arc<Mutex<Watch>>, focus: &Arc<Mutex<String>>) -> Result<bool, String> {
     let mut all_ok = true;
     c.error.clear();
     c.evidence.clear();
     let spent_at_start = crate::cost::total_eur(ctx);
-    let mut pending: Vec<usize> = (0..profile.workers.len()).filter(|i| !skip.contains(i)).collect();
+    let n_parts = profile.workers.len();
+    let cp_ranks = cluster_cp_ranks(&profile.workers);
+
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n_parts];
+    let mut remaining_deps: Vec<usize> = vec![0; n_parts];
+    for (i, w) in profile.workers.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for need in &w.depends_on {
+            if let Some(d) = profile.workers.iter().position(|p| &p.name == need) {
+                if d != i && seen.insert(d) {
+                    succ[d].push(i);
+                    remaining_deps[i] += 1;
+                }
+            }
+        }
+    }
+
+    let mut pending: Vec<usize> = (0..n_parts).filter(|i| !skip.contains(i)).collect();
     let mut finished: Vec<usize> = skip.to_vec();
-    while !pending.is_empty() {
+    for &s in skip {
+        for &v in &succ[s] {
+            remaining_deps[v] = remaining_deps[v].saturating_sub(1);
+        }
+    }
+
+    let mut ready: std::collections::BinaryHeap<(u64, std::cmp::Reverse<usize>)> =
+        std::collections::BinaryHeap::new();
+    let mut scheduled = vec![false; n_parts];
+    for &i in &pending {
+        if remaining_deps[i] == 0 {
+            ready.push((cp_ranks[i], std::cmp::Reverse(i)));
+            scheduled[i] = true;
+        }
+    }
+
+    type WorkerResult = (usize, Part, Value, Result<Done, String>, Option<QuorumOutcome>, Option<SchemaOutcome>, Option<GegenOutcome>);
+    let (tx, rx) = std::sync::mpsc::channel::<std::thread::Result<WorkerResult>>();
+    let mut in_flight = 0usize;
+    let mut budget_note_shown = false;
+
+    while !pending.is_empty() || in_flight > 0 {
         if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) { return Err("killed".to_string()); }
         if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {
             return Err(format!("STUCK: {}", cause));
@@ -2499,45 +2570,24 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             c.error = stop;
             return Err(c.error.clone());
         }
-        // A part is ready when every part it needs has finished. A failed dependency keeps its dependants closed.
-        let ready: Vec<usize> = pending.iter().copied().filter(|i| {
-            profile.workers[*i].depends_on.iter().all(|need| {
-                profile.workers.iter().position(|p| &p.name == need).map(|j| finished.contains(&j)).unwrap_or(false)
-            })
-        }).collect();
-        if ready.is_empty() {
-            for i in &pending {
-                c.parts[*i].state = "failed".to_string();
-                c.parts[*i].error = "a part it needs did not finish".to_string();
-                all_ok = false;
+
+        // A human part always runs alone: wait for in-flight workers to finish before asking the person.
+        let mut ready_human: Option<usize> = None;
+        if in_flight == 0 {
+            let mut deferred = Vec::new();
+            while let Some((r, std::cmp::Reverse(idx))) = ready.pop() {
+                if profile.workers[idx].role == "human" && ready_human.is_none() {
+                    ready_human = Some(idx);
+                    break;
+                }
+                deferred.push((r, std::cmp::Reverse(idx)));
             }
-            c.error = "a part waits for a dependency that did not finish".to_string();
-            c.updated = now();
-            save(ctx, c)?;
-            report(ctx, c, "dependency", &c.error);
-            break;
+            for item in deferred {
+                ready.push(item);
+            }
         }
-        // A human part always runs alone: one person answers one question at a time and no model may guess in parallel.
-        let human = ready.iter().copied().find(|i| profile.workers[*i].role == "human");
-        let width = if human.is_some() { 1 } else {
-            // The width follows the budget that is left and the cost of the parts so far (see `parallel_for_budget`).
-            let per_part = if finished.len() > skip.len() {
-                Some((crate::cost::total_eur(ctx) - spent_at_start).max(0.0) / (finished.len() - skip.len()) as f64)
-            } else {
-                let known: Vec<f64> = ready.iter().filter_map(|i| estimate_part(ctx, &profile.workers[*i], profile.max_steps).2).collect();
-                (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
-            };
-            let remaining = limits.remaining(ctx);
-            let n = parallel_for_budget(profile.max_parallel, remaining, per_part, ready.len());
-            if n < profile.max_parallel.max(1).min(ready.len().max(1)) {
-                stream_note(ctx, &c.id, &format!("PARALLEL {} of {} · {} EUR left · {} EUR per part", n, profile.max_parallel,
-                                                 remaining.map(|r| format!("{:.4}", r)).unwrap_or_else(|| "no limit".to_string()),
-                                                 per_part.map(|p| format!("{:.4}", p)).unwrap_or_else(|| "unknown".to_string())));
-            }
-            n
-        };
-        let wave: Vec<usize> = if let Some(i) = human { vec![i] } else { ready.into_iter().take(width).collect() };
-        if let Some(i) = human {
+
+        if let Some(i) = ready_human {
             let part = profile.workers[i].clone();
             pending.retain(|index| *index != i);
             c.parts[i].state = "working".to_string();
@@ -2558,6 +2608,13 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     memory_line(ctx, c, &part, &human_model, &format!("question: {}\nanswer: yes", question), "done");
                     c.done = (c.done + 1).min(c.total);
                     finished.push(i);
+                    for &dep_i in &succ[i] {
+                        remaining_deps[dep_i] = remaining_deps[dep_i].saturating_sub(1);
+                        if remaining_deps[dep_i] == 0 && !scheduled[dep_i] && pending.contains(&dep_i) {
+                            ready.push((cp_ranks[dep_i], std::cmp::Reverse(dep_i)));
+                            scheduled[dep_i] = true;
+                        }
+                    }
                     c.updated = now();
                     save(ctx, c)?;
                     report(ctx, c, &part.name, "");
@@ -2588,27 +2645,61 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             }
             continue;
         }
-        let mut jobs: Vec<(usize, Part, Value, String, String, usize)> = Vec::new();
-        for i in &wave {
-            let part = profile.workers[*i].clone();
+
+        // Compute dynamic budget-bounded concurrency width over ready + in-flight non-human parts.
+        let non_human_ready: Vec<usize> = ready
+            .iter()
+            .map(|(_, std::cmp::Reverse(idx))| *idx)
+            .filter(|&idx| profile.workers[idx].role != "human")
+            .collect();
+        let active_total = non_human_ready.len() + in_flight;
+        let width = if active_total == 0 {
+            0
+        } else {
+            let per_part = if finished.len() > skip.len() {
+                Some((crate::cost::total_eur(ctx) - spent_at_start).max(0.0) / (finished.len() - skip.len()) as f64)
+            } else {
+                let known: Vec<f64> = non_human_ready.iter().filter_map(|i| estimate_part(ctx, &profile.workers[*i], profile.max_steps).2).collect();
+                (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
+            };
+            let remaining = limits.remaining(ctx);
+            let n = parallel_for_budget(profile.max_parallel, remaining, per_part, active_total);
+            if !budget_note_shown && n < profile.max_parallel.max(1).min(active_total.max(1)) {
+                budget_note_shown = true;
+                stream_note(ctx, &c.id, &format!("PARALLEL {} of {} · {} EUR left · {} EUR per part", n, profile.max_parallel,
+                                                 remaining.map(|r| format!("{:.4}", r)).unwrap_or_else(|| "no limit".to_string()),
+                                                 per_part.map(|p| format!("{:.4}", p)).unwrap_or_else(|| "unknown".to_string())));
+            }
+            n
+        };
+
+        let mut spawned_any = false;
+        let mut held_human = Vec::new();
+        while in_flight < width {
+            let Some((rank, std::cmp::Reverse(i))) = ready.pop() else {
+                break;
+            };
+            if profile.workers[i].role == "human" {
+                held_human.push((rank, std::cmp::Reverse(i)));
+                continue;
+            }
+            let part = profile.workers[i].clone();
             let model = match model_for_part(ctx, &part) {
                 Ok(model) => model,
                 Err(e) => {
-                    c.parts[*i].state = "failed".to_string();
-                    c.parts[*i].error = e;
+                    c.parts[i].state = "failed".to_string();
+                    c.parts[i].error = e;
                     all_ok = false;
-                    pending.retain(|index| index != i);
+                    pending.retain(|index| *index != i);
                     continue;
                 }
             };
-            c.parts[*i].model = part_model_name(&part, &model);
-            c.parts[*i].state = "working".to_string();
+            pending.retain(|index| *index != i);
+            c.parts[i].model = part_model_name(&part, &model);
+            c.parts[i].state = "working".to_string();
             let system = worker_system(c, &part, &model, feedback, &part_root(ctx, c));
-            // The part's own task note starts the walk. Only notes at most two links away reach the prompt, and a stale
-            // note is left out by `notes::context`.
             write_part_note(ctx, c, profile, &part, None, crate::notes::Status::Open);
             let notes = prompt_notes_text(&notes_dir(ctx, &c.id), &note_name(&part), 2);
-            // The whiteboard index comes before the neighbour notes: pinned entries first, then the newest.
             let board = crate::board::prompt_section(ctx, &c.task, true);
             let board = if board.is_empty() { board } else { format!("{}\n\n", board) };
             let task = format!("Cluster task: {}\n\nYour part: {}\n\n{}Notes within two links of your task note (stale notes left out):\n{}\n\nDo your part and report the evidence.{}",
@@ -2616,72 +2707,101 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                                if notes.trim().is_empty() { "(none yet)" } else { notes.trim() },
                                if extra_task.is_empty() { String::new() } else { format!("\n\n{}", extra_task) });
             let quorum = quorum_of(profile, &part);
-            jobs.push((*i, part, model, system, task, quorum));
-        }
-        for (i, _, _, _, _, _) in &jobs { pending.retain(|index| index != i); }
-        if jobs.is_empty() { continue; }
-        c.done = c.done.min(c.total);
-        c.updated = now();
-        c.state = "working".to_string();
-        save(ctx, c)?;
-        let wave_focus = if jobs.len() > 1 { "parallel".to_string() } else { jobs[0].1.name.clone() };
-        *focus.lock().unwrap_or_else(|e| e.into_inner()) = wave_focus.clone();
-        report(ctx, c, &wave_focus, "");
-        let mut handles = Vec::new();
-        for (i, part, model, system, task, quorum) in jobs {
-            let ctx = ctx.clone();
+
+            let w_ctx = ctx.clone();
             let snapshot = c.clone();
             let profile_snapshot = profile.clone();
-            let cancel = cancel.clone();
-            let watch = watch.clone();
+            let w_cancel = cancel.clone();
+            let w_watch = watch.clone();
             let steps = profile.max_steps;
-            handles.push(crate::eval::spawn_in_task(move || {
-                let out = run_model(&ctx, &snapshot, &part, &system, &task, steps, &cancel, limits, &watch);
-                // The result is checked in code first: a formal error never reaches the Gegenprobe or the validator.
-                let (out, schema) = match (out, &part.schema) {
-                    (Ok(done), Some(schema)) => {
-                        let (out, outcome) = schema_round(&ctx, &snapshot, &part, &system, &task, steps, &cancel, limits, &watch, schema, done);
-                        (out, Some(outcome))
-                    }
-                    (other, _) => (other, None),
-                };
-                // Then the Gegenprobe tries to break it, and the worker gets one round to fix what it found.
-                let (out, gegen) = match (out, &profile_snapshot.adversary) {
-                    (Ok(done), Some(adversary)) if part.role == "worker" => {
-                        let (done, outcome) = gegenprobe_round(&ctx, &snapshot, adversary, &part, &system, &task, steps, &cancel, limits, &watch, done);
-                        (Ok(done), Some(outcome))
-                    }
-                    (other, _) => (other, None),
-                };
-                // A fix changes the text after the schema check: the fixed text is checked again, no second correction.
-                let (out, schema) = match (out, &part.schema, &gegen) {
-                    (Ok(done), Some(sch), Some(g)) if g.verdict == "broken, fixed" => match crate::orch::check_schema(sch, &done.text) {
-                        Ok(()) => (Ok(done), schema),
-                        Err(e) => (Err(format!("schema_valid: false: after the Gegenprobe fix: {}", e)),
-                                   Some(SchemaOutcome { valid: false, corrected: true, error: e })),
-                    },
-                    (other, _, _) => (other, schema),
-                };
-                let (out, vote) = match out {
-                    Ok(done) if quorum >= 2 => {
-                        match quorum_check(&ctx, &snapshot, &part, &profile_snapshot, &task, &done.text,
-                                           &model, limits, &cancel) {
-                            Ok(vote) => (Ok(done), Some(vote)),
-                            Err(e) => (Err(e), None),
+            let tx_w = tx.clone();
+            crate::eval::spawn_in_task(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let out = run_model(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch);
+                    let (out, schema) = match (out, &part.schema) {
+                        (Ok(done), Some(schema)) => {
+                            let (out, outcome) = schema_round(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch, schema, done);
+                            (out, Some(outcome))
                         }
-                    }
-                    other => (other, None),
-                };
-                (i, part, model, out, vote, schema, gegen)
-            }));
+                        (other, _) => (other, None),
+                    };
+                    let (out, gegen) = match (out, &profile_snapshot.adversary) {
+                        (Ok(done), Some(adversary)) if part.role == "worker" => {
+                            let (done, outcome) = gegenprobe_round(&w_ctx, &snapshot, adversary, &part, &system, &task, steps, &w_cancel, limits, &w_watch, done);
+                            (Ok(done), Some(outcome))
+                        }
+                        (other, _) => (other, None),
+                    };
+                    let (out, schema) = match (out, &part.schema, &gegen) {
+                        (Ok(done), Some(sch), Some(g)) if g.verdict == "broken, fixed" => match crate::orch::check_schema(sch, &done.text) {
+                            Ok(()) => (Ok(done), schema),
+                            Err(e) => (Err(format!("schema_valid: false: after the Gegenprobe fix: {}", e)),
+                                       Some(SchemaOutcome { valid: false, corrected: true, error: e })),
+                        },
+                        (other, _, _) => (other, schema),
+                    };
+                    let (out, vote) = match out {
+                        Ok(done) if quorum >= 2 => {
+                            match quorum_check(&w_ctx, &snapshot, &part, &profile_snapshot, &task, &done.text,
+                                               &model, limits, &w_cancel) {
+                                Ok(vote) => (Ok(done), Some(vote)),
+                                Err(e) => (Err(e), None),
+                            }
+                        }
+                        other => (other, None),
+                    };
+                    (i, part, model, out, vote, schema, gegen)
+                }));
+                let _ = tx_w.send(res);
+            });
+            in_flight += 1;
+            spawned_any = true;
         }
+        for h in held_human {
+            ready.push(h);
+        }
+
+        if spawned_any {
+            c.done = c.done.min(c.total);
+            c.updated = now();
+            c.state = "working".to_string();
+            save(ctx, c)?;
+            let wave_focus = if in_flight > 1 { "parallel".to_string() } else { "working".to_string() };
+            *focus.lock().unwrap_or_else(|e| e.into_inner()) = wave_focus.clone();
+            report(ctx, c, &wave_focus, "");
+        }
+
+        if in_flight == 0 {
+            if !pending.is_empty() && ready.is_empty() {
+                for i in &pending {
+                    c.parts[*i].state = "failed".to_string();
+                    c.parts[*i].error = "a part it needs did not finish".to_string();
+                    all_ok = false;
+                }
+                c.error = "a part waits for a dependency that did not finish".to_string();
+                c.updated = now();
+                save(ctx, c)?;
+                report(ctx, c, "dependency", &c.error);
+                break;
+            }
+            continue;
+        }
+
+        let first = rx.recv().map_err(|_| "a worker part panicked".to_string())?;
         let mut results = Vec::new();
-        for handle in handles {
-            match handle.join() {
-                Ok(result) => results.push(result),
+        match first {
+            Ok(r) => results.push(r),
+            Err(_) => return Err("a worker part panicked".to_string()),
+        }
+        while let Ok(next) = rx.try_recv() {
+            match next {
+                Ok(r) => results.push(r),
                 Err(_) => return Err("a worker part panicked".to_string()),
             }
         }
+        in_flight -= results.len();
+        results.sort_by_key(|(idx, ..)| *idx);
+
         for (i, part, model, out, vote, schema, gegen) in results {
             if let Some(sc) = &schema {
                 c.parts[i].schema_valid = Some(sc.valid);
@@ -2695,7 +2815,6 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                 stream_note(ctx, &c.id, &format!("GEGENPROBE {} · {}", part.name, g.verdict));
                 append_memory(ctx, c, &format!("\n## gegenprobe · {} · {}\n\n{}\n", part.name, g.verdict, g.findings.chars().take(3000).collect::<String>()));
             }
-            // A cancel that came from the zombie watch belongs to `stuck`, not to `killed`.
             let out = match out {
                 Err(e) if e == "stopped" => match watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {
                     Some(cause) => Err(format!("STUCK: {}", cause)),
@@ -2703,7 +2822,6 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                 },
                 other => other,
             };
-            // `part_done` may refuse the result (exit 2); `part_failed` reports every failure to the hooks.
             let blocked = match &out { Ok(done) => fire(ctx, c, "part_done", &part.name, &done.text), _ => None };
             let out = match (out, blocked) {
                 (Ok(_), Some(why)) => Err(format!("blocked by hook: {}", why)),
@@ -2744,8 +2862,14 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     }
                     c.done = (c.done + 1).min(c.total);
                     finished.push(i);
+                    for &dep_i in &succ[i] {
+                        remaining_deps[dep_i] = remaining_deps[dep_i].saturating_sub(1);
+                        if remaining_deps[dep_i] == 0 && !scheduled[dep_i] && pending.contains(&dep_i) {
+                            ready.push((cp_ranks[dep_i], std::cmp::Reverse(dep_i)));
+                            scheduled[dep_i] = true;
+                        }
+                    }
                     if let Some(stop) = limits.over(ctx) {
-                        // The answer is not merged: the call that crossed the limit is the last call of the cluster.
                         c.parts[i].state = "failed".to_string();
                         c.parts[i].error = stop.clone();
                         c.error = stop;
@@ -7815,6 +7939,84 @@ mod tests {
         let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
         assert!(bodies[2].contains("Structured diff summary:"), "decider must receive structured diff: {}", bodies[2]);
         assert!(bodies[2].contains("exit_codes_mismatch") && bodies[2].contains("numeric_claims_mismatch"), "{}", bodies[2]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_queue_unlocks_dependent_part_without_waiting_for_slow_sibling() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let child_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let child_sig = Arc::clone(&child_started);
+
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let stream = stream.unwrap();
+                let sig = Arc::clone(&child_sig);
+                conns.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body_bytes);
+                    let req = String::from_utf8_lossy(&body_bytes).to_string();
+                    let reply = if req.contains("Your focus: SLOW_TASK") {
+                        let (lock, cv) = &*sig;
+                        let guard = lock.lock().unwrap();
+                        let (_g, to) = cv.wait_timeout_while(guard, Duration::from_secs(5), |v| !*v).unwrap();
+                        assert!(!to.timed_out(), "CHILD_TASK waited behind SLOW_TASK (wave barrier regression)");
+                        "slow done"
+                    } else if req.contains("Your focus: CHILD_TASK") {
+                        let (lock, cv) = &*sig;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        "child done"
+                    } else {
+                        "fast done"
+                    };
+                    let body = text_reply(reply);
+                    let mut stream = reader.into_inner();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &format!("http://{addr}/v1"));
+        write_profile(&ctx, "cp-dag", json!({
+            "name": "cp-dag",
+            "workers": [
+                {"name": "fast", "role": "scout", "model": "main", "task": "FAST_TASK"},
+                {"name": "slow", "role": "scout", "model": "main", "task": "SLOW_TASK"},
+                {"name": "child", "role": "scout", "model": "main", "task": "CHILD_TASK", "needs": ["fast"]}
+            ],
+            "max_parallel": 2, "retries": 0, "worktree": false
+        }));
+        let p = profile(&ctx, "cp-dag").unwrap();
+        let c = new_cluster(&ctx, &p, "cp-dag", "cp ready queue", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        server.join().unwrap();
+        assert!(out.contains("3/3"), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

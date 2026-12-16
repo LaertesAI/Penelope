@@ -116,6 +116,45 @@ impl ProjectDag {
         grouped.retain(|w| !w.is_empty());
         Ok(grouped)
     }
+
+    /// Computes downward critical-path rank $b(v) = \hat{w}_v + \max_{u \in \text{succ}(v)} b(u)$
+    /// with unit node weights ($\hat{w}_v = 1$).
+    pub fn critical_path_ranks(&self) -> Result<HashMap<String, u64>, String> {
+        self.critical_path_ranks_with(|_| 1)
+    }
+
+    /// Computes downward critical-path rank $b(v) = \hat{w}_v + \max_{u \in \text{succ}(v)} b(u)$
+    /// using caller-provided node weight estimator $\hat{w}_v$ (clamped to $\ge 1$).
+    pub fn critical_path_ranks_with<F>(&self, weight_fn: F) -> Result<HashMap<String, u64>, String>
+    where
+        F: Fn(&DagNode) -> u64,
+    {
+        let ordered = self.topological_order()?;
+        let mut succ: HashMap<&str, Vec<&str>> = HashMap::with_capacity(ordered.len());
+        for node in &ordered {
+            let id = node.id.trim();
+            for dep in &node.depends_on {
+                succ.entry(dep.trim()).or_default().push(id);
+            }
+        }
+        let mut ranks: HashMap<String, u64> = HashMap::with_capacity(ordered.len());
+        for &node in ordered.iter().rev() {
+            let w = weight_fn(node).max(1);
+            let max_succ = succ
+                .get(node.id.trim())
+                .map(|children| {
+                    children
+                        .iter()
+                        .filter_map(|c| ranks.get(*c))
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            ranks.insert(node.id.trim().to_string(), w.saturating_add(max_succ));
+        }
+        Ok(ranks)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,5 +671,53 @@ impl Repo {
         assert!(!ts_exp.iter().any(|e| e.contains("fakeTpl")), "{ts_exp:?}");
         let ts_calls = extract_call_edges(ts, "ts");
         assert!(ts_calls.contains(&"initApp".to_string()) && ts_calls.contains(&"load".to_string()), "{ts_calls:?}");
+    }
+
+    #[test]
+    fn critical_path_ranks_and_lockfile_deterministic_order() {
+        let dag = ProjectDag {
+            nodes: vec![
+                DagNode { id: "leaf".into(), path: "leaf.py".into(), depends_on: vec![], summary: "leaf".into(), language: "python".into() },
+                DagNode { id: "a_root".into(), path: "a.py".into(), depends_on: vec![], summary: "a".into(), language: "python".into() },
+                DagNode { id: "b_mid".into(), path: "b.py".into(), depends_on: vec!["a_root".into()], summary: "b".into(), language: "python".into() },
+                DagNode { id: "c_sink".into(), path: "c.py".into(), depends_on: vec!["b_mid".into()], summary: "c".into(), language: "python".into() },
+            ],
+        };
+        let ranks = dag.critical_path_ranks().unwrap();
+        assert_eq!(ranks["c_sink"], 1);
+        assert_eq!(ranks["b_mid"], 2);
+        assert_eq!(ranks["a_root"], 3);
+        assert_eq!(ranks["leaf"], 1);
+        assert!(ranks["a_root"] > ranks["leaf"]);
+
+        // Weighted ranks: b(v) = w_v + max_{u in succ(v)} b(u)
+        let weighted = dag.critical_path_ranks_with(|n| match n.id.as_str() {
+            "leaf" => 10,
+            "c_sink" => 4,
+            "b_mid" => 3,
+            "a_root" => 2,
+            _ => 1,
+        }).unwrap();
+        assert_eq!(weighted["c_sink"], 4);
+        assert_eq!(weighted["b_mid"], 7);
+        assert_eq!(weighted["a_root"], 9);
+        assert_eq!(weighted["leaf"], 10);
+
+        // Lockfile entries are deterministically sorted by node.id regardless of insertion order
+        let dir = std::env::temp_dir().join(format!("penelope-dag-lock-sort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("z.py"), "def z():\n    return 1\n").unwrap();
+        std::fs::write(dir.join("a.py"), "def a():\n    return 2\n").unwrap();
+        let mut reg = ContractRegistry::default();
+        reg.freeze_module(&dir, "z_node", "z.py").unwrap();
+        reg.freeze_module(&dir, "a_node", "a.py").unwrap();
+        let lock_path = dir.join("contracts.lock.json");
+        reg.save_lockfile(&lock_path).unwrap();
+        let raw = std::fs::read_to_string(&lock_path).unwrap();
+        let pos_a = raw.find("\"a_node\"").unwrap();
+        let pos_z = raw.find("\"z_node\"").unwrap();
+        assert!(pos_a < pos_z, "lockfile must sort entries deterministically by node.id: {raw}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

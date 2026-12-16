@@ -15,7 +15,7 @@ use crate::triangle::backend::{
 };
 use crate::triangle::dag::{ContractRegistry, DagNode, OwnershipLockTable, ProjectDag};
 use crate::triangle::escalation::{escalate_single_slot_with_check, escalate_single_slot_with_context};
-use crate::triangle::gate::{git_checkpoint, run_module_gate_with_check, trace_attribute_mutator_slots};
+use crate::triangle::gate::{git_checkpoint_batch, run_module_gate_with_check, trace_attribute_mutator_slots};
 use crate::triangle::metrics::TriangleMetrics;
 use crate::triangle::protocol::{
     decode_packet, encode_packet, DualModeHandoff, FrameTelemetry, KnowledgePacket,
@@ -2252,9 +2252,13 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
         let mut all_succeeded = true;
         let mut module_results: Vec<Value> = Vec::new();
         let total_nodes = ordered_nodes.len();
-        let dag_waves = dag.waves()?;
         let max_par = crate::workflows::default_max_parallel().max(1);
-        let mut completed_so_far = 0usize;
+        let cp_ranks = dag.critical_path_ranks_with(|n| {
+            by_id
+                .get(n.id.as_str())
+                .map(|m| m.skeleton.slots.len().max(1) as u64)
+                .unwrap_or(1)
+        })?;
 
         struct PendingFrame {
             kind: MsgKind,
@@ -2281,14 +2285,52 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
             escalated_slots: usize,
             continuations_used: usize,
             effective_skeleton: ModuleSkeleton,
-            escalated_in_slot_loop: std::collections::HashSet<String>,
         }
 
-        'waves: for wave in dag_waves {
-            for batch in wave.chunks(max_par) {
-                let mut batch_locks = Vec::with_capacity(batch.len());
-                for node in batch {
-                    batch_locks.push(locks.acquire(&node.path)?);
+        let node_by_id: std::collections::HashMap<&str, &DagNode> =
+            ordered_nodes.iter().map(|&n| (n.id.as_str(), n)).collect();
+        let mut remaining_deps: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(total_nodes);
+        let mut dependents: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::with_capacity(total_nodes);
+        let mut ready: std::collections::BinaryHeap<(u64, std::cmp::Reverse<&str>)> =
+            std::collections::BinaryHeap::new();
+        for &node in &ordered_nodes {
+            let mut uniq = std::collections::HashSet::new();
+            for dep in &node.depends_on {
+                let d = dep.trim();
+                if uniq.insert(d) {
+                    dependents.entry(d).or_default().push(node.id.as_str());
+                }
+            }
+            let deg = uniq.len();
+            remaining_deps.insert(node.id.as_str(), deg);
+            if deg == 0 {
+                let rank = cp_ranks.get(node.id.as_str()).copied().unwrap_or(1);
+                ready.push((rank, std::cmp::Reverse(node.id.as_str())));
+            }
+        }
+
+        let mut completed_so_far = 0usize;
+        let mut deferred_last: Option<(usize, ModuleSkeleton)> = None;
+        let run_deferred_external = total_nodes > 1 && cfg.external_check_cmd.is_some();
+
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<NodeOutcome<'_>, String>>();
+            let mut in_flight = 0usize;
+            let mut active_locks: std::collections::HashMap<
+                String,
+                crate::triangle::dag::FileOwnershipGuard<'_>,
+            > = std::collections::HashMap::new();
+
+            while (all_succeeded && !ready.is_empty()) || in_flight > 0 {
+                let mut to_dispatch: Vec<&DagNode> = Vec::new();
+                while all_succeeded && in_flight + to_dispatch.len() < max_par {
+                    let Some((_, std::cmp::Reverse(node_id))) = ready.pop() else {
+                        break;
+                    };
+                    let node = node_by_id[node_id];
+                    let guard = locks.acquire(&node.path)?;
                     if !cfg.overwrite_existing_files {
                         let existing = work_root.join(&node.path);
                         if existing.is_file()
@@ -2300,24 +2342,23 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                             ));
                         }
                     }
+                    active_locks.insert(node.id.clone(), guard);
+                    to_dispatch.push(node);
                 }
 
-                let is_final_batch = completed_so_far + batch.len() == total_nodes;
-                let run_deferred_external = is_final_batch && batch.len() > 1 && cfg.external_check_cmd.is_some();
-
-                let mut batch_results: Vec<Result<NodeOutcome<'_>, String>> = Vec::with_capacity(batch.len());
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(batch.len());
-                    for (pos, &node) in batch.iter().enumerate() {
-                        let mod_plan = by_id[node.id.as_str()];
-                        let contracts_ref = &contracts;
-                        let slot_cfg_ref = &slot_cfg;
-                        let node_external_check = if is_final_batch && !run_deferred_external && pos + 1 == batch.len() {
-                            cfg.external_check_cmd.as_deref()
-                        } else {
-                            None
-                        };
-                        handles.push(scope.spawn(move || -> Result<NodeOutcome<'_>, String> {
+                for node in to_dispatch {
+                    let mod_plan = by_id[node.id.as_str()];
+                    let slot_cfg_ref = &slot_cfg;
+                    let dag_ctx = contracts.build_1hop_subgraph(node, cfg.one_hop_token_cap);
+                    let dep_hash = contracts.compose_upstream_hash(&node.depends_on);
+                    let node_external_check = if !run_deferred_external {
+                        cfg.external_check_cmd.as_deref()
+                    } else {
+                        None
+                    };
+                    let tx_worker = tx.clone();
+                    scope.spawn(move || {
+                        let res = (|| -> Result<NodeOutcome<'_>, String> {
                             let mut node_patcher = TransactionalAstPatcher::default();
                             let merged_skeleton = ensure_header_imports_in_skeleton(
                                 &mod_plan.skeleton.header_imports,
@@ -2367,7 +2408,6 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 }
                             }
 
-                            let dag_ctx = contracts_ref.build_1hop_subgraph(node, cfg.one_hop_token_cap);
                             let imported_ctx = Self::extract_imported_workspace_context(
                                 work_root,
                                 &effective_skeleton.header_imports,
@@ -2381,7 +2421,6 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 (false, false) => format!("{dag_ctx}\n\n{imported_ctx}"),
                             };
                             let one_hop_ctx = Self::compact_source_preview(&one_hop_raw, 4800);
-                            let dep_hash = contracts_ref.compose_upstream_hash(&node.depends_on);
 
                             let mut frames: Vec<PendingFrame> = Vec::new();
                             let mut node_slot_cfg = slot_cfg_ref.clone();
@@ -2756,39 +2795,34 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 escalated_slots: w_escalated_slots,
                                 continuations_used: w_continuations_used,
                                 effective_skeleton,
-                                escalated_in_slot_loop,
                             })
-                        }));
-                    }
-                    for h in handles {
-                        match h.join() {
-                            Ok(r) => batch_results.push(r),
-                            Err(_) => batch_results.push(Err("triangle DAG worker panicked".to_string())),
-                        }
-                    }
-                });
-                drop(batch_locks);
-
-                let mut batch_outcomes: Vec<NodeOutcome<'_>> = Vec::with_capacity(batch_results.len());
-                for r in batch_results {
-                    batch_outcomes.push(r?);
+                        })();
+                        let _ = tx_worker.send(res);
+                    });
+                    in_flight += 1;
                 }
 
-                // If the final batch had >1 parallel nodes and an external check command, run it cleanly
-                // once all files in the batch are written on disk.
-                if run_deferred_external && batch_outcomes.iter().all(|o| o.gate_res.passed) {
-                    if let Some(last) = batch_outcomes.last_mut() {
-                        let _ = &last.escalated_in_slot_loop;
-                        last.gate_res = run_module_gate_with_check(
-                            work_root,
-                            &last.effective_skeleton,
-                            cfg.external_check_cmd.as_deref(),
-                        );
-                    }
+                if in_flight == 0 {
+                    break;
                 }
+
+                let first = rx
+                    .recv()
+                    .map_err(|_| "triangle DAG worker panicked".to_string())?;
+                let mut batch_outcomes = vec![first?];
+                while let Ok(next) = rx.try_recv() {
+                    batch_outcomes.push(next?);
+                }
+                in_flight -= batch_outcomes.len();
+                batch_outcomes.sort_by(|a, b| a.node.id.cmp(&b.node.id));
+
+                let mut passed_contracts: Vec<(String, String, String)> = Vec::new();
+                let mut pending_verify: Vec<(usize, NodeOutcome<'_>, Option<String>, bool)> =
+                    Vec::with_capacity(batch_outcomes.len());
 
                 for outcome in batch_outcomes {
                     let node = outcome.node;
+                    active_locks.remove(&node.id);
                     patcher.merge_from(outcome.node_patcher);
                     telemach_tokens += outcome.telemach_tokens;
                     cloud_worker_tokens += outcome.cloud_worker_tokens;
@@ -2814,26 +2848,91 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                         )?;
                     }
 
-                    let mut dep_hash = outcome.dep_hash;
-                    let mut checkpoint_sha: Option<String> = None;
-                    if outcome.gate_res.passed {
+                    let mut dep_hash = outcome.dep_hash.clone();
+                    let passed = outcome.gate_res.passed;
+                    if passed {
                         module_gates_passed += 1;
                         let contract = contracts.freeze_module(work_root, &node.id, &node.path)?;
-                        let _ = contracts.save_lockfile(&self.store.root().join("contracts.lock.json"));
                         dep_hash = Some(contract.contract_hash.clone());
                         last_contract_hash = Some(contract.contract_hash.clone());
-                        if cfg.git_checkpoints {
-                            if let Some(sha) = git_checkpoint(work_root, &node.id, &node.path, &contract.contract_hash)? {
-                                git_checkpoints += 1;
-                                checkpoint_commits.push(sha.clone());
-                                checkpoint_sha = Some(sha);
+                        dag_nodes_completed += 1;
+                        passed_contracts.push((
+                            node.id.clone(),
+                            node.path.clone(),
+                            contract.contract_hash.clone(),
+                        ));
+                        if let Some(children) = dependents.get(node.id.as_str()) {
+                            for &child_id in children {
+                                if let Some(deg) = remaining_deps.get_mut(child_id) {
+                                    *deg = deg.saturating_sub(1);
+                                    if *deg == 0 {
+                                        let rank = cp_ranks.get(child_id).copied().unwrap_or(1);
+                                        ready.push((rank, std::cmp::Reverse(child_id)));
+                                    }
+                                }
                             }
                         }
-                        dag_nodes_completed += 1;
                     } else {
                         all_succeeded = false;
                     }
+                    let outcome_no_patcher = NodeOutcome {
+                        node,
+                        node_patcher: TransactionalAstPatcher::default(),
+                        frames: Vec::new(),
+                        gate_res: outcome.gate_res,
+                        slot_errors: outcome.slot_errors,
+                        dep_hash: dep_hash.clone(),
+                        telemach_tokens: 0,
+                        cloud_worker_tokens: 0,
+                        orchestrator_tokens: 0,
+                        local_tokens_used: 0,
+                        cloud_tokens_used: 0,
+                        local_slots_passed: 0,
+                        micro_repaired_slots: 0,
+                        escalated_slots: 0,
+                        continuations_used: 0,
+                        effective_skeleton: outcome.effective_skeleton,
+                    };
+                    let idx = module_results.len() + pending_verify.len();
+                    pending_verify.push((idx, outcome_no_patcher, dep_hash, passed));
+                    completed_so_far += 1;
+                }
 
+                if !passed_contracts.is_empty() {
+                    let _ = contracts.save_lockfile(&self.store.root().join("contracts.lock.json"));
+                }
+                let batch_sha = if cfg.git_checkpoints && !passed_contracts.is_empty() {
+                    let refs: Vec<(&str, &str, &str)> = passed_contracts
+                        .iter()
+                        .map(|(id, path, h)| (id.as_str(), path.as_str(), h.as_str()))
+                        .collect();
+                    if let Some(sha) = git_checkpoint_batch(work_root, &refs)? {
+                        git_checkpoints += passed_contracts.len();
+                        checkpoint_commits.push(sha.clone());
+                        Some(sha)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                for (idx, mut outcome, dep_hash, passed) in pending_verify {
+                    let node = outcome.node;
+                    let checkpoint_sha = if passed { batch_sha.clone() } else { None };
+                    if run_deferred_external && passed && completed_so_far == total_nodes && all_succeeded {
+                        let final_gate = run_module_gate_with_check(
+                            work_root,
+                            &outcome.effective_skeleton,
+                            cfg.external_check_cmd.as_deref(),
+                        );
+                        if !final_gate.passed {
+                            all_succeeded = false;
+                            module_gates_passed = module_gates_passed.saturating_sub(1);
+                        }
+                        outcome.gate_res = final_gate;
+                    }
+                    let _ = &mut deferred_last;
                     emit_frame(
                         MsgKind::VerifyResult,
                         "nostos",
@@ -2865,6 +2964,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                             artifacts.push(cref.hash);
                         }
                     }
+                    let _ = idx;
                     module_results.push(json!({
                         "id": node.id,
                         "path": node.path,
@@ -2875,13 +2975,9 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                         "slot_errors": outcome.slot_errors,
                     }));
                 }
-
-                completed_so_far += batch.len();
-                if !all_succeeded {
-                    break 'waves;
-                }
             }
-        }
+            Ok(())
+        })?;
 
         let entries = journal.replay_and_recover()?;
         LtpJournal::verify_lineage(&entries)?;
@@ -4274,6 +4370,114 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         let err = pipe.run_v2_inner(&backend, &work, "t-conflict", &bad_plan, &cfg, None, 0, None).unwrap_err();
         assert!(err.contains("already locked"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_v2_ready_queue_unlocks_successor_before_unrelated_slow_branch_and_batches_git_checkpoints() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        if crate::workflows::default_max_parallel() < 2 {
+            return;
+        }
+
+        struct WorkStealBackend {
+            child_started: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl LtpInferenceBackend for WorkStealBackend {
+            fn role_is_local(&self, role: TriangleRole) -> bool {
+                matches!(role, TriangleRole::Utis | TriangleRole::Telemach | TriangleRole::Nostos)
+            }
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                let user = req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+                let text = if user.contains("def sink") {
+                    "    return fast_child() + slow_mod()".to_string()
+                } else if user.contains("def slow_mod") {
+                    // Slow branch blocks until `fast_child` actually starts; a wave barrier would deadlock here.
+                    let guard = self.child_started.lock().unwrap();
+                    let (_g, timed_out) = self
+                        .cv
+                        .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                        .unwrap();
+                    assert!(!timed_out.timed_out(), "fast_child never started while slow_mod ran (wave barrier regression)");
+                    "    return 100".to_string()
+                } else if user.contains("def fast_child") {
+                    *self.child_started.lock().unwrap() = true;
+                    self.cv.notify_all();
+                    "    return fast_root() + 1".to_string()
+                } else {
+                    "    return 41".to_string()
+                };
+                Ok(CompletionResponse {
+                    text,
+                    finish_reason: "stop".into(),
+                    in_tokens: 12,
+                    out_tokens: 4,
+                    latency_ms: 1,
+                    is_local: true,
+                })
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("cp-worksteal");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&work).status();
+        std::fs::write(work.join(".gitignore"), ".penelope/\n").unwrap();
+
+        let mk_mod = |id: &str, path: &str, deps: Vec<String>, header: &str, sig: &str, test: &str| LtpV2ModulePlan {
+            node: DagNode {
+                id: id.into(),
+                path: path.into(),
+                depends_on: deps,
+                summary: id.into(),
+                language: "python".into(),
+            },
+            skeleton: ModuleSkeleton {
+                file_path: path.into(),
+                header_imports: header.into(),
+                skeleton_code: format!("{sig}\n    pass\n"),
+                slots: vec![SlotSpec {
+                    slot_id: format!("{path}::{id}"),
+                    file_path: path.into(),
+                    class_name: None,
+                    func_name: id.into(),
+                    signature: sig.into(),
+                    indent: "    ".into(),
+                    description: id.into(),
+                    unit_test_code: test.into(),
+                    external_test_context: String::new(),
+                }],
+                module_integration_test: test.into(),
+            },
+        };
+
+        let plan = LtpV2TaskPlan {
+            task: "asymmetric work-stealing diamond".into(),
+            modules: vec![
+                mk_mod("fast_root", "fast_root.py", vec![], "", "def fast_root() -> int:", "assert fast_root() == 41"),
+                mk_mod("slow_mod", "slow_mod.py", vec![], "", "def slow_mod() -> int:", "assert slow_mod() == 100"),
+                mk_mod("fast_child", "fast_child.py", vec!["fast_root".into()], "from fast_root import fast_root", "def fast_child() -> int:", "assert fast_child() == 42"),
+                mk_mod("sink", "sink.py", vec!["fast_child".into(), "slow_mod".into()], "from fast_child import fast_child\nfrom slow_mod import slow_mod", "def sink() -> int:", "assert sink() == 142"),
+            ],
+            monolith_baseline_tokens: Some(1200),
+        };
+        let cfg = LtpV2Config {
+            git_checkpoints: true,
+            overwrite_existing_files: true,
+            ..LtpV2Config::default()
+        };
+        let backend = WorkStealBackend {
+            child_started: Mutex::new(false),
+            cv: Condvar::new(),
+        };
+        let res = pipe.run_v2_inner(&backend, &work, "t-cp-worksteal", &plan, &cfg, None, 0, None).unwrap();
+        assert!(res.metrics.succeeded, "{:?}", res);
+        assert_eq!(res.metrics.dag_nodes_completed, 4);
+        assert_eq!(res.metrics.git_checkpoints, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

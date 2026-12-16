@@ -1749,13 +1749,12 @@ fn run_steps_with_plan(
         out.push_str(&format!("Virtual desktop {} for this run.\n", d.display));
     }
     let before = crate::cost::total_eur(ctx);
-    let mut previous = String::new();
     let mut log = Vec::new();
     let mut spent_tokens = (0u64, 0u64);
-    // Parallel DAG (Ablauf 2, B11): independent steps share a wave bounded by
-    // `min(spec.max_parallel, workflows::default_max_parallel())`. Waves run in order;
-    // steps inside a wave run concurrently via `std::thread::scope` with a cloned `Ctx`
-    // and deterministic result merging by wave step order.
+    // Critical-path priority ready-queue DAG scheduler (Ablauf 2, B11):
+    // Steps are prioritized by downward critical-path rank b(v) = 1 + max_{u in succ(v)} b(u)
+    // and dispatched immediately upon dependency completion up to `wave_cap`, with deterministic
+    // result merging in topological step order.
     let wave_cap = spec
         .max_parallel
         .max(1)
@@ -1774,28 +1773,25 @@ fn run_steps_with_plan(
         ));
     }
 
-    enum WavePrep<'a> {
+    enum StepOutcome<'a> {
         NoModel {
-            step_num: usize,
             member: String,
             step: &'a Step,
             role_label: String,
         },
         InTraining {
-            step_num: usize,
             member: String,
             step: &'a Step,
             model: Value,
             family: &'static str,
             role_label: String,
         },
-        Runnable {
-            step_num: usize,
-            step_idx: usize,
+        Finished {
             member: String,
             step: &'a Step,
             model: Value,
             role_label: String,
+            result: Result<Done, String>,
         },
     }
 
@@ -1806,244 +1802,305 @@ fn run_steps_with_plan(
     let in_eval = crate::eval::in_eval_task();
     let taint = crate::gates::snapshot();
 
-    let mut next_num = 0usize;
-    for wave in order {
-        if wave.is_empty() {
-            continue;
-        }
-        if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            out.push_str(&format!("\nStopped before step {}.\n", next_num + 1));
-            break;
-        }
-        if spec.budget_eur > 0.0 {
-            let spent = crate::cost::total_eur(ctx) - before;
-            if spent >= spec.budget_eur {
-                out.push_str(&format!(
-                    "\nStopped before step {}: {:.4} of {:.2} EUR used.\n",
-                    next_num + 1,
-                    spent,
-                    spec.budget_eur
-                ));
-                break;
+    let n_steps = steps.len();
+    let mut deps_of: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
+    let mut succ_of: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
+    let mut indegree: Vec<usize> = vec![0; n_steps];
+    for (i, step) in steps.iter().enumerate() {
+        for need in &step.needs {
+            if let Some(d) = steps.iter().position(|s| s.name == *need) {
+                if d != i && !deps_of[i].contains(&d) {
+                    deps_of[i].push(d);
+                    succ_of[d].push(i);
+                    indegree[i] += 1;
+                }
             }
         }
+    }
+    let flat_order: Vec<usize> = order.iter().flat_map(|w| w.iter().copied()).collect();
+    let mut cp_rank = vec![1u64; n_steps];
+    for &i in flat_order.iter().rev() {
+        let max_succ = succ_of[i].iter().map(|&j| cp_rank[j]).max().unwrap_or(0);
+        cp_rank[i] = 1 + max_succ;
+    }
 
-        let mut preps: Vec<WavePrep<'_>> = Vec::with_capacity(wave.len());
-        for &i in &wave {
-            next_num += 1;
-            let step_num = next_num;
-            let step = &steps[i];
-            let member = format!("{}.{}", spec.name, step.name);
-            let role_label = crate::route::model_name(ctx, step.role);
-            let model = if !spec.model.is_empty() && step.role == "lead" {
-                let mut m = crate::route::model_for(ctx, "lead")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"kind": "claude-cli"}));
-                m["model"] = json!(spec.model);
-                m
-            } else {
-                match crate::route::model_for(ctx, step.role) {
-                    Some(m) => m.clone(),
-                    None => {
-                        preps.push(WavePrep::NoModel {
-                            step_num,
+    let mut ready: std::collections::BinaryHeap<(u64, std::cmp::Reverse<usize>)> =
+        std::collections::BinaryHeap::new();
+    let mut scheduled = vec![false; n_steps];
+    for i in 0..n_steps {
+        if indegree[i] == 0 {
+            ready.push((cp_rank[i], std::cmp::Reverse(i)));
+            scheduled[i] = true;
+        }
+    }
+    let mut step_outcomes: Vec<Option<StepOutcome<'_>>> = (0..n_steps).map(|_| None).collect();
+    let mut step_prev_chunks: Vec<Option<String>> = vec![None; n_steps];
+    let mut stopped_early = false;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, StepOutcome<'_>)>();
+        let mut in_flight = 0usize;
+
+        loop {
+            if !stopped_early && cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                let done_count = step_outcomes.iter().filter(|o| o.is_some()).count();
+                out.push_str(&format!("\nStopped before step {}.\n", done_count + 1));
+                stopped_early = true;
+            }
+            if !stopped_early && spec.budget_eur > 0.0 {
+                let spent = crate::cost::total_eur(ctx) - before;
+                if spent >= spec.budget_eur {
+                    let done_count = step_outcomes.iter().filter(|o| o.is_some()).count();
+                    out.push_str(&format!(
+                        "\nStopped before step {}: {:.4} of {:.2} EUR used.\n",
+                        done_count + 1,
+                        spent,
+                        spec.budget_eur
+                    ));
+                    stopped_early = true;
+                }
+            }
+
+            if !stopped_early && ready.is_empty() && in_flight == 0 {
+                if let Some(&next_cyclic) = flat_order.iter().find(|&&idx| !scheduled[idx]) {
+                    ready.push((cp_rank[next_cyclic], std::cmp::Reverse(next_cyclic)));
+                    scheduled[next_cyclic] = true;
+                }
+            }
+
+            while !stopped_early && in_flight < wave_cap {
+                let Some((_, std::cmp::Reverse(i))) = ready.pop() else {
+                    break;
+                };
+                let step = &steps[i];
+                let member = format!("{}.{}", spec.name, step.name);
+                let role_label = crate::route::model_name(ctx, step.role);
+                let model = if !spec.model.is_empty() && step.role == "lead" {
+                    let mut m = crate::route::model_for(ctx, "lead")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"kind": "claude-cli"}));
+                    m["model"] = json!(spec.model);
+                    m
+                } else {
+                    match crate::route::model_for(ctx, step.role) {
+                        Some(m) => m.clone(),
+                        None => {
+                            step_outcomes[i] = Some(StepOutcome::NoModel {
+                                member,
+                                step,
+                                role_label,
+                            });
+                            for &dep_i in &succ_of[i] {
+                                indegree[dep_i] = indegree[dep_i].saturating_sub(1);
+                                if indegree[dep_i] == 0 && !scheduled[dep_i] {
+                                    ready.push((cp_rank[dep_i], std::cmp::Reverse(dep_i)));
+                                    scheduled[dep_i] = true;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                };
+                if let Some(family) = crate::crew::family_of(&model) {
+                    step_outcomes[i] = Some(StepOutcome::InTraining {
+                        member,
+                        step,
+                        model,
+                        family,
+                        role_label,
+                    });
+                    for &dep_i in &succ_of[i] {
+                        indegree[dep_i] = indegree[dep_i].saturating_sub(1);
+                        if indegree[dep_i] == 0 && !scheduled[dep_i] {
+                            ready.push((cp_rank[dep_i], std::cmp::Reverse(dep_i)));
+                            scheduled[dep_i] = true;
+                        }
+                    }
+                    continue;
+                }
+
+                let mut prev_for_step = String::new();
+                for chunk in step_prev_chunks.iter().flatten() {
+                    prev_for_step.push_str(chunk);
+                }
+
+                let step_ctx = ctx.clone();
+                let member_worker = member.clone();
+                let model_worker = model.clone();
+                let taint_worker = taint.clone();
+                let task_cwd_worker = task_cwd.clone();
+                let tx_w = tx.clone();
+                scope.spawn(move || {
+                    crate::gates::adopt(taint_worker);
+                    let run_inner = || {
+                        crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
+                        match model_worker["kind"].as_str().unwrap_or("claude-cli") {
+                            kind if crate::llm::is_api(kind) => {
+                                api_task(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel)
+                            }
+                            _ => claude_task(&step_ctx, spec, step, &model_worker, &prev_for_step),
+                        }
+                    };
+                    let res = crate::route::with_screen(screen, || {
+                        crate::route::with_web_grants(allow_search, allow_visit, || {
+                            if task_cwd_worker.is_empty() {
+                                run_inner()
+                            } else if in_eval {
+                                crate::eval::with_eval_task(Path::new(&task_cwd_worker), run_inner)
+                            } else {
+                                crate::eval::with_task_cwd(Path::new(&task_cwd_worker), run_inner)
+                            }
+                        })
+                    });
+                    let _ = tx_w.send((
+                        i,
+                        StepOutcome::Finished {
                             member,
                             step,
+                            model,
                             role_label,
-                        });
-                        continue;
-                    }
-                }
-            };
-            if let Some(family) = crate::crew::family_of(&model) {
-                preps.push(WavePrep::InTraining {
-                    step_num,
-                    member,
-                    step,
-                    model,
-                    family,
-                    role_label,
+                            result: res,
+                        },
+                    ));
                 });
+                in_flight += 1;
+            }
+
+            if in_flight == 0 {
+                if stopped_early || ready.is_empty() {
+                    break;
+                }
                 continue;
             }
-            preps.push(WavePrep::Runnable {
-                step_num,
-                step_idx: i,
+
+            let Ok((done_i, outcome)) = rx.recv() else {
+                break;
+            };
+            in_flight -= 1;
+            if let StepOutcome::Finished {
+                ref member,
+                step,
+                result: Ok(ref d),
+                ..
+            } = outcome
+            {
+                let short: String = d.text.chars().take(2400).collect();
+                step_prev_chunks[done_i] = Some(format!(
+                    "[{}] {}\n{}\n",
+                    member,
+                    step.text.chars().take(160).collect::<String>(),
+                    short.chars().take(700).collect::<String>()
+                ));
+            }
+            step_outcomes[done_i] = Some(outcome);
+            for &dep_i in &succ_of[done_i] {
+                indegree[dep_i] = indegree[dep_i].saturating_sub(1);
+                if indegree[dep_i] == 0 && !scheduled[dep_i] {
+                    ready.push((cp_rank[dep_i], std::cmp::Reverse(dep_i)));
+                    scheduled[dep_i] = true;
+                }
+            }
+        }
+    });
+
+    // Merge results deterministically in topological step order.
+    let mut step_num = 0usize;
+    for i in flat_order {
+        let Some(outcome) = step_outcomes[i].take() else {
+            continue;
+        };
+        step_num += 1;
+        match outcome {
+            StepOutcome::NoModel {
+                member,
+                step,
+                role_label,
+            } => {
+                out.push_str(&format!(
+                    "\n[{}/{}] {} · {} · {}\n",
+                    step_num,
+                    steps.len(),
+                    member,
+                    step.role,
+                    role_label
+                ));
+                out.push_str(&format!(
+                    "\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n",
+                    step_num, step.role, step.role
+                ));
+                crate::crew::set(ctx, &member, step.role, &json!({"model": "no model"}), "no model");
+            }
+            StepOutcome::InTraining {
+                member,
+                step,
+                model,
+                family,
+                role_label,
+            } => {
+                out.push_str(&format!(
+                    "\n[{}/{}] {} · {} · {}\n",
+                    step_num,
+                    steps.len(),
+                    member,
+                    step.role,
+                    role_label
+                ));
+                out.push_str(&format!(
+                    "{} is in training and cannot answer yet. The step stays open.\n",
+                    family
+                ));
+                crate::crew::set(ctx, &member, step.role, &model, "in training");
+                log.push(json!({
+                    "name": member,
+                    "role": step.role,
+                    "task": step.text,
+                    "ok": false,
+                    "error": format!("{} is in training", family)
+                }));
+            }
+            StepOutcome::Finished {
                 member,
                 step,
                 model,
                 role_label,
-            });
-        }
-
-        let prev_snapshot = previous.clone();
-        let mut wave_results: Vec<Option<(usize, Result<Done, String>)>> =
-            (0..preps.len()).map(|_| None).collect();
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (pos, prep) in preps.iter().enumerate() {
-                if let WavePrep::Runnable {
-                    step_idx,
+                result,
+            } => {
+                out.push_str(&format!(
+                    "\n[{}/{}] {} · {} · {}\n",
+                    step_num,
+                    steps.len(),
                     member,
-                    step,
-                    model,
-                    ..
-                } = prep
-                {
-                    let step_ctx = ctx.clone();
-                    let prev = &prev_snapshot;
-                    let member = member.clone();
-                    let step = *step;
-                    let model = model.clone();
-                    let taint = taint.clone();
-                    let task_cwd = task_cwd.clone();
-                    let idx = *step_idx;
-                    handles.push((
-                        pos,
-                        scope.spawn(move || {
-                            crate::gates::adopt(taint);
-                            let run_inner = || {
-                                crate::crew::set(&step_ctx, &member, step.role, &model, "working");
-                                match model["kind"].as_str().unwrap_or("claude-cli") {
-                                    kind if crate::llm::is_api(kind) => {
-                                        api_task(&step_ctx, spec, step, &model, prev, cancel)
-                                    }
-                                    _ => claude_task(&step_ctx, spec, step, &model, prev),
-                                }
-                            };
-                            let res = crate::route::with_screen(screen, || {
-                                crate::route::with_web_grants(allow_search, allow_visit, || {
-                                    if task_cwd.is_empty() {
-                                        run_inner()
-                                    } else if in_eval {
-                                        crate::eval::with_eval_task(Path::new(&task_cwd), run_inner)
-                                    } else {
-                                        crate::eval::with_task_cwd(Path::new(&task_cwd), run_inner)
-                                    }
-                                })
-                            });
-                            (idx, res)
-                        }),
-                    ));
-                }
-            }
-            for (pos, h) in handles {
-                match h.join() {
-                    Ok(res) => wave_results[pos] = Some(res),
-                    Err(_) => {
-                        wave_results[pos] = Some((usize::MAX, Err("step thread panicked".to_string())));
+                    step.role,
+                    role_label
+                ));
+                match result {
+                    Ok(d) => {
+                        spent_tokens.0 += d.tokens_in;
+                        spent_tokens.1 += d.tokens_out;
+                        let short: String = d.text.chars().take(2400).collect();
+                        out.push_str(&short);
+                        out.push('\n');
+                        log.push(json!({
+                            "name": member,
+                            "role": step.role,
+                            "task": step.text,
+                            "ok": true,
+                            "text": short,
+                            "tokens_in": d.tokens_in,
+                            "tokens_out": d.tokens_out
+                        }));
+                        crate::crew::set(ctx, &member, step.role, &model, "done");
                     }
-                }
-            }
-        });
-
-        // Merge results deterministically by wave index (preserving step order).
-        for (pos, prep) in preps.into_iter().enumerate() {
-            match prep {
-                WavePrep::NoModel {
-                    step_num,
-                    member,
-                    step,
-                    role_label,
-                } => {
-                    out.push_str(&format!(
-                        "\n[{}/{}] {} · {} · {}\n",
-                        step_num,
-                        steps.len(),
-                        member,
-                        step.role,
-                        role_label
-                    ));
-                    out.push_str(&format!(
-                        "\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n",
-                        step_num, step.role, step.role
-                    ));
-                    crate::crew::set(ctx, &member, step.role, &json!({"model": "no model"}), "no model");
-                }
-                WavePrep::InTraining {
-                    step_num,
-                    member,
-                    step,
-                    model,
-                    family,
-                    role_label,
-                } => {
-                    out.push_str(&format!(
-                        "\n[{}/{}] {} · {} · {}\n",
-                        step_num,
-                        steps.len(),
-                        member,
-                        step.role,
-                        role_label
-                    ));
-                    out.push_str(&format!(
-                        "{} is in training and cannot answer yet. The step stays open.\n",
-                        family
-                    ));
-                    crate::crew::set(ctx, &member, step.role, &model, "in training");
-                    log.push(json!({
-                        "name": member,
-                        "role": step.role,
-                        "task": step.text,
-                        "ok": false,
-                        "error": format!("{} is in training", family)
-                    }));
-                }
-                WavePrep::Runnable {
-                    step_num,
-                    step_idx: _,
-                    member,
-                    step,
-                    model,
-                    role_label,
-                } => {
-                    out.push_str(&format!(
-                        "\n[{}/{}] {} · {} · {}\n",
-                        step_num,
-                        steps.len(),
-                        member,
-                        step.role,
-                        role_label
-                    ));
-                    let (_, result) = wave_results[pos]
-                        .take()
-                        .unwrap_or((0, Err("missing wave result".to_string())));
-                    match result {
-                        Ok(d) => {
-                            spent_tokens.0 += d.tokens_in;
-                            spent_tokens.1 += d.tokens_out;
-                            let short: String = d.text.chars().take(2400).collect();
-                            out.push_str(&short);
-                            out.push('\n');
-                            previous.push_str(&format!(
-                                "[{}] {}\n{}\n",
-                                member,
-                                step.text.chars().take(160).collect::<String>(),
-                                short.chars().take(700).collect::<String>()
-                            ));
-                            log.push(json!({
-                                "name": member,
-                                "role": step.role,
-                                "task": step.text,
-                                "ok": true,
-                                "text": short,
-                                "tokens_in": d.tokens_in,
-                                "tokens_out": d.tokens_out
-                            }));
-                            crate::crew::set(ctx, &member, step.role, &model, "done");
-                        }
-                        Err(e) => {
-                            out.push_str(&format!("NOT done: {}\n", e));
-                            log.push(json!({
-                                "name": member,
-                                "role": step.role,
-                                "task": step.text,
-                                "ok": false,
-                                "error": e
-                            }));
-                            crate::crew::set(ctx, &member, step.role, &model, "failed");
-                        }
+                    Err(e) => {
+                        out.push_str(&format!("NOT done: {}\n", e));
+                        log.push(json!({
+                            "name": member,
+                            "role": step.role,
+                            "task": step.text,
+                            "ok": false,
+                            "error": e
+                        }));
+                        crate::crew::set(ctx, &member, step.role, &model, "failed");
                     }
                 }
             }
@@ -2562,6 +2619,95 @@ mod tests {
         let pos_c = out.find("OUT_C").expect("OUT_C missing");
         assert!(pos_a < pos_b && pos_b < pos_c, "results must merge deterministically by step index: {out}");
         assert!(out.contains("3 steps ran"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_steps_dispatches_unlocked_successor_without_waiting_for_slow_sibling() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        if crate::workflows::default_max_parallel() < 2 {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let child_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let child_signal = Arc::clone(&child_started);
+
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let stream = stream.unwrap();
+                let sig = Arc::clone(&child_signal);
+                conns.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body_bytes);
+                    let req = String::from_utf8_lossy(&body_bytes).to_string();
+                    let tag = if req.contains("STEP_SLOW") {
+                        let (lock, cv) = &*sig;
+                        let guard = lock.lock().unwrap();
+                        let (_g, to) = cv.wait_timeout_while(guard, std::time::Duration::from_secs(5), |v| !*v).unwrap();
+                        assert!(!to.timed_out(), "STEP_CHILD did not dispatch while STEP_SLOW was in flight");
+                        "OUT_SLOW"
+                    } else if req.contains("STEP_CHILD") {
+                        let (lock, cv) = &*sig;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        "OUT_CHILD"
+                    } else {
+                        "OUT_FAST"
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": tag}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    }).to_string();
+                    let mut stream = reader.into_inner();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("penelope-agents-cp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let model = serde_json::json!({"kind": "openai", "base_url": format!("http://{addr}/v1"), "model": "test-model", "api_key_env": ""});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["roles"]["lead"] = model.clone();
+        ctx.cfg["roles"]["worker"] = model;
+        let spec = super::Spec {
+            name: "cp".into(), role: "lead".into(), thinking: "low".into(), goal: "CP ready-queue".into(),
+            max_sub_agents: 3, max_parallel: 2, max_steps: 4, budget_eur: 0.0,
+            model: String::new(), verify: false, language: "en".into(), mcp: Vec::new(),
+        };
+        let steps = vec![
+            super::Step { name: "fast".into(), role: "worker", text: "STEP_FAST".into(), needs: vec![] },
+            super::Step { name: "slow".into(), role: "worker", text: "STEP_SLOW".into(), needs: vec![] },
+            super::Step { name: "child".into(), role: "worker", text: "STEP_CHILD".into(), needs: vec!["fast".into()] },
+        ];
+        let out = super::run_steps_with_plan(&ctx, &spec, steps, None, None).unwrap();
+        server.join().unwrap();
+        assert!(out.contains("OUT_FAST") && out.contains("OUT_CHILD") && out.contains("OUT_SLOW"), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

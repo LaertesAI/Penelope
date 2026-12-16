@@ -308,6 +308,17 @@ pub fn git_checkpoint(
     rel_path: &str,
     contract_hash: &str,
 ) -> Result<Option<String>, String> {
+    git_checkpoint_batch(work_root, &[(node_id, rel_path, contract_hash)])
+}
+
+/// Stages and commits one or more passed DAG modules in a single batched git checkpoint commit.
+pub fn git_checkpoint_batch(
+    work_root: &Path,
+    items: &[(&str, &str, &str)],
+) -> Result<Option<String>, String> {
+    if items.is_empty() {
+        return Ok(None);
+    }
     let is_git = Command::new("git")
         .args(["-C", &work_root.to_string_lossy(), "rev-parse", "--is-inside-work-tree"])
         .stdin(Stdio::null())
@@ -319,8 +330,15 @@ pub fn git_checkpoint(
         _ => return Ok(None),
     }
 
+    let root_str = work_root.to_string_lossy().to_string();
+    let mut paths: Vec<&str> = items.iter().map(|(_, p, _)| *p).collect();
+    paths.sort_unstable();
+    paths.dedup();
+
+    let mut add_args = vec!["-C", &root_str, "add", "--"];
+    add_args.extend(paths.iter().copied());
     let add = Command::new("git")
-        .args(["-C", &work_root.to_string_lossy(), "add", "--", rel_path])
+        .args(&add_args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git add checkpoint: {e}"))?;
@@ -328,8 +346,10 @@ pub fn git_checkpoint(
         return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
     }
 
+    let mut diff_args = vec!["-C", &root_str, "diff", "--cached", "--quiet", "--"];
+    diff_args.extend(paths.iter().copied());
     let diff_cached = Command::new("git")
-        .args(["-C", &work_root.to_string_lossy(), "diff", "--cached", "--quiet", "--", rel_path])
+        .args(&diff_args)
         .stdin(Stdio::null())
         .status()
         .map_err(|e| format!("git diff --cached: {e}"))?;
@@ -337,22 +357,31 @@ pub fn git_checkpoint(
         return Ok(None);
     }
 
-    let short_hash = &contract_hash[..12.min(contract_hash.len())];
-    let msg = format!("ltp-v2 checkpoint({node_id}): {rel_path} [contract:{short_hash}]");
+    let msg = if items.len() == 1 {
+        let (node_id, rel_path, contract_hash) = items[0];
+        let short_hash = &contract_hash[..12.min(contract_hash.len())];
+        format!("ltp-v2 checkpoint({node_id}): {rel_path} [contract:{short_hash}]")
+    } else {
+        let mut sorted_ids: Vec<&str> = items.iter().map(|(id, _, _)| *id).collect();
+        sorted_ids.sort_unstable();
+        format!("ltp-v2 checkpoint(batch): {}", sorted_ids.join(", "))
+    };
+
+    let mut commit_args = vec![
+        "-C",
+        &root_str,
+        "-c",
+        "user.name=Penelope LTP",
+        "-c",
+        "user.email=penelope@laertes.local",
+        "commit",
+        "-m",
+        &msg,
+        "--",
+    ];
+    commit_args.extend(paths.iter().copied());
     let commit = Command::new("git")
-        .args([
-            "-C",
-            &work_root.to_string_lossy(),
-            "-c",
-            "user.name=Penelope LTP",
-            "-c",
-            "user.email=penelope@laertes.local",
-            "commit",
-            "-m",
-            &msg,
-            "--",
-            rel_path,
-        ])
+        .args(&commit_args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git commit checkpoint: {e}"))?;
@@ -361,7 +390,7 @@ pub fn git_checkpoint(
     }
 
     let rev = Command::new("git")
-        .args(["-C", &work_root.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+        .args(["-C", &root_str, "rev-parse", "--short", "HEAD"])
         .stdin(Stdio::null())
         .output()
         .ok()
