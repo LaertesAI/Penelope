@@ -2107,11 +2107,24 @@ pub fn skill_index_compact(ctx: &Ctx) -> String {
     }
     let names: Vec<&str> = reg["plugins"].as_array().unwrap().iter()
         .flat_map(|p| p["skills"].as_array().unwrap().iter()).filter_map(|s| s["name"].as_str()).collect();
-    if !names.is_empty() {
+    if names.is_empty() {
+        return out;
+    }
+    if names.len() <= PLUGIN_NAMES_MAX {
         out.push_str(&format!("Skills of plugins, by name: {}\n", names.join(", ")));
+    } else {
+        // 661 names were 12,635 characters (about 3,200 tokens) in every request. `skill_matches` already adds the
+        // ones that fit the request, and the tool `skill` answers a guessed name with the skills that come close.
+        out.push_str(&format!(
+            "{} skills of plugins are installed. The ones that fit this request are listed with it; the tool skill finds any other by a word of its name.\n",
+            names.len()
+        ));
     }
     out
 }
+
+/// Up to this many plugin skills the index names them all; above it, one line with the count stands for them.
+const PLUGIN_NAMES_MAX: usize = 40;
 
 /// The skills (learned + plugins) whose name or description share words with the request, best first.
 pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
@@ -2643,6 +2656,16 @@ mod tests {
         add(&ctx, &plugin.to_string_lossy());
         let index = skill_index_compact(&ctx);
         assert!(index.contains("pdf-forms") && index.contains("canvas-art") && !index.contains("generative art"), "{}", index);
+        // Many plugin skills: one line with the count, no names; the fitting ones still come through skill_matches.
+        for i in 0..PLUGIN_NAMES_MAX {
+            let d = plugin.join(format!("skills/extra-{:02}", i));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("SKILL.md"), format!("---\nname: extra-{:02}\ndescription: Extra skill number {}\n---\nBody", i, i)).unwrap();
+        }
+        add(&ctx, &plugin.to_string_lossy());
+        let index = skill_index_compact(&ctx);
+        assert!(index.contains(&format!("{} skills of plugins are installed", PLUGIN_NAMES_MAX + 2)) && !index.contains("extra-07") && !index.contains("pdf-forms"), "{}", index);
+        assert!(index.len() < 200, "{} chars", index.len());
         let near = skill_matches(&ctx, "please fill the PDF form for me", 5);
         assert!(near.contains("pdf-forms: Fill in") && !near.contains("canvas-art"), "{}", near);
         assert!(skill_body(&ctx, "pdf form").contains("Skills that come close") && skill_body(&ctx, "pdf form").contains("pdf-forms"));
