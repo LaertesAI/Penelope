@@ -6,7 +6,9 @@ use crate::triangle::protocol::{
     decode_packet, encode_packet, is_sha256_hex, ContextRef, KnowledgePacket, MsgKind,
     MAX_FRAME_BYTES,
 };
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -244,6 +246,98 @@ impl LtpJournal {
         }
         Ok(n)
     }
+
+    /// Exports verified local/escalation feedback tuples pinned via `feedback_ref` blobs in `journal.ltp`
+    /// as JSONL, optionally scrubbing secrets and German business PII via `privacy::mask` + `mask_pii`.
+    pub fn export_verified_jsonl(
+        &self,
+        store: &ArtifactStore,
+        out_path: &Path,
+        verified_only: bool,
+        wash_pii: bool,
+    ) -> Result<JournalExportStats, String> {
+        ensure_not_symlink(out_path)?;
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create export dir {}: {e}", parent.display()))?;
+            }
+        }
+        let entries = self.replay_and_recover()?;
+        Self::verify_lineage(&entries)?;
+
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut skipped_unverified = 0usize;
+        let mut pii_redactions = 0usize;
+
+        for (_, pkt) in &entries {
+            let Some(hash) = pkt.payload.get("feedback_ref").and_then(|r| r.get("hash")).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !seen_hashes.insert(hash.to_string()) {
+                continue;
+            }
+            let Ok(bytes) = store.get(hash) else {
+                continue;
+            };
+            let Ok(mut rec) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if verified_only && rec.get("verified").and_then(|v| v.as_bool()) != Some(true) {
+                skipped_unverified += 1;
+                continue;
+            }
+            if wash_pii {
+                pii_redactions += wash_json_strings(&mut rec);
+            }
+            lines.push(serde_json::to_string(&rec).map_err(|e| format!("encode feedback jsonl: {e}"))?);
+        }
+
+        let tmp = out_path.with_extension(format!("tmp.{}", std::process::id()));
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("create temp export {}: {e}", tmp.display()))?;
+            for line in &lines {
+                f.write_all(line.as_bytes())
+                    .and_then(|_| f.write_all(b"\n"))
+                    .map_err(|e| format!("write temp export {}: {e}", tmp.display()))?;
+            }
+            f.sync_all()
+                .map_err(|e| format!("sync temp export {}: {e}", tmp.display()))?;
+        }
+        fs::rename(&tmp, out_path)
+            .map_err(|e| format!("rename export {}: {e}", out_path.display()))?;
+
+        Ok(JournalExportStats {
+            total_frames: entries.len(),
+            exported_records: lines.len(),
+            skipped_unverified,
+            pii_redactions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalExportStats {
+    pub total_frames: usize,
+    pub exported_records: usize,
+    pub skipped_unverified: usize,
+    pub pii_redactions: usize,
+}
+
+fn wash_json_strings(val: &mut Value) -> usize {
+    match val {
+        Value::String(s) => {
+            let (s1, h1) = crate::privacy::mask(s);
+            let (s2, h2) = crate::privacy::mask_pii(&s1);
+            *s = s2;
+            h1 + h2
+        }
+        Value::Array(arr) => arr.iter_mut().map(wash_json_strings).sum(),
+        Value::Object(map) => map.values_mut().map(wash_json_strings).sum(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +417,79 @@ mod tests {
         bytes[mid] ^= 0xff;
         fs::write(j.path(), &bytes).unwrap();
         assert!(j.replay_and_recover().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_export_verified_only_washes_pii_and_secrets() {
+        let (dir, store) = temp_store("export-wash");
+        let j = store.journal();
+        let verified_blob = store
+            .put(
+                "verified_feedback",
+                "s1",
+                &serde_json::to_vec(&json!({
+                    "schema": "ltp.feedback.v1",
+                    "task_id": "t-wash",
+                    "slot_id": "s1",
+                    "prompt": "Mail an anna.berg@example.org mit KEY=sk-abcdefghijklmnopqrstuvwx",
+                    "failed_code": "def f(): pass",
+                    "traceback": "AssertionError: DE89 3704 0044 0532 0130 00",
+                    "verified_code": "def f(): return True",
+                    "resolved_by": "cloud_worker",
+                    "verified": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let unverified_blob = store
+            .put(
+                "verified_feedback",
+                "s2",
+                &serde_json::to_vec(&json!({
+                    "schema": "ltp.feedback.v1",
+                    "task_id": "t-wash",
+                    "slot_id": "s2",
+                    "verified": false
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let p0 = KnowledgePacket::new(
+            "t-wash",
+            0,
+            6,
+            "cloud_worker",
+            "nostos",
+            None,
+            json!({ "feedback_ref": verified_blob }),
+        );
+        let p1 = KnowledgePacket::new(
+            "t-wash",
+            1,
+            6,
+            "telemach",
+            "nostos",
+            Some(p0.content_hash.clone()),
+            json!({ "feedback_ref": unverified_blob }),
+        );
+        j.append(MsgKind::Escalation, &p0, false).unwrap();
+        j.append(MsgKind::DiffProposal, &p1, false).unwrap();
+
+        let out_file = dir.join("train.jsonl");
+        let stats = j.export_verified_jsonl(&store, &out_file, true, true).unwrap();
+        assert_eq!(stats.exported_records, 1);
+        assert_eq!(stats.skipped_unverified, 1);
+        assert!(stats.pii_redactions >= 3, "{:?}", stats);
+
+        let exported = fs::read_to_string(&out_file).unwrap();
+        assert!(!exported.contains("anna.berg@example.org"), "{exported}");
+        assert!(!exported.contains("sk-abcdef"), "{exported}");
+        assert!(!exported.contains("DE89 3704"), "{exported}");
+        assert!(exported.contains("[masked:email]"), "{exported}");
+        assert!(exported.contains("[masked:iban]"), "{exported}");
 
         let _ = fs::remove_dir_all(&dir);
     }

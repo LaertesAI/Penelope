@@ -122,9 +122,31 @@ pub const NOT_ACTIVE: &str = "Laertes servers are not active yet";
 pub const MESSAGES_API_URL: &str = "https://cloud.laertes.ai/api/v1/messages";
 
 /// The user config that holds `laertes_server`. A project config is never read for it, because a cloned repository
-/// could switch the server on or point the key of the user at a host of its own.
-fn user_config() -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(crate::platform::penelope_home().join("config.json")).ok()?).ok()
+/// could switch the server on or point the key of the user at a host of its own. Cached by `(path, mtime, len)`.
+pub fn user_config() -> Option<Value> {
+    type Entry = (PathBuf, Option<std::time::SystemTime>, u64, Value);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Entry>>> = std::sync::OnceLock::new();
+    let path = crate::platform::penelope_home().join("config.json");
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !cfg!(test) && !cfg!(feature = "test-fake") {
+        if let Ok(guard) = lock.lock() {
+            if let Some((ref cp, ref cm, cl, ref cv)) = *guard {
+                if cp == &path && *cm == mtime && cl == len {
+                    return Some(cv.clone());
+                }
+            }
+        }
+    }
+    let val: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    if !cfg!(test) && !cfg!(feature = "test-fake") {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((path, mtime, len, val.clone()));
+        }
+    }
+    Some(val)
 }
 
 /// `LAERTES_SERVER_ENABLED` (1/true/on or 0/false/off) wins over the field `laertes_server.enabled` of the user config.
@@ -171,15 +193,86 @@ fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<Stri
     }
 }
 
-/// `laertes.ai`, a subdomain of it, `localhost` or `127.0.0.1`, with or without a port.
-fn trusted_host(url: &str) -> bool {
-    let rest = url.split("://").nth(1).unwrap_or("");
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match authority.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => authority,
-    }.to_ascii_lowercase();
-    host == "laertes.ai" || host.ends_with(".laertes.ai") || host == "localhost" || host == "127.0.0.1"
+pub fn allow_dev_site() -> bool {
+    cfg!(test)
+        || cfg!(feature = "test-fake")
+        || std::env::var("LAERTES_ALLOW_DEV_SITE")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+}
+
+/// The environment variable that names one self-hosted Laertes server, for example `https://62-83-75-122.sslip.io`.
+/// Only the environment counts: a settings file is a file a model could edit, the process environment of the person
+/// is not.
+pub const SELF_HOSTED_SITE_ENV: &str = "LAERTES_SELF_HOSTED_SITE";
+
+/// True when `url` is https and has the same host and port as the https origin `site`. `site` must be a bare origin:
+/// no user name, password, query, fragment or path.
+pub fn is_self_hosted_with(url: &str, site: Option<&str>) -> bool {
+    let Some(site) = site.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (Ok(want), Ok(got)) = (url::Url::parse(site), url::Url::parse(url.trim())) else {
+        return false;
+    };
+    let bare = |u: &url::Url| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some()
+    };
+    if !bare(&want) || !bare(&got) || want.query().is_some() || want.fragment().is_some() || want.path() != "/" {
+        return false;
+    }
+    want.host_str().map(str::to_ascii_lowercase) == got.host_str().map(str::to_ascii_lowercase)
+        && want.port_or_known_default() == got.port_or_known_default()
+}
+
+/// `is_self_hosted_with` against `LAERTES_SELF_HOSTED_SITE`.
+pub fn is_self_hosted(url: &str) -> bool {
+    is_self_hosted_with(url, std::env::var(SELF_HOSTED_SITE_ENV).ok().as_deref())
+}
+
+/// `laertes.ai` (HTTPS only), a subdomain of it (HTTPS only), the one self-hosted server of
+/// `LAERTES_SELF_HOSTED_SITE` (HTTPS only), or loopback (`localhost` / `127.0.0.1` / `::1`)
+/// only under `cfg!(test)`, `test-fake`, or explicit `LAERTES_ALLOW_DEV_SITE=1`.
+pub fn trusted_host(url: &str) -> bool {
+    trusted_host_with_dev(url, allow_dev_site())
+}
+
+pub fn trusted_host_with_dev(url: &str, allow_dev: bool) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return allow_dev;
+    }
+    if is_self_hosted(trimmed) {
+        return true;
+    }
+    scheme == "https"
+        && (host == "laertes.ai"
+            || host
+                .strip_suffix(".laertes.ai")
+                .is_some_and(|sub| !sub.is_empty() && !sub.ends_with('.')))
 }
 
 /// The base of the model requests while the switch is on: the Messages API address with `/v1`, so the request code
@@ -199,21 +292,37 @@ pub fn idempotency_key() -> String {
     format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
-/// The key for the model gateway: `LAERTES_API_KEY`, the key file, `LAERTES_AGENT_TOKEN`, then the token line of the
-/// agent file. Only well-formed keys (`lae_`) and tokens (`lai_`) count.
+/// The key for the model gateway: `LAERTES_API_KEY`, the key file, `auth::get("laertes")`, `LAERTES_AGENT_TOKEN`,
+/// then the token line of the agent file. Only well-formed keys (`lae_` / `pen_desk_`) and tokens (`lai_`) count.
 pub fn gateway_key() -> Option<String> {
-    gateway_key_from(
+    gateway_key_from_all(
         std::env::var("LAERTES_API_KEY").ok(),
         read_key_file(&key_file()),
+        Some(crate::auth::get("laertes")),
         std::env::var("LAERTES_AGENT_TOKEN").ok(),
         env_file_value(Path::new(AGENT_ENV), "LAERTES_AGENT_TOKEN"),
     )
 }
 
+#[cfg(test)]
 fn gateway_key_from(env_key: Option<String>, file_key: Option<String>, env_token: Option<String>, file_token: Option<String>) -> Option<String> {
+    gateway_key_from_all(env_key, file_key, None, env_token, file_token)
+}
+
+fn gateway_key_from_all(
+    env_key: Option<String>,
+    file_key: Option<String>,
+    auth_key: Option<String>,
+    env_token: Option<String>,
+    file_token: Option<String>,
+) -> Option<String> {
     let key = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_customer_token(s));
     let token = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| valid_agent_token(s));
-    key(env_key).or_else(|| key(file_key)).or_else(|| token(env_token)).or_else(|| token(file_token))
+    key(env_key)
+        .or_else(|| key(file_key))
+        .or_else(|| key(auth_key))
+        .or_else(|| token(env_token))
+        .or_else(|| token(file_token))
 }
 
 /// Points main, weak and scout of a hosted server at the model gateway, so factory runs use the quota of the
@@ -236,7 +345,10 @@ pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
 }
 
 pub fn key_file() -> PathBuf {
-    crate::platform::home().join(".config").join("penelope").join("cloud.json")
+    match std::env::var("PENELOPE_CLOUD_FILE").ok().filter(|p| !p.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => crate::platform::home().join(".config").join("penelope").join("cloud.json"),
+    }
 }
 
 fn read_file_url(path: &Path) -> Option<String> {
@@ -249,13 +361,15 @@ fn read_key_file(path: &Path) -> Option<String> {
     v["key"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn write_key_file(path: &Path, key: &str) -> Result<(), String> {
+fn write_key_file_with_url(path: &Path, key: &str, url: Option<&str>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     }
-    // A saved `url` stays, so a login does not forget the address the user chose.
+    // A specified `url` updates cloud.json; otherwise any saved `url` stays so logins remember the host.
     let mut body = json!({"key": key});
-    if let Some(url) = read_file_url(path) { body["url"] = json!(url); }
+    if let Some(saved_url) = url.map(str::to_string).or_else(|| read_file_url(path)) {
+        body["url"] = json!(saved_url);
+    }
     let text = serde_json::to_string_pretty(&body).unwrap();
     #[cfg(unix)]
     {
@@ -270,6 +384,10 @@ fn write_key_file(path: &Path, key: &str) -> Result<(), String> {
     #[cfg(not(unix))]
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     Ok(())
+}
+
+fn write_key_file(path: &Path, key: &str) -> Result<(), String> {
+    write_key_file_with_url(path, key, None)
 }
 
 /// The customer key: `LAERTES_API_KEY` wins, else the key file.
@@ -455,15 +573,288 @@ pub fn login(_ctx: &Ctx) -> Result<String, String> {
     login_with(&base_url()?, &mut stdin.lock(), &key_file(), terminal)
 }
 
-/// RFC 8628 browser device-code login (`POST /api/desktop/device/code` -> poll `/api/desktop/device/token`).
-pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
-    require_server()?;
-    let base = base_url()?;
+/// Account identity and plan returned by Laertes OAuth, Device-Code, or `/api/desktop/me`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountSession {
+    pub email: String,
+    pub plan: String,
+    pub site: String,
+}
+
+/// Progress milestones reported while signing into a Laertes account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginStep {
+    PreparingCallback { redirect_uri: String },
+    OpeningBrowser { authorize_url: String },
+    WaitingForBrowser,
+    ExchangingCode,
+    Verified(AccountSession),
+}
+
+fn site_url_from(
+    override_site: Option<&str>,
+    env_site: Option<String>,
+    env_api: Option<String>,
+    ctx_site: Option<&str>,
+    home_site: Option<&str>,
+    file_url: Option<String>,
+    is_home_root: bool,
+) -> String {
+    let pick = |raw: Option<&str>, enforce_trusted: bool| -> Option<String> {
+        let s = raw?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let clean = check_url(s).ok()?;
+        if enforce_trusted && !trusted_host(&clean) {
+            return None;
+        }
+        Some(clean)
+    };
+    pick(override_site, false)
+        .or_else(|| pick(env_site.as_deref(), false))
+        .or_else(|| pick(env_api.as_deref(), false))
+        .or_else(|| pick(ctx_site, !is_home_root))
+        .or_else(|| pick(home_site, false))
+        .or_else(|| pick(file_url.as_deref(), false))
+        .unwrap_or_else(|| DEFAULT_URL.to_string())
+}
+
+/// Resolves the Laertes web/account site URL for OAuth, Device-Code, and account verification.
+pub fn site_url(ctx: &Ctx, override_site: Option<&str>) -> String {
+    let home_cfg = user_config();
+    let is_home_root = ctx.root == crate::platform::penelope_home();
+    site_url_from(
+        override_site,
+        std::env::var("LAERTES_SITE").ok(),
+        std::env::var("LAERTES_API").ok(),
+        if is_home_root { ctx.cfg["onboarding"]["site"].as_str() } else { None },
+        home_cfg.as_ref().and_then(|c| c["onboarding"]["site"].as_str()),
+        read_file_url(&key_file()),
+        is_home_root,
+    )
+}
+
+/// Returns the saved Laertes account/customer token (`lae_...` or `pen_desk_...`) from env, cloud.json, or keyring.
+pub fn customer_token() -> Option<String> {
+    if let Some(k) = load_key().filter(|k| valid_customer_token(k)) {
+        return Some(k);
+    }
+    let stored = crate::auth::get("laertes").trim().to_string();
+    if valid_customer_token(&stored) {
+        Some(stored)
+    } else {
+        None
+    }
+}
+
+fn has_session_from(token_present: bool, ctx_cfg: &Value, home_cfg: Option<&Value>) -> bool {
+    if token_present {
+        return true;
+    }
+    let is_skipped = |cfg: &Value| cfg["onboarding"]["account"].as_str() == Some("skipped");
+    home_cfg.map(is_skipped).unwrap_or(false) || is_skipped(ctx_cfg)
+}
+
+/// True when a valid Laertes token is available or the user explicitly chose Local/BYOK mode (`onboarding.account = "skipped"`).
+pub fn has_account_or_local_session(ctx: &Ctx) -> bool {
+    let env_token = std::env::var("LAERTES_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| valid_customer_token(s)).is_some();
+    let file_token = read_key_file(&key_file()).filter(|s| valid_customer_token(s)).is_some();
+    let keyring_token = crate::auth::has("laertes");
+    has_session_from(env_token || file_token || keyring_token, &ctx.cfg, user_config().as_ref())
+}
+
+fn parse_account_session(body: &Value, base: &str) -> AccountSession {
+    let email = body["user"]["email"].as_str()
+        .or_else(|| body["email"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let plan = body["plan"]["name"].as_str()
+        .or_else(|| body["plan"].as_str())
+        .or_else(|| body["user"]["plan"]["name"].as_str())
+        .unwrap_or("-")
+        .trim()
+        .to_string();
+    AccountSession { email, plan, site: base.to_string() }
+}
+
+fn save_onboarding_at(penelope_home: &Path, ctx: &mut Ctx, account: &str, email: &str, plan: &str, site: &str) -> Result<(), String> {
+    if !ctx.cfg["onboarding"].is_object() {
+        ctx.cfg["onboarding"] = json!({});
+    }
+    ctx.cfg["onboarding"]["account"] = json!(account);
+    ctx.cfg["onboarding"]["email"] = json!(email);
+    ctx.cfg["onboarding"]["plan"] = json!(plan);
+    ctx.cfg["onboarding"]["site"] = json!(site);
+
+    let home_ctx = Ctx {
+        root: penelope_home.to_path_buf(),
+        cfg: json!({"onboarding": ctx.cfg["onboarding"]}),
+    };
+    crate::config::save_paths(
+        &home_ctx,
+        &[
+            &["onboarding", "account"],
+            &["onboarding", "email"],
+            &["onboarding", "plan"],
+            &["onboarding", "site"],
+        ],
+    )
+}
+
+/// Persists explicit Local/BYOK opt-out metadata without writing any secret token.
+pub fn skip_onboarding(ctx: &mut Ctx) -> Result<(), String> {
+    let site = site_url(ctx, None);
+    save_onboarding_at(&crate::platform::penelope_home(), ctx, "skipped", "", "", &site)
+}
+
+fn persist_account_login(
+    penelope_home: &Path,
+    key_path: &Path,
+    ctx: &mut Ctx,
+    base: &str,
+    token: &str,
+    session: &AccountSession,
+    use_auth_store: bool,
+) -> Result<(), String> {
+    if !valid_customer_token(token) {
+        return Err("Der Server hat ein ungültiges Desktop-/Kunden-Token zurückgegeben.".to_string());
+    }
+    let save_url = if base == DEFAULT_URL && read_file_url(key_path).is_none() { None } else { Some(base) };
+    write_key_file_with_url(key_path, token, save_url)?;
+    if use_auth_store {
+        crate::auth::store("laertes", token)?;
+    }
+    save_onboarding_at(penelope_home, ctx, "connected", &session.email, &session.plan, base)?;
+    Ok(())
+}
+
+fn client_host_label() -> String {
+    let host = std::env::var("HOSTNAME").ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match host {
+        Some(h) => format!("Penelope CLI ({})", h),
+        None => "Penelope CLI".to_string(),
+    }
+}
+
+fn revoke_remote_if_desktop(base: &str, token: &str) -> String {
+    if !valid_desktop_token(token) {
+        return String::new();
+    }
+    match crate::net::agent(5)
+        .post(&format!("{}/api/desktop/logout", base))
+        .set("Accept", "application/json")
+        .set("Authorization", &format!("Bearer {}", token))
+        .send_json(json!({}))
+    {
+        Ok(_) => " (remote token revoked)".to_string(),
+        Err(_) => " (remote revocation offline/skipped)".to_string(),
+    }
+}
+
+/// Inner OAuth 2.0 Authorization Code + PKCE S256 loopback login parameterized for unit tests.
+#[allow(clippy::too_many_arguments)]
+fn login_oauth_with(
+    penelope_home: &Path,
+    key_path: &Path,
+    ctx: &mut Ctx,
+    base: &str,
+    timeout: std::time::Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    use_auth_store: bool,
+    open_fn: &dyn Fn(&str) -> Result<(), String>,
+    mut on_step: impl FnMut(LoginStep),
+) -> Result<AccountSession, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("Lokaler Callback-Port auf 127.0.0.1 konnte nicht geöffnet werden: {}", e))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
+    on_step(LoginStep::PreparingCallback { redirect_uri: redirect_uri.clone() });
+
+    let verifier = crate::mcpauth::b64url(&crate::mcpauth::random_bytes(32)?);
+    let challenge = crate::mcpauth::pkce_challenge(&verifier);
+    let state = crate::mcpauth::b64url(&crate::mcpauth::random_bytes(32)?);
+    let client_name = client_host_label();
+    let query = crate::mcpauth::form_body(&[
+        ("client_id", "penelope-desktop"),
+        ("redirect_uri", &redirect_uri),
+        ("response_type", "code"),
+        ("state", &state),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("client_name", &client_name),
+    ]);
+    let authorize_url = format!("{}/oauth/authorize/?{}", base, query);
+    on_step(LoginStep::OpeningBrowser { authorize_url: authorize_url.clone() });
+    let _ = open_fn(&authorize_url);
+    on_step(LoginStep::WaitingForBrowser);
+
+    let pairs = crate::mcpauth::wait_for_callback(&listener, port, &state, timeout, cancel)?;
+    drop(listener);
+
+    if let Some(err) = crate::mcpauth::query_value(&pairs, "error") {
+        let desc = crate::mcpauth::query_value(&pairs, "error_description").unwrap_or("");
+        if err == "access_denied" {
+            return Err("Anmeldung im Browser abgebrochen.".to_string());
+        }
+        return Err(if desc.is_empty() { format!("OAuth-Fehler: {}", err) } else { format!("{} ({})", desc, err) });
+    }
+    let code = crate::mcpauth::query_value(&pairs, "code")
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| "Browser-Antwort enthält keinen Autorisierungscode.".to_string())?
+        .to_string();
+
+    on_step(LoginStep::ExchangingCode);
+    let body = call(
+        "POST",
+        &format!("{}/api/desktop/oauth/token", base),
+        None,
+        Some(&json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": "penelope-desktop",
+            "code_verifier": verifier,
+        })),
+    )
+    .map_err(|e| explain(&e))?;
+
+    let token = s(&body, "access_token");
+    let session = parse_account_session(&body, base);
+    persist_account_login(penelope_home, key_path, ctx, base, token, &session, use_auth_store)?;
+    on_step(LoginStep::Verified(session.clone()));
+    Ok(session)
+}
+
+/// Interactive OAuth 2.0 PKCE S256 browser loopback sign-in for a Laertes account.
+pub fn login_oauth(
+    ctx: &mut Ctx,
+    override_site: Option<&str>,
+    timeout: std::time::Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_step: impl FnMut(LoginStep),
+) -> Result<AccountSession, String> {
+    let base = check_url(&site_url(ctx, override_site))?;
+    let home = crate::platform::penelope_home();
+    let kpath = key_file();
+    login_oauth_with(&home, &kpath, ctx, &base, timeout, cancel, true, &crate::mcpauth::open_browser, on_step)
+}
+
+fn device_poll_loop(
+    base: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_prompt: impl FnMut(&str, &str),
+    mut on_tick: impl FnMut(),
+) -> Result<(String, AccountSession), String> {
     let started = call(
         "POST",
         &format!("{}/api/desktop/device/code", base),
         None,
-        Some(&json!({"client_id": "penelope-desktop"})),
+        Some(&json!({"client_id": "penelope-desktop", "client_name": client_host_label()})),
     )
     .map_err(|e| explain(&e))?;
     let device_code = s(&started, "device_code");
@@ -474,13 +865,24 @@ pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
     }
     let mut interval = started["interval"].as_u64().unwrap_or(5).max(1);
     let expires_in = started["expires_in"].as_u64().unwrap_or(600).max(30);
-    eprintln!("Open in your browser: {}\nEnter device code: {}", verify_uri, user_code);
+    on_prompt(verify_uri, user_code);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_in);
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err("device authorization timed out before approval".to_string());
+        if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            return Err("the login was stopped".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_secs(interval));
+        if std::time::Instant::now() >= deadline {
+            return Err("device code expired — run `penelope cloud device-login` again".to_string());
+        }
+        let step = std::time::Duration::from_millis(200);
+        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(interval);
+        while std::time::Instant::now() < wait_until {
+            if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+                return Err("the login was stopped".to_string());
+            }
+            on_tick();
+            std::thread::sleep(step);
+        }
         let poll = crate::net::agent(15)
             .post(&format!("{}/api/desktop/device/token", base))
             .set("Accept", "application/json")
@@ -496,10 +898,7 @@ pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
                 if !valid_customer_token(token) {
                     return Err("server returned an invalid desktop access token".to_string());
                 }
-                let path = key_file();
-                write_key_file(&path, token)?;
-                let email = body["user"]["email"].as_str().unwrap_or("");
-                return Ok(format!("logged in as {} ({}) · saved to {}\n", email, mask(token), path.display()));
+                return Ok((token.to_string(), parse_account_session(&body, base)));
             }
             Err(ureq::Error::Status(_, resp)) => {
                 let body = resp.into_json::<Value>().unwrap_or(Value::Null);
@@ -522,39 +921,90 @@ pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
     }
 }
 
+/// Interactive RFC 8628 device-code sign-in for SSH/headless sessions or explicit website onboarding.
+pub fn login_device_account(
+    ctx: &mut Ctx,
+    override_site: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_prompt: impl FnMut(&str, &str),
+    on_tick: impl FnMut(),
+) -> Result<AccountSession, String> {
+    let base = check_url(&site_url(ctx, override_site))?;
+    let (token, session) = device_poll_loop(&base, cancel, on_prompt, on_tick)?;
+    persist_account_login(&crate::platform::penelope_home(), &key_file(), ctx, &base, &token, &session, true)?;
+    Ok(session)
+}
+
+/// RFC 8628 browser device-code login (`POST /api/desktop/device/code` -> poll `/api/desktop/device/token`).
+pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
+    require_server()?;
+    let base = base_url()?;
+    let (token, session) = device_poll_loop(
+        &base,
+        None,
+        |verify_uri, user_code| {
+            eprintln!("Open in your browser: {}\nEnter device code: {}", verify_uri, user_code);
+        },
+        || {},
+    )?;
+    let path = key_file();
+    write_key_file(&path, &token)?;
+    Ok(format!("logged in as {} ({}) · saved to {}\n", session.email, mask(&token), path.display()))
+}
+
+fn verify_token_at(base: &str, token: &str) -> Result<AccountSession, String> {
+    if !valid_customer_token(token) {
+        return Err("gespeicherter Token hat kein gültiges Format (lae_... oder pen_desk_...)".to_string());
+    }
+    let body = if valid_desktop_token(token) {
+        call("GET", &format!("{}/api/desktop/me", base), Some(token), None).map_err(|e| explain(&e))?
+    } else {
+        get(base, "/cloud", Some(token))?
+    };
+    Ok(parse_account_session(&body, base))
+}
+
+/// Verifies the stored Laertes token (`cloud.json`, env, or `auth::get("laertes")`) against the backend.
+pub fn verify_laertes_token(ctx: &Ctx) -> Result<AccountSession, String> {
+    let token = customer_token()
+        .ok_or_else(|| "kein Laertes-Token gespeichert — `penelope login laertes` ausführen".to_string())?;
+    let base = check_url(&site_url(ctx, None))?;
+    verify_token_at(&base, &token)
+}
+
+/// Signs out of the interactive Laertes account, revoking any desktop token and clearing local onboarding state.
+pub fn logout_account(ctx: &mut Ctx) -> Result<String, String> {
+    let base = site_url(ctx, None);
+    let path = key_file();
+    let token = read_key_file(&path).or_else(|| {
+        let t = crate::auth::get("laertes").trim().to_string();
+        (!t.is_empty()).then_some(t)
+    });
+    let remote_note = token.as_deref().map(|t| revoke_remote_if_desktop(&base, t)).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    let _ = crate::auth::remove("laertes");
+    let _ = save_onboarding_at(&crate::platform::penelope_home(), ctx, "", "", "", &base);
+    Ok(format!("laertes: Konto abgemeldet{}\n", remote_note))
+}
+
 pub fn whoami(_ctx: &Ctx) -> Result<String, String> {
     require_server()?;
     let (base, key) = (base_url()?, need_key()?);
-    if valid_desktop_token(&key) {
-        let me = call("GET", &format!("{}/api/desktop/me", base), Some(&key), None).map_err(|e| explain(&e))?;
-        let email = me["email"].as_str().unwrap_or("-");
-        let plan = me["plan"]["name"].as_str().or_else(|| me["plan"].as_str()).unwrap_or("-");
-        Ok(format!("account {} · plan {} · token {} · {}\n", email, plan, mask(&key), base))
-    } else {
-        let account = get(&base, "/cloud", Some(&key))?;
-        let email = account["email"].as_str().unwrap_or("-");
-        let plan = account["plan"]["name"].as_str().unwrap_or("-");
-        Ok(format!("account {} · plan {} · key {} · {}\n", email, plan, mask(&key), base))
-    }
+    let session = verify_token_at(&base, &key)?;
+    let kind = if valid_desktop_token(&key) { "token" } else { "key" };
+    Ok(format!("account {} · plan {} · {} {} · {}\n", session.email, session.plan, kind, mask(&key), base))
 }
 
 pub fn logout() -> Result<String, String> {
     require_server()?;
     let path = key_file();
     let mut remote_note = String::new();
-    if let Some(key) = read_key_file(&path).filter(|k| valid_desktop_token(k)) {
+    if let Some(key) = read_key_file(&path) {
         if let Ok(base) = base_url() {
-            match crate::net::agent(5)
-                .post(&format!("{}/api/desktop/logout", base))
-                .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {}", key))
-                .send_json(json!({}))
-            {
-                Ok(_) => remote_note = " (remote token revoked)".to_string(),
-                Err(_) => remote_note = " (remote revocation offline/skipped)".to_string(),
-            }
+            remote_note = revoke_remote_if_desktop(&base, &key);
         }
     }
+    let _ = crate::auth::remove("laertes");
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(format!("key file {} deleted{}\n", path.display(), remote_note)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("no key file. Nothing to delete.\n".to_string()),
@@ -585,11 +1035,24 @@ pub fn factories(_ctx: &Ctx) -> Result<String, String> {
     Ok(format!("Hosted factories ({})\n\n{}", list.len(), factory_rows(&list)))
 }
 
+fn valid_cloud_resource_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('?')
+        && !name.contains('#')
+        && !name.chars().any(char::is_whitespace)
+}
+
 /// `stop`, `start` or `rm` of one hosted factory.
 pub fn factory_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
     require_server()?;
+    if !valid_cloud_resource_name(name) {
+        return Err(format!("usage: penelope cloud factory {} NAME", verb));
+    }
     let (base, key) = (base_url()?, need_key()?);
-    if name.is_empty() || name.contains('/') { return Err(format!("usage: penelope cloud factory {} NAME", verb)); }
     let url = format!("{}/api/v1/cloud/factories/{}", base, name);
     let (method, url, done) = match verb {
         "stop" => ("POST", format!("{}/stop", url), "stop requested"),
@@ -681,6 +1144,9 @@ pub fn agent_create(_ctx: &Ctx, name: &str, role: &str, desktop: bool, email: &s
 
 pub fn agent_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
     require_server()?;
+    if !valid_cloud_resource_name(name) {
+        return Err("usage: penelope cloud agent-stop|agent-start|agent-rm NAME".to_string());
+    }
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/agents/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/agents/{}/start", name)),
@@ -720,6 +1186,9 @@ pub fn app_deploy(_ctx: &Ctx, name: &str, source: &str) -> Result<String, String
 
 pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
     require_server()?;
+    if !valid_cloud_resource_name(name) {
+        return Err("usage: penelope cloud app-stop|app-start|app-rm NAME".to_string());
+    }
     let (method, path) = match verb {
         "stop" => ("POST", format!("/api/v1/cloud/apps/{}/stop", name)),
         "start" => ("POST", format!("/api/v1/cloud/apps/{}/start", name)),
@@ -892,16 +1361,25 @@ fn apply_one(ctx: &Ctx, owned: &mut Vec<String>, r: &Value, name: &str) -> Resul
 /// state `failed` and the error text; the others still run.
 pub fn apply(ctx: &Ctx, remote: &[Value]) -> Vec<Value> {
     let mut owned = load_owned(ctx);
-    let mut report = Vec::new();
+    let mut results: Vec<(String, Result<&'static str, String>)> = Vec::with_capacity(remote.len());
     for r in remote {
         let name = s(r, "name").trim().to_string();
         let result = apply_one(ctx, &mut owned, r, &name);
-        let local = factories::load(ctx).unwrap_or_default().into_iter().find(|f| f.name == name);
+        results.push((name, result));
+    }
+    let loaded: std::collections::HashMap<String, factories::Factory> = factories::load(ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.name.clone(), f))
+        .collect();
+    let mut report = Vec::with_capacity(results.len());
+    for (name, result) in results {
+        let local = loaded.get(&name);
         let (state, message) = match &result {
-            Ok(state) => (*state, local.as_ref().map(|f| f.last_result.clone()).unwrap_or_default()),
+            Ok(state) => (*state, local.map(|f| f.last_result.clone()).unwrap_or_default()),
             Err(e) => ("failed", e.clone()),
         };
-        let (runs, last_run) = local.as_ref().map(|f| (f.runs, f.last_run)).unwrap_or((0, 0));
+        let (runs, last_run) = local.map(|f| (f.runs, f.last_run)).unwrap_or((0, 0));
         report.push(json!({"name": name, "state": state, "message": message, "runs": runs,
                            "last_run": if last_run > 0 { json!(last_run) } else { Value::Null }}));
     }
@@ -943,71 +1421,89 @@ fn save_cloud_state(ctx: &Ctx, plan: &Value) {
 }
 
 /// Applies hosted cloud agents from `/api/v1/cloud/agent/sync` into `.penelope/agents.json` with `hosted` policy.
-pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> usize {
-    let mut applied = 0;
-    for a in remote {
-        let name = s(a, "name").trim().to_lowercase();
-        if name.is_empty() { continue; }
-        let desired = s(a, "desired");
-        if desired == "deleted" {
-            let _ = crate::agents::remove(ctx, &name);
-            applied += 1;
-            continue;
-        }
-        let spec = crate::agents::Spec {
-            name: name.clone(),
-            role: if s(a, "role").is_empty() { "orchestrator".into() } else { s(a, "role").into() },
-            thinking: if s(a, "thinking").is_empty() { "high".into() } else { s(a, "thinking").into() },
-            goal: String::new(),
-            max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0,
-            model: String::new(), verify: true, language: "de".into(), mcp: Vec::new(),
-        };
-        if crate::agents::save(ctx, &spec).is_ok() {
-            let email = s(a, "email");
-            let mail_raw = s(a, "mail_access");
-            let mail_policy = if mail_raw == "inbound" || mail_raw == "allow" { "allow" } else if mail_raw == "ask" { "ask" } else { "none" };
-            let _ = crate::agents::set_policy(ctx, &name, email, mail_policy, "hosted", &[]);
-            let _ = crate::agents::set_archived(ctx, &name, desired == "stopped");
-            let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = crate::agents::patch_entry(ctx, &name, |e| { e["last_sync"] = json!(seen); });
-            if desired == "running" && a["virtual_desktop"].as_bool().unwrap_or(false) {
+pub fn apply_agents(ctx: &Ctx, remote: &[Value]) -> Vec<Value> {
+    let mut report = Vec::with_capacity(remote.len());
+    let res = crate::agents::sync_remote_agents(ctx, remote);
+    match res {
+        Ok((_, removed, desktops)) => {
+            for name in removed {
+                crate::teams::forget_agent(ctx, &name);
+            }
+            for name in desktops {
                 let desk_dir = ctx.root.join("agents").join("desktops").join(&name);
                 let _ = std::fs::create_dir_all(desk_dir.join("profile"));
                 let _ = std::fs::create_dir_all(desk_dir.join("screenshots"));
             }
-            applied += 1;
+            for a in remote {
+                let name = s(a, "name").trim().to_lowercase();
+                if name.is_empty() {
+                    report.push(json!({"name": "", "state": "failed", "message": "empty agent name"}));
+                    continue;
+                }
+                let desired = s(a, "desired");
+                let state = match desired {
+                    "deleted" => "removed",
+                    "stopped" => "stopped",
+                    _ => "running",
+                };
+                report.push(json!({"name": name, "state": state, "message": ""}));
+            }
+        }
+        Err(e) => {
+            for a in remote {
+                let name = s(a, "name").trim().to_lowercase();
+                report.push(json!({"name": name, "state": "failed", "message": e}));
+            }
         }
     }
-    applied
+    report
 }
 
 /// Applies hosted cloud apps from `/api/v1/cloud/agent/sync` into `.penelope/apps/<name>/`.
-pub fn apply_apps(ctx: &Ctx, remote: &[Value]) -> usize {
+pub fn apply_apps(ctx: &Ctx, remote: &[Value]) -> Vec<Value> {
     let apps_dir = crate::apps::apps_dir(ctx);
-    let mut applied = 0;
+    let mut report = Vec::with_capacity(remote.len());
     for app in remote {
         let name = s(app, "name").trim().to_lowercase();
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") { continue; }
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            report.push(json!({"name": name, "state": "failed", "message": "invalid app name"}));
+            continue;
+        }
         let dir = apps_dir.join(&name);
         let desired = s(app, "desired");
         if desired == "deleted" {
-            let _ = std::fs::remove_dir_all(&dir);
-            applied += 1;
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => report.push(json!({"name": name, "state": "removed", "message": ""})),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    report.push(json!({"name": name, "state": "removed", "message": ""}));
+                }
+                Err(e) => {
+                    report.push(json!({"name": name, "state": "failed", "message": e.to_string()}));
+                }
+            }
             continue;
         }
         if desired == "running" {
-            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                report.push(json!({"name": name, "state": "failed", "message": e.to_string()}));
+                continue;
+            }
             let meta = json!({
                 "name": name,
                 "source": s(app, "source"),
                 "entry": if s(app, "entry").is_empty() { "index.html" } else { s(app, "entry") },
                 "hosted": true,
             });
-            let _ = std::fs::write(dir.join(".penelope-hosted.json"), serde_json::to_string_pretty(&meta).unwrap());
-            applied += 1;
+            match std::fs::write(dir.join(".penelope-hosted.json"), serde_json::to_string_pretty(&meta).unwrap()) {
+                Ok(()) => report.push(json!({"name": name, "state": "running", "message": ""})),
+                Err(e) => report.push(json!({"name": name, "state": "failed", "message": e.to_string()})),
+            }
+        } else {
+            let state = if desired.is_empty() { "stopped" } else { desired };
+            report.push(json!({"name": name, "state": state, "message": ""}));
         }
     }
-    applied
+    report
 }
 
 /// One round: sync, apply, report. Returns the poll interval the backend asked for and the number of accepted entries.
@@ -1018,18 +1514,35 @@ fn round(ctx: &Ctx, base: &str, token: &str) -> Result<(u64, u64), String> {
     let remote = sync["factories"].as_array().cloned().ok_or_else(|| "the sync answer has no factories list".to_string())?;
     let entries = apply(ctx, &remote);
     save_cloud_state(ctx, &sync["plan"]);
-    if let Some(remote_agents) = sync["agents"].as_array() {
-        let n = apply_agents(ctx, remote_agents);
-        if n > 0 { log(&format!("synced {} hosted agent(s)", n)); }
-    }
-    if let Some(remote_apps) = sync["apps"].as_array() {
-        let n = apply_apps(ctx, remote_apps);
-        if n > 0 { log(&format!("synced {} hosted app(s)", n)); }
-    }
+    let agent_entries = sync["agents"]
+        .as_array()
+        .map(|remote_agents| {
+            let res = apply_agents(ctx, remote_agents);
+            if !res.is_empty() {
+                log(&format!("synced {} hosted agent(s)", res.len()));
+            }
+            res
+        })
+        .unwrap_or_default();
+    let app_entries = sync["apps"]
+        .as_array()
+        .map(|remote_apps| {
+            let res = apply_apps(ctx, remote_apps);
+            if !res.is_empty() {
+                log(&format!("synced {} hosted app(s)", res.len()));
+            }
+            res
+        })
+        .unwrap_or_default();
     for e in entries.iter().filter(|e| e["state"] == "failed") {
         log(&format!("{} failed: {}", s(e, "name"), s(e, "message")));
     }
-    let body = json!({"client_version": env!("CARGO_PKG_VERSION"), "factories": entries});
+    let body = json!({
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "factories": entries,
+        "agents": agent_entries,
+        "apps": app_entries,
+    });
     let reply = call("POST", &format!("{}/api/v1/cloud/agent/report", base), Some(token), Some(&body)).map_err(|e| explain(&e))?;
     Ok((poll, number(&reply["accepted"]).unwrap_or(0)))
 }
@@ -1474,11 +1987,27 @@ pub fn take_notice() -> Option<String> {
 /// spending limit, or by company policy (403 `policy_blocked`). It is the message of the server as it is. `too_many_concurrent`
 /// is not one: it may retry after `Retry-After`. Only for the Messages API.
 pub fn hard_refusal(url: &str, status: u16, reason: Option<&str>, body: &str) -> Option<String> {
-    if !matches!(status, 401 | 402 | 403 | 429) || !is_messages_url(url) { return None; }
+    if !matches!(status, 401 | 402 | 403 | 429 | 451) || !is_messages_url(url) { return None; }
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let code = v["error"]["code"].as_str().unwrap_or("");
-    let stop = |r: &str| matches!(r, "window_5h_exhausted" | "window_7d_exhausted" | "quota_exhausted" | "payg_limit_reached" | "byok_key_rejected");
-    let hard = reason.map(stop).unwrap_or(false) || stop(code) || (status == 403 && code == "policy_blocked");
+    let stop = |r: &str| {
+        matches!(
+            r,
+            "window_5h_exhausted"
+                | "window_7d_exhausted"
+                | "quota_exhausted"
+                | "payg_limit_reached"
+                | "byok_key_rejected"
+                | "region_policy_blocked"
+                | "key_limit"
+                | "plan_not_configured"
+                | "byok_not_allowed"
+        )
+    };
+    let hard = reason.map(stop).unwrap_or(false)
+        || stop(code)
+        || (status == 403 && code == "policy_blocked")
+        || status == 451;
     if !hard { return None; }
     Some(v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string)
         .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" ")))
@@ -2139,7 +2668,9 @@ mod tests {
     #[test]
     fn a_change_is_a_different_goal_profile_or_schedule() {
         let f = factories::Factory { name: "n".into(), base: "solo".into(), profile: "n".into(), goal: "g".into(), every: Some("3h".into()), at: None,
-                                     cron: None, armed: true,  paused: false, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+                                     cron: None, armed: true,  paused: false, installed: "systemd".into(), created: 0, runs: 0, last_run: 0, last_result: String::new(),
+                                     context_note: String::new(), attach_graph: true, server_target: None,
+                                     workflow_script: None, webhook_trigger: None };
         let same: Schedule = (Some("3h".into()), None, None);
         assert!(!changed(&f, "g", "solo", &same));
         assert!(changed(&f, "other", "solo", &same));
@@ -2177,24 +2708,206 @@ mod tests {
     fn worker_sync_applies_hosted_agents_and_hosted_apps() {
         let d = temp("ag-app");
         let ctx = crate::config::load(&d.join(".penelope"));
-        let n_ag = apply_agents(&ctx, &[json!({
+        let ag_rep = apply_agents(&ctx, &[json!({
             "name": "researcher", "role": "worker", "thinking": "high",
             "virtual_desktop": true, "email": "researcher@agents.laertes.cloud",
             "mail_access": "inbound", "desired": "running"
         })]);
-        assert_eq!(n_ag, 1);
+        assert_eq!(ag_rep.len(), 1);
+        assert_eq!(ag_rep[0]["name"], "researcher");
+        assert_eq!(ag_rep[0]["state"], "running");
         assert!(d.join(".penelope/agents/desktops/researcher/profile").is_dir());
         assert_eq!(crate::agents::rows_json(&ctx)["active"][0]["execution_host"], "hosted");
 
-        let n_app = apply_apps(&ctx, &[json!({
+        let app_rep = apply_apps(&ctx, &[json!({
             "name": "project-pulse", "source": "https://example.com/pulse.git",
             "entry": "index.html", "desired": "running"
         })]);
-        assert_eq!(n_app, 1);
+        assert_eq!(app_rep.len(), 1);
+        assert_eq!(app_rep[0]["name"], "project-pulse");
+        assert_eq!(app_rep[0]["state"], "running");
         assert!(d.join(".penelope/apps/project-pulse/.penelope-hosted.json").is_file());
 
-        apply_apps(&ctx, &[json!({"name": "project-pulse", "desired": "deleted"})]);
+        let del_rep = apply_apps(&ctx, &[json!({"name": "project-pulse", "desired": "deleted"})]);
+        assert_eq!(del_rep[0]["state"], "removed");
         assert!(!d.join(".penelope/apps/project-pulse").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn site_url_and_session_precedence_respect_trust_and_skipped_state() {
+        assert_eq!(site_url_from(None, None, None, Some("https://evil.example"), None, None, false), DEFAULT_URL);
+        assert_eq!(site_url_from(None, None, None, Some("https://eu.laertes.ai/"), None, None, false), "https://eu.laertes.ai");
+        assert_eq!(site_url_from(None, None, None, Some("https://evil.example"), None, None, true), "https://evil.example");
+        assert_eq!(site_url_from(Some("http://127.0.0.1:8000/"), Some("https://laertes.ai".into()), None, None, None, None, false), "http://127.0.0.1:8000");
+
+        assert!(!has_session_from(false, &json!({"onboarding": {"account": "connected"}}), None), "connected without token requires re-auth");
+        assert!(has_session_from(false, &json!({"onboarding": {"account": "skipped"}}), None));
+        assert!(has_session_from(true, &json!({}), None));
+    }
+
+    #[test]
+    fn oauth_pkce_loopback_exchanges_code_and_writes_no_secret_to_config() {
+        let d = temp("oauth-pkce");
+        let home_dir = d.join("penelope-home");
+        let key_path = d.join("cloud.json");
+        let mut ctx = crate::config::load(&d.join(".penelope"));
+        let fake_token = "pen_desk_0123456789abcdef0123456789abcdef01234567";
+        let (base, seen) = crate::llm::fake::serve(vec![
+            (200, json!({
+                "access_token": fake_token,
+                "token_type": "Bearer",
+                "user": {"email": "rene@laertes.ai", "role": "owner"},
+                "plan": {"slug": "pro", "name": "Pro"}
+            }).to_string()),
+            (200, json!({
+                "email": "rene@laertes.ai",
+                "plan": {"slug": "pro", "name": "Pro"},
+                "expires_at": "2027-01-01T00:00:00Z"
+            }).to_string()),
+        ]);
+
+        let session = login_oauth_with(
+            &home_dir,
+            &key_path,
+            &mut ctx,
+            &base,
+            std::time::Duration::from_secs(5),
+            None,
+            false,
+            &|auth_url| {
+                let (_, query) = auth_url.split_once('?').ok_or("missing query")?;
+                let params = crate::mcpauth::parse_query(query);
+                let redir = crate::mcpauth::query_value(&params, "redirect_uri").ok_or("missing redirect_uri")?.to_string();
+                let state = crate::mcpauth::query_value(&params, "state").ok_or("missing state")?.to_string();
+                let challenge = crate::mcpauth::query_value(&params, "code_challenge").unwrap_or("").to_string();
+                assert!(!challenge.is_empty());
+                assert_eq!(crate::mcpauth::query_value(&params, "code_challenge_method"), Some("S256"));
+                std::thread::spawn(move || {
+                    let _ = crate::net::agent(5).get(&format!("{}?code=oauth_code_123&state={}", redir, state)).call();
+                });
+                Ok(())
+            },
+            |_| {},
+        ).unwrap();
+
+        assert_eq!(session.email, "rene@laertes.ai");
+        assert_eq!(session.plan, "Pro");
+        assert_eq!(read_key_file(&key_path).as_deref(), Some(fake_token));
+        assert_eq!(read_file_url(&key_path).as_deref(), Some(base.as_str()));
+
+        let home_cfg = std::fs::read_to_string(home_dir.join("config.json")).unwrap();
+        assert!(!home_cfg.contains(fake_token), "config.json must never hold secrets");
+        assert!(!home_cfg.contains("pen_desk_"));
+        assert!(home_cfg.contains("rene@laertes.ai"));
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs[0].path, "/api/desktop/oauth/token");
+        assert_eq!(reqs[0].body["grant_type"], "authorization_code");
+        assert_eq!(reqs[0].body["code"], "oauth_code_123");
+        assert!(reqs[0].body["code_verifier"].as_str().map(|s| s.len() >= 43).unwrap_or(false));
+        drop(reqs);
+
+        let verified = verify_token_at(&base, fake_token).unwrap();
+        assert_eq!(verified.email, "rene@laertes.ai");
+        assert_eq!(verified.plan, "Pro");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn self_hosted_site_matches_exact_https_origin_only() {
+        let site = Some("https://62-83-75-122.sslip.io");
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io", site));
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io/api/v1/cloud/pc/heartbeat", site));
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io:443", site));
+        assert!(!is_self_hosted_with("http://62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io:8443", site));
+        assert!(!is_self_hosted_with("https://evil.62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io.evil.example", site));
+        assert!(!is_self_hosted_with("https://a@62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", None));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("http://62-83-75-122.sslip.io")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("https://62-83-75-122.sslip.io/sub")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("https://62-83-75-122.sslip.io/?x=1")));
+    }
+
+    #[test]
+    fn trusted_host_enforces_https_for_laertes_and_rejects_userinfo() {
+        assert!(trusted_host("https://laertes.ai"));
+        assert!(trusted_host("https://eu.laertes.ai:8443/v1"));
+        assert!(trusted_host("http://localhost:8000"));
+        assert!(trusted_host("https://127.0.0.1:8443"));
+        assert!(trusted_host("http://[::1]:8000"));
+
+        assert!(!trusted_host_with_dev("http://localhost:8000", false));
+        assert!(!trusted_host_with_dev("http://127.0.0.1:8000", false));
+        assert!(!trusted_host_with_dev("http://[::1]:8000", false));
+        assert!(trusted_host_with_dev("https://laertes.ai", false));
+        assert!(trusted_host_with_dev("https://eu.laertes.ai", false));
+
+        assert!(!trusted_host("http://laertes.ai"));
+        assert!(!trusted_host("http://eu.laertes.ai"));
+        assert!(!trusted_host("https://user@laertes.ai"));
+        assert!(!trusted_host("http://user@localhost:8000"));
+        assert!(!trusted_host("https://.laertes.ai"));
+        assert!(!trusted_host("https://evil.example"));
+    }
+
+    #[test]
+    fn hard_refusal_covers_451_and_policy_limit_codes_and_gateway_key_reads_auth() {
+        let _g = switch_test::set(true, None);
+        let url = format!("{}/v1/chat/completions", MESSAGES_API_URL);
+        assert_eq!(
+            hard_refusal(&url, 451, None, r#"{"error":{"message":"eu only"}}"#).as_deref(),
+            Some("eu only")
+        );
+        for code in ["region_policy_blocked", "key_limit", "plan_not_configured", "byok_not_allowed"] {
+            let body = json!({"error": {"code": code, "message": format!("blocked:{code}")}}).to_string();
+            assert_eq!(
+                hard_refusal(&url, 403, None, &body).as_deref(),
+                Some(format!("blocked:{code}").as_str())
+            );
+        }
+        let tok = "pen_desk_0123456789abcdef0123456789abcdef0123456789ab";
+        assert_eq!(
+            gateway_key_from_all(None, None, Some(tok.into()), None, None).as_deref(),
+            Some(tok)
+        );
+    }
+
+    #[test]
+    fn resource_verbs_reject_path_injection_and_logout_clears_laertes_auth() {
+        let _g = switch_test::set(true, None);
+        let d = temp("verb-logout");
+        let ctx = crate::config::load(&d.join(".penelope"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a..b", "a?x=1", "a#frag", "a b"] {
+            assert!(factory_verb(&ctx, "stop", bad).is_err(), "factory_verb accepted {:?}", bad);
+            assert!(agent_verb(&ctx, "stop", bad).is_err(), "agent_verb accepted {:?}", bad);
+            assert!(app_verb(&ctx, "stop", bad).is_err(), "app_verb accepted {:?}", bad);
+        }
+
+        let auth_path = d.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            json!({
+                "keys": {"laertes": "pen_desk_test_logout_token"},
+                "providers": {"laertes": {"store": "file"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let home_dir = d.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::env::set_var("PENELOPE_HOME", &home_dir);
+        std::env::set_var("PENELOPE_AUTH_FILE", &auth_path);
+        assert_eq!(crate::auth::get("laertes"), "pen_desk_test_logout_token");
+        let msg = logout().unwrap();
+        assert!(msg.contains("no key file"), "{}", msg);
+        assert_eq!(crate::auth::get("laertes"), "");
+        assert!(!crate::auth::has("laertes"));
+        std::env::remove_var("PENELOPE_AUTH_FILE");
+        std::env::remove_var("PENELOPE_HOME");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

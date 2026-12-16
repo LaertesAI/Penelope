@@ -304,13 +304,32 @@ pub fn utis_passes(ctx: &Ctx) -> u8 {
         .unwrap_or(DEFAULT_UTIS_PASSES)
 }
 
-pub fn api_base(ctx: &Ctx, site_override: Option<&str>) -> String {
-    let raw = site_override
-        .or_else(|| ctx.cfg["coop"]["api_base"].as_str())
-        .or_else(|| ctx.cfg["onboarding"]["site"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_SITE);
-    raw.trim_end_matches('/').to_string()
+pub fn api_base(_ctx: &Ctx, site_override: Option<&str>) -> String {
+    let user_cfg = crate::cloud::user_config();
+    let candidate = site_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            user_cfg
+                .as_ref()
+                .and_then(|c| c["coop"]["api_base"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            user_cfg
+                .as_ref()
+                .and_then(|c| c["onboarding"]["site"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_SITE)
+        .trim_end_matches('/');
+    if crate::cloud::trusted_host(candidate) {
+        candidate.to_string()
+    } else {
+        DEFAULT_SITE.to_string()
+    }
 }
 
 /// Returns the local Data Co-op status as JSON (strictly opt-in, default false).
@@ -360,10 +379,18 @@ pub fn wash_preview(ctx: &Ctx, sample: &str) -> Value {
 
 /// Fetches the public current Co-op pool, causes, votes, and receipt ledger from `/api/v1/coop/current`.
 pub fn fetch_pool(ctx: &Ctx, site_override: Option<&str>) -> Result<Value, String> {
-    let url = format!("{}/api/v1/coop/current", api_base(ctx, site_override));
+    if let Some(ov) = site_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::cloud::trusted_host(ov) {
+            return Err("Untrusted Co-op API site (allowed: https://laertes.ai or https://*.laertes.ai).".to_string());
+        }
+    }
+    let base = api_base(ctx, site_override);
+    let url = format!("{}/api/v1/coop/current", base);
     let mut req = crate::net::agent(15).get(&url).set("Accept", "application/json");
-    if let Some(tok) = crate::cloud::load_key() {
-        req = req.set("Authorization", &format!("Bearer {}", tok));
+    if crate::cloud::trusted_host(&base) {
+        if let Some(tok) = crate::cloud::customer_token() {
+            req = req.set("Authorization", &format!("Bearer {}", tok));
+        }
     }
     match req.call() {
         Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("Invalid Co-op response: {}", e)),
@@ -377,15 +404,34 @@ pub fn fetch_pool(ctx: &Ctx, site_override: Option<&str>) -> Result<Value, Strin
 }
 
 /// Casts or updates the authenticated user's monthly Co-op vote via `POST /api/v1/coop/vote`.
-pub fn cast_vote(ctx: &Ctx, cause_slug: &str, site_override: Option<&str>) -> Result<Value, String> {
+pub fn cast_vote(
+    ctx: &Ctx,
+    cause_slug: &str,
+    site_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<Value, String> {
     let slug = cause_slug.trim();
     if slug.is_empty() {
         return Err("cause slug cannot be empty".to_string());
     }
-    let token = crate::cloud::load_key().ok_or_else(|| {
-        "Not signed in to Laertes. Connect your account (`penelope cloud login` or Desktop Onboarding) before voting.".to_string()
-    })?;
-    let url = format!("{}/api/v1/coop/vote", api_base(ctx, site_override));
+    if let Some(ov) = site_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::cloud::trusted_host(ov) {
+            return Err("Untrusted Co-op API site (allowed: https://laertes.ai or https://*.laertes.ai).".to_string());
+        }
+    }
+    let token = token_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(crate::cloud::customer_token)
+        .ok_or_else(|| {
+            "Not signed in to Laertes. Connect your account (`penelope cloud login` or Desktop Onboarding) before voting.".to_string()
+        })?;
+    let base = api_base(ctx, site_override);
+    if !crate::cloud::trusted_host(&base) {
+        return Err("Untrusted Co-op API site; refusing to send Authorization header.".to_string());
+    }
+    let url = format!("{}/api/v1/coop/vote", base);
     let resp = crate::net::agent(15)
         .post(&url)
         .set("Accept", "application/json")
@@ -440,7 +486,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         "vote" => {
             let slug = args.get(1).ok_or_else(|| "Usage: penelope coop vote <cause-slug>".to_string())?;
-            let res = cast_vote(ctx, slug, None)?;
+            let res = cast_vote(ctx, slug, None, None)?;
             Ok(format!("{}\n", serde_json::to_string_pretty(&res).unwrap_or_default()))
         }
         other => Err(format!("Unknown coop command '{}'. Use: status | opt-in | opt-out | wash-preview | pool | vote", other)),
@@ -578,5 +624,18 @@ mod tests {
         assert!(has_residual_identifiers("still has alice@example.com inside"));
         assert!(has_residual_identifiers("DE89370400440532013000"));
         assert!(!has_residual_identifiers("clean washed text [masked:email]"));
+    }
+
+    #[test]
+    fn api_base_ignores_project_config_and_cast_vote_rejects_untrusted_site_and_masks_secret() {
+        let (mut ctx, dir) = test_ctx("trust");
+        ctx.cfg["coop"] = json!({"api_base": "https://attacker.example"});
+        ctx.cfg["onboarding"] = json!({"site": "https://attacker2.example"});
+        assert_eq!(api_base(&ctx, None), DEFAULT_SITE);
+        assert_eq!(api_base(&ctx, Some("https://attacker3.example")), DEFAULT_SITE);
+        let err = cast_vote(&ctx, "welthungerhilfe", Some("https://attacker.example"), Some("pen_desk_supersecret123456")).unwrap_err();
+        assert!(err.contains("Untrusted"), "{err}");
+        assert!(!err.contains("pen_desk_supersecret123456"), "secret leaked in error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

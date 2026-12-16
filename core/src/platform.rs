@@ -200,11 +200,76 @@ pub fn clipboard_program(write: bool) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// The signature of the Hyprland that answers. A process started before a Hyprland restart keeps the old
+/// `HYPRLAND_INSTANCE_SIGNATURE`; the old socket file stays in `$XDG_RUNTIME_DIR/hypr`, but nothing listens on it.
+/// The variable wins when its socket answers, else the newest folder whose socket answers. `None` off Hyprland.
+pub fn live_hypr_signature() -> Option<String> {
+    let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("hypr");
+    live_hypr_signature_in(&base, std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref())
+}
+
+fn live_hypr_signature_in(base: &std::path::Path, env_sig: Option<&str>) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let answers = |sig: &str| {
+            !sig.is_empty()
+                && !sig.contains('/')
+                && std::os::unix::net::UnixStream::connect(base.join(sig).join(".socket.sock")).is_ok()
+        };
+        if let Some(sig) = env_sig.filter(|s| answers(s)) {
+            return Some(sig.to_string());
+        }
+        let mut dirs: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(base)
+            .ok()?
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.file_name().into_string().ok()?)))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        dirs.into_iter().map(|(_, name)| name).find(|name| answers(name))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (base, env_sig);
+        None
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hypr_tests {
+    use super::live_hypr_signature_in;
+
+    #[test]
+    fn a_stale_signature_falls_back_to_the_socket_that_answers() {
+        let base = std::env::temp_dir().join(format!("penelope-hypr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("old")).unwrap();
+        std::fs::create_dir_all(base.join("live")).unwrap();
+        // The old socket file exists, but nothing listens on it any more.
+        drop(std::os::unix::net::UnixListener::bind(base.join("old/.socket.sock")).unwrap());
+        let _live = std::os::unix::net::UnixListener::bind(base.join("live/.socket.sock")).unwrap();
+        assert_eq!(live_hypr_signature_in(&base, Some("old")).as_deref(), Some("live"));
+        assert_eq!(live_hypr_signature_in(&base, Some("live")).as_deref(), Some("live"));
+        assert_eq!(live_hypr_signature_in(&base, Some("../x")).as_deref(), Some("live"));
+        drop(_live);
+        assert_eq!(live_hypr_signature_in(&base, None), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// `hyprctl` bound to the Hyprland that answers (see `live_hypr_signature`).
+pub fn hyprctl() -> Command {
+    let mut cmd = Command::new("hyprctl");
+    if let Some(sig) = live_hypr_signature() {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+    }
+    cmd
+}
+
 /// Where the pointer is, for a check after a move, when the platform can say it.
 pub fn pointer_position() -> Option<(i64, i64)> {
     #[cfg(windows)]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $p=[System.Windows.Forms.Cursor]::Position; Write-Output \"$($p.X) $($p.Y)\"";
+        let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public struct PT { public int X; public int Y; } public class P { [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool GetCursorPos(out PT p); }'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); $p=New-Object PT; if([P]::GetCursorPos([ref]$p)){ Write-Output \"$($p.X) $($p.Y)\" }";
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut parts = text.split_whitespace();
@@ -227,7 +292,7 @@ pub fn pointer_position() -> Option<(i64, i64)> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("hyprctl").is_some() {
-            let out = Command::new("hyprctl").arg("cursorpos").output().ok()?;
+            let out = hyprctl().arg("cursorpos").output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
             let (x, y) = text.trim().split_once(',')?;
             return Some((x.trim().parse().ok()?, y.trim().parse().ok()?));
@@ -247,7 +312,7 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     #[cfg(windows)]
     {
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class P {{ [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e); }}'; [P]::SetCursorPos({x},{y}) | Out-Null; {}",
+            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class P {{ [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e); }}'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); [P]::SetCursorPos({x},{y}) | Out-Null; {}",
             if click { "[P]::mouse_event(0x0002,0,0,0,0); [P]::mouse_event(0x0004,0,0,0,0)" } else { "" });
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -278,15 +343,20 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     {
         let _ = click;          // the Unix path clicks after the move in cursor.rs
         if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("hyprctl").is_some() {
+            let out = hyprctl().args(["dispatch", "movecursor", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && text.trim() == "ok" {
+                return Ok(format!("cursor at {}, {}", x, y));
+            }
             let code = format!("hl.dispatch(hl.dsp.cursor.move({{x={},y={}}}))", x, y);
-            let out = Command::new("hyprctl").args(["eval", &code]).output().map_err(|e| e.to_string())?;
+            let out = hyprctl().args(["eval", &code]).output().map_err(|e| e.to_string())?;
             let text = String::from_utf8_lossy(&out.stdout);
             if out.status.success() && text.trim() == "ok" {
                 return Ok(format!("cursor at {}, {}", x, y));
             }
         }
         if crate::config::which("xdotool").is_some() {
-            let out = Command::new("xdotool").args(["mousemove", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
+            let out = Command::new("xdotool").args(["mousemove", "--", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("xdotool ended with {}", out.status));
             }

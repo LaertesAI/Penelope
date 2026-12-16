@@ -86,18 +86,7 @@ pub fn redirect_path(ctx: &Ctx, chat_session: Option<&str>, path: &str, cwd: &st
         return Err("NOT isolated. No turn worktree is active; refusing live-tree write under edit_policy: worktree.".to_string());
     }
     let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
-    let new_cwd = if cwd_trimmed.is_empty() {
-        tree.display().to_string()
-    } else {
-        let c_real = crate::files::real_target(Path::new(cwd_trimmed));
-        if c_real == canonical_project {
-            tree.display().to_string()
-        } else if let Ok(rel) = c_real.strip_prefix(&canonical_project) {
-            tree.join(rel).display().to_string()
-        } else {
-            cwd.to_string()
-        }
-    };
+    let new_cwd = map_cwd_to_tree(&canonical_project, &tree, cwd);
     let new_path = if p_trimmed.is_empty() || !Path::new(p_trimmed).is_absolute() {
         path.to_string()
     } else {
@@ -111,23 +100,47 @@ pub fn redirect_path(ctx: &Ctx, chat_session: Option<&str>, path: &str, cwd: &st
     Ok((new_path, new_cwd))
 }
 
-/// Maps an empty or project `cwd` to the turn worktree once it exists.
-/// Absolute paths elsewhere (for example `/tmp`) stay as they are.
-pub fn redirect_cwd(ctx: &Ctx, chat_session: Option<&str>, cwd: &str) -> String {
-    if !active(ctx) {
-        return cwd.to_string();
-    }
-    let name = turn_name(chat_session);
-    let Ok(project) = project_dir(ctx) else { return cwd.to_string() };
-    let tree = project.join(".penelope/worktrees").join(&name);
-    if !tree.is_dir() {
-        return cwd.to_string();
-    }
+fn map_cwd_to_tree(canonical_project: &Path, tree: &Path, cwd: &str) -> String {
     let trimmed = cwd.trim();
-    if trimmed.is_empty() || Path::new(trimmed) == project {
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
         return tree.display().to_string();
     }
-    cwd.to_string()
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        canonical_project.join(trimmed)
+    };
+    let c_real = crate::files::real_target(&candidate);
+    if c_real == canonical_project {
+        tree.display().to_string()
+    } else if let Ok(rel) = c_real.strip_prefix(canonical_project) {
+        if rel.as_os_str().is_empty() {
+            tree.display().to_string()
+        } else {
+            tree.join(rel).display().to_string()
+        }
+    } else {
+        cwd.to_string()
+    }
+}
+
+/// Maps an empty, relative, or project `cwd` to the turn worktree once it exists, failing closed when none is active.
+/// Absolute paths elsewhere (for example `/tmp`) stay as they are.
+pub fn redirect_cwd(ctx: &Ctx, chat_session: Option<&str>, cwd: &str) -> Result<String, String> {
+    if !active(ctx) {
+        return Ok(cwd.to_string());
+    }
+    let trimmed = cwd.trim();
+    if !trimmed.is_empty() && Path::new(trimmed).is_absolute() && is_in_turn_worktree(ctx, Path::new(trimmed)) {
+        return Ok(cwd.to_string());
+    }
+    let project = project_dir(ctx)?;
+    let tree = project.join(".penelope/worktrees").join(turn_name(chat_session));
+    if !tree.is_dir() {
+        return Err("NOT isolated. No turn worktree is active; refusing live-tree run under edit_policy: worktree.".to_string());
+    }
+    let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+    Ok(map_cwd_to_tree(&canonical_project, &tree, cwd))
 }
 
 /// The diff of the turn worktree for the judge verdict and the one approval.
@@ -139,6 +152,25 @@ pub fn turn_diff(ctx: &Ctx, chat_session: Option<&str>) -> String {
         return "NOT isolated. The project is no git checkout, so no turn worktree can be made.".to_string();
     };
     crate::work::diff(ctx, &project.display().to_string(), &turn_name(chat_session), false)
+}
+
+/// Removes the turn worktree and its branch when the turn changed nothing: no file differs and the branch has no
+/// commit that HEAD lacks. Every `ask` of a new session makes a fresh `turn-pid<N>`, so empty ones would pile up.
+/// Returns true when it removed one.
+pub fn drop_if_clean(ctx: &Ctx, chat_session: Option<&str>) -> bool {
+    let Ok(project) = project_dir(ctx) else { return false };
+    let name = turn_name(chat_session);
+    match crate::work::patch_of(&project, &name) {
+        Ok(bytes) if bytes.is_empty() => {}
+        _ => return false,
+    }
+    let ahead = std::process::Command::new("git").arg("-C").arg(&project)
+        .args(["rev-list", "--count", &format!("HEAD..agent/{}", name)]).output();
+    match ahead {
+        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0" => {}
+        _ => return false,
+    }
+    crate::work::remove_with_branch(&project, &name).is_ok()
 }
 
 /// Applies the turn worktree to the live tree. Refuses on dirty files in the
@@ -204,9 +236,39 @@ mod tests {
         ctx.cfg["edit_policy"] = json!("worktree");
         let tree = ensure(&ctx, Some("sess-1")).unwrap();
         assert!(tree.join("a.txt").is_file());
-        // A fresh session has no worktree yet: the live tree stays.
-        assert_eq!(redirect_cwd(&ctx, Some("other"), ""), "");
-        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), ""), tree.display().to_string());
+        // A fresh session has no worktree yet: fail closed instead of falling back to the live tree.
+        assert!(redirect_cwd(&ctx, Some("other"), "").unwrap_err().contains("No turn worktree"));
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), "").unwrap(), tree.display().to_string());
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), ".").unwrap(), tree.display().to_string());
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), "./").unwrap(), tree.display().to_string());
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), "src").unwrap(), tree.join("src").display().to_string());
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), &dir.join("src").to_string_lossy()).unwrap(), tree.join("src").display().to_string());
+        let link_root = std::env::temp_dir().join(format!("penelope-isolated-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link_root);
+        std::os::unix::fs::symlink(&dir, &link_root).unwrap();
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), &link_root.to_string_lossy()).unwrap(), tree.display().to_string());
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), &link_root.join("src").to_string_lossy()).unwrap(), tree.join("src").display().to_string());
+        assert_eq!(redirect_cwd(&ctx, Some("sess-1"), "/tmp").unwrap(), "/tmp");
+        let _ = std::fs::remove_file(&link_root);
+        // Callers tools::run and checker::verify fail closed when no worktree exists for the session.
+        let mut no_wt_ctx = ctx.clone();
+        no_wt_ctx.cfg["_session"] = json!("missing-session");
+        no_wt_ctx.cfg["run_policy"] = json!("all");
+        let run_err = crate::tools::run(&no_wt_ctx, "pwd", "", &dir.to_string_lossy());
+        assert!(run_err.contains("NOT isolated.") && run_err.contains("No turn worktree"), "{run_err}");
+        let verify_err = crate::checker::verify(&no_wt_ctx, &json!({"cwd": dir.to_string_lossy(), "test": "a.txt", "run": "true"}));
+        assert!(verify_err.contains("CHECK NOT RUN:") && verify_err.contains("No turn worktree"), "{verify_err}");
+        // Also when ctx.root itself is reached via a symlinked project root, redirect_cwd maps live paths into the worktree.
+        let link_proj = std::env::temp_dir().join(format!("penelope-isolated-projlink-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link_proj);
+        std::os::unix::fs::symlink(&dir, &link_proj).unwrap();
+        let mut link_ctx = crate::config::load(&link_proj.join(".penelope"));
+        link_ctx.cfg["edit_policy"] = json!("worktree");
+        let mapped = redirect_cwd(&link_ctx, Some("sess-1"), &dir.join("src").to_string_lossy()).unwrap();
+        assert!(is_in_turn_worktree(&link_ctx, Path::new(&mapped)), "{mapped}");
+        assert!(mapped.ends_with("src"), "{mapped}");
+        let _ = std::fs::remove_file(&link_proj);
         assert_eq!(turn_diff(&ctx, Some("sess-1")), "the worktree has no change");
         let said = crate::files::write(&ctx, "b.txt", "new\n", &tree.display().to_string());
         assert!(said.starts_with("done"), "{}", said);

@@ -10,9 +10,14 @@ use std::io::{Read, Write};
 
 pub const TWP_MAGIC: [u8; 4] = *b"TWP1";
 pub const LTP_MAGIC: [u8; 4] = *b"LTP1";
+pub const LPLG_MAGIC: [u8; 4] = *b"LPLG";
 pub const LTP_VERSION: u8 = 1;
 pub const LTP_V2_PROTOCOL: &str = "LTP v2";
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 + 32; // 43 bytes
+pub const LPLG_SUB_VERSION: u8 = 1;
+pub const LPLG_INNER_HEADER_LEN: usize = 6; // >BBHH: sub_ver(u8), quant_flags(u8), k_tokens(u16), dim(u16)
+pub const LPLG_FLAG_SUBQ4: u8 = 0x01;
+pub const LPLG_FLAG_FP16: u8 = 0x02;
 pub const FLAG_COMPRESSED: u8 = 0x01;
 pub const FLAG_URGENT: u8 = 0x02;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -30,6 +35,7 @@ pub enum MsgKind {
     ContextDelta = 6,
     Heartbeat = 7,
     Ack = 8,
+    LatentPlug = 9,
 }
 
 impl MsgKind {
@@ -43,8 +49,25 @@ impl MsgKind {
             6 => Ok(Self::ContextDelta),
             7 => Ok(Self::Heartbeat),
             8 => Ok(Self::Ack),
+            9 => Ok(Self::LatentPlug),
             _ => Err(format!("unknown LTP MsgKind: {v}")),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DualModeHandoff {
+    WhiteBoxLatentPlug,
+    HybridLtpV2PreWarm,
+}
+
+/// Selects the handoff transport mode between two Triangle roles:
+/// local-to-local uses white-box latent plug (`LPLG`), while any cloud hop uses hybrid LTP v2 pre-warm.
+pub fn select_handoff_mode(from_local: bool, to_local: bool) -> DualModeHandoff {
+    if from_local && to_local {
+        DualModeHandoff::WhiteBoxLatentPlug
+    } else {
+        DualModeHandoff::HybridLtpV2PreWarm
     }
 }
 
@@ -173,6 +196,15 @@ pub struct DecodedFrame {
 
 /// Encodes raw bytes into an LTP v1 binary frame with SHA-256 integrity and optional DEFLATE compression.
 pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<Vec<u8>, String> {
+    encode_bytes_with_magic(TWP_MAGIC, kind, raw_payload, urgent)
+}
+
+pub fn encode_bytes_with_magic(
+    magic: [u8; 4],
+    kind: MsgKind,
+    raw_payload: &[u8],
+    urgent: bool,
+) -> Result<Vec<u8>, String> {
     if raw_payload.len() > MAX_DECOMPRESSED_BYTES {
         return Err(format!(
             "uncompressed payload exceeds MAX_DECOMPRESSED_BYTES ({} > {})",
@@ -207,7 +239,7 @@ pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<V
     }
 
     let mut out = Vec::with_capacity(HEADER_LEN + wire_slice.len());
-    out.extend_from_slice(&TWP_MAGIC);
+    out.extend_from_slice(&magic);
     out.push(LTP_VERSION);
     out.push(flags);
     out.push(kind as u8);
@@ -217,12 +249,86 @@ pub fn encode_bytes(kind: MsgKind, raw_payload: &[u8], urgent: bool) -> Result<V
     Ok(out)
 }
 
+/// Typed `LPLG` v1 inner payload matching `panto/latent_plug.py` (`>BBHH` + raw quantized/fp16 bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatentPlugPayload {
+    pub sub_ver: u8,
+    pub quant_flags: u8,
+    pub k_tokens: u16,
+    pub dim: u16,
+    pub data: Vec<u8>,
+}
+
+impl LatentPlugPayload {
+    pub fn new(quant_flags: u8, k_tokens: u16, dim: u16, data: Vec<u8>) -> Self {
+        Self {
+            sub_ver: LPLG_SUB_VERSION,
+            quant_flags,
+            k_tokens,
+            dim,
+            data,
+        }
+    }
+}
+
+/// Encodes a `LatentPlugPayload` into a canonical 43-byte `LPLG` v1 outer frame + 6-byte `>BBHH` inner header.
+pub fn encode_latent_plug(payload: &LatentPlugPayload, urgent: bool) -> Result<Vec<u8>, String> {
+    if payload.sub_ver != LPLG_SUB_VERSION {
+        return Err(format!("unsupported LPLG sub_ver: {}", payload.sub_ver));
+    }
+    if payload.quant_flags == 0 || (payload.quant_flags & !(LPLG_FLAG_SUBQ4 | LPLG_FLAG_FP16)) != 0 {
+        return Err(format!("invalid LPLG quant_flags: {:#x}", payload.quant_flags));
+    }
+    let mut inner = Vec::with_capacity(LPLG_INNER_HEADER_LEN + payload.data.len());
+    inner.push(payload.sub_ver);
+    inner.push(payload.quant_flags);
+    inner.extend_from_slice(&payload.k_tokens.to_be_bytes());
+    inner.extend_from_slice(&payload.dim.to_be_bytes());
+    inner.extend_from_slice(&payload.data);
+    encode_bytes_with_magic(LPLG_MAGIC, MsgKind::LatentPlug, &inner, urgent)
+}
+
+/// Decodes and SHA-256-verifies a canonical `LPLG` v1 frame into a typed `LatentPlugPayload`.
+pub fn decode_latent_plug(frame: &[u8]) -> Result<LatentPlugPayload, String> {
+    if frame.len() < HEADER_LEN {
+        return Err(format!("truncated LPLG header: {} bytes", frame.len()));
+    }
+    if frame[0..4] != LPLG_MAGIC {
+        return Err("invalid LPLG magic bytes".into());
+    }
+    let dec = decode_bytes(frame)?;
+    if dec.kind != MsgKind::LatentPlug {
+        return Err(format!("unexpected LPLG MsgKind: {:?}", dec.kind));
+    }
+    if dec.payload.len() < LPLG_INNER_HEADER_LEN {
+        return Err(format!("truncated LPLG inner header: {} bytes", dec.payload.len()));
+    }
+    let sub_ver = dec.payload[0];
+    if sub_ver != LPLG_SUB_VERSION {
+        return Err(format!("unsupported LPLG sub_ver: {sub_ver}"));
+    }
+    let quant_flags = dec.payload[1];
+    if quant_flags == 0 || (quant_flags & !(LPLG_FLAG_SUBQ4 | LPLG_FLAG_FP16)) != 0 {
+        return Err(format!("invalid LPLG quant_flags: {quant_flags:#x}"));
+    }
+    let k_tokens = u16::from_be_bytes([dec.payload[2], dec.payload[3]]);
+    let dim = u16::from_be_bytes([dec.payload[4], dec.payload[5]]);
+    let data = dec.payload[LPLG_INNER_HEADER_LEN..].to_vec();
+    Ok(LatentPlugPayload {
+        sub_ver,
+        quant_flags,
+        k_tokens,
+        dim,
+        data,
+    })
+}
+
 /// Decodes and verifies a single LTP v1 binary frame, enforcing allocation & zip-bomb caps.
 pub fn decode_bytes(frame: &[u8]) -> Result<DecodedFrame, String> {
     if frame.len() < HEADER_LEN {
         return Err(format!("truncated LTP header: {} bytes", frame.len()));
     }
-    if frame[0..4] != TWP_MAGIC && frame[0..4] != LTP_MAGIC {
+    if frame[0..4] != TWP_MAGIC && frame[0..4] != LTP_MAGIC && frame[0..4] != LPLG_MAGIC {
         return Err("invalid TWP/LTP magic bytes".into());
     }
     let version = frame[4];
@@ -490,5 +596,80 @@ mod tests {
         assert_eq!(t1.latency_ms, 195);
         assert_eq!(t1.contract_hash.as_deref(), Some("a".repeat(64).as_str()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latent_plug_msg_kind_wire_roundtrip_and_dual_mode_handoff() {
+        assert_eq!(MsgKind::LatentPlug as u8, 9);
+        assert_eq!(MsgKind::from_u8(9), Ok(MsgKind::LatentPlug));
+        assert!(MsgKind::from_u8(10).is_err());
+        assert_eq!(LPLG_MAGIC, *b"LPLG");
+
+        assert_eq!(select_handoff_mode(true, true), DualModeHandoff::WhiteBoxLatentPlug);
+        assert_eq!(select_handoff_mode(true, false), DualModeHandoff::HybridLtpV2PreWarm);
+        assert_eq!(select_handoff_mode(false, true), DualModeHandoff::HybridLtpV2PreWarm);
+        assert_eq!(select_handoff_mode(false, false), DualModeHandoff::HybridLtpV2PreWarm);
+
+        let raw_kv = b"latent-kv-plug-payload";
+        let frame = encode_bytes(MsgKind::LatentPlug, raw_kv, true).unwrap();
+        let dec = decode_bytes(&frame).unwrap();
+        assert_eq!(dec.kind, MsgKind::LatentPlug);
+        assert_eq!(dec.payload, raw_kv);
+        assert_ne!(dec.flags & FLAG_URGENT, 0);
+
+        // Also accept explicit LPLG_MAGIC header framing.
+        let mut lplg_frame = frame.clone();
+        lplg_frame[0..4].copy_from_slice(&LPLG_MAGIC);
+        let lplg_dec = decode_bytes(&lplg_frame).unwrap();
+        assert_eq!(lplg_dec.kind, MsgKind::LatentPlug);
+        assert_eq!(lplg_dec.payload, raw_kv);
+
+        let pkt = KnowledgePacket::new(
+            "t-lplg",
+            1,
+            6,
+            "telemach",
+            "nostos",
+            None,
+            json!({ "kv_layers": 28, "mode": "white_box" }),
+        );
+        let pkt_frame = encode_packet(MsgKind::LatentPlug, &pkt, false).unwrap();
+        let (kind, dec_pkt) = decode_packet(&pkt_frame).unwrap();
+        assert_eq!(kind, MsgKind::LatentPlug);
+        assert_eq!(dec_pkt, pkt);
+    }
+
+    #[test]
+    fn latent_plug_payload_encodes_43b_outer_and_6b_inner_header_and_verifies_sha256() {
+        let payload = LatentPlugPayload::new(LPLG_FLAG_SUBQ4, 16, 128, vec![0x12, 0x34, 0x56, 0x78]);
+        let frame = encode_latent_plug(&payload, true).unwrap();
+        assert_eq!(&frame[0..4], b"LPLG");
+        assert_eq!(frame[4], 1);
+        assert_ne!(frame[5] & FLAG_URGENT, 0);
+        assert_eq!(frame[6], MsgKind::LatentPlug as u8);
+        assert_eq!(u32::from_be_bytes([frame[7], frame[8], frame[9], frame[10]]) as usize, 6 + 4);
+        assert_eq!(frame.len(), HEADER_LEN + LPLG_INNER_HEADER_LEN + 4);
+        // Check inner >BBHH header bytes
+        assert_eq!(&frame[HEADER_LEN..HEADER_LEN + 6], &[1, LPLG_FLAG_SUBQ4, 0, 16, 0, 128]);
+        let decoded = decode_latent_plug(&frame).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Tampering payload triggers SHA-256 failure
+        let mut tampered = frame.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(decode_latent_plug(&tampered).unwrap_err().contains("SHA-256"));
+
+        // Large FP16 payload compresses cleanly and round-trips
+        let fp16_data = vec![0x3Cu8; 1024];
+        let fp16_plug = LatentPlugPayload::new(LPLG_FLAG_FP16, 8, 64, fp16_data);
+        let fp16_frame = encode_latent_plug(&fp16_plug, false).unwrap();
+        assert_ne!(fp16_frame[5] & FLAG_COMPRESSED, 0);
+        assert_eq!(decode_latent_plug(&fp16_frame).unwrap(), fp16_plug);
+
+        // Wrong magic rejected
+        let mut bad_magic = fp16_frame.clone();
+        bad_magic[0..4].copy_from_slice(&TWP_MAGIC);
+        assert!(decode_latent_plug(&bad_magic).is_err());
     }
 }

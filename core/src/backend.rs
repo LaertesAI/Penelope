@@ -412,6 +412,21 @@ impl Parse {
     }
 }
 
+/// The parser of one claude stream-json run, for callers outside this module (`agents::claude_task_live`). It sends
+/// the same events as a session turn: text pieces, tool start and end, thinking.
+#[derive(Default)]
+pub(crate) struct ClaudeStream(Parse);
+
+impl ClaudeStream {
+    pub(crate) fn feed(&mut self, v: &Value, on: &mut dyn FnMut(Event)) {
+        self.0.feed(v, on)
+    }
+    /// The final `result` line, once the run sent it.
+    pub(crate) fn result(&self) -> Option<&Value> {
+        self.0.result.as_ref()
+    }
+}
+
 /// True when the MCP server of a claude process wrote its id and that process no longer lives. A missing file says
 /// nothing: the server may not have started yet, and the init line of the next turn reports it.
 fn mcp_server_gone(pidfile: &std::path::Path) -> bool {
@@ -490,22 +505,56 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         }
     }
     let sc_cmd = ctx.cfg["screencodec"]["command"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).or_else(|| which("screencodec-mcp"));
-    if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen")) {
+    let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
+    let desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off");
+    let interactive_confirm = std::env::var_os("PENELOPE_APPROVE_DIR").is_some()
+        || std::env::var_os("PENELOPE_ASK_DIR").is_some()
+        || ctx.cfg["screencodec"]["confirm"].as_bool() == Some(true)
+        || !crate::decisions::pending().is_empty();
+    let direct_screen_ok = desktop == "off" && desktop_input == "off" && !interactive_confirm;
+    if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen") && direct_screen_ok) {
         let args: Vec<String> = ctx.cfg["screencodec"]["args"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
-        let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
-        let desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off");
-        let input_cmd = ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or("");
+        let actor = crate::cursor::current();
+        let state_dir = crate::autoroute::state_dir();
+        let cache_dir = state_dir.join("screencodec-cache");
+        let confirm_dir = crate::screen::confirm_dir_of(&actor);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = std::fs::create_dir_all(&confirm_dir);
+        let actor_json = json!({
+            "kind": actor.kind,
+            "name": actor.name,
+            "label": actor.label,
+            "display": actor.display,
+            "slug": actor.slug(),
+        })
+        .to_string();
         let mut env = json!({
             "SDL_MCP_ALLOW_HOSTS": ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
             "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""),
-            "SDL_MCP_DESKTOP": desktop,
-            "SDL_MCP_DESKTOP_INPUT": desktop_input
+            "SDL_MCP_DESKTOP": "off",
+            "SDL_MCP_DESKTOP_INPUT": "off",
+            "SDL_MCP_CACHE_DIR": cache_dir.to_string_lossy(),
+            "SDL_MCP_CONFIRM_DIR": confirm_dir.to_string_lossy(),
+            "PENELOPE_STATE_DIR": state_dir.to_string_lossy(),
+            "PENELOPE_ACTOR": actor_json,
         });
-        if !input_cmd.is_empty() {
-            env["SDL_MCP_INPUT_CMD"] = json!(input_cmd);
+        if let Some(display) = &actor.display {
+            let xdg = state_dir.join("virtual-xdg");
+            let _ = std::fs::create_dir_all(&xdg);
+            env["DISPLAY"] = json!(display);
+            env["WAYLAND_DISPLAY"] = json!("");
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = json!("");
+            env["XDG_SESSION_TYPE"] = json!("x11");
+            env["XDG_CONFIG_HOME"] = json!(xdg.to_string_lossy());
+            env["SDL_MCP_SHOW"] = json!("1");
+            if let Some((_, xauth)) = crate::cursor::display_info(display) {
+                if !xauth.as_os_str().is_empty() {
+                    env["XAUTHORITY"] = json!(xauth.to_string_lossy());
+                }
+            }
         }
         servers["screencodec"] = json!({"command": sc.to_string_lossy(), "args": args, "env": env});
-        for t in ["open", "screen", "zoom", "click", "type", "select", "key", "scroll", "image", "desktop", "desktop_watch", "desktop_click", "confirm"] {
+        for t in ["open", "screen", "zoom", "zoom_dirty", "click", "type", "select", "key", "scroll", "image", "video"] {
             allowed.push(format!("mcp__screencodec__{}", t));
         }
     }
@@ -560,9 +609,8 @@ pub struct Chat {
     /// Skills already auto-loaded during this session, plus word set of the previous turn for topic-shift detection.
     loaded_skills: std::collections::BTreeSet<String>,
     last_turn_words: std::collections::BTreeSet<String>,
-    /// Last injected lessons & memory index in claude-cli mode, to avoid duplicating unchanged blocks on every turn.
-    last_lessons: String,
-    last_memory_index: String,
+    /// Last injected memory digest in claude-cli mode, to avoid duplicating unchanged blocks on every turn.
+    last_memory_digest: String,
     /// Per-session cache of unchanged read-only file lookups `(tool, args_json) -> (turn, file_mtime)`.
     read_cache: std::collections::HashMap<(String, String), (u64, Option<std::time::SystemTime>)>,
     /// The messages of the last turn that failed (a round cap, a provider error). The history drops them; the
@@ -640,7 +688,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_lessons: String::new(), last_memory_index: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -781,27 +829,58 @@ impl Chat {
                 on(Event::ToolEnd { id: "gate".to_string(), ok: true, summary: format!("gate: {}", label), path: None, added: None, removed: None, diff: None });
             }
         }
-        let (out, fired) = self.turn_routed(ctx, user, memory, on);
-        match fired {
-            Some(why) if out.is_ok() && !self.cancel.load(Ordering::SeqCst) => {
+        let (out, fired, ran_weak) = self.turn_routed(ctx, user, memory, on);
+        if self.cancel.load(Ordering::SeqCst) {
+            return out;
+        }
+        match (out, fired) {
+            (Ok(_), Some(why)) => {
                 let follow = format!("The weaker model could not finish this task ({}). Continue the same task on this model: read the last failing output, find the cause and fix it.", why);
                 self.turn_routed(ctx, &follow, memory, on).0
             }
-            _ => out,
+            (Err(err), fired_why) if ran_weak && !Self::is_hard_stop_error(&err) => {
+                let why = fired_why.unwrap_or_else(|| "weak model turn error".to_string());
+                let summary = err.lines().next().unwrap_or(&err).chars().take(240).collect::<String>();
+                let _ = crate::autoroute::escalate_now(ctx, Some(&self.route.id));
+                on(Event::Notice(format!(
+                    "Nostos/Weak meldete Fehler ({}); Hauptmodell übernimmt zur Diagnose.",
+                    summary
+                )));
+                let follow = format!(
+                    "The local/weaker model (Nostos) failed on this step ({}: {}). Inspect the failure details above, identify the cause or missing parameters, and execute or direct the next step on the main model:\n{}",
+                    why, summary, user
+                );
+                let mut main_ctx = ctx.clone();
+                main_ctx.cfg["route"] = serde_json::json!("fixed");
+                self.turn_once_with_failover(&main_ctx, &follow, memory, on)
+            }
+            (res, _) => res,
         }
     }
 
-    /// One turn on the model that the cost mode picks. Returns the reason when a trigger fired during the turn.
-    fn turn_routed(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> (Result<String, String>, Option<String>) {
+    fn is_hard_stop_error(err: &str) -> bool {
+        let e = err.to_ascii_lowercase();
+        e == "stopped"
+            || e.contains("privacy policy")
+            || e.contains("quota")
+            || e.contains("budget")
+            || e.contains("spending limit")
+            || e.contains("api key")
+            || e.contains("not sent.")
+    }
+
+    /// One turn on the model that the cost mode picks. Returns `(result, trigger_reason, ran_weak)`.
+    fn turn_routed(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> (Result<String, String>, Option<String>, bool) {
         self.context_tokens = 0;
         let route = self.route.clone();
         // The cost route picks weak or main; the failover wrapper then tries
         // the picked setting plus its fallbacks.
         let mut picked = ctx.clone();
         picked.cfg["main"] = crate::autoroute::pick(ctx, &self.route, user);
+        let ran_weak = crate::autoroute::active(ctx) && picked.cfg["main"] != ctx.cfg["main"];
         let out = crate::autoroute::with_chat(ctx, &route, || self.turn_once_with_failover(&picked, user, memory, on));
         let fired = crate::autoroute::after_turn(ctx, &self.route, self.context_tokens);
-        (out, fired)
+        (out, fired, ran_weak)
     }
 
     /// The failover wrapper around one turn (Ablauf 4): the picked setting plus its
@@ -861,8 +940,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // Isolated turn (Ablauf 1): the first write of the turn makes the worktree.
         // From here every write/edit/run/verify_fix redirects into it.
         let isolated = crate::isolated::active(ctx);
+        // The worktree is named by the session id at turn start. A new session gets its id during the turn, so the
+        // judge at the end must use this name, or it reads `turn-<new id>`, which does not exist.
+        let turn_session = self.session.clone();
         if isolated {
-            match crate::isolated::ensure(ctx, self.session.as_deref()) {
+            match crate::isolated::ensure(ctx, turn_session.as_deref()) {
                 Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
                 Err(e) => return Err(e),
             }
@@ -898,13 +980,17 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
         }
         let mut dynamic = String::new();
+        let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
         // The memory lines come first: the same store gives the same bytes in every turn, so they extend the cached prefix.
         // What depends on this request (notes, skills, hooks) follows them.
         let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
         crate::policy::check_labeled(ctx, &digest, "the memory lines")?;
-        if !digest.is_empty() {
+        if !digest.is_empty() && (!is_claude_cli || digest != self.last_memory_digest) {
             dynamic.push_str(&digest);
-            dynamic.push('\n');
+            if !digest.ends_with('\n') {
+                dynamic.push('\n');
+            }
+            self.last_memory_digest = digest;
         }
         // Messages other sessions left for this one (`session_message`, `penelope message`). They are text from another
         // session, so they go to the user side inside a frame that names them data, never into the system prompt. A
@@ -957,18 +1043,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 names.join(", ")
             ));
         }
-        let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
-        let lessons = { let _t = crate::timing::span("memory lessons"); crate::memory::Memory::open(&ctx.root).branch("tools", 900) };
-        if !lessons.is_empty() && (!is_claude_cli || lessons != self.last_lessons) {
-            dynamic.push_str(&format!("Lessons from earlier tool use, learned in this folder:\n{}\n\n", lessons));
-            self.last_lessons = lessons;
-        }
-        // Only the names of the waypoints, not their notes: a lookup pulls the text when it is needed.
-        let index = { let _t = crate::timing::span("memory index"); crate::context::memory_index(ctx, 14) };
-        if !index.is_empty() && (!is_claude_cli || index != self.last_memory_index) {
-            dynamic.push_str(&format!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}\n", index));
-            self.last_memory_index = index;
-        }
+        // Memory areas and lessons are already included once above via `context::memory_digest(ctx)`.
         // The system prompt carries the project instructions, the memory lines and the notes: it passes the policy too.
         let stable = crate::policy::outbound(ctx, &stable)?;
         let dynamic = crate::policy::outbound(ctx, dynamic.trim())?;
@@ -1077,8 +1152,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             // evidence. Its verdict rides on the answer; the person applies the
             // worktree with one question (`penelope work apply turn-<id>`).
             if isolated {
-                let diff = crate::isolated::turn_diff(ctx, self.session.as_deref());
-                if !diff.starts_with("the worktree has no change") && !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
+                let diff = crate::isolated::turn_diff(ctx, turn_session.as_deref());
+                if diff.starts_with("the worktree has no change") {
+                    crate::isolated::drop_if_clean(ctx, turn_session.as_deref());
+                } else if !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
                     let evidence: String = self.trace.iter()
                         .filter(|(n, ..)| matches!(n.as_str(), "run" | "verify_fix" | "check"))
                         .map(|(n, detail, ok, sum)| format!("{} ({}): {} -> {}", n, if *ok { "ok" } else { "fail" }, detail, sum))
@@ -1092,7 +1169,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                             on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
                             if let Ok(answer) = &out {
                                 out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
-                                    answer, crate::isolated::turn_name(self.session.as_deref()),
+                                    answer, crate::isolated::turn_name(turn_session.as_deref()),
                                     verdict.lines().next().unwrap_or("").trim(),
                                     diff.chars().take(4000).collect::<String>()));
                             }
@@ -1521,7 +1598,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
-        let (tools, system) = crate::calibrate::shape_tools(m, full.clone(), system.to_string());
+        let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
         let system = system.as_str();
         // Context preflight (Ablauf 4): the first request carries system prompt +
         // tool schemas + history. When that total is over the route limit, compact
@@ -1550,7 +1628,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 self.context_tokens = crate::compact::estimate_tokens(&self.history);
             }
         }
-        let mut lazy = crate::tools::Lazy::new(m, &full);
+        let mut lazy = crate::tools::Lazy::new(&shaped_model, &full);
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         self.history.push(crate::llm::user_message(&with_messages(&block, user)));          // the messages stay in the history for later turns
@@ -1600,7 +1678,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     repeat_calls.set(1);
                     1
                 };
-                if rounds == usize::MAX && repeats >= 8 {
+                if repeats >= 4 {
                     let msg = format!(
                         "NOT called. Identical tool call '{}' repeated {} times in a row — stop repeating it and either change approach or conclude.",
                         call.name, repeats
@@ -1627,7 +1705,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         }
                     }
                 } else if allowed_names.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
-                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip") {
+                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip" | "triangle_build") {
                         read_cache.borrow_mut().clear();
                     }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
@@ -1666,7 +1744,24 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
                 crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
             }),
-            &mut || steer_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default(),
+            &mut || {
+                let raw = steer_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+                let mut clean = Vec::with_capacity(raw.len());
+                let mut total_masked = 0usize;
+                for msg in raw {
+                    if let Some(refusal) = crate::policy::refuse_turn(ctx, &msg) {
+                        (*events.borrow_mut())(Event::Notice(refusal));
+                        continue;
+                    }
+                    let (redacted, n) = crate::tools::guard_count(ctx, &msg);
+                    total_masked += n;
+                    clean.push(redacted);
+                }
+                if total_masked > 0 {
+                    (*events.borrow_mut())(Event::Masked(total_masked));
+                }
+                clean
+            },
             &mut |msg| { (*events.borrow_mut())(Event::Steered(msg.to_string())); });
         // The Messages API reported that the credits run low: one hint per change of state, also when the turn failed.
         if let Some(note) = crate::cloud::take_notice() {
@@ -2184,7 +2279,34 @@ done
         // Work mode lists `screen` and `cursor` since d4dfa5d (screen and cursor allowed in work mode), so it gets ScreenCodec too.
         let (servers, allowed) = build("work");
         assert!(servers["db"].is_object() && servers["screencodec"].is_object() && allowed.iter().any(|a| a.starts_with("mcp__screencodec__")));
+        assert!(allowed.contains(&"mcp__screencodec__video".to_string()));
+        assert!(allowed.contains(&"mcp__screencodec__zoom_dirty".to_string()));
+        assert!(!allowed.contains(&"mcp__screencodec__desktop".to_string()));
+        assert!(!allowed.contains(&"mcp__screencodec__confirm".to_string()));
         assert!(build("code").0["screencodec"].is_object());
+
+        // Desktop capture/input/confirm gating must NOT attach screencodec directly (must route through Penelope's screen tool).
+        let mut desk_ctx = ctx.clone();
+        desk_ctx.cfg["screencodec"]["desktop"] = json!("ask");
+        let (mut s_desk, mut a_desk) = (json!({}), Vec::new());
+        extra_servers(&desk_ctx, &mut s_desk, &mut a_desk, true);
+        assert!(s_desk.get("screencodec").is_none());
+
+        let mut inp_ctx = ctx.clone();
+        inp_ctx.cfg["screencodec"]["desktop_input"] = json!("on");
+        let (mut s_inp, mut a_inp) = (json!({}), Vec::new());
+        extra_servers(&inp_ctx, &mut s_inp, &mut a_inp, true);
+        assert!(s_inp.get("screencodec").is_none());
+
+        // Virtual display actor gets on_display isolation env when direct attach is allowed.
+        let _actor_guard = crate::cursor::enter(crate::cursor::Actor::agent("sc-iso", Some(":222".into())));
+        let (mut s_iso, mut a_iso) = (json!({}), Vec::new());
+        extra_servers(&ctx, &mut s_iso, &mut a_iso, true);
+        assert_eq!(s_iso["screencodec"]["env"]["DISPLAY"], json!(":222"));
+        assert_eq!(s_iso["screencodec"]["env"]["XDG_SESSION_TYPE"], json!("x11"));
+        assert_eq!(s_iso["screencodec"]["env"]["WAYLAND_DISPLAY"], json!(""));
+        assert_eq!(s_iso["screencodec"]["env"]["SDL_MCP_SHOW"], json!("1"));
+        drop(_actor_guard);
         let _ = std::fs::remove_dir_all(&root);
     }
 

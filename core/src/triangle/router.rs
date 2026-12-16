@@ -1,0 +1,802 @@
+//! Compiled-Rust Intent & Specialist Router for LTP v2 (`Laertes-Dreieck v3`).
+//!
+//! Probes local specialist endpoints (`Telemach`, `Nostos`, `Utis`) and deterministically routes
+//! each user prompt to either local specialists or fast/smaller cloud models of the currently
+//! selected provider according to `triangle.worker_mode`. Trade-secret routing logic stays
+//! exclusively in compiled Rust.
+
+use crate::config::Ctx;
+use crate::triangle::backend::{
+    active_provider_label, is_local_model_cfg, local_spec_cfg, probe_tcp_ready,
+    provider_fallback_model,
+};
+use crate::triangle::roles::TriangleRole;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TriangleWorkerMode {
+    #[default]
+    Ask,
+    LocalBoth,
+    NostosOnly,
+    CloudProvider,
+}
+
+impl TriangleWorkerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::LocalBoth => "local_both",
+            Self::NostosOnly => "nostos_only",
+            Self::CloudProvider => "cloud_provider",
+        }
+    }
+}
+
+pub fn worker_mode_from_ctx(ctx: &Ctx) -> TriangleWorkerMode {
+    match ctx.cfg["triangle"]["worker_mode"]
+        .as_str()
+        .unwrap_or("ask")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "local_both" | "local" | "both" => TriangleWorkerMode::LocalBoth,
+        "nostos_only" | "nostos" => TriangleWorkerMode::NostosOnly,
+        "cloud_provider" | "cloud" | "provider" => TriangleWorkerMode::CloudProvider,
+        _ => TriangleWorkerMode::Ask,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSpecialistStatus {
+    pub telemach_online: bool,
+    pub nostos_online: bool,
+    pub utis_online: bool,
+    pub telemach_cfg: Option<Value>,
+    pub nostos_cfg: Option<Value>,
+    pub provider_name: String,
+    pub telemach_cloud_cfg: Value,
+    pub telemach_cloud_model: String,
+    pub nostos_cloud_cfg: Value,
+    pub nostos_cloud_model: String,
+}
+
+impl Default for LocalSpecialistStatus {
+    fn default() -> Self {
+        Self {
+            telemach_online: false,
+            nostos_online: false,
+            utis_online: false,
+            telemach_cfg: None,
+            nostos_cfg: None,
+            provider_name: String::new(),
+            telemach_cloud_cfg: Value::Null,
+            telemach_cloud_model: String::new(),
+            nostos_cloud_cfg: Value::Null,
+            nostos_cloud_model: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIntent {
+    TransferOrOrchestration,
+    ChatOrReasoning,
+    ToolCalling,
+    CodingEditExisting,
+    CodingNewMultiFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriangleDispatchTarget {
+    MainModel,
+    NostosToolCalling,
+    OrchestratorWithTelemachTool,
+    TelemachLtpV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDecision {
+    pub intent: TaskIntent,
+    pub target: TriangleDispatchTarget,
+    pub worker_mode: TriangleWorkerMode,
+    pub reason: String,
+    pub specialists: LocalSpecialistStatus,
+    pub active_telemach_cfg: Option<Value>,
+    pub active_nostos_cfg: Option<Value>,
+    pub using_cloud_fallback: bool,
+    pub downgraded_from: Option<String>,
+}
+
+fn extract_local_host_port(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let low = authority.to_ascii_lowercase();
+    if low.starts_with("[::1]") {
+        let port = low
+            .strip_prefix("[::1]:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(if is_https { 443 } else { 80 });
+        return Some(format!("[::1]:{port}"));
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h.trim(), p.trim().parse::<u16>().ok()),
+        None => (authority, None),
+    };
+    let host_low = host.to_ascii_lowercase();
+    if host_low != "127.0.0.1" && host_low != "localhost" {
+        return None;
+    }
+    let port = port_opt.unwrap_or(if is_https { 443 } else { 80 });
+    Some(format!("127.0.0.1:{port}"))
+}
+
+fn probe_role_with<F>(ctx: &Ctx, role: TriangleRole, default_port: u16, probe: &F) -> Option<Value>
+where
+    F: Fn(&str) -> bool,
+{
+    let key = role.as_str();
+    let slot_val = &ctx.cfg["triangle"]["slots"][key];
+
+    if slot_val.is_object() {
+        if is_local_model_cfg(slot_val) {
+            if let Some(url) = slot_val["base_url"].as_str() {
+                if let Some(host_port) = extract_local_host_port(url) {
+                    if probe(&host_port) {
+                        return Some(slot_val.clone());
+                    }
+                    return None;
+                }
+            }
+            let addr = format!("127.0.0.1:{default_port}");
+            if probe(&addr) {
+                return Some(slot_val.clone());
+            }
+            return None;
+        }
+        return None;
+    }
+
+    if let Some(spec) = slot_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(host_port) = extract_local_host_port(spec) {
+            if probe(&host_port) {
+                let mut cfg = local_spec_cfg(default_port, role);
+                cfg["base_url"] = json!(spec);
+                return Some(cfg);
+            }
+            return None;
+        }
+        if spec != "auto" && !spec.starts_with("local:") {
+            return None;
+        }
+    }
+
+    let addr = format!("127.0.0.1:{default_port}");
+    if probe(&addr) {
+        Some(local_spec_cfg(default_port, role))
+    } else {
+        None
+    }
+}
+
+pub fn probe_local_specialists_with<F>(ctx: &Ctx, probe: F) -> LocalSpecialistStatus
+where
+    F: Fn(&str) -> bool,
+{
+    let telemach_cfg = probe_role_with(ctx, TriangleRole::Telemach, 11436, &probe);
+    let nostos_cfg = probe_role_with(ctx, TriangleRole::Nostos, 11435, &probe);
+    let utis_cfg = probe_role_with(ctx, TriangleRole::Utis, 11437, &probe);
+
+    let provider_name = active_provider_label(ctx);
+    let telemach_cloud_cfg = provider_fallback_model(ctx, TriangleRole::Telemach);
+    let telemach_cloud_model = telemach_cloud_cfg["model"].as_str().unwrap_or("").to_string();
+    let nostos_cloud_cfg = provider_fallback_model(ctx, TriangleRole::Nostos);
+    let nostos_cloud_model = nostos_cloud_cfg["model"].as_str().unwrap_or("").to_string();
+
+    LocalSpecialistStatus {
+        telemach_online: telemach_cfg.is_some(),
+        nostos_online: nostos_cfg.is_some(),
+        utis_online: utis_cfg.is_some(),
+        telemach_cfg,
+        nostos_cfg,
+        provider_name,
+        telemach_cloud_cfg,
+        telemach_cloud_model,
+        nostos_cloud_cfg,
+        nostos_cloud_model,
+    }
+}
+
+pub fn probe_local_specialists(ctx: &Ctx) -> LocalSpecialistStatus {
+    probe_local_specialists_with(ctx, probe_tcp_ready)
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+pub fn classify_intent(prompt: &str) -> TaskIntent {
+    let low = prompt.to_lowercase();
+
+    // 1. Transfer / Cross-session / Blob / Graph / Workflow orchestration
+    const TRANSFER_MARKERS: &[&str] = &[
+        "übergebe",
+        "übergib",
+        "übertrage",
+        "übernimm und bearbeite diese nachricht aus sitzung",
+        "übergabe aus sitzung",
+        "an eine code session",
+        "an die session",
+        "an einen blob",
+        "an den blob",
+        "session_message",
+        "agent_send",
+        "team_send",
+        "mesh_request",
+        "wissensgraph",
+        "wissenskarte",
+        "hand_off",
+        "hand off",
+        "starte workflow",
+        "workflow starten",
+    ];
+    if contains_any(&low, TRANSFER_MARKERS) {
+        return TaskIntent::TransferOrOrchestration;
+    }
+
+    // 2. Greenfield / Multi-File coding suitable for full DAG LTP v2
+    const CREATE_VERBS: &[&str] = &[
+        "erstelle",
+        "baue",
+        "bau ",
+        "implementiere",
+        "generiere",
+        "schreibe",
+        "create",
+        "build",
+        "implement",
+        "scaffold",
+    ];
+    const MULTI_FILE_CUES: &[&str] = &[
+        "mit tests",
+        "inklusive tests",
+        "mit unit tests",
+        "mit testdatei",
+        "mehrere dateien",
+        "mehrdatei",
+        "mehrere module",
+        "multi-file",
+        "models.py",
+        "storage.py",
+        "service.py",
+        "paket",
+        "neues modul",
+        "rest-api",
+        "cli-tool",
+        "cli mit",
+        "service mit",
+        "web-app",
+        "neues projekt",
+        "neue anwendung",
+        "from scratch",
+    ];
+    const EXISTING_EDIT_OVERRIDE: &[&str] = &[
+        "fixe",
+        "behebe",
+        "repariere",
+        "ändere in",
+        "entferne aus",
+        "bug in",
+    ];
+    if contains_any(&low, CREATE_VERBS)
+        && contains_any(&low, MULTI_FILE_CUES)
+        && !contains_any(&low, EXISTING_EDIT_OVERRIDE)
+    {
+        return TaskIntent::CodingNewMultiFile;
+    }
+
+    // 3. Existing-file code edit
+    const EDIT_CUES: &[&str] = &[
+        "fixe",
+        "behebe",
+        "repariere",
+        "ändere",
+        "refactore",
+        "erweitere",
+        "füge",
+        "patch",
+        "refactor",
+        "bug",
+        "funktion",
+        "klasse",
+        "methode",
+        "datei",
+    ];
+    const CODE_CONTEXT_CUES: &[&str] = &[
+        ".rs",
+        ".py",
+        ".js",
+        ".ts",
+        ".html",
+        ".css",
+        ".go",
+        ".java",
+        "code",
+        "src/",
+        "tests/",
+        "funktion",
+        "function",
+        "klasse",
+        "class",
+        "methode",
+        "method",
+        "modul",
+        "module",
+        "bug",
+        "patch",
+        "refactor",
+        "endpoint",
+        "rust",
+        "python",
+        "typescript",
+        "javascript",
+    ];
+    const PURE_READ_OR_QUESTION: &[&str] = &[
+        "erkläre",
+        "warum",
+        "wieso",
+        "was macht",
+        "lese",
+        "zeige",
+        "prüfe ob",
+        "fasse zusammen",
+    ];
+    if contains_any(&low, EDIT_CUES)
+        && contains_any(&low, CODE_CONTEXT_CUES)
+        && !contains_any(&low, PURE_READ_OR_QUESTION)
+    {
+        return TaskIntent::CodingEditExisting;
+    }
+
+    // 4. Operational / inspection / command / search / tool calling
+    const TOOL_CALLING_CUES: &[&str] = &[
+        "git status",
+        "git diff",
+        "git log",
+        "cargo test",
+        "pytest",
+        "npm test",
+        "führe tests",
+        "run tests",
+        "suche nach",
+        "finde alle",
+        "grep",
+        "lese datei",
+        "read file",
+        "zeige dateien",
+        "liste ordner",
+        "mcp",
+        "screencodec",
+        "cursor",
+        "öffne browser",
+        "prüfe port",
+        "check status",
+    ];
+    if contains_any(&low, TOOL_CALLING_CUES) {
+        return TaskIntent::ToolCalling;
+    }
+
+    // 5. General conversation, planning, reviews, reasoning
+    TaskIntent::ChatOrReasoning
+}
+
+pub fn decide_route_with_mode(
+    prompt: &str,
+    specialists: LocalSpecialistStatus,
+    worker_mode: TriangleWorkerMode,
+) -> RoutingDecision {
+    let intent = classify_intent(prompt);
+    let prov = if specialists.provider_name.is_empty() {
+        "Anbieter".to_string()
+    } else {
+        specialists.provider_name.clone()
+    };
+
+    let resolved_nostos_cfg: Option<Value> =
+        if specialists.nostos_online && worker_mode != TriangleWorkerMode::CloudProvider {
+            specialists.nostos_cfg.clone()
+        } else if worker_mode == TriangleWorkerMode::CloudProvider {
+            Some(specialists.nostos_cloud_cfg.clone())
+        } else {
+            None
+        };
+
+    match intent {
+        TaskIntent::TransferOrOrchestration => RoutingDecision {
+            intent,
+            target: TriangleDispatchTarget::MainModel,
+            worker_mode,
+            reason: "Übergabe-/Orchestrierungs-Aufgabe erfordert das Hauptmodell mit vollen Penelope-Tools.".to_string(),
+            specialists,
+            active_telemach_cfg: None,
+            active_nostos_cfg: resolved_nostos_cfg,
+            using_cloud_fallback: false,
+            downgraded_from: None,
+        },
+        TaskIntent::ChatOrReasoning => RoutingDecision {
+            intent,
+            target: TriangleDispatchTarget::MainModel,
+            worker_mode,
+            reason: "Konversations-, Analyse- oder Planungsaufgabe läuft direkt über das Hauptmodell.".to_string(),
+            specialists,
+            active_telemach_cfg: None,
+            active_nostos_cfg: resolved_nostos_cfg,
+            using_cloud_fallback: false,
+            downgraded_from: None,
+        },
+        TaskIntent::ToolCalling => {
+            if specialists.nostos_online && worker_mode != TriangleWorkerMode::CloudProvider {
+                let active_nostos = specialists.nostos_cfg.clone();
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::NostosToolCalling,
+                    worker_mode,
+                    reason: "Tool-/Inspektionsaufgabe wird lokal über Nostos (mit Orchestrator-Eskalation) ausgeführt.".to_string(),
+                    specialists,
+                    active_telemach_cfg: None,
+                    active_nostos_cfg: active_nostos,
+                    using_cloud_fallback: false,
+                    downgraded_from: None,
+                }
+            } else {
+                let cloud_model = specialists.nostos_cloud_model.clone();
+                let active_nostos = Some(specialists.nostos_cloud_cfg.clone());
+                let downgraded = if specialists.nostos_online {
+                    None
+                } else {
+                    Some("nostos".to_string())
+                };
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::NostosToolCalling,
+                    worker_mode,
+                    reason: format!(
+                        "Tool-Calling über Anbieter-Modell '{}' ({}) statt lokalem Nostos.",
+                        cloud_model, prov
+                    ),
+                    specialists,
+                    active_telemach_cfg: None,
+                    active_nostos_cfg: active_nostos,
+                    using_cloud_fallback: true,
+                    downgraded_from: downgraded,
+                }
+            }
+        }
+        TaskIntent::CodingNewMultiFile => {
+            let allow_local_tele = matches!(
+                worker_mode,
+                TriangleWorkerMode::Ask | TriangleWorkerMode::LocalBoth
+            );
+            if specialists.telemach_online && allow_local_tele {
+                let active_tele = specialists.telemach_cfg.clone();
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::TelemachLtpV2,
+                    worker_mode,
+                    reason: "Neue Multi-File-Bauaufgabe erkannt und Telemach ist online — starte lokale DAG-Pipeline.".to_string(),
+                    specialists,
+                    active_telemach_cfg: active_tele,
+                    active_nostos_cfg: resolved_nostos_cfg,
+                    using_cloud_fallback: false,
+                    downgraded_from: None,
+                }
+            } else {
+                let cloud_model = specialists.telemach_cloud_model.clone();
+                let active_tele = Some(specialists.telemach_cloud_cfg.clone());
+                let downgraded = if specialists.telemach_online {
+                    None
+                } else {
+                    Some("telemach".to_string())
+                };
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::TelemachLtpV2,
+                    worker_mode,
+                    reason: format!(
+                        "Multi-File-Build über Anbieter-Coder '{}' ({}) statt lokalem Telemach.",
+                        cloud_model, prov
+                    ),
+                    specialists,
+                    active_telemach_cfg: active_tele,
+                    active_nostos_cfg: resolved_nostos_cfg,
+                    using_cloud_fallback: true,
+                    downgraded_from: downgraded,
+                }
+            }
+        }
+        TaskIntent::CodingEditExisting => {
+            let allow_local_tele = matches!(
+                worker_mode,
+                TriangleWorkerMode::Ask | TriangleWorkerMode::LocalBoth
+            );
+            if specialists.telemach_online && allow_local_tele {
+                let active_tele = specialists.telemach_cfg.clone();
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::OrchestratorWithTelemachTool,
+                    worker_mode,
+                    reason: "Änderung an bestehendem Code mit aktivem Telemach — Orchestrator steuert und delegiert Slots via telemach_code.".to_string(),
+                    specialists,
+                    active_telemach_cfg: active_tele,
+                    active_nostos_cfg: resolved_nostos_cfg,
+                    using_cloud_fallback: false,
+                    downgraded_from: None,
+                }
+            } else {
+                let cloud_model = specialists.telemach_cloud_model.clone();
+                let active_tele = Some(specialists.telemach_cloud_cfg.clone());
+                let downgraded = if specialists.telemach_online {
+                    None
+                } else {
+                    Some("telemach".to_string())
+                };
+                RoutingDecision {
+                    intent,
+                    target: TriangleDispatchTarget::OrchestratorWithTelemachTool,
+                    worker_mode,
+                    reason: format!(
+                        "Code-Edit mit Orchestrator + Anbieter-Coder '{}' ({}) via telemach_code.",
+                        cloud_model, prov
+                    ),
+                    specialists,
+                    active_telemach_cfg: active_tele,
+                    active_nostos_cfg: resolved_nostos_cfg,
+                    using_cloud_fallback: true,
+                    downgraded_from: downgraded,
+                }
+            }
+        }
+    }
+}
+
+pub fn decide_route(prompt: &str, specialists: LocalSpecialistStatus) -> RoutingDecision {
+    decide_route_with_mode(prompt, specialists, TriangleWorkerMode::Ask)
+}
+
+pub fn route_prompt(ctx: &Ctx, prompt: &str) -> RoutingDecision {
+    let specialists = probe_local_specialists(ctx);
+    let worker_mode = worker_mode_from_ctx(ctx);
+    decide_route_with_mode(prompt, specialists, worker_mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(telemach: bool, nostos: bool, utis: bool) -> LocalSpecialistStatus {
+        LocalSpecialistStatus {
+            telemach_online: telemach,
+            nostos_online: nostos,
+            utis_online: utis,
+            telemach_cfg: telemach.then(|| local_spec_cfg(11436, TriangleRole::Telemach)),
+            nostos_cfg: nostos.then(|| local_spec_cfg(11435, TriangleRole::Nostos)),
+            provider_name: "OpenCode Go".to_string(),
+            telemach_cloud_cfg: json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "qwen3.8-flash", "effort": "low"}),
+            telemach_cloud_model: "qwen3.8-flash".to_string(),
+            nostos_cloud_cfg: json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "muse-spark-1.3-contributor", "effort": "low"}),
+            nostos_cloud_model: "muse-spark-1.3-contributor".to_string(),
+        }
+    }
+
+    #[test]
+    fn routes_transfer_prompts_always_to_main_model_even_when_specialists_online() {
+        let all_on = status(true, true, true);
+        let d1 = decide_route(
+            "Übergebe bitte eine Nachricht egal was an eine Code Session und an einen Blob",
+            all_on.clone(),
+        );
+        assert_eq!(d1.intent, TaskIntent::TransferOrOrchestration);
+        assert_eq!(d1.target, TriangleDispatchTarget::MainModel);
+        assert!(d1.downgraded_from.is_none());
+
+        let d2 = decide_route(
+            "Übernimm und bearbeite diese Nachricht aus Sitzung (api-18efb1a10da23142-1804801):\nKI-CORTEX Kurzplan",
+            all_on,
+        );
+        assert_eq!(d2.intent, TaskIntent::TransferOrOrchestration);
+        assert_eq!(d2.target, TriangleDispatchTarget::MainModel);
+    }
+
+    #[test]
+    fn routes_tool_calling_to_nostos_local_or_provider_cloud_fallback() {
+        let prompt = "Führe bitte git status aus und prüfe port 11436";
+        let on = decide_route(prompt, status(false, true, false));
+        assert_eq!(on.intent, TaskIntent::ToolCalling);
+        assert_eq!(on.target, TriangleDispatchTarget::NostosToolCalling);
+        assert!(!on.using_cloud_fallback);
+        assert!(on.downgraded_from.is_none());
+
+        let off = decide_route(prompt, status(true, false, false));
+        assert_eq!(off.intent, TaskIntent::ToolCalling);
+        assert_eq!(off.target, TriangleDispatchTarget::NostosToolCalling);
+        assert!(off.using_cloud_fallback);
+        assert_eq!(off.downgraded_from.as_deref(), Some("nostos"));
+        assert_eq!(
+            off.active_nostos_cfg.as_ref().unwrap()["model"],
+            json!("muse-spark-1.3-contributor")
+        );
+    }
+
+    #[test]
+    fn routes_new_multifile_and_edits_to_telemach_or_provider_cloud_fallback() {
+        let new_prompt = "Erstelle ein neues Modul für Task-Tracking mit mehreren Dateien inklusive Tests";
+        let on = decide_route(new_prompt, status(true, false, false));
+        assert_eq!(on.target, TriangleDispatchTarget::TelemachLtpV2);
+        assert!(!on.using_cloud_fallback);
+
+        let off = decide_route(new_prompt, status(false, true, false));
+        assert_eq!(off.target, TriangleDispatchTarget::TelemachLtpV2);
+        assert!(off.using_cloud_fallback);
+        assert_eq!(off.downgraded_from.as_deref(), Some("telemach"));
+        assert_eq!(off.active_telemach_cfg.as_ref().unwrap()["model"], json!("qwen3.8-flash"));
+
+        let edit_prompt = "Fixe den Bug in core/src/router.rs und erweitere die Funktion parse_port";
+        let on_edit = decide_route(edit_prompt, status(true, true, false));
+        assert_eq!(on_edit.target, TriangleDispatchTarget::OrchestratorWithTelemachTool);
+        assert!(!on_edit.using_cloud_fallback);
+
+        let off_edit = decide_route(edit_prompt, status(false, true, false));
+        assert_eq!(off_edit.target, TriangleDispatchTarget::OrchestratorWithTelemachTool);
+        assert!(off_edit.using_cloud_fallback);
+        assert_eq!(off_edit.downgraded_from.as_deref(), Some("telemach"));
+    }
+
+    #[test]
+    fn respects_worker_modes_nostos_only_and_cloud_provider() {
+        let all_on = status(true, true, false);
+        let nostos_only_tool = decide_route_with_mode(
+            "Führe cargo test aus",
+            all_on.clone(),
+            TriangleWorkerMode::NostosOnly,
+        );
+        assert!(!nostos_only_tool.using_cloud_fallback);
+
+        let nostos_only_code = decide_route_with_mode(
+            "Erstelle ein neues Modul mit mehreren Dateien inklusive Tests",
+            all_on.clone(),
+            TriangleWorkerMode::NostosOnly,
+        );
+        assert_eq!(nostos_only_code.target, TriangleDispatchTarget::TelemachLtpV2);
+        assert!(nostos_only_code.using_cloud_fallback);
+
+        let cloud_only_tool = decide_route_with_mode(
+            "Führe cargo test aus",
+            all_on,
+            TriangleWorkerMode::CloudProvider,
+        );
+        assert_eq!(cloud_only_tool.target, TriangleDispatchTarget::NostosToolCalling);
+        assert!(cloud_only_tool.using_cloud_fallback);
+    }
+
+    #[test]
+    fn provider_fallback_stays_strictly_on_selected_provider() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut ctx = crate::config::load(&root);
+
+        // Configure Anthropic as `main`, while `weak` points to OpenCode -> MUST NOT leak OpenCode!
+        ctx.cfg["main"] = json!({
+            "kind": "anthropic",
+            "base_url": "https://api.anthropic.com",
+            "model": "claude-sonnet-5-5",
+            "api_key_env": "ANTHROPIC_API_KEY",
+        });
+        ctx.cfg["weak"] = json!({
+            "kind": "openai",
+            "base_url": "https://opencode.ai/zen/go/v1",
+            "model": "muse-spark-1.3-contributor",
+            "api_key_env": "OPENCODE_API_KEY",
+        });
+
+        let st = probe_local_specialists_with(&ctx, |_| false);
+        assert_eq!(st.provider_name, "Anthropic API");
+        assert_eq!(st.telemach_cloud_model, "claude-haiku-5-5");
+        assert_eq!(st.nostos_cloud_model, "claude-haiku-5-5");
+        assert_eq!(st.telemach_cloud_cfg["kind"], json!("anthropic"));
+        assert_eq!(st.nostos_cloud_cfg["api_key_env"], json!("ANTHROPIC_API_KEY"));
+
+        // Configure OpenCode as `main` with same-provider `weak`
+        ctx.cfg["main"] = json!({
+            "kind": "openai",
+            "base_url": "https://opencode.ai/zen/go/v1",
+            "model": "deepseek-v4.1-flash",
+            "api_key_env": "OPENCODE_API_KEY",
+        });
+        let st_oc = probe_local_specialists_with(&ctx, |_| false);
+        assert_eq!(st_oc.provider_name, "OpenCode Go");
+        assert_eq!(st_oc.telemach_cloud_model, "qwen3.8-flash");
+        assert_eq!(st_oc.nostos_cloud_model, "muse-spark-1.3-contributor");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_pure_read_and_explanation_away_from_coding_edit() {
+        let explain = decide_route(
+            "Erkläre mir was die Funktion parse_port in router.rs macht",
+            status(true, true, false),
+        );
+        assert_eq!(explain.intent, TaskIntent::ChatOrReasoning);
+        assert_eq!(explain.target, TriangleDispatchTarget::MainModel);
+
+        let read_file = decide_route("Lese datei core/src/lib.rs bitte", status(true, true, false));
+        assert_eq!(read_file.intent, TaskIntent::ToolCalling);
+        assert_eq!(read_file.target, TriangleDispatchTarget::NostosToolCalling);
+    }
+
+    #[test]
+    fn probe_ignores_ollama_11434_unless_explicitly_configured() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut ctx = crate::config::load(&root);
+
+        let st = probe_local_specialists_with(&ctx, |addr| addr == "127.0.0.1:11434");
+        assert!(!st.telemach_online);
+        assert!(!st.nostos_online);
+        assert!(!st.utis_online);
+
+        ctx.cfg["triangle"]["slots"]["nostos"] = json!({
+            "kind": "openai",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "nostos-ollama",
+            "api_key": "local",
+        });
+        let st2 = probe_local_specialists_with(&ctx, |addr| addr == "127.0.0.1:11434");
+        assert!(!st2.telemach_online);
+        assert!(st2.nostos_online);
+        assert_eq!(st2.nostos_cfg.unwrap()["model"], "nostos-ollama");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_tool_calling_intents_wire_active_nostos_when_online() {
+        let edit = decide_route(
+            "Fixe den Bug in core/src/router.rs und erweitere die Funktion parse_port",
+            status(true, true, false),
+        );
+        assert_eq!(edit.target, TriangleDispatchTarget::OrchestratorWithTelemachTool);
+        assert_eq!(edit.active_nostos_cfg.as_ref().unwrap()["model"], json!("nostos"));
+
+        let chat = decide_route(
+            "Erkläre mir was die Funktion parse_port in router.rs macht",
+            status(true, true, false),
+        );
+        assert_eq!(chat.target, TriangleDispatchTarget::MainModel);
+        assert_eq!(chat.active_nostos_cfg.as_ref().unwrap()["model"], json!("nostos"));
+
+        let edit_offline = decide_route(
+            "Fixe den Bug in core/src/router.rs",
+            status(true, false, false),
+        );
+        assert!(edit_offline.active_nostos_cfg.is_none());
+    }
+}

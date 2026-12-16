@@ -10,6 +10,30 @@ pub struct Ctx {
     pub cfg: Value,
 }
 
+/// Resolves the project workspace directory from `ctx`.
+/// Honors explicit `_project_dir`, avoids `$HOME` when `ctx.root` is `~/.penelope`, and uses
+/// `current_dir()` when invoked inside a nested subdirectory beneath an ancestor `.penelope/`.
+pub fn workspace_root(ctx: &Ctx) -> PathBuf {
+    if let Some(proj) = ctx.cfg["_project_dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(proj);
+    }
+    let cwd = std::env::current_dir().ok();
+    let home_root = crate::platform::penelope_home();
+    if ctx.root != home_root && ctx.root.file_name().and_then(|s| s.to_str()) == Some(".penelope") {
+        if let Some(parent) = ctx.root.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Some(ref cur) = cwd {
+                    if cur.starts_with(parent) {
+                        return cur.clone();
+                    }
+                }
+                return parent.to_path_buf();
+            }
+        }
+    }
+    cwd.unwrap_or_else(|| ctx.root.clone())
+}
+
 pub fn default_config() -> Value {
     json!({
         "main": {"kind": "claude-cli", "model": "sonnet", "effort": "high"},
@@ -166,8 +190,16 @@ pub fn load(root: &Path) -> Ctx {
         if let Ok(mut user) = serde_json::from_str::<Value>(&text) {
             // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
             // cloned project, cannot set them.
+            // Untrusted project-level configs must never override global `onboarding` or `coop.api_base`.
+            let is_home = redirected == crate::platform::penelope_home();
             if let Value::Object(o) = &mut user {
                 o.retain(|k, _| !k.starts_with('_'));
+                if !is_home {
+                    o.remove("onboarding");
+                    if let Some(Value::Object(coop_obj)) = o.get_mut("coop") {
+                        coop_obj.remove("api_base");
+                    }
+                }
             }
             merge(&mut cfg, user);
         }
@@ -431,5 +463,24 @@ mod save_tests {
         assert!(ctx.cfg["_policy_home"].is_null() && ctx.cfg["_session"].is_null(), "{}", ctx.cfg);
         assert_eq!(ctx.cfg["mode"], "chat", "other keys still load");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn workspace_root_avoids_home_when_using_global_penelope_dir() {
+        let home_pen = crate::platform::penelope_home();
+        let ctx = Ctx { root: home_pen, cfg: default_config() };
+        let resolved = workspace_root(&ctx);
+        assert_eq!(resolved, std::env::current_dir().unwrap());
+
+        let local = std::env::temp_dir().join("proj-ws").join(".penelope");
+        let local_ctx = Ctx { root: local, cfg: default_config() };
+        assert_eq!(workspace_root(&local_ctx), std::env::temp_dir().join("proj-ws"));
+
+        // Nested subdir under an ancestor `.penelope` should resolve to current_dir, not the ancestor.
+        let cur = std::env::current_dir().unwrap();
+        if let Some(anc) = cur.parent() {
+            let anc_ctx = Ctx { root: anc.join(".penelope"), cfg: default_config() };
+            assert_eq!(workspace_root(&anc_ctx), cur);
+        }
     }
 }

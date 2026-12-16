@@ -26,7 +26,7 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             let fail_local = flag_value(args, "--fail")
                 .and_then(|s| s.parse::<u8>().ok())
                 .unwrap_or(0);
-            let task = collect_positional(&args[1..], &["--fail"]);
+            let task = collect_positional(&args[1..], &["--fail"], &[]);
             let task_str = if task.is_empty() {
                 "smoke check parser.rs".to_string()
             } else {
@@ -35,31 +35,72 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             cmd_simulate(ctx, &task_str, fail_local, want_json)
         }
         "run" => {
-            let check_cmd = flag_value(args, "--check");
-            let task = collect_positional(&args[1..], &["--check"]);
+            let check_cmd = parse_check_flag(&args[1..])?;
+            let task = collect_positional(&args[1..], &["--check"], &[]);
             if task.trim().is_empty() {
                 return Err(format!("missing task text for `penelope triangle run`\n{}", usage()));
             }
             cmd_run(ctx, &task, check_cmd, want_json)
         }
-        "journal" => cmd_journal(ctx, want_json),
+        "build" => {
+            let (task, overwrite, check_cmd) = parse_build_args(&args[1..])?;
+            cmd_build(ctx, &task, overwrite, check_cmd, want_json)
+        }
+        "journal" => cmd_journal(ctx, &args[1..], want_json),
         "--help" | "-h" | "help" => Ok(usage().to_string()),
         other => Err(format!("unknown triangle subcommand `{other}`\n{}", usage())),
     }
 }
 
 fn usage() -> &'static str {
-    "usage: penelope triangle <status|bench|run|simulate|journal> [--json]\n  status                     show configured Utis/Orchestrator/Telemach/Nostos slots & LTP journal health\n  bench [--frames N]         measure raw codec, bounded mpsc transport & fsync journal throughput\n  run TEXT [--check CMD]     execute live Laertes-Dreieck pipeline via Orchestrator + Telemach + Nostos\n  simulate TEXT [--fail N]   run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]           replay & verify Merkle lineage on .penelope/triangle/journal.ltp"
+    "usage: penelope triangle <status|bench|run|build|simulate|journal> [--json]\n  status                                show configured Utis/Orchestrator/Telemach/Nostos slots & LTP journal health\n  bench [--frames N]                    measure raw codec, bounded mpsc transport & fsync journal throughput\n  run TEXT [--check CMD]                execute live LTP v1 pipeline via Orchestrator + Telemach + Nostos\n  build TEXT [--overwrite] [--check CMD] execute live LTP v2 DAG + skeleton + per-slot pipeline with hard gates\n  simulate TEXT [--fail N]              run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]                      replay & verify Merkle lineage on .penelope/triangle/journal.ltp\n  journal export --out FILE.jsonl [--verified-only] [--wash|--no-wash] export verified, PII-scrubbed feedback tuples"
 }
 
 fn flag_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == key)
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
+    let prefix = format!("{key}=");
+    for (i, a) in args.iter().enumerate() {
+        if a == key {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(val) = a.strip_prefix(&prefix) {
+            return Some(val);
+        }
+    }
+    None
 }
 
-fn collect_positional(args: &[String], value_flags: &[&str]) -> String {
+fn parse_check_flag<'a>(args: &'a [String]) -> Result<Option<&'a str>, String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == "--check" {
+            let val = args
+                .get(i + 1)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("missing command value for `--check`\n{}", usage()))?;
+            return Ok(Some(val));
+        }
+        if let Some(val) = a.strip_prefix("--check=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(format!("missing command value for `--check`\n{}", usage()));
+            }
+            return Ok(Some(trimmed));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_build_args<'a>(args: &'a [String]) -> Result<(String, bool, Option<&'a str>), String> {
+    let overwrite = args.iter().any(|a| a == "--overwrite");
+    let check_cmd = parse_check_flag(args)?;
+    let task = collect_positional(args, &["--check"], &["--overwrite"]);
+    if task.trim().is_empty() {
+        return Err(format!("missing task text for `penelope triangle build`\n{}", usage()));
+    }
+    Ok((task, overwrite, check_cmd))
+}
+
+fn collect_positional(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> String {
     let mut parts = Vec::new();
     let mut skip_next = false;
     for a in args {
@@ -71,7 +112,13 @@ fn collect_positional(args: &[String], value_flags: &[&str]) -> String {
             skip_next = true;
             continue;
         }
-        if a == "--json" {
+        if value_flags
+            .iter()
+            .any(|f| a.starts_with(f) && a.as_bytes().get(f.len()) == Some(&b'='))
+        {
+            continue;
+        }
+        if a == "--json" || bool_flags.contains(&a.as_str()) {
             continue;
         }
         parts.push(a.as_str());
@@ -194,6 +241,39 @@ fn cmd_run(ctx: &Ctx, task: &str, check_cmd: Option<&str>, want_json: bool) -> R
     Ok(format_run_result(&res, want_json))
 }
 
+fn build_ltp_v2_config(
+    overwrite: bool,
+    check_cmd: Option<&str>,
+) -> penelope_core::triangle::pipeline::LtpV2Config {
+    let mut cfg = penelope_core::triangle::pipeline::LtpV2Config::default();
+    cfg.initial_temperature = 0.0;
+    cfg.micro_repair_temperature = 0.25;
+    cfg.max_local_retries = 2;
+    cfg.overwrite_existing_files = overwrite;
+    cfg.external_check_cmd = check_cmd
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    cfg
+}
+
+fn cmd_build(ctx: &Ctx, task: &str, overwrite: bool, check_cmd: Option<&str>, want_json: bool) -> Result<String, String> {
+    use penelope_core::triangle::backend::HttpOpenAiBackend;
+
+    let store_dir = ctx.root.join("triangle");
+    let pipe = TrianglePipeline::open(&store_dir)?;
+    let backend = HttpOpenAiBackend::from_ctx(ctx);
+    let work_root = penelope_core::config::workspace_root(ctx);
+    let cfg = build_ltp_v2_config(overwrite, check_cmd);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let task_id = format!("v2-{}", nanos % 1_000_000);
+    let res = pipe.plan_and_run_v2(&backend, &work_root, &task_id, json!({ "task": task }), &cfg)?;
+    Ok(format_run_result(&res, want_json))
+}
+
 fn cmd_simulate(ctx: &Ctx, task: &str, fail_local_attempts: u8, want_json: bool) -> Result<String, String> {
     let store_dir = ctx.root.join("triangle");
     let pipe = TrianglePipeline::open(&store_dir)?;
@@ -211,9 +291,28 @@ fn cmd_simulate(ctx: &Ctx, task: &str, fail_local_attempts: u8, want_json: bool)
     Ok(format_run_result(&res, want_json))
 }
 
-fn cmd_journal(ctx: &Ctx, want_json: bool) -> Result<String, String> {
+fn cmd_journal(ctx: &Ctx, rest: &[String], want_json: bool) -> Result<String, String> {
     let store_dir = ctx.root.join("triangle");
     let store = ArtifactStore::open(&store_dir)?;
+    if rest.first().map(String::as_str) == Some("export") {
+        let out_path = flag_value(rest, "--out")
+            .ok_or_else(|| "missing `--out FILE.jsonl` for `penelope triangle journal export`".to_string())?;
+        let verified_only = !rest.iter().any(|a| a == "--all");
+        let wash_pii = !rest.iter().any(|a| a == "--no-wash");
+        let stats = store.journal().export_verified_jsonl(
+            &store,
+            std::path::Path::new(out_path),
+            verified_only,
+            wash_pii,
+        )?;
+        if want_json {
+            return Ok(serde_json::to_string_pretty(&stats).unwrap_or_default());
+        }
+        return Ok(format!(
+            "Exported {} verified feedback tuples ({} skipped unverified, {} PII/secret redactions) to {}.\n",
+            stats.exported_records, stats.skipped_unverified, stats.pii_redactions, out_path
+        ));
+    }
     let entries = store.journal().replay_and_recover()?;
     LtpJournal::verify_lineage(&entries)?;
     if want_json {
@@ -260,11 +359,100 @@ mod tests {
         assert_eq!(j["lineage_verified"], true);
         assert!(j["records"].as_u64().unwrap() >= 4);
 
+        let exp_path = dir.join("export.jsonl");
+        let exp: Value = serde_json::from_str(
+            &run(
+                &ctx,
+                &[
+                    "journal".into(),
+                    "export".into(),
+                    "--out".into(),
+                    exp_path.to_string_lossy().into(),
+                    "--verified-only".into(),
+                    "--wash".into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(exp["total_frames"].as_u64().unwrap() >= 4);
+        assert!(exp_path.is_file());
+
         let err = run(&ctx, &["run".into()]).unwrap_err();
         assert!(err.contains("missing task text"), "{err}");
         let live = LiveWorkerBackend::from_ctx(&ctx, Some("true".into()));
         assert_eq!(live.telemach_model["slot"], "local:telemach");
         assert_eq!(live.nostos_model["slot"], "local:nostos");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_subcommand_wires_check_and_overwrite_flags_into_v2_config_and_gate() {
+        let args: Vec<String> = vec![
+            "create".into(),
+            "calc.py".into(),
+            "--overwrite".into(),
+            "--check".into(),
+            "python3 -c 'import calc; assert calc.add(1, 2) == 3'".into(),
+            "--json".into(),
+        ];
+        let (task, overwrite, check_cmd) = parse_build_args(&args).unwrap();
+        assert_eq!(task, "create calc.py");
+        assert!(overwrite);
+        assert_eq!(
+            check_cmd,
+            Some("python3 -c 'import calc; assert calc.add(1, 2) == 3'")
+        );
+
+        let cfg = build_ltp_v2_config(overwrite, check_cmd);
+        assert!(cfg.overwrite_existing_files);
+        assert_eq!(
+            cfg.external_check_cmd.as_deref(),
+            Some("python3 -c 'import calc; assert calc.add(1, 2) == 3'")
+        );
+
+        let eq_args: Vec<String> = vec!["--check=true".into(), "fix".into(), "mod.rs".into()];
+        let (eq_task, eq_over, eq_chk) = parse_build_args(&eq_args).unwrap();
+        assert_eq!(eq_task, "fix mod.rs");
+        assert!(!eq_over);
+        assert_eq!(eq_chk, Some("true"));
+
+        let missing_val: Vec<String> = vec!["fix".into(), "mod.rs".into(), "--check".into()];
+        let err = parse_build_args(&missing_val).unwrap_err();
+        assert!(err.contains("missing command value for `--check`"), "{err}");
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("penelope-tri-build-check-{nanos}"));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        let ctx = penelope_core::config::load(&dir.join(".penelope"));
+
+        let skel = penelope_core::triangle::slots::ModuleSkeleton {
+            file_path: "calc.py".into(),
+            header_imports: String::new(),
+            skeleton_code: String::new(),
+            slots: Vec::new(),
+            module_integration_test: String::new(),
+        };
+        let pass_gate = penelope_core::triangle::gate::run_module_gate_with_check(
+            &dir,
+            &skel,
+            cfg.external_check_cmd.as_deref(),
+        );
+        assert!(pass_gate.passed, "expected --check gate to pass: {}", pass_gate.output);
+
+        let fail_cfg = build_ltp_v2_config(false, Some("python3 -c 'import calc; assert calc.add(1, 2) == 99'"));
+        let fail_gate = penelope_core::triangle::gate::run_module_gate_with_check(
+            &dir,
+            &skel,
+            fail_cfg.external_check_cmd.as_deref(),
+        );
+        assert!(!fail_gate.passed, "expected failing --check gate to fail");
+
+        let miss_task = run(&ctx, &["build".into(), "--overwrite".into()]).unwrap_err();
+        assert!(miss_task.contains("missing task text"), "{miss_task}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

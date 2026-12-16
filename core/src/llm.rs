@@ -50,17 +50,47 @@ pub struct Usage {
     pub estimated: bool,
     /// The part of `tokens_in` served from the provider's prompt cache.
     pub cached: u64,
+    /// OpenAI and Azure charge 0.5x for cached input reads (DeepSeek and Anthropic charge 0.1x).
+    pub cache_read_half: bool,
 }
 
 impl Usage {
-    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x, cache writes at 1.25x).
+    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x or 0.5x for OpenAI/Azure, writes at 1.25x).
     pub fn billed_in(&self) -> u64 {
         if self.cache_read_in == 0 && self.cache_write_in == 0 {
             return self.tokens_in;
         }
         let uncached = self.tokens_in.saturating_sub(self.cache_read_in + self.cache_write_in);
-        uncached + (self.cache_write_in.saturating_mul(5) / 4) + (self.cache_read_in / 10)
+        let cache_read_cost = if self.cache_read_half {
+            self.cache_read_in / 2
+        } else {
+            self.cache_read_in / 10
+        };
+        uncached + (self.cache_write_in.saturating_mul(5) / 4) + cache_read_cost
     }
+}
+
+pub(crate) fn model_uses_half_cache_rate(model: &Value) -> bool {
+    let kind = kind_of(model);
+    if kind == "anthropic" {
+        return false;
+    }
+    let base = model["base_url"]
+        .as_str()
+        .or_else(|| model["base"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
+    if base.contains("deepseek") || name.contains("deepseek") || name.contains("claude") {
+        return false;
+    }
+    base.contains("api.openai.com")
+        || base.contains("azure")
+        || name.starts_with("gpt-")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.starts_with("codex-")
 }
 
 /// Clones `history` and attaches an Anthropic ephemeral cache breakpoint on the last user/tool_result message
@@ -229,8 +259,19 @@ pub(crate) fn sleep_cancel(seconds: u64, cancel: Option<&AtomicBool>) -> bool {
     cancel.map(|c| !c.load(Ordering::SeqCst)).unwrap_or(true)
 }
 
-/// Sends one request and returns the body as JSON. Status 429 and 5xx are tried again twice. A set cancel flag ends
-/// the wait at once, including the pause between two tries.
+pub(crate) fn is_transient_transport(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("eof")
+        || m.contains("reset")
+        || m.contains("broken pipe")
+        || m.contains("aborted")
+        || m.contains("temporar")
+}
+
+/// Sends one request and returns the body as JSON. Status 429, 5xx and transient transport drops are tried again twice.
+/// A set cancel flag ends the wait at once, including the pause between two tries.
 fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>) -> Result<Value, String> {
     let headers: Vec<(String, String)> = headers.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
     let mut wait = 2;
@@ -238,9 +279,22 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("stopped".to_string());
         }
-        let raw = match cancel {
-            Some(cancel) => send_cancel(url, &headers, body, seconds, cancel)?,
-            None => send_raw(url, &headers, body, seconds)?,
+        let res = match cancel {
+            Some(cancel) => send_cancel(url, &headers, body, seconds, cancel),
+            None => send_raw(url, &headers, body, seconds),
+        };
+        let raw = match res {
+            Ok(r) => r,
+            Err(e) => {
+                let cleaned = scrub(&e, key);
+                if attempt < 2 && cleaned != "stopped" && is_transient_transport(&cleaned) {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    continue;
+                }
+                return Err(cleaned);
+            }
         };
         if (300..400).contains(&raw.status) {
             let to = raw.location.as_deref().unwrap_or("an address the answer did not name");
@@ -459,7 +513,9 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
         if blocks.is_empty() && stop.is_empty() {
             return Err(format!("the answer holds no content: {}", v.to_string().chars().take(200).collect::<String>()));
         }
-        let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string();
+        let preserve_ws = model["_preserve_whitespace"].as_bool() == Some(true);
+        let raw_text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+        let text = if preserve_ws { raw_text.trim_end_matches('\r').to_string() } else { raw_text.trim().to_string() };
         let mut calls: Vec<ToolCall> = blocks.iter().filter(|b| b["type"] == "tool_use").map(|b| ToolCall {
             id: b["id"].as_str().unwrap_or("").to_string(), name: b["name"].as_str().unwrap_or("").to_string(), args: b["input"].clone() }).collect();
         // A streamed input that did not parse is Null for the loop (which tells the model), but the history must keep an object.
@@ -492,7 +548,7 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     if !tools.is_empty() {
         body["tools"] = tools.iter().map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}})).collect();
     }
-    for field in ["temperature", "max_tokens", "stop"] {          // sent only when the setting names them, some models refuse a temperature
+    for field in ["temperature", "max_tokens", "stop", "latent_plug_id"] {          // sent only when the setting names them, some models refuse a temperature
         if !model[field].is_null() {
             body[field] = model[field].clone();
         }
@@ -541,7 +597,13 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
             Value::Object(o) => Value::Object(o.clone()),
             _ => json!({}),
         } }).collect();
-    let mut text = message["content"].as_str().unwrap_or("").trim().to_string();
+    let preserve_ws = model["_preserve_whitespace"].as_bool() == Some(true);
+    let raw_content = message["content"].as_str().unwrap_or("");
+    let mut text = if preserve_ws {
+        raw_content.trim_end_matches('\r').to_string()
+    } else {
+        raw_content.trim().to_string()
+    };
     // A server without a tool-call parser hands Qwen's <tool_call> blocks back as text. They become calls here. The
     // DSML and GLM templates count only in the text tool format: in native mode an answer that quotes such markup
     // (from a README or a fetched page) stays text.
@@ -552,12 +614,68 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
         text = rest;
     }
     let prompt_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-    let cached_tokens = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = v["usage"]["prompt_cache_hit_tokens"]
+        .as_u64()
+        .or_else(|| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| v["usage"]["cached_tokens"].as_u64())
+        .unwrap_or(0);
     Ok(Reply { text, calls, message,
                tokens_in: prompt_tokens, cache_read_in: cached_tokens, cache_write_in: 0,
                tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-               cached: v["usage"]["prompt_cache_hit_tokens"].as_u64().or_else(|| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()).or_else(|| v["usage"]["cached_tokens"].as_u64()).unwrap_or(0),
+               cached: cached_tokens,
                stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
+}
+
+fn repair_malformed_json_args(raw: &str) -> Option<Value> {
+    let mut s = raw.trim().to_string();
+    if s.starts_with("```") {
+        let stripped = s.trim_start_matches("```json").trim_start_matches("```").trim();
+        s = stripped.strip_suffix("```").unwrap_or(stripped).trim().to_string();
+    }
+    // Strip trailing commas before `}` or `]`.
+    let mut no_trailing = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                continue;
+            }
+        }
+        no_trailing.push(chars[i]);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&no_trailing) {
+        return Some(v);
+    }
+    // Close up to 2 unclosed `{`/`[` braces on mildly truncated small-model tool calls.
+    let mut stack = Vec::new();
+    let (mut in_str, mut esc) = (false, false);
+    for ch in no_trailing.chars() {
+        if in_str {
+            if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { in_str = false; }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) { stack.pop(); }
+            }
+            _ => {}
+        }
+    }
+    if in_str || stack.is_empty() || stack.len() > 2 {
+        return None;
+    }
+    let mut closed = no_trailing;
+    while let Some(c) = stack.pop() {
+        closed.push(c);
+    }
+    serde_json::from_str::<Value>(&closed).ok()
 }
 
 fn parse_tool_args(s: &str) -> Value {
@@ -571,6 +689,9 @@ fn parse_tool_args(s: &str) -> Value {
     // Recover first valid JSON value when streamed chunks arrive concatenated (e.g. `{"command":"ls"}{}`).
     if let Some(Ok(v)) = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>().next() {
         return v;
+    }
+    if let Some(repaired) = repair_malformed_json_args(trimmed) {
+        return repaired;
     }
     Value::Null
 }
@@ -792,6 +913,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                                take_steer: &mut dyn FnMut() -> Vec<String>, on_steered: &mut dyn FnMut(&str)) -> Result<String, String> {
     let wire_kind = kind_of(model).to_string();
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
+    usage.cache_read_half |= model_uses_half_cache_rate(model);
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -1492,6 +1614,27 @@ mod tests {
         assert_eq!(seen[1].body["reasoning_effort"], json!("high"));
         assert_eq!(seen[2].body["reasoning_effort"], json!("max"));
         assert!(seen.iter().all(|s| !s.body.to_string().contains("test-key-effort")));
+    }
+
+    #[test]
+    fn openai_reply_captures_prompt_cache_hit_tokens_and_scales_cache_rate_by_provider() {
+        let (address, _) = fake::serve(vec![
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "prompt_cache_hit_tokens": 800}
+            }).to_string()),
+        ]);
+        let ds = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "deepseek-v4.1-flash", "api_key_env": ""});
+        let reply = chat(&ds, "", &[user_message("hi")], &[]).unwrap();
+        assert_eq!(reply.cache_read_in, 800);
+        assert_eq!(reply.cached, 800);
+
+        let ds_usage = Usage { tokens_in: 1000, cache_read_in: 800, cache_read_half: model_uses_half_cache_rate(&ds), ..Default::default() };
+        assert_eq!(ds_usage.billed_in(), 280); // 200 uncached + 800 * 0.1
+
+        let oai = json!({"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o"});
+        let oai_usage = Usage { tokens_in: 1000, cache_read_in: 800, cache_read_half: model_uses_half_cache_rate(&oai), ..Default::default() };
+        assert_eq!(oai_usage.billed_in(), 600); // 200 uncached + 800 * 0.5
     }
 }
 

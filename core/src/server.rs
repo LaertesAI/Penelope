@@ -572,19 +572,33 @@ fn redact_text(text: &str, level: &str) -> (String, Vec<Item>) {
         }
     }
     found.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    // Merge instead of dropping: a span that starts inside an earlier one extends it, else the tail of the longer
+    // secret stays in the clear.
     let mut kept: Vec<Item> = Vec::new();
     for item in found {
-        if kept.last().map(|last| item.start < last.end).unwrap_or(false) {
-            continue;
+        match kept.last_mut() {
+            Some(last) if item.start < last.end => last.end = last.end.max(item.end),
+            _ => kept.push(item),
         }
-        kept.push(item);
     }
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for item in &kept {
-        out.push_str(&text[last..item.start]);
+        // Clamp to char boundaries so slicing cannot panic on multi-byte UTF-8.
+        let mut start = item.start.min(text.len()).max(last);
+        let mut end = item.end.min(text.len());
+        while start < end && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if start >= end {
+            continue;
+        }
+        out.push_str(&text[last..start]);
         out.push_str(&format!("[masked:{}]", item.kind));
-        last = item.end;
+        last = end;
     }
     out.push_str(&text[last..]);
     (out, kept)

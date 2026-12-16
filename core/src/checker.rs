@@ -1129,7 +1129,7 @@ fn prepared(ctx: &Ctx, cwd: &str, test: &str, run: &str, module: &str) -> Result
     let session = ctx.cfg["_session"].as_str().map(String::from);
     let cwd_owned;
     let cwd = if crate::isolated::active(ctx) {
-        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
+        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd)?;
         cwd_owned.as_str()
     } else { cwd };
     let s = settings(ctx);
@@ -1371,6 +1371,78 @@ fn edit_name(name: &str) -> bool {
     matches!(n.as_str(), "edit" | "write" | "multiedit" | "notebookedit")
 }
 
+fn ui_paths_in_trace(trace: &[crate::tools::Call]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_if_ui = |cand: &str| {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty()
+            && crate::aesthetic::is_ui_artifact_path(trimmed)
+            && !out.iter().any(|existing| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+    for (name, detail, ok, _) in trace {
+        if !*ok || !edit_name(name) {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(detail) {
+            if let Some(p) = v["path"].as_str().or_else(|| v["file_path"].as_str()) {
+                push_if_ui(p);
+                continue;
+            }
+        }
+        for tok in detail.split(|c: char| c.is_whitespace() || "\"',:{}".contains(c)) {
+            push_if_ui(tok);
+        }
+    }
+    out
+}
+
+/// Runs the deterministic UI design audit ONLY if the turn edited at least one UI artifact path.
+/// Non-UI turns pay zero filesystem or audit overhead.
+fn ui_turn_note_for(trace: &[crate::tools::Call], top: &Path) -> Option<String> {
+    let ui_paths = ui_paths_in_trace(trace);
+    if ui_paths.is_empty() {
+        return None;
+    }
+    let opts = crate::aesthetic::AuditOptions::default();
+    let mut summaries = Vec::new();
+    for rel in ui_paths {
+        let p = Path::new(&rel);
+        let full = if p.is_absolute() { p.to_path_buf() } else { top.join(p) };
+        if !full.is_file() {
+            continue;
+        }
+        if let Ok(rep) = crate::aesthetic::audit_path(&full, &opts) {
+            if rep.blockers > 0 {
+                let rules: Vec<String> = rep
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == crate::aesthetic::Severity::Blocker)
+                    .take(3)
+                    .map(|f| f.rule_id.clone())
+                    .collect();
+                summaries.push(format!(
+                    "{} ({} blocker(s), score {}/100: {})",
+                    rel,
+                    rep.blockers,
+                    rep.score,
+                    rules.join(", ")
+                ));
+            }
+        }
+    }
+    if summaries.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Design gate: {}. Run `penelope design check <path>`.",
+            summaries.join("; ")
+        ))
+    }
+}
+
 /// The verdict line under the answer of a turn that changed code. Also counts an unverified turn in the log, so the
 /// share of code turns without a check can be read back. `trace` holds the tool calls of the turn.
 pub fn turn_note(ctx: &Ctx, trace: &[crate::tools::Call], start: u64) -> Option<String> {
@@ -1384,18 +1456,25 @@ fn turn_note_for(ctx: &Ctx, trace: &[crate::tools::Call], start: u64, top: &Path
     }
     let edited = ARMED.with(|a| a.get())
         || trace.iter().any(|(name, detail, ok, _)| *ok && edit_name(name) && detail.split(|c: char| c.is_whitespace() || "\"',:{}".contains(c)).any(is_code));
-    if !edited {
-        return None;
-    }
-    let line = match last_for(ctx, top).filter(|l| l["time_ms"].as_u64().unwrap_or(0) >= start) {
-        Some(l) if l["status"] == "passed" => "Checker: verified. The reproduction test failed on the original code and passes after the fix.".to_string(),
-        Some(l) => format!("Checker: NOT verified ({}). See /check.", l["status"].as_str().unwrap_or("?")),
-        None => {
-            record(ctx, top, json!({"time_ms": now_ms(), "source": "turn", "status": "unverified"}), false);
-            "Checker: not verified. No reproduction test ran after the code change in this turn.".to_string()
-        }
+    let code_line = if edited {
+        Some(match last_for(ctx, top).filter(|l| l["time_ms"].as_u64().unwrap_or(0) >= start) {
+            Some(l) if l["status"] == "passed" => "Checker: verified. The reproduction test failed on the original code and passes after the fix.".to_string(),
+            Some(l) => format!("Checker: NOT verified ({}). See /check.", l["status"].as_str().unwrap_or("?")),
+            None => {
+                record(ctx, top, json!({"time_ms": now_ms(), "source": "turn", "status": "unverified"}), false);
+                "Checker: not verified. No reproduction test ran after the code change in this turn.".to_string()
+            }
+        })
+    } else {
+        None
     };
-    Some(line)
+    let ui_line = ui_turn_note_for(trace, top);
+    match (code_line, ui_line) {
+        (Some(c), Some(u)) => Some(format!("{}\n{}", c, u)),
+        (Some(c), None) => Some(c),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -1861,5 +1940,29 @@ mod tests {
         assert!((hits(0.2, 3) - 8.709).abs() < 0.001 && (hits(0.2, 5) - 8.690).abs() < 0.001, "{} {}", hits(0.2, 3), hits(0.2, 5));
         assert!((hits(0.0, 3) - 8.912).abs() < 0.001 && (hits(0.0, 5) - 9.071).abs() < 0.001, "{} {}", hits(0.0, 3), hits(0.0, 5));
         assert!(hits(0.2, 5) < hits(0.2, 3), "with f = 0.2 a fifth candidate costs more than it adds");
+    }
+
+    #[test]
+    fn ui_gate_runs_only_for_ui_edits_and_skips_non_ui_turns() {
+        let (repo, mut ctx) = fixture("ui-gate");
+        ctx.cfg["check"]["mode"] = json!("report");
+        // 1. Non-UI edit (.rs) -> zero design-gate output
+        fs::write(repo.join("lib.rs"), "pub fn f() -> &'static str { \"border-radius: 9999px\" }\n").unwrap();
+        let non_ui_trace = vec![("write".to_string(), r#"{"path":"lib.rs"}"#.to_string(), true, "done".to_string())];
+        let note = turn_note_for(&ctx, &non_ui_trace, now_ms() + 1000, &repo).unwrap();
+        assert!(!note.contains("Design gate:"), "non-UI turn must not trigger design gate: {note}");
+
+        // 2. Clean UI edit (.css) -> zero blocker noise
+        fs::write(repo.join("clean.css"), "*, *::before, *::after { box-sizing: border-box; }\n.card { color: #F4F2EE; background: #0E0E11; padding: 16px; }\n").unwrap();
+        let clean_ui_trace = vec![("edit".to_string(), r#"{"path":"clean.css"}"#.to_string(), true, "done".to_string())];
+        assert_eq!(turn_note_for(&ctx, &clean_ui_trace, now_ms() + 1000, &repo), None);
+
+        // 3. UI edit with blockers (.html) -> Design gate summary appears
+        fs::write(repo.join("bad.html"), "<html><body><button onclick=\"hi()\">Go</button></body></html>\n").unwrap();
+        let bad_ui_trace = vec![("write".to_string(), r#"{"path":"bad.html"}"#.to_string(), true, "done".to_string())];
+        let ui_note = turn_note_for(&ctx, &bad_ui_trace, now_ms() + 1000, &repo).unwrap();
+        assert!(ui_note.contains("Design gate:") && ui_note.contains("bad.html"), "{ui_note}");
+
+        let _ = fs::remove_dir_all(repo.parent().unwrap());
     }
 }

@@ -33,6 +33,10 @@ thread_local! {
 thread_local! {
     /// True while an agent that needs the screen runs on this thread (see `agents::needs_screen`).
     static SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Explicit per-Blob web search (`web_search`, `research`) grant for `worker` agents.
+    static WEB_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Explicit per-Blob web visit (`fetch`) grant for `worker` agents.
+    static WEB_VISIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The two tools of the computer. A worker or a judge has them only while the agent has a virtual desktop or lists
@@ -52,6 +56,25 @@ pub fn with_screen<T>(on: bool, f: impl FnOnce() -> T) -> T {
 /// (`PENELOPE_SCREEN=1`, set by `agents::claude_task`).
 pub fn screen_granted() -> bool {
     SCREEN.with(|s| s.get()) || std::env::var("PENELOPE_SCREEN").map(|v| v == "1").unwrap_or(false)
+}
+
+/// Runs `f` with explicit per-Blob web search (`web_search`/`research`) and web visit (`fetch`) grants.
+/// Nested calls restore prior grants cleanly.
+pub fn with_web_grants<T>(allow_search: bool, allow_visit: bool, f: impl FnOnce() -> T) -> T {
+    let prev_search = WEB_SEARCH.with(|s| s.replace(allow_search));
+    let prev_visit = WEB_VISIT.with(|s| s.replace(allow_visit));
+    let out = f();
+    WEB_SEARCH.with(|s| s.set(prev_search));
+    WEB_VISIT.with(|s| s.set(prev_visit));
+    out
+}
+
+pub fn web_search_granted() -> bool {
+    WEB_SEARCH.with(|s| s.get()) || std::env::var("PENELOPE_WEB_SEARCH").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn web_visit_granted() -> bool {
+    WEB_VISIT.with(|s| s.get()) || std::env::var("PENELOPE_WEB_VISIT").map(|v| v == "1").unwrap_or(false)
 }
 
 /// Runs a block of tool calls under one role on this thread. The env var stays the fallback for the MCP server process.
@@ -86,12 +109,12 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         "lead" => return all,
         // A scout changes nothing outside its own reading: no screen action that clicks or types, no HTTP method
         // beyond GET, no MCP call.
-        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
-        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "memory_go", "memory_find", "memory_lookup",
+        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
+        "worker" => &["read", "write", "edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "memory_go", "memory_find", "memory_lookup",
                       "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "regex_extract", "diff_handles", "handle_show", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done", "skill",
                       "team_read", "team_post", "agent_note", "agent_create", "mesh_request"],
-        "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note", "mesh_request"],
-        "tool" => &["screen", "cursor", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree"],
+        "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note", "mesh_request"],
+        "tool" => &["screen", "cursor", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree", "graph_locate", "nostos_fetch"],
         _ => &[],
     };
     // Every role that reads results may read an attachment of a result.
@@ -99,6 +122,14 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
     if !tools.is_empty() { tools.push("attachment_read"); }
     if matches!(role, "worker" | "judge") && screen_granted() {
         tools.extend(SCREEN_TOOLS);
+    }
+    if role == "worker" {
+        if web_search_granted() {
+            tools.extend(["web_search", "research"]);
+        }
+        if web_visit_granted() {
+            tools.push("fetch");
+        }
     }
     tools
 }
@@ -353,5 +384,27 @@ mod tests {
         for (role, _) in ROLES {
             assert!(!allowed_for(role).contains(&"__none__"), "{}", role);
         }
+    }
+
+    #[test]
+    fn worker_web_grants_are_fail_closed_and_scoped() {
+        assert!(!may_call("worker", "web_search"));
+        assert!(!may_call("worker", "research"));
+        assert!(!may_call("worker", "fetch"));
+
+        with_web_grants(true, false, || {
+            assert!(may_call("worker", "web_search"));
+            assert!(may_call("worker", "research"));
+            assert!(!may_call("worker", "fetch"));
+            assert!(!may_call("judge", "web_search"));
+        });
+
+        with_web_grants(false, true, || {
+            assert!(!may_call("worker", "web_search"));
+            assert!(may_call("worker", "fetch"));
+        });
+
+        assert!(!may_call("worker", "web_search"));
+        assert!(!may_call("worker", "fetch"));
     }
 }

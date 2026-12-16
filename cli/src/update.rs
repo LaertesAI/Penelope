@@ -69,6 +69,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     h.iter().map(|n| format!("{:08x}", n)).collect()
 }
 
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
 const ALLOWED_HTTPS_SUFFIXES: &[&str] = &[
     "laertes.ai",
@@ -312,6 +313,56 @@ pub(crate) fn extract_single_binary(url: &str, bytes: &[u8], expected_name: &str
     }
 }
 
+fn read_manifest_body(resp: ureq::Response) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((MAX_MANIFEST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("the update manifest exceeds 1 MiB limit".to_string());
+    }
+    String::from_utf8(bytes).map_err(|e| format!("the update manifest is not valid UTF-8: {e}"))
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let rand = penelope_core::mcpauth::random_bytes(16)?;
+        let hex: String = rand.iter().map(|b| format!("{:02x}", b)).collect();
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = base.join(format!("{}-{}-{}-{}", prefix, std::process::id(), seq, hex));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create private temp dir {}: {}", dir.display(), e)),
+        }
+    }
+    Err("could not allocate a unique temporary directory".to_string())
+}
+
+fn write_create_new(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
+    f.write_all(data).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Checks the manifest and says what would happen. No file is written.
 pub fn check(ctx: &Ctx) -> Result<String, String> {
     let url = manifest_url(ctx)?;
@@ -319,9 +370,9 @@ pub fn check(ctx: &Ctx) -> Result<String, String> {
         return Ok("No update server is set. The blueprint is in docs/AUTOUPDATE.md.\n\
 Set update.url in ~/.config/penelope/config.json, for example https://updates.laertes.ai/penelope, then run penelope update --check.".to_string());
     }
-    let body = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
-        .map_err(|e| format!("the update manifest could not be read from {}: {}", url, e))?
-        .into_string().map_err(|e| e.to_string())?;
+    let resp = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
+        .map_err(|e| format!("the update manifest could not be read from {}: {}", url, e))?;
+    let body = read_manifest_body(resp)?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("the manifest is no JSON: {}", e))?;
     let remote = v["version"].as_str().ok_or("the manifest has no version")?;
     let local = env!("CARGO_PKG_VERSION");
@@ -339,8 +390,9 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
     if url.is_empty() {
         return Err("No update server is set in ~/.config/penelope/config.json.".to_string());
     }
-    let body = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
-        .map_err(|e| format!("the manifest could not be read: {}", e))?.into_string().map_err(|e| e.to_string())?;
+    let resp = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
+        .map_err(|e| format!("the manifest could not be read: {}", e))?;
+    let body = read_manifest_body(resp)?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("the manifest is no JSON: {}", e))?;
     let remote = v["version"].as_str().ok_or("the manifest has no version")?;
     let local = env!("CARGO_PKG_VERSION");
@@ -372,12 +424,11 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
         if key.is_empty() {
             return Err("the manifest is signed, but update.public_key is empty. Nothing was installed.".to_string());
         }
-        let dir = std::env::temp_dir().join(format!("penelope-update-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let dir = create_private_temp_dir("penelope-update")?;
         let (file, sigfile) = (dir.join("penelope.new"), dir.join("penelope.new.minisig"));
         let verify_res = (|| -> Result<(), String> {
-            fs::write(&file, &bytes).map_err(|e| e.to_string())?;
-            fs::write(&sigfile, sig).map_err(|e| e.to_string())?;
+            write_create_new(&file, &bytes)?;
+            write_create_new(&sigfile, sig.as_bytes())?;
             let out = std::process::Command::new("minisign").args(["-Vm", &file.to_string_lossy(), "-x", &sigfile.to_string_lossy(), "-P", key]).output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
@@ -508,5 +559,33 @@ mod tests {
             ).unwrap(),
             "https://updates.laertes.ai/penelope/v0.13.1/penelope.tar.gz"
         );
+    }
+
+    #[test]
+    fn manifest_read_is_capped_and_temp_staging_uses_private_dir_with_create_new() {
+        let big = format!("{{\"version\":\"9.9.9\",\"pad\":\"{}\"}}", "x".repeat(MAX_MANIFEST_BYTES + 128));
+        let (address, _) = penelope_core::llm::fake::serve(vec![
+            (200, big),
+            (200, r#"{"version":"9.9.9"}"#.to_string()),
+        ]);
+        let oversized = fetch_allowed_url(&format!("{}/manifest.json", address), std::time::Duration::from_secs(5)).unwrap();
+        assert!(read_manifest_body(oversized).unwrap_err().contains("1 MiB"));
+        let valid = fetch_allowed_url(&format!("{}/manifest.json", address), std::time::Duration::from_secs(5)).unwrap();
+        assert!(read_manifest_body(valid).unwrap().contains("9.9.9"));
+
+        let d1 = create_private_temp_dir("penelope-upd-test").unwrap();
+        let d2 = create_private_temp_dir("penelope-upd-test").unwrap();
+        assert_ne!(d1, d2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&d1).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let target = d1.join("penelope.new");
+        write_create_new(&target, b"first").unwrap();
+        assert!(write_create_new(&target, b"second").is_err(), "create_new must refuse existing file");
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
     }
 }

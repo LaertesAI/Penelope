@@ -114,7 +114,16 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
         let resp = match req.send_json(body.clone()) {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
-            Err(e) => return Err(format!("no answer from {}: {}", url, crate::llm::scrub(&e.to_string(), key))),
+            Err(e) => {
+                let cleaned = crate::llm::scrub(&e.to_string(), key);
+                if attempt < 2 && crate::llm::is_transient_transport(&cleaned) {
+                    if attempt > 0 && !crate::llm::sleep_cancel(1, Some(abort)) {
+                        return Err("stopped".to_string());
+                    }
+                    continue;
+                }
+                return Err(format!("no answer from {}: {}", url, cleaned));
+            }
         };
         let status = resp.status();
         let reason = crate::cloud::observe(url, &|n| resp.header(n).map(str::to_string));
@@ -143,15 +152,15 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
         if let Some(said) = crate::cloud::hard_refusal(url, status, reason.as_deref(), &text) {
             return Err(said);          // quota, spending limit or policy: the same on every try, so no second request
         }
+        if matches!(status, 400 | 405 | 415 | 422 | 501) {
+            return Ok(Outcome::Refused(text));
+        }
         if (status == 429 || status >= 500) && attempt < 2 && !crate::llm::quota_used_up(status, &text) {
             if !crate::llm::sleep_cancel(retry_after.unwrap_or(wait).min(20), Some(abort)) {
                 return Err("stopped".to_string());
             }
             wait *= 3;
             continue;
-        }
-        if matches!(status, 400 | 405 | 415 | 422 | 501) {
-            return Ok(Outcome::Refused(text));
         }
         return Err(crate::llm::status_error(url, status, &text));
     }
@@ -434,19 +443,29 @@ impl Claude {
                 match d["type"].as_str().unwrap_or("") {
                     "text_delta" => {
                         let t = d["text"].as_str().unwrap_or("");
-                        let whole = format!("{}{}", block["text"].as_str().unwrap_or(""), t);
-                        block["text"] = json!(whole);
+                        if let Some(Value::String(s)) = block.get_mut("text") {
+                            s.push_str(t);
+                        } else {
+                            block["text"] = json!(t);
+                        }
                         emit(false, t)?;
                     }
                     "thinking_delta" => {
                         let t = d["thinking"].as_str().unwrap_or("");
-                        let whole = format!("{}{}", block["thinking"].as_str().unwrap_or(""), t);
-                        block["thinking"] = json!(whole);
+                        if let Some(Value::String(s)) = block.get_mut("thinking") {
+                            s.push_str(t);
+                        } else {
+                            block["thinking"] = json!(t);
+                        }
                         emit(true, t)?;
                     }
                     "signature_delta" => {
-                        let whole = format!("{}{}", block["signature"].as_str().unwrap_or(""), d["signature"].as_str().unwrap_or(""));
-                        block["signature"] = json!(whole);
+                        let sig = d["signature"].as_str().unwrap_or("");
+                        if let Some(Value::String(s)) = block.get_mut("signature") {
+                            s.push_str(sig);
+                        } else {
+                            block["signature"] = json!(sig);
+                        }
                     }
                     "input_json_delta" => partial.push_str(d["partial_json"].as_str().unwrap_or("")),
                     _ => {}

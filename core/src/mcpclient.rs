@@ -75,6 +75,8 @@ struct Server {
     /// True when the server announced version 1 with the `attachments` feature: it may answer with resource links,
     /// and `mitos/fetch` works.
     attach: bool,
+    /// Cached `(list_hash, toolscan_file_mtime)` so repeated tool calls skip re-hashing and `toolscan.lock`.
+    gate_cache: Option<(String, Option<std::time::SystemTime>)>,
 }
 
 type Cell = Arc<Mutex<Option<Server>>>;
@@ -146,6 +148,11 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
         cmd.current_dir(dir);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start MCP server {} ({}): {}", name, command, e))?;
     let Some(input) = child.stdin.take() else {
         let _ = child.kill();
@@ -175,7 +182,7 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
         }
     });
     let live = Server { name: name.to_string(), signature, child: Some(child), input: Some(input), rx, http: None, next: 0, alive: true,
-                         extension: None, tools: None, full: HashMap::new(), list_changed, mitos: false, attach: false };
+                         extension: None, tools: None, full: HashMap::new(), list_changed, mitos: false, attach: false, gate_cache: None };
     handshake(live, server)
 }
 
@@ -259,7 +266,7 @@ fn spawn_http(name: &str, server: &Value, signature: String) -> Result<Server, S
     }
     let (_tx, rx) = channel();
     let live = Server { name: name.to_string(), signature, child: None, input: None, rx, next: 0, alive: true, extension: None, tools: None,
-                         full: HashMap::new(), list_changed: Arc::new(AtomicBool::new(false)), mitos: false, attach: false,
+                         full: HashMap::new(), list_changed: Arc::new(AtomicBool::new(false)), mitos: false, attach: false, gate_cache: None,
                          http: Some(Http { name: name.to_string(), url, headers, session: None, agent: ureq::AgentBuilder::new().redirects(0).build() }) };
     handshake(live, server)
 }
@@ -452,20 +459,43 @@ impl Server {
         if self.list_changed.swap(false, Ordering::SeqCst) {
             self.tools = None;
             self.full.clear();
+            self.gate_cache = None;
         }
         let tools = match &self.tools {
             Some(tools) => tools.clone(),
             None => {
-                let result = match self.request("tools/list", json!({}), wait)? {
-                    Reply::Ok(value) => value,
-                    Reply::Server(e) => return Err(format!("MCP server {} refused tools/list: {}", self.name, e)),
-                };
-                let tools = result["tools"].as_array().cloned().unwrap_or_default();
-                self.tools = Some(tools.clone());
-                tools
+                let mut collected = Vec::new();
+                let mut cursor: Option<String> = None;
+                for _page in 0..32 {
+                    let params = match &cursor {
+                        Some(c) => json!({"cursor": c}),
+                        None => json!({}),
+                    };
+                    let result = match self.request("tools/list", params, wait)? {
+                        Reply::Ok(value) => value,
+                        Reply::Server(e) => return Err(format!("MCP server {} refused tools/list: {}", self.name, e)),
+                    };
+                    if let Some(arr) = result["tools"].as_array() {
+                        collected.extend(arr.iter().cloned());
+                    }
+                    let next = result["nextCursor"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    if next.is_none() || next == cursor {
+                        break;
+                    }
+                    cursor = next;
+                }
+                self.tools = Some(collected.clone());
+                self.gate_cache = None;
+                collected
             }
         };
-        crate::toolscan::gate(ctx, &self.name, &tools)?;
+        let hash = crate::mitos::list_hash(&tools);
+        let scan_mtime = std::fs::metadata(ctx.root.join("toolscan.json")).ok().and_then(|m| m.modified().ok());
+        if self.gate_cache.as_ref() != Some(&(hash.clone(), scan_mtime)) {
+            crate::toolscan::gate(ctx, &self.name, &tools)?;
+            let fresh_mtime = std::fs::metadata(ctx.root.join("toolscan.json")).ok().and_then(|m| m.modified().ok());
+            self.gate_cache = Some((hash, fresh_mtime));
+        }
         Ok(tools)
     }
 
@@ -520,6 +550,7 @@ impl Server {
             std::thread::sleep(Duration::from_millis(25));
         }
         if let Some(child) = self.child.as_mut() {
+            crate::platform::kill_tree(child.id() as u64);
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -685,7 +716,7 @@ pub fn call(ctx: &Ctx, server: &str, tool: &str, args: &Value) -> Result<String,
         // The list is read and gated before the first call of a process, so an allowed server with no verdict yet,
         // a restarted process or a changed list never runs unscanned.
         live.tools(ctx, timeout_of(&entry, LIST_TIMEOUT))?;
-        let mut arguments = args.clone();
+        let mut arguments = if args.is_null() { json!({}) } else { args.clone() };
         // Only a Laertes server that announced the extension and whose tool names `brief` gets the packed form.
         // Every other server, and every call without a brief, keeps exactly the old path.
         if let Some(ext) = live.extension.clone() {
@@ -945,20 +976,26 @@ fn render_result_from(ctx: &Ctx, attach_server: Option<&str>, tool: &str, result
     (text, result["isError"].as_bool().unwrap_or(false))
 }
 
-/// The list of plugin servers, with their tools when `with_tools` is true. At most 8 servers are probed, so one broken
-/// server cannot hold the turn forever.
-pub fn list(ctx: &Ctx, with_tools: bool) -> String {
+/// Lists plugin servers (optionally filtered to one named server), with their tools when `with_tools` is true.
+fn list_filtered(ctx: &Ctx, only: Option<&str>, with_tools: bool) -> String {
     let servers = crate::plugins::servers(ctx);
     let Some(obj) = servers.as_object() else { return "no MCP server is registered. /mcp add NAME COMMAND adds one, or /plugins install LINK.".to_string() };
     if obj.is_empty() {
         return "no MCP server is registered. /mcp add NAME COMMAND adds one, or /plugins install LINK.".to_string();
     }
     let mut out = String::new();
+    let mut matched = 0usize;
     for (i, (name, _)) in obj.iter().enumerate() {
+        if let Some(target) = only {
+            if !name.eq_ignore_ascii_case(target.trim()) {
+                continue;
+            }
+        }
         if !crate::agents::mcp_allowed(name) {
             continue;
         }
         let Some((entry, allow)) = crate::plugins::server_entry(ctx, name) else { continue };
+        matched += 1;
         let state = if allow {
             "allowed".to_string()
         } else {
@@ -970,7 +1007,7 @@ pub fn list(ctx: &Ctx, with_tools: bool) -> String {
             }
         };
         out.push_str(&format!("{} · tools {}\n", name, state));
-        if with_tools && i < 8 {
+        if with_tools && (only.is_some() || i < 8) {
             match probe(ctx, name) {
                 Ok(tools) => {
                     for t in tools {
@@ -984,7 +1021,21 @@ pub fn list(ctx: &Ctx, with_tools: bool) -> String {
             }
         }
     }
+    if only.is_some() && matched == 0 {
+        return format!("unknown MCP server '{}'. Run mcp_servers without server to list registered servers.", only.unwrap_or(""));
+    }
     out
+}
+
+/// The list of plugin servers, with their tools when `with_tools` is true. At most 8 servers are probed, so one broken
+/// server cannot hold the turn forever.
+pub fn list(ctx: &Ctx, with_tools: bool) -> String {
+    list_filtered(ctx, None, with_tools)
+}
+
+/// Probes and lists one named MCP server with all of its tools.
+pub fn list_one(ctx: &Ctx, server: &str, with_tools: bool) -> String {
+    list_filtered(ctx, Some(server), with_tools)
 }
 
 #[cfg(test)]
@@ -1690,5 +1741,43 @@ for line in sys.stdin:
         assert_eq!(expand_vars("${PENELOPE_TEST_VAR_B}").1, vec!["PENELOPE_TEST_VAR_B".to_string()]);
         assert_eq!(expand_vars("${user_config.api-key}").1, vec!["CLAUDE_PLUGIN_OPTION_API_KEY".to_string()]);
         assert_eq!(expand_vars("no variable $here {}").0, "no variable $here {}");
+    }
+
+    #[test]
+    fn paginates_tools_normalizes_null_args_and_lists_single_server() {
+        let dir = temp("paginate-null");
+        let script = server_script(&dir, r#"#!/usr/bin/env python3
+import sys, json
+def answer(m, r):
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    if m["method"] == "initialize":
+        answer(m, {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "pag"}})
+    elif m["method"] == "tools/list":
+        cur = (m.get("params") or {}).get("cursor")
+        if cur is None:
+            answer(m, {"tools": [{"name": "p1", "description": "page1"}], "nextCursor": "c2"})
+        else:
+            answer(m, {"tools": [{"name": "check_args", "description": "page2"}]})
+    elif m["method"] == "tools/call":
+        args = m["params"].get("arguments")
+        answer(m, {"content": [{"type": "text", "text": json.dumps({"type": type(args).__name__, "is_dict": isinstance(args, dict)})}]})
+    else:
+        answer(m, {})
+"#);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let reg = json!({"servers": {"pag": {"type": "stdio", "command": PYTHON, "args": [script], "allow": true}}});
+        std::fs::write(ctx.root.join("mcp.json"), reg.to_string()).unwrap();
+
+        let one = list_one(&ctx, "pag", true);
+        assert!(one.contains("p1") && one.contains("check_args"), "expected both paginated tools, got: {}", one);
+
+        let res = call(&ctx, "pag", "check_args", &Value::Null).unwrap();
+        assert!(res.contains("\"is_dict\":true") || res.contains("\"is_dict\": true"), "null args must normalize to object: {}", res);
+
+        shutdown_one(&ctx, "pag");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

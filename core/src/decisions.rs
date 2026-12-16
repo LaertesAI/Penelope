@@ -159,21 +159,39 @@ fn local_server_path() -> Option<String> {
     SERVER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The socket path to hand to a child process. The server starts on the first call. None where Unix sockets do not
-/// exist: such a child then sees no release, and the person's click has to come through the process itself.
+/// The socket path to hand to a child process. The server starts on the first call.
+/// On Unix this binds a `0600` Unix domain socket; on Windows it binds a `127.0.0.1` loopback TCP port with a
+/// secret per-process shared token stored inside the referenced endpoint file.
 pub fn socket_path() -> Option<String> {
-    #[cfg(unix)]
-    {
-        let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            let dir = std::env::temp_dir().join(format!("penelope-decisions-{}", std::process::id()));
+    let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        let dir = std::env::temp_dir().join(format!("penelope-decisions-{}", std::process::id()));
+        #[cfg(unix)]
+        {
             *slot = serve_at(&dir.join("d.sock")).ok();
         }
-        slot.clone()
+        #[cfg(not(unix))]
+        {
+            *slot = serve_at(&dir.join("d.addr")).ok();
+        }
     }
-    #[cfg(not(unix))]
-    {
-        None
+    slot.clone()
+}
+
+fn dispatch_line(line: &str) -> String {
+    let parts: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
+    match parts.as_slice() {
+        ["grant"] => local_grant_left().unwrap_or(0).to_string(),
+        ["post", slug, code, label, risk, reason, summary] => {
+            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), reason: reason.to_string(), summary: summary.to_string() });
+            "ok".to_string()
+        }
+        ["take", slug, code] => match take_local(slug, code) {
+            Some(true) => "yes".to_string(),
+            Some(false) => "no".to_string(),
+            None => "none".to_string(),
+        },
+        _ => "unknown".to_string(),
     }
 }
 
@@ -192,6 +210,40 @@ pub fn serve_at(path: &std::path::Path) -> Result<String, String> {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || serve(stream));
+        }
+    });
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(not(unix))]
+pub fn serve_at(path: &std::path::Path) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let dir = path.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?.to_string();
+    let token = format!("{:x}{:x}", std::process::id(), now_ms());
+    let payload = format!("{}\t{}\n", addr, token);
+    std::fs::write(path, &payload).map_err(|e| e.to_string())?;
+    let expected = token.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let exp = expected.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                    return;
+                }
+                let trimmed = line.trim_end_matches(['\n', '\r']);
+                let Some((tok, cmd)) = trimmed.split_once('\t') else { return };
+                if tok != exp {
+                    return;
+                }
+                let reply = dispatch_line(cmd);
+                let _ = (&stream).write_all(format!("{}\n", reply).as_bytes());
+            });
         }
     });
     Ok(path.to_string_lossy().to_string())
@@ -221,20 +273,7 @@ fn serve(stream: std::os::unix::net::UnixStream) {
     if reader.read_line(&mut line).is_err() {
         return;
     }
-    let parts: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
-    let reply = match parts.as_slice() {
-        ["grant"] => local_grant_left().unwrap_or(0).to_string(),
-        ["post", slug, code, label, risk, reason, summary] => {
-            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), reason: reason.to_string(), summary: summary.to_string() });
-            "ok".to_string()
-        }
-        ["take", slug, code] => match take_local(slug, code) {
-            Some(true) => "yes".to_string(),
-            Some(false) => "no".to_string(),
-            None => "none".to_string(),
-        },
-        _ => "unknown".to_string(),
-    };
+    let reply = dispatch_line(&line);
     let _ = (&stream).write_all(format!("{}\n", reply).as_bytes());
 }
 
@@ -258,8 +297,18 @@ pub fn remote_at(path: &str, line: &str) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-pub fn remote_at(_path: &str, _line: &str) -> Option<String> {
-    None
+pub fn remote_at(path: &str, line: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (addr, token) = raw.trim().split_once('\t')?;
+    let stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    (&stream).write_all(format!("{}\t{}\n", token, line).as_bytes()).ok()?;
+    let mut out = String::new();
+    BufReader::new(&stream).read_line(&mut out).ok()?;
+    Some(out)
 }
 
 /// The folder of the socket, for tests that clean up.

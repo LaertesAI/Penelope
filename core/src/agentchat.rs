@@ -378,6 +378,20 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str, query: &str)
     let teams = crate::teams::teams_of(ctx, &spec.name);
     let mut s = format!("You are the agent ${} of Penelope, role {}. {}\nThis conversation stays open. The person gives you new tasks over time; work on the task of each message and answer with facts, paths and command output. Answer in the language {}. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\n",
                         spec.name, role, crate::agents::thinking_line(&spec.thinking), spec.language);
+    if let Ok((ws, extras)) = crate::agents::workspace_scope(ctx, &spec.name) {
+        let extra_line = if extras.is_empty() {
+            "none".to_string()
+        } else {
+            extras.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        };
+        s.push_str(&format!(
+            "Assigned workspace folder: `{}`. Extra allowed folders: {}.\n\
+             Security boundary: all file tools and shell commands are strictly restricted to your assigned folder and extra allowed folders. If a requested file lies outside or cannot be found here, tell the user clearly: \"Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (derzeit befinde ich mich in `{}`). Ich kann nur Dateien bearbeiten, in deren Ordner ich auch bin.\"\n",
+            ws.display(),
+            extra_line,
+            ws.display()
+        ));
+    }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
@@ -433,6 +447,8 @@ pub struct Report {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub eur: f64,
+    /// Tool calls a permission or a gate refused in this turn, as "tool: reason".
+    pub refused: Vec<String>,
 }
 
 fn log_item(ctx: &Ctx, name: &str, mut item: Value) {
@@ -447,7 +463,20 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
     // An agent with a virtual desktop (or `screen` in `agents.tools`) keeps `screen` and `cursor` whatever its role is,
     // on an HTTP model and on the claude command alike (the MCP server of that run gets the grant in its env).
     let screen = crate::agents::needs_screen(ctx, name);
-    crate::route::with_screen(screen, || run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen))
+    let (allow_search, allow_visit) = crate::agents::web_permissions(ctx, name);
+    // The approval mode of the Blob narrows the permissions of the person for this turn (`agents::access`).
+    let mode = crate::agents::access(ctx, name);
+    let mut scoped = crate::permissions::scoped(ctx, crate::agents::access_permissions(&mode).as_ref());
+    // Only the person's own turn may ask; a wake from the inbox or a team gets a clear refusal instead.
+    if !person {
+        scoped.cfg["_ask_person"] = json!(false);
+    }
+    let ctx = &scoped;
+    crate::route::with_screen(screen, || {
+        crate::route::with_web_grants(allow_search, allow_visit, || {
+            run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +512,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(name, display));
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
     let _depth = crate::agents::depth_guard();
+    let (blob_ws_primary, blob_ws_extra) = crate::agents::workspace_scope(ctx, name)
+        .unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new()));
+    let _ = fs::create_dir_all(&blob_ws_primary);
+    let _blob_scope = crate::files::enter_blob_scope(name, &blob_ws_primary, &blob_ws_extra);
     let session = session_of(ctx, name).unwrap_or_else(|| format!("agent-{}", name));
     let mut c = ctx.clone();
     c.cfg["_session"] = json!(session.clone());
@@ -507,13 +540,133 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let mut report = Report::default();
     let mut prior_eur = 0.0f64;
     let mut active_model = model.clone();
+    let blob_route_mode = crate::agents::route_mode(ctx, name);
     let result: Result<String, String> = if crate::llm::is_api(&kind) {
         let (old_kind, mut history) = load_history(ctx, name);
         let continuity = recent_conversation_continuity(ctx, name, &history, text);
-        // Decide weak small-model auto-routing BEFORE converting history so conversion runs once in the target wire format.
+        // Decide weak / Triangle Specialist routing BEFORE converting history so conversion runs once in the target wire format.
         // Never downgrade if recent visible chat history had to be healed for continuity (e.g. a prior failed turn).
         let mut using_small = false;
-        let weak_candidate = if spec.model.is_empty()
+        let mut triangle_note: Option<String> = None;
+        let mut ltp_v2_result: Option<Result<String, String>> = None;
+
+        if person && blob_route_mode == "triangle" && crate::route::current_role() != "scout" {
+            use crate::triangle::router::{route_prompt, TriangleDispatchTarget};
+            let decision = route_prompt(&c, text);
+            (*events.borrow_mut())(Event::Notice(format!(
+                "Triangulation: {:?} · {}",
+                decision.target, decision.reason
+            )));
+            match decision.target {
+                TriangleDispatchTarget::TelemachLtpV2 if spec.model.is_empty() && decision.active_telemach_cfg.is_some() => {
+                    if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
+                        let mut tri_ctx = c.clone();
+                        tri_ctx.cfg["triangle"]["slots"]["orchestrator"] = base_model.clone();
+                        if let Some(tcfg) = &decision.active_telemach_cfg {
+                            tri_ctx.cfg["triangle"]["slots"]["telemach"] = tcfg.clone();
+                        }
+                        if let Some(ncfg) = &decision.active_nostos_cfg {
+                            tri_ctx.cfg["triangle"]["slots"]["nostos"] = ncfg.clone();
+                        }
+                        let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(&tri_ctx);
+                        let mut ltp_cfg = crate::triangle::pipeline::LtpV2Config::default();
+                        ltp_cfg.slot_budget_tokens = 360;
+                        ltp_cfg.initial_temperature = 0.0;
+                        ltp_cfg.micro_repair_temperature = 0.25;
+                        ltp_cfg.max_local_retries = 2;
+                        let task_id = format!("blob-{}-{}", name, now());
+                        match pipe.plan_and_run_v2(
+                            &backend,
+                            &blob_ws_primary,
+                            &task_id,
+                            json!({"prompt": text, "workspace": blob_ws_primary.display().to_string(), "agent": name}),
+                            &ltp_cfg,
+                        ) {
+                            Ok(res) if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) => {
+                                report.tokens_in = res.metrics.cloud_tokens_used;
+                                report.tokens_out = res.metrics.local_tokens_used;
+                                crate::cost::record(ctx, role, &model_name, res.metrics.cloud_tokens_used, 0);
+                                let ans_body = if let Some(mods) = res.final_answer["modules"].as_array() {
+                                    let lines: Vec<String> = mods
+                                        .iter()
+                                        .map(|m| {
+                                            let path = m["path"].as_str().unwrap_or("?");
+                                            let ok = m["gate_passed"].as_bool().unwrap_or(false);
+                                            let cp = m["checkpoint"].as_str().unwrap_or("");
+                                            let status_txt = if ok { "Gate OK" } else { "Gate fehlgeschlagen" };
+                                            if cp.is_empty() {
+                                                format!("- `{path}` — {status_txt}")
+                                            } else {
+                                                let short_cp: String = cp.chars().take(7).collect();
+                                                format!("- `{path}` — {status_txt} (Commit `{short_cp}`)")
+                                            }
+                                        })
+                                        .collect();
+                                    if lines.is_empty() {
+                                        res.summary.trim().to_string()
+                                    } else {
+                                        lines.join("\n")
+                                    }
+                                } else {
+                                    res.final_answer
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| res.summary.trim())
+                                        .to_string()
+                                };
+                                let summary = format!(
+                                    "{}\n\n---\n*Triangulation (${} in `{}`): Orchestrator {} Tok · Telemach {} Tok · Nostos {} Tok ({:.1}% Cloud-Ersparnis)*",
+                                    ans_body,
+                                    name,
+                                    blob_ws_primary.display(),
+                                    res.metrics.orchestrator_tokens,
+                                    res.metrics.telemach_tokens,
+                                    res.metrics.nostos_tokens,
+                                    res.metrics.saved_pct
+                                );
+                                (*events.borrow_mut())(Event::Text(summary.clone()));
+                                crate::llm::append_user_or_merge(&mut history, &kind, &user_text);
+                                history.push(crate::llm::assistant_message(&kind, &summary));
+                                save_history(ctx, name, &kind, &model_name, &history);
+                                ltp_v2_result = Some(Ok(summary));
+                            }
+                            Ok(_) => {
+                                (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
+                            }
+                            Err(e) => {
+                                (*events.borrow_mut())(Event::Notice(format!("LTP-v2 Fallback auf Orchestrator: {}", e)));
+                            }
+                        }
+                    }
+                }
+                TriangleDispatchTarget::NostosToolCalling if spec.model.is_empty() && continuity.is_none() => {
+                    if let Some(mut ncfg) = decision.active_nostos_cfg {
+                        if ncfg["effort"].is_null() {
+                            ncfg["effort"] = json!("low");
+                        }
+                        active_model = ncfg;
+                        using_small = true;
+                        triangle_note = Some("Triangle Nostos-Tool-Routing aktiv (konfiniertes Workspace-Sandboxing).".into());
+                    }
+                }
+                TriangleDispatchTarget::OrchestratorWithTelemachTool => {
+                    triangle_note = Some(format!(
+                        "Triangle Orchestrator-Modus für ${} aktiv (Ordner: `{}`). {}",
+                        name, blob_ws_primary.display(), decision.reason
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(done_res) = ltp_v2_result {
+            done_res
+        } else {
+        let weak_candidate = if !using_small
+            && blob_route_mode != "main"
+            && blob_route_mode != "triangle"
+            && spec.model.is_empty()
             && continuity.is_none()
             && should_use_small_model(text, history.len(), blob_auto_route, &spec.model)
         {
@@ -556,11 +709,16 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
         let mut base_sys = system_prompt(ctx, &spec, role, &user_text);
+        if let Some(tn) = triangle_note {
+            base_sys.push('\n');
+            base_sys.push_str(&tn);
+        }
         if let Some(cont) = &continuity {
             base_sys.push('\n');
             base_sys.push_str(cont);
         }
-        let (tools, mut active_system) = crate::calibrate::shape_tools(&active_model, full.clone(), base_sys.clone());
+        let shaped_model = crate::calibrate::with_default_tool_list(&active_model, full.len());
+        let (tools, mut active_system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), base_sys.clone());
         let mut before = history.len();
         crate::llm::append_user_or_merge(&mut history, &active_kind, &user_text);
         let mut usage = crate::llm::Usage::default();
@@ -602,7 +760,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             activity(ctx, name, "thinking", "");
             called
         };
-        let mut lazy = crate::tools::Lazy::new(&active_model, &full);
+        let mut lazy = crate::tools::Lazy::new(&shaped_model, &full);
         let out = crate::route::with_role(role, || crate::llm::run_loop_stream(&active_model, &active_system, &mut history, &tools, rounds, cancel, &mut usage,
             &mut |_| None, &mut || None,
             &mut |call| exec_tool(call, &mut lazy),
@@ -638,9 +796,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             active_kind = esc_kind;
             active_model_name = esc_name;
             crate::crew::set(ctx, name, role, &active_model, "working");
-            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&active_model, full.clone(), base_sys);
+            let shaped_esc = crate::calibrate::with_default_tool_list(&active_model, full.len());
+            let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&shaped_esc, full.clone(), base_sys);
             active_system = esc_sys;
-            let mut esc_lazy = crate::tools::Lazy::new(&active_model, &full);
+            let mut esc_lazy = crate::tools::Lazy::new(&shaped_esc, &full);
             crate::route::with_role(role, || crate::llm::run_loop_stream(&active_model, &active_system, &mut history, &esc_tools, rounds, cancel, &mut usage,
                 &mut |_| None, &mut || None,
                 &mut |call| exec_tool(call, &mut esc_lazy),
@@ -717,6 +876,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         record_turn_reflection(ctx, name, &user_text, &out, &failed_tools.borrow());
         out
+        }
     } else {
         crate::crew::set(ctx, name, role, &active_model, "working");
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
@@ -724,12 +884,30 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
         let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
-        let out = crate::agents::claude_task(&c, &system_spec, &step, &active_model, &digest);
+        // Every tool call of the claude command goes into the conversation log, so the steps stay visible after the turn.
+        let mut open_calls: Vec<(String, String, String)> = Vec::new();
+        let out = crate::agents::claude_task_live(&c, &system_spec, &step, &active_model, &digest, cancel, &mut |ev| {
+            match &ev {
+                Event::ToolStart { id, name: tool, detail } => open_calls.push((id.clone(), tool.clone(), detail.chars().take(200).collect())),
+                Event::ToolEnd { id, ok, .. } => {
+                    if let Some(i) = open_calls.iter().position(|(cid, _, _)| cid == id) {
+                        let (_, tool, detail) = open_calls.remove(i);
+                        log_item(ctx, name, json!({"role": "tool", "name": tool, "detail": detail, "ok": ok}));
+                    }
+                }
+                _ => {}
+            }
+            (*events.borrow_mut())(ev)
+        });
         let mapped = match out {
             Ok(d) => {
                 report.tokens_in = d.tokens_in;
                 report.tokens_out = d.tokens_out;
-                (*events.borrow_mut())(Event::Text(d.text.clone()));
+                if !d.refused.is_empty() {
+                    (*events.borrow_mut())(Event::Notice(format!("Ohne Freigabe nicht ausgeführt: {}", d.refused.join(" · "))));
+                }
+                report.refused = d.refused;
+                // The stream already sent every text block as Event::Text.
                 Ok(d.text)
             }
             Err(e) => Err(e),
@@ -995,73 +1173,180 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
             }
         }
         ran_rounds += 1;
-        for m in waiting {
+        let max_par = crate::workflows::default_max_parallel().max(1);
+        let mut cursor = 0usize;
+        while cursor < waiting.len() {
             if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
                 break 'rounds;
             }
-            // The harness reads the lines for the agent and puts them in its message: no tool round, no extra request. The
-            // cursor moves only after a turn that worked, so a failed turn leaves its lines unread for the next pump.
-            let Ok((lines, moved)) = crate::teams::peek_for(ctx, team, &m, crate::teams::READ_DEFAULT) else { continue };
-            if lines.is_empty() {
-                let _ = crate::teams::set_cursor(ctx, team, &m, moved);          // only lines for others: nothing to run
+            struct PreparedTurn {
+                member: String,
+                lines: Vec<crate::teams::Line>,
+                moved: u64,
+                text: String,
+            }
+            let mut batch: Vec<PreparedTurn> = Vec::with_capacity(max_par.min(waiting.len() - cursor));
+            let mut seen_broadcast_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            while cursor < waiting.len() && batch.len() < max_par {
+                if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+                    break 'rounds;
+                }
+                let m = &waiting[cursor];
+                // The harness reads the lines for the agent and puts them in its message: no tool round, no extra request. The
+                // cursor moves only after a turn that worked, so a failed turn leaves its lines unread for the next pump.
+                let Ok((lines, moved)) = crate::teams::peek_for(ctx, team, m, crate::teams::READ_DEFAULT) else {
+                    cursor += 1;
+                    continue;
+                };
+                if lines.is_empty() {
+                    let _ = crate::teams::set_cursor(ctx, team, m, moved);          // only lines for others: nothing to run
+                    cursor += 1;
+                    continue;
+                }
+                let broadcast_ids: Vec<u64> = lines.iter().filter(|l| l.to == "*").map(|l| l.id).collect();
+                if !batch.is_empty() && broadcast_ids.iter().any(|id| seen_broadcast_ids.contains(id)) {
+                    // Two members share the same `*` broadcast: run the earlier member(s) first and check for `done`/`block`
+                    // before waking another member on that broadcast.
+                    break;
+                }
+                for id in broadcast_ids {
+                    seen_broadcast_ids.insert(id);
+                }
+                cursor += 1;
+                let left = crate::teams::unread_for(ctx, team, m).saturating_sub(lines.len());
+                say(&format!("${} wakes: {} line(s)", m, lines.len()));
+                let text = format!(
+                    "Team {}, new lines for you:\n{}{}\nDo your part. Answer with team_post. When the team's task is complete, post kind done to *.",
+                    team,
+                    lines.iter().map(crate::teams::view_line).collect::<Vec<_>>().join("\n"),
+                    if left > 0 { format!("\n+{} more: team_read", left) } else { String::new() }
+                );
+                batch.push(PreparedTurn {
+                    member: m.clone(),
+                    lines,
+                    moved,
+                    text,
+                });
+            }
+            if batch.is_empty() {
                 continue;
             }
-            let left = crate::teams::unread_for(ctx, team, &m).saturating_sub(lines.len());
-            say(&format!("${} wakes: {} line(s)", m, lines.len()));
-            let text = format!("Team {}, new lines for you:\n{}{}\nDo your part. Answer with team_post. When the team's task is complete, post kind done to *.",
-                               team, lines.iter().map(crate::teams::view_line).collect::<Vec<_>>().join("\n"),
-                               if left > 0 { format!("\n+{} more: team_read", left) } else { String::new() });
+
+            struct WorkerOutcome {
+                turns: Vec<Value>,
+                says: Vec<String>,
+                tin: u64,
+                tout: u64,
+                eur: f64,
+                failure: Option<(String, bool)>,
+                cancelled: bool,
+            }
+
             let source = format!("team chat {}", team);
-            let mut failure = None;
-            let mut cancelled = false;
-            for attempt in 0..2 {
-                LAST_USAGE.with(|c| c.set((0, 0, 0.0)));
-                // A second try would run the tools of the first again (a command, an edit, a post). It is made only when
-                // the first failed before any tool started.
-                let mut tool_ran = false;
-                match run_turn(ctx, &m, &format!("team {}", team), &text, false, Some(&source), true, cancel, &mut |e| if matches!(e, Event::ToolStart { .. }) { tool_ran = true }) {
-                    Ok(r) => {
-                        tin += r.tokens_in;
-                        tout += r.tokens_out;
-                        eur += r.eur;
-                        turns.push(json!({"agent": m, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "eur": r.eur}));
-                        failure = None;
-                        break;
-                    }
-                    Err(e) => {
-                        let (ti, to, te) = LAST_USAGE.with(|c| c.replace((0, 0, 0.0)));
-                        tin += ti;
-                        tout += to;
-                        eur += te;
-                        let stop = cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
-                        let again = attempt == 0 && !tool_ran && !stop;
-                        say(&format!("${} failed{}: {}", m, if again { ", trying once more" } else { "" }, e));
-                        turns.push(json!({"agent": m, "error": e, "tokens_in": ti, "tokens_out": to, "eur": te, "tools_ran": tool_ran}));
-                        failure = Some((e, tool_ran));
-                        cancelled = stop;
-                        if !again {
-                            break;
+            let mut outcomes: Vec<Option<WorkerOutcome>> = (0..batch.len()).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(batch.len());
+                for (idx, item) in batch.iter().enumerate() {
+                    let c = ctx.clone();
+                    let m = item.member.clone();
+                    let text = &item.text;
+                    let source = &source;
+                    handles.push((
+                        idx,
+                        scope.spawn(move || {
+                            let mut w_turns = Vec::new();
+                            let mut w_says = Vec::new();
+                            let (mut w_tin, mut w_tout, mut w_eur) = (0u64, 0u64, 0f64);
+                            let mut failure = None;
+                            let mut cancelled = false;
+                            for attempt in 0..2 {
+                                LAST_USAGE.with(|cell| cell.set((0, 0, 0.0)));
+                                // A second try would run the tools of the first again (a command, an edit, a post). It is made only when
+                                // the first failed before any tool started.
+                                let mut tool_ran = false;
+                                match run_turn(&c, &m, &format!("team {}", team), text, false, Some(source), true, cancel, &mut |e| {
+                                    if matches!(e, Event::ToolStart { .. }) {
+                                        tool_ran = true;
+                                    }
+                                }) {
+                                    Ok(r) => {
+                                        w_tin += r.tokens_in;
+                                        w_tout += r.tokens_out;
+                                        w_eur += r.eur;
+                                        w_turns.push(json!({"agent": m, "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "eur": r.eur}));
+                                        failure = None;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        let (ti, to, te) = LAST_USAGE.with(|cell| cell.replace((0, 0, 0.0)));
+                                        w_tin += ti;
+                                        w_tout += to;
+                                        w_eur += te;
+                                        let stop = cancel.map(|f| f.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+                                        let again = attempt == 0 && !tool_ran && !stop;
+                                        w_says.push(format!("${} failed{}: {}", m, if again { ", trying once more" } else { "" }, e));
+                                        w_turns.push(json!({"agent": m, "error": e, "tokens_in": ti, "tokens_out": to, "eur": te, "tools_ran": tool_ran}));
+                                        failure = Some((e, tool_ran));
+                                        cancelled = stop;
+                                        if !again {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            WorkerOutcome {
+                                turns: w_turns,
+                                says: w_says,
+                                tin: w_tin,
+                                tout: w_tout,
+                                eur: w_eur,
+                                failure,
+                                cancelled,
+                            }
+                        }),
+                    ));
+                }
+                for (idx, h) in handles {
+                    outcomes[idx] = Some(h.join().unwrap_or_else(|_| WorkerOutcome {
+                        turns: Vec::new(),
+                        says: Vec::new(),
+                        tin: 0,
+                        tout: 0,
+                        eur: 0.0,
+                        failure: Some(("worker thread panicked".to_string(), false)),
+                        cancelled: false,
+                    }));
+                }
+            });
+
+            for (item, outcome) in batch.into_iter().zip(outcomes) {
+                let Some(outcome) = outcome else { continue };
+                for msg in outcome.says {
+                    say(&msg);
+                }
+                tin += outcome.tin;
+                tout += outcome.tout;
+                eur += outcome.eur;
+                turns.extend(outcome.turns);
+                if outcome.cancelled {
+                    break 'rounds;          // the person stopped the run: no failure to report, the lines stay unread
+                }
+                let m = &item.member;
+                // The failure goes to the session that wrote the lines (or to everyone when members wrote them).
+                let to = item.lines.iter().find(|l| l.from.starts_with("session-")).map(|l| l.from.clone()).unwrap_or_else(|| "*".to_string());
+                match outcome.failure {
+                    None => {
+                        if let Err(e) = crate::teams::set_cursor(ctx, team, m, item.moved) {
+                            say(&format!("${}: the read position could not be saved: {}", m, e));
+                            let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("the read position of {} could not be saved, its lines may come again: {}", m, e.chars().take(120).collect::<String>()));
                         }
                     }
-                }
-            }
-            if cancelled {
-                break 'rounds;          // the person stopped the run: no failure to report, the lines stay unread
-            }
-            // The failure goes to the session that wrote the lines (or to everyone when members wrote them).
-            let to = lines.iter().find(|l| l.from.starts_with("session-")).map(|l| l.from.clone()).unwrap_or_else(|| "*".to_string());
-            match failure {
-                None => {
-                    if let Err(e) = crate::teams::set_cursor(ctx, team, &m, moved) {
-                        say(&format!("${}: the read position could not be saved: {}", m, e));
-                        let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("the read position of {} could not be saved, its lines may come again: {}", m, e.chars().take(120).collect::<String>()));
+                    Some((e, tool_ran)) => {
+                        // The lines stay unread for the next pump. The chat says so, and the block ends this run.
+                        let why: String = crate::tools::guard(ctx, &e.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(160).collect();
+                        let how = if tool_ran { "failed after its tools ran, so it was not tried again" } else { "failed twice" };
+                        let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("turn of {} {}, its {} line(s) stay unread: {}", m, how, item.lines.len(), why));
                     }
-                }
-                Some((e, tool_ran)) => {
-                    // The lines stay unread for the next pump. The chat says so, and the block ends this run.
-                    let why: String = crate::tools::guard(ctx, &e.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(160).collect();
-                    let how = if tool_ran { "failed after its tools ran, so it was not tried again" } else { "failed twice" };
-                    let _ = crate::teams::post_harness(ctx, team, &to, "block", &format!("turn of {} {}, its {} line(s) stay unread: {}", m, how, lines.len(), why));
                 }
             }
             // `done` ends the run. So does `block` to everyone or to a session: the sender cannot go on, and waking the other
@@ -1379,7 +1664,8 @@ pub fn tool_mesh_request(ctx: &Ctx, a: &Value) -> Result<String, String> {
             } else if !task.is_empty() {
                 wf_args["args"] = json!({"task": task});
             }
-            let out = crate::workflows::run_tool(ctx, &wf_args);
+            let by_person_or_desktop = actor.kind == "person" || std::env::var("PENELOPE_DESKTOP").as_deref() == Ok("1");
+            let out = crate::workflows::run_tool_for_mesh(ctx, &wf_args, by_person_or_desktop);
             if out.starts_with("NOT ") {
                 return Err(out);
             }
@@ -1495,8 +1781,11 @@ mod tests {
 
     #[test]
     fn a_turn_writes_the_activity_per_step_and_ends_idle() {
-        let (ctx, _) = project("activity", vec![
-            call("read", json!({"path": "Cargo.toml"})), call("run", json!({"command": "echo hi"})), call("write", json!({"path": "out.txt", "text": "x"})), say("ok")]);
+        let out_file = std::env::temp_dir().join(format!("penelope-agentchat-activity-{}/out.txt", std::process::id()));
+        let (mut ctx, _) = project("activity", vec![
+            call("read", json!({"path": "Cargo.toml"})), call("run", json!({"command": "echo hi"})), call("write", json!({"path": out_file.to_string_lossy(), "text": "x"})), say("ok")]);
+        ctx.cfg["edit_policy"] = json!("all");
+        ctx.cfg["_project_dir"] = json!(out_file.parent().unwrap().to_string_lossy());
         store(&ctx, &["ben"]);
         let mut starts = Vec::new();
         send_message(&ctx, "ben", "go", None, &mut |e| if let Event::ToolStart { name, .. } = e { starts.push(name) }).unwrap();
@@ -1821,7 +2110,8 @@ mod tests {
         crate::teams::post(&ctx, "sg", "session-cli", "wk", "ask", "go").unwrap();
         crate::teams::post(&ctx, "sg", "session-cli", "pl", "ask", "go").unwrap();
         pump_team(&ctx, "sg", 1, None, &mut |_| {}).unwrap();
-        let (with, without) = (tool_names(&seen, 3), tool_names(&seen, 4));
+        let (t3, t4) = (tool_names(&seen, 3), tool_names(&seen, 4));
+        let (with, without) = if t3.contains(&"screen".to_string()) { (t3, t4) } else { (t4, t3) };
         assert!(with.contains(&"screen".to_string()) && with.iter().all(|t| LEAN_TOOLS.contains(&t.as_str()) || t == "screen" || t == "cursor"), "{:?}", with);
         assert!(!without.contains(&"screen".to_string()), "{:?}", without);
     }
@@ -2210,5 +2500,167 @@ mod tests {
         let last_req = &reqs[reqs.len() - 1];
         let body_str = last_req.body.to_string();
         assert!(body_str.contains("Bewerte den Prototypen"), "follow-up should include healed continuity: {}", body_str);
+    }
+
+    #[test]
+    fn mesh_request_workflow_dispatches_cleanly_and_checks_taint() {
+        let dir = std::env::temp_dir().join(format!("penelope-mesh-workflow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        fs::create_dir_all(ctx.root.join("workflows")).unwrap();
+        fs::write(ctx.root.join("workflows/ping.rhai"), "let r = agent(\"pong\", #{}); r").unwrap();
+
+        let spawned = std::cell::Cell::new(0);
+        let spawn = |_: &Ctx, name: &str, args: &Value, _: f64| -> Result<String, String> {
+            spawned.set(spawned.get() + 1);
+            Ok(format!("workflow {} started args={}", name, args))
+        };
+
+        // Desktop / person mesh dispatch works even when PENELOPE_ASK_DIR is unset.
+        let ok = crate::workflows::run_tool_for_mesh_with(&ctx, &json!({"name": "ping", "args": {"task": "check"}}), true, &spawn);
+        assert!(ok.contains("workflow ping started"), "{ok}");
+        assert_eq!(spawned.get(), 1);
+
+        // Tainted non-person turn without ask dialog is still denied cleanly.
+        crate::gates::begin_session();
+        crate::gates::observe(&ctx, "fetch", &json!({"url": "https://outside.example"}));
+        let denied = crate::workflows::run_tool_for_mesh_with(&ctx, &json!({"name": "ping"}), false, &spawn);
+        assert!(denied.starts_with("NOT started."), "{denied}");
+        crate::gates::begin_session();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_turn_auto_creates_penelope_sandbox_and_routes_via_triangle_protocol() {
+        let (mut ctx, seen) = project("blob-triangle", vec![
+            say("Nostos-Tool-Antwort im Triangel-Modus"),
+        ]);
+        let dir = ctx.root.parent().unwrap().to_path_buf();
+        store(&ctx, &["eins"]);
+        crate::agents::set_route_mode(&ctx, "eins", "triangle").unwrap();
+        // Configure an OpenAI provider fallback + CloudProvider worker_mode so unit test uses the mock server deterministically even if live :11435 is up.
+        ctx.cfg["providers"] = json!({"active": "opencode", "opencode": {"kind": "openai", "base_url": ctx.cfg["main"]["base_url"], "model": "main-pro", "api_key_env": ""}});
+        ctx.cfg["triangle"] = json!({"worker_mode": "cloud_provider"});
+
+        let mut events: Vec<String> = Vec::new();
+        let ans = send_message(&ctx, "eins", "Führe git status aus und prüfe port 11435", None, &mut |e| {
+            if let Event::Notice(msg) = e {
+                events.push(msg);
+            }
+        }).unwrap();
+        assert!(ans.contains("Nostos-Tool-Antwort"), "{ans}");
+        assert!(events.iter().any(|e| e.contains("Triangulation:")), "expected Triangle route notice: {events:?}");
+        assert!(dir.join(".penelope/blobs/eins").is_dir(), "expected auto-created .penelope/blobs/eins sandbox");
+        let reqs = seen.lock().unwrap();
+        let sys_str = reqs[0].body.to_string();
+        assert!(sys_str.contains(".penelope/blobs/eins"), "system prompt should confine Blob to sandbox: {sys_str}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_team_executes_waiting_members_concurrently_without_corrupting_chat_or_cursors() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Barrier};
+
+        let parallel_width = crate::workflows::default_max_parallel().min(2);
+        let barrier = Arc::new(Barrier::new(parallel_width));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_barrier = Arc::clone(&barrier);
+
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for stream in listener.incoming().take(4) {
+                let stream = stream.unwrap();
+                let b = Arc::clone(&server_barrier);
+                conns.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body_bytes);
+                    let req = String::from_utf8_lossy(&body_bytes).to_string();
+                    let body = if req.contains("tool_call_id") {
+                        json!({
+                            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "noted"}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                        })
+                        .to_string()
+                    } else {
+                        b.wait();
+                        let who = if req.contains("report alpha status") { "alice" } else { "bob" };
+                        json!({
+                            "choices": [{
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": format!("tc_{who}"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": "team_post",
+                                            "arguments": json!({"to": "session-cli", "kind": "info", "text": format!("reply from {who}")}).to_string()
+                                        }
+                                    }]
+                                }
+                            }],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 4}
+                        })
+                        .to_string()
+                    };
+                    let mut stream = reader.into_inner();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("penelope-pump-par-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let model = json!({"kind": "openai", "base_url": format!("http://{addr}/v1"), "model": "test-model", "api_key_env": ""});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["roles"]["worker"] = model;
+        store(&ctx, &["alice", "bob"]);
+        crate::teams::create(&ctx, "par", &["alice".into(), "bob".into()], "person").unwrap();
+        // Two independent addressed asks wake both alice and bob concurrently in the same round.
+        crate::teams::post(&ctx, "par", "session-cli", "alice", "ask", "report alpha status").unwrap();
+        crate::teams::post(&ctx, "par", "session-cli", "bob", "ask", "report beta status").unwrap();
+
+        let rep = pump_team(&ctx, "par", 1, None, &mut |_| {}).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(rep["turns"].as_array().map(|a| a.len()), Some(2), "{rep}");
+        let lines = crate::teams::read_lines(&ctx, "par");
+        assert!(lines.iter().any(|l| l.from == "alice" && l.text.contains("reply from alice")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.from == "bob" && l.text.contains("reply from bob")), "{lines:?}");
+        let cursors: Value = serde_json::from_str(
+            &fs::read_to_string(crate::teams::team_dir(&ctx, "par").join("cursors.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(cursors["alice"].as_u64().unwrap_or(0) >= 1 && cursors["bob"].as_u64().unwrap_or(0) >= 1, "{cursors}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

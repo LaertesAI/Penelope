@@ -10,17 +10,20 @@ use crate::sisyphus::{SisyphusMonitor, StepRecord, StrategyAction};
 use crate::speculate::SpeculativeCache;
 use crate::triangle::ast_patch::TransactionalAstPatcher;
 use pub_reexport::*;
-use crate::triangle::backend::{ChatMessage, CompletionRequest, LtpInferenceBackend};
+use crate::triangle::backend::{
+    perform_latent_plug_handoff, ChatMessage, CompletionRequest, LtpInferenceBackend,
+};
 use crate::triangle::dag::{ContractRegistry, DagNode, OwnershipLockTable, ProjectDag};
-use crate::triangle::escalation::escalate_single_slot;
-use crate::triangle::gate::{git_checkpoint, run_module_gate, trace_attribute_mutator_slots};
+use crate::triangle::escalation::{escalate_single_slot_with_check, escalate_single_slot_with_context};
+use crate::triangle::gate::{git_checkpoint, run_module_gate_with_check, trace_attribute_mutator_slots};
 use crate::triangle::metrics::TriangleMetrics;
 use crate::triangle::protocol::{
-    decode_packet, encode_packet, FrameTelemetry, KnowledgePacket, MsgKind, LTP_V2_PROTOCOL,
+    decode_packet, encode_packet, DualModeHandoff, FrameTelemetry, KnowledgePacket,
+    LatentPlugPayload, MsgKind, LPLG_FLAG_SUBQ4, LTP_V2_PROTOCOL,
 };
-use crate::triangle::repair::execute_slot_with_micro_repair;
+use crate::triangle::repair::execute_slot_with_micro_repair_checked;
 use crate::triangle::roles::{TriangleRole, UtisShield};
-use crate::triangle::slots::{ModuleSkeleton, SlotFillConfig};
+use crate::triangle::slots::{ModuleSkeleton, SlotFillConfig, SlotSpec};
 use crate::triangle::store::{ArtifactStore, LtpJournal};
 
 mod pub_reexport {
@@ -32,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -202,6 +206,30 @@ impl LiveWorkerBackend {
     }
 }
 
+fn extract_fenced_code_v1(raw: &str) -> Option<String> {
+    let mut best: Option<&str> = None;
+    let mut rest = raw;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let body_start = after_open.find('\n').map(|i| i + 1).unwrap_or(0);
+        let after_lang = &after_open[body_start..];
+        if let Some(close) = after_lang.find("```") {
+            let block = after_lang[..close].trim();
+            if !block.is_empty() {
+                best = Some(block);
+            }
+            rest = &after_lang[close + 3..];
+        } else {
+            let tail = after_lang.trim();
+            if !tail.is_empty() {
+                best = Some(tail);
+            }
+            break;
+        }
+    }
+    best.map(|s| format!("{s}\n"))
+}
+
 impl WorkerBackend for LiveWorkerBackend {
     fn roles_are_local(&self) -> (bool, bool) {
         (is_local_model_cfg(&self.telemach_model), is_local_model_cfg(&self.nostos_model))
@@ -266,41 +294,83 @@ impl WorkerBackend for LiveWorkerBackend {
         _packet: &KnowledgePacket,
         restored_diff: &Value,
     ) -> Result<(VerifyOutcome, u64), String> {
+        let extracted = restored_diff["diff"].as_str().and_then(extract_fenced_code_v1);
+        let rel_target = sanitize_relative_target(
+            restored_diff["target"].as_str().unwrap_or("src/lib.rs"),
+        );
         if let Some(cmd) = &self.verify_cmd {
-            let out = Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .current_dir(&self.work_root)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("verify command failed to start: {e}"))?;
-            let passed = out.status.success();
-            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
+            let target_abs = self.work_root.join(&rel_target);
+            let mut backup: Option<(PathBuf, Option<Vec<u8>>)> = None;
+            if let Some(ref candidate) = extracted {
+                if let Err(syn_err) = crate::triangle::ast_patch::validate_syntax_string(&target_abs, candidate) {
+                    return Ok((
+                        VerifyOutcome {
+                            passed: false,
+                            output: format!("syntax error in proposed patch for {rel_target}: {syn_err}"),
+                            tool_calls: 1,
+                            confidence_logits: [1.5, 1.8],
+                        },
+                        0,
+                    ));
                 }
-                combined.push_str(&stderr);
+                let prev = std::fs::read(&target_abs).ok();
+                if let Some(parent) = target_abs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&target_abs, candidate.as_bytes()).is_ok() {
+                    backup = Some((target_abs.clone(), prev));
+                }
             }
-            let clipped: String = combined.trim().chars().take(1200).collect();
+            let (code, output, dur) = crate::triangle::repair::run_shell_command_bounded(
+                &self.work_root,
+                cmd,
+                60,
+            );
+            let passed = code == Some(0);
+            if !passed {
+                if let Some((path, prev)) = backup {
+                    match prev {
+                        Some(bytes) => {
+                            let _ = std::fs::write(path, bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+            let clipped: String = output.trim().chars().take(1200).collect();
             return Ok((
                 VerifyOutcome {
                     passed,
                     output: if clipped.is_empty() {
-                        format!("command `{cmd}` exited with {:?}", out.status.code())
+                        format!("command `{cmd}` exited with {:?}", code)
                     } else {
                         clipped
                     },
                     tool_calls: 1,
                     confidence_logits: if passed { [4.5, 0.2] } else { [1.8, 1.4] },
                 },
-                0,
+                dur,
             ));
         }
 
+        if let Some(ref candidate) = extracted {
+            if let Err(syn_err) = crate::triangle::ast_patch::validate_syntax_string(Path::new(&rel_target), candidate) {
+                return Ok((
+                    VerifyOutcome {
+                        passed: false,
+                        output: format!("syntax error in proposed patch: {syn_err}"),
+                        tool_calls: 1,
+                        confidence_logits: [1.6, 1.7],
+                    },
+                    0,
+                ));
+            }
+        }
+
         let prompt = format!(
-            "Verify this proposed change JSON:\n{}",
+            "Verify this proposed change JSON strictly. Set \"passed\": false if anything is truncated, incomplete, or fails requirements:\n{}",
             serde_json::to_string(restored_diff).unwrap_or_default()
         );
         let reply = crate::llm::chat(
@@ -314,7 +384,10 @@ impl WorkerBackend for LiveWorkerBackend {
         let passed = parsed
             .as_ref()
             .and_then(|v| v["passed"].as_bool())
-            .unwrap_or_else(|| !reply.text.to_ascii_lowercase().contains("fail"));
+            .unwrap_or_else(|| {
+                let low = reply.text.to_ascii_lowercase();
+                extracted.is_some() && !low.contains("fail") && !low.contains("missing") && !low.contains("error")
+            });
         let output = parsed
             .as_ref()
             .and_then(|v| v["output"].as_str())
@@ -459,7 +532,45 @@ fn ensure_header_imports_in_skeleton(header_imports: &str, skeleton_code: &str) 
     if missing.is_empty() {
         return skeleton_code.to_string();
     }
-    format!("{}\n\n{}", missing.join("\n"), skeleton_code.trim_start())
+    let trimmed = skeleton_code.trim_start();
+    // Preserve mandatory leading directives (`package ...;`, `#![...]`, `from __future__`, `'use strict'`, shebang)
+    let mut preamble = Vec::new();
+    let mut rest_lines = Vec::new();
+    let mut in_preamble = true;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if in_preamble
+            && (t.is_empty()
+                || t.starts_with("#!")
+                || t.starts_with("#![")
+                || t.starts_with("package ")
+                || t.starts_with("from __future__ ")
+                || t == "'use strict';"
+                || t == "\"use strict\";"
+                || t == "'use client';"
+                || t == "\"use client\";")
+        {
+            preamble.push(line);
+        } else {
+            in_preamble = false;
+            rest_lines.push(line);
+        }
+    }
+    let preamble_clean: Vec<&str> = preamble.into_iter().filter(|l| !l.trim().is_empty()).collect();
+    if preamble_clean.is_empty() {
+        format!("{}\n\n{}", missing.join("\n"), trimmed)
+    } else {
+        format!(
+            "{}\n\n{}\n\n{}",
+            preamble_clean.join("\n"),
+            missing.join("\n"),
+            rest_lines.join("\n").trim_start()
+        )
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +584,10 @@ pub struct LtpV2Config {
     pub one_hop_token_cap: usize,
     pub git_checkpoints: bool,
     pub monolith_baseline_tokens: u64,
+    #[serde(default = "default_true")]
+    pub overwrite_existing_files: bool,
+    #[serde(default)]
+    pub external_check_cmd: Option<String>,
 }
 
 impl Default for LtpV2Config {
@@ -480,13 +595,15 @@ impl Default for LtpV2Config {
         Self {
             max_local_retries: 1,
             slot_budget_tokens: 360,
-            max_continuations: 1,
+            max_continuations: 2,
             initial_temperature: 0.15,
             micro_repair_temperature: 0.35,
             include_file_header: true,
             one_hop_token_cap: 1_500,
             git_checkpoints: true,
             monolith_baseline_tokens: MONOLITH_BASELINE_TOKENS,
+            overwrite_existing_files: true,
+            external_check_cmd: None,
         }
     }
 }
@@ -729,6 +846,7 @@ impl TrianglePipeline {
         let mut succeeded = false;
         let mut local_retries = 0u8;
         let mut prev_error: Option<String> = None;
+        let mut last_diff: Option<String> = None;
 
         // Populate SpeculativeCache dynamically from validated relative orchestrator target path
         let target_path = sanitize_relative_target(infer_target_path(&p1.payload));
@@ -779,6 +897,7 @@ impl TrianglePipeline {
             spec_cache.invalidate_for_write("edit", &ro_args);
 
             let diff_ref = self.store.put("diff", &format!("attempt-{attempt}.diff"), diff_str.as_bytes())?;
+            last_diff = Some(diff_str);
             artifacts.push(diff_ref.hash.clone());
 
             // Journal Telemach -> Nostos diff handoff
@@ -859,7 +978,13 @@ impl TrianglePipeline {
             hop += 1;
             // Fail-closed re-sanitization before sending any local error text back to Cloud Orchestrator.
             let raw_reason = prev_error.clone().unwrap_or_else(|| "confidence/retry limit".into());
-            let esc_shield = self.shield.sanitize_for_cloud(&json!({ "reason": raw_reason }));
+            let esc_shield = self.shield.sanitize_for_cloud(&json!({
+                "task": p0.payload["task"].clone(),
+                "plan": p1.payload["plan"].clone(),
+                "target": target_path,
+                "last_diff": last_diff.clone().unwrap_or_default(),
+                "reason": raw_reason,
+            }));
             _shield_guard.track(esc_shield.redaction_id.clone());
             let mut esc_pkt = KnowledgePacket::new(
                 task_id,
@@ -886,8 +1011,13 @@ impl TrianglePipeline {
         let replayed_delta = entries.len().saturating_sub(baseline_count);
         let packet_loss_count = emitted_frames.saturating_sub(replayed_delta) as u64;
 
-        let saved_tokens = MONOLITH_BASELINE_TOKENS.saturating_sub(cloud_tokens_used);
-        let saved_pct = ((saved_tokens as f64 / MONOLITH_BASELINE_TOKENS as f64) * 1000.0).round() / 10.0;
+        let (saved_tokens, saved_pct) = if !tele_is_local && !nos_is_local {
+            (0, 0.0)
+        } else {
+            let st = MONOLITH_BASELINE_TOKENS.saturating_sub(cloud_tokens_used);
+            let sp = ((st as f64 / MONOLITH_BASELINE_TOKENS as f64) * 1000.0).round() / 10.0;
+            (st, sp)
+        };
         let p50 = TriangleMetrics::percentile_us(&mut frame_latencies_us, 0.50);
         let p99 = TriangleMetrics::percentile_us(&mut frame_latencies_us, 0.99);
         let spec_stats = spec_cache.stats();
@@ -958,6 +1088,816 @@ impl TrianglePipeline {
         self.run_v2_inner(backend, work_root, task_id, plan, cfg, None, 0, None)
     }
 
+    /// Extracts compact 1-hop declarations for symbols imported from existing workspace files
+    /// (`from pkg.mod import Sym`, `from .mod import Sym`, `use crate::mod::Sym`, `from './mod'`).
+    fn extract_imported_workspace_context(
+        work_root: &Path,
+        header_imports: &str,
+        target_rel_path: &str,
+        max_chars: usize,
+    ) -> String {
+        if header_imports.trim().is_empty() {
+            return String::new();
+        }
+        let settled_root = work_root
+            .canonicalize()
+            .unwrap_or_else(|_| work_root.to_path_buf());
+        let target_dir = Path::new(target_rel_path)
+            .parent()
+            .map(|p| work_root.join(p))
+            .unwrap_or_else(|| work_root.to_path_buf());
+
+        let resolve_safe_file = |candidates: Vec<PathBuf>| -> Option<PathBuf> {
+            for cand in candidates {
+                if !cand.is_file() {
+                    continue;
+                }
+                if let Ok(canon) = cand.canonicalize() {
+                    if canon.starts_with(&settled_root) {
+                        return Some(canon);
+                    }
+                }
+            }
+            None
+        };
+
+        let extract_sym_block = |src: &str, sym: &str| -> Option<String> {
+            let lines: Vec<&str> = src.lines().collect();
+            let class_pats = [format!("class {sym}"), format!("struct {sym}"), format!("pub struct {sym}"), format!("interface {sym}")];
+            let fn_pats = [format!("def {sym}("), format!("async def {sym}("), format!("fn {sym}("), format!("pub fn {sym}("), format!("function {sym}(")];
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim_start();
+                let is_class = class_pats.iter().any(|p| {
+                    t.starts_with(p.as_str())
+                        && t[p.len()..].chars().next().map(|c| matches!(c, '(' | ':' | '{' | '<' | ' ')).unwrap_or(true)
+                });
+                let is_fn = fn_pats.iter().any(|p| t.starts_with(p.as_str()));
+                if is_class || is_fn {
+                    let max_lines = if is_class { 15 } else { 4 };
+                    let end = (idx + max_lines).min(lines.len());
+                    return Some(lines[idx..end].join("\n"));
+                }
+            }
+            None
+        };
+
+        let mut chunks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for raw_line in header_imports.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            // Python: `from pkg.mod import Sym1, Sym2` or `from .mod import Sym1`
+            if let Some(rest) = line.strip_prefix("from ") {
+                if let Some((mod_part, sym_part)) = rest.split_once(" import ") {
+                    let mod_name = mod_part.trim();
+                    let sym_clean = sym_part.trim().trim_matches(|c| matches!(c, '(' | ')'));
+                    // JS/TS relative import `... from './mod'` is skipped here cleanly
+                    if mod_name.starts_with('\'') || mod_name.starts_with('"') {
+                        continue;
+                    }
+                    let dots = mod_name.chars().take_while(|c| *c == '.').count();
+                    let mod_tail = &mod_name[dots..];
+                    let base_dir = if dots > 0 {
+                        let mut d = target_dir.clone();
+                        for _ in 1..dots {
+                            if let Some(p) = d.parent() {
+                                d = p.to_path_buf();
+                            }
+                        }
+                        d
+                    } else {
+                        work_root.to_path_buf()
+                    };
+                    let rel_mod = mod_tail.replace('.', "/");
+                    let candidates = if rel_mod.is_empty() {
+                        vec![base_dir.join("__init__.py")]
+                    } else {
+                        vec![
+                            base_dir.join(format!("{rel_mod}.py")),
+                            base_dir.join(&rel_mod).join("__init__.py"),
+                        ]
+                    };
+                    if let Some(file_path) = resolve_safe_file(candidates) {
+                        if let Ok(src) = std::fs::read_to_string(&file_path) {
+                            let rel_label = file_path
+                                .strip_prefix(&settled_root)
+                                .unwrap_or(&file_path)
+                                .to_string_lossy()
+                                .to_string();
+                            for raw_s in sym_clean.split(',') {
+                                let sym = raw_s.split(" as ").next().unwrap_or("").trim();
+                                if sym.is_empty() || sym == "*" || !seen.insert((rel_label.clone(), sym.to_string())) {
+                                    continue;
+                                }
+                                if let Some(block) = extract_sym_block(&src, sym) {
+                                    chunks.push(format!("# Imported `{sym}` from {rel_label}:\n{block}"));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Rust: `use crate::foo::bar;`
+            if let Some(rest) = line.strip_prefix("use crate::") {
+                let cleaned = rest.trim_end_matches(';').trim();
+                if let Some((mod_seg, sym_raw)) = cleaned.rsplit_once("::") {
+                    let mod_rel = mod_seg.replace("::", "/");
+                    let candidates = vec![
+                        work_root.join("src").join(format!("{mod_rel}.rs")),
+                        work_root.join("src").join(&mod_rel).join("mod.rs"),
+                    ];
+                    if let Some(file_path) = resolve_safe_file(candidates) {
+                        if let Ok(src) = std::fs::read_to_string(&file_path) {
+                            let rel_label = file_path
+                                .strip_prefix(&settled_root)
+                                .unwrap_or(&file_path)
+                                .to_string_lossy()
+                                .to_string();
+                            for raw_s in sym_raw.trim_matches(|c| matches!(c, '{' | '}')).split(',') {
+                                let sym = raw_s.split(" as ").next().unwrap_or("").trim();
+                                if sym.is_empty() || !seen.insert((rel_label.clone(), sym.to_string())) {
+                                    continue;
+                                }
+                                if let Some(block) = extract_sym_block(&src, sym) {
+                                    chunks.push(format!("// Imported `{sym}` from {rel_label}:\n{block}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let joined = chunks.join("\n\n");
+        if joined.chars().count() <= max_chars {
+            joined
+        } else {
+            joined.chars().take(max_chars).collect()
+        }
+    }
+
+    /// Normalizes `depends_on` before DAG sorting: maps path references to matching planned node IDs
+    /// Expands a dependency reference (file path, extensionless path, Python dotted module, or
+    /// Rust `crate::mod` path) into safe workspace-relative candidate file paths.
+    fn module_dep_candidates(dep: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let trimmed = dep.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            return out;
+        }
+        let push_rel = |cand: String, vec: &mut Vec<String>| {
+            if !cand.is_empty()
+                && Path::new(&cand)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && !vec.contains(&cand)
+            {
+                vec.push(cand);
+            }
+        };
+        push_rel(trimmed.to_string(), &mut out);
+
+        let slash_base = if trimmed.contains("::") {
+            trimmed
+                .trim_start_matches("crate::")
+                .trim_start_matches("self::")
+                .trim_start_matches("super::")
+                .replace("::", "/")
+        } else if !trimmed.contains('/')
+            && trimmed.contains('.')
+            && !matches!(
+                trimmed.rsplit('.').next(),
+                Some("py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "json" | "toml")
+            )
+        {
+            trimmed.replace('.', "/")
+        } else if trimmed.contains('/')
+            && Path::new(trimmed).extension().is_none()
+        {
+            trimmed.to_string()
+        } else {
+            String::new()
+        };
+
+        if !slash_base.is_empty() {
+            for suffix in [
+                ".py",
+                "/__init__.py",
+                ".rs",
+                "/mod.rs",
+                ".ts",
+                ".tsx",
+                ".js",
+                ".jsx",
+            ] {
+                push_rel(format!("{slash_base}{suffix}"), &mut out);
+            }
+            if trimmed.contains("::") {
+                for suffix in [".rs", "/mod.rs"] {
+                    push_rel(format!("src/{slash_base}{suffix}"), &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Rewrites `depends_on` references that use planned module paths (or dotted/crate module
+    /// notation) instead of `node.id`, strips references to already-existing files on disk
+    /// that were excluded from `modules`, and auto-infers intra-plan DAG edges from `header_imports`.
+    fn normalize_plan_dependencies(work_root: &Path, plan: &mut LtpV2TaskPlan) {
+        let id_set: std::collections::HashSet<String> = plan
+            .modules
+            .iter()
+            .map(|m| m.node.id.trim().to_string())
+            .collect();
+        let path_to_id: HashMap<String, String> = plan
+            .modules
+            .iter()
+            .map(|m| (m.node.path.trim().to_string(), m.node.id.trim().to_string()))
+            .collect();
+        for m in &mut plan.modules {
+            let mut next_deps = Vec::with_capacity(m.node.depends_on.len());
+            let push_unique = |val: String, vec: &mut Vec<String>| {
+                if !vec.contains(&val) {
+                    vec.push(val);
+                }
+            };
+            for raw_dep in &m.node.depends_on {
+                let d = raw_dep.trim();
+                if d.is_empty() || d == m.node.id.trim() {
+                    continue;
+                }
+                if id_set.contains(d) {
+                    push_unique(d.to_string(), &mut next_deps);
+                    continue;
+                }
+                if let Some(mapped_id) = path_to_id.get(d) {
+                    if mapped_id != m.node.id.trim() {
+                        push_unique(mapped_id.clone(), &mut next_deps);
+                    }
+                    continue;
+                }
+                let candidates = Self::module_dep_candidates(d);
+                if let Some(mapped_id) = candidates.iter().find_map(|c| path_to_id.get(c)) {
+                    if mapped_id != m.node.id.trim() {
+                        push_unique(mapped_id.clone(), &mut next_deps);
+                    }
+                    continue;
+                }
+                if candidates.iter().any(|c| work_root.join(c).exists()) {
+                    // Existing workspace file/module already satisfied on disk; omit from DAG edges.
+                    continue;
+                }
+                push_unique(d.to_string(), &mut next_deps);
+            }
+            m.node.depends_on = next_deps;
+        }
+
+        // Auto-infer missing intra-plan edges from module `header_imports` and `skeleton_code`
+        // while verifying no topological cycle is introduced.
+        let path_aliases: Vec<(String, Vec<String>)> = plan
+            .modules
+            .iter()
+            .map(|m| {
+                let norm = m.node.path.trim().replace('\\', "/");
+                let no_ext = norm
+                    .rsplit_once('.')
+                    .map(|(b, _)| b)
+                    .unwrap_or(&norm)
+                    .trim_end_matches("/__init__")
+                    .trim_end_matches("/mod");
+                let dotted = no_ext.replace('/', ".");
+                let crate_mod = no_ext.trim_start_matches("src/").replace('/', "::");
+                let stem = Path::new(no_ext)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut aliases = Vec::new();
+                for a in [dotted, crate_mod, stem, norm] {
+                    if a.len() >= 2 && !aliases.contains(&a) {
+                        aliases.push(a);
+                    }
+                }
+                (m.node.id.trim().to_string(), aliases)
+            })
+            .collect();
+
+        for idx in 0..plan.modules.len() {
+            let cur_id = plan.modules[idx].node.id.trim().to_string();
+            let ext = Path::new(&plan.modules[idx].node.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("py");
+            let combined_src = format!(
+                "{}\n{}",
+                plan.modules[idx].skeleton.header_imports,
+                plan.modules[idx].skeleton.skeleton_code
+            );
+            let imports = crate::triangle::dag::extract_imports(&combined_src, ext);
+            if imports.is_empty() {
+                continue;
+            }
+            for (cand_id, aliases) in &path_aliases {
+                if *cand_id == cur_id || plan.modules[idx].node.depends_on.contains(cand_id) {
+                    continue;
+                }
+                let matches_import = imports.iter().any(|imp| {
+                    aliases.iter().any(|alias| {
+                        let mut from = 0usize;
+                        while let Some(rel) = imp[from..].find(alias.as_str()) {
+                            let pos = from + rel;
+                            let end = pos + alias.len();
+                            let ok_before = pos == 0
+                                || !imp[..pos]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                            let ok_after = end == imp.len()
+                                || !imp[end..]
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                            if ok_before && ok_after {
+                                return true;
+                            }
+                            from = end;
+                        }
+                        false
+                    })
+                });
+                if !matches_import {
+                    continue;
+                }
+                plan.modules[idx].node.depends_on.push(cand_id.clone());
+                let test_dag = ProjectDag {
+                    nodes: plan.modules.iter().map(|m| m.node.clone()).collect(),
+                };
+                if test_dag.topological_order().is_err() {
+                    plan.modules[idx].node.depends_on.pop();
+                }
+            }
+        }
+    }
+
+    /// Compacts source/test file previews by stripping trailing whitespace, collapsing consecutive
+    /// blank lines, and skipping decorative divider comments while preserving code, types, and asserts.
+    fn compact_source_preview(content: &str, max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let mut out_lines = Vec::new();
+        let mut prev_blank = false;
+        for raw_line in content.lines() {
+            let line = raw_line.trim_end();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if !prev_blank && !out_lines.is_empty() {
+                    out_lines.push("");
+                }
+                prev_blank = true;
+                continue;
+            }
+            let is_divider_comment = (trimmed.starts_with('#')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*"))
+                && trimmed
+                    .trim_start_matches(|c: char| matches!(c, '#' | '/' | '*' | ' '))
+                    .trim_end_matches(|c: char| matches!(c, '*' | '/' | ' '))
+                    .chars()
+                    .all(|c| matches!(c, '-' | '=' | '_' | '~' | '*'));
+            if is_divider_comment {
+                continue;
+            }
+            prev_blank = false;
+            out_lines.push(line);
+        }
+        let mut out = String::new();
+        for l in out_lines {
+            let extra = l.chars().count() + usize::from(!out.is_empty());
+            if out.chars().count() + extra > max_chars {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(l);
+        }
+        if out.is_empty() {
+            content.chars().take(max_chars).collect()
+        } else {
+            out
+        }
+    }
+
+    /// Preserves a compact prefix of a test file plus a deduplicated index of all trailing
+    /// test definitions, symbol headers, and assertion signatures if the file exceeds `max_chars`.
+    fn smart_test_preview(content: &str, max_chars: usize) -> String {
+        let full_compact = Self::compact_source_preview(content, usize::MAX);
+        if full_compact.chars().count() <= max_chars || max_chars < 1600 {
+            return Self::compact_source_preview(content, max_chars);
+        }
+        let prefix_budget = max_chars.saturating_sub(1250);
+        let prefix = Self::compact_source_preview(content, prefix_budget);
+        let mut def_lines: Vec<String> = Vec::new();
+        let mut assert_lines: Vec<String> = Vec::new();
+        for raw in full_compact.lines() {
+            let t = raw.trim();
+            if t.is_empty() || prefix.contains(t) {
+                continue;
+            }
+            let is_def = t.starts_with("def test_")
+                || t.starts_with("async def test_")
+                || t.starts_with("def ")
+                || t.starts_with("class ")
+                || t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("test(")
+                || t.starts_with("it(");
+            let is_assert = t.starts_with("assert ")
+                || t.starts_with("assert!(")
+                || t.starts_with("assert_eq!(");
+            if is_def {
+                let s = t.to_string();
+                if !def_lines.contains(&s) {
+                    def_lines.push(s);
+                }
+            } else if is_assert {
+                let s = t.to_string();
+                if !assert_lines.contains(&s) {
+                    assert_lines.push(s);
+                }
+            }
+        }
+        if def_lines.is_empty() && assert_lines.is_empty() {
+            return prefix;
+        }
+        let mut tail = String::from("# Remaining Test & Symbol Index:\n");
+        for line in def_lines.into_iter().chain(assert_lines) {
+            if tail.chars().count() + line.chars().count() + 1 > 1220 {
+                break;
+            }
+            tail.push_str(&line);
+            tail.push('\n');
+        }
+        format!("{prefix}\n\n{tail}")
+    }
+
+    /// Reads a workspace-relative file only if it canonicalizes strictly inside `settled_root` (blocking symlink escapes).
+    fn read_settled_workspace_file(
+        work_root: &Path,
+        settled_root: &Path,
+        rel: &Path,
+    ) -> Option<String> {
+        if rel.is_absolute()
+            || !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let abs = work_root.join(rel);
+        let canon = abs.canonicalize().ok()?;
+        if !canon.starts_with(settled_root) || !canon.is_file() {
+            return None;
+        }
+        std::fs::read_to_string(&canon).ok()
+    }
+
+    /// Reads up to `max_files` safe workspace-relative test files named inside `external_check_cmd`.
+    fn collect_external_test_files(
+        work_root: &Path,
+        external_check_cmd: Option<&str>,
+        max_files: usize,
+    ) -> Vec<(String, String, bool)> {
+        let cmd = external_check_cmd.unwrap_or("").trim();
+        if cmd.is_empty() || max_files == 0 {
+            return Vec::new();
+        }
+        let Ok(settled_root) = work_root.canonicalize() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for tok in cmd.split_whitespace() {
+            if out.len() >= max_files {
+                break;
+            }
+            let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+            if clean.is_empty()
+                || out.iter().any(|(p, _, _): &(String, String, bool)| p == clean)
+            {
+                continue;
+            }
+            if let Some(text) = Self::read_settled_workspace_file(work_root, &settled_root, Path::new(clean)) {
+                out.push((clean.to_string(), text, clean.ends_with(".py")));
+            }
+        }
+        out
+    }
+
+    /// Extracts exported symbols required by `test_src` for the planned `module_path`
+    /// (`from pkg.mod import a, b` and `use crate::mod::{a, b}`).
+    fn extract_required_test_symbols(test_src: &str, module_path: &str) -> Vec<String> {
+        let norm = module_path.trim().replace('\\', "/");
+        let no_ext = norm
+            .rsplit_once('.')
+            .map(|(b, _)| b)
+            .unwrap_or(&norm)
+            .trim_end_matches("/__init__")
+            .trim_end_matches("/mod");
+        let dotted = no_ext.replace('/', ".");
+        let crate_mod = no_ext.trim_start_matches("src/").replace('/', "::");
+        let stem = Path::new(no_ext)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut symbols: Vec<String> = Vec::new();
+        let mut push_sym = |raw: &str| {
+            let tok = raw
+                .trim()
+                .split(" as ")
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let is_upper_const = !tok.is_empty()
+                && tok.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if !tok.is_empty()
+                && tok != "*"
+                && !is_upper_const
+                && !symbols.contains(&tok.to_string())
+            {
+                symbols.push(tok.to_string());
+            }
+        };
+
+        let mut in_paren_import = false;
+        for line in test_src.lines() {
+            let t = line.trim();
+            if in_paren_import {
+                let (part, done) = match t.split_once(')') {
+                    Some((before, _)) => (before, true),
+                    None => (t, false),
+                };
+                for item in part.split(',') {
+                    push_sym(item);
+                }
+                if done {
+                    in_paren_import = false;
+                }
+                continue;
+            }
+            if !dotted.is_empty() {
+                let prefix_full = format!("from {dotted} import ");
+                let prefix_rel = if !stem.is_empty() {
+                    format!("from .{stem} import ")
+                } else {
+                    String::new()
+                };
+                let imported = t
+                    .strip_prefix(&prefix_full)
+                    .or_else(|| if prefix_rel.is_empty() { None } else { t.strip_prefix(&prefix_rel) });
+                if let Some(rest) = imported {
+                    let rest_t = rest.trim();
+                    if let Some(after_open) = rest_t.strip_prefix('(') {
+                        if let Some((inside, _)) = after_open.split_once(')') {
+                            for item in inside.split(',') {
+                                push_sym(item);
+                            }
+                        } else {
+                            for item in after_open.split(',') {
+                                push_sym(item);
+                            }
+                            in_paren_import = true;
+                        }
+                    } else {
+                        for item in rest_t.split(',') {
+                            push_sym(item);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !crate_mod.is_empty() && t.starts_with("use ") {
+                if let Some(pos) = t.find(&format!("{crate_mod}::")) {
+                    let after = &t[pos + crate_mod.len() + 2..];
+                    if let Some(inside) = after.strip_prefix('{').and_then(|s| s.split('}').next()) {
+                        for item in inside.split(',') {
+                            push_sym(item);
+                        }
+                    } else if let Some(single) = after.split(';').next() {
+                        push_sym(single);
+                    }
+                }
+            }
+        }
+        symbols
+    }
+
+    /// Stage-1/2 Plan-Completeness-Guard: checks that every planned module has non-empty slots,
+    /// matches `skeleton_code`, and covers all callable symbols imported by `external_check_cmd`.
+    fn validate_plan_completeness(
+        work_root: &Path,
+        plan: &LtpV2TaskPlan,
+        cfg: &LtpV2Config,
+    ) -> Vec<String> {
+        let mut issues = Vec::new();
+        let test_files = Self::collect_external_test_files(
+            work_root,
+            cfg.external_check_cmd.as_deref(),
+            3,
+        );
+        for m in &plan.modules {
+            if m.skeleton.slots.is_empty() {
+                issues.push(format!(
+                    "module '{}' has 0 function/method slots",
+                    m.node.path
+                ));
+                continue;
+            }
+            for s in &m.skeleton.slots {
+                let fn_name = s.func_name.trim();
+                if fn_name.is_empty() || !m.skeleton.skeleton_code.contains(fn_name) {
+                    issues.push(format!(
+                        "slot '{}' (`{}`) is missing from skeleton_code of '{}'",
+                        s.slot_id, fn_name, m.node.path
+                    ));
+                }
+            }
+            for (_, test_src, _) in &test_files {
+                for sym in Self::extract_required_test_symbols(test_src, &m.node.path) {
+                    let in_slots = m.skeleton.slots.iter().any(|s| {
+                        s.func_name.trim() == sym || s.class_name.as_deref().map(str::trim) == Some(sym.as_str())
+                    });
+                    let in_class_decl = m.skeleton.skeleton_code.contains(&format!("class {sym}"))
+                        || m.skeleton.skeleton_code.contains(&format!("struct {sym}"))
+                        || m.skeleton.skeleton_code.contains(&format!("enum {sym}"));
+                    if !in_slots && !in_class_decl {
+                        issues.push(format!(
+                            "external test imports required symbol `{sym}` from '{}', but it is missing from planned skeleton/slots",
+                            m.node.path
+                        ));
+                    }
+                }
+            }
+        }
+        issues
+    }
+
+    /// Extracts matching external unit tests for `func_name` directly from the workspace test files
+    /// referenced by `external_check_cmd` (0 cloud tokens), including indented `unittest.TestCase` methods.
+    fn extract_external_slot_tests(
+        work_root: &Path,
+        external_check_cmd: Option<&str>,
+        func_name: &str,
+        max_chars: usize,
+    ) -> String {
+        let func = func_name.trim();
+        if func.is_empty() || max_chars == 0 {
+            return String::new();
+        }
+        let test_files = Self::collect_external_test_files(work_root, external_check_cmd, 3);
+        if test_files.is_empty() {
+            return String::new();
+        }
+        let call_pat = format!("{func}(");
+        let mut matched_blocks: Vec<String> = Vec::new();
+
+        for (_, text, is_py) in test_files {
+            let lines: Vec<&str> = text.lines().collect();
+            if is_py {
+                let mut i = 0usize;
+                while i < lines.len() {
+                    let line = lines[i];
+                    let t = line.trim_start();
+                    let ind = line.len().saturating_sub(t.len());
+                    if t.starts_with("def test_") || t.starts_with("async def test_") {
+                        let mut end = i + 1;
+                        while end < lines.len() {
+                            let nxt = lines[end];
+                            let nt = nxt.trim_start();
+                            let n_ind = nxt.len().saturating_sub(nt.len());
+                            if !nt.is_empty()
+                                && (n_ind < ind
+                                    || (n_ind == ind
+                                        && (nt.starts_with("def ")
+                                            || nt.starts_with("async def ")
+                                            || nt.starts_with("class ")
+                                            || nt.starts_with('@'))))
+                            {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        let raw_block = lines[i..end]
+                            .iter()
+                            .map(|l| {
+                                if l.len() >= ind && l[..ind].chars().all(|c| c == ' ') {
+                                    &l[ind..]
+                                } else {
+                                    l.trim_end()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .trim_end()
+                            .to_string();
+                        if t.contains(func) || raw_block.contains(&call_pat) {
+                            matched_blocks.push(raw_block);
+                        }
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+            } else {
+                let mut i = 0usize;
+                while i < lines.len() {
+                    let t = lines[i].trim_start();
+                    let is_test_start = t.starts_with("fn test")
+                        || t.starts_with("async fn test")
+                        || t.starts_with("test(")
+                        || t.starts_with("it(")
+                        || t.starts_with("void test");
+                    if is_test_start {
+                        let mut depth: i32 = 0;
+                        let mut saw_open = false;
+                        let mut end = i;
+                        while end < lines.len() {
+                            for ch in lines[end].chars() {
+                                if ch == '{' {
+                                    depth += 1;
+                                    saw_open = true;
+                                } else if ch == '}' {
+                                    depth -= 1;
+                                }
+                            }
+                            end += 1;
+                            if saw_open && depth <= 0 {
+                                break;
+                            }
+                        }
+                        let block = lines[i..end].join("\n").trim_end().to_string();
+                        if t.contains(func) || block.contains(&call_pat) {
+                            matched_blocks.push(block);
+                        }
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        let joined = matched_blocks.join("\n\n");
+        if joined.chars().count() <= max_chars {
+            joined
+        } else {
+            joined.chars().take(max_chars).collect()
+        }
+    }
+
+    /// Extracts bounded workspace-relative file previews explicitly named in `task`/`prompt`
+    /// while rejecting absolute paths and `..` traversal.
+    fn extract_prompt_referenced_files(
+        work_root: &Path,
+        raw_task: &Value,
+        skip_path: Option<&str>,
+        max_files: usize,
+        max_chars: usize,
+    ) -> serde_json::Map<String, Value> {
+        let mut refs = serde_json::Map::new();
+        let prompt_text = raw_task["task"]
+            .as_str()
+            .or_else(|| raw_task["prompt"].as_str())
+            .unwrap_or("");
+        let Ok(settled_root) = work_root.canonicalize() else {
+            return refs;
+        };
+        for tok in prompt_text.split_whitespace() {
+            if refs.len() >= max_files {
+                break;
+            }
+            let clean = tok.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '`')
+            });
+            if clean.is_empty() || !clean.contains('.') || refs.contains_key(clean) {
+                continue;
+            }
+            if skip_path == Some(clean) {
+                continue;
+            }
+            if let Some(content) = Self::read_settled_workspace_file(work_root, &settled_root, Path::new(clean)) {
+                let preview = Self::compact_source_preview(&content, max_chars);
+                refs.insert(clean.to_string(), json!(preview));
+            }
+        }
+        refs
+    }
+
     /// Generates an `LtpV2TaskPlan` (DAG + skeletons + per-slot unit tests + module integration tests)
     /// using the `Orchestrator` after `UtisShield` sanitization, then executes `run_v2`.
     pub fn plan_and_run_v2(
@@ -969,42 +1909,220 @@ impl TrianglePipeline {
         cfg: &LtpV2Config,
     ) -> Result<TriangleRunResult, String> {
         self.check_guard()?;
-        let shielded = self.shield.sanitize_for_cloud(&raw_task);
+        let settled_root = work_root.canonicalize().ok();
+        let existing_files = crate::files::workspace_files(&work_root.to_string_lossy(), 35);
+        let mut enriched_task = raw_task.clone();
+        if let Some(obj) = enriched_task.as_object_mut() {
+            if !existing_files.is_empty() {
+                obj.insert("existing_files".to_string(), json!(existing_files));
+            }
+            obj.insert("overwrite_existing_files".to_string(), json!(cfg.overwrite_existing_files));
+            let mut ext_test_path = None::<String>;
+            if let Some(cmd) = cfg.external_check_cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                obj.insert("external_check_cmd".to_string(), json!(cmd));
+                // Include up to one compact referenced test file from the check command so skeletons match its contract.
+                if let Some(ref s_root) = settled_root {
+                    for tok in cmd.split_whitespace() {
+                        let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+                        if !clean.is_empty() {
+                            if let Some(content) = Self::read_settled_workspace_file(work_root, s_root, Path::new(clean)) {
+                                let preview = Self::smart_test_preview(&content, 7000);
+                                ext_test_path = Some(clean.to_string());
+                                obj.insert(
+                                    "external_test_file".to_string(),
+                                    json!({ "path": clean, "content": preview }),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let referenced = Self::extract_prompt_referenced_files(
+                work_root,
+                &raw_task,
+                ext_test_path.as_deref(),
+                3,
+                2200,
+            );
+            if !referenced.is_empty() {
+                obj.insert("referenced_files".to_string(), Value::Object(referenced));
+            }
+            if cfg.overwrite_existing_files && !existing_files.is_empty() {
+                let mut existing_sources = serde_json::Map::new();
+                if let Some(ref s_root) = settled_root {
+                    for rel in &existing_files {
+                        if existing_sources.len() >= 3 {
+                            break;
+                        }
+                        if ext_test_path.as_deref() == Some(rel.as_str()) {
+                            continue;
+                        }
+                        if let Some(content) = Self::read_settled_workspace_file(work_root, s_root, Path::new(rel)) {
+                            let preview = Self::compact_source_preview(&content, 2800);
+                            existing_sources.insert(rel.clone(), json!(preview));
+                        }
+                    }
+                }
+                if !existing_sources.is_empty() {
+                    obj.insert("existing_sources".to_string(), Value::Object(existing_sources));
+                }
+            }
+        }
+        let shielded = self.shield.sanitize_for_cloud(&enriched_task);
         let _shield_guard = ShieldEvictGuard::new(&self.shield, shielded.redaction_id.clone());
-        let prompt_str = serde_json::to_string_pretty(&shielded.value).unwrap_or_default();
-        let system = "You are the LTP v2 Orchestrator. Return ONLY a single valid JSON object (no markdown prose) matching: \
-{\"task\":\"short summary\",\"modules\":[{\"node\":{\"id\":\"...\",\"path\":\"...\",\"depends_on\":[],\"summary\":\"...\",\"language\":\"python\"},\
-\"skeleton\":{\"file_path\":\"...\",\"header_imports\":\"...\",\"skeleton_code\":\"...\",\"slots\":[{\"slot_id\":\"...\",\"file_path\":\"...\",\"class_name\":null,\"func_name\":\"...\",\"signature\":\"def ...:\",\"indent\":\"\",\"description\":\"...\",\"unit_test_code\":\"...\"}],\"module_integration_test\":\"...\"}}]}. \
-Do NOT write function implementations inside skeleton_code (use `pass` stubs). Keep unit_test_code and module_integration_test short single-line assertions.";
+        let prompt_str = serde_json::to_string(&shielded.value).unwrap_or_default();
+        let system = "You are the LTP v2 Orchestrator. Pick the real target language from the prompt/existing_files and return ONLY a single valid JSON object (no markdown prose) matching: \
+{\"task\":\"short summary\",\"modules\":[{\"node\":{\"id\":\"...\",\"path\":\"...\",\"depends_on\":[],\"summary\":\"...\",\"language\":\"python|rust|typescript|javascript|java|go\"},\
+\"skeleton\":{\"file_path\":\"...\",\"header_imports\":\"...\",\"skeleton_code\":\"...\",\"slots\":[{\"slot_id\":\"...\",\"file_path\":\"...\",\"class_name\":null,\"func_name\":\"...\",\"signature\":\"...\",\"indent\":\"\",\"description\":\"...\",\"unit_test_code\":\"...\"}],\"module_integration_test\":\"...\"}}]}. \
+Generate every NEW target module requested in the prompt inside \"modules\" with complete skeleton and function slots; NEVER return an empty \"modules\": [] array when the requested target file is not yet in `existing_files`. Do NOT invent new modules for files already listed in `existing_files` unless `overwrite_existing_files` is true. Preserve exact function names, return dict keys, rounding rules, parameter types and function signatures from `existing_sources`, `referenced_files` and `external_test_file`. Every Python slot.signature MUST start with 'def ' or 'async def ' matching skeleton_code. Keep slot descriptions concise (<= 25 words) and unit_test_code to 1-2 short asserts. Do NOT write function implementations inside skeleton_code (use minimal stubs like `pass`, `todo!()`, `throw new Error('todo')`, or `throw new UnsupportedOperationException()`). Keep unit_test_code and module_integration_test short standalone top-level assert statements (NEVER use `self.assert*` and NEVER write shell commands like `python3 -m unittest` in module_integration_test).";
 
-        let resp = backend.complete(&CompletionRequest {
+        let mut resp = backend.complete(&CompletionRequest {
             role: TriangleRole::Orchestrator,
             system: system.to_string(),
-            messages: vec![ChatMessage::user(prompt_str)],
+            messages: vec![ChatMessage::user(prompt_str.clone())],
             assistant_prefill: None,
             stop: Vec::new(),
             max_tokens: 8192,
             temperature: 0.1,
+            latent_plug_id: None,
         })?;
+        let mut total_plan_in = resp.in_tokens;
+        let mut total_plan_out = resp.out_tokens;
+        let mut total_plan_ms = resp.latency_ms;
 
-        let plan_json = parse_json_or_raw(&resp.text)
-            .ok_or_else(|| {
-                let tail: String = resp.text.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
-                format!("orchestrator returned invalid LTP v2 DAG plan JSON (finish={}, len={}): tail={tail}", resp.finish_reason, resp.text.len())
-            })?;
-        let plan: LtpV2TaskPlan = serde_json::from_value(plan_json)
-            .map_err(|e| format!("parse LTP v2 TaskPlan: {e}"))?;
+        let mut parsed_plan = match parse_json_or_raw(&resp.text)
+            .and_then(|v| serde_json::from_value::<LtpV2TaskPlan>(v).ok())
+            .filter(|p| !p.modules.is_empty())
+        {
+            Some(p) => p,
+            None => {
+                // One targeted JSON/non-empty-DAG repair retry before failing back to interactive chat.
+                let fix_prompt = format!(
+                    "Your previous LTP v2 DAG plan output was invalid JSON, incomplete, or had an empty \"modules\": [] array (finish={}). Output ONLY the complete repaired JSON object with at least one module entry in \"modules\" (non-empty skeleton and slots) for the requested module(s):\n\nPrevious tail:\n{}\n\nTask:\n{}",
+                    resp.finish_reason,
+                    resp.text.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect::<String>(),
+                    prompt_str
+                );
+                resp = backend.complete(&CompletionRequest {
+                    role: TriangleRole::Orchestrator,
+                    system: system.to_string(),
+                    messages: vec![ChatMessage::user(fix_prompt)],
+                    assistant_prefill: None,
+                    stop: Vec::new(),
+                    max_tokens: 8192,
+                    temperature: 0.05,
+                    latent_plug_id: None,
+                })?;
+                total_plan_in += resp.in_tokens;
+                total_plan_out += resp.out_tokens;
+                total_plan_ms += resp.latency_ms;
+                let repaired_json = parse_json_or_raw(&resp.text).ok_or_else(|| {
+                    let tail: String = resp.text.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+                    format!("orchestrator returned invalid LTP v2 DAG plan JSON (finish={}, len={}): tail={tail}", resp.finish_reason, resp.text.len())
+                })?;
+                let repaired_plan = serde_json::from_value::<LtpV2TaskPlan>(repaired_json)
+                    .map_err(|e| format!("parse LTP v2 TaskPlan: {e}"))?;
+                if repaired_plan.modules.is_empty() {
+                    return Err("LTP v2 Orchestrator returned empty modules list (0 DAG nodes planned).".into());
+                }
+                repaired_plan
+            }
+        };
+        Self::normalize_plan_dependencies(work_root, &mut parsed_plan);
+
+        let completeness_issues = Self::validate_plan_completeness(work_root, &parsed_plan, cfg);
+        if !completeness_issues.is_empty() {
+            let current_json = serde_json::to_string(&parsed_plan).unwrap_or_default();
+            let guard_prompt = format!(
+                "PLAN COMPLETENESS GUARD FAILED before execution. Fix ALL missing slots/functions in your LTP v2 JSON plan and return ONLY the complete updated JSON object:\nIssues:\n- {}\n\nCurrent Plan JSON:\n{}",
+                completeness_issues.join("\n- "),
+                current_json
+            );
+            if let Ok(guard_resp) = backend.complete(&CompletionRequest {
+                role: TriangleRole::Orchestrator,
+                system: system.to_string(),
+                messages: vec![ChatMessage::user(guard_prompt)],
+                assistant_prefill: None,
+                stop: Vec::new(),
+                max_tokens: 8192,
+                temperature: 0.05,
+                latent_plug_id: None,
+            }) {
+                total_plan_in += guard_resp.in_tokens;
+                total_plan_out += guard_resp.out_tokens;
+                total_plan_ms += guard_resp.latency_ms;
+                if let Some(fixed_plan) = parse_json_or_raw(&guard_resp.text)
+                    .and_then(|v| serde_json::from_value::<LtpV2TaskPlan>(v).ok())
+                    .filter(|p| !p.modules.is_empty())
+                {
+                    let mut fixed_plan = fixed_plan;
+                    Self::normalize_plan_dependencies(work_root, &mut fixed_plan);
+                    let remaining = Self::validate_plan_completeness(work_root, &fixed_plan, cfg);
+                    if remaining.len() <= completeness_issues.len() {
+                        parsed_plan = fixed_plan;
+                    }
+                }
+            }
+        }
+
+        // Pre-flight check existing-file collisions BEFORE creating/touching any file on disk.
+        if !cfg.overwrite_existing_files {
+            for m in &parsed_plan.modules {
+                let existing = work_root.join(&m.node.path);
+                if existing.is_file()
+                    && std::fs::metadata(&existing).map(|meta| meta.len() > 0).unwrap_or(false)
+                {
+                    return Err(format!(
+                        "EXISTING_FILE_GUARD: '{}' exists and is non-empty; call telemach_code + edit for surgical changes to existing files (or pass overwrite_existing: true only for full rewrites).",
+                        m.node.path
+                    ));
+                }
+            }
+        }
 
         self.run_v2_inner(
             backend,
             work_root,
             task_id,
-            &plan,
+            &parsed_plan,
             cfg,
             Some(&shielded.redaction_id),
-            resp.in_tokens + resp.out_tokens,
-            Some((resp.in_tokens, resp.out_tokens, resp.latency_ms)),
+            total_plan_in + total_plan_out,
+            Some((total_plan_in, total_plan_out, total_plan_ms)),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_verified_feedback(
+        &self,
+        task_id: &str,
+        slot: &SlotSpec,
+        language: &str,
+        prompt: &str,
+        failed_code: Option<&str>,
+        traceback: Option<&str>,
+        verified_code: &str,
+        resolved_by: &str,
+        contract_hash: Option<&str>,
+    ) -> Option<crate::triangle::protocol::ContextRef> {
+        let rec = json!({
+            "schema": "ltp.feedback.v1",
+            "task_id": task_id,
+            "slot_id": slot.slot_id,
+            "file_path": slot.file_path,
+            "language": language,
+            "signature": slot.signature,
+            "prompt": prompt,
+            "failed_code": failed_code,
+            "traceback": traceback,
+            "verified_code": verified_code,
+            "resolved_by": resolved_by,
+            "contract_hash": contract_hash,
+            "verified": true,
+        });
+        let bytes = serde_json::to_vec(&rec).ok()?;
+        self.store.put("verified_feedback", &slot.slot_id, &bytes).ok()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1020,6 +2138,9 @@ Do NOT write function implementations inside skeleton_code (use `pass` stubs). K
         plan_frame_stats: Option<(u64, u64, u64)>,
     ) -> Result<TriangleRunResult, String> {
         self.check_guard()?;
+        if plan.modules.is_empty() {
+            return Err("LTP v2 plan contains 0 modules; refusing empty build.".into());
+        }
 
         let dag = ProjectDag {
             nodes: plan.modules.iter().map(|m| m.node.clone()).collect(),
@@ -1124,285 +2245,637 @@ Do NOT write function implementations inside skeleton_code (use `pass` stubs). K
             slot_budget_tokens: cfg.slot_budget_tokens,
             max_continuations: cfg.max_continuations,
             temperature: cfg.initial_temperature,
+            latent_plug_id: None,
         };
         let escalation_role = TriangleRole::CloudWorker;
 
         let mut all_succeeded = true;
         let mut module_results: Vec<Value> = Vec::new();
+        let total_nodes = ordered_nodes.len();
+        let dag_waves = dag.waves()?;
+        let max_par = crate::workflows::default_max_parallel().max(1);
+        let mut completed_so_far = 0usize;
 
-        for node in &ordered_nodes {
-            let mod_plan = by_id[node.id.as_str()];
-            let _lock = locks.acquire(&node.path)?;
-            let merged_skeleton = ensure_header_imports_in_skeleton(
-                &mod_plan.skeleton.header_imports,
-                &mod_plan.skeleton.skeleton_code,
-            );
-            patcher.init_file(work_root, &node.path, &merged_skeleton)?;
+        struct PendingFrame {
+            kind: MsgKind,
+            from: String,
+            to: String,
+            payload: Value,
+            tele: FrameTelemetry,
+        }
 
-            let mut effective_skeleton = mod_plan.skeleton.clone();
-            effective_skeleton.skeleton_code = merged_skeleton.clone();
-            for slot in &mut effective_skeleton.slots {
-                if let Some(real_indent) =
-                    crate::triangle::ast_patch::detect_slot_indent(&merged_skeleton, slot)
-                {
-                    slot.indent = real_indent;
-                }
-            }
+        struct NodeOutcome<'a> {
+            node: &'a DagNode,
+            node_patcher: TransactionalAstPatcher,
+            frames: Vec<PendingFrame>,
+            gate_res: crate::triangle::gate::ModuleGateResult,
+            slot_errors: Vec<String>,
+            dep_hash: Option<String>,
+            telemach_tokens: u64,
+            cloud_worker_tokens: u64,
+            orchestrator_tokens: u64,
+            local_tokens_used: u64,
+            cloud_tokens_used: u64,
+            local_slots_passed: usize,
+            micro_repaired_slots: usize,
+            escalated_slots: usize,
+            continuations_used: usize,
+            effective_skeleton: ModuleSkeleton,
+            escalated_in_slot_loop: std::collections::HashSet<String>,
+        }
 
-            let one_hop_ctx = contracts.build_1hop_subgraph(node, cfg.one_hop_token_cap);
-            let mut dep_hash = node
-                .depends_on
-                .last()
-                .and_then(|d| contracts.get(d))
-                .map(|c| c.contract_hash.clone());
-
-            for slot in &effective_skeleton.slots {
-                let local_res = execute_slot_with_micro_repair(
-                    backend,
-                    &mut patcher,
-                    work_root,
-                    &effective_skeleton,
-                    slot,
-                    &one_hop_ctx,
-                    cfg.max_local_retries,
-                    &slot_cfg,
-                    cfg.micro_repair_temperature,
-                )?;
-
-                for att in &local_res.attempts {
-                    let tot = att.in_tokens + att.out_tokens;
-                    telemach_tokens += tot;
-                    if backend.role_is_local(att.role) {
-                        local_tokens_used += tot;
-                    } else {
-                        cloud_tokens_used += tot;
-                    }
-                    continuations_used += usize::from(att.continuations_used);
-                    emit_frame(
-                        MsgKind::DiffProposal,
-                        "telemach",
-                        "nostos",
-                        json!({ "slot": slot.slot_id, "file": node.path }),
-                        FrameTelemetry {
-                            role: "telemach".into(),
-                            slot_id: Some(slot.slot_id.clone()),
-                            in_tokens: att.in_tokens,
-                            out_tokens: att.out_tokens,
-                            escalated: false,
-                            latency_ms: att.latency_ms,
-                            contract_hash: dep_hash.clone(),
-                        },
-                        &mut hop,
-                        &mut last_hash,
-                        &mut frame_latencies_us,
-                        &mut emitted_frames,
-                    )?;
-                }
-
-                // Refresh live skeleton_code so subsequent class methods see `__init__` attributes & updated code.
-                if let Some(latest) = patcher.last_valid_snapshot(work_root, &node.path) {
-                    effective_skeleton.skeleton_code = latest.to_string();
-                }
-
-                if local_res.passed_locally {
-                    local_slots_passed += 1;
-                    if local_res.micro_repaired {
-                        micro_repaired_slots += 1;
-                    }
-                } else {
-                    // Single-slot escalation: ONLY this broken function slot goes to CloudWorker/Orchestrator.
-                    let raw_err = local_res
-                        .last_error
-                        .unwrap_or_else(|| "slot test failed after max_local_retries".into());
-                    let shielded_err = self.shield.sanitize_for_cloud(&json!({ "error": raw_err }));
-                    let esc_err_text = shielded_err.value["error"].as_str().unwrap_or("slot failed").to_string();
-                    self.shield.evict(&shielded_err.redaction_id);
-
-                    let esc = escalate_single_slot(
-                        backend,
-                        &mut patcher,
-                        work_root,
-                        &effective_skeleton,
-                        slot,
-                        &one_hop_ctx,
-                        &esc_err_text,
-                        escalation_role,
-                        &slot_cfg,
-                    )?;
-                    let esc_tok = esc.in_tokens + esc.out_tokens;
-                    if escalation_role == TriangleRole::CloudWorker {
-                        cloud_worker_tokens += esc_tok;
-                    } else {
-                        orchestrator_tokens += esc_tok;
-                    }
-                    if !backend.role_is_local(esc.role_used) {
-                        cloud_tokens_used += esc_tok;
-                    } else {
-                        local_tokens_used += esc_tok;
-                    }
-                    escalated_slots += 1;
-                    continuations_used += usize::from(esc.continuations_used);
-                    if let Some(latest) = patcher.last_valid_snapshot(work_root, &node.path) {
-                        effective_skeleton.skeleton_code = latest.to_string();
-                    }
-                    emit_frame(
-                        MsgKind::Escalation,
-                        esc.role_used.as_str(),
-                        "nostos",
-                        json!({ "slot": slot.slot_id, "passed": esc.test_passed, "scope": "single-slot" }),
-                        FrameTelemetry {
-                            role: esc.role_used.as_str().to_string(),
-                            slot_id: Some(slot.slot_id.clone()),
-                            in_tokens: esc.in_tokens,
-                            out_tokens: esc.out_tokens,
-                            escalated: true,
-                            latency_ms: esc.latency_ms,
-                            contract_hash: dep_hash.clone(),
-                        },
-                        &mut hop,
-                        &mut last_hash,
-                        &mut frame_latencies_us,
-                        &mut emitted_frames,
-                    )?;
-                }
-            }
-
-            // Hard Module Integration Gate (Nostos deterministic compiler + integration test)
-            let mut gate_res = run_module_gate(work_root, &effective_skeleton);
-            if !gate_res.passed && !effective_skeleton.slots.is_empty() {
-                // Layer 4b AST Attribute-Mutator Tracer: identify exact offending slot(s) and escalate ONLY those
-                let cur_src = std::fs::read_to_string(work_root.join(&node.path)).unwrap_or_default();
-                let mut traced = trace_attribute_mutator_slots(&cur_src, &gate_res.output, &effective_skeleton.slots);
-                if traced.is_empty() {
-                    // Fallback: prefer exact traceback `in <func_name>` match before last slot
-                    if let Some(s) = effective_skeleton
-                        .slots
-                        .iter()
-                        .find(|s| gate_res.output.contains(&format!("in {}", s.func_name)))
-                        .or_else(|| {
-                            effective_skeleton
-                                .slots
-                                .iter()
-                                .find(|s| gate_res.output.contains(&s.func_name))
-                        })
-                        .or_else(|| effective_skeleton.slots.last())
-                    {
-                        traced.push(s.slot_id.clone());
+        'waves: for wave in dag_waves {
+            for batch in wave.chunks(max_par) {
+                let mut batch_locks = Vec::with_capacity(batch.len());
+                for node in batch {
+                    batch_locks.push(locks.acquire(&node.path)?);
+                    if !cfg.overwrite_existing_files {
+                        let existing = work_root.join(&node.path);
+                        if existing.is_file()
+                            && std::fs::metadata(&existing).map(|m| m.len() > 0).unwrap_or(false)
+                        {
+                            return Err(format!(
+                                "EXISTING_FILE_GUARD: '{}' exists and is non-empty; call telemach_code + edit for surgical changes to existing files (or pass overwrite_existing: true only for full rewrites).",
+                                node.path
+                            ));
+                        }
                     }
                 }
-                for guilty_id in traced.into_iter().take(1) {
-                    if let Some(guilty_slot) = effective_skeleton.slots.iter().find(|s| s.slot_id == guilty_id) {
-                        let shielded_tb = self.shield.sanitize_for_cloud(&json!({ "traceback": gate_res.output }));
-                        let tb_text = shielded_tb.value["traceback"].as_str().unwrap_or("module gate failed").to_string();
-                        self.shield.evict(&shielded_tb.redaction_id);
 
-                        let esc = escalate_single_slot(
-                            backend,
-                            &mut patcher,
+                let is_final_batch = completed_so_far + batch.len() == total_nodes;
+                let run_deferred_external = is_final_batch && batch.len() > 1 && cfg.external_check_cmd.is_some();
+
+                let mut batch_results: Vec<Result<NodeOutcome<'_>, String>> = Vec::with_capacity(batch.len());
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(batch.len());
+                    for (pos, &node) in batch.iter().enumerate() {
+                        let mod_plan = by_id[node.id.as_str()];
+                        let contracts_ref = &contracts;
+                        let slot_cfg_ref = &slot_cfg;
+                        let node_external_check = if is_final_batch && !run_deferred_external && pos + 1 == batch.len() {
+                            cfg.external_check_cmd.as_deref()
+                        } else {
+                            None
+                        };
+                        handles.push(scope.spawn(move || -> Result<NodeOutcome<'_>, String> {
+                            let mut node_patcher = TransactionalAstPatcher::default();
+                            let merged_skeleton = ensure_header_imports_in_skeleton(
+                                &mod_plan.skeleton.header_imports,
+                                &mod_plan.skeleton.skeleton_code,
+                            );
+                            node_patcher.init_file(work_root, &node.path, &merged_skeleton)?;
+
+                            let mut effective_skeleton = mod_plan.skeleton.clone();
+                            effective_skeleton.skeleton_code = merged_skeleton.clone();
+                            for slot in &mut effective_skeleton.slots {
+                                if let Some(real_indent) =
+                                    crate::triangle::ast_patch::detect_slot_indent(&merged_skeleton, slot)
+                                {
+                                    slot.indent = real_indent;
+                                }
+                                if let Some(real_sig) =
+                                    crate::triangle::ast_patch::detect_slot_signature(&merged_skeleton, slot)
+                                {
+                                    let trimmed = slot.signature.trim();
+                                    let is_py = slot.file_path.trim().ends_with(".py");
+                                    let needs_repair = trimmed.is_empty()
+                                        || if is_py {
+                                            !trimmed.starts_with("def ") && !trimmed.starts_with("async def ")
+                                        } else {
+                                            !["fn ", "pub ", "async ", "unsafe ", "function ", "export ", "func ", "public ", "private ", "protected ", "static "]
+                                                .iter()
+                                                .any(|p| trimmed.starts_with(p))
+                                        };
+                                    if needs_repair {
+                                        slot.signature = real_sig;
+                                    }
+                                }
+                                if slot.external_test_context.trim().is_empty() {
+                                    let ext_ctx = Self::extract_external_slot_tests(
+                                        work_root,
+                                        cfg.external_check_cmd.as_deref(),
+                                        &slot.func_name,
+                                        1100,
+                                    );
+                                    if !ext_ctx.is_empty() {
+                                        slot.external_test_context = ext_ctx;
+                                    }
+                                }
+                            }
+
+                            let dag_ctx = contracts_ref.build_1hop_subgraph(node, cfg.one_hop_token_cap);
+                            let imported_ctx = Self::extract_imported_workspace_context(
+                                work_root,
+                                &effective_skeleton.header_imports,
+                                &node.path,
+                                900,
+                            );
+                            let one_hop_raw = match (dag_ctx.trim().is_empty(), imported_ctx.trim().is_empty()) {
+                                (true, true) => String::new(),
+                                (false, true) => dag_ctx,
+                                (true, false) => imported_ctx,
+                                (false, false) => format!("{dag_ctx}\n\n{imported_ctx}"),
+                            };
+                            let one_hop_ctx = Self::compact_source_preview(&one_hop_raw, 4800);
+                            let dep_hash = contracts_ref.compose_upstream_hash(&node.depends_on);
+
+                            let mut frames: Vec<PendingFrame> = Vec::new();
+                            let mut node_slot_cfg = slot_cfg_ref.clone();
+                            let ctx_bytes = one_hop_ctx.as_bytes();
+                            let plug_bytes = ctx_bytes[..ctx_bytes.len().min(4096)].to_vec();
+                            let k_tokens = ((one_hop_ctx.len() / 4).clamp(1, u16::MAX as usize)) as u16;
+                            let plug_payload = LatentPlugPayload::new(LPLG_FLAG_SUBQ4, k_tokens, 64, plug_bytes);
+                            let handoff = perform_latent_plug_handoff(
+                                backend,
+                                TriangleRole::Utis,
+                                TriangleRole::Telemach,
+                                &plug_payload,
+                                false,
+                            );
+                            match handoff.mode {
+                                DualModeHandoff::WhiteBoxLatentPlug if handoff.plug_id.is_some() => {
+                                    node_slot_cfg.latent_plug_id = handoff.plug_id.clone();
+                                    frames.push(PendingFrame {
+                                        kind: MsgKind::LatentPlug,
+                                        from: "utis".into(),
+                                        to: "telemach".into(),
+                                        payload: json!({
+                                            "node": node.id,
+                                            "mode": "WhiteBoxLatentPlug",
+                                            "plug_id": handoff.plug_id,
+                                        }),
+                                        tele: FrameTelemetry {
+                                            role: "utis".into(),
+                                            slot_id: None,
+                                            in_tokens: 0,
+                                            out_tokens: 0,
+                                            escalated: false,
+                                            latency_ms: 0,
+                                            contract_hash: dep_hash.clone(),
+                                        },
+                                    });
+                                }
+                                _ => {
+                                    frames.push(PendingFrame {
+                                        kind: MsgKind::ContextDelta,
+                                        from: "utis".into(),
+                                        to: "telemach".into(),
+                                        payload: json!({
+                                            "node": node.id,
+                                            "mode": "HybridLtpV2PreWarm",
+                                            "fallback_reason": handoff.fallback_reason,
+                                        }),
+                                        tele: FrameTelemetry {
+                                            role: "utis".into(),
+                                            slot_id: None,
+                                            in_tokens: 0,
+                                            out_tokens: 0,
+                                            escalated: false,
+                                            latency_ms: 0,
+                                            contract_hash: dep_hash.clone(),
+                                        },
+                                    });
+                                }
+                            }
+
+                            let mut w_telemach_tokens = 0u64;
+                            let mut w_cloud_worker_tokens = 0u64;
+                            let mut w_orchestrator_tokens = 0u64;
+                            let mut w_local_tokens_used = 0u64;
+                            let mut w_cloud_tokens_used = 0u64;
+                            let mut w_local_slots_passed = 0usize;
+                            let mut w_micro_repaired_slots = 0usize;
+                            let mut w_escalated_slots = 0usize;
+                            let mut w_continuations_used = 0usize;
+
+                            let mut slot_errors: Vec<String> = Vec::new();
+                            let mut escalated_in_slot_loop: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            for slot in &effective_skeleton.slots {
+                                let local_res = execute_slot_with_micro_repair_checked(
+                                    backend,
+                                    &mut node_patcher,
+                                    work_root,
+                                    &effective_skeleton,
+                                    slot,
+                                    &one_hop_ctx,
+                                    cfg.max_local_retries,
+                                    &node_slot_cfg,
+                                    cfg.micro_repair_temperature,
+                                    node_external_check,
+                                )?;
+
+                                let repair_feedback_ref = if local_res.passed_locally && local_res.micro_repaired {
+                                    let first_fail = local_res.attempts.first();
+                                    let passed_att = local_res.attempts.last();
+                                    if let (Some(fail), Some(pass)) = (first_fail, passed_att) {
+                                        self.persist_verified_feedback(
+                                            task_id,
+                                            slot,
+                                            &node.language,
+                                            &pass.prompt,
+                                            Some(&fail.code),
+                                            fail.error.as_deref(),
+                                            &pass.code,
+                                            "telemach_micro_repair",
+                                            dep_hash.as_deref(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                for (att_idx, att) in local_res.attempts.iter().enumerate() {
+                                    let tot = att.in_tokens + att.out_tokens;
+                                    w_telemach_tokens += tot;
+                                    if backend.role_is_local(att.role) {
+                                        w_local_tokens_used += tot;
+                                    } else {
+                                        w_cloud_tokens_used += tot;
+                                    }
+                                    w_continuations_used += usize::from(att.continuations_used);
+                                    let mut frame_payload = json!({ "slot": slot.slot_id, "file": node.path });
+                                    if att_idx + 1 == local_res.attempts.len() {
+                                        if let Some(cref) = &repair_feedback_ref {
+                                            frame_payload["feedback_ref"] = json!(cref);
+                                        }
+                                    }
+                                    frames.push(PendingFrame {
+                                        kind: MsgKind::DiffProposal,
+                                        from: "telemach".into(),
+                                        to: "nostos".into(),
+                                        payload: frame_payload,
+                                        tele: FrameTelemetry {
+                                            role: "telemach".into(),
+                                            slot_id: Some(slot.slot_id.clone()),
+                                            in_tokens: att.in_tokens,
+                                            out_tokens: att.out_tokens,
+                                            escalated: false,
+                                            latency_ms: att.latency_ms,
+                                            contract_hash: dep_hash.clone(),
+                                        },
+                                    });
+                                }
+
+                                if let Some(latest) = node_patcher.last_valid_snapshot(work_root, &node.path) {
+                                    effective_skeleton.skeleton_code = latest.to_string();
+                                }
+
+                                if local_res.passed_locally {
+                                    w_local_slots_passed += 1;
+                                    if local_res.micro_repaired {
+                                        w_micro_repaired_slots += 1;
+                                    }
+                                } else {
+                                    let raw_err = local_res
+                                        .last_error
+                                        .unwrap_or_else(|| "slot test failed after max_local_retries".into());
+                                    slot_errors.push(format!("{}: {}", slot.slot_id, raw_err));
+                                    let shielded_err = self.shield.sanitize_for_cloud(&json!({ "error": raw_err }));
+                                    let esc_err_text = shielded_err.value["error"].as_str().unwrap_or("slot failed").to_string();
+                                    self.shield.evict(&shielded_err.redaction_id);
+
+                                    let esc = escalate_single_slot_with_context(
+                                        backend,
+                                        &mut node_patcher,
+                                        work_root,
+                                        &effective_skeleton,
+                                        slot,
+                                        &one_hop_ctx,
+                                        &esc_err_text,
+                                        local_res.last_code.as_deref(),
+                                        escalation_role,
+                                        &node_slot_cfg,
+                                        node_external_check,
+                                    )?;
+                                    escalated_in_slot_loop.insert(slot.slot_id.clone());
+                                    if !esc.test_passed {
+                                        slot_errors.push(format!("{} (escalated): {}", slot.slot_id, esc.output));
+                                    }
+                                    let esc_tok = esc.in_tokens + esc.out_tokens;
+                                    if esc.role_used == TriangleRole::CloudWorker {
+                                        w_cloud_worker_tokens += esc_tok;
+                                    } else {
+                                        w_orchestrator_tokens += esc_tok;
+                                    }
+                                    if !backend.role_is_local(esc.role_used) {
+                                        w_cloud_tokens_used += esc_tok;
+                                    } else {
+                                        w_local_tokens_used += esc_tok;
+                                    }
+                                    w_escalated_slots += 1;
+                                    w_continuations_used += usize::from(esc.continuations_used);
+                                    if let Some(latest) = node_patcher.last_valid_snapshot(work_root, &node.path) {
+                                        effective_skeleton.skeleton_code = latest.to_string();
+                                    }
+                                    let esc_feedback_ref = if esc.test_passed {
+                                        if let Some(fixed) = esc.fixed_code.as_deref() {
+                                            self.persist_verified_feedback(
+                                                task_id,
+                                                slot,
+                                                &node.language,
+                                                &esc.prompt,
+                                                local_res.last_code.as_deref(),
+                                                Some(&raw_err),
+                                                fixed,
+                                                esc.role_used.as_str(),
+                                                dep_hash.as_deref(),
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let mut esc_payload = json!({ "slot": slot.slot_id, "passed": esc.test_passed, "scope": "single-slot" });
+                                    if let Some(cref) = esc_feedback_ref {
+                                        esc_payload["feedback_ref"] = json!(cref);
+                                    }
+                                    frames.push(PendingFrame {
+                                        kind: MsgKind::Escalation,
+                                        from: esc.role_used.as_str().to_string(),
+                                        to: "nostos".into(),
+                                        payload: esc_payload,
+                                        tele: FrameTelemetry {
+                                            role: esc.role_used.as_str().to_string(),
+                                            slot_id: Some(slot.slot_id.clone()),
+                                            in_tokens: esc.in_tokens,
+                                            out_tokens: esc.out_tokens,
+                                            escalated: true,
+                                            latency_ms: esc.latency_ms,
+                                            contract_hash: dep_hash.clone(),
+                                        },
+                                    });
+                                }
+                            }
+
+                            let mut gate_res = run_module_gate_with_check(
+                                work_root,
+                                &effective_skeleton,
+                                node_external_check,
+                            );
+                            let mut escalated_on_module_gate: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+                            let max_gate_rounds = if node_external_check.is_some() {
+                                effective_skeleton.slots.len().clamp(1, 3)
+                            } else {
+                                2
+                            };
+                            for _gate_round in 0..max_gate_rounds {
+                                if gate_res.passed || effective_skeleton.slots.is_empty() {
+                                    break;
+                                }
+                                let cur_src = std::fs::read_to_string(work_root.join(&node.path)).unwrap_or_default();
+                                let mut traced = trace_attribute_mutator_slots(&cur_src, &gate_res.output, &effective_skeleton.slots);
+                                for s in &effective_skeleton.slots {
+                                    if (gate_res.output.contains(&format!("in {}", s.func_name))
+                                        || gate_res.output.contains(&s.func_name))
+                                        && !traced.contains(&s.slot_id)
+                                    {
+                                        traced.push(s.slot_id.clone());
+                                    }
+                                }
+                                if traced.is_empty() {
+                                    if let Some(last) = effective_skeleton.slots.last() {
+                                        traced.push(last.slot_id.clone());
+                                    }
+                                }
+                                let next_target = traced.into_iter().find(|id| {
+                                    !escalated_on_module_gate.contains(id)
+                                        && !(cfg.external_check_cmd.is_none() && escalated_in_slot_loop.contains(id))
+                                });
+                                let Some(guilty_id) = next_target else {
+                                    break;
+                                };
+                                let Some(guilty_slot) = effective_skeleton.slots.iter().find(|s| s.slot_id == guilty_id) else {
+                                    break;
+                                };
+                                escalated_on_module_gate.insert(guilty_id.clone());
+                                let shielded_tb = self.shield.sanitize_for_cloud(&json!({ "traceback": gate_res.output }));
+                                let tb_text = shielded_tb.value["traceback"].as_str().unwrap_or("module gate failed").to_string();
+                                self.shield.evict(&shielded_tb.redaction_id);
+
+                                let gate_esc_role = if escalated_in_slot_loop.contains(&guilty_id) {
+                                    TriangleRole::Orchestrator
+                                } else {
+                                    escalation_role
+                                };
+
+                                let esc = escalate_single_slot_with_check(
+                                    backend,
+                                    &mut node_patcher,
+                                    work_root,
+                                    &effective_skeleton,
+                                    guilty_slot,
+                                    &one_hop_ctx,
+                                    &format!("Cross-method/module gate target `{}`.\n{tb_text}", guilty_slot.slot_id),
+                                    gate_esc_role,
+                                    &node_slot_cfg,
+                                    node_external_check,
+                                )?;
+                                if let Some(latest) = node_patcher.last_valid_snapshot(work_root, &node.path) {
+                                    effective_skeleton.skeleton_code = latest.to_string();
+                                }
+                                let esc_tok = esc.in_tokens + esc.out_tokens;
+                                if esc.role_used == TriangleRole::CloudWorker {
+                                    w_cloud_worker_tokens += esc_tok;
+                                } else {
+                                    w_orchestrator_tokens += esc_tok;
+                                }
+                                if !backend.role_is_local(esc.role_used) {
+                                    w_cloud_tokens_used += esc_tok;
+                                } else {
+                                    w_local_tokens_used += esc_tok;
+                                }
+                                w_escalated_slots += 1;
+                                w_continuations_used += usize::from(esc.continuations_used);
+                                let healer_feedback_ref = if esc.test_passed {
+                                    if let Some(fixed) = esc.fixed_code.as_deref() {
+                                        self.persist_verified_feedback(
+                                            task_id,
+                                            guilty_slot,
+                                            &node.language,
+                                            &esc.prompt,
+                                            None,
+                                            Some(&tb_text),
+                                            fixed,
+                                            esc.role_used.as_str(),
+                                            dep_hash.as_deref(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let mut healer_payload = json!({ "slot": guilty_slot.slot_id, "healer": "ast_attribute_mutator", "passed": esc.test_passed });
+                                if let Some(cref) = healer_feedback_ref {
+                                    healer_payload["feedback_ref"] = json!(cref);
+                                }
+                                frames.push(PendingFrame {
+                                    kind: MsgKind::Escalation,
+                                    from: esc.role_used.as_str().to_string(),
+                                    to: "nostos".into(),
+                                    payload: healer_payload,
+                                    tele: FrameTelemetry {
+                                        role: esc.role_used.as_str().to_string(),
+                                        slot_id: Some(guilty_slot.slot_id.clone()),
+                                        in_tokens: esc.in_tokens,
+                                        out_tokens: esc.out_tokens,
+                                        escalated: true,
+                                        latency_ms: esc.latency_ms,
+                                        contract_hash: dep_hash.clone(),
+                                    },
+                                });
+                                gate_res = run_module_gate_with_check(
+                                    work_root,
+                                    &effective_skeleton,
+                                    node_external_check,
+                                );
+                            }
+
+                            Ok(NodeOutcome {
+                                node,
+                                node_patcher,
+                                frames,
+                                gate_res,
+                                slot_errors,
+                                dep_hash,
+                                telemach_tokens: w_telemach_tokens,
+                                cloud_worker_tokens: w_cloud_worker_tokens,
+                                orchestrator_tokens: w_orchestrator_tokens,
+                                local_tokens_used: w_local_tokens_used,
+                                cloud_tokens_used: w_cloud_tokens_used,
+                                local_slots_passed: w_local_slots_passed,
+                                micro_repaired_slots: w_micro_repaired_slots,
+                                escalated_slots: w_escalated_slots,
+                                continuations_used: w_continuations_used,
+                                effective_skeleton,
+                                escalated_in_slot_loop,
+                            })
+                        }));
+                    }
+                    for h in handles {
+                        match h.join() {
+                            Ok(r) => batch_results.push(r),
+                            Err(_) => batch_results.push(Err("triangle DAG worker panicked".to_string())),
+                        }
+                    }
+                });
+                drop(batch_locks);
+
+                let mut batch_outcomes: Vec<NodeOutcome<'_>> = Vec::with_capacity(batch_results.len());
+                for r in batch_results {
+                    batch_outcomes.push(r?);
+                }
+
+                // If the final batch had >1 parallel nodes and an external check command, run it cleanly
+                // once all files in the batch are written on disk.
+                if run_deferred_external && batch_outcomes.iter().all(|o| o.gate_res.passed) {
+                    if let Some(last) = batch_outcomes.last_mut() {
+                        let _ = &last.escalated_in_slot_loop;
+                        last.gate_res = run_module_gate_with_check(
                             work_root,
-                            &effective_skeleton,
-                            guilty_slot,
-                            &one_hop_ctx,
-                            &format!("Cross-method AST Attribute-Mutator target `{}`.\n{tb_text}", guilty_slot.slot_id),
-                            escalation_role,
-                            &slot_cfg,
-                        )?;
-                        let esc_tok = esc.in_tokens + esc.out_tokens;
-                        if escalation_role == TriangleRole::CloudWorker {
-                            cloud_worker_tokens += esc_tok;
-                        } else {
-                            orchestrator_tokens += esc_tok;
-                        }
-                        if !backend.role_is_local(esc.role_used) {
-                            cloud_tokens_used += esc_tok;
-                        } else {
-                            local_tokens_used += esc_tok;
-                        }
-                        escalated_slots += 1;
-                        continuations_used += usize::from(esc.continuations_used);
+                            &last.effective_skeleton,
+                            cfg.external_check_cmd.as_deref(),
+                        );
+                    }
+                }
+
+                for outcome in batch_outcomes {
+                    let node = outcome.node;
+                    patcher.merge_from(outcome.node_patcher);
+                    telemach_tokens += outcome.telemach_tokens;
+                    cloud_worker_tokens += outcome.cloud_worker_tokens;
+                    orchestrator_tokens += outcome.orchestrator_tokens;
+                    local_tokens_used += outcome.local_tokens_used;
+                    cloud_tokens_used += outcome.cloud_tokens_used;
+                    local_slots_passed += outcome.local_slots_passed;
+                    micro_repaired_slots += outcome.micro_repaired_slots;
+                    escalated_slots += outcome.escalated_slots;
+                    continuations_used += outcome.continuations_used;
+
+                    for f in outcome.frames {
                         emit_frame(
-                            MsgKind::Escalation,
-                            esc.role_used.as_str(),
-                            "nostos",
-                            json!({ "slot": guilty_slot.slot_id, "healer": "ast_attribute_mutator", "passed": esc.test_passed }),
-                            FrameTelemetry {
-                                role: esc.role_used.as_str().to_string(),
-                                slot_id: Some(guilty_slot.slot_id.clone()),
-                                in_tokens: esc.in_tokens,
-                                out_tokens: esc.out_tokens,
-                                escalated: true,
-                                latency_ms: esc.latency_ms,
-                                contract_hash: dep_hash.clone(),
-                            },
+                            f.kind,
+                            &f.from,
+                            &f.to,
+                            f.payload,
+                            f.tele,
                             &mut hop,
                             &mut last_hash,
                             &mut frame_latencies_us,
                             &mut emitted_frames,
                         )?;
                     }
-                }
-                gate_res = run_module_gate(work_root, &effective_skeleton);
-            }
 
-            let mut checkpoint_sha: Option<String> = None;
-            if gate_res.passed {
-                module_gates_passed += 1;
-                let contract = contracts.freeze_module(work_root, &node.id, &node.path)?;
-                dep_hash = Some(contract.contract_hash.clone());
-                last_contract_hash = Some(contract.contract_hash.clone());
-                if cfg.git_checkpoints {
-                    if let Some(sha) = git_checkpoint(work_root, &node.id, &node.path, &contract.contract_hash)? {
-                        git_checkpoints += 1;
-                        checkpoint_commits.push(sha.clone());
-                        checkpoint_sha = Some(sha);
+                    let mut dep_hash = outcome.dep_hash;
+                    let mut checkpoint_sha: Option<String> = None;
+                    if outcome.gate_res.passed {
+                        module_gates_passed += 1;
+                        let contract = contracts.freeze_module(work_root, &node.id, &node.path)?;
+                        let _ = contracts.save_lockfile(&self.store.root().join("contracts.lock.json"));
+                        dep_hash = Some(contract.contract_hash.clone());
+                        last_contract_hash = Some(contract.contract_hash.clone());
+                        if cfg.git_checkpoints {
+                            if let Some(sha) = git_checkpoint(work_root, &node.id, &node.path, &contract.contract_hash)? {
+                                git_checkpoints += 1;
+                                checkpoint_commits.push(sha.clone());
+                                checkpoint_sha = Some(sha);
+                            }
+                        }
+                        dag_nodes_completed += 1;
+                    } else {
+                        all_succeeded = false;
                     }
+
+                    emit_frame(
+                        MsgKind::VerifyResult,
+                        "nostos",
+                        "orchestrator",
+                        json!({
+                            "node": node.id,
+                            "path": node.path,
+                            "passed": outcome.gate_res.passed,
+                            "compiler_ok": outcome.gate_res.compiler_ok,
+                            "checkpoint": checkpoint_sha,
+                        }),
+                        FrameTelemetry {
+                            role: "nostos".into(),
+                            slot_id: None,
+                            in_tokens: 0,
+                            out_tokens: 0,
+                            escalated: false,
+                            latency_ms: outcome.gate_res.duration_ms,
+                            contract_hash: dep_hash,
+                        },
+                        &mut hop,
+                        &mut last_hash,
+                        &mut frame_latencies_us,
+                        &mut emitted_frames,
+                    )?;
+
+                    if let Ok(src_bytes) = std::fs::read(work_root.join(&node.path)) {
+                        if let Ok(cref) = self.store.put("module", &node.path, &src_bytes) {
+                            artifacts.push(cref.hash);
+                        }
+                    }
+                    module_results.push(json!({
+                        "id": node.id,
+                        "path": node.path,
+                        "gate_passed": outcome.gate_res.passed,
+                        "checkpoint": checkpoint_sha,
+                        "output": outcome.gate_res.output,
+                        "gate_output": outcome.gate_res.output,
+                        "slot_errors": outcome.slot_errors,
+                    }));
                 }
-                dag_nodes_completed += 1;
-            } else {
-                all_succeeded = false;
-            }
 
-            emit_frame(
-                MsgKind::VerifyResult,
-                "nostos",
-                "orchestrator",
-                json!({
-                    "node": node.id,
-                    "path": node.path,
-                    "passed": gate_res.passed,
-                    "compiler_ok": gate_res.compiler_ok,
-                    "checkpoint": checkpoint_sha,
-                }),
-                FrameTelemetry {
-                    role: "nostos".into(),
-                    slot_id: None,
-                    in_tokens: 0,
-                    out_tokens: 0,
-                    escalated: false,
-                    latency_ms: gate_res.duration_ms,
-                    contract_hash: dep_hash,
-                },
-                &mut hop,
-                &mut last_hash,
-                &mut frame_latencies_us,
-                &mut emitted_frames,
-            )?;
-
-            if let Ok(src_bytes) = std::fs::read(work_root.join(&node.path)) {
-                if let Ok(cref) = self.store.put("module", &node.path, &src_bytes) {
-                    artifacts.push(cref.hash);
+                completed_so_far += batch.len();
+                if !all_succeeded {
+                    break 'waves;
                 }
-            }
-            module_results.push(json!({
-                "id": node.id,
-                "path": node.path,
-                "gate_passed": gate_res.passed,
-                "checkpoint": checkpoint_sha,
-                "output": gate_res.output,
-            }));
-
-            if !gate_res.passed {
-                break;
             }
         }
 
@@ -1457,12 +2930,32 @@ Do NOT write function implementations inside skeleton_code (use `pass` stubs). K
         };
         self.persist_last_metrics(&metrics);
 
+        let first_failure = module_results
+            .iter()
+            .find(|m| m["gate_passed"].as_bool() == Some(false))
+            .map(|m| {
+                let p = m["path"].as_str().unwrap_or("module");
+                let out: String = m["gate_output"]
+                    .as_str()
+                    .or_else(|| m["output"].as_str())
+                    .unwrap_or("gate failed")
+                    .lines()
+                    .next()
+                    .unwrap_or("gate failed")
+                    .chars()
+                    .take(180)
+                    .collect();
+                format!(" ({p}: {out})")
+            })
+            .unwrap_or_default();
+
         Ok(TriangleRunResult {
             summary: format!(
-                "LTP v2 {task_id}: {} ({dag_nodes_completed}/{} DAG nodes, gates {module_gates_passed}/{}, cloud_tok={cloud_tokens_used}, saved={saved_pct}%)",
+                "LTP v2 {task_id}: {} ({dag_nodes_completed}/{} DAG nodes, gates {module_gates_passed}/{}, cloud_tok={cloud_tokens_used}, saved={saved_pct}%){}",
                 if all_succeeded { "ok" } else { "failed" },
                 ordered_nodes.len(),
-                ordered_nodes.len()
+                ordered_nodes.len(),
+                if all_succeeded { String::new() } else { first_failure }
             ),
             final_answer: json!({
                 "protocol": LTP_V2_PROTOCOL,
@@ -1598,16 +3091,18 @@ mod tests {
 
                 let (text, is_local, in_t, out_t) = match req.role {
                     TriangleRole::Telemach => {
-                        if prompt.contains("compute_hard") {
+                        if prompt.contains("Slot: math_mod.py::compute_hard") {
                             ("    return 0\n```".to_string(), true, 140, 18)
                         } else {
                             ("    return x + 1\n```".to_string(), true, 120, 15)
                         }
                     }
                     TriangleRole::CloudWorker | TriangleRole::Orchestrator => {
-                        // Cloud receives ONLY compute_hard, never trivial_ok!
+                        // Cloud receives ONLY compute_hard, never trivial_ok's slot or implementation!
                         assert!(
-                            prompt.contains("compute_hard") && !prompt.contains("trivial_ok"),
+                            prompt.contains("Slot: math_mod.py::compute_hard")
+                                && !prompt.contains("Slot: math_mod.py::trivial_ok")
+                                && !prompt.contains("return x + 1"),
                             "escalation prompt must stay scoped to single broken slot: {prompt}"
                         );
                         ("    return x * x + 1\n```".to_string(), false, 160, 20)
@@ -1653,6 +3148,7 @@ mod tests {
                             indent: "".into(),
                             description: "return x + 1".into(),
                             unit_test_code: "assert trivial_ok(4) == 5".into(),
+                            ..Default::default()
                         },
                         SlotSpec {
                             slot_id: "math_mod.py::compute_hard".into(),
@@ -1663,6 +3159,7 @@ mod tests {
                             indent: "".into(),
                             description: "return x * x + 1".into(),
                             unit_test_code: "assert compute_hard(3) == 10".into(),
+                            ..Default::default()
                         },
                     ],
                     module_integration_test: "assert trivial_ok(2) == 3 and compute_hard(4) == 17".into(),
@@ -1763,6 +3260,7 @@ mod tests {
                             indent: "    ".into(),
                             description: "initialize self._stop = threading.Event()".into(),
                             unit_test_code: "w = Worker(); assert w._stop is not None".into(),
+                            ..Default::default()
                         },
                         SlotSpec {
                             slot_id: "worker.py::Worker.cancel".into(),
@@ -1773,6 +3271,7 @@ mod tests {
                             indent: "    ".into(),
                             description: "signal stop".into(),
                             unit_test_code: "w = Worker(); w.cancel()".into(),
+                            ..Default::default()
                         },
                         SlotSpec {
                             slot_id: "worker.py::Worker.is_stopped".into(),
@@ -1783,6 +3282,7 @@ mod tests {
                             indent: "    ".into(),
                             description: "return bool self._stop.is_set()".into(),
                             unit_test_code: "w = Worker(); assert w.is_stopped() is False".into(),
+                            ..Default::default()
                         },
                     ],
                     module_integration_test: "w = Worker(); assert w.is_stopped() is False; w.cancel(); assert w.is_stopped() is True".into(),
@@ -1874,5 +3374,902 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         let entries = pipe.store().journal().replay_and_recover().unwrap();
         LtpJournal::verify_lineage(&entries).unwrap();
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn overwrite_existing_files_guard_protects_non_empty_files() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+
+        struct DummyBackend;
+        impl LtpInferenceBackend for DummyBackend {
+            fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                unreachable!("must fail before calling worker backend when file exists")
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("overwrite-guard");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let existing = work.join("existing.py");
+        std::fs::write(&existing, "def keep_me():\n    return 42\n").unwrap();
+
+        let plan = LtpV2TaskPlan {
+            task: "overwrite check".into(),
+            monolith_baseline_tokens: None,
+            modules: vec![LtpV2ModulePlan {
+                node: DagNode {
+                    id: "existing".into(),
+                    path: "existing.py".into(),
+                    depends_on: vec![],
+                    summary: "existing".into(),
+                    language: "python".into(),
+                },
+                skeleton: ModuleSkeleton {
+                    file_path: "existing.py".into(),
+                    header_imports: "".into(),
+                    skeleton_code: "def replaced():\n    pass\n".into(),
+                    slots: vec![],
+                    module_integration_test: "assert True".into(),
+                },
+            }],
+        };
+
+        let cfg = LtpV2Config {
+            overwrite_existing_files: false,
+            git_checkpoints: false,
+            ..LtpV2Config::default()
+        };
+        let err = pipe
+            .run_v2(&DummyBackend, &work, "t-guard-file", &plan, &cfg)
+            .unwrap_err();
+        assert!(err.contains("EXISTING_FILE_GUARD"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "def keep_me():\n    return 42\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_escalation_includes_task_plan_target_and_zeroes_savings_when_all_cloud() {
+        struct CloudFallbackSim;
+        impl WorkerBackend for CloudFallbackSim {
+            fn roles_are_local(&self) -> (bool, bool) {
+                (false, false)
+            }
+            fn plan(&self, _t: &KnowledgePacket) -> Result<(Value, u64), String> {
+                Ok((json!({"plan": "edit target fn", "target": "app/main.py"}), 120))
+            }
+            fn telemach_patch(&self, _p: &KnowledgePacket, _r: &Value, _e: Option<&str>, attempt: u8) -> Result<(Value, u64), String> {
+                Ok((json!({"diff": "def f(): return 0", "attempt": attempt}), 90))
+            }
+            fn nostos_verify(&self, _p: &KnowledgePacket, _d: &Value) -> Result<(VerifyOutcome, u64), String> {
+                Ok((
+                    VerifyOutcome {
+                        passed: false,
+                        output: "assertion failed".into(),
+                        tool_calls: 1,
+                        confidence_logits: [1.0, 0.9],
+                    },
+                    60,
+                ))
+            }
+            fn orchestrator_resolve(&self, esc: &KnowledgePacket) -> Result<(Value, u64), String> {
+                assert_eq!(esc.payload["task"], json!("implement f in app/main.py"));
+                assert_eq!(esc.payload["plan"], json!("edit target fn"));
+                assert_eq!(esc.payload["target"], json!("app/main.py"));
+                assert!(esc.payload["last_diff"].as_str().unwrap_or("").contains("def f(): return 0"));
+                assert_eq!(esc.payload["reason"], json!("assertion failed"));
+                Ok((json!({"resolved_by": "orchestrator", "patch": "def f(): return 1"}), 150))
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("v1-esc-ctx");
+        let pipe = pipe.with_limits(6, 1);
+        let res = pipe
+            .run(Arc::new(CloudFallbackSim), "t-ctx", json!({"task": "implement f in app/main.py"}))
+            .unwrap();
+        assert!(res.metrics.escalated);
+        assert_eq!(res.metrics.saved_tokens, 0);
+        assert_eq!(res.metrics.saved_pct, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_prompt_referenced_files_discovers_local_and_blocks_traversal() {
+        let (dir, _pipe) = temp_pipe("prompt-refs");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("billing")).unwrap();
+        std::fs::write(work.join("billing/models.py"), "class UsageEvent:\n    pass\n").unwrap();
+        let refs = TrianglePipeline::extract_prompt_referenced_files(
+            &work,
+            &json!({ "task": "Inspect billing/models.py and ignore ../etc/passwd and /abs/file.py." }),
+            None,
+            4,
+            4000,
+        );
+        assert!(refs.contains_key("billing/models.py"), "{:?}", refs);
+        assert!(!refs.contains_key("../etc/passwd"));
+        assert!(!refs.contains_key("/abs/file.py"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_and_run_v2_rejects_empty_modules_after_retry() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+
+        struct EmptyPlanBackend;
+        impl LtpInferenceBackend for EmptyPlanBackend {
+            fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                Ok(CompletionResponse {
+                    text: r#"{"task":"empty","modules":[]}"#.into(),
+                    finish_reason: "stop".into(),
+                    in_tokens: 100,
+                    out_tokens: 12,
+                    latency_ms: 10,
+                    is_local: false,
+                })
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("empty-mods");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let err = pipe
+            .plan_and_run_v2(
+                &EmptyPlanBackend,
+                &work,
+                "t-empty",
+                json!({ "task": "create new mod.py" }),
+                &LtpV2Config::default(),
+            )
+            .unwrap_err();
+        assert!(err.contains("empty modules list"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_plan_dependencies_drops_existing_disk_files_and_maps_planned_paths() {
+        let (dir, _pipe) = temp_pipe("norm-deps");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("billing")).unwrap();
+        std::fs::write(work.join("billing/models.py"), "class UsageEvent:\n    pass\n").unwrap();
+        let mut plan = LtpV2TaskPlan {
+            task: "deps".into(),
+            monolith_baseline_tokens: None,
+            modules: vec![
+                LtpV2ModulePlan {
+                    node: DagNode {
+                        id: "core_mod".into(),
+                        path: "billing/core.py".into(),
+                        depends_on: vec!["billing/models.py".into(), "billing.models".into()],
+                        summary: "core".into(),
+                        language: "python".into(),
+                    },
+                    skeleton: ModuleSkeleton {
+                        file_path: "billing/core.py".into(),
+                        header_imports: "".into(),
+                        skeleton_code: "".into(),
+                        slots: vec![],
+                        module_integration_test: "".into(),
+                    },
+                },
+                LtpV2ModulePlan {
+                    node: DagNode {
+                        id: "api_mod".into(),
+                        path: "billing/summary.py".into(),
+                        depends_on: vec![
+                            "billing/core.py".into(),
+                            "billing.core".into(),
+                            "billing.models".into(),
+                        ],
+                        summary: "api".into(),
+                        language: "python".into(),
+                    },
+                    skeleton: ModuleSkeleton {
+                        file_path: "billing/summary.py".into(),
+                        header_imports: "".into(),
+                        skeleton_code: "".into(),
+                        slots: vec![],
+                        module_integration_test: "".into(),
+                    },
+                },
+            ],
+        };
+        TrianglePipeline::normalize_plan_dependencies(&work, &mut plan);
+        assert!(plan.modules[0].node.depends_on.is_empty());
+        assert_eq!(plan.modules[1].node.depends_on, vec!["core_mod".to_string()]);
+        let dag = ProjectDag {
+            nodes: plan.modules.iter().map(|m| m.node.clone()).collect(),
+        };
+        assert_eq!(dag.topological_order().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_gate_healer_promotes_already_cloud_worker_failed_slot_to_orchestrator_and_caps_rounds() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use std::sync::Mutex;
+
+        struct PromotionBackend {
+            calls: Mutex<Vec<TriangleRole>>,
+        }
+
+        impl LtpInferenceBackend for PromotionBackend {
+            fn role_is_local(&self, role: TriangleRole) -> bool {
+                role == TriangleRole::Telemach
+            }
+
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                self.calls.lock().unwrap().push(req.role);
+                let body = match req.role {
+                    TriangleRole::Telemach => "    return x\n```",
+                    TriangleRole::CloudWorker => "    return x + 1\n```",
+                    TriangleRole::Orchestrator => "    return x * 2\n```",
+                    _ => "    return 0\n```",
+                };
+                Ok(CompletionResponse {
+                    text: body.into(),
+                    finish_reason: "stop".into(),
+                    in_tokens: 50,
+                    out_tokens: 10,
+                    latency_ms: 5,
+                    is_local: req.role == TriangleRole::Telemach,
+                })
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("healer-promote");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let plan = LtpV2TaskPlan {
+            task: "calc".into(),
+            monolith_baseline_tokens: None,
+            modules: vec![LtpV2ModulePlan {
+                node: DagNode {
+                    id: "calc".into(),
+                    path: "calc.py".into(),
+                    depends_on: vec![],
+                    summary: "calc".into(),
+                    language: "python".into(),
+                },
+                skeleton: ModuleSkeleton {
+                    file_path: "calc.py".into(),
+                    header_imports: "".into(),
+                    skeleton_code: "def double(x):\n    pass\n".into(),
+                    slots: vec![crate::triangle::slots::SlotSpec {
+                        slot_id: "calc.py::double".into(),
+                        file_path: "calc.py".into(),
+                        class_name: None,
+                        func_name: "double".into(),
+                        signature: "def double(x):".into(),
+                        indent: "".into(),
+                        description: "return x * 2".into(),
+                        unit_test_code: "assert double(3) == 6".into(),
+                        ..Default::default()
+                    }],
+                    module_integration_test: "".into(),
+                },
+            }],
+        };
+
+        // Run a failing external command after slot loop so the module-gate healer triggers.
+        let cfg = LtpV2Config {
+            git_checkpoints: false,
+            external_check_cmd: Some("python3 -c 'import calc; assert calc.double(3) == 6'".into()),
+            ..LtpV2Config::default()
+        };
+        let backend = PromotionBackend {
+            calls: Mutex::new(Vec::new()),
+        };
+        let res = pipe.run_v2(&backend, &work, "t-promo", &plan, &cfg).unwrap();
+        assert!(res.metrics.succeeded);
+        let calls = backend.calls.lock().unwrap().clone();
+        // Telemach (2 local attempts) -> CloudWorker (slot loop) -> Orchestrator (module gate healer)
+        assert_eq!(
+            calls,
+            vec![
+                TriangleRole::Telemach,
+                TriangleRole::Telemach,
+                TriangleRole::CloudWorker,
+                TriangleRole::Orchestrator
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_imported_workspace_context_resolves_local_model_fields_and_skips_stdlib() {
+        let (dir, _pipe) = temp_pipe("imp-ctx");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("billing")).unwrap();
+        std::fs::write(
+            work.join("billing/models.py"),
+            "class UsageEvent(models.Model):\n    at = models.DateTimeField()\n    tokens_in = models.PositiveBigIntegerField()\n",
+        )
+        .unwrap();
+        let ctx = TrianglePipeline::extract_imported_workspace_context(
+            &work,
+            "from datetime import datetime\nfrom billing.models import UsageEvent\n",
+            "billing/triangle_analytics.py",
+            900,
+        );
+        assert!(ctx.contains("UsageEvent"), "{ctx}");
+        assert!(ctx.contains("at = models.DateTimeField()"), "{ctx}");
+        assert!(!ctx.contains("datetime"), "{ctx}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_source_preview_and_missing_def_signature_repair_work_end_to_end() {
+        let noisy = "# =====================\n\ndef foo(x):\n\n\n    # -----------\n    return x * 2   \n";
+        let compact = TrianglePipeline::compact_source_preview(noisy, 200);
+        assert!(!compact.contains("====="), "{compact}");
+        assert!(!compact.contains("-----"), "{compact}");
+        assert!(compact.contains("return x * 2"), "{compact}");
+
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use crate::triangle::slots::SlotSpec;
+        struct DoubleBackend;
+        impl LtpInferenceBackend for DoubleBackend {
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                let prefill = req.assistant_prefill.as_deref().unwrap_or("");
+                assert!(
+                    prefill.contains("def double_val(x: int) -> int:"),
+                    "prefill must recover `def ` from skeleton: {prefill}"
+                );
+                Ok(CompletionResponse {
+                    text: "    return x * 2\n```".into(),
+                    finish_reason: "stop".into(),
+                    in_tokens: 80,
+                    out_tokens: 12,
+                    latency_ms: 5,
+                    is_local: true,
+                })
+            }
+        }
+        let (dir, pipe) = temp_pipe("sig-repair");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let plan = LtpV2TaskPlan {
+            task: "repair missing def in slot.signature".into(),
+            monolith_baseline_tokens: None,
+            modules: vec![LtpV2ModulePlan {
+                node: DagNode {
+                    id: "dbl".into(),
+                    path: "dbl.py".into(),
+                    depends_on: vec![],
+                    summary: "dbl".into(),
+                    language: "python".into(),
+                },
+                skeleton: ModuleSkeleton {
+                    file_path: "dbl.py".into(),
+                    header_imports: "".into(),
+                    skeleton_code: "def double_val(x: int) -> int:\n    pass\n".into(),
+                    slots: vec![SlotSpec {
+                        slot_id: "dbl.py::double_val".into(),
+                        file_path: "dbl.py".into(),
+                        class_name: None,
+                        func_name: "double_val".into(),
+                        signature: "double_val(x: int) -> int:".into(),
+                        indent: "".into(),
+                        description: "return x * 2".into(),
+                        unit_test_code: "assert double_val(5) == 10".into(),
+                        ..Default::default()
+                    }],
+                    module_integration_test: "assert double_val(7) == 14".into(),
+                },
+            }],
+        };
+        let cfg = LtpV2Config {
+            git_checkpoints: false,
+            ..LtpV2Config::default()
+        };
+        let res = pipe.run_v2(&DoubleBackend, &work, "t-sig", &plan, &cfg).unwrap();
+        assert!(res.metrics.succeeded, "{:?}", res);
+        assert_eq!(res.metrics.syntax_rollbacks, 0);
+        assert_eq!(res.metrics.local_slots_passed, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_test_preview_and_external_slot_test_extractor_preserve_trailing_contracts() {
+        let mut long_tests = String::new();
+        for i in 0..45 {
+            long_tests.push_str(&format!(
+                "def test_filler_{i}():\n    x = {i}\n    assert x == {i}\n\n"
+            ));
+        }
+        long_tests.push_str(
+            "def test_is_local_event():\n    assert is_local_event('ollama', 'm', 'r') is True\n\ndef test_summarize_user_month_db(customer):\n    res = summarize_user_month(customer, 2026, 5)\n    assert res['period'] == '2026-05'\n",
+        );
+        let preview = TrianglePipeline::smart_test_preview(&long_tests, 1800);
+        assert!(preview.contains("Remaining Test & Symbol Index"), "{preview}");
+        assert!(preview.contains("def test_summarize_user_month_db"), "{preview}");
+        assert!(preview.contains("def test_is_local_event"), "{preview}");
+
+        let (dir, _pipe) = temp_pipe("ext-slot-tests");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::write(work.join("tests/test_mod.py"), &long_tests).unwrap();
+        let extracted = TrianglePipeline::extract_external_slot_tests(
+            &work,
+            Some(".venv/bin/pytest tests/test_mod.py -k 'not api' -q"),
+            "is_local_event",
+            1100,
+        );
+        assert!(extracted.contains("def test_is_local_event():"), "{extracted}");
+        assert!(extracted.contains("is_local_event('ollama', 'm', 'r') is True"), "{extracted}");
+        assert!(!extracted.contains("test_filler_0"), "{extracted}");
+        assert!(!extracted.contains("test_summarize_user_month_db"), "{extracted}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_infers_dag_imports_and_extracts_indented_unittest_methods() {
+        let (dir, _pipe) = temp_pipe("auto-dag-ut");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::write(
+            work.join("tests/test_ut.py"),
+            "import unittest\nfrom core import helper_fn\n\nclass MyTests(unittest.TestCase):\n    def test_helper(self):\n        self.assertEqual(helper_fn(2), 4)\n",
+        )
+        .unwrap();
+
+        let extracted = TrianglePipeline::extract_external_slot_tests(
+            &work,
+            Some("python3 -m unittest tests/test_ut.py"),
+            "helper_fn",
+            1000,
+        );
+        assert!(extracted.contains("def test_helper(self):"), "{extracted}");
+        assert!(extracted.contains("self.assertEqual(helper_fn(2), 4)"), "{extracted}");
+
+        let mut plan = LtpV2TaskPlan {
+            task: "infer".into(),
+            monolith_baseline_tokens: None,
+            modules: vec![
+                LtpV2ModulePlan {
+                    node: DagNode {
+                        id: "core_id".into(),
+                        path: "core.py".into(),
+                        depends_on: vec![],
+                        summary: "core".into(),
+                        language: "python".into(),
+                    },
+                    skeleton: ModuleSkeleton {
+                        file_path: "core.py".into(),
+                        header_imports: "".into(),
+                        skeleton_code: "def helper_fn(x: int) -> int:\n    pass\n".into(),
+                        slots: vec![],
+                        module_integration_test: "".into(),
+                    },
+                },
+                LtpV2ModulePlan {
+                    node: DagNode {
+                        id: "svc_id".into(),
+                        path: "service.py".into(),
+                        depends_on: vec![], // purposefully omitted by orchestrator!
+                        summary: "svc".into(),
+                        language: "python".into(),
+                    },
+                    skeleton: ModuleSkeleton {
+                        file_path: "service.py".into(),
+                        header_imports: "from core import helper_fn\n".into(),
+                        skeleton_code: "def run(x: int) -> int:\n    pass\n".into(),
+                        slots: vec![],
+                        module_integration_test: "".into(),
+                    },
+                },
+            ],
+        };
+        TrianglePipeline::normalize_plan_dependencies(&work, &mut plan);
+        assert_eq!(plan.modules[1].node.depends_on, vec!["core_id".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_completeness_guard_repairs_missing_symbol_and_persists_feedback_and_lockfile() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GuardAndEscBackend {
+            orch_calls: AtomicUsize,
+        }
+        impl LtpInferenceBackend for GuardAndEscBackend {
+            fn role_is_local(&self, role: TriangleRole) -> bool {
+                role == TriangleRole::Telemach
+            }
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                match req.role {
+                    TriangleRole::Orchestrator => {
+                        let n = self.orch_calls.fetch_add(1, Ordering::SeqCst);
+                        let json_plan = if n == 0 {
+                            // First plan omits `aggregate_fn` required by tests/test_calc.py!
+                            serde_json::json!({
+                                "task": "calc",
+                                "modules": [{
+                                    "node": {"id": "calc", "path": "calc.py", "depends_on": [], "summary": "calc", "language": "python"},
+                                    "skeleton": {
+                                        "file_path": "calc.py",
+                                        "header_imports": "",
+                                        "skeleton_code": "def add_one(x: int) -> int:\n    pass\n",
+                                        "slots": [{
+                                            "slot_id": "calc.py::add_one",
+                                            "file_path": "calc.py",
+                                            "class_name": null,
+                                            "func_name": "add_one",
+                                            "signature": "def add_one(x: int) -> int:",
+                                            "indent": "",
+                                            "description": "return x + 1",
+                                            "unit_test_code": "assert add_one(1) == 2"
+                                        }],
+                                        "module_integration_test": "assert add_one(2) == 3"
+                                    }
+                                }]
+                            })
+                        } else {
+                            // Completeness guard repair adds missing `aggregate_fn`
+                            serde_json::json!({
+                                "task": "calc",
+                                "modules": [{
+                                    "node": {"id": "calc", "path": "calc.py", "depends_on": [], "summary": "calc", "language": "python"},
+                                    "skeleton": {
+                                        "file_path": "calc.py",
+                                        "header_imports": "",
+                                        "skeleton_code": "def add_one(x: int) -> int:\n    pass\n\ndef aggregate_fn(xs: list[int]) -> int:\n    pass\n",
+                                        "slots": [
+                                            {
+                                                "slot_id": "calc.py::add_one",
+                                                "file_path": "calc.py",
+                                                "class_name": null,
+                                                "func_name": "add_one",
+                                                "signature": "def add_one(x: int) -> int:",
+                                                "indent": "",
+                                                "description": "return x + 1",
+                                                "unit_test_code": "assert add_one(1) == 2"
+                                            },
+                                            {
+                                                "slot_id": "calc.py::aggregate_fn",
+                                                "file_path": "calc.py",
+                                                "class_name": null,
+                                                "func_name": "aggregate_fn",
+                                                "signature": "def aggregate_fn(xs: list[int]) -> int:",
+                                                "indent": "",
+                                                "description": "return sum(xs)",
+                                                "unit_test_code": "assert aggregate_fn([1, 2]) == 3"
+                                            }
+                                        ],
+                                        "module_integration_test": "assert add_one(2) == 3 and aggregate_fn([1, 2]) == 3"
+                                    }
+                                }]
+                            })
+                        };
+                        Ok(CompletionResponse {
+                            text: json_plan.to_string(),
+                            finish_reason: "stop".into(),
+                            in_tokens: 100,
+                            out_tokens: 80,
+                            latency_ms: 5,
+                            is_local: false,
+                        })
+                    }
+                    TriangleRole::Telemach => {
+                        let p = req.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+                        let body = if p.contains("calc.py::add_one") {
+                            "    return x + 1\n```"
+                        } else {
+                            // Force escalation on aggregate_fn so verified feedback tuple is recorded
+                            "    return 0\n```"
+                        };
+                        Ok(CompletionResponse {
+                            text: body.into(),
+                            finish_reason: "stop".into(),
+                            in_tokens: 60,
+                            out_tokens: 10,
+                            latency_ms: 3,
+                            is_local: true,
+                        })
+                    }
+                    _ => Ok(CompletionResponse {
+                        text: "    return sum(xs)\n```".into(),
+                        finish_reason: "stop".into(),
+                        in_tokens: 70,
+                        out_tokens: 12,
+                        latency_ms: 4,
+                        is_local: false,
+                    }),
+                }
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("completeness-fb");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::write(
+            work.join("tests/test_calc.py"),
+            "from calc import add_one, aggregate_fn\n\ndef test_all():\n    assert add_one(1) == 2\n    assert aggregate_fn([2, 3]) == 5\n",
+        )
+        .unwrap();
+
+        let backend = GuardAndEscBackend {
+            orch_calls: AtomicUsize::new(0),
+        };
+        let cfg = LtpV2Config {
+            git_checkpoints: false,
+            external_check_cmd: Some("python3 -c 'import sys; sys.path.insert(0, \".\"); import tests.test_calc as t; t.test_all()' tests/test_calc.py".into()),
+            max_local_retries: 0,
+            ..LtpV2Config::default()
+        };
+        let res = pipe
+            .plan_and_run_v2(&backend, &work, "t-guard-fb", json!({"task": "implement calc.py"}), &cfg)
+            .unwrap();
+        assert!(res.metrics.succeeded, "{:?}", res);
+        assert_eq!(backend.orch_calls.load(Ordering::SeqCst), 2, "completeness guard must fire 1 repair call");
+        assert!(pipe.store().root().join("contracts.lock.json").is_file(), "contracts.lock.json must be written");
+
+        let export_out = dir.join("feedback.jsonl");
+        let stats = pipe
+            .store()
+            .journal()
+            .export_verified_jsonl(pipe.store(), &export_out, true, true)
+            .unwrap();
+        assert_eq!(stats.exported_records, 1, "{:?}", stats);
+        let content = std::fs::read_to_string(&export_out).unwrap();
+        assert!(content.contains("calc.py::aggregate_fn"), "{content}");
+        assert!(content.contains("\"verified\":true"), "{content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_blocked_for_external_test_files() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let outside = dir.join("outside_secret.py");
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::write(&outside, "SECRET_MARKER = 'do_not_leak'\n").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("tests/escape.py")).unwrap();
+        std::fs::write(work.join("tests/safe.py"), "def test_ok():\n    assert True\n").unwrap();
+
+        let files = TrianglePipeline::collect_external_test_files(
+            &work,
+            Some("pytest tests/escape.py tests/safe.py"),
+            4,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "tests/safe.py");
+        assert!(!files.iter().any(|(_, txt, _)| txt.contains("SECRET_MARKER")));
+
+        let settled = work.canonicalize().unwrap();
+        assert!(TrianglePipeline::read_settled_workspace_file(&work, &settled, Path::new("tests/escape.py")).is_none());
+        assert!(TrianglePipeline::read_settled_workspace_file(&work, &settled, Path::new("tests/safe.py")).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_v2_executes_disjoint_dag_waves_concurrently_and_wires_live_lplg_with_fallback() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // First 2 requests return 200 with plug_id, 3rd returns 404 to test fallback
+        let server = std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(3).enumerate() {
+                let stream = stream.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut req_body = vec![0u8; len];
+                let _ = reader.read_exact(&mut req_body);
+                let mut stream = reader.into_inner();
+                if idx < 2 {
+                    let body = json!({"plug_id": format!("live-plug-{idx}")}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let parallel_width = crate::workflows::default_max_parallel().clamp(1, 2);
+        struct WaveLplgBackend {
+            base_url: String,
+            barrier: Arc<Barrier>,
+            alpha_entered: AtomicBool,
+            beta_entered: AtomicBool,
+            seen_plugs: Mutex<Vec<Option<String>>>,
+        }
+        impl LtpInferenceBackend for WaveLplgBackend {
+            fn role_is_local(&self, role: TriangleRole) -> bool {
+                matches!(role, TriangleRole::Utis | TriangleRole::Telemach | TriangleRole::Nostos)
+            }
+            fn role_base_url(&self, role: TriangleRole) -> Option<String> {
+                if self.role_is_local(role) {
+                    Some(self.base_url.clone())
+                } else {
+                    None
+                }
+            }
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                self.seen_plugs.lock().unwrap().push(req.latent_plug_id.clone());
+                let user = req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+                let is_gamma = user.contains("def gamma");
+                let text = if !is_gamma && user.contains("def alpha") {
+                    if !self.alpha_entered.swap(true, Ordering::SeqCst) {
+                        self.barrier.wait();
+                    }
+                    "    return 10".to_string()
+                } else if !is_gamma && user.contains("def beta") {
+                    if !self.beta_entered.swap(true, Ordering::SeqCst) {
+                        self.barrier.wait();
+                    }
+                    "    return 20".to_string()
+                } else {
+                    "    return alpha() + beta()".to_string()
+                };
+                Ok(CompletionResponse {
+                    text,
+                    finish_reason: "stop".into(),
+                    in_tokens: 10,
+                    out_tokens: 5,
+                    latency_ms: 2,
+                    is_local: true,
+                })
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("wave-lplg");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let backend = WaveLplgBackend {
+            base_url: format!("http://{addr}/v1"),
+            barrier: Arc::new(Barrier::new(parallel_width)),
+            alpha_entered: AtomicBool::new(false),
+            beta_entered: AtomicBool::new(false),
+            seen_plugs: Mutex::new(Vec::new()),
+        };
+
+        let mod_a = LtpV2ModulePlan {
+            node: DagNode {
+                id: "alpha".into(),
+                path: "alpha.py".into(),
+                depends_on: vec![],
+                summary: "alpha mod".into(),
+                language: "python".into(),
+            },
+            skeleton: ModuleSkeleton {
+                file_path: "alpha.py".into(),
+                header_imports: String::new(),
+                skeleton_code: "def alpha() -> int:\n    pass\n".into(),
+                slots: vec![SlotSpec {
+                    slot_id: "alpha.py::alpha".into(),
+                    file_path: "alpha.py".into(),
+                    class_name: None,
+                    func_name: "alpha".into(),
+                    signature: "def alpha() -> int:".into(),
+                    indent: "    ".into(),
+                    description: "return 10".into(),
+                    unit_test_code: "assert alpha() == 10".into(),
+                    external_test_context: String::new(),
+                }],
+                module_integration_test: "assert alpha() == 10".into(),
+            },
+        };
+        let mod_b = LtpV2ModulePlan {
+            node: DagNode {
+                id: "beta".into(),
+                path: "beta.py".into(),
+                depends_on: vec![],
+                summary: "beta mod".into(),
+                language: "python".into(),
+            },
+            skeleton: ModuleSkeleton {
+                file_path: "beta.py".into(),
+                header_imports: String::new(),
+                skeleton_code: "def beta() -> int:\n    pass\n".into(),
+                slots: vec![SlotSpec {
+                    slot_id: "beta.py::beta".into(),
+                    file_path: "beta.py".into(),
+                    class_name: None,
+                    func_name: "beta".into(),
+                    signature: "def beta() -> int:".into(),
+                    indent: "    ".into(),
+                    description: "return 20".into(),
+                    unit_test_code: "assert beta() == 20".into(),
+                    external_test_context: String::new(),
+                }],
+                module_integration_test: "assert beta() == 20".into(),
+            },
+        };
+        let mod_c = LtpV2ModulePlan {
+            node: DagNode {
+                id: "gamma".into(),
+                path: "gamma.py".into(),
+                depends_on: vec!["alpha".into(), "beta".into()],
+                summary: "gamma mod".into(),
+                language: "python".into(),
+            },
+            skeleton: ModuleSkeleton {
+                file_path: "gamma.py".into(),
+                header_imports: "from alpha import alpha\nfrom beta import beta".into(),
+                skeleton_code: "def gamma() -> int:\n    pass\n".into(),
+                slots: vec![SlotSpec {
+                    slot_id: "gamma.py::gamma".into(),
+                    file_path: "gamma.py".into(),
+                    class_name: None,
+                    func_name: "gamma".into(),
+                    signature: "def gamma() -> int:".into(),
+                    indent: "    ".into(),
+                    description: "return alpha() + beta()".into(),
+                    unit_test_code: String::new(),
+                    external_test_context: String::new(),
+                }],
+                module_integration_test: "assert gamma() == 30".into(),
+            },
+        };
+
+        let plan = LtpV2TaskPlan {
+            task: "three modules".into(),
+            modules: vec![mod_a, mod_b, mod_c],
+            monolith_baseline_tokens: Some(1000),
+        };
+        let cfg = LtpV2Config {
+            git_checkpoints: false,
+            overwrite_existing_files: true,
+            ..LtpV2Config::default()
+        };
+        let res = pipe.run_v2_inner(&backend, &work, "t-wave-lplg", &plan, &cfg, None, 0, None).unwrap();
+        server.join().unwrap();
+
+        assert!(res.metrics.succeeded, "{:?}", res);
+        assert_eq!(res.metrics.dag_nodes_completed, 3);
+        assert_eq!(res.metrics.packet_loss_count, 0);
+
+        let seen = backend.seen_plugs.lock().unwrap();
+        assert!(seen.iter().any(|p| p.as_deref() == Some("live-plug-0")), "{seen:?}");
+        assert!(seen.iter().any(|p| p.as_deref() == Some("live-plug-1")), "{seen:?}");
+        // Third node received 404 and fell back cleanly with plug_id == None
+        assert!(seen.iter().any(|p| p.is_none()), "{seen:?}");
+
+        let entries = pipe.store().journal().replay_and_recover().unwrap();
+        assert!(entries.iter().any(|(k, _)| *k == MsgKind::LatentPlug));
+        assert!(entries.iter().any(|(k, _)| *k == MsgKind::ContextDelta));
+
+        // Same-file overlap in wave 1 must be rejected by OwnershipLockTable
+        let mut dup_b = plan.modules[1].clone();
+        dup_b.node.path = "alpha.py".into();
+        let bad_plan = LtpV2TaskPlan {
+            task: "conflict".into(),
+            modules: vec![plan.modules[0].clone(), dup_b],
+            monolith_baseline_tokens: None,
+        };
+        let err = pipe.run_v2_inner(&backend, &work, "t-conflict", &bad_plan, &cfg, None, 0, None).unwrap_err();
+        assert!(err.contains("already locked"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

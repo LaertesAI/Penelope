@@ -13,6 +13,7 @@
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 thread_local! {
@@ -228,14 +229,79 @@ fn registry(ctx: &Ctx) -> std::path::PathBuf {
 }
 
 /// Reads the registry, lets `f` change it and writes it back atomically under a lock, so two processes that change two
-/// agents at once lose no entry.
+/// agents at once lose no entry. Skips writing/fsync when nothing changed.
 fn with_registry<T>(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
     let _ = fs::create_dir_all(&ctx.root);
     let _lock = crate::fslock::Lock::take(&ctx.root, "agents.lock")?;
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let before = all.clone();
     let out = f(&mut all)?;
-    crate::fslock::write_atomic(&registry(ctx), serde_json::to_string_pretty(&all).unwrap().as_bytes()).map_err(|e| format!("cannot write agents.json: {}", e))?;
+    if all != before {
+        crate::fslock::write_atomic(&registry(ctx), serde_json::to_string_pretty(&all).unwrap().as_bytes()).map_err(|e| format!("cannot write agents.json: {}", e))?;
+    }
     Ok(out)
+}
+
+/// Applies all hosted remote agents in a single registry lock + write transaction.
+pub(crate) fn sync_remote_agents(ctx: &Ctx, remote: &[Value]) -> Result<(usize, Vec<String>, Vec<String>), String> {
+    let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut removed_names = Vec::new();
+    let mut desktop_names = Vec::new();
+    let applied = with_registry(ctx, |all| {
+        let mut count = 0usize;
+        for a in remote {
+            let name = a["name"].as_str().unwrap_or("").trim().to_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let desired = a["desired"].as_str().unwrap_or("");
+            if desired == "deleted" {
+                let before_len = all.len();
+                all.retain(|e| e["name"].as_str() != Some(name.as_str()));
+                if all.len() != before_len {
+                    removed_names.push(name);
+                }
+                count += 1;
+                continue;
+            }
+            let role = match a["role"].as_str().unwrap_or("") { "" => "orchestrator", r => r };
+            let thinking = match a["thinking"].as_str().unwrap_or("") { "" => "high", t => t };
+            let email = a["email"].as_str().unwrap_or("").trim();
+            let mail_raw = a["mail_access"].as_str().unwrap_or("");
+            let mail_policy = if mail_raw == "inbound" || mail_raw == "allow" { "allow" } else if mail_raw == "ask" { "ask" } else { "none" };
+            let archived = desired == "stopped";
+
+            let prev = all.iter().find(|e| e["name"].as_str() == Some(name.as_str())).cloned();
+            let p = |k: &str| prev.as_ref().map(|e| e[k].clone()).unwrap_or(Value::Null);
+            let keep = |k: &str, default: Value| { let v = p(k); if v.is_null() { default } else { v } };
+            let mut entry = json!({
+                "name": name, "role": role, "thinking": thinking, "max_sub_agents": 3,
+                "max_parallel": 2, "max_steps": 12, "budget_eur": 0.0,
+                "model": "", "verify": true, "language": "de", "mcp": [],
+                "archived": archived,
+                "virtual_desktop": if archived { json!(false) } else { keep("virtual_desktop", json!(false)) },
+                "email": email, "mail_access": mail_policy,
+                "user_desktop": keep("user_desktop", json!(false)),
+                "execution_host": "hosted",
+                "allowed_apps": json!([]),
+                "last_sync": seen,
+            });
+            for k in ["session", "created_by", "created_at", "billing", "auto_route", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit"] {
+                if !p(k).is_null() {
+                    entry[k] = p(k);
+                }
+            }
+            all.retain(|e| e["name"].as_str() != Some(name.as_str()));
+            all.push(entry);
+            if desired == "running" && a["virtual_desktop"].as_bool().unwrap_or(false) {
+                desktop_names.push(name);
+            }
+            count += 1;
+        }
+        all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok(count)
+    })?;
+    Ok((applied, removed_names, desktop_names))
 }
 
 /// The stored entry of one agent as it is in `agents.json`.
@@ -297,7 +363,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -693,6 +759,305 @@ pub fn set_auto_route(ctx: &Ctx, name: &str, enabled: bool) -> Result<(), String
     })
 }
 
+fn clean_blob_key(name: &str) -> Result<String, String> {
+    let clean = name.trim().trim_start_matches('$').to_lowercase();
+    if clean.is_empty()
+        || clean.len() > 64
+        || clean.contains("..")
+        || clean.contains('/')
+        || clean.contains('\\')
+        || !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("Ungültiger Blob-Name '{}'.", name));
+    }
+    Ok(clean)
+}
+
+/// Default per-project sandbox folder for Blobs that were created without an explicit working directory:
+/// `<project>/.penelope/blobs/<name>`.
+pub fn default_sandbox_dir(ctx: &Ctx, name: &str) -> PathBuf {
+    let key = clean_blob_key(name).unwrap_or_else(|_| "blob".to_string());
+    ctx.root.join("blobs").join(key)
+}
+
+/// Ensures a Blob has an existing workspace folder, auto-creating `.penelope/blobs/<name>` when none is set.
+pub fn ensure_workspace(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
+    let clean = clean_blob_key(name)?;
+    let sandbox = default_sandbox_dir(ctx, &clean);
+    let stored = entry(ctx, &clean)
+        .and_then(|e| e["workspace_dir"].as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let dir = match stored {
+        Some(raw) => PathBuf::from(raw),
+        None => {
+            fs::create_dir_all(&sandbox).map_err(|e| format!("cannot create Blob sandbox {}: {}", sandbox.display(), e))?;
+            let canonical = crate::files::real_target(&sandbox);
+            let _ = with_registry(ctx, |all| {
+                if let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) {
+                    entry["workspace_dir"] = json!(canonical.to_string_lossy().to_string());
+                }
+                Ok(())
+            });
+            return Ok(canonical);
+        }
+    };
+    if crate::files::real_target(&dir) == crate::files::real_target(&sandbox) && !dir.exists() {
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create Blob sandbox {}: {}", dir.display(), e))?;
+    }
+    Ok(crate::files::real_target(&dir))
+}
+
+/// Returns `(primary_workspace, extra_allowed_dirs)` for strict Blob folder confinement.
+pub fn workspace_scope(ctx: &Ctx, name: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let clean = clean_blob_key(name)?;
+    let primary = ensure_workspace(ctx, &clean)?;
+    let extra = entry(ctx, &clean)
+        .and_then(|e| e["extra_dirs"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| crate::files::real_target(Path::new(s))))
+        .collect();
+    Ok((primary, extra))
+}
+
+fn move_dir_contents(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {}", dst.display(), e))?;
+    let mut moved = 0usize;
+    let entries: Vec<_> = fs::read_dir(src)
+        .map_err(|e| format!("cannot read {}: {}", src.display(), e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for entry in entries {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            moved += move_dir_contents(&from, &to)?;
+            let _ = fs::remove_dir(&from);
+        } else {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            match fs::rename(&from, &to) {
+                Ok(()) => {}
+                Err(_) => {
+                    fs::copy(&from, &to).map_err(|e| format!("cannot copy {} -> {}: {}", from.display(), to.display(), e))?;
+                    fs::remove_file(&from).map_err(|e| format!("cannot delete {}: {}", from.display(), e))?;
+                }
+            }
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// Assigns a Blob's workspace directory (`new_dir`) and optional additional folders (`extra_dirs`).
+/// When moving away from the auto-created `.penelope/blobs/<name>` sandbox, recursively moves every file
+/// into `new_dir` and deletes the old sandbox contents from `.penelope`.
+pub fn set_workspace(ctx: &Ctx, name: &str, new_dir: &str, extra_dirs: Option<Vec<String>>) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let sandbox = default_sandbox_dir(ctx, &clean);
+    let trimmed = new_dir.trim();
+    let target_raw = if trimmed.is_empty() { sandbox.clone() } else { crate::files::resolve(trimmed, "") };
+    if target_raw.is_file() {
+        return Err(format!("{} ist eine Datei, kein Ordner.", target_raw.display()));
+    }
+    fs::create_dir_all(&target_raw).map_err(|e| format!("Ordner {} konnte nicht angelegt werden: {}", target_raw.display(), e))?;
+    let target = crate::files::real_target(&target_raw);
+
+    let sandbox_real = crate::files::real_target(&sandbox);
+    let mut moved_files = 0usize;
+    let mut deleted_from_penelope = false;
+    if sandbox.is_dir() && sandbox_real != target {
+        moved_files = move_dir_contents(&sandbox, &target)?;
+        fs::remove_dir_all(&sandbox).map_err(|e| format!("Sandbox {} konnte nicht entfernt werden: {}", sandbox.display(), e))?;
+        deleted_from_penelope = true;
+        if let Some(parent) = sandbox.parent() {
+            if parent.read_dir().map(|mut d| d.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+
+    let clean_extras: Option<Vec<String>> = extra_dirs.map(|list| {
+        let mut uniq = Vec::new();
+        for raw in list {
+            let t = raw.trim();
+            if t.is_empty() { continue; }
+            let p = crate::files::real_target(&crate::files::resolve(t, ""));
+            let s = p.to_string_lossy().to_string();
+            if p.is_dir() && s != target.to_string_lossy() && !uniq.contains(&s) {
+                uniq.push(s);
+            }
+        }
+        uniq
+    });
+
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["workspace_dir"] = json!(target.to_string_lossy().to_string());
+        if let Some(extras) = &clean_extras {
+            entry["extra_dirs"] = json!(extras);
+        }
+        Ok(())
+    })?;
+
+    let mut res = rows_json(ctx);
+    res["workspace_dir"] = json!(target.to_string_lossy().to_string());
+    res["moved_files"] = json!(moved_files);
+    res["deleted_from_penelope"] = json!(deleted_from_penelope);
+    Ok(res)
+}
+
+/// Adds or removes a secondary allowed directory for a Blob without changing its primary workspace.
+pub fn update_extra_dir(ctx: &Ctx, name: &str, dir: &str, add: bool) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("Bitte einen gültigen Ordnerpfad angeben.".to_string());
+    }
+    let resolved = crate::files::real_target(&crate::files::resolve(trimmed, ""));
+    if add && !resolved.is_dir() {
+        return Err(format!("Ordner {} existiert nicht.", resolved.display()));
+    }
+    let norm = resolved.to_string_lossy().to_string();
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        let mut list: Vec<String> = entry["extra_dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if add {
+            if !list.contains(&norm) {
+                list.push(norm);
+            }
+        } else {
+            list.retain(|x| x != &norm);
+        }
+        entry["extra_dirs"] = json!(list);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Returns a Blob's routing mode (`"triangle"`, `"auto"`, or `"main"`).
+pub fn route_mode(ctx: &Ctx, name: &str) -> String {
+    let clean = name.trim().trim_start_matches('$').to_lowercase();
+    if let Some(m) = entry(ctx, &clean)
+        .and_then(|e| e["route_mode"].as_str().map(|s| s.trim().to_lowercase()))
+        .filter(|m| matches!(m.as_str(), "triangle" | "auto" | "main"))
+    {
+        return m;
+    }
+    if ctx.cfg["mode"].as_str() == Some("triangle")
+        || ctx.cfg["agents"]["triangle"].as_bool() == Some(true)
+    {
+        return "triangle".to_string();
+    }
+    if let Some(cfg_mode) = ctx.cfg["agents"]["route_mode"]
+        .as_str()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|m| matches!(m.as_str(), "triangle" | "auto" | "main"))
+    {
+        return cfg_mode;
+    }
+    "auto".to_string()
+}
+
+/// Sets a Blob's routing mode (`"triangle"`, `"auto"`, or `"main"`) in `agents.json`.
+pub fn set_route_mode(ctx: &Ctx, name: &str, mode: &str) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let norm = mode.trim().to_lowercase();
+    if !matches!(norm.as_str(), "triangle" | "auto" | "main") {
+        return Err("route_mode muss triangle, auto oder main sein.".to_string());
+    }
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["route_mode"] = json!(norm);
+        entry["auto_route"] = json!(norm != "main");
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// The approval mode of a stored Blob: `ask` asks the person before commands, file changes, subagents, new extensions,
+/// MCP tools and computer use; `auto` keeps the settings of the person; `read` switches those groups off. Default `auto`.
+pub fn access(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|e| e["access"].as_str().map(|s| s.trim().to_lowercase()))
+        .filter(|m| matches!(m.as_str(), "ask" | "auto" | "read"))
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+/// The permission layer of an approval mode, for `permissions::scoped`. `auto` adds none.
+pub fn access_permissions(mode: &str) -> Option<Value> {
+    let groups = ["shell", "write", "subagents", "create", "mcp", "computer"];
+    let level = match mode {
+        "ask" => "ask",
+        "read" => "deny",
+        _ => return None,
+    };
+    Some(Value::Object(groups.iter().map(|g| (g.to_string(), json!(level))).collect()))
+}
+
+pub fn set_access(ctx: &Ctx, name: &str, mode: &str) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let norm = mode.trim().to_lowercase();
+    if !matches!(norm.as_str(), "ask" | "auto" | "read") {
+        return Err("Freigabe muss ask, auto oder read sein.".to_string());
+    }
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["access"] = json!(norm);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Returns `(allow_web_search, allow_web_visit)` for a stored Blob (fail-closed `false` by default).
+pub fn web_permissions(ctx: &Ctx, name: &str) -> (bool, bool) {
+    entry_of(ctx, name)
+        .map(|a| {
+            (
+                a["allow_web_search"].as_bool().unwrap_or(false),
+                a["allow_web_visit"].as_bool().unwrap_or(false),
+            )
+        })
+        .unwrap_or((false, false))
+}
+
+/// Persists explicit per-Blob web search (`web_search`/`research`) and web visit (`fetch`) permissions.
+pub fn set_web_permissions(
+    ctx: &Ctx,
+    name: &str,
+    allow_web_search: bool,
+    allow_web_visit: bool,
+) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["allow_web_search"] = json!(allow_web_search);
+        entry["allow_web_visit"] = json!(allow_web_visit);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
 /// Configures an agent's default registration email, mail client access, and host policy (`local` vs `hosted`).
 /// On `local` PCs, only explicitly listed `allowed_apps` may run without asking; `hosted` machines allow all apps.
 pub fn set_policy(
@@ -831,6 +1196,12 @@ pub fn rows_json(ctx: &Ctx) -> Value {
     for a in all {
         let name = a["name"].as_str().unwrap_or("").to_string();
         let is_archived = a["archived"].as_bool().unwrap_or(false);
+        let sandbox = default_sandbox_dir(ctx, &name);
+        let ws_raw = a["workspace_dir"].as_str().unwrap_or("").trim().to_string();
+        let effective_ws = if ws_raw.is_empty() { sandbox.to_string_lossy().to_string() } else { ws_raw.clone() };
+        let is_sandbox = ws_raw.is_empty() || crate::files::real_target(Path::new(&effective_ws)) == crate::files::real_target(&sandbox);
+        let extra_dirs = a["extra_dirs"].as_array().cloned().unwrap_or_default();
+        let rm = route_mode(ctx, &name);
         let row = json!({
             "name": name,
             "role": a["role"].as_str().unwrap_or("orchestrator"),
@@ -841,6 +1212,11 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
             "model": a["model"].as_str().unwrap_or(""),
             "auto_route": a["auto_route"].as_bool().unwrap_or_else(|| ctx.cfg["agents"]["auto_route"].as_bool().unwrap_or(true)),
+            "route_mode": rm,
+            "access": access(ctx, &name),
+            "workspace_dir": effective_ws,
+            "workspace_is_sandbox": is_sandbox,
+            "extra_dirs": extra_dirs,
             "verify": a["verify"].as_bool().unwrap_or(true),
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
@@ -853,6 +1229,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "mail_access": a["mail_access"].as_str().unwrap_or("none"),
             "execution_host": a["execution_host"].as_str().unwrap_or("local"),
             "allowed_apps": a["allowed_apps"].as_array().cloned().unwrap_or_else(|| vec![json!("browser_sandbox")]),
+            "allow_web_search": a["allow_web_search"].as_bool().unwrap_or(false),
+            "allow_web_visit": a["allow_web_visit"].as_bool().unwrap_or(false),
             "runs": counts.get(&name).copied().unwrap_or(0),
             "session": a["session"].as_str().unwrap_or(""),
             "created_by": a["created_by"].as_str().unwrap_or(""),
@@ -1117,6 +1495,8 @@ pub(crate) struct Done {
     pub(crate) text: String,
     pub(crate) tokens_in: u64,
     pub(crate) tokens_out: u64,
+    /// Tool calls a permission or a gate refused in this task, as "tool: reason".
+    pub(crate) refused: Vec<String>,
 }
 
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
@@ -1168,7 +1548,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         other => other,
     };
     crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
-    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
+    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new() })
 }
 
 /// The environment of the Penelope MCP server that a claude command gets for one step. `PENELOPE_SCREEN=1` hands the
@@ -1188,6 +1568,10 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    // A Blob turn the person started in a window that shows the question dialog may ask, like the main chat.
+    if ctx.cfg["_ask_person"].as_bool() == Some(true) {
+        env[crate::ask::PERSON_ENV] = json!("1");
+    }
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);
     }
@@ -1198,6 +1582,14 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 }
 
 pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
+    claude_task_live(ctx, spec, step, model, previous, None, &mut |_| {})
+}
+
+/// `claude_task` as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
+/// `cancel` ends the command and its children within a quarter second.
+pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
+                               cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
+    use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
     let env = claude_env(ctx, step.role);
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
@@ -1206,14 +1598,64 @@ pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, pr
 Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), spec.goal,
                          if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", &step.text, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
+    cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
               "--append-system-prompt", &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
     }
-    let out = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("cannot start the claude command: {}", e))?;
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| format!("the claude command ended with {} and no result", out.status))?;
+    let pid = child.id() as u64;
+    let stdout = child.stdout.take().ok_or("the claude command has no output")?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            match line { Ok(l) => { if tx.send(l).is_err() { break } } Err(_) => break }
+        }
+    });
+    let mut stream = crate::backend::ClaudeStream::default();
+    let mut stopped = false;
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let mut watch = |ev: crate::backend::Event| {
+        match &ev {
+            crate::backend::Event::ToolStart { id, name, .. } => names.push((id.clone(), name.clone())),
+            crate::backend::Event::ToolEnd { id, ok: false, summary, .. } if refusal(summary) => {
+                let tool = names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                refused.push(format!("{}: {}", tool, summary.chars().take(240).collect::<String>()));
+            }
+            _ => {}
+        }
+        on(ev)
+    };
+    loop {
+        if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            crate::platform::kill_tree(pid);
+            stopped = true;
+            break;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    stream.feed(&v, &mut watch);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait();
+    let _ = reader.join();
+    if stopped {
+        return Err("stopped".to_string());
+    }
+    let v = stream.result().cloned().ok_or_else(|| format!("the claude command ended with {} and no result",
+        status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())))?;
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
@@ -1221,7 +1663,14 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
-    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out })
+    drop(watch);
+    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused })
+}
+
+/// True for the result of a tool call that a permission, a mode or a gate refused (and nothing else went wrong).
+pub(crate) fn refusal(summary: &str) -> bool {
+    let s = summary.trim_start();
+    s.starts_with("NOT called") || s.contains("E:TaintedSink") || s.contains("declined to run") || s.contains("needs a yes")
 }
 
 /// One task on one role, without a plan. The tool role uses this to drive the computer: the lead hands a task to a
@@ -1257,10 +1706,27 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Result<String, String> {
 /// The same run, with a flag another thread can set to stop it before the next step and inside the tool loop of an
 /// HTTP model. A running claude command is not killed; the run stops after it returns.
 pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
-    crate::route::with_screen(needs_screen(ctx, &spec.name), || run_steps(ctx, spec, cancel))
+    let (allow_search, allow_visit) = web_permissions(ctx, &spec.name);
+    crate::route::with_screen(needs_screen(ctx, &spec.name), || {
+        crate::route::with_web_grants(allow_search, allow_visit, || run_steps(ctx, spec, cancel))
+    })
 }
 
 fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
+    if spec.goal.trim().is_empty() {
+        return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
+    }
+    let (steps, routing) = routed_plan(ctx, spec);
+    run_steps_with_plan(ctx, spec, steps, routing, cancel)
+}
+
+fn run_steps_with_plan(
+    ctx: &Ctx,
+    spec: &Spec,
+    steps: Vec<Step>,
+    routing: Option<String>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
@@ -1273,7 +1739,6 @@ fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBo
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display));
     let servers = spec.mcp.clone();
     let _mcp = McpGuard::new(&servers);
-    let (steps, routing) = routed_plan(ctx, spec);
     let mut out = format!("${} · role {} · thinking {} · goal: {}\n{} steps, at most {} sub agents, {} in parallel, {} steps per task.{}{}\n",
                           spec.name, spec.role, spec.thinking, spec.goal, steps.len(), spec.max_sub_agents, spec.max_parallel, spec.max_steps,
                           routing.map(|r| format!(" {}", r)).unwrap_or_default(),
@@ -1286,76 +1751,300 @@ fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBo
     let mut previous = String::new();
     let mut log = Vec::new();
     let mut spent_tokens = (0u64, 0u64);
-    // Parallel DAG (Ablauf 2, B11): independent steps share a wave of at most
-    // `max_parallel`. Waves run in order; every step sees the summaries of the
-    // waves before it. True threads would share one Ctx and one cost log, so
-    // the run stays sequential inside a wave — but the plan, the crew panel
-    // and the report already group by wave.
-    let order = waves(&steps, spec.max_parallel);
+    // Parallel DAG (Ablauf 2, B11): independent steps share a wave bounded by
+    // `min(spec.max_parallel, workflows::default_max_parallel())`. Waves run in order;
+    // steps inside a wave run concurrently via `std::thread::scope` with a cloned `Ctx`
+    // and deterministic result merging by wave step order.
+    let wave_cap = spec
+        .max_parallel
+        .max(1)
+        .min(crate::workflows::default_max_parallel().max(1));
+    let order = waves(&steps, wave_cap);
     if order.len() > 1 || order.first().map(|w| w.len()).unwrap_or(0) > 1 {
-        out.push_str(&format!("{} waves of at most {} steps in parallel: {}\n",
-            order.len(), spec.max_parallel.max(1),
-            order.iter().map(|w| w.iter().map(|&i| steps[i].name.clone()).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join(" → ")));
+        out.push_str(&format!(
+            "{} waves of at most {} steps in parallel: {}\n",
+            order.len(),
+            wave_cap,
+            order
+                .iter()
+                .map(|w| w.iter().map(|&i| steps[i].name.clone()).collect::<Vec<_>>().join("+"))
+                .collect::<Vec<_>>()
+                .join(" → ")
+        ));
     }
-    let flat: Vec<usize> = order.into_iter().flatten().collect();
-    for (n, i) in flat.iter().enumerate() {
-        let step = &steps[*i];
+
+    enum WavePrep<'a> {
+        NoModel {
+            step_num: usize,
+            member: String,
+            step: &'a Step,
+            role_label: String,
+        },
+        InTraining {
+            step_num: usize,
+            member: String,
+            step: &'a Step,
+            model: Value,
+            family: &'static str,
+            role_label: String,
+        },
+        Runnable {
+            step_num: usize,
+            step_idx: usize,
+            member: String,
+            step: &'a Step,
+            model: Value,
+            role_label: String,
+        },
+    }
+
+    let screen = crate::route::screen_granted();
+    let allow_search = crate::route::web_search_granted();
+    let allow_visit = crate::route::web_visit_granted();
+    let task_cwd = crate::eval::task_cwd();
+    let in_eval = crate::eval::in_eval_task();
+    let taint = crate::gates::snapshot();
+
+    let mut next_num = 0usize;
+    for wave in order {
+        if wave.is_empty() {
+            continue;
+        }
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            out.push_str(&format!("\nStopped before step {}.\n", n + 1));
+            out.push_str(&format!("\nStopped before step {}.\n", next_num + 1));
             break;
         }
         if spec.budget_eur > 0.0 {
             let spent = crate::cost::total_eur(ctx) - before;
             if spent >= spec.budget_eur {
-                out.push_str(&format!("\nStopped before step {}: {:.4} of {:.2} EUR used.\n", n + 1, spent, spec.budget_eur));
+                out.push_str(&format!(
+                    "\nStopped before step {}: {:.4} of {:.2} EUR used.\n",
+                    next_num + 1,
+                    spent,
+                    spec.budget_eur
+                ));
                 break;
             }
         }
-        let member = format!("{}.{}", spec.name, step.name);
-        out.push_str(&format!("\n[{}/{}] {} · {} · {}\n", n + 1, steps.len(), member, step.role, crate::route::model_name(ctx, step.role)));
-        let model = if !spec.model.is_empty() && step.role == "lead" {
-            let mut m = crate::route::model_for(ctx, "lead").cloned().unwrap_or_else(|| json!({"kind": "claude-cli"}));
-            m["model"] = json!(spec.model);
-            m
-        } else {
-            match crate::route::model_for(ctx, step.role) {
-                Some(m) => m.clone(),
-                None => {
-                    out.push_str(&format!("\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n", n + 1, step.role, step.role));
-                    crate::crew::set(ctx, &member, step.role, &json!({"model": "no model"}), "no model");
-                    continue;
+
+        let mut preps: Vec<WavePrep<'_>> = Vec::with_capacity(wave.len());
+        for &i in &wave {
+            next_num += 1;
+            let step_num = next_num;
+            let step = &steps[i];
+            let member = format!("{}.{}", spec.name, step.name);
+            let role_label = crate::route::model_name(ctx, step.role);
+            let model = if !spec.model.is_empty() && step.role == "lead" {
+                let mut m = crate::route::model_for(ctx, "lead")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"kind": "claude-cli"}));
+                m["model"] = json!(spec.model);
+                m
+            } else {
+                match crate::route::model_for(ctx, step.role) {
+                    Some(m) => m.clone(),
+                    None => {
+                        preps.push(WavePrep::NoModel {
+                            step_num,
+                            member,
+                            step,
+                            role_label,
+                        });
+                        continue;
+                    }
+                }
+            };
+            if let Some(family) = crate::crew::family_of(&model) {
+                preps.push(WavePrep::InTraining {
+                    step_num,
+                    member,
+                    step,
+                    model,
+                    family,
+                    role_label,
+                });
+                continue;
+            }
+            preps.push(WavePrep::Runnable {
+                step_num,
+                step_idx: i,
+                member,
+                step,
+                model,
+                role_label,
+            });
+        }
+
+        let prev_snapshot = previous.clone();
+        let mut wave_results: Vec<Option<(usize, Result<Done, String>)>> =
+            (0..preps.len()).map(|_| None).collect();
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (pos, prep) in preps.iter().enumerate() {
+                if let WavePrep::Runnable {
+                    step_idx,
+                    member,
+                    step,
+                    model,
+                    ..
+                } = prep
+                {
+                    let step_ctx = ctx.clone();
+                    let prev = &prev_snapshot;
+                    let member = member.clone();
+                    let step = *step;
+                    let model = model.clone();
+                    let taint = taint.clone();
+                    let task_cwd = task_cwd.clone();
+                    let idx = *step_idx;
+                    handles.push((
+                        pos,
+                        scope.spawn(move || {
+                            crate::gates::adopt(taint);
+                            let run_inner = || {
+                                crate::crew::set(&step_ctx, &member, step.role, &model, "working");
+                                match model["kind"].as_str().unwrap_or("claude-cli") {
+                                    kind if crate::llm::is_api(kind) => {
+                                        api_task(&step_ctx, spec, step, &model, prev, cancel)
+                                    }
+                                    _ => claude_task(&step_ctx, spec, step, &model, prev),
+                                }
+                            };
+                            let res = crate::route::with_screen(screen, || {
+                                crate::route::with_web_grants(allow_search, allow_visit, || {
+                                    if task_cwd.is_empty() {
+                                        run_inner()
+                                    } else if in_eval {
+                                        crate::eval::with_eval_task(Path::new(&task_cwd), run_inner)
+                                    } else {
+                                        crate::eval::with_task_cwd(Path::new(&task_cwd), run_inner)
+                                    }
+                                })
+                            });
+                            (idx, res)
+                        }),
+                    ));
                 }
             }
-        };
-        if let Some(family) = crate::crew::family_of(&model) {
-            out.push_str(&format!("{} is in training and cannot answer yet. The step stays open.\n", family));
-            crate::crew::set(ctx, &member, step.role, &model, "in training");
-            log.push(json!({"name": member, "role": step.role, "task": step.text, "ok": false, "error": format!("{} is in training", family)}));
-            continue;
-        }
-        crate::crew::set(ctx, &member, step.role, &model, "working");
-        let result = match model["kind"].as_str().unwrap_or("claude-cli") {
-            kind if crate::llm::is_api(kind) => api_task(ctx, spec, step, &model, &previous, cancel),
-            kind => {
-                let _ = kind;
-                claude_task(ctx, spec, step, &model, &previous)
+            for (pos, h) in handles {
+                match h.join() {
+                    Ok(res) => wave_results[pos] = Some(res),
+                    Err(_) => {
+                        wave_results[pos] = Some((usize::MAX, Err("step thread panicked".to_string())));
+                    }
+                }
             }
-        };
-        match result {
-            Ok(d) => {
-                spent_tokens.0 += d.tokens_in;
-                spent_tokens.1 += d.tokens_out;
-                let short: String = d.text.chars().take(2400).collect();
-                out.push_str(&short);
-                out.push('\n');
-                previous.push_str(&format!("[{}] {}\n{}\n", member, step.text.chars().take(160).collect::<String>(), short.chars().take(700).collect::<String>()));
-                log.push(json!({"name": member, "role": step.role, "task": step.text, "ok": true, "text": short, "tokens_in": d.tokens_in, "tokens_out": d.tokens_out}));
-                crate::crew::set(ctx, &member, step.role, &model, "done");
-            }
-            Err(e) => {
-                out.push_str(&format!("NOT done: {}\n", e));
-                log.push(json!({"name": member, "role": step.role, "task": step.text, "ok": false, "error": e}));
-                crate::crew::set(ctx, &member, step.role, &model, "failed");
+        });
+
+        // Merge results deterministically by wave index (preserving step order).
+        for (pos, prep) in preps.into_iter().enumerate() {
+            match prep {
+                WavePrep::NoModel {
+                    step_num,
+                    member,
+                    step,
+                    role_label,
+                } => {
+                    out.push_str(&format!(
+                        "\n[{}/{}] {} · {} · {}\n",
+                        step_num,
+                        steps.len(),
+                        member,
+                        step.role,
+                        role_label
+                    ));
+                    out.push_str(&format!(
+                        "\n[{}] {} · skipped: no model is set for this role (penelope provider use NAME --role {}).\n",
+                        step_num, step.role, step.role
+                    ));
+                    crate::crew::set(ctx, &member, step.role, &json!({"model": "no model"}), "no model");
+                }
+                WavePrep::InTraining {
+                    step_num,
+                    member,
+                    step,
+                    model,
+                    family,
+                    role_label,
+                } => {
+                    out.push_str(&format!(
+                        "\n[{}/{}] {} · {} · {}\n",
+                        step_num,
+                        steps.len(),
+                        member,
+                        step.role,
+                        role_label
+                    ));
+                    out.push_str(&format!(
+                        "{} is in training and cannot answer yet. The step stays open.\n",
+                        family
+                    ));
+                    crate::crew::set(ctx, &member, step.role, &model, "in training");
+                    log.push(json!({
+                        "name": member,
+                        "role": step.role,
+                        "task": step.text,
+                        "ok": false,
+                        "error": format!("{} is in training", family)
+                    }));
+                }
+                WavePrep::Runnable {
+                    step_num,
+                    step_idx: _,
+                    member,
+                    step,
+                    model,
+                    role_label,
+                } => {
+                    out.push_str(&format!(
+                        "\n[{}/{}] {} · {} · {}\n",
+                        step_num,
+                        steps.len(),
+                        member,
+                        step.role,
+                        role_label
+                    ));
+                    let (_, result) = wave_results[pos]
+                        .take()
+                        .unwrap_or((0, Err("missing wave result".to_string())));
+                    match result {
+                        Ok(d) => {
+                            spent_tokens.0 += d.tokens_in;
+                            spent_tokens.1 += d.tokens_out;
+                            let short: String = d.text.chars().take(2400).collect();
+                            out.push_str(&short);
+                            out.push('\n');
+                            previous.push_str(&format!(
+                                "[{}] {}\n{}\n",
+                                member,
+                                step.text.chars().take(160).collect::<String>(),
+                                short.chars().take(700).collect::<String>()
+                            ));
+                            log.push(json!({
+                                "name": member,
+                                "role": step.role,
+                                "task": step.text,
+                                "ok": true,
+                                "text": short,
+                                "tokens_in": d.tokens_in,
+                                "tokens_out": d.tokens_out
+                            }));
+                            crate::crew::set(ctx, &member, step.role, &model, "done");
+                        }
+                        Err(e) => {
+                            out.push_str(&format!("NOT done: {}\n", e));
+                            log.push(json!({
+                                "name": member,
+                                "role": step.role,
+                                "task": step.text,
+                                "ok": false,
+                                "error": e
+                            }));
+                            crate::crew::set(ctx, &member, step.role, &model, "failed");
+                        }
+                    }
+                }
             }
         }
     }
@@ -1746,5 +2435,200 @@ mod tests {
         assert_eq!(ent["last_sync"], json!(1_700_000_123u64));
         assert_eq!(ent["auto_route"], json!(false));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_permissions_default_off_and_persist_across_save() {
+        let dir = std::env::temp_dir().join(format!("penelope-agent-web-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let spec = parse("$webbot(role=worker)").unwrap();
+        save(&ctx, &spec).unwrap();
+        assert_eq!(web_permissions(&ctx, "webbot"), (false, false));
+
+        let rows = set_web_permissions(&ctx, "webbot", true, true).unwrap();
+        assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
+        assert_eq!(rows["agents"][0]["allow_web_search"], json!(true));
+        assert_eq!(rows["agents"][0]["allow_web_visit"], json!(true));
+
+        save(&ctx, &spec).unwrap();
+        assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_steps_executes_wave_concurrently_and_merges_deterministically() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Barrier};
+
+        let parallel_width = crate::workflows::default_max_parallel().min(2);
+        let barrier = Arc::new(Barrier::new(parallel_width));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Spawn a multi-threaded HTTP mock that requires `parallel_width` concurrent requests
+        // to meet at the barrier before replying. Sequential execution would block forever.
+        let server_barrier = Arc::clone(&barrier);
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let stream = stream.unwrap();
+                let b = Arc::clone(&server_barrier);
+                conns.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body_bytes);
+                    let req = String::from_utf8_lossy(&body_bytes).to_string();
+                    let tag = if req.contains("STEP_C") {
+                        "OUT_C"
+                    } else if req.contains("STEP_A") {
+                        b.wait();
+                        "OUT_A"
+                    } else if req.contains("STEP_B") {
+                        b.wait();
+                        "OUT_B"
+                    } else {
+                        "OUT_OTHER"
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": tag}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    })
+                    .to_string();
+                    let mut stream = reader.into_inner();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("penelope-agents-par-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let model = serde_json::json!({"kind": "openai", "base_url": format!("http://{addr}/v1"), "model": "test-model", "api_key_env": ""});
+        ctx.cfg["main"] = model.clone();
+        ctx.cfg["roles"]["lead"] = model.clone();
+        ctx.cfg["roles"]["worker"] = model.clone();
+        ctx.cfg["roles"]["scout"] = model.clone();
+        ctx.cfg["roles"]["judge"] = model;
+
+        let spec = super::Spec {
+            name: "par".into(),
+            role: "lead".into(),
+            thinking: "low".into(),
+            goal: "Run parallel wave and merge".into(),
+            max_sub_agents: 2,
+            max_parallel: 4,
+            max_steps: 4,
+            budget_eur: 0.0,
+            model: String::new(),
+            verify: false,
+            language: "en".into(),
+            mcp: Vec::new(),
+        };
+        let steps = vec![
+            super::Step { name: "a".into(), role: "worker", text: "STEP_A".into(), needs: vec![] },
+            super::Step { name: "b".into(), role: "worker", text: "STEP_B".into(), needs: vec![] },
+            super::Step { name: "c".into(), role: "lead", text: "STEP_C".into(), needs: vec!["a".into(), "b".into()] },
+        ];
+        let out = super::run_steps_with_plan(&ctx, &spec, steps, None, None).unwrap();
+        server.join().unwrap();
+
+        let pos_a = out.find("OUT_A").expect("OUT_A missing");
+        let pos_b = out.find("OUT_B").expect("OUT_B missing");
+        let pos_c = out.find("OUT_C").expect("OUT_C missing");
+        assert!(pos_a < pos_b && pos_b < pos_c, "results must merge deterministically by step index: {out}");
+        assert!(out.contains("3 steps ran"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_task_tests {
+    use super::*;
+
+    #[test]
+    fn the_approval_modes_narrow_the_right_groups() {
+        let ask = access_permissions("ask").unwrap();
+        let read = access_permissions("read").unwrap();
+        for g in ["shell", "write", "subagents", "create", "mcp", "computer"] {
+            assert_eq!(ask[g], "ask", "{}", g);
+            assert_eq!(read[g], "deny", "{}", g);
+        }
+        assert!(ask.get("web").is_none() && ask.get("memory").is_none());
+        assert!(access_permissions("auto").is_none());
+    }
+
+    #[test]
+    fn a_refused_call_is_told_apart_from_a_failed_one() {
+        assert!(refusal("NOT called. run needs a yes (permissions.shell is ask), and only the main chat can ask."));
+        assert!(refusal("E:TaintedSink shell: the user declined to run `cargo test`"));
+        assert!(!refusal("exit code 101\ntest failed"));
+        assert!(!refusal("No such file or directory"));
+    }
+
+    #[test]
+    fn a_person_turn_in_the_desktop_lets_the_mcp_child_ask() {
+        let dir = std::env::temp_dir().join(format!("penelope-askperson-{}", std::process::id()));
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(claude_env(&ctx, "lead").get(crate::ask::PERSON_ENV).is_none());
+        ctx.cfg["_ask_person"] = json!(true);
+        assert_eq!(claude_env(&ctx, "lead")[crate::ask::PERSON_ENV], "1");
+    }
+
+    /// The claude command streams: every tool call reaches the caller while it runs, a refusal is counted, and the
+    /// answer is the result line.
+    #[cfg(unix)]
+    #[test]
+    fn a_streamed_task_reports_tools_as_they_run_and_counts_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-livetask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        std::fs::write(&script, r#"#!/bin/sh
+case " $* " in *" stream-json "*) ;; *) echo '{"type":"result","result":"wrong format"}'; exit 0;; esac
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__penelope__run","input":{"command":"cargo test"}}],"usage":{}}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"E:TaintedSink shell: the user declined to run cargo test"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Keine Freigabe."}],"usage":{}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usage":{"input_tokens":5,"output_tokens":2}}'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        let spec = Spec { name: "t".to_string(), role: "lead".to_string(), thinking: "low".to_string(), goal: "test".to_string(), max_sub_agents: 0,
+                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new() };
+        let step = Step { name: "chat".to_string(), role: "lead", text: "run the tests".to_string(), needs: Vec::new() };
+        let mut seen: Vec<String> = Vec::new();
+        let done = claude_task_live(&ctx, &spec, &step, &json!({"model": "haiku"}), "", None, &mut |ev| {
+            if let crate::backend::Event::ToolStart { name, .. } = ev { seen.push(name) }
+        }).unwrap();
+        assert_eq!(done.text, "Keine Freigabe.");
+        assert_eq!((done.tokens_in, done.tokens_out), (5, 2));
+        assert_eq!(seen, vec!["run".to_string()]);
+        assert_eq!(done.refused.len(), 1, "{:?}", done.refused);
+        assert!(done.refused[0].starts_with("run: E:TaintedSink"), "{:?}", done.refused);
     }
 }
