@@ -242,9 +242,37 @@ fn same_request(a: &str, b: &str) -> bool {
     !wa.is_empty() && !wb.is_empty() && wa.intersection(&wb).count() as f64 / wa.union(&wb).count() as f64 >= 0.8
 }
 
-/// The question in the chat: one short sentence. The signal and the commands are in the inbox line.
+/// The kind as the person reads it, in the language of the interface.
+fn kind_word(kind: Kind) -> &'static str {
+    use crate::i18n::{current, pick};
+    match kind {
+        Kind::Skill => "Skill",
+        Kind::Workflow => "Workflow",
+        Kind::Factory => pick(current(), "Factory", "Factory", "Fábrica"),
+    }
+}
+
+/// The question in the chat: one short sentence in the language of the interface. The signal and the commands are
+/// in the inbox line. The replies it names are the ones `is_yes` and `is_no` know.
 pub fn question(kind: Kind, name: &str) -> String {
-    format!("Build {} {}? \"build it\" or \"no thanks\"", kind.word(), name)
+    let k = kind_word(kind);
+    match crate::i18n::current() {
+        crate::i18n::Lang::En => format!("Build {} {}? \"build it\" or \"no thanks\"", k.to_lowercase(), name),
+        crate::i18n::Lang::De => format!("{} {} bauen? „bau es“ oder „nein danke“", k, name),
+        crate::i18n::Lang::Es => format!("¿Construir {} {}? «constrúyelo» o «no gracias»", k.to_lowercase(), name),
+    }
+}
+
+/// The line after a yes: what was built, and how a factory timer is armed.
+fn built_line(kind: Kind, name: &str) -> String {
+    use crate::i18n::{current, pick};
+    let k = kind_word(kind);
+    let line = pick(current(), format!("{} {} built.", k, name), format!("{} {} gebaut.", k, name), format!("{} {} {}.", k, name, if kind == Kind::Factory { "construida" } else { "construido" }));
+    match kind {
+        Kind::Skill => format!("{} {}", line, pick(current(), "It loads when a request fits it.", "Er lädt, wenn eine Anfrage passt.", "Se carga cuando una petición encaja.")),
+        Kind::Workflow => format!("{} penelope workflow run {}", line, name),
+        Kind::Factory => format!("{} {} penelope factory install {} --yes", line, pick(current(), "Timer is off:", "Timer ist aus:", "Temporizador apagado:"), name),
+    }
 }
 
 /// Stores the offer, puts one line in the inbox and returns the question for the chat. `None` when offers are off, the
@@ -289,7 +317,7 @@ pub fn pending(ctx: &Ctx) -> Vec<Value> {
 
 fn is_yes(text: &str) -> bool {
     ["build it", "yes build it", "ja bauen", "ja bau es", "ja baue es", "bau es", "baue es", "bau ihn", "bau sie",
-     "construyelo", "sí construyelo", "si construyelo"].contains(&plain(text).as_str())
+     "construyelo", "sí construyelo", "si construyelo", "constrúyelo", "sí constrúyelo", "si constrúyelo"].contains(&plain(text).as_str())
 }
 
 fn is_no(text: &str) -> bool {
@@ -341,7 +369,12 @@ fn take(ctx: &Ctx, id: &str, from: &str, to: &str, note: &str) -> Result<Value, 
 /// The person said no: nothing is built, and the name is not offered again.
 pub fn decline(ctx: &Ctx, id: &str) -> Result<String, String> {
     let o = take(ctx, id, "pending", "declined", "")?;
-    Ok(format!("Nothing built. Penelope will not suggest the {} {} again.", o["kind"].as_str().unwrap_or(""), o["name"].as_str().unwrap_or("")))
+    let k = Kind::parse(o["kind"].as_str().unwrap_or("")).map(kind_word).unwrap_or("");
+    let name = o["name"].as_str().unwrap_or("");
+    Ok(crate::i18n::pick(crate::i18n::current(),
+        format!("Nothing built. Penelope will not suggest {} {} again.", k.to_lowercase(), name),
+        format!("Nichts gebaut. Penelope schlägt {} {} nicht wieder vor.", k, name),
+        format!("Nada construido. Penelope no volverá a sugerir {} {}.", k.to_lowercase(), name)))
 }
 
 /// The person said yes: builds the offer with the path of its tool and returns the line for the person. A build that
@@ -349,18 +382,25 @@ pub fn decline(ctx: &Ctx, id: &str) -> Result<String, String> {
 pub fn accept(ctx: &Ctx, id: &str) -> Result<String, String> {
     let o = take(ctx, id, "pending", "building", "")?;
     let s = |k: &str| o[k].as_str().unwrap_or("").to_string();
-    let built = match Kind::parse(&s("kind")) {
+    let kind = Kind::parse(&s("kind"));
+    let built = match kind {
         Some(kind) => build(ctx, kind, &s("name"), &s("description"), &s("body"), &s("signal"), &s("detail"), &s("topic"), &s("session")),
         None => Err("the offer has no known kind".to_string()),
     };
-    match built {
-        Ok(line) => {
-            let _ = take(ctx, id, "building", "built", &line);
-            Ok(line)
+    match (built, kind) {
+        (Ok(said), Some(kind)) => {
+            // the tool's own report stays with the offer; the person reads one line in the language of the interface
+            let _ = take(ctx, id, "building", "built", &said);
+            Ok(built_line(kind, &s("name")))
         }
-        Err(e) => {
+        (result, _) => {
             let _ = take(ctx, id, "building", "pending", "");
-            Err(format!("The {} {} was NOT built: {}", s("kind"), s("name"), e))
+            let k = kind.map(kind_word).unwrap_or("");
+            let e = result.err().unwrap_or_default();
+            Err(crate::i18n::pick(crate::i18n::current(),
+                format!("{} {} was NOT built: {}", k, s("name"), e),
+                format!("{} {} wurde NICHT gebaut: {}", k, s("name"), e),
+                format!("{} {} NO se construyó: {}", k, s("name"), e)))
         }
     }
 }
@@ -586,6 +626,25 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_for_the_person_follow_the_language_and_name_replies_that_work() {
+        use crate::i18n::{set_test_lang, Lang};
+        let cases = [(Lang::En, "Build skill ssh-x? \"build it\" or \"no thanks\"", "Factory mail-x built. Timer is off: penelope factory install mail-x --yes"),
+                     (Lang::De, "Skill ssh-x bauen? „bau es“ oder „nein danke“", "Factory mail-x gebaut. Timer ist aus: penelope factory install mail-x --yes"),
+                     (Lang::Es, "¿Construir skill ssh-x? «constrúyelo» o «no gracias»", "Fábrica mail-x construida. Temporizador apagado: penelope factory install mail-x --yes")];
+        for (lang, q, built) in cases {
+            set_test_lang(Some(lang));
+            assert_eq!(question(Kind::Skill, "ssh-x"), q);
+            assert_eq!(built_line(Kind::Factory, "mail-x"), built);
+            // the replies the question names are the ones `answer` knows
+            let (yes, no) = match lang { Lang::En => ("build it", "no thanks"), Lang::De => ("bau es", "nein danke"), Lang::Es => ("constrúyelo", "no gracias") };
+            assert!(q.contains(yes) && q.contains(no) && is_yes(&format!("„{}“", yes)) && is_no(&format!("«{}»", no)), "{:?}", lang);
+        }
+        set_test_lang(Some(Lang::De));
+        assert!(built_line(Kind::Skill, "a-x").starts_with("Skill a-x gebaut. Er lädt"));
+        set_test_lang(None);
+    }
+
+    #[test]
     fn the_workflow_script_parses_and_starts_an_agent() {
         let script = workflow_script("Deploy the \"site\" with rsync\\ssh", &["`run` — rsync -a dist/ web:/srv".to_string(), "`run` — ssh web systemctl reload nginx".to_string()]);
         assert!(rhai::Engine::new_raw().compile(&script).is_ok(), "{}", script);
@@ -670,7 +729,7 @@ mod tests {
                                    description: "Deploys the site".to_string(), body: script, topic: "deploy".to_string() }).unwrap();
         let id = pending(&ctx)[0]["id"].as_str().unwrap().to_string();
         let said = cli(&ctx, &["yes".to_string(), id]).unwrap();
-        assert!(said.contains("workflow deploy-site saved"), "{}", said);
+        assert_eq!(said, "Workflow deploy-site built. penelope workflow run deploy-site\n");
         assert!(crate::workflows::list(&ctx).contains(&"deploy-site".to_string()));
         propose(&ctx, "f", Offer { request: "Check the mail and write a summary for me".to_string(), kind: Kind::Factory, name: "mail-check".to_string(), signal: "repeat", detail: "asked 3 times".to_string(),
                                    description: "Checks the mail and writes a summary".to_string(), body: "Check the mail and write a summary".to_string(),
