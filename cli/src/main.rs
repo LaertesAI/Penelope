@@ -82,7 +82,7 @@ penelope cluster advise [NAME] [--apply]
                               --apply writes the suggested model into the profile for the next run and refuses a running cluster
 penelope cluster profile NAME [JSON]
                               create or change a profile under .penelope/clusters/profiles
-penelope cluster steer ID TEXT | resume ID [NOTE] | tail ID [N] | handoffs ID | handoff ID FILE | events ID [N]
+penelope cluster steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | handoffs ID | handoff ID FILE | events ID [N]
                               steer, resume, inspect logs/events/handoffs of a cluster
 penelope cluster cards | send TO TEXT | veto ID | switch [N]
                               inspect cluster board cards, message a part, veto a card or switch cluster focus
@@ -189,6 +189,11 @@ penelope memory note [--path a/b] TEXT
                               store a rule or fact at a waypoint (without --path: filed by language or topic)
 penelope memory unravel [N]   take back the last note, or the last N notes
 penelope memory find QUERY    pointers to the nodes that hold an answer: id, title, one line, path (the memory_find tool)
+penelope memory lookup [--budget N] QUERY
+                              a ranked hit list within N tokens (the memory_lookup tool); open HANDLE... prints the whole text
+penelope memory reindex       rebuild the index of the memory map
+penelope memory block [--old] QUERY
+                              the memory text one prompt gets, for measuring
 penelope memory export --format json|obsidian [--include-person] PATH
                               the knowledge graph as JSON or as an Obsidian vault; level 3 (person) nodes only with the flag
 penelope board               the whiteboard index: entries of this project that every part reads, pinned first, then the newest
@@ -200,7 +205,7 @@ penelope search [--engine E] [--fresh] WORDS
                               search several engines, cache, rank, print up to 8 results
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]
-                              the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs)
+                              the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs, `search instances add URL` adds one)
 penelope research QUESTION    search, read the best pages and print a cited report
 penelope research --deep [--max-rounds N] [--budget EUR] QUESTION
                               deep research: plan, parallel researchers, gap loop, cited report, re-check, assumptions
