@@ -105,6 +105,6 @@ Penelope builds these from the chat. Each one waits for one yes in the question 
 | A job that repeats on a schedule | `factory_new` with `permissions` | create; a second question arms the timer |
 | A job of several agents in fixed steps | `workflow_new`, then `workflow_run` | save, save and run, no; run, no |
 | A capability no connected tool has | `tool_search`, then `mcp_install` | install and start it, install and keep it off, no |
-| A sequence of tool calls that worked | skills are written on their own after 5 or more calls (`auto_skills`) | none |
+| A skill, workflow or factory after a turn with a signal (`auto_skills`, `suggest_builds`) | one offer in the chat and the inbox, built through the paths of `skill_new`, `workflow_new` or `factory_new` | build it, no thanks; the factory timer stays off |
 
 `mcp_install` takes only a name from the model's own last `tool_search` list, so a page or tool result cannot slip in an argv. A run of `workflow_run` is its own process and outlives the turn; `penelope workflow runs` shows it. The `agents` mode now holds `factory_new`, `workflow_new`, `workflow_run`, `mcp_install`, `skill_new` and `skill`.

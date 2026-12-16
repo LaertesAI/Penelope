@@ -25,6 +25,7 @@
   "mode": "auto",
   "agent_verify": true,
   "auto_skills": true,
+  "suggest_builds": true,
   "update": {"url": "", "channel": "stable", "public_key": ""},
   "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
   "cursor": {"command": "", "enabled": true},
@@ -68,7 +69,9 @@
 | `mode` | `auto`, `manual`, `safe`, `plan`, `review`, `privacy`, `power` | The preset shown in the side panel. `penelope mode NAME` writes the fields. |
 | `modes` | `default`, and per mode `chat`, `work`, `agents`, `code`: `model`, `effort`, `tools`, `route` | The work modes. Each mode sets the tools, the model, the effort and the cost route of a chat. `/mode NAME` and Shift+Tab switch, `hand_off` and `/send` give a task to another mode. See [`docs/MODES.md`](MODES.md). |
 | `agent_verify` | true, false | Adds the judge step to an agent unless the `$` call says otherwise. |
-| `auto_skills` | true, false | A successful turn with 5 or more tool calls writes a playbook skill. |
+| `auto_skills` | true, false | After a turn Penelope weighs a skill, a workflow or a factory (signals: a new language, an accepted iteration, the third repeat, a struggle of 3 failed calls and 2 corrections) and patches a skill that a repeat matches. Off switches all of it off. |
+| `suggest_builds` | true, false | The offer after such a turn: one question in the chat and one `build_suggestion` line in the inbox, at most one per turn. "build it" or `penelope skills yes ID` builds it, "no thanks" or `penelope skills no ID` declines it for good. Off: no offers. |
+| `suggest_factories` | true, false | Off drops the factory kind from the offers. |
 | `update` | `url`, `channel`, `public_key` | The updater. No server yet; see [`docs/AUTOUPDATE.md`](AUTOUPDATE.md). |
 
 The safe list holds 25 programs such as `ls`, `cat`, `grep`, `git` and `cargo`. `git`, `cargo`, `npm`, `node`,

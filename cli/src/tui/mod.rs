@@ -231,7 +231,6 @@ enum Msg {
     /// A line from a running `/mcp login`: the address to sign in at, and what the login waits for.
     Say(String),
     /// A skill Penelope wrote from a long successful turn.
-    Skill(String),
     /// The model list a provider answered for the model screen.
     Models { provider: String, result: Result<Vec<penelope_core::providers::ModelInfo>, String> },
     /// `/compact` ended: the chat with its new history, and (messages before, messages after, summary) or the reason.
@@ -1916,10 +1915,7 @@ impl App {
                 }
             };
             let answer = result.clone().ok();
-            let ok = result.is_ok();
             let trace = chat.trace.clone();
-            let session_id = chat.session.clone().unwrap_or_default();
-            let taint = chat.taint().map(str::to_string);
             let _ = tx.send(Msg::DoneGen(gen, Box::new(chat), result));
             // The lessons are a side effect: a panic there ends them, nothing else.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1930,11 +1926,6 @@ impl App {
                 let lessons = tools::learn_tools(&ctx, &text, &trace);          // also after a failed turn: failures teach the most
                 if !lessons.is_empty() {
                     let _ = tx.send(Msg::Lessons(lessons));
-                }
-                if ok {
-                    if let Some(line) = penelope_core::skillworth::observe(&ctx, &session_id, &text, &trace, taint.as_deref()) {
-                        let _ = tx.send(Msg::Skill(line));
-                    }
                 }
             }));
         }).expect("cannot start the turn thread");
@@ -2118,12 +2109,6 @@ impl App {
                 Msg::Context(refs) => {
                     self.context_refs = refs.iter().map(|r| format!("{} ({} bytes)", r.token, r.bytes)).collect();
                     self.note("◆", "context", format!("{} attached · {}", refs.len(), refs.iter().map(|r| format!("{} {}", r.kind, r.token)).collect::<Vec<_>>().join(", ")), art::SEA);
-                }
-                Msg::Skill(name) => {
-                    self.note("✦", "skill", name, art::CLAY);
-                    self.flash = Some((Mood::Learned, Instant::now()));
-                    self.save_session();
-                    self.refresh_side();
                 }
                 Msg::Models { provider, result } => {
                     self.models_fetching.remove(&provider);

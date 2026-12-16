@@ -537,12 +537,8 @@ pub fn worth_a_lesson(trace: &[Call]) -> bool {
     trace.len() >= 8 || trace.iter().any(in_trouble)
 }
 
-/// Learning from tool use: the weaker model reads the tool calls of one turn and files what would make the next turn
-/// shorter. The lessons live under the waypoint `tools` and reach the main model at the start of every turn.
-pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
-    if !ctx.cfg["auto_learn"].as_bool().unwrap_or(true) || !worth_a_lesson(trace) {
-        return Vec::new();
-    }
+/// The prompt of `learn_tools` for the weaker model: the fixed system text and the request with the calls.
+pub(crate) fn tool_lesson_prompt(request: &str, trace: &[Call]) -> (&'static str, String) {
     let system = "You improve how a coding agent uses its tools. You get the tool calls of one turn in order, each with its result. Find what \
 would make the next turn shorter: a call that failed and the call that worked instead, a wrong assumption about the project, a step that was \
 not needed. Write one line per lesson in the form path | lesson. The path is tools/NAME for a lesson about one tool, or tools/project for a \
@@ -552,7 +548,17 @@ imperative that names the concrete thing. At most 3 lessons. Lessons that any ag
     for (i, (name, detail, ok, summary)) in trace.iter().take(40).enumerate() {
         lines.push(format!("{}. {} {} -> {}{}", i + 1, name, detail.chars().take(160).collect::<String>(), if *ok { "" } else { "FAILED: " }, summary.chars().take(200).collect::<String>()));
     }
-    let asked = weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &lines.join("\n")));
+    (system, lines.join("\n"))
+}
+
+/// Learning from tool use: the weaker model reads the tool calls of one turn and files what would make the next turn
+/// shorter. The lessons live under the waypoint `tools` and reach the main model at the start of every turn.
+pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
+    if !ctx.cfg["auto_learn"].as_bool().unwrap_or(true) || !worth_a_lesson(trace) {
+        return Vec::new();
+    }
+    let (system, user) = tool_lesson_prompt(request, trace);
+    let asked = weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &user));
     let mut out = Vec::new();
     let mut m = Memory::open(&ctx.root);
     let known = m.branch("tools", 4000);
@@ -1684,17 +1690,27 @@ pub fn worth_learning(user: &str) -> bool {
     !text.ends_with('?') && text.split_whitespace().count() >= 6
 }
 
+/// The prompt of `learn` for the weaker model: the fixed system text and the exchange, the answer cut to 1,500 bytes.
+pub(crate) fn learn_prompt(user: &str, answer: &str) -> (&'static str, String) {
+    let system = "You keep the long-term notes of a coding assistant. Read the exchange. If the USER states a lasting rule, preference or \
+fact about the project or about how to work, write one line per item in the form path | note. The path names the topic \
+with 1 to 3 lowercase words joined by /, starting with the language or area (for example rust/errors, git/commits, \
+project/build). The note is one short sentence in the user's language. Questions, one-off tasks and anything the \
+assistant said are not kept. If nothing is to keep, write NONE.";
+    let mut cut = answer.len().min(1500);
+    while !answer.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (system, format!("USER: {}\n\nASSISTANT: {}", user, &answer[..cut]))
+}
+
 /// Auto-learning: the weaker model reads one exchange and files what the user wants kept. Returns the waypoints written.
 pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
     if !worth_learning(user) {
         return Vec::new();
     }
-    let system = "You keep the long-term notes of a coding assistant. Read the exchange. If the USER states a lasting rule, preference or                   fact about the project or about how to work, write one line per item in the form path | note. The path names the topic                   with 1 to 3 lowercase words joined by /, starting with the language or area (for example rust/errors, git/commits,                   project/build). The note is one short sentence in the user's language. Questions, one-off tasks and anything the                   assistant said are not kept. If nothing is to keep, write NONE.";
-    let mut cut = answer.len().min(1500);
-    while !answer.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let text = match weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &format!("USER: {}\n\nASSISTANT: {}", user, &answer[..cut]))) {
+    let (system, exchange) = learn_prompt(user, answer);
+    let text = match weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &exchange)) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
