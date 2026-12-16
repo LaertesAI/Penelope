@@ -69,15 +69,15 @@ pub const GROUPS: &[Group] = &[
     Group { key: "web", label: "Web search", what: "search the web, read pages, research and deep research, HTTP requests",
             tools: &["web_search", "fetch", "research", "deep_research", "http_request"] },
     Group { key: "subagents", label: "Subagents", what: "scouts, agents, hand-offs to another mode, messages to other sessions, clusters",
-            tools: &["scout", "scouts", "agent", "hand_off", "session_message", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "workflow_run"] },
+            tools: &["scout", "scouts", "agent", "hand_off", "session_message", "agent_send", "team_send", "mesh_request", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "cluster_steer", "cluster_resume", "cluster_tail", "workflow_run", "task_add", "task_list", "task_done"] },
     Group { key: "shell", label: "Shell commands", what: "run commands, background jobs, fix checks and the tools Penelope wrote",
             tools: &["run", "job_start", "verify_fix"] },
     Group { key: "write", label: "File changes", what: "write, edit, unzip, undo, commit and pull requests",
-            tools: &["write", "edit", "unzip", "undo", "git_commit", "pr_create"] },
+            tools: &["write", "edit", "unzip", "undo", "git_commit", "pr_create", "pr_merge"] },
     Group { key: "computer", label: "Computer use", what: "screen, pointer, clicks and the clipboard",
             tools: &["computer", "screen", "cursor", "clipboard"] },
     Group { key: "create", label: "New extensions", what: "new tools, skills, plugins, mods, factories, apps, workflows and cluster profiles",
-            tools: &["tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "cluster_profile", "workflow_new"] },
+            tools: &["tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "cluster_profile", "workflow_new", "agent_create", "agent_configure", "team_create"] },
     Group { key: "mcp", label: "External MCP tools", what: "call tools of connected MCP servers and add new servers",
             tools: &["mcp_call", "mcp_install", "plugin_install"] },
     Group { key: "memory", label: "Memory writes", what: "store and forget notes in the memory",
@@ -236,19 +236,17 @@ pub fn question(tool: &str, args: &Value) -> crate::ask::Question {
     let g = group_of(tool);
     let label = g.map(|g| g.label).unwrap_or("Tool");
     let detail = args_line(args);
-    crate::ask::Question {
-        question: format!("Penelope wants to use {} ({}).{}", tool, label.to_lowercase(),
+    crate::ask::Question::plain(
+        format!("Penelope wants to use {} ({}).{}", tool, label.to_lowercase(),
                           if detail.is_empty() { String::new() } else { format!("\n{}", detail) }),
-        header: label.chars().take(16).collect(),
-        options: vec![
+        label.chars().take(16).collect(),
+        vec![
             crate::ask::Opt { label: NO.to_string(), description: "the call does not run; the model is told so".to_string() },
             crate::ask::Opt { label: ONCE.to_string(), description: "only this call".to_string() },
             crate::ask::Opt { label: SESSION_YES.to_string(), description: format!("every {} call in this chat", label.to_lowercase()) },
             crate::ask::Opt { label: ALWAYS.to_string(), description: "writes allow into the settings".to_string() },
         ],
-        multi_select: false,
-        allow_text: false,
-    }
+        false, false)
 }
 
 /// The key a session grant is stored under: the group, or the tool when it has no group.
@@ -269,8 +267,10 @@ fn always_target(ctx: &Ctx, tool: &str) -> String {
 /// Only the interactive main turn asks: a scout, a cluster part, a factory run or a detached workflow gets a refusal
 /// for `ask`, so no dialog from the background holds the main chat.
 pub fn gate(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), String> {
-    gate_with(ctx, tool, args, crate::ask::main_turn_here() && crate::ask::available(),
-              &|qs| crate::ask::ask_confirm(qs, crate::ask::timeout_secs(ctx)))
+    match crate::ask::confirm_here(ctx) {
+        Some(ask) => gate_with(ctx, tool, args, true, ask.as_ref()),
+        None => gate_with(ctx, tool, args, false, &|_| crate::ask::Reply::Nobody),
+    }
 }
 
 pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> Result<(), String> {
@@ -350,7 +350,7 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
         ],
         multi_select: false,
         allow_text: false,
-    };
+                diff: String::new(), cwd: String::new() };
     if let crate::ask::Reply::Answers(a) = ask(&[q]) {
         match a.first().and_then(|a| a.labels.first()).map(String::as_str) {
             Some(WEB_FOR_HELPER) => grant_session_in(ctx, "web"),

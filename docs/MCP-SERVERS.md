@@ -4,7 +4,7 @@
 
 | Command | Tools | Writes |
 |---|---|---|
-| `penelope mcp serve kerkis [--allow-person]` | `memory_search`, `memory_get`, `memory_add`, `memory_status` | `memory.md` and `memory.log` of a cluster, only through `memory_add` |
+| `penelope mcp serve kerkis [--allow-person]` | `memory_search`, `memory_find`, `memory_get`, `memory_add`, `memory_conflicts`, `memory_status` | `memory.md` and `memory.log` of a cluster and `kerkis/claims.wal`, only through `memory_add` |
 | `penelope mcp serve vet [--scan-root DIR]` | `vet_scan_path`, `vet_scan_text` | nothing |
 
 The global option `--root DIR` still names the `.penelope` folder, for both servers. An unknown profile or option exits with code 2 before the server starts, so a typo such as `--allow-persons` cannot leave a guard off.
@@ -27,10 +27,29 @@ An entry id is `CLUSTER:LINE`, for example `kerkis-memory:3`.
 |---|---|---|
 | `memory_search` | `query` (all words must match, case-insensitive; if no entry holds every word the answer has `mode` `ranked` and lists the entries with the rarest query words, best first, and `mode` is `all-words` otherwise), optional `l_max` (0 to 3, keep entries with L at most this), `cluster`, `limit` (1 to 100, default 20) | `total`, `returned`, `entries`, newest first |
 | `memory_get` | `id` | one entry |
-| `memory_add` | `ENT`, `ATT`, `VAL`, `level` (0 to 3), `source`, optional `cluster` (default `kerkis-memory`) | the new entry with its id |
+| `memory_add` | `ENT`, `ATT`, `VAL`, `level` (0 to 3), `source`, optional `cluster` (default `kerkis-memory`), `evidence`, `parents`, `worker` | the new entry with its id, its `CLAIM` hash and `claim` (`hash`, `parents`, `frontier`, `conflict`) |
+| `memory_conflicts` | optional `ENT`, `ATT` | `total` and `conflicts`: each key with its branches (`hash`, `VAL`, `worker`, `t`, `L`, `evidence`, `flags`) |
 | `memory_status` | optional `cluster` | the newest `KRK:1` line from `report.krk`, parsed and rendered again, or `no KRK:1 status line yet` |
 
 `memory_add` with `level` 2 is stored as 1. `memory_add` with `level` 3 marks the claim as written by a person. It is refused with `NOT added` unless the server was started with `--allow-person`. A cluster id with a leading dot is refused with -32602, so an id cannot leave the `clusters` folder.
+
+### Claim DAG
+
+Every `memory_add` also writes a claim into the claim DAG (Paper 104, `core/src/merkle_mem.rs`). It makes two failures visible without a model: a fact whose source file changed (`STALE`) and two workers who hold different values for one fact (`CONFLICT`).
+
+**Format.** The log is `.penelope/kerkis/claims.wal`, one JSON line per claim, written under `claims.lock` (the same lock rule as `memory.lock`: created atomically, taken over after 30 seconds if its owner died). `memory_add` holds `memory.lock` of its cluster first and `claims.lock` second. A claim has `hash`, `ent`, `att`, `val`, `level`, `parents` (sorted hashes), `evidence_path`, `evidence_sha256`, `vclock` (worker to counter), `worker` and `t`. The `hash` is the SHA-256 of the canonical JSON (keys sorted) of every field except `hash` and `t`. The same content has the same hash, so a second `memory_add` with that content writes no second claim. The log entry of `memory.log` gets one more line, `CLAIM: <hash>`; older readers ignore it. The `vclock` is the component-wise maximum of the parents plus 1 for the writing worker. A line whose hash does not match its content, or a torn last line, is skipped; a torn line is closed with a newline before the next claim.
+
+**Index.** A process keeps one index of the log: claims by hash, by key `(ENT, ATT)`, and the parents named inside each key. A call reads only the bytes behind its read offset. A log that became shorter, or whose 32 bytes before the offset changed, is read again from the start. A replacement of exactly the same size is not noticed.
+
+**Frontier and conflict.** The frontier of a key is the set of its claims that no other claim of the same key names as a parent. Without `parents`, a new claim follows the frontier claims of the same `worker` for that key: a writer is causally after its own writes, so one worker overwrites itself without a conflict. A claim of another worker is a predecessor only when its hash is in `parents`. An unknown parent hash refuses the call. A key is in `CONFLICT` when its frontier holds more than one distinct `VAL`; two workers who wrote the same value are no conflict. `memory_conflicts` lists every open conflict with its branches. To resolve one, call `memory_add` with the hashes of all branches as `parents`. The worker is the argument `worker`, else the environment variable `PENELOPE_WORKER`, else the cluster id. Claims of level 3 count as a branch only for a server started with `--allow-person`.
+
+**Evidence and STALE.** `evidence` is a path inside the project (the folder that holds `.penelope`; no `..`, no absolute path, no link that leaves the project, the file must exist) or `mitos://attachment/<sha>` / `penelope-local://<sha>` of a stored attachment. For a path the server stores the SHA-256 of the file at write time. A claim is `STALE` when the file is gone, its hash today differs, or the attachment left the store. The hash of a file is cached by path, mtime in nanoseconds and size, and the bytes are read again only when one of them changed. A `touch` without a change of content is not stale. A rewrite that keeps size and mtime is not seen.
+
+**Flags.** `memory_search` and `memory_get` add `flags` (a list of `STALE` and `CONFLICT`) to an entry that has a `CLAIM:` line. `memory_find` does the same for the `limit` best pointers and puts `[STALE]` or `[CONFLICT]` before the line in the compact text. Entries without a claim, written by clusters or by older servers, have no `flags` and are never checked. `CONFLICT` marks only the branches on the frontier; a claim that a newer claim followed is history.
+
+**Limits.** Keys are compared as exact strings: `Port` and `port` are two keys. The conflict test compares `VAL` strings, not meaning: `8080` and `port 8080` are two values. The claim and the log line are two writes under `memory.lock`; a crash between them leaves a claim without a log line. A claim is never removed.
+
+**Speed.** `memory_add` no longer counts all lines of the log on every call: it remembers the size and line count of each log and reads only what was appended. `memory_search` keeps the parsed entries of all logs in the process (`core/src/logindex.rs`), reads only the appended bytes, and joins the posting lists of an inverted word index. The answer and its order are the same as before; a word still matches as a substring.
 
 ### Claude Code
 

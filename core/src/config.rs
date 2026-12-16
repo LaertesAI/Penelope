@@ -13,7 +13,7 @@ pub struct Ctx {
 pub fn default_config() -> Value {
     json!({
         "main": {"kind": "claude-cli", "model": "sonnet", "effort": "high"},
-        "weak": {"kind": "claude-cli", "model": "haiku", "effort": "high"},
+        "weak": {"kind": "claude-cli", "model": "haiku", "effort": "low"},
         "route": "fixed",
         "route_context_limit": 100000,
         "run_policy": "safe",
@@ -22,8 +22,10 @@ pub fn default_config() -> Value {
         "test_command": "",
         "test_attempts": 3,
         "eurykleia": "on",
+        "recorder": "off",
         "check": {"mode": "gate", "module_tests": "", "run": "", "candidates": 3, "models": ["weak"], "timeout": 300, "budget": 1200, "nudges": 1},
         "delegate": "auto",
+        "tasks": {"max_in_progress": 1, "retries": 2, "stale_secs": 120, "heartbeat_secs": 10, "timeout_secs": 3600, "cluster_stale_secs": 900},
         "search": {"kind": "auto", "url": "", "api_key_env": "BRAVE_API_KEY", "tavily_api_key_env": "TAVILY_API_KEY",
                    "exa_api_key_env": "EXA_API_KEY", "firecrawl_api_key_env": "FIRECRAWL_API_KEY", "fanout": true,
                    "cache": true, "cache_ttl": 3600, "limit": 8, "language": "en", "safe": true,
@@ -33,15 +35,18 @@ pub fn default_config() -> Value {
         "research": {"max_rounds": 3, "max_parallel": 3, "pages_per_sub": 4, "page_chars": 12000, "max_queries": 3, "max_searches": 3, "max_checks": 80, "default_price": [3.0, 15.0]},
         "reader": {"enabled": true, "url": "", "api_key_env": "PENELOPE_READER_API_KEY"},
         "privacy": "rules",
+        "language": "auto",
         "privacy_answers": true,
         "auto_learn": true,
         "auto_skills": true,
+        "skills": {"load_without_asking": 0.6, "ask_from": 0.2, "allow_skill_new": false},
+        "laertes_server": {"enabled": false, "messages_api_url": crate::cloud::MESSAGES_API_URL},
         "mode": "auto",
         "modes": {"default": "code", "confirm_rights": true,
                   "chat": {"model": "weak", "effort": "low", "route": "fixed"},
                   "work": {"model": "", "effort": "", "route": ""},
                   "agents": {"model": "", "effort": "", "route": ""},
-                  "code": {"model": "", "effort": "", "route": ""}},
+                  "code": {"model": "", "effort": "", "route": "", "edit_policy": "worktree"}},
         "agent_verify": true,
         "roles": {},
         "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
@@ -60,7 +65,7 @@ pub fn default_config() -> Value {
         "global_memory": null,
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
-        "ask": {"timeout_secs": 900, "clarify": "often"},
+        "ask": {"timeout_secs": 900, "clarify": "often", "refine": "auto"},
         "permissions": {},
         "hooks": {},
         "hooks_enabled": true,
@@ -71,7 +76,7 @@ pub fn default_config() -> Value {
 /// List prices in dollars per million tokens, input then output. The longest name in a model name wins, so an older
 /// family keeps its own price. Anthropic list, read 2026-11-27: https://platform.claude.com/docs/en/about-claude/pricing
 /// Haiku 5.5 up to 100K prompt $0.10/$0.50, Sonnet 5.5 $2/$10, Opus 5.5 $4/$20.
-fn default_prices() -> Value {
+pub(crate) fn default_prices() -> Value {
     json!({"opus": [4.0, 20.0], "sonnet": [2.0, 10.0], "haiku": [0.1, 0.5],
            "claude-sonnet-5-5": [2.0, 10.0], "claude-haiku-5-5": [0.1, 0.5],
            "claude-opus-5-5": [4.0, 20.0], "claude-opus-5": [5.0, 25.0], "claude-opus-4-5": [5.0, 25.0],
@@ -153,18 +158,28 @@ fn seed_from(home_config: &Path, root: &Path) -> bool {
 pub fn load(root: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
+    crate::cursor::note_root(root);
     let _ = fs::create_dir_all(root.join("runs"));
     let path = root.join("config.json");
     let mut cfg = default_config();
     if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(user) = serde_json::from_str::<Value>(&text) {
+        if let Ok(mut user) = serde_json::from_str::<Value>(&text) {
+            // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
+            // cloned project, cannot set them.
+            if let Value::Object(o) = &mut user {
+                o.retain(|k, _| !k.starts_with('_'));
+            }
             merge(&mut cfg, user);
         }
     } else {
         let _ = fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
     }
     apply_policy_env(&mut cfg);
-    Ctx { root: root.to_path_buf(), cfg }
+    crate::i18n::configure(&cfg);
+    let ctx = Ctx { root: root.to_path_buf(), cfg };
+    crate::policy::configure(&ctx);
+    crate::reports::configure(&ctx);
+    ctx
 }
 
 /// Writes the settings at `paths` (each a key path such as `["prices", "gpt-5"]`) from `ctx.cfg` into `config.json`
@@ -242,8 +257,8 @@ fn apply_policy_env(cfg: &mut Value) {
 
 fn apply_policy(cfg: &mut Value, run: Option<&str>, edit: Option<&str>) {
     for (key, value, allowed) in [
-        ("run_policy", run, &["safe", "all"][..]),
-        ("edit_policy", edit, &["ask", "all", "never"][..]),
+        ("run_policy", run, &["safe", "all", "ask"][..]),
+        ("edit_policy", edit, &["ask", "all", "never", "worktree"][..]),
     ] {
         if let Some(value) = value.map(str::trim).filter(|v| allowed.contains(v)) {
             cfg[key] = serde_json::json!(value);
@@ -403,6 +418,18 @@ mod save_tests {
         let ctx = Ctx { root: d.clone(), cfg: default_config() };
         assert!(save_keys(&ctx, &["mode"]).is_err());
         assert_eq!(fs::read_to_string(d.join("config.json")).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_config_file_cannot_set_the_keys_that_exist_only_while_a_program_runs() {
+        let d = std::env::temp_dir().join(format!("penelope-config-underscore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("config.json"), r#"{"_policy_home": "/nonexistent", "_session": "evil", "mode": "chat"}"#).unwrap();
+        let ctx = load(&d);
+        assert!(ctx.cfg["_policy_home"].is_null() && ctx.cfg["_session"].is_null(), "{}", ctx.cfg);
+        assert_eq!(ctx.cfg["mode"], "chat", "other keys still load");
         let _ = fs::remove_dir_all(&d);
     }
 }

@@ -117,6 +117,7 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
             Err(e) => return Err(format!("no answer from {}: {}", url, crate::llm::scrub(&e.to_string(), key))),
         };
         let status = resp.status();
+        let reason = crate::cloud::observe(url, &|n| resp.header(n).map(str::to_string));
         if (300..400).contains(&status) {
             let to = resp.header("location").unwrap_or("an address the answer did not name").to_string();
             return Err(format!("{} answered with a redirect to {}. Redirects are not followed, so the key cannot travel to another host.", url, to));
@@ -139,7 +140,10 @@ fn worker(url: &str, headers: &[(String, String)], body: &Value, key: &str, seco
         }
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
         let text = crate::llm::scrub(&read_body(resp.into_reader(), &guard, url).unwrap_or_default(), key);
-        if (status == 429 || status >= 500) && attempt < 2 {
+        if let Some(said) = crate::cloud::hard_refusal(url, status, reason.as_deref(), &text) {
+            return Err(said);          // quota, spending limit or policy: the same on every try, so no second request
+        }
+        if (status == 429 || status >= 500) && attempt < 2 && !crate::llm::quota_used_up(status, &text) {
             if !crate::llm::sleep_cancel(retry_after.unwrap_or(wait).min(20), Some(abort)) {
                 return Err("stopped".to_string());
             }
@@ -375,6 +379,13 @@ impl OpenAi {
         if estimated {
             out["usage"]["estimated"] = json!(true);
         }
+        // The cache counts of the provider pass through: DeepSeek `prompt_cache_hit_tokens`, OpenAI `prompt_tokens_details`.
+        if let Some(hit) = self.usage["prompt_cache_hit_tokens"].as_u64() {
+            out["usage"]["prompt_cache_hit_tokens"] = json!(hit);
+        }
+        if let Some(hit) = self.usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
+            out["usage"]["prompt_tokens_details"] = json!({"cached_tokens": hit});
+        }
         Ok(out)
     }
 }
@@ -598,6 +609,28 @@ mod tests {
         assert_eq!(reply.message["reasoning_content"], "I should read the file.");
         assert_eq!(pieces.iter().filter(|p| p.0).map(|p| p.1.as_str()).collect::<String>(), "I should read the file.");
         assert_eq!(pieces.iter().filter(|p| !p.0).map(|p| p.1.as_str()).collect::<String>(), "Reading.");
+    }
+
+    #[test]
+    fn the_cache_hit_count_of_deepseek_and_openai_reaches_the_reply() {
+        let (address, _) = fake::serve_stream(vec![
+            (200, "text/event-stream", vec![
+                (0, ev(delta("a"))),
+                (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 3, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20}}))),
+                (0, "data: [DONE]\n\n".to_string()),
+            ]),
+            (200, "text/event-stream", vec![
+                (0, ev(delta("b"))),
+                (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 30}}}))),
+                (0, "data: [DONE]\n\n".to_string()),
+            ]),
+        ]);
+        let (reply, _) = collect(&openai(&address, "stream-cache"), &[]);
+        let reply = reply.unwrap();
+        assert_eq!((reply.tokens_in, reply.cached), (100, 80));
+        let (reply, _) = collect(&openai(&address, "stream-cache"), &[]);
+        let reply = reply.unwrap();
+        assert_eq!((reply.tokens_in, reply.cached), (50, 30));
     }
 
     #[test]

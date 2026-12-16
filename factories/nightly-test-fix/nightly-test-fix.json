@@ -1,0 +1,22 @@
+{
+  "name": "nightly-test-fix",
+  "purpose": "Hermetic worktree-isolated test run that diagnoses failing tests, prepares a minimal fix, and validates it via Judge.",
+  "workers": [
+    {
+      "name": "fixer",
+      "role": "worker",
+      "model": "worker",
+      "task": "Run the project test suite inside the isolated worktree. If any test fails, pinpoint the root cause, apply the minimal safe fix, and re-run the failing tests."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Review the worktree diff and test output. Accept only if failing tests now pass without weakened assertions or unrelated edits."
+  },
+  "max_models": 2,
+  "max_steps": 10,
+  "retries": 1,
+  "worktree": true
+}

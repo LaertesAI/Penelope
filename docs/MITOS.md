@@ -2,6 +2,8 @@
 
 Version 0 shrinks the tool list. Version 1 (section "Version 1: attachments") shrinks tool results.
 
+Measured: on 50 tasks (DeepSeek V4.1 Flash through OpenCode Go) the tool index cut input tokens from 5.68 M to 2.73 M (-51.9 %) and solved 47 of 50 against 50 for the full tool list (3 lost, 0 won, p = 0.25). See [`RESEARCH.md`](RESEARCH.md).
+
 Mitos is an extension of MCP for clusters of small models. Every Mitos server stays a valid MCP server, and every MCP client can use it without knowing Mitos. All Mitos fields travel where MCP leaves room: `capabilities.experimental` and `_meta`.
 
 ## Handshake

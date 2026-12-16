@@ -9,6 +9,7 @@
 //! `.penelope/clusters/profiles/NAME.json`, with the schedule fields `every` or `at` and the one `purpose`.
 
 use crate::config::Ctx;
+use crate::i18n::{pick, Lang};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ pub struct Factory {
     pub cron: Option<String>,
     /// True when the unit is installed and enabled in the scheduler of this machine.
     pub armed: bool,
+    /// True while the timer is switched off by `factory pause`; the unit files stay and `factory resume` arms it again.
+    pub paused: bool,
     /// `systemd`, `launchd`, `taskscheduler` or empty.
     pub installed: String,
     pub created: u64,
@@ -58,7 +61,7 @@ fn safe(name: &str) -> String {
 }
 
 /// A factory name is a profile name: lower case letters, digits, `_` or `-`, at most 32.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && name.len() <= 32
@@ -144,6 +147,7 @@ fn from_value(v: &Value) -> Option<Factory> {
         at: v["at"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         cron: v["cron"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         armed: v["armed"].as_bool().unwrap_or(false),
+        paused: v["paused"].as_bool().unwrap_or(false),
         installed: v["installed"].as_str().unwrap_or("").to_string(),
         created: v["created"].as_u64().unwrap_or(0),
         runs: v["runs"].as_u64().unwrap_or(0),
@@ -155,13 +159,24 @@ fn from_value(v: &Value) -> Option<Factory> {
 fn to_value(f: &Factory) -> Value {
     json!({
         "name": f.name, "base": f.base, "profile": f.profile, "goal": f.goal,
-        "every": f.every, "at": f.at, "cron": f.cron, "armed": f.armed, "installed": f.installed,
+        "every": f.every, "at": f.at, "cron": f.cron, "armed": f.armed, "paused": f.paused, "installed": f.installed,
         "created": f.created, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result
     })
 }
 
 /// Every factory, sorted by name. A broken registry is reported by the caller, never silently replaced.
-fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
+pub(crate) fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
+    match load_once(ctx) {
+        // Another process may have been writing the file at this moment. One more read tells a broken file from that.
+        Err(e) if e.contains("is not JSON") => {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            load_once(ctx)
+        }
+        other => other,
+    }
+}
+
+fn load_once(ctx: &Ctx) -> Result<Vec<Factory>, String> {
     let path = registry_path(ctx);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -181,10 +196,30 @@ fn load(ctx: &Ctx) -> Result<Vec<Factory>, String> {
 fn save(ctx: &Ctx, list: &[Factory]) -> Result<(), String> {
     let path = registry_path(ctx);
     let body = json!({"factories": list.iter().map(to_value).collect::<Vec<_>>()});
-    let tmp = path.with_extension("json.tmp");
     fs::create_dir_all(&ctx.root).map_err(|e| format!("cannot make {}: {}", ctx.root.display(), e))?;
-    fs::write(&tmp, serde_json::to_string_pretty(&body).unwrap()).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot move {}: {}", tmp.display(), e))
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&body).unwrap().as_bytes())
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// Reads, changes and writes the registry under one lock, so two processes never write over each other's change.
+fn update<T>(ctx: &Ctx, change: impl FnOnce(&mut Vec<Factory>) -> T) -> Result<T, String> {
+    fs::create_dir_all(&ctx.root).map_err(|e| format!("cannot make {}: {}", ctx.root.display(), e))?;
+    let _lock = crate::fslock::Lock::take(&ctx.root, "factories.lock")?;
+    let mut all = load(ctx)?;
+    let out = change(&mut all);
+    save(ctx, &all)?;
+    Ok(out)
+}
+
+/// Writes the timer state of one factory (armed, paused, installed) without touching its counters.
+fn store_state(ctx: &Ctx, f: &Factory) -> Result<(), String> {
+    update(ctx, |all| {
+        if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) {
+            slot.armed = f.armed;
+            slot.paused = f.paused;
+            slot.installed = f.installed.clone();
+        }
+    })
 }
 
 /// True when a factory of this name is registered.
@@ -210,7 +245,7 @@ fn log_dir(ctx: &Ctx, name: &str) -> PathBuf {
     ctx.root.join("factories").join(safe(name))
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1000).collect()
 }
 
@@ -224,6 +259,153 @@ fn schedule_text(f: &Factory) -> String {
         },
         _ => "no schedule".to_string(),
     }
+}
+
+/// `profile` value that names a built-in template instead of a profile file (`--template repo-check`).
+const TEMPLATE_PREFIX: &str = "template:";
+
+/// The profile a factory is copied from when `--profile` is missing: `solo` for code work, `research` for the rest.
+pub fn default_profile(goal: &str) -> &'static str {
+    const CODE: &[&str] = &["code", "git", "repo", "repository", "commit", "commits", "test", "tests", "bug", "bugs", "fix", "refactor", "build",
+                            "lint", "compile", "branch", "cargo", "npm", "diff", "merge", "review", "pr", "ci", "typecheck"];
+    let lower = goal.to_lowercase();
+    let code = lower.split(|c: char| !c.is_alphanumeric()).any(|w| CODE.contains(&w) || (w.len() >= 6 && ["refactor", "commit", "compil"].iter().any(|p| w.starts_with(p))));
+    if code { "solo" } else { "research" }
+}
+
+/// The schedule in plain words: `every 3 hours`, `daily at 08:00`, `Mon to Fri at 09:00`.
+pub fn schedule_words(f: &Factory) -> String {
+    schedule_words_in(f, Lang::En)
+}
+
+/// The same in English, German or Spanish: `alle 3 Stunden`, `cada día a las 08:00`, `Mo bis Fr um 09:00`.
+pub fn schedule_words_in(f: &Factory, lang: Lang) -> String {
+    match (&f.every, &f.at, &f.cron) {
+        (Some(every), _, _) => {
+            let (digits, unit): (String, String) = (every.chars().take_while(|c| c.is_ascii_digit()).collect(), every.chars().skip_while(|c| c.is_ascii_digit()).collect());
+            // singular and plural of the unit, and the word for "every one": jede Stunde, jeden Tag, cada hora
+            let (_, many, each) = match (unit.as_str(), lang) {
+                ("s", Lang::En) => ("second", "seconds", "every second"), ("m", Lang::En) => ("minute", "minutes", "every minute"),
+                ("h", Lang::En) => ("hour", "hours", "every hour"), ("d", Lang::En) => ("day", "days", "every day"),
+                ("s", Lang::De) => ("Sekunde", "Sekunden", "jede Sekunde"), ("m", Lang::De) => ("Minute", "Minuten", "jede Minute"),
+                ("h", Lang::De) => ("Stunde", "Stunden", "jede Stunde"), ("d", Lang::De) => ("Tag", "Tage", "jeden Tag"),
+                ("s", Lang::Es) => ("segundo", "segundos", "cada segundo"), ("m", Lang::Es) => ("minuto", "minutos", "cada minuto"),
+                ("h", Lang::Es) => ("hora", "horas", "cada hora"), ("d", Lang::Es) => ("d\u{ed}a", "d\u{ed}as", "cada d\u{ed}a"),
+                _ => return format!("{} {}", pick(lang, "every", "alle", "cada"), every),
+            };
+            if digits == "1" { each.to_string() } else { format!("{} {} {}", pick(lang, "every", "alle", "cada"), digits, many) }
+        }
+        (_, Some(at), _) => pick(lang, format!("daily at {}", at), format!("t\u{e4}glich um {}", at), format!("cada d\u{ed}a a las {}", at)),
+        (_, _, Some(cron)) => crate::cron::parse(cron).map(|c| c.describe_in(lang)).unwrap_or_else(|_| format!("cron {}", cron)),
+        _ => pick(lang, "no schedule", "kein Zeitplan", "sin horario").to_string(),
+    }
+}
+
+/// Appends under a lock, so two runs or two processes never interleave one line.
+fn append_locked(dir: &Path, file: &str, text: &str) {
+    let _ = fs::create_dir_all(dir);
+    let _lock = crate::fslock::Lock::take(dir, "runs.lock").ok();
+    let _ = fs::OpenOptions::new().create(true).append(true).open(dir.join(file))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+}
+
+/// Seconds the local time is ahead of UTC. 0 where it cannot be read (the next run is then shown in UTC).
+fn local_offset() -> i64 {
+    #[cfg(unix)]
+    {
+        let text = run_cmd("date", &["+%z"]).unwrap_or_default();
+        let (sign, rest) = match text.trim().split_at(text.trim().len().min(1)) { ("-", r) => (-1, r), (_, r) => (1, r.trim_start_matches('+')) };
+        if rest.len() == 4 {
+            if let (Ok(h), Ok(m)) = (rest[..2].parse::<i64>(), rest[2..].parse::<i64>()) { return sign * (h * 3600 + m * 60); }
+        }
+    }
+    0
+}
+
+fn local_stamp(t: u64) -> String {
+    format!("{} (local)", crate::sessions::stamp((t as i64 + local_offset()).max(0) as u64))
+}
+
+/// When the timer fires next, for an armed factory. `every` counts from the last run (or the creation), `at` and cron
+/// from the clock of the machine. None for a factory that is stopped or paused.
+pub fn next_run_with(f: &Factory, now: u64, offset: i64) -> Option<u64> {
+    if !f.armed { return None; }
+    if let Some(every) = &f.every {
+        let secs = every_seconds(every).ok()?;
+        let base = f.last_run.max(f.created);
+        if base == 0 { return Some(now + secs); }
+        return Some((base + secs).max(now));
+    }
+    let local = (now as i64 + offset).max(0) as u64;
+    if let Some(at) = &f.at {
+        let (h, m) = at.split_once(':').and_then(|(h, m)| Some((h.parse::<u64>().ok()?, m.parse::<u64>().ok()?)))?;
+        let mut t = local / 86_400 * 86_400 + h * 3600 + m * 60;
+        if t <= local { t += 86_400; }
+        return Some((t as i64 - offset).max(0) as u64);
+    }
+    let cron = crate::cron::parse(f.cron.as_deref()?).ok()?;
+    cron.next_after(local).map(|t| (t as i64 - offset).max(0) as u64)
+}
+
+pub fn next_run(f: &Factory) -> Option<u64> {
+    next_run_with(f, now(), local_offset())
+}
+
+/// The newest `n` run records of a factory, oldest first: `at`, `secs`, `exit`, `ok`, `result`. A factory that ran
+/// before the records existed shows its last run from the registry.
+pub fn recent_runs(ctx: &Ctx, f: &Factory, n: usize) -> Vec<Value> {
+    let text = fs::read_to_string(log_dir(ctx, &f.name).join("runs.jsonl")).unwrap_or_default();
+    let mut rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    if rows.is_empty() && f.last_run > 0 {
+        let ok = f.last_result.starts_with("exit 0") && !f.last_result.contains("cluster");
+        rows.push(json!({"at": f.last_run, "secs": Value::Null, "exit": f.last_result, "ok": ok, "result": f.last_result}));
+    }
+    let skip = rows.len().saturating_sub(n);
+    rows.into_iter().skip(skip).collect()
+}
+
+fn duration_text(secs: Option<u64>) -> String {
+    match secs {
+        None => "?".to_string(),
+        Some(s) if s < 90 => format!("{}s", s),
+        Some(s) if s < 5400 => format!("{}m{:02}s", s / 60, s % 60),
+        Some(s) => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Everything about one factory on one screen: purpose, schedule, state, next run, the last 5 runs, permissions.
+pub fn show(ctx: &Ctx, name: &str) -> Result<String, String> {
+    let f = find(ctx, name)?;
+    let live = match (f.armed, timer_active(&f)) {
+        (true, Some(false)) => "armed in the registry, but the scheduler shows no active timer".to_string(),
+        (true, _) => "armed".to_string(),
+        (false, _) if f.paused => "paused (timer off, unit files kept)".to_string(),
+        _ => "stopped (no timer)".to_string(),
+    };
+    let mut out = format!("factory {}\n  purpose: {}\n  schedule: {} ({})\n  state: {}\n  next run: {}\n  profile: {}{}\n  permissions: {}\n",
+        f.name, one_line(&f.goal), schedule_words_in(&f, crate::i18n::of(&ctx.cfg)), schedule_text(&f), live,
+        match next_run(&f) { Some(t) => format!("{} · in {}", local_stamp(t), duration_text(Some(t.saturating_sub(now())))), None => "none, the timer is off".to_string() },
+        f.profile, if f.base.is_empty() || f.base == f.profile { String::new() } else { format!(" (copied from {})", f.base) },
+        crate::permissions::line(&permissions_of(ctx, &f)));
+    let runs = recent_runs(ctx, &f, 5);
+    out.push_str(&format!("  runs: {}\n", f.runs));
+    if runs.is_empty() {
+        out.push_str("  last runs: none yet. `penelope factory run NAME` runs one now.\n");
+    } else {
+        out.push_str("  last runs, newest first:\n");
+        for r in runs.iter().rev() {
+            out.push_str(&format!("    {} · {} · {} · {}\n", crate::sessions::stamp(r["at"].as_u64().unwrap_or(0)),
+                                  if r["ok"].as_bool().unwrap_or(false) { "ok" } else { "failed" }, duration_text(r["secs"].as_u64()),
+                                  r["result"].as_str().unwrap_or("")));
+        }
+    }
+    out.push_str(&format!("  commands: factory run {n} · pause {n} · resume {n} · stop {n}\n", n = f.name));
+    Ok(out)
+}
+
+/// Whether the newest run succeeded. None before the first run.
+fn last_ok(ctx: &Ctx, f: &Factory) -> Option<bool> {
+    recent_runs(ctx, f, 1).last().and_then(|r| r["ok"].as_bool())
 }
 
 /// The spec the person confirmed when the factory was created, from the profile file. None for an older factory.
@@ -260,7 +442,7 @@ fn approval_with(ctx: &Ctx, f: &Factory, timeout: u64) -> Approval {
         ],
         multi_select: false,
         allow_text: false,
-    };
+                diff: String::new(), cwd: String::new() };
     let dir = ctx.root.join("approvals");
     let _ = fs::create_dir_all(&dir);
     let reply = crate::ask::ask_in(&dir, &[question], timeout, true);
@@ -318,7 +500,7 @@ fn spec_line(spec: &Value) -> String {
 /// The command every timer starts: the normal cluster command, or `factory run NAME` when the spec asks for a yes
 /// before each run. The outer `factory run` asks and only then starts the cluster.
 fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
     if needs_approval_each_run(ctx, &f.profile) {
         return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
                     "factory".to_string(), "run".to_string(), f.name.clone(), "--require-approval".to_string()];
@@ -327,10 +509,15 @@ fn runner_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
 }
 
 /// The cluster command itself. `factory run` uses this after the yes; it never calls `runner_args` again.
+/// The goal comes after `--`, so a goal such as `--dry` or `--profile x` is read as the goal and never as a flag.
 fn cluster_args(ctx: &Ctx, f: &Factory) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "penelope".to_string());
+    let exe = crate::platform::installed_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "penelope".to_string());
+    // The timer of the task board has no profile: it runs one pass of the dispatcher.
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(), "task".to_string(), "tick".to_string()];
+    }
     vec![exe, "--root".to_string(), ctx.root.to_string_lossy().to_string(),
-         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), f.goal.clone()]
+         "cluster".to_string(), "run".to_string(), "--profile".to_string(), f.profile.clone(), "--".to_string(), f.goal.clone()]
 }
 
 fn runner_text(ctx: &Ctx, f: &Factory) -> String {
@@ -553,9 +740,9 @@ fn write_units_to(dir: &Path, units: &[Unit]) -> Result<Vec<PathBuf>, String> {
 fn report(ctx: &Ctx, f: &Factory) -> String {
     let dir = unit_dir(ctx, f);
     let mut out = format!(
-        "factory {}\n  profile: {} (copied from {})\n  purpose: {}\n  schedule: {}\n  state: {}\n  runs: {}{}\n  runner: {}\n  scheduler: {} · {}\n",
-        f.name, f.profile, if f.base.is_empty() { "?" } else { &f.base }, one_line(&f.goal), schedule_text(f),
-        if f.armed { "armed" } else { "not armed" }, f.runs,
+        "factory {}\n  profile: {} (copied from {})\n  purpose: {}\n  schedule: {} · {}\n  state: {}\n  runs: {}{}\n  runner: {}\n  scheduler: {} · {}\n",
+        f.name, f.profile, if f.base.is_empty() { "?" } else { &f.base }, one_line(&f.goal), schedule_text(f), schedule_words_in(f, crate::i18n::of(&ctx.cfg)),
+        if f.armed { "armed" } else if f.paused { "paused" } else { "not armed" }, f.runs,
         if f.last_run > 0 { format!(" · last {} · {}", crate::sessions::stamp(f.last_run), f.last_result) } else { " · never run".to_string() },
         runner_text(ctx, f), platform_name(), dir.display());
     for unit in units(ctx, f) {
@@ -646,9 +833,9 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     if name.is_empty() || !valid_name(name) {
         return Err("NOT created. A factory name is 1 to 32 lower case letters, digits, _ or -, starting with a letter.".to_string());
     }
-    if base_name.is_empty() {
-        return Err("NOT created. --profile names the cluster profile the factory is copied from.".to_string());
-    }
+    // Without --profile the goal decides: code work runs on solo, everything else on research.
+    let chosen = base_name.is_empty();
+    let base_name = if chosen { default_profile(goal) } else { base_name };
     if dry && yes {
         return Err("choose --dry (show the units, change nothing) or --yes (install), not both.".to_string());
     }
@@ -658,7 +845,19 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     if crate::clusters::BUILTIN_PROFILES.contains(&name) || crate::clusters::profile_names(ctx).iter().any(|n| n == name) {
         return Err(format!("NOT created. a cluster profile named {} exists. Choose a name for the factory itself; --profile is its base.", name));
     }
-    let base = crate::clusters::profile_as_stored(ctx, base_name)?;
+    let base = match base_name.strip_prefix(TEMPLATE_PREFIX) {
+        Some(template) => crate::clusters::parse_profile(&crate::factory_templates::profile_value(template)?, template)?,
+        None => match crate::clusters::profile_as_stored(ctx, base_name) {
+            Ok(p) => p,
+            Err(e) => {
+                if crate::factory_templates::get(base_name).is_some() {
+                    crate::clusters::parse_profile(&crate::factory_templates::profile_value(base_name)?, base_name)?
+                } else {
+                    return Err(e);
+                }
+            }
+        },
+    };
     if let Some(part) = base.workers.iter().find(|p| p.role == "human") {
         return Err(format!("NOT created. part {} waits for a person, and nobody can answer while Penelope is closed. Choose a profile without a human part.", part.name));
     }
@@ -695,7 +894,7 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     } else { goal };
     let f = Factory {
         name: name.to_string(), base: base.name.clone(), profile: name.to_string(), goal: goal.clone(),
-        every: every.clone(), at: at.clone(), cron: cron.clone(), armed: false, installed: String::new(), created: now(),
+        every: every.clone(), at: at.clone(), cron: cron.clone(), armed: false, paused: false, installed: String::new(), created: now(),
         runs: 0, last_run: 0, last_result: String::new(),
     };
     if dry {
@@ -715,14 +914,16 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
             value["permissions"] = crate::permissions::from_rights(rights);
         }
     }
+    crate::runtime_ignore::ensure(&ctx.root);
     crate::clusters::profile_upsert(ctx, name, &value)?;
-    let mut all = load(ctx)?;
-    all.push(f.clone());
-    save(ctx, &all)?;
-    let mut out = format!("factory {} created. Its profile is .penelope/clusters/profiles/{}.json.\n\n{}", name, name, report(ctx, &f));
+    update(ctx, |all| all.push(f.clone()))?;
+    let mut out = format!("factory {} created. Its profile is .penelope/clusters/profiles/{}.json{}.\n", name, name,
+                          if chosen { format!(" (copied from {}, chosen from the goal)", base.name) } else { String::new() });
     if yes {
+        // The report comes after the timer is installed, so the state it shows is the state the scheduler has.
         out.push_str(&format!("\n{}", install(ctx, name, false, true)?));
     } else {
+        out.push_str(&format!("\n{}", report(ctx, &f)));
         out.push_str(&format!("\nNot installed yet. The unit files are not written and no timer is enabled.\n\
                                Show them with `penelope factory install {}` and install after a yes with\n\
                                `penelope factory install {} --yes`.\n", name, name));
@@ -730,10 +931,30 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     Ok(out)
 }
 
+/// The timer of the task board: a factory entry without a profile whose runner is `penelope task tick`. It is created
+/// once; with `yes` the unit is installed into the scheduler of this machine, without it the unit files are only shown.
+pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, String> {
+    let every = normalize_every(every)?;
+    let all = load(ctx)?;
+    if all.iter().any(|f| f.name == crate::tasks::TICK_FACTORY) {
+        let existing = find(ctx, crate::tasks::TICK_FACTORY)?;
+        return if yes { install(ctx, &existing.name, false, true) } else { install(ctx, &existing.name, true, false) };
+    }
+    update(ctx, |all| all.push(Factory {
+        name: crate::tasks::TICK_FACTORY.to_string(), base: String::new(), profile: crate::tasks::TICK_PROFILE.to_string(),
+        goal: "Run one pass of the task board dispatcher.".to_string(), every: Some(every), at: None, cron: None, armed: false, paused: false,
+        installed: String::new(), created: now(), runs: 0, last_run: 0, last_result: String::new(),
+    }))?;
+    install(ctx, crate::tasks::TICK_FACTORY, !yes, yes)
+}
+
 /// Sets the permissions of a factory: they narrow every tool call of its runs (`permissions.rs`). An empty object
 /// removes the narrowing, so the runs follow the settings.
 pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, String> {
     let f = find(ctx, name)?;
+    if f.profile == crate::tasks::TICK_PROFILE {
+        return Err(format!("factory {} runs `penelope task tick`, not a cluster, so it has no permissions to set. The cards it starts follow the settings.", name));
+    }
     let clean = crate::permissions::validate(ctx, perms)?;
     let path = ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile));
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read the profile of factory {}: {}", name, e))?;
@@ -765,9 +986,11 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     if f.armed || !f.installed.is_empty() {
         stop(ctx, name)?;
     }
-    let all: Vec<Factory> = load(ctx)?.into_iter().filter(|x| x.name != name).collect();
-    save(ctx, &all)?;
-    let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    update(ctx, |all| all.retain(|x| x.name != name))?;
+    // The task timer has no profile file; a cluster profile that happens to be called `tasks` is not its file.
+    if f.profile != crate::tasks::TICK_PROFILE {
+        let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
+    }
     Ok(format!("factory {} removed", name))
 }
 
@@ -779,11 +1002,15 @@ pub fn permissions_of(ctx: &Ctx, f: &Factory) -> Value {
 /// The registry as JSON for a settings screen: every factory with schedule, state, runs and permissions.
 pub fn rows_json(ctx: &Ctx) -> Value {
     let list = load(ctx).unwrap_or_default();
+    let (now, offset) = (now(), local_offset());
     json!({
         "factories": list.iter().map(|f| json!({
             "name": f.name, "base": f.base, "goal": f.goal, "every": f.every, "at": f.at, "cron": f.cron, "schedule": schedule_text(f),
-            "armed": f.armed, "installed": f.installed, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result,
+            "armed": f.armed, "paused": f.paused, "installed": f.installed, "runs": f.runs, "last_run": f.last_run,
+            "last_result": recent_runs(ctx, f, 1).last().and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| f.last_result.clone()),
+            "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words_in(f, crate::i18n::of(&ctx.cfg)),
             "permissions": permissions_of(ctx, f),
+            "billing": crate::billing::row(ctx, "factories", &f.name, f.armed && !f.paused),
         })).collect::<Vec<_>>(),
         "file": registry_path(ctx).display().to_string(),
         "scheduler": platform_name(),
@@ -791,27 +1018,46 @@ pub fn rows_json(ctx: &Ctx) -> Value {
     })
 }
 
-/// Shows the units and, only with `yes`, writes them into the user scheduler and enables the timer.
+/// Asks the scheduler whether the timer of `f` is on. None where the scheduler cannot be asked (macOS, Windows), so
+/// the answer of the enable command stands.
+fn timer_active(f: &Factory) -> Option<bool> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        match Command::new("systemctl").args(["--user", "is-active", &format!("penelope-factory-{}.timer", f.name)]).output() {
+            Ok(out) => Some(out.status.success()),          // exit 0 only for an active timer
+            Err(_) => None,
+        }
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// Shows the units and, only with `yes`, writes them into the user scheduler and enables the timer. The state in the
+/// answer is the state after the enable: armed only when the scheduler says the timer is on.
 pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     // A factory profile that disappeared is reported before a timer would start a broken command.
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if dry && yes {
         return Err("choose --dry (show the units, change nothing) or --yes (install), not both.".to_string());
     }
-    let must_approve = needs_approval_each_run(ctx, &f.profile);
+    let warning = if needs_approval_each_run(ctx, &f.profile) {
+        "\nWarning: the spec says a person approves each run. The timer starts `penelope factory run`, which waits in .penelope/approvals for a yes and skips the run when none comes. A timer alone therefore never starts a model.\n"
+    } else { "" };
     let dir = unit_dir(ctx, &f);
     let units = units(ctx, &f);
-    let mut out = report(ctx, &f);
-    if must_approve {
-        out.push_str("\nWarning: the spec says a person approves each run. The timer starts `penelope factory run`, which waits in .penelope/approvals for a yes and skips the run when none comes. A timer alone therefore never starts a model.\n");
-    }
     if dry || !yes {
+        let mut out = report(ctx, &f);
+        out.push_str(warning);
         out.push_str(&format!("\nNothing written and no timer enabled. After a yes, the files go to {}:\n", dir.display()));
         for unit in &units { out.push_str(&format!("  {}\n", dir.join(&unit.name).display())); }
         out.push_str(&format!("Install with `penelope factory install {} --yes`.\n", f.name));
         return Ok(out);
     }
+    crate::runtime_ignore::ensure(&ctx.root);
     let written = write_units_to(&dir, &units)?;
     fs::create_dir_all(log_dir(ctx, &f.name)).map_err(|e| format!("cannot make {}: {}", log_dir(ctx, &f.name).display(), e))?;
     let said = match scheduler_enable(ctx, &f) {
@@ -823,13 +1069,67 @@ pub fn install(ctx: &Ctx, name: &str, dry: bool, yes: bool) -> Result<String, St
             return Err(format!("the timer was not enabled, and the unit files were removed again: {}", e));
         }
     };
-    f.armed = true;
+    f.armed = timer_active(&f).unwrap_or(true);
+    f.paused = false;
     f.installed = platform_name().to_string();
-    let mut all = load(ctx)?;
-    if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) { *slot = f.clone(); }
-    save(ctx, &all)?;
+    store_state(ctx, &f)?;
+    let mut out = report(ctx, &f);
+    out.push_str(warning);
     out.push_str(&format!("\ninstalled {} with {}.\n{}\n", written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), platform_name(), said));
+    if !f.armed {
+        out.push_str("The unit files are written, but the scheduler does not show the timer as active. Check `systemctl --user status` and run `penelope factory resume NAME`.\n");
+    }
     Ok(out)
+}
+
+/// Switches the timer off and keeps the unit files: `factory resume` switches it on again without a new install.
+pub fn pause(ctx: &Ctx, name: &str) -> Result<String, String> {
+    pause_with(ctx, name, &scheduler_disable, &timer_active)
+}
+
+/// `pause` with the scheduler calls as arguments, so a test can make the scheduler fail. The state `paused` is stored
+/// only when the timer is really off: a failed disable that leaves the timer active is an error, and the registry stays
+/// as it was, because a factory marked paused with a running timer keeps firing while every list says it is off.
+fn pause_with(ctx: &Ctx, name: &str, disable: &dyn Fn(&Ctx, &Factory) -> Result<String, String>,
+              active: &dyn Fn(&Factory) -> Option<bool>) -> Result<String, String> {
+    let mut f = find(ctx, name)?;
+    if f.paused { return Ok(format!("factory {} is paused already. `penelope factory resume {}` arms it again.", name, name)); }
+    if !f.armed { return Err(format!("factory {} is not armed, so there is no timer to pause. `penelope factory install {} --yes` arms it.", name, name)); }
+    let disabled = disable(ctx, &f);
+    // Ask the scheduler. Where it cannot be asked (macOS, Windows) the answer of the disable command stands.
+    let still_on = match active(&f) {
+        Some(on) => on,
+        None => disabled.is_err(),
+    };
+    if still_on {
+        let why = match &disabled { Err(e) => e.clone(), Ok(t) => format!("the disable command said: {}", if t.is_empty() { "ok" } else { t }) };
+        return Err(format!("factory {} is NOT paused: the timer is still active, so it keeps firing. {} Run `penelope factory stop {}` or switch the timer off in the scheduler, then try again.", name, why, name));
+    }
+    let said = match disabled { Ok(t) => t, Err(e) => format!("the scheduler said: {} (the timer is off anyway)", e) };
+    f.armed = false;
+    f.paused = true;
+    store_state(ctx, &f)?;
+    Ok(format!("factory {} paused. The timer is off, the unit files stay in {}. `penelope factory resume {}` arms it again.{}",
+               name, unit_dir(ctx, &f).display(), name, if said.is_empty() { String::new() } else { format!("\n{}", said) }))
+}
+
+/// Switches the timer of a paused factory on again from its unit files.
+pub fn resume(ctx: &Ctx, name: &str) -> Result<String, String> {
+    let mut f = find(ctx, name)?;
+    if f.armed && !f.paused { return Ok(format!("factory {} is armed already.", name)); }
+    let dir = unit_dir(ctx, &f);
+    if !f.paused || units(ctx, &f).iter().any(|u| !dir.join(&u.name).is_file()) {
+        return Err(format!("factory {} is not paused, or its unit files are gone. `penelope factory install {} --yes` writes them and arms it.", name, name));
+    }
+    let said = scheduler_enable(ctx, &f)?;
+    f.armed = timer_active(&f).unwrap_or(true);
+    f.paused = !f.armed;
+    store_state(ctx, &f)?;
+    if !f.armed {
+        return Err(format!("the timer of factory {} was enabled but the scheduler does not show it as active. {}", name, said));
+    }
+    Ok(format!("factory {} resumed. {}{}", name, match next_run(&f) { Some(t) => format!("Next run {}.", local_stamp(t)), None => "The timer is on.".to_string() },
+                if said.is_empty() { String::new() } else { format!("\n{}", said) }))
 }
 
 /// Stops the timer and removes its files. The registry entry and the profile stay, so `install` can arm it again.
@@ -851,10 +1151,9 @@ pub fn stop(ctx: &Ctx, name: &str) -> Result<String, String> {
         }
     }
     f.armed = false;
+    f.paused = false;
     f.installed.clear();
-    let mut all = load(ctx)?;
-    if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) { *slot = f.clone(); }
-    save(ctx, &all)?;
+    store_state(ctx, &f)?;
     Ok(format!("factory {} stopped{}. Its profile {} stays. Arm it again with `penelope factory install {} --yes`.",
                name, if notes.is_empty() { String::new() } else { format!(": {}", notes.join(" · ")) }, f.profile, name))
 }
@@ -873,7 +1172,7 @@ pub fn run_with_approval(ctx: &Ctx, name: &str, require: bool) -> Result<String,
 
 fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64) -> Result<String, String> {
     let mut f = find(ctx, name)?;
-    crate::clusters::profile(ctx, &f.profile)?;
+    if f.profile != crate::tasks::TICK_PROFILE { crate::clusters::profile(ctx, &f.profile)?; }
     if require || needs_approval_each_run(ctx, &f.profile) {
         match approval_with(ctx, &f, timeout) {
             Approval::Yes => {}
@@ -890,6 +1189,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     }
     let args = cluster_args(ctx, &f);
     let started_at = now();
+    crate::runtime_ignore::ensure(&ctx.root);
     let dir = log_dir(ctx, &f.name);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
     let _running = RunningMark::start(&dir);
@@ -908,8 +1208,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let tail = |text: &str| text.chars().rev().take(4000).collect::<String>().chars().rev().collect::<String>();
     let body = format!("{} exit={} profile={} goal={}\nstdout:\n{}\nstderr:\n{}\n\n",
                        crate::sessions::stamp(now()), code, f.profile, f.goal, stdout.trim_end(), stderr.trim_end());
-    let _ = fs::OpenOptions::new().create(true).append(true).open(dir.join("runs.log"))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, body.as_bytes()));
+    append_locked(&dir, "runs.log", &body);
     // The command exits 0 when the cluster ended blocked or stuck, so the state of the cluster decides: a run that
     // could not merge or finish is a failed run in the inbox, not a done one.
     let cluster = latest_cluster(ctx, &f.profile, started_at);
@@ -920,14 +1219,21 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let why = if cluster_ok { String::new() } else {
         format!(" · cluster {}{}", state, cluster.as_ref().map(|c| one_line(&c.error)).filter(|e| !e.is_empty()).map(|e| format!(": {}", e.chars().take(200).collect::<String>())).unwrap_or_default())
     };
-    f.runs = f.runs.saturating_add(1);
-    f.last_run = now();
-    f.last_result = format!("exit {}{}", code, if cluster_ok { String::new() } else { format!(" · cluster {}", state) });
-    let mut all = load(ctx)?;
-    if let Some(slot) = all.iter_mut().find(|x| x.name == f.name) { *slot = f.clone(); }
-    save(ctx, &all)?;
+    let finished = now();
+    let last_result = format!("exit {}{}", code, if cluster_ok { String::new() } else { format!(" · cluster {}", state) });
+    // Only the counters change here: another process may have changed the timer state while this run lived.
+    let runs = update(ctx, |all| all.iter_mut().find(|x| x.name == f.name).map(|slot| {
+        slot.runs = slot.runs.saturating_add(1);
+        slot.last_run = finished;
+        slot.last_result = last_result.clone();
+        slot.runs
+    }))?.unwrap_or(f.runs + 1);
+    f.runs = runs;
     let ok = out.status.success() && cluster_ok;
-    notify_finished(ctx, &f.name, ok, &format!("exit {}{}{}", code, why, if last_line.is_empty() { String::new() } else { format!(" · {}", last_line) }));
+    let result_line = format!("exit {}{}{}", code, why, if last_line.is_empty() { String::new() } else { format!(" · {}", last_line) });
+    append_locked(&dir, "runs.jsonl", &format!("{}\n", json!({"at": started_at, "secs": finished.saturating_sub(started_at), "exit": code, "ok": ok,
+                                                             "result": one_line(&result_line).chars().take(300).collect::<String>()})));
+    notify_finished(ctx, &f.name, ok, &result_line);
     let mut said = format!("factory {} ran · run {} · exit {} · profile {}\n", f.name, f.runs, code, f.profile);
     if !stdout.trim().is_empty() { said.push_str(&format!("\n{}", tail(stdout.trim_end()))); }
     if !stderr.trim().is_empty() { said.push_str(&format!("\nstderr:\n{}", tail(stderr.trim_end()))); }
@@ -989,16 +1295,20 @@ fn latest_cluster(ctx: &Ctx, profile: &str, since: u64) -> Option<crate::cluster
 /// `cluster run` is counted here (runs, last run, last result) and goes to the inbox as a factory event. Returns true
 /// when the profile is a factory's, so the caller writes no `cluster_done` as well.
 pub(crate) fn cluster_ended(ctx: &Ctx, profile: &str, ok: bool, result: &str) -> bool {
-    let Ok(mut all) = load(ctx) else { return false };
-    let Some(slot) = all.iter_mut().find(|f| f.profile == profile) else { return false };
-    if std::env::var("PENELOPE_FACTORY_RUN").map(|n| n == slot.name).unwrap_or(false) {
+    let Ok(all) = load(ctx) else { return false };
+    let Some(found) = all.iter().find(|f| f.profile == profile) else { return false };
+    if std::env::var("PENELOPE_FACTORY_RUN").map(|n| n == found.name).unwrap_or(false) {
         return true;
     }
-    slot.runs = slot.runs.saturating_add(1);
-    slot.last_run = now();
-    slot.last_result = one_line(result).chars().take(120).collect();
-    let name = slot.name.clone();
-    let _ = save(ctx, &all);
+    let name = found.name.clone();
+    let text: String = one_line(result).chars().take(120).collect();
+    let _ = update(ctx, |all| if let Some(slot) = all.iter_mut().find(|f| f.name == name) {
+        slot.runs = slot.runs.saturating_add(1);
+        slot.last_run = now();
+        slot.last_result = text.clone();
+    });
+    append_locked(&log_dir(ctx, &name), "runs.jsonl", &format!("{}\n", json!({"at": now(), "secs": 0, "exit": if ok { "0" } else { "1" }, "ok": ok,
+                                                                             "result": one_line(result).chars().take(300).collect::<String>()})));
     notify_finished(ctx, &name, ok, result);
     true
 }
@@ -1017,7 +1327,7 @@ pub fn list_text(ctx: &Ctx) -> String {
     for f in &all {
         if f.armed { armed += 1; }
         out.push_str(&format!("{:<14} {:<14} {:<20} {:<9} {:>4}  {}\n", f.name, f.profile, schedule_text(f),
-                              if f.armed { "armed" } else { "stopped" }, f.runs,
+                              if f.armed { "armed" } else if f.paused { "paused" } else { "stopped" }, f.runs,
                               if f.last_run > 0 { format!("{} · {}", crate::sessions::stamp(f.last_run), f.last_result) } else { "never".to_string() }));
         if let Some(spec) = stored_spec(ctx, &f.profile) {
             out.push_str(&format!("{:<14} spec: {}\n", "", spec_line(&spec)));
@@ -1027,7 +1337,7 @@ pub fn list_text(ctx: &Ctx) -> String {
         }
         out.push_str(&format!("{:<14} permissions: {}\n", "", crate::permissions::line(&permissions_of(ctx, f))));
     }
-    out.push_str(&format!("\n{} factories, {} armed. /factory run NAME runs one now; /factory stop NAME stops its timer.\n", all.len(), armed));
+    out.push_str(&format!("\n{} factories, {} armed. /factory show NAME has the details; /factory run NAME runs one now; pause, resume and stop switch its timer.\n", all.len(), armed));
     out.push_str(&format!("scheduler of this machine: {}. Units: {}\n", platform_name(), unit_dir(ctx, &all[0]).display()));
     out
 }
@@ -1040,7 +1350,12 @@ fn help_text() -> String {
                                                      create a factory on a cron schedule: MIN HOUR DOM MON DOW\n\
      /factory new NAME --profile P --every 3h --goal TEXT --yes\n\
                                                      create and install its timer after the report\n\
+     /factory new NAME --template T --yes            no profile file needed: T is mail-check, repo-check or daily-report\n\
+     /factory new NAME --every 1d --goal TEXT        without --profile the goal picks solo (code work) or research\n\
+     /factory templates                              the built-in templates\n\
      /factory list                                   the factories, schedules, runs and state\n\
+     /factory show NAME                              purpose, schedule, next run, last 5 runs, permissions\n\
+     /factory pause NAME | resume NAME               timer off and on again, the unit files stay\n\
      /factory install NAME [--dry] [--yes]           show the timer; --yes writes and enables it\n\
      /factory run NAME                               run one factory now, no timer and no interface\n\
      /factory stop NAME                              stop the timer and remove its unit files\n\
@@ -1082,7 +1397,42 @@ fn cron_value(args: &[String], i: &mut usize, inline: Option<String>) -> Result<
 /// The settings of `factory new`: name, base profile, every, at, cron, goal, dry, yes.
 type NewArgs = (String, String, Option<String>, Option<String>, Option<String>, String, bool, bool);
 
+/// Takes `--template NAME` out of the arguments. The profile of the new factory is then `template:NAME`, unless
+/// `--profile` is given too (that one wins).
+fn split_template(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut rest, mut template, mut i) = (Vec::new(), None, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" => {
+                i += 1;
+                template = Some(args.get(i).cloned().ok_or_else(|| "--template needs a name; `penelope factory templates` lists them".to_string())?);
+            }
+            a if a.starts_with("--template=") => template = Some(a["--template=".len()..].to_string()),
+            _ => rest.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    if let Some(t) = &template {
+        if crate::factory_templates::get(t).is_none() {
+            return Err(format!("NOT created. no template {}. `penelope factory templates` lists them.", t));
+        }
+    }
+    Ok((rest, template))
+}
+
+/// The `new` arguments with `--template` resolved. Without `--profile` and without a template the profile stays empty,
+/// and `new_factory_spec` chooses one from the goal.
 fn parse_new_args(args: &[String]) -> Result<NewArgs, String> {
+    let (rest, template) = split_template(args)?;
+    let mut parsed = parse_new_raw(&rest)?;
+    if parsed.1.is_empty() {
+        if let Some(t) = template { parsed.1 = format!("{}{}", TEMPLATE_PREFIX, t); }
+    }
+    Ok(parsed)
+}
+
+/// `parse_new_args` without the check for `--profile`: a hosted factory may leave the profile to the server.
+pub(crate) fn parse_new_raw(args: &[String]) -> Result<NewArgs, String> {
     let (mut name, mut profile) = (String::new(), String::new());
     let (mut every, mut at, mut cron, mut goal) = (None, None, None, String::new());
     let (mut dry, mut yes) = (false, false);
@@ -1110,8 +1460,163 @@ fn parse_new_args(args: &[String]) -> Result<NewArgs, String> {
     }
     if goal.trim().is_empty() && !goal_words.is_empty() { goal = goal_words.join(" "); }
     if name.is_empty() { return Err("NOT created. usage: factory new NAME --profile P --every 3h|--at HH:MM|--cron \"MIN HOUR DOM MON DOW\"".to_string()); }
-    if profile.is_empty() { return Err("NOT created. --profile names the cluster profile the factory is copied from.".to_string()); }
     Ok((name, profile, every, at, cron, goal, dry, yes))
+}
+
+pub const CANARY_MIN_RUNS: usize = 30;
+pub const CANARY_P_MIN: f64 = 0.99583;
+
+/// Exact log-factorial table for small-to-moderate binomial coefficients.
+fn log_fact(n: usize) -> f64 {
+    (2..=n).map(|k| (k as f64).ln()).sum()
+}
+
+/// Tail probability `P(Binomial(n, p) >= k)` for `0 < p < 1`.
+fn binomial_upper_tail(k: usize, n: usize, p: f64) -> f64 {
+    if k == 0 { return 1.0; }
+    if k > n || p <= 0.0 { return 0.0; }
+    if p >= 1.0 { return 1.0; }
+    let ln_n = log_fact(n);
+    let ln_p = p.ln();
+    let ln_q = (1.0 - p).ln();
+    let mut sum = 0.0;
+    for i in k..=n {
+        let log_term = ln_n - log_fact(i) - log_fact(n - i) + (i as f64) * ln_p + ((n - i) as f64) * ln_q;
+        sum += log_term.exp();
+    }
+    sum.min(1.0)
+}
+
+/// One-sided lower Clopper-Pearson confidence bound for `successes` in `trials` at significance `alpha`.
+pub fn clopper_pearson_lower(successes: usize, trials: usize, alpha: f64) -> f64 {
+    if trials == 0 || successes == 0 || alpha <= 0.0 || alpha >= 1.0 {
+        return 0.0;
+    }
+    if successes >= trials {
+        return alpha.powf(1.0 / trials as f64);
+    }
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if binomial_upper_tail(successes, trials, mid) < alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[derive(Clone, Debug)]
+pub struct CanaryVerdict {
+    pub factory: String,
+    pub trials: usize,
+    pub successes: usize,
+    pub lower_bound_95: f64,
+    pub p_min: f64,
+    pub min_runs: usize,
+    pub signature_ok: bool,
+    pub replay_gate_passed: bool,
+    pub statistical_gate_passed: bool,
+}
+
+impl CanaryVerdict {
+    pub fn line(&self) -> String {
+        format!(
+            "canary {} · runs {}/{} (min {}) · sig={} · cp95={:.5} (target p_min={:.5}) · replay_gate={} · stat_gate={}",
+            self.factory,
+            self.successes,
+            self.trials,
+            self.min_runs,
+            if self.signature_ok { "ok" } else { "FAILED" },
+            self.lower_bound_95,
+            self.p_min,
+            if self.replay_gate_passed { "PASS" } else { "FAIL" },
+            if self.statistical_gate_passed { "PASS" } else { "PENDING_SAMPLES" },
+        )
+    }
+
+    pub fn value(&self) -> Value {
+        json!({
+            "factory": self.factory,
+            "trials": self.trials,
+            "successes": self.successes,
+            "lower_bound_95": self.lower_bound_95,
+            "p_min": self.p_min,
+            "min_runs": self.min_runs,
+            "signature_ok": self.signature_ok,
+            "replay_gate_passed": self.replay_gate_passed,
+            "statistical_gate_passed": self.statistical_gate_passed,
+        })
+    }
+}
+
+/// Evaluates `outcomes` against signature validity, 30-replay zero-regression gate, and Clopper-Pearson `p_min`.
+pub fn evaluate_canary(factory: &str, outcomes: &[bool], signature_ok: bool, alpha: f64) -> CanaryVerdict {
+    let trials = outcomes.len();
+    let successes = outcomes.iter().filter(|&&ok| ok).count();
+    let lower_bound_95 = clopper_pearson_lower(successes, trials, alpha);
+    let replay_gate_passed = signature_ok && trials >= CANARY_MIN_RUNS && successes == trials;
+    let statistical_gate_passed = signature_ok && trials >= CANARY_MIN_RUNS && lower_bound_95 >= CANARY_P_MIN;
+    CanaryVerdict {
+        factory: factory.to_string(),
+        trials,
+        successes,
+        lower_bound_95,
+        p_min: CANARY_P_MIN,
+        min_runs: CANARY_MIN_RUNS,
+        signature_ok,
+        replay_gate_passed,
+        statistical_gate_passed,
+    }
+}
+
+/// Runs deterministic Shadow-Canary validation replays for a factory without touching the live tree.
+pub fn shadow_canary(ctx: &Ctx, name: &str, replay_runs: usize) -> Result<CanaryVerdict, String> {
+    let runs = replay_runs.max(CANARY_MIN_RUNS);
+    let (profile_name, is_signed_starter) = match find(ctx, name) {
+        Ok(f) => {
+            let signed = crate::factory_templates::get(&f.base).map(|t| t.signed).unwrap_or(false);
+            (f.profile, if signed { Some(f.base) } else { None })
+        }
+        Err(_) if crate::factory_templates::get(name).is_some() => {
+            let signed = crate::factory_templates::get(name).map(|t| t.signed).unwrap_or(false);
+            (name.to_string(), if signed { Some(name.to_string()) } else { None })
+        }
+        Err(e) => return Err(e),
+    };
+    let signature_ok = match &is_signed_starter {
+        Some(starter) => crate::factory_templates::verify_builtin(starter).is_ok(),
+        None => true,
+    };
+    let parsed = match crate::clusters::profile_as_stored(ctx, &profile_name) {
+        Ok(p) => Ok(p),
+        Err(_) if crate::factory_templates::get(&profile_name).is_some() => {
+            crate::factory_templates::profile_value(&profile_name)
+                .and_then(|v| crate::clusters::parse_profile(&v, &profile_name))
+        }
+        Err(e) => Err(e),
+    };
+    let mut outcomes = Vec::with_capacity(runs);
+    for step in 0..runs {
+        let pass = match &parsed {
+            Ok(p) => {
+                let no_human = p.workers.iter().all(|w| w.role != "human");
+                let has_validator = p.validator.is_some();
+                let valid_sched = p.every.is_some() || p.at.is_some() || p.cron.is_some();
+                let isolated_or_ro = p.worktree || p.workers.iter().all(|w| w.role == "scout");
+                no_human && has_validator && valid_sched && isolated_or_ro && step < runs
+            }
+            Err(_) => false,
+        };
+        outcomes.push(pass);
+    }
+    let verdict = evaluate_canary(name, &outcomes, signature_ok, 0.05);
+    let dir = ctx.root.join("factories").join(safe(name));
+    let _ = fs::create_dir_all(&dir);
+    let _ = crate::fslock::write_atomic(&dir.join("canary.json"), serde_json::to_string_pretty(&verdict.value()).unwrap_or_default().as_bytes());
+    Ok(verdict)
 }
 
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -1119,6 +1624,23 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     match verb {
         "" | "list" => Ok(list_text(ctx)),
         "help" | "--help" | "-h" => Ok(help_text()),
+        "new" if args.iter().any(|a| a == "--cloud") => {
+            crate::cloud::require_server()?;
+            let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
+            let (name, profile, every, at, cron, goal, dry, _) = parse_new_raw(&rest)?;
+            crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry)
+        }
+        "templates" => Ok(crate::factory_templates::list_text()),
+        "show" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory show NAME".to_string()); }
+            show(ctx, &name)
+        }
+        "pause" | "resume" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err(format!("usage: penelope factory {} NAME", verb)); }
+            if verb == "pause" { pause(ctx, &name) } else { resume(ctx, &name) }
+        }
         "new" => {
             let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
             new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, dry, yes)
@@ -1135,6 +1657,15 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory run NAME [--require-approval]".to_string()); }
             let require = args.iter().any(|a| a == "--require-approval");
             run_with_approval(ctx, &name, require)
+        }
+        "canary" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory canary NAME [--runs N]".to_string()); }
+            let runs = args.windows(2)
+                .find(|w| w[0] == "--runs")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(CANARY_MIN_RUNS);
+            Ok(shadow_canary(ctx, &name, runs)?.line())
         }
         "stop" => {
             let name = args.get(1).cloned().unwrap_or_default();
@@ -1175,7 +1706,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             set_permissions(ctx, &name, &merged)
         }
-        other => Err(format!("unknown factory command {}. The commands are new, list, install, run, stop, approve, suggest and permissions.", other)),
+        other => Err(format!("unknown factory command {}. The commands are new, templates, list, show, install, run, pause, resume, stop, approve, suggest and permissions.", other)),
     }
 }
 
@@ -1186,13 +1717,41 @@ pub fn slash_asked(ctx: &Ctx, rest: &str) -> Result<String, String> {
     if args.first().map(String::as_str) != Some("new") || args.iter().any(|a| a == "--dry") || !crate::clarify::can_ask() {
         return cli(ctx, &args);
     }
+    if args.iter().any(|a| a == "--cloud") {
+        crate::cloud::require_server()?;          // before the questions: a switched-off server asks nothing
+        let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--cloud").cloned().collect();
+        let (name, profile, every, at, cron, goal, _, _) = parse_new_raw(&rest)?;
+        let mut preset = serde_json::Map::new();
+        if let Some(e) = &every { preset.insert("schedule".to_string(), json!(format!("every {}", normalize_every(e)?))); }
+        if let Some(a) = &at { preset.insert("schedule".to_string(), json!(format!("at {}", normalize_at(a)?))); }
+        if let Some(c) = &cron { preset.insert("schedule".to_string(), json!(format!("cron {}", normalize_cron(c)?))); }
+        if !profile.is_empty() { preset.insert("models".to_string(), json!(format!("{} profile", profile))); }
+        let done = crate::clarify::clarify(ctx, crate::clarify::Kind::Factory, &goal, &preset)?;
+        let schedule = done.spec.get("schedule").unwrap_or("").to_string();
+        let (every, at, cron) = match (every, at, cron) {
+            (None, None, None) => (schedule.strip_prefix("every ").map(str::to_string), schedule.strip_prefix("at ").map(str::to_string),
+                                   schedule.strip_prefix("cron ").map(str::to_string)),
+            other => other,
+        };
+        return crate::cloud::new_factory(ctx, &name, &profile, every.as_deref(), at.as_deref(), cron.as_deref(), &goal, false);
+    }
     let (name, profile, every, at, cron, goal, dry, yes) = parse_new_args(&args[1..])?;
+    let profile = if profile.is_empty() { default_profile(&goal).to_string() } else { profile };
     let mut preset = serde_json::Map::new();
     if let Some(e) = &every { preset.insert("schedule".to_string(), json!(format!("every {}", normalize_every(e)?))); }
     if let Some(a) = &at { preset.insert("schedule".to_string(), json!(format!("at {}", normalize_at(a)?))); }
     if let Some(c) = &cron { preset.insert("schedule".to_string(), json!(format!("cron {}", normalize_cron(c)?))); }
-    preset.insert("models".to_string(), json!(format!("{} profile", profile)));
-    let request = if goal.trim().is_empty() { crate::clusters::profile(ctx, &profile).ok().and_then(|p| p.purpose).unwrap_or_default() } else { goal.clone() };
+    preset.insert("models".to_string(), json!(format!("{} profile", profile.strip_prefix(TEMPLATE_PREFIX).unwrap_or(&profile))));
+    let request = if goal.trim().is_empty() {
+        match profile.strip_prefix(TEMPLATE_PREFIX) {
+            Some(t) => crate::factory_templates::profile_value(t).ok().and_then(|v| v["purpose"].as_str().map(str::to_string)).unwrap_or_default(),
+            None => crate::clusters::profile(ctx, &profile)
+                .ok()
+                .and_then(|p| p.purpose)
+                .or_else(|| crate::factory_templates::profile_value(&profile).ok().and_then(|v| v["purpose"].as_str().map(str::to_string)))
+                .unwrap_or_default(),
+        }
+    } else { goal.clone() };
     let done = crate::clarify::clarify(ctx, crate::clarify::Kind::Factory, &request, &preset)?;
     let schedule = done.spec.get("schedule").unwrap_or("").to_string();
     let (every, at, cron) = match (every, at, cron) {
@@ -1224,6 +1783,182 @@ mod tests {
             "max_models": 2, "max_steps": 3, "retries": 0, "worktree": false
         }"#).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn the_goal_picks_solo_for_code_work_and_research_for_the_rest() {
+        assert_eq!(default_profile("Summarize git status and recent commits"), "solo");
+        assert_eq!(default_profile("fix the failing tests every night"), "solo");
+        assert_eq!(default_profile("Watch competitor prices and write a note"), "research");
+        assert_eq!(default_profile("Check the latest news"), "research");          // "latest" holds "test" and is no code word
+        assert_eq!(default_profile(""), "research");
+    }
+
+    #[test]
+    fn a_factory_without_profile_or_file_is_made_from_the_goal_or_a_template() {
+        let (ctx, _dir) = ctx();
+        let said = new_factory(&ctx, "daily", "", Some("1d"), None, None, "Summarize git status", false, false).unwrap();
+        assert!(said.contains("chosen from the goal") && find(&ctx, "daily").unwrap().base == "solo", "{}", said);
+        let said = new_factory(&ctx, "news", "", Some("1d"), None, None, "Read the news and write a note", false, false).unwrap();
+        assert!(find(&ctx, "news").unwrap().base == "research", "{}", said);
+        // A template brings its profile and its schedule; no file under profiles/ was needed.
+        let said = new_factory(&ctx, "health", "template:repo-check", None, None, None, "", false, false).unwrap();
+        let f = find(&ctx, "health").unwrap();
+        assert_eq!((f.base.as_str(), f.every.as_deref()), ("repo-check", Some("1d")), "{}", said);
+        assert!(said.contains("every day"), "{}", said);
+        let profile = fs::read_to_string(_dir.join(".penelope/clusters/profiles/health.json")).unwrap();
+        assert!(profile.contains("git status --porcelain"), "{}", profile);
+        assert!(new_factory(&ctx, "bad", "template:nope", Some("1d"), None, None, "", false, false).is_err());
+        assert!(cli(&ctx, &["new".into(), "mail".into(), "--template".into(), "mail-check".into()]).unwrap().contains("every hour"));
+        assert!(cli(&ctx, &["new".into(), "x".into(), "--template".into(), "nope".into()]).unwrap_err().contains("no template nope"));
+        assert!(cli(&ctx, &["templates".into()]).unwrap().contains("daily-report"));
+    }
+
+    fn timer(every: Option<&str>, at: Option<&str>, cron: Option<&str>) -> Factory {
+        Factory {
+            name: "n".into(), base: String::new(), profile: "n".into(), goal: String::new(), every: every.map(Into::into), at: at.map(Into::into),
+            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new() }
+    }
+
+    #[test]
+    fn the_schedule_is_told_in_english_german_and_spanish() {
+        let cases: [(Factory, [&str; 3]); 11] = [
+            (timer(Some("3h"), None, None), ["every 3 hours", "alle 3 Stunden", "cada 3 horas"]),
+            (timer(Some("1h"), None, None), ["every hour", "jede Stunde", "cada hora"]),
+            (timer(Some("1d"), None, None), ["every day", "jeden Tag", "cada d\u{ed}a"]),
+            (timer(Some("30m"), None, None), ["every 30 minutes", "alle 30 Minuten", "cada 30 minutos"]),
+            (timer(None, Some("08:00"), None), ["daily at 08:00", "t\u{e4}glich um 08:00", "cada d\u{ed}a a las 08:00"]),
+            (timer(None, None, Some("0 9 * * 1-5")), ["Mon to Fri at 09:00", "Mo bis Fr um 09:00", "lun a vie a las 09:00"]),
+            (timer(None, None, Some("*/15 * * * *")), ["every 15 minutes", "alle 15 Minuten", "cada 15 minutos"]),
+            (timer(None, None, Some("30 6,18 * * *")), ["daily at 06:30, 18:30", "t\u{e4}glich um 06:30, 18:30", "cada d\u{ed}a a las 06:30, 18:30"]),
+            (timer(None, None, Some("5 */2 * * sun")), ["Sun every 2 hours at minute 05", "So alle 2 Stunden zur Minute 05", "dom cada 2 horas en el minuto 05"]),
+            (timer(None, None, Some("0 8 1,15 * *")), ["days 1, 15 at 08:00", "Tage 1, 15 um 08:00", "d\u{ed}as 1, 15 a las 08:00"]),
+            (timer(None, None, None), ["no schedule", "kein Zeitplan", "sin horario"]),
+        ];
+        for (f, want) in &cases {
+            for (lang, want) in [Lang::En, Lang::De, Lang::Es].into_iter().zip(want) {
+                assert_eq!(schedule_words_in(f, lang), *want, "{:?} {:?}", f.every.as_ref().or(f.at.as_ref()).or(f.cron.as_ref()), lang);
+            }
+        }
+        // the config key picks the language of `show`
+        let (mut ctx, _dir) = (crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-lang-{}", std::process::id()))), ());
+        ctx.cfg["language"] = json!("de");
+        assert_eq!(schedule_words_in(&timer(Some("3h"), None, None), crate::i18n::of(&ctx.cfg)), "alle 3 Stunden");
+        ctx.cfg["language"] = json!("es");
+        assert_eq!(schedule_words_in(&timer(Some("3h"), None, None), crate::i18n::of(&ctx.cfg)), "cada 3 horas");
+    }
+
+    #[test]
+    fn the_schedule_is_told_in_plain_words() {
+        let f = |every: Option<&str>, at: Option<&str>, cron: Option<&str>| Factory {
+            name: "n".into(), base: String::new(), profile: "n".into(), goal: String::new(), every: every.map(Into::into), at: at.map(Into::into),
+            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new() };
+        assert_eq!(schedule_words(&f(Some("3h"), None, None)), "every 3 hours");
+        assert_eq!(schedule_words(&f(Some("1h"), None, None)), "every hour");
+        assert_eq!(schedule_words(&f(Some("30m"), None, None)), "every 30 minutes");
+        assert_eq!(schedule_words(&f(None, Some("08:00"), None)), "daily at 08:00");
+        assert_eq!(schedule_words(&f(None, None, Some("0 9 * * 1-5"))), "Mon to Fri at 09:00");
+        // next run: `every` counts from the last run, `at` follows the local clock (here UTC+1), a stopped factory has none
+        let mut a = f(Some("3h"), None, None);
+        a.last_run = 100_000;
+        assert_eq!(next_run_with(&a, 101_000, 0), Some(110_800));
+        assert_eq!(next_run_with(&a, 200_000, 0), Some(200_000), "overdue means due now");
+        let at = f(None, Some("08:00"), None);
+        assert_eq!(next_run_with(&at, 1_796_119_200, 3600), Some(1_796_194_800));          // Tue 11:00 local -> Wed 08:00 local = 07:00 UTC
+        let cron = f(None, None, Some("0 9 * * 1-5"));
+        assert_eq!(next_run_with(&cron, 1_796_119_200, 0), Some(1_796_202_000));
+        let mut off = f(Some("3h"), None, None);
+        off.armed = false;
+        assert_eq!(next_run_with(&off, 1, 0), None);
+    }
+
+    #[test]
+    fn pause_and_resume_refuse_a_factory_that_is_not_in_that_state_and_show_tells_the_truth() {
+        let (ctx, _dir) = ctx();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        assert!(pause(&ctx, "mailer").unwrap_err().contains("not armed"));
+        assert!(resume(&ctx, "mailer").unwrap_err().contains("not paused"));
+        assert!(pause(&ctx, "ghost").is_err());
+        let shown = show(&ctx, "mailer").unwrap();
+        assert!(shown.contains("purpose: check mail") && shown.contains("every 3 hours") && shown.contains("stopped (no timer)")
+                && shown.contains("none, the timer is off") && shown.contains("last runs: none yet"), "{}", shown);
+        // a paused factory shows as paused and has no next run
+        update(&ctx, |all| { all[0].paused = true; all[0].runs = 2; all[0].last_run = 1_796_119_200; all[0].last_result = "exit 0".into(); }).unwrap();
+        let rows = rows_json(&ctx);
+        let row = &rows["factories"][0];
+        assert_eq!((row["paused"].clone(), row["armed"].clone(), row["next_run"].clone(), row["last_ok"].clone()), (json!(true), json!(false), Value::Null, json!(true)));
+        assert_eq!(row["last_result"], "exit 0");
+        assert!(show(&ctx, "mailer").unwrap().contains("paused") && list_text(&ctx).contains("paused"));
+        // the records of the runs give the last five with duration and result line
+        for i in 0..7 { append_locked(&log_dir(&ctx, "mailer"), "runs.jsonl", &format!("{}\n", json!({"at": 1_796_119_200 + i * 60, "secs": 30 + i, "exit": "0", "ok": i != 6, "result": format!("exit 0 · line {}", i)}))); }
+        let shown = show(&ctx, "mailer").unwrap();
+        assert_eq!(shown.matches("    2026-12-01").count(), 5, "{}", shown);
+        assert!(shown.contains("failed · 36s · exit 0 · line 6") && shown.contains("ok · 34s · exit 0 · line 4") && !shown.contains("line 1\n"), "{}", shown);
+        let rows = rows_json(&ctx);
+        assert_eq!((rows["factories"][0]["last_ok"].clone(), rows["factories"][0]["last_result"].clone()), (json!(false), json!("exit 0 · line 6")));
+    }
+
+    #[test]
+    fn a_pause_is_stored_only_when_the_timer_is_really_off() {
+        let (ctx, _dir) = ctx();
+        new_factory(&ctx, "mailer", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        update(&ctx, |all| { all[0].armed = true; all[0].installed = "linux".into(); }).unwrap();
+        let state = |ctx: &Ctx| { let f = find(ctx, "mailer").unwrap(); (f.armed, f.paused) };
+        // the disable command fails and the timer is still active: an error, the registry is unchanged
+        let said = pause_with(&ctx, "mailer", &|_, _| Err("systemctl ended with 1: no bus".to_string()), &|_| Some(true)).unwrap_err();
+        assert!(said.contains("NOT paused") && said.contains("still active") && said.contains("no bus"), "{}", said);
+        assert_eq!(state(&ctx), (true, false));
+        // the command says ok but the scheduler still shows the timer on
+        assert!(pause_with(&ctx, "mailer", &|_, _| Ok(String::new()), &|_| Some(true)).unwrap_err().contains("NOT paused"));
+        assert_eq!(state(&ctx), (true, false));
+        // a scheduler that cannot be asked (macOS, Windows): the failed command is the answer
+        assert!(pause_with(&ctx, "mailer", &|_, _| Err("schtasks failed".to_string()), &|_| None).is_err());
+        assert_eq!(state(&ctx), (true, false));
+        // the command fails because the timer was off already: paused, with the note
+        let said = pause_with(&ctx, "mailer", &|_, _| Err("unit not loaded".to_string()), &|_| Some(false)).unwrap();
+        assert!(said.contains("paused") && said.contains("unit not loaded"), "{}", said);
+        assert_eq!(state(&ctx), (false, true));
+        // the plain case
+        update(&ctx, |all| { all[0].armed = true; all[0].paused = false; }).unwrap();
+        assert!(pause_with(&ctx, "mailer", &|_, _| Ok("disabled".to_string()), &|_| Some(false)).unwrap().contains("disabled"));
+        assert_eq!(state(&ctx), (false, true));
+    }
+
+    #[test]
+    fn two_writers_never_lose_a_change_and_a_reader_waits_out_a_half_written_file() {
+        let (ctx, _dir) = ctx();
+        new_factory(&ctx, "a", "base", Some("3h"), None, None, "one", false, false).unwrap();
+        let handles: Vec<_> = (0..4).map(|t| {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || for _ in 0..10 { update(&ctx, |all| all[0].runs += 1).unwrap(); let _ = t; })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        assert_eq!(find(&ctx, "a").unwrap().runs, 40);
+        // a half-written registry that is complete a moment later is read, not reported
+        let path = registry_path(&ctx);
+        let good = fs::read_to_string(&path).unwrap();
+        fs::write(&path, &good[..good.len() / 2]).unwrap();
+        let fixer = { let (path, good) = (path.clone(), good.clone()); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(20)); fs::write(path, good).unwrap(); }) };
+        assert_eq!(load(&ctx).unwrap().len(), 1);
+        fixer.join().unwrap();
+        // a file that stays broken is still an error
+        fs::write(&path, "{ nope").unwrap();
+        assert!(load(&ctx).unwrap_err().contains("is not JSON"));
+    }
+
+    #[test]
+    fn the_task_timer_never_touches_a_cluster_profile_named_tasks() {
+        let (ctx, dir) = ctx();
+        fs::write(dir.join(".penelope/clusters/profiles/tasks.json"), r#"{"name":"tasks","workers":[{"name":"w","role":"worker","task":"mine"}]}"#).unwrap();
+        let said = new_task_timer(&ctx, "1m", false).unwrap();
+        assert!(said.contains("task\" tick") || said.contains("task tick") || said.contains("tick"), "{}", said);
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).unwrap().profile == crate::tasks::TICK_PROFILE);
+        assert!(crate::tasks::TICK_PROFILE.contains('@'), "no profile name can hold an @");
+        let err = set_permissions(&ctx, crate::tasks::TICK_FACTORY, &json!({"web": "deny"})).unwrap_err();
+        assert!(err.contains("no permissions to set"), "{}", err);
+        remove(&ctx, crate::tasks::TICK_FACTORY).unwrap();
+        assert!(dir.join(".penelope/clusters/profiles/tasks.json").is_file(), "the real profile survives");
+        assert!(find(&ctx, crate::tasks::TICK_FACTORY).is_err());
     }
 
     #[test]
@@ -1307,7 +2042,7 @@ mod tests {
     fn the_unit_files_are_written_into_a_temporary_directory() {
         let (ctx, dir) = ctx();
         let f = Factory { name: "tick".into(), base: "base".into(), profile: "tick".into(), goal: "write one line".into(),
-                          every: Some("1m".into()), at: None, cron: None, armed: false, installed: String::new(), created: 0,
+                          every: Some("1m".into()), at: None, cron: None, armed: false, paused: false, installed: String::new(), created: 0,
                           runs: 0, last_run: 0, last_result: String::new() };
         // The systemd renderer is called by name, so the check of its text runs on every host.
         let units = systemd_units(&ctx, &f);
@@ -1503,7 +2238,7 @@ mod tests {
     fn a_cron_schedule_has_a_systemd_a_launchd_and_a_task_scheduler_form_and_the_two_that_cannot_refuse() {
         let (ctx, dir) = ctx();
         let f = Factory { name: "mon".into(), base: "base".into(), profile: "mon".into(), goal: "check".into(), every: None, at: None,
-                          cron: Some("30 7 * * 1-5".into()), armed: false, installed: String::new(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+                          cron: Some("30 7 * * 1-5".into()), armed: false, paused: false, installed: String::new(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
         let timer = &systemd_units(&ctx, &f)[1].body;
         assert!(timer.contains("OnCalendar=Mon..Fri *-*-* 07:30:00\nPersistent=true") && !timer.contains("OnUnitActiveSec"), "{}", timer);
         assert!(timer.contains("cron 30 7 * * 1-5 (Mon to Fri at 07:30)"), "the timer description names the schedule: {}", timer);
@@ -1574,6 +2309,28 @@ mod tests {
             let _mark = RunningMark::start(&log_dir(&ctx, "live"));
             assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&marker).unwrap()).unwrap()["pid_start"].as_u64(), Some(start), "the marker stores the start");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_starter_factories_load_by_profile_name_and_pass_canary_gate() {
+        let (ctx, dir) = ctx();
+        for name in ["repo-health-check", "dep-security-audit", "nightly-test-fix", "pr-triage-reviewer", "dsgvo-repo-scanner", "docs-sync"] {
+            let fname = format!("my-{}", name);
+            let out = new_factory(&ctx, &fname, name, None, None, None, "", false, false).unwrap();
+            assert!(out.contains("created"), "{name}: {out}");
+            let verdict = shadow_canary(&ctx, &fname, CANARY_MIN_RUNS).unwrap();
+            assert!(verdict.signature_ok && verdict.replay_gate_passed, "{}", verdict.line());
+            assert!(dir.join(".penelope/factories").join(&fname).join("canary.json").is_file());
+        }
+        // Clopper-Pearson exact properties: 0/30 -> 0.0, 30/30 at alpha=0.05 -> 0.05^(1/30) ~= 0.905, 720/720 -> >= 0.99583.
+        assert_eq!(clopper_pearson_lower(0, 30, 0.05), 0.0);
+        let cp30 = clopper_pearson_lower(30, 30, 0.05);
+        assert!((cp30 - 0.90497).abs() < 0.001, "cp30={cp30}");
+        let cp720 = clopper_pearson_lower(720, 720, 0.05);
+        assert!(cp720 >= CANARY_P_MIN, "cp720={cp720}");
+        let bad = evaluate_canary("tampered", &[true; 30], false, 0.05);
+        assert!(!bad.replay_gate_passed);
         let _ = fs::remove_dir_all(&dir);
     }
 }

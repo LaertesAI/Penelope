@@ -26,6 +26,8 @@ and the sessions write to it when something happened that a person wants to see 
 |---|---|---|
 | `factory_done`, `factory_failed` | a factory run ended; `text` is `exit N` and the last line of the output | factory name |
 | `factory_refused` | a person answered no to the question before a run; `text` is `factory NAME: run refused` | factory name |
+| `task_done` | a card of the task board finished; `text` is the title and the start of the result ([`TASKS.md`](TASKS.md)) | card id |
+| `task_blocked` | a card used its retries or lost its runner too often; `text` is the title and the last error | card id |
 | `cluster_done` | a cluster ended, in any state: `text` is `STATE · done/total parts · EUR` and the error | cluster id |
 | `workflow_done` | a workflow run ended or failed; a run the person declined writes nothing | run id, or the script name after a failure |
 | `memory_updated` ("Wissensbaum" in the interface) | a note was written or taken back, or a graph update brought new nodes | waypoint; empty for a count of new nodes |

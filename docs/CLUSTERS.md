@@ -1,5 +1,21 @@
 # Penelope as a cluster framework
 
+## At a glance
+
+Penelope does not start one model that calls other models. An **orchestrator** model splits a goal and creates 1 to 4 **clusters**. A cluster is a group of parts (workers, an optional validator) with one job, one shared `memory.md` and its own budget. The pieces, with where each one is described:
+
+| Piece | What it is | Command | Details |
+|---|---|---|---|
+| Orchestrator | the model that plans, creates and kills clusters and reads their reports; a hanging cluster is killed and respawned with a prompt that names where it got stuck | `/cluster GOAL`, `penelope cluster run GOAL` | [Parts](#parts), [Lifecycle](#lifecycle) |
+| Profile | the parts of a cluster: names, roles, models, validator, retries, depth; built-ins `coding`, `backend`, `frontend`, `live-test`, `research`, `solo` | `penelope cluster profiles` | [Cluster profile](#cluster-profile) |
+| Cascade | a small model works first, a stronger model reruns only the parts that failed after the validator's final FAIL | profile field `escalate_model` | [Cascade](#cascade) |
+| Factory | a profile with a schedule and one purpose, run by an operating-system timer, with an approval per run if the spec asks for it | `penelope factory new/list/install/run/stop/approve` | [Factories](#factories) |
+| Workflow | a small script that steers several agents in fixed steps, run in a sandbox without network | `penelope workflow run` | [`WORKFLOWS.md`](WORKFLOWS.md) |
+| App | a small HTML page with data from `.penelope/`, installed after a check of its scripts and a yes; built-in examples `token-budget` and `cluster-view` | `penelope app list/install/open/new` | [`MODS.md`](MODS.md), `apps/` |
+| Mod | a folder with a manifest that changes the interface (theme, labels, hidden panels); it runs no code | `/mod on NAME`, `penelope mod list` | [`MODS.md`](MODS.md) |
+
+Measured so far: a first test with 50 tasks where a Haiku cluster solved 39 and Sonnet alone 35 (p = 0.125, no proven lead), and SWE-bench 50 where the cascade solved 2 tasks fewer than Sonnet alone at 2.2 times the cost. See [`RESEARCH.md`](RESEARCH.md).
+
 Written on 2026-11-25 from the user's description. Status: the first working layer is built in `cli/src/clusters.rs`
 (profiles, parts, reports, one memory file, validator retry, dependencies, parallel execution and the cluster tools).
 `PLAN.md` and `ROADMAP.md` still describe the older agent layer; the cluster layer is the target architecture for the
@@ -42,6 +58,60 @@ fixed role chain.
   Commands: `/factory new/list/install/run/stop`, `penelope factory ...`; registry `.penelope/factories.json`.
 - Live check: a `solo` cluster with the real Claude command created `hello.txt`, ran `cat`, and the haiku validator
   returned `PASS` with the `cat` evidence. The cluster closed `S:done|P:2/2|T:12s`.
+
+## Orchestration between running parts (30.11.2026)
+
+Six additions close gaps 1, 2, 5, 6, 7 and 9 of the harness comparison. Each has a tool, a `penelope cluster ...` command
+and a `/cluster ...` command in the TUI. Everything below works without a model call of its own, except the Gegenprobe and
+the compaction of a fork.
+
+**Task cards and mailboxes** (`board.rs`, `orch.rs`). A whiteboard entry of kind `task` is a card with a state (`open`,
+`claimed`, `done`, `failed`, `vetoed`), an optional addressee (`to`: `PART` or `CLUSTER/PART`) and `blocked_by` (card ids).
+`board_send` writes a card, `board_claim ID` takes it, `board_claim ID state` ends, returns or (orchestrator only) vetoes it.
+A claim runs under `board.lock`: of eight parts that claim at once, one wins. A card with open blockers, a card addressed
+to another part and a card that is not `open` cannot be claimed; a blocker that left the board counts as done. An entry
+with `to` reaches that part's mailbox: after its next tool call Penelope adds `[mailbox: ...]` to the result, once per
+entry, marked as data. The orchestrator is the caller that is no part: it reads every card (`penelope cluster cards`),
+sends one (`penelope cluster send ID PART TEXT`) and vetoes one (`penelope cluster veto CARD`). Roles worker and judge have
+both tools. Cards work while `board.enabled` is false; that switch only turns off the index in the prompts. Cards live as
+long as the board (72 hours by default, then consolidation drops open cards).
+
+**Steer, resume, tail** (`clusters.rs`, `orch.rs`). `penelope cluster steer ID PART TEXT` (tool `cluster_steer`) writes
+`steer-PART.txt` in the cluster folder; the part reads it at its next tool call as `[steer from the orchestrator ...]`, before
+its mail. A cluster that does not run refuses a steer. `penelope cluster resume ID PART [TEXT]` (tool `cluster_resume`) runs a
+finished, failed, stuck or killed part again with the history it stored in `history-PART.json` (same model only) plus the new
+text; without a stored history, or for a Claude CLI part, it starts from the task and the earlier result as text. The cluster
+state and the validator do not change. A cluster whose worktree is gone is refused. `penelope cluster tail ID PART [N]` (tool
+`cluster_tail`, function `clusters::part_tail`) returns the last N tool calls of a part.
+
+**Hook events** (`hooks.rs`). `part_done`, `part_failed`, `validator_fail`, `cluster_stuck`, `cluster_done` in `hooks` of
+`config.json`. A hook gets the event as JSON on stdin; `match` names the part. Exit code 2 returns its text to the
+orchestrator: `part_done` refuses the result (the part fails with `blocked by hook: TEXT`), `validator_fail` adds the text to the
+workers' feedback, the others write it into `memory.md`, the report stream (`HOOK` line) and the summary line. Other codes and
+timeouts let the cluster go on. `penelope cluster events ID` lists these lines.
+
+**Structured results.** A worker part may carry `"schema": {...}` (type, enum, required, properties, items). Penelope checks the
+answer in code before anything else reads it. An error costs one correction round with the error named; a second miss fails the
+part with `schema_valid: false` and the validator model is not called. `status` prints `schema_valid` per part, the report
+stream a `SCHEMA` line.
+
+**Async and fork hand-off** (`modes.rs`). `hand_off` with `wait: false` checks and asks first, then returns a card id `hc-...`;
+when the sub-session ends its result line lands in the inbox of the calling session (`penelope cluster handoffs` lists the
+cards). `fork: true` passes the compacted history of the caller chat (the `compact.rs` summary of its stored history, or the plain
+transcript when the chat has 4 turns or fewer) up to 12,000 characters, marked as data, instead of the 1,500 character context. A
+chat without a stored history (claude command session, no finished turn yet) refuses a fork. The fork sees the history up to the
+last finished turn.
+
+**Gegenprobe** (`"adversary": {"name": "gegenprobe", "model": "weak"}` in the profile). For every part with role `worker` an
+adversary part (role `judge` by default, never a writer) tries to break the result with its tools: edge cases, inputs that fail, a
+failing test. Its first line is `BROKEN` or `HOLDS`; a `BROKEN` without a tool call is not evidence and is dropped. Verified
+findings go to the worker for one fix round; the adversary does not look at the fix. The part shows `gegenprobe: holds | broken,
+fixed | broken`; the findings are in `memory.md`. One adversary call per worker result plus at most one fix call.
+
+**Budget-aware parallelism.** With `budget_eur` (or `session_budget_eur`) set, the width of a wave is
+`floor(remaining / (cost per part * 1.25))`, at least 1 and never above `max_parallel` or the number of ready parts. The cost per
+part is the observed average of the parts that finished in this round, else the estimate of the ready parts; with a budget and no
+known price the first wave runs one part. A narrower wave writes a `PARALLEL n of max` line into the report stream.
 
 ## The idea in one paragraph
 

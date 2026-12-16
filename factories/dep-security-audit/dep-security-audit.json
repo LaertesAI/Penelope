@@ -1,0 +1,22 @@
+{
+  "name": "dep-security-audit",
+  "purpose": "Read-only dependency and CVE audit across Cargo/npm/Python manifests and lockfiles.",
+  "workers": [
+    {
+      "name": "auditor",
+      "role": "scout",
+      "model": "weak",
+      "task": "Inspect Cargo.toml/Cargo.lock, package.json, and requirements/pyproject manifests, run non-destructive audit checks where installed, and list outdated or vulnerable dependencies with severity. Do not modify files."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Verify every reported package, version, and advisory matches observed manifest or tool output."
+  },
+  "max_models": 2,
+  "max_steps": 6,
+  "retries": 0,
+  "worktree": false
+}

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="Penelope Core Modular Architecture">
+  <rect width="1200" height="360" fill="#121212" rx="6"/>
+  <rect x="0.5" y="0.5" width="1199" height="359" fill="none" stroke="#2A2A2A" stroke-width="1" rx="6"/>
+  <text x="36" y="42" fill="#7C7874" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="1.5">PENELOPE CORE v0.12 · MODULAR AGENT HARNESS ARCHITECTURE</text>
+  <line x1="36" y1="56" x2="1164" y2="56" stroke="#2A2A2A" stroke-width="1"/>
+
+  <!-- Row 1: Front-End / Control Plane -->
+  <rect x="36" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="52" y="96" width="8" height="8" fill="#D2693F"/>
+  <text x="68" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">TYPESTATE-EURYKLEIA</text>
+  <text x="52" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">&lt;50 µs deterministic arg repair (0 retries)</text>
+  <text x="52" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">eurykleia.rs · scalar/enum/alias + ProtocolState</text>
+
+  <rect x="422" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="438" y="96" width="8" height="8" fill="#D2693F"/>
+  <text x="454" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">HERMES-HANDLES &amp; KERKIS</text>
+  <text x="438" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Capability-SSA handles + taint &amp; policy gates</text>
+  <text x="438" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">handles.rs · gates.rs · policy.rs · privacy.rs</text>
+
+  <rect x="808" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="824" y="96" width="8" height="8" fill="#D2693F"/>
+  <text x="840" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">MITOS v2 + ARIADNE-MVCC</text>
+  <text x="824" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Key-scoped MVCC + speculative read cache</text>
+  <text x="824" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">mitosbridge.rs · speculate.rs · parallel workers</text>
+
+  <!-- Row 2: Memory, Telemetry & System-1 -->
+  <rect x="36" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="52" y="220" width="8" height="8" fill="#6FA58C"/>
+  <text x="68" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">MNEMOSYNE-DAG &amp; MAPDB</text>
+  <text x="52" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Causal Merkle-CRDT claim lattice &amp; memory</text>
+  <text x="52" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">merkle_mem.rs · mapdb.rs · mcpmem.rs</text>
+
+  <rect x="422" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="438" y="220" width="8" height="8" fill="#6FA58C"/>
+  <text x="454" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">CONFORMAL + SISYPHUS + AEGIS</text>
+  <text x="438" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">System-1 gate, loop breaker &amp; EWMA budget</text>
+  <text x="438" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">cascade.rs · sisyphus.rs · budget.rs</text>
+
+  <rect x="808" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
+  <rect x="824" y="220" width="8" height="8" fill="#6FA58C"/>
+  <text x="840" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">CHRONOS-FORGE &amp; TEAMS</text>
+  <text x="824" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Counterfactual flight recorder &amp; multi-agent</text>
+  <text x="824" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">recorder.rs · teams.rs · clusters.rs</text>
+
+  <!-- Footer -->
+  <text x="36" y="334" fill="#7C7874" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">35 PROVIDERS · ANTHROPIC 3-BREAKPOINT CACHING · LOCAL PRIVACY FILTER · 1,340+ UNIT TESTS</text>
+</svg>

@@ -44,6 +44,12 @@ pub fn serve_named(ctx: &Ctx, args: &[String]) -> Result<(), String> {
     };
     let flags = &args[1..];
     let profile = build(ctx, name, flags)?;
+    // Fabrik-H8.2: the Kerkis profile is reached through this function, not through `mcp::serve`. Without the
+    // startup call below the environment switch in `mcp.rs` never fires for `penelope mcp serve kerkis`.
+    if name == "kerkis" && std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
+        let _ = crate::graph::cached(ctx);
+        crate::timing::mark("graph prefetch done", "");
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     run(&profile, stdin.lock(), &mut out);

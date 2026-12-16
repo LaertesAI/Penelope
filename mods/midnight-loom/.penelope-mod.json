@@ -1,0 +1,33 @@
+{
+  "name": "midnight-loom",
+  "version": "1.0.0",
+  "description": "High-contrast midnight slate & amber theme with compact layout for Penelope TUI and Desktop.",
+  "theme": {
+    "ink": "#10141B",
+    "night": "#171D27",
+    "raised": "#1F2735",
+    "paper": "#ECE7DC",
+    "ash": "#A8B1C0",
+    "dim": "#6B7485",
+    "clay": "#E08A3C",
+    "sea": "#63B3D1",
+    "gold": "#E5C068",
+    "red": "#E06C75"
+  },
+  "layout": "compact",
+  "keys": {
+    "sidebar": "ctrl+b"
+  },
+  "startup": "Midnight Loom theme active.",
+  "ui": {
+    "labels": {
+      "home.logo": "P E N E L O P E · M I D N I G H T"
+    },
+    "density": "compact",
+    "tokens": {
+      "accent": "#E08A3C",
+      "bg": "#10141B"
+    },
+    "css": "desktop.css"
+  }
+}

@@ -2,7 +2,36 @@
 
 Penelope has four work modes: `chat`, `work`, `agents` and `code`. A mode sets the tools, a part of the system prompt, the default model, the effort and the cost route of one chat. The modes can give tasks to each other.
 
-A work mode is not the policy preset of `/mode auto|manual|safe|review|privacy|power`. The preset sets the gates for commands and file changes. The work mode sets what the model can reach. Both apply, and a work mode can only narrow the tools, never widen what the policy allows. `/mode` takes both kinds of name.
+A work mode is not the policy preset of `/mode auto|manual|safe|plan|review|privacy|power`. The preset sets the gates for commands and file changes. The work mode sets what the model can reach. Both apply, and a work mode can only narrow the tools, never widen what the policy allows. `/mode` takes both kinds of name.
+
+## Access levels, approvals and run policy
+
+Three layers decide what a model may do. Each layer only narrows the one before it.
+
+**1. The policy preset.** `/mode NAME` or `penelope mode NAME` writes six fields into `config.json`. There are seven presets:
+
+| Preset | `delegate` | `run_policy` | `edit_policy` | `auto_learn` | `privacy` | For |
+|---|---|---|---|---|---|---|
+| `auto` (default) | `auto` | `safe` | `ask` | on | `rules` | searches go to the scout, safe commands run, a file change asks |
+| `manual` | `off` | `safe` | `ask` | on | `rules` | the lead does every step itself, no scout |
+| `safe` | `off` | `safe` | `never` | off | `rules` | read-only: no file change |
+| `plan` | `off` | `safe` | `never` | off | `rules` | read-only; the model ends with a plan, `/plan approve` lets it act |
+| `review` | `auto` | `safe` | `ask` | on | `rules` | like `auto`, and an agent always adds the judge step |
+| `privacy` | `off` | `safe` | `ask` | off | `pii` | the PII level on every text, no scout, no auto-learning |
+| `power` | `auto` | `all` | `all` | on | `rules` | every command and change runs without a question; use a throw-away folder |
+
+**2. The run policy and the approval.**
+
+- `run_policy` is `safe` or `all`. `safe` runs read-only and build commands from a list of 25 programs without shell operators. A command with `|`, `;`, `&&`, `>` or `sudo` always asks. `all` runs every command.
+- `edit_policy` is `ask`, `all` or `never`. `ask` shows the diff of every change to a file and waits for a yes. `never` refuses every change.
+- A question travels as a file `ID.req` in `.penelope/approvals/` and the answer as `ID.ans`. No answer within 120 seconds counts as no. The answers are: run once, allow all in this session, or refuse. A confirmed command is kept hashed for this project (`penelope allow` lists them, values masked).
+- `/sandbox on` runs every shell command through bubblewrap: read-only root, the working folder writable, private `/tmp`, no network.
+- Outside text (a web page, a tool result of level 0) cannot start a risky call without a yes, see [`KERKIS-GATES.md`](KERKIS-GATES.md).
+- A scout, a cluster part and a factory run in a timer cannot ask, so a command that would ask is refused there.
+
+**3. Permissions per group of tools.** `web`, `subagents`, `shell`, `write`, `computer`, `create`, `mcp` and `memory` each take `allow`, `ask` or `deny`. The strictest level of the settings, a cluster profile and the environment wins. See [`PERMISSIONS.md`](PERMISSIONS.md).
+
+The work mode below sets which tools the model sees at all. It never widens what these three layers allow.
 
 ## The four modes
 

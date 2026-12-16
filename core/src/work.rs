@@ -137,7 +137,11 @@ pub fn apply_bytes(project: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("git could not start: {}", e))?;
     use std::io::Write;
     if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(bytes).is_err() { return Err("the diff could not be written to git apply".to_string()); }
+        if stdin.write_all(bytes).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("the diff could not be written to git apply".to_string());
+        }
     }
     match child.wait_with_output() {
         Ok(o) if o.status.success() => Ok(()),

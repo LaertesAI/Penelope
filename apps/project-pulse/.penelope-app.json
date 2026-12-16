@@ -1,0 +1,12 @@
+{
+  "name": "project-pulse",
+  "version": "1.0.0",
+  "description": "Live overview of recent Penelope sessions, token usage, and project activity.",
+  "entry": "index.html",
+  "data": ["usage.json", "sessions.json"],
+  "rights": {
+    "files": true,
+    "network": false,
+    "shell": false
+  }
+}

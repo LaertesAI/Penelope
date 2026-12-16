@@ -12,9 +12,14 @@ const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__py
 
 pub fn resolve(path: &str, cwd: &str) -> PathBuf {
     let home = crate::platform::home_str();
-    let p = match path.strip_prefix("~/") {
-        Some(rest) if !home.is_empty() => Path::new(&home).join(rest),
-        _ => PathBuf::from(path),
+    let p = if home.is_empty() {
+        PathBuf::from(path)
+    } else if path == "~" {
+        PathBuf::from(&home)
+    } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Path::new(&home).join(rest)
+    } else {
+        PathBuf::from(path)
     };
     if p.is_absolute() {
         p
@@ -368,11 +373,15 @@ pub fn git_diff(ctx: &Ctx) -> String {
 }
 
 /// None if the change may happen, else the text of the refusal. `diff` holds the changed lines for the question.
-fn permit(ctx: &Ctx, what: &str, cwd: &str, diff: &str) -> Option<String> {
+/// With `edit_policy: "worktree"` the change auto-approves ONLY when `target` sits inside a turn worktree;
+/// any path outside falls back to asking the user (fail closed).
+fn permit(ctx: &Ctx, what: &str, cwd: &str, target: &Path, diff: &str) -> Option<String> {
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
         return Some("NOT changed. The mode is safe: file changes are refused. Switch with /mode auto or penelope mode auto.".to_string());
     }
-    if ctx.cfg["edit_policy"].as_str() == Some("all") {
+    if ctx.cfg["edit_policy"].as_str() == Some("all")
+        || (ctx.cfg["edit_policy"].as_str() == Some("worktree") && crate::isolated::is_in_turn_worktree(ctx, target))
+    {
         return None;
     }
     match crate::tools::ask_person(what, cwd, "file", diff) {
@@ -521,16 +530,26 @@ pub fn extract_zip(archive: &Path, target: &Path) -> Result<Unpacked, String> {
 /// is joined again. The base is canonical too, so on macOS (/var is /private/var) and Windows (\\?\C:\) both
 /// sides have the same form.
 pub(crate) fn real_target(target: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut at = target;
+    // The longest prefix that exists is canonicalized. The rest, which does not exist yet, is joined lexically: a `..` in
+    // it removes the part before it, so `new/../../x` is `x` and not a path that looks like it is below `new`.
+    let parts: Vec<Component> = target.components().collect();
+    let mut n = parts.len();
     loop {
-        if let Ok(real) = std::fs::canonicalize(at) {
-            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        let prefix: PathBuf = parts[..n].iter().collect();
+        if let Ok(real) = std::fs::canonicalize(&prefix) {
+            return parts[n..].iter().fold(real, |mut p, part| {
+                match part {
+                    Component::ParentDir => { p.pop(); }
+                    Component::CurDir => {}
+                    other => p.push(other.as_os_str()),
+                }
+                p
+            });
         }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => { rest.push(name.to_os_string()); at = parent; }
-            _ => return target.to_path_buf(),
+        if n == 0 {
+            return target.to_path_buf();
         }
+        n -= 1;
     }
 }
 
@@ -542,6 +561,14 @@ fn in_workspace(base: &Path, target: &Path) -> bool {
 
 /// The tool `unzip`: check, ask once with the file list, then unpack into the working folder.
 pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let (into_owned, cwd_owned);
+    let (into, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), into, cwd) {
+            Ok((p, c)) => { into_owned = p; cwd_owned = c; (into_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (into, cwd) };
     let base = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(cwd) };
     let base = std::fs::canonicalize(&base).unwrap_or(base);
     let file = resolve(archive, cwd);
@@ -561,17 +588,29 @@ pub fn unzip(ctx: &Ctx, archive: &str, into: &str, cwd: &str) -> String {
     if target == file || target.starts_with(&file) {
         return "NOT unpacked. The target would overwrite the archive.".to_string();
     }
+    // An archive with `teams/x/chat.krk` or `agents.json` unpacked into a `.penelope` folder would write what write and edit refuse.
+    if target.file_name().map(|n| n == ".penelope").unwrap_or(false) {
+        return format!("NOT unpacked. {} is the state folder of Penelope.", show(&target));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &target) {
+        return refusal;
+    }
     let plan = match zip_plan(&file) { Ok(p) => p, Err(e) => return e };
     let preview: Vec<String> = plan.names.iter().take(24).cloned().collect();
     let size = if plan.bytes >= 1024 { format!("{} KB", plan.bytes / 1024) } else { format!("{} bytes", plan.bytes) };
     let manifest = format!("{} files, {} folders, {}.\n{}{}", plan.files, plan.folders, size,
                            preview.join("\n"), if plan.names.len() > preview.len() { format!("\n... {} more", plan.names.len() - preview.len()) } else { String::new() });
-    if let Some(refusal) = permit(ctx, &format!("Unpack {} into {}", show(&file), show(&target)), cwd, &manifest) {
+    if let Some(refusal) = permit(ctx, &format!("Unpack {} into {}", show(&file), show(&target)), cwd, &target, &manifest) {
         return refusal;
     }
     match extract_zip(&file, &target) {
         Ok(u) => {
             crate::gates::note_tree(ctx, &u.target, &file);
+            let bg_ctx = ctx.clone();
+            let bg_cwd = cwd.to_string();
+            let _ = std::thread::Builder::new().name("repomap-unzip".into()).spawn(move || {
+                let _ = crate::repomap::refresh_in(&bg_ctx, &bg_cwd);
+            });
             let names: Vec<String> = plan.names.iter().take(5).cloned().collect();
             let size = if u.bytes >= 1024 { format!("{} KB", u.bytes / 1024) } else { format!("{} bytes", u.bytes) };
             format!("unpacked {} files, {} folders ({}) into {}{}", u.files, u.folders, size, show(&u.target),
@@ -596,12 +635,23 @@ or ask the person to write that line.", show(p), now - was))
 
 /// Creates a file or replaces its whole content.
 pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let (path_owned, cwd_owned);
+    let (path, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), path, cwd) {
+            Ok((p, c)) => { path_owned = p; cwd_owned = c; (path_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (path, cwd) };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
     }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &p) {
+        return refusal;
     }
     if p.is_dir() {
         return format!("{} is a folder", show(&p));
@@ -614,7 +664,7 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
         Ok(old) => format!("overwrite {} ({} lines become {})", show(&p), old.lines().count(), text.lines().count()),
         Err(_) => format!("create {} ({} lines)", show(&p), text.lines().count()),
     };
-    if let Some(refusal) = permit(ctx, &what, cwd, &diff_text(before.as_deref().unwrap_or(""), text)) {
+    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff_text(before.as_deref().unwrap_or(""), text)) {
         return refusal;
     }
     keep_for_undo(ctx, &p, &what);
@@ -625,6 +675,7 @@ pub fn write(ctx: &Ctx, path: &str, text: &str, cwd: &str) -> String {
         Ok(()) => {
             crate::gates::note(ctx, &p, crate::gates::writer_level());
             record_edit(&p, before.as_deref().unwrap_or(""), text);
+            let _ = crate::repomap::refresh_file(ctx, &p, cwd);
             format!("done: {}", what)
         }
         Err(e) => { crate::gates::diff_cancel(); format!("cannot write {}: {}", show(&p), e) }
@@ -703,10 +754,10 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
     let Some(&s) = hits.first() else { return Near::None };
     let pairs: Vec<(&str, &str)> = (0..want.len()).filter(|&j| !want[j].trim().is_empty()).map(|j| (indent_of(lines[s + j].1), indent_of(want[j]))).collect();
     let (file0, old0) = pairs[0];
-    let (adds, offset) = if file0.ends_with(old0) {
-        (true, &file0[..file0.len() - old0.len()])
-    } else if old0.ends_with(file0) {
-        (false, &old0[..old0.len() - file0.len()])
+    let (adds, offset) = if let Some(stripped) = file0.strip_suffix(old0) {
+        (true, stripped)
+    } else if let Some(stripped) = old0.strip_suffix(file0) {
+        (false, stripped)
     } else {
         return Near::None;
     };
@@ -742,12 +793,23 @@ fn near_match(text: &str, old: &str, new: &str) -> Near {
 /// the next try: if exactly one place matches, with the same offset on every line, it is replaced, the new text moves
 /// by the same offset, and the answer says so. Two places or more, or an offset that varies, change nothing.
 pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> String {
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let (path_owned, cwd_owned);
+    let (path, cwd) = if crate::isolated::active(ctx) {
+        match crate::isolated::redirect_path(ctx, session.as_deref(), path, cwd) {
+            Ok((p, c)) => { path_owned = p; cwd_owned = c; (path_owned.as_str(), cwd_owned.as_str()) }
+            Err(e) => return e,
+        }
+    } else { (path, cwd) };
     let p = resolve(path, cwd);
     if crate::mcpauth::is_secret_path(&p) {
         return format!("NOT written: {} holds the MCP sign-in tokens.", show(&p));
     }
     if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
         return format!("NOT written: {} is in the state folder of Penelope.", show(&p));
+    }
+    if let Some(refusal) = crate::protect::path_refusal(ctx, &p) {
+        return refusal;
     }
     let raw = match fs::read_to_string(&p) {
         Ok(t) => t,
@@ -810,7 +872,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     let what = format!("edit {} at line {} ({} {}, {} lines become {})", show(&p), first_line, places, if places == 1 { "place" } else { "places" },
                        lines.0, lines.1);
-    if let Some(refusal) = permit(ctx, &what, cwd, &diff_text(&text, &after)) {
+    if let Some(refusal) = permit(ctx, &what, cwd, &p, &diff_text(&text, &after)) {
         return refusal;
     }
     keep_for_undo(ctx, &p, &what);
@@ -821,6 +883,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
         Ok(()) => {
             crate::gates::note(ctx, &p, level);
             record_edit(&p, &text, &counted);
+            let _ = crate::repomap::refresh_file(ctx, &p, cwd);
             if tolerant.is_empty() {
                 format!("done: {}", what)
             } else {
@@ -955,7 +1018,7 @@ fn walk(root: &Path) -> Vec<String> {
             let name = e.file_name().to_string_lossy().to_string();
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
-                if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) {
+                if !SKIP.contains(&name.as_str()) && !is_ignored(&sets, &e.path(), true) && !crate::protect::is_handle_dir(&e.path()) {
                     stack.push((e.path(), sets.clone()));
                 }
             } else if (kind.is_file() || kind.is_symlink()) && crate::mcpauth::is_secret_path(&e.path()) {
@@ -1692,5 +1755,15 @@ mod tests {
         let text = git_diff(&ctx);
         assert!(text.starts_with("?? fresh.txt") && text.contains("+brand new") && !text.contains("notes.txt"), "{}", text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_expands_tilde_with_slash_backslash_or_bare() {
+        let home = crate::platform::home_str();
+        if !home.is_empty() {
+            assert_eq!(resolve("~", ""), PathBuf::from(&home));
+            assert_eq!(resolve("~/sub/a.txt", ""), Path::new(&home).join("sub/a.txt"));
+            assert_eq!(resolve("~\\sub\\a.txt", ""), Path::new(&home).join("sub\\a.txt"));
+        }
     }
 }

@@ -1,0 +1,22 @@
+{
+  "name": "repo-health-check",
+  "purpose": "Daily read-only repository health summary (git status, recent commits, and test status).",
+  "workers": [
+    {
+      "name": "inspector",
+      "role": "scout",
+      "model": "weak",
+      "task": "Check git status, the last 5 commits, and summarize any dirty files or TODOs. Do not modify files."
+    }
+  ],
+  "validator": {
+    "name": "verifier",
+    "role": "judge",
+    "model": "judge",
+    "task": "Verify the inspector ran a real git check and produced a concise factual summary."
+  },
+  "max_models": 2,
+  "max_steps": 4,
+  "retries": 0,
+  "worktree": false
+}

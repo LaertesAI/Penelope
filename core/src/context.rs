@@ -330,8 +330,85 @@ pub fn memory_index(ctx: &Ctx, max: usize) -> String {
     out
 }
 
+/// Compact one-line Git snapshot for session start (`Git: main (clean)` or `Git: feat/x (2 dirty: a.rs, b.rs)`).
+/// Runs strictly local `git status -sb` (zero network) and returns `None` outside a git repository.
+pub fn git_session_summary(dir: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["status", "-sb"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let header = lines.next()?.trim_start_matches("##").trim();
+    let branch = header.split("...").next().unwrap_or(header).trim();
+    let mut dirty: Vec<String> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = line.get(3..).unwrap_or(trimmed).trim();
+        if !path.is_empty() {
+            dirty.push(path.to_string());
+        }
+    }
+    if dirty.is_empty() {
+        Some(format!("Git: {} (clean)", branch))
+    } else {
+        let shown: Vec<&str> = dirty.iter().take(6).map(|s| s.as_str()).collect();
+        let extra = if dirty.len() > 6 { format!(", +{} more", dirty.len() - 6) } else { String::new() };
+        Some(format!("Git: {} ({} dirty: {}{})", branch, dirty.len(), shown.join(", "), extra))
+    }
+}
+
+/// The memory lines of a system prompt, lean: the areas with note counts on one line and a few lessons, each once. The
+/// same store gives the same bytes, so this part of the prompt stays cached until a note changes. Falls back to the
+/// names list and the lessons branch when the map cannot be opened.
+pub fn memory_digest(ctx: &Ctx) -> String {
+    if !crate::mapdb::ready(ctx) {
+        let (index, lessons) = (memory_index(ctx, 14), Memory::open(&ctx.root).branch("tools", 900));
+        let mut out = String::new();
+        if !lessons.is_empty() {
+            out.push_str(&format!("Lessons from earlier tool use, learned in this folder:\n{}\n\n", lessons));
+        }
+        if !index.is_empty() {
+            out.push_str(&format!("Memory map, names only. Read a way with memory_go when the request needs it:\n{}\n", index));
+        }
+        return out;
+    }
+    let mut out = String::new();
+    let areas = crate::mapdb::areas(ctx, 12);
+    if !areas.is_empty() {
+        out.push_str(&format!("Memory areas (notes): {}. Look up with memory_lookup.\n", areas));
+    }
+    let lessons = crate::mapdb::lessons(ctx, 450);
+    if !lessons.is_empty() {
+        out.push_str(&format!("Lessons from earlier tool use:\n{}\n", lessons.join("\n")));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn git_session_summary_reports_branch_and_dirty_files() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitsum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(git_session_summary(&dir).is_none());
+        let ok = std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().map(|s| s.success()).unwrap_or(false);
+        if ok {
+            fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+            let summary = git_session_summary(&dir).expect("should detect git repo");
+            assert!(summary.starts_with("Git: ") && summary.contains("1 dirty: hello.txt"), "{}", summary);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_nearest_instruction_file_up_to_the_git_root_and_the_global_one_reach_the_prompt() {

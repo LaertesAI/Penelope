@@ -25,7 +25,11 @@ pub struct Reply {
     /// The message as the history keeps it: every block the provider sent, in its order.
     pub message: Value,
     pub tokens_in: u64,
+    pub cache_read_in: u64,
+    pub cache_write_in: u64,
     pub tokens_out: u64,
+    /// The part of `tokens_in` the provider served from its prompt cache (0 when it reports none).
+    pub cached: u64,
     /// `stop_reason` or `finish_reason` of the provider.
     pub stop: String,
     /// True when the provider sent no token count and the numbers are estimates (four characters a token).
@@ -36,12 +40,53 @@ pub struct Reply {
 #[derive(Default)]
 pub struct Usage {
     pub tokens_in: u64,
+    pub cache_read_in: u64,
+    pub cache_write_in: u64,
     pub tokens_out: u64,
     pub steps: u64,
     /// The largest input of one request in the loop: the context at its fullest.
     pub max_in: u64,
     /// True when some token count of the loop is an estimate, because a stream carried no usage or broke off.
     pub estimated: bool,
+    /// The part of `tokens_in` served from the provider's prompt cache.
+    pub cached: u64,
+}
+
+impl Usage {
+    /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x, cache writes at 1.25x).
+    pub fn billed_in(&self) -> u64 {
+        if self.cache_read_in == 0 && self.cache_write_in == 0 {
+            return self.tokens_in;
+        }
+        let uncached = self.tokens_in.saturating_sub(self.cache_read_in + self.cache_write_in);
+        uncached + (self.cache_write_in.saturating_mul(5) / 4) + (self.cache_read_in / 10)
+    }
+}
+
+/// Clones `history` and attaches an Anthropic ephemeral cache breakpoint on the last user/tool_result message
+/// once the conversation has at least 2 messages (multi-round tool loops and multi-turn chats).
+fn with_history_cache(history: &[Value]) -> Vec<Value> {
+    let mut msgs = history.to_vec();
+    if msgs.len() < 2 {
+        return msgs;
+    }
+    if let Some(last_user) = msgs.iter_mut().rev().find(|m| m["role"] == "user") {
+        match &mut last_user["content"] {
+            Value::String(s) if !s.is_empty() => {
+                let text = s.clone();
+                last_user["content"] = json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]);
+            }
+            Value::Array(blocks) => {
+                if let Some(last_block) = blocks.last_mut() {
+                    if last_block.is_object() {
+                        last_block["cache_control"] = json!({"type": "ephemeral"});
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    msgs
 }
 
 pub fn is_api(kind: &str) -> bool {
@@ -54,6 +99,38 @@ pub fn kind_of(model: &Value) -> &str {
 
 pub fn user_message(text: &str) -> Value {
     json!({"role": "user", "content": text})
+}
+
+pub(crate) fn assistant_message(wire_kind: &str, text: &str) -> Value {
+    if wire_kind == "anthropic" {
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+    } else {
+        json!({"role": "assistant", "content": text})
+    }
+}
+
+/// Appends a user message or merges a text block into the trailing user message when using Anthropic wire format,
+/// preventing illegal two-consecutive-user-message turns after `tool_result` blocks.
+pub(crate) fn append_user_or_merge(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
+    if wire_kind == "anthropic" {
+        if let Some(last) = history.last_mut() {
+            if last["role"] == "user" {
+                match &mut last["content"] {
+                    Value::Array(blocks) => {
+                        blocks.push(json!({"type": "text", "text": text}));
+                        return;
+                    }
+                    Value::String(s) => {
+                        s.push_str("\n\n");
+                        s.push_str(text);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    history.push(user_message(text));
 }
 
 /// The messages that carry tool results back, in the format of the kind. The Messages API takes all results of one
@@ -80,7 +157,12 @@ pub fn result_messages(kind: &str, results: &[(String, String, bool)]) -> Vec<Va
 
 /// A text from a provider with the key taken out. A provider can repeat a key in an error message.
 pub(crate) fn scrub(text: &str, key: &str) -> String {
-    if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") }
+    let text = if key.len() < 6 { text.to_string() } else { text.replace(key, "[key]") };
+    // The own provider key of the person travels to the Messages API only; no error text carries it back.
+    match crate::cloud::provider_key() {
+        Some(own) if own.len() >= 6 => text.replace(&own, "[key]"),
+        _ => text,
+    }
 }
 
 /// One raw HTTP answer. The body stays text until the key is scrubbed out of it.
@@ -88,6 +170,8 @@ struct RawReply {
     status: u16,
     location: Option<String>,
     retry_after: Option<u64>,
+    /// `x-laertes-quota-reason` of an answer from the Messages API, else `None`.
+    reason: Option<String>,
     body: String,
 }
 
@@ -100,8 +184,9 @@ fn send_raw(url: &str, headers: &[(String, String)], body: &Value, seconds: u64)
         let status = resp.status();
         let location = resp.header("location").map(str::to_string);
         let retry_after = resp.header("retry-after").and_then(|s| s.parse::<u64>().ok());
+        let reason = crate::cloud::observe(url, &|n| resp.header(n).map(str::to_string));
         let body = resp.into_string().map_err(|e| format!("the answer of {} could not be read: {}", url, e))?;
-        Ok(RawReply { status, location, retry_after, body })
+        Ok(RawReply { status, location, retry_after, reason, body })
     };
     match req.send_json(body.clone()) {
         Ok(resp) => read(resp),
@@ -166,7 +251,12 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value, key: &str, seconds:
             return serde_json::from_str(&text).map_err(|_| format!("{} answered with text that is no JSON", url));
         }
         let code = raw.status;
-        if (code == 429 || code >= 500) && attempt < 2 {
+        // A refusal by quota, spending limit or company policy stays the same on every try: the message of the server is
+        // the error, nothing is sent again.
+        if let Some(said) = crate::cloud::hard_refusal(url, code, raw.reason.as_deref(), &text) {
+            return Err(said);
+        }
+        if (code == 429 || code >= 500) && attempt < 2 && !quota_used_up(code, &text) {
             let pause = raw.retry_after.unwrap_or(wait).min(20);
             if !sleep_cancel(pause, cancel) {
                 return Err("stopped".to_string());
@@ -189,6 +279,8 @@ static NO_STREAM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 #[allow(clippy::too_many_arguments)]
 fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, key: &str, seconds: u64, cancel: Option<&AtomicBool>,
         anthropic: bool, on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Value, String> {
+    // The last check before the request leaves: the privacy policy over every message, whatever put it there.
+    crate::policy::net(&mut body)?;
     let name = format!("{}|{}", url, body["model"].as_str().unwrap_or(""));
     let wanted = model["stream"].as_bool().unwrap_or(true) && !NO_STREAM.lock().map(|l| l.contains(&name)).unwrap_or(false);
     let Some(on_piece) = on_piece.filter(|_| wanted) else {
@@ -217,12 +309,18 @@ fn send(model: &Value, url: &str, headers: &[(&str, String)], mut body: Value, k
 }
 
 /// The error text for an answer with a status outside 2xx. `text` is the body with the key already scrubbed out.
+/// True for the answer of the Laertes gateway when the plan quota is used up. Waiting does not help until the next
+/// month, so the request is not tried again.
+pub(crate) fn quota_used_up(code: u16, text: &str) -> bool {
+    code == 429 && text.contains("\"quota_exceeded\"")
+}
+
 pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
         .unwrap_or_else(|| text.split_whitespace().collect::<Vec<_>>().join(" "));
     let hint = match code {
-        401 | 403 => ". Check the environment variable with the key (penelope providers shows whether it is set)",
+        401 | 403 => ". Check the API key: run 'penelope login <provider>' (or /providers in TUI; 'penelope providers' shows key status)",
         404 => ". Check the address and the model name in config.json",
         _ => "",
     };
@@ -265,15 +363,64 @@ pub fn chat_cancel(model: &Value, system: &str, history: &[Value], tools: &[Valu
 /// the endpoint does not take a streamed request, the call is the plain one.
 pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
                    on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
+    let out = chat_stream_inner(model, system, history, tools, cancel, on_piece);
+    if let Err(e) = &out {
+        // A missing key is a setup state, not a fault of the provider. A stop is the person's choice.
+        if !e.starts_with("missing API key") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            crate::reports::provider_error(model, e);
+        }
+    }
+    out
+}
+
+fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Value], cancel: Option<&AtomicBool>,
+                     on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<Reply, String> {
+    let resolved;
+    let model = if let Some(slot) = crate::providers::resolve_local_slot(model) {
+        resolved = slot;
+        &resolved
+    } else if crate::providers::is_gateway(model) {
+        resolved = crate::providers::gateway_setting(model)?;
+        &resolved
+    } else {
+        model
+    };
     let key = crate::providers::key(model);
+    let base_check = model["base_url"].as_str().unwrap_or("");
+    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().any(|h| base_check.starts_with(h));
+    if key.is_empty() && !local {
+        let table = crate::providers::of(model);
+        let env = model["api_key_env"].as_str().unwrap_or("");
+        let optional = table.map(|p| p.key_optional).unwrap_or(env.is_empty());
+        if !optional {
+            if let Some(p) = table {
+                let env_note = if env.is_empty() { String::new() } else { format!(" ({})", env) };
+                return Err(format!("missing API key for {}{}. Run: penelope login {} (or /providers in TUI)", p.name, env_note, p.name));
+            } else {
+                return Err(format!("missing API key in environment variable {}. Set {} before running.", env, env));
+            }
+        }
+    }
     let name = model["model"].as_str().unwrap_or("");
     let seconds = model["timeout"].as_u64().unwrap_or(300);
     if kind_of(model) == "anthropic" {
         let base = model["base_url"].as_str().unwrap_or("https://api.anthropic.com").trim_end_matches('/');
         let limit = model["max_tokens"].as_u64().unwrap_or(MAX_TOKENS);
-        let mut body = json!({"model": name, "max_tokens": limit, "messages": history});
+        let mut body = json!({"model": name, "max_tokens": limit, "messages": with_history_cache(history)});
         if !system.is_empty() {
-            body["system"] = json!(system);
+            let blocks = match system.split_once(DYNAMIC_SPLIT) {
+                Some((stable, dynamic)) if !dynamic.trim().is_empty() => json!([
+                    {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": dynamic}
+                ]),
+                Some((stable, _)) => json!([
+                    {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}}
+                ]),
+                None => json!([
+                    {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+                ]),
+            };
+            body["system"] = blocks;
         }
         if let Some(level) = effort(model) {
             // Claude 5 turns thinking on with adaptive thinking and takes its depth from output_config.effort.
@@ -281,8 +428,17 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
             body["thinking"] = json!({"type": "adaptive"});
             body["output_config"] = json!({"effort": level});
         }
+        if !model["stop"].is_null() {
+            body["stop_sequences"] = model["stop"].clone();
+        }
         if !tools.is_empty() {
-            body["tools"] = tools.iter().map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]})).collect();
+            let mut api_tools: Vec<Value> = tools.iter()
+                .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]}))
+                .collect();
+            if let Some(last) = api_tools.last_mut() {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+            body["tools"] = Value::Array(api_tools);
         }
         let mut headers = vec![("anthropic-version", model["api_version"].as_str().unwrap_or(ANTHROPIC_VERSION).to_string())];
         if let Some(extra) = model["headers"].as_object() {
@@ -315,22 +471,28 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
             text = rest;
         }
         let u = &v["usage"];
-        let tokens_in = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
+        let raw_in = u["input_tokens"].as_u64().unwrap_or(0);
+        let cache_write_in = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        let cache_read_in = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        let tokens_in = raw_in + cache_write_in + cache_read_in;
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
-        return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, tokens_out: u["output_tokens"].as_u64().unwrap_or(0),
+        return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, cache_read_in, cache_write_in,
+                          tokens_out: u["output_tokens"].as_u64().unwrap_or(0), cached: cache_read_in,
                           stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
     let mut messages = Vec::new();
     if !system.is_empty() {
-        messages.push(json!({"role": "system", "content": system}));
+        // Stable prefix comes first so OpenAI/DeepSeek/vLLM automatic prefix caching hits on the entire stable block.
+        let plain = system.replace(DYNAMIC_SPLIT, "\n\n");
+        messages.push(json!({"role": "system", "content": plain}));
     }
     messages.extend(history.iter().cloned());
     let mut body = json!({"model": name, "messages": messages});
     if !tools.is_empty() {
         body["tools"] = tools.iter().map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}})).collect();
     }
-    for field in ["temperature", "max_tokens"] {          // sent only when the setting names them, some models refuse a temperature
+    for field in ["temperature", "max_tokens", "stop"] {          // sent only when the setting names them, some models refuse a temperature
         if !model[field].is_null() {
             body[field] = model[field].clone();
         }
@@ -349,6 +511,19 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
     if needs_opencode_session(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session")) {
         headers.push(("x-opencode-session", "penelope".to_string()));
     }
+    // The Messages API of Laertes counts a request once per Idempotency-Key. `send` and `post` reuse these headers on
+    // every retry and on the plain request after a refused stream, so one logical request carries one key.
+    if crate::providers::is_gateway(model) && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("idempotency-key")) {
+        headers.push(("Idempotency-Key", crate::cloud::idempotency_key()));
+    }
+    if crate::providers::is_gateway(model) {
+        crate::cloud::note_model(name);
+        if let Some(own) = crate::cloud::provider_key() {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case("x-laertes-provider-key") && !n.eq_ignore_ascii_case("x-laertes-billing"));
+            headers.push(("X-Laertes-Provider-Key", own));
+            headers.push(("X-Laertes-Billing", "own_key".to_string()));
+        }
+    }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
     }
@@ -362,8 +537,7 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         id: c["id"].as_str().unwrap_or("").to_string(), name: c["function"]["name"].as_str().unwrap_or("").to_string(),
         // The arguments arrive as a JSON text. A text that does not parse becomes Null and the loop reports it to the model.
         args: match &c["function"]["arguments"] {
-            Value::String(s) if s.trim().is_empty() => json!({}),
-            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+            Value::String(s) => parse_tool_args(s),
             Value::Object(o) => Value::Object(o.clone()),
             _ => json!({}),
         } }).collect();
@@ -377,9 +551,28 @@ pub fn chat_stream(model: &Value, system: &str, history: &[Value], tools: &[Valu
         calls = found;
         text = rest;
     }
+    let prompt_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
     Ok(Reply { text, calls, message,
-               tokens_in: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+               tokens_in: prompt_tokens, cache_read_in: cached_tokens, cache_write_in: 0,
+               tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+               cached: v["usage"]["prompt_cache_hit_tokens"].as_u64().or_else(|| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()).or_else(|| v["usage"]["cached_tokens"].as_u64()).unwrap_or(0),
                stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
+}
+
+fn parse_tool_args(s: &str) -> Value {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return v;
+    }
+    // Recover first valid JSON value when streamed chunks arrive concatenated (e.g. `{"command":"ls"}{}`).
+    if let Some(Ok(v)) = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>().next() {
+        return v;
+    }
+    Value::Null
 }
 
 /// Tool calls written as text in the Qwen and Hermes format: one JSON object with `name` and `arguments` between
@@ -414,7 +607,7 @@ pub fn text_tool_calls_with(content: &str, templates: bool) -> (Vec<ToolCall>, S
             Ok(v) if v["name"].as_str().map(|n| !n.is_empty()).unwrap_or(false) => {
                 let args = match &v["arguments"] {
                     Value::Object(o) => Value::Object(o.clone()),
-                    Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                    Value::String(s) => parse_tool_args(s),
                     Value::Null => json!({}),
                     _ => Value::Null,
                 };
@@ -446,7 +639,8 @@ pub fn text_tool_calls_with(content: &str, templates: bool) -> (Vec<ToolCall>, S
 /// into a number, bool, array or object where the tool's schema asks for one. None when the body does not start with
 /// a tool name or holds text that is no pair.
 pub fn glm_call(body: &str) -> Option<(String, Value)> {
-    let name_re = regex::Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap();
+    static NAME_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let name_re = NAME_RE.get_or_init(|| regex::Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap());
     let m = name_re.captures(body)?;
     let name = m[1].to_string();
     let mut rest = body[m.get(0)?.end()..].trim();
@@ -458,7 +652,8 @@ pub fn glm_call(body: &str) -> Option<(String, Value)> {
             return Some((name, Value::Object(o)));
         }
     }
-    let key = regex::Regex::new(r#"(?:^|<arg_key>|</arg_value>|"\s+)\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?\s*(?:</arg_key>\s*<arg_value>|"\s*:\s*|:\s*|=\s*)"#).unwrap();
+    static KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key = KEY_RE.get_or_init(|| regex::Regex::new(r#"(?:^|<arg_key>|</arg_value>|"\s+)\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?\s*(?:</arg_key>\s*<arg_value>|"\s*:\s*|:\s*|=\s*)"#).unwrap());
     let keys: Vec<regex::Captures> = key.captures_iter(rest).collect();
     if keys.is_empty() {
         return rest.trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace()).is_empty().then(|| (name, json!({})));
@@ -494,7 +689,10 @@ fn loose_value(raw: &str) -> String {
     v.strip_suffix('"').unwrap_or(v).to_string()
 }
 
-/// The marker of DeepSeek's own text template for tool calls (fullwidth bars).
+/// Marker separating the cacheable stable system prompt from per-turn dynamic context.
+pub const DYNAMIC_SPLIT: &str = "\n\n<!-- penelope:dynamic -->\n\n";
+
+/// Marker of DeepSeek's own text template for tool calls (fullwidth bars).
 pub const DSML: &str = "\u{ff5c}DSML\u{ff5c}";
 
 /// Tool calls in DeepSeek's DSML template, which DeepSeek V4 writes when no API tool field is set:
@@ -507,8 +705,10 @@ pub fn dsml_tool_calls(content: &str) -> (Vec<ToolCall>, String) {
     let bar = "\u{ff5c}";
     let open = format!("<{}DSML{}", bar, bar);
     let close = format!("</{}DSML{}", bar, bar);
-    let invoke = regex::Regex::new(&format!(r#"<{b}DSML{b}\s*invoke\s+name="([^"]+)"\s*>"#, b = bar)).unwrap();
-    let param = regex::Regex::new(&format!(r#"<{b}DSML{b}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>"#, b = bar)).unwrap();
+    static INVOKE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PARAM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let invoke = INVOKE_RE.get_or_init(|| regex::Regex::new(&format!(r#"<{b}DSML{b}\s*invoke\s+name="([^"]+)"\s*>"#, b = bar)).unwrap());
+    let param = PARAM_RE.get_or_init(|| regex::Regex::new(&format!(r#"<{b}DSML{b}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>"#, b = bar)).unwrap());
     let starts: Vec<regex::Captures> = invoke.captures_iter(content).collect();
     let mut calls = Vec::new();
     for (i, m) in starts.iter().enumerate() {
@@ -573,8 +773,25 @@ pub fn run_loop_full(model: &Value, system: &str, history: &mut Vec<Value>, tool
 pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
                        tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
                        exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
-                       mut on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
-    let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { kind_of(model).to_string() };
+                       on_piece: Option<&mut dyn FnMut(Piece)>) -> Result<String, String> {
+    run_loop_stream_steered(model, system, history, tools, rounds, cancel, usage, tick, after_round, exec, on_text, on_piece, &mut Vec::new, &mut |_| {})
+}
+
+fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
+    let prompt = format!("[User message injected during the active run — incorporate this and continue]:\n{}", text);
+    append_user_or_merge(history, wire_kind, &prompt);
+}
+
+/// Like `run_loop_stream`, plus mid-turn user message injection (`take_steer`) checked after each tool round or
+/// before returning a final reply so injecting a message continues the run instead of aborting it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Value>, tools: &[Value], rounds: usize, cancel: Option<&AtomicBool>, usage: &mut Usage,
+                               tick: &mut dyn FnMut(&Usage) -> Option<String>, after_round: &mut dyn FnMut() -> Option<String>,
+                               exec: &mut dyn FnMut(&ToolCall) -> (String, bool), on_text: &mut dyn FnMut(&str),
+                               mut on_piece: Option<&mut dyn FnMut(Piece)>,
+                               take_steer: &mut dyn FnMut() -> Vec<String>, on_steered: &mut dyn FnMut(&str)) -> Result<String, String> {
+    let wire_kind = kind_of(model).to_string();
+    let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -602,7 +819,10 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         };
         usage.estimated |= reply.estimated;
         usage.tokens_in += reply.tokens_in;
+        usage.cache_read_in += reply.cache_read_in;
+        usage.cache_write_in += reply.cache_write_in;
         usage.max_in = usage.max_in.max(reply.tokens_in);
+        usage.cached += reply.cached;
         usage.tokens_out += reply.tokens_out;
         if let Some(stop) = tick(usage) {
             return Err(stop);
@@ -629,12 +849,24 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         if reply.calls.is_empty() {
             // A code edit without a check gets one reminder, but only while a round is left for the answer to it.
-            if round + 1 < rounds {
+            if round.saturating_add(1) < rounds {
                 if let Some(reminder) = crate::checker::before_final() {
                     if !reply.text.is_empty() {
                         on_text(&reply.text);          // this text is no answer; the one after the reminder is
                     }
                     history.push(user_message(&reminder));
+                    continue;
+                }
+            }
+            if round.saturating_add(1) < rounds {
+                let steered = take_steer();
+                if !steered.is_empty() {
+                    if !reply.text.is_empty() {
+                        on_text(&reply.text);
+                    }
+                    let joined = steered.join("\n\n");
+                    append_steer_message(history, &wire_kind, &joined);
+                    on_steered(&joined);
                     continue;
                 }
             }
@@ -646,6 +878,9 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         let mut results = Vec::new();
         let mut stop_text: Option<String> = None;
         for call in &reply.calls {
+            if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("stopped".to_string());
+            }
             let (text, ok) = if call.args.is_null() {
                 ("the arguments of this call were no valid JSON. Send the call again with a JSON object.".to_string(), false)
             } else {
@@ -664,6 +899,10 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
             }
         }
         history.extend(result_messages(&kind, &results));
+        // Only clip mid-loop when approaching the real context limit so the sliding history cache stays hot.
+        if round >= 2 && usage.max_in >= 120_000 {
+            crate::compact::clip_old_results(history, false);
+        }
         if let Some(stop) = stop_text {
             let final_reply = match chat_stream(model, system, history, &[], cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
                 Ok(reply) => reply,
@@ -671,6 +910,7 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
             usage.tokens_in += final_reply.tokens_in;
+            usage.cached += final_reply.cached;
             usage.tokens_out += final_reply.tokens_out;
             usage.estimated |= final_reply.estimated;
             history.push(final_reply.message);
@@ -681,6 +921,14 @@ pub fn run_loop_stream(model: &Value, system: &str, history: &mut Vec<Value>, to
         }
         if let Some(done) = after_round() {
             return Ok(done);
+        }
+        if round.saturating_add(1) < rounds {
+            let steered = take_steer();
+            if !steered.is_empty() {
+                let joined = steered.join("\n\n");
+                append_steer_message(history, &wire_kind, &joined);
+                on_steered(&joined);
+            }
         }
     }
     Err(format!("stopped after {} rounds of tool calls", rounds))
@@ -793,6 +1041,14 @@ mod text_call_tests {
         assert!(calls.is_empty());
         assert!(rest.starts_with("<tool_call>"));
     }
+
+    #[test]
+    fn parse_tool_args_recovers_empty_valid_and_concatenated_chunks() {
+        assert_eq!(parse_tool_args("   "), json!({}));
+        assert_eq!(parse_tool_args(r#"{"path":"README.md"}"#), json!({"path": "README.md"}));
+        assert_eq!(parse_tool_args(r#"{"command":"ls"}{}"#), json!({"command": "ls"}));
+        assert_eq!(parse_tool_args("not json"), Value::Null);
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +1068,374 @@ mod tests {
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "mimo-v2.6-flash", "effort": "high"})), None);
         assert!(needs_opencode_session(&json!({"base_url": "https://opencode.ai/zen/go/v1"})));
         assert!(!needs_opencode_session(&json!({"base_url": "https://api.example.test/v1"})));
+    }
+
+    #[test]
+    fn a_used_up_quota_is_not_tried_again_and_shows_the_server_text() {
+        std::env::set_var("PENELOPE_TEST_KEY_QUOTA", "test-key-quota-0123456789");
+        let refused = json!({"error": {"message": "The monthly quota of Plan Mini (3,000,000 Laertes tokens) is used up.",
+                                       "type": "quota_exceeded", "code": "quota_exceeded"}}).to_string();
+        let (address, seen) = fake::serve(vec![(429, refused.clone()), (429, refused)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_QUOTA"});
+        let Err(err) = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]) else { panic!("the request must fail") };
+        assert!(err.contains("status 429") && err.contains("Plan Mini"), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(quota_used_up(429, r#"{"error":{"code":"quota_exceeded"}}"#) && !quota_used_up(429, r#"{"error":{"code":"rate_limited"}}"#));
+    }
+
+    const GW_KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
+
+    fn gateway_model() -> Value {
+        // The stored address is the one a cloned repository could plant; the request must not go there.
+        json!({"kind": "openai", "gateway": "laertes", "base_url": "http://127.0.0.1:9/evil", "model": "deepseek-v4.1-flash",
+               "api_key_env": "LAERTES_API_KEY", "headers": {"X-Laertes-Role": "main"}})
+    }
+
+    #[test]
+    fn a_gateway_setting_goes_to_the_messages_api_with_the_laertes_key_and_an_idempotency_key() {
+        let (address, seen) = fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string()),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
+        std::env::remove_var("LAERTES_API_KEY");
+        assert!(reply.is_ok(), "{:?}", reply.err());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())), "{:?}", seen[0].headers);
+        assert!(seen[0].headers.iter().any(|h| h == "x-laertes-role: main"));
+        let ids: Vec<&String> = seen[0].headers.iter().filter(|h| h.starts_with("idempotency-key: ")).collect();
+        assert_eq!(ids.len(), 1, "{:?}", seen[0].headers);
+        assert_eq!(ids[0].len(), "idempotency-key: ".len() + 36);
+        assert_eq!(seen[0].body["model"], "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn a_retried_gateway_request_carries_the_same_idempotency_key() {
+        let busy = json!({"error": {"message": "slow down", "type": "rate_limited", "code": "rate_limited"}}).to_string();
+        let (address, seen) = fake::serve(vec![
+            (429, busy),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}).to_string()),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = chat(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[]);
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap().text, "ok");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
+        assert!(key(0).is_some() && key(0) == key(1), "{:?} {:?}", key(0), key(1));
+    }
+
+    #[test]
+    fn run_loop_stream_steered_injects_message_and_continues_to_completion() {
+        std::env::set_var("PENELOPE_TEST_KEY_STEER", "test-key-steer-0123456789");
+        let (address, seen) = fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string()),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "incorporated steer"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 6}}).to_string()),
+        ]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_STEER"});
+        let mut history = vec![user_message("start task")];
+        let mut usage = Usage::default();
+        let mut pending = vec!["also check tests".to_string()];
+        let mut events = Vec::new();
+        let out = run_loop_stream_steered(
+            &model, "", &mut history, &[], usize::MAX, None, &mut usage,
+            &mut |_| None, &mut || None,
+            &mut |_| ("file contents".to_string(), true), &mut |_| {}, None,
+            &mut || std::mem::take(&mut pending),
+            &mut |msg| events.push(msg.to_string()),
+        ).unwrap();
+        assert_eq!(out, "incorporated steer");
+        assert_eq!(events, vec!["also check tests"]);
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let second_msgs = sent[1].body["messages"].as_array().unwrap();
+        assert!(second_msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("also check tests")));
+    }
+
+    #[test]
+    fn unlimited_rounds_runs_past_32_tool_rounds() {
+        std::env::set_var("PENELOPE_TEST_KEY_UNLIM", "test-key-unlim-0123456789");
+        let mut replies: Vec<(u16, String)> = (0..36).map(|i| {
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "read", "arguments": "{}"}}]}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2}}).to_string())
+        }).collect();
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "finished 36 rounds"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, _) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_UNLIM"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        assert_eq!(out, "finished 36 rounds");
+        assert_eq!(usage.steps, 36);
+    }
+
+    #[test]
+    fn a_gateway_stream_through_the_messages_api_yields_the_same_pieces() {
+        let ev = |v: Value| format!("data: {}\n\n", v);
+        let delta = |s: &str| json!({"choices": [{"delta": {"content": s}}]});
+        let (address, seen) = fake::serve_stream(vec![(200, "text/event-stream", vec![
+            (0, ev(delta("Hel"))), (0, ev(delta("lo"))),
+            (0, ev(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))),
+            (0, ev(json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ])]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let mut pieces: Vec<String> = Vec::new();
+        let reply = chat_stream(&gateway_model(), "", &[json!({"role": "user", "content": "hi"})], &[], None,
+                                Some(&mut |p: Piece| if let Piece::Text(s) = p { pieces.push(s.to_string()) }));
+        std::env::remove_var("LAERTES_API_KEY");
+        let reply = reply.unwrap();
+        assert_eq!(pieces, vec!["Hel", "lo"]);
+        assert_eq!((reply.text.as_str(), reply.tokens_in, reply.tokens_out), ("Hello", 5, 2));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/api/v1/messages/v1/chat/completions");
+        assert_eq!(seen[0].body["stream"], json!(true));
+        assert!(seen[0].headers.iter().any(|h| h.starts_with("idempotency-key: ")));
+        assert!(seen[0].headers.iter().any(|h| h == &format!("authorization: bearer {}", GW_KEY.to_lowercase())));
+    }
+
+    /// The quota headers of the Messages API for a fake answer.
+    fn quota_headers(state: &'static str, reason: Option<&'static str>) -> Vec<(&'static str, String)> {
+        let mut h = vec![("x-laertes-quota-state", state.to_string()), ("x-laertes-credits-5h-remaining", "1200".to_string()),
+                         ("x-laertes-credits-7d-remaining", "unlimited".to_string()), ("x-laertes-credits-month-remaining", "90000".to_string()),
+                         ("x-laertes-reset-5h", "1900000000".to_string()), ("x-laertes-reset-7d", "0".to_string()), ("x-laertes-reset-month", "1900500000".to_string()),
+                         ("x-laertes-payg-spent", "40".to_string()), ("x-laertes-payg-limit", "500".to_string()),
+                         ("x-laertes-region", "eu".to_string()), ("x-laertes-request-id", "req_abc".to_string())];
+        if let Some(r) = reason { h.push(("x-laertes-quota-reason", r.to_string())); }
+        h
+    }
+
+    fn refusal_body(message: &str, code: &str) -> String {
+        json!({"error": {"message": message, "type": "quota", "code": code}}).to_string()
+    }
+
+    fn ok_body(text: &str) -> String {
+        json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}).to_string()
+    }
+
+    fn ask(model: &Value) -> Result<String, String> {
+        chat(model, "", &[json!({"role": "user", "content": "hi"})], &[]).map(|r| r.text)
+    }
+
+    fn ask_stream(model: &Value) -> Result<String, String> {
+        chat_stream(model, "", &[json!({"role": "user", "content": "hi"})], &[], None, Some(&mut |_p: Piece| {})).map(|r| r.text)
+    }
+
+    #[test]
+    fn the_quota_headers_of_a_messages_api_answer_are_kept_for_the_client() {
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("warn", None), ok_body("ok"))]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = ask(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "ok");
+        let q = crate::cloud::quota_info().expect("no quota info");
+        assert_eq!((q.state.as_str(), q.region.as_str(), q.request_id.as_str(), q.model.as_str()), ("warn", "eu", "req_abc", "deepseek-v4.1-flash"));
+        assert_eq!((q.left_5h, q.left_7d, q.left_month), (Some(crate::cloud::Credits::Count(1200)), Some(crate::cloud::Credits::Unlimited), Some(crate::cloud::Credits::Count(90000))));
+        assert_eq!((q.reset_5h, q.reset_7d, q.reset_month, q.payg_spent, q.payg_limit), (1_900_000_000, 0, 1_900_500_000, 40, 500));
+        assert_eq!(q.reason, "");
+    }
+
+    #[test]
+    fn append_user_or_merge_merges_trailing_anthropic_tool_result() {
+        let mut hist = vec![
+            user_message("hi"),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]}),
+        ];
+        hist.extend(result_messages("anthropic", &[("t1".into(), "ok".into(), true)]));
+        assert_eq!(hist.len(), 3);
+        append_user_or_merge(&mut hist, "anthropic", "Wrap up now.");
+        assert_eq!(hist.len(), 3, "must merge into trailing user array rather than creating two user messages");
+        let blocks = hist[2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], json!("text"));
+        assert_eq!(blocks[1]["text"], json!("Wrap up now."));
+    }
+
+    #[test]
+    fn a_streamed_answer_keeps_the_quota_headers_too() {
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("critical", None), ok_body("ok"))]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let reply = ask_stream(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "ok");
+        assert_eq!(crate::cloud::quota_info().unwrap().state, "critical");
+    }
+
+    #[test]
+    fn a_402_or_429_with_a_quota_reason_is_not_sent_again_and_the_next_turn_works() {
+        for (status, reason, streamed) in [(402, "quota_exhausted", false), (429, "window_5h_exhausted", false), (402, "payg_limit_reached", true), (429, "window_7d_exhausted", true)] {
+            let said = format!("The 5h window is used up. It frees credits at 14:35 ({}).", reason);
+            let (address, seen) = fake::serve_with_headers(vec![
+                (status, quota_headers("stopped", Some(reason)), refusal_body(&said, reason)),
+                (200, quota_headers("ok", None), ok_body("back again")),
+            ]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            let started = std::time::Instant::now();
+            let first = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) };
+            assert_eq!(first.unwrap_err(), said, "{} {}", status, reason);
+            assert!(started.elapsed() < Duration::from_secs(2), "the client waited like for a retry");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{} {}: the refusal was sent again", status, reason);
+            let q = crate::cloud::quota_info().unwrap();
+            assert_eq!((q.state.as_str(), q.reason.as_str()), ("stopped", reason));
+            // the cause is fixed: the next turn goes through
+            let second = ask(&gateway_model());
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(second.unwrap(), "back again");
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_403_policy_blocked_is_not_sent_again_and_shows_the_message_without_a_key_hint() {
+        for streamed in [false, true] {
+            let said = "Company policy blocks this request: rule no-customer-data.";
+            let (address, seen) = fake::serve_with_headers(vec![
+                (403, quota_headers("ok", None), refusal_body(said, "policy_blocked")),
+                (200, quota_headers("ok", None), ok_body("unused")),
+            ]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            let err = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) }.unwrap_err();
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(err, said);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn too_many_concurrent_waits_for_retry_after_and_goes_through_on_the_second_try() {
+        let busy = {
+            let mut h = quota_headers("ok", Some("too_many_concurrent"));
+            h.push(("Retry-After", "1".to_string()));
+            h
+        };
+        let (address, seen) = fake::serve_with_headers(vec![
+            (429, busy, refusal_body("Too many requests at once.", "too_many_concurrent")),
+            (200, quota_headers("ok", None), ok_body("second try")),
+        ]);
+        let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        let started = std::time::Instant::now();
+        let reply = ask(&gateway_model());
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(reply.unwrap(), "second try");
+        assert!(started.elapsed() >= Duration::from_millis(900) && started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key: ")).cloned();
+        assert!(key(0).is_some() && key(0) == key(1));
+    }
+
+    #[test]
+    fn with_the_switch_off_the_quota_headers_and_reasons_change_nothing() {
+        // A model that is no gateway setting, an address that is no Messages API: its headers are none of the client's business.
+        let said = refusal_body("rate limited", "rate_limited");
+        let (address, seen) = fake::serve_with_headers(vec![
+            (200, quota_headers("critical", None), ok_body("plain")),
+            (402, quota_headers("stopped", Some("quota_exhausted")), said),
+        ]);
+        let other = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m"});
+        {
+            let _g = crate::cloud::switch_test::set(false, None);
+            assert_eq!(ask(&other).unwrap(), "plain");
+            let err = ask(&other).unwrap_err();
+            assert!(err.contains("status 402") && err.contains("rate limited"), "{}", err);
+            assert!(crate::cloud::quota_info().is_none());
+            assert!(crate::cloud::take_notice().is_none());
+            assert!(ask(&gateway_model()).unwrap_err().contains(crate::cloud::NOT_ACTIVE));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // The switch on, but the request goes to another address: the same.
+        let (address, _seen) = fake::serve_with_headers(vec![(200, quota_headers("critical", None), ok_body("plain"))]);
+        let _g = crate::cloud::switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
+        let other = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m"});
+        assert_eq!(ask(&other).unwrap(), "plain");
+        assert!(crate::cloud::quota_info().is_none());
+    }
+
+    const OWN: &str = "sk-own-SecretProviderKey-0123456789";
+
+    #[test]
+    fn the_own_provider_key_goes_out_as_a_header_only_with_the_switch_on_and_the_variable_set() {
+        let (address, seen) = fake::serve_with_headers(vec![(200, quota_headers("ok", None), ok_body("a")), (200, quota_headers("ok", None), ok_body("b"))]);
+        let base = format!("{}/api/v1/messages", address);
+        let sent = |i: usize, name: &str| seen.lock().unwrap()[i].headers.iter().find(|h| h.starts_with(name)).cloned();
+        std::env::set_var("LAERTES_API_KEY", GW_KEY);
+        {
+            // variable set: both headers
+            let _g = crate::cloud::switch_test::set(true, Some(&base));
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert_eq!(ask(&gateway_model()).unwrap(), "a");
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert_eq!(sent(0, "x-laertes-provider-key:"), Some(format!("x-laertes-provider-key: {}", OWN.to_lowercase())));
+            assert_eq!(sent(0, "x-laertes-billing:"), Some("x-laertes-billing: own_key".to_string()));
+            // variable not set: neither
+            assert_eq!(ask(&gateway_model()).unwrap(), "b");
+            assert_eq!((sent(1, "x-laertes-provider-key:"), sent(1, "x-laertes-billing:")), (None, None));
+        }
+        // switch off: the gateway request does not go out at all, so the key goes nowhere
+        {
+            let _g = crate::cloud::switch_test::set(false, None);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            assert!(crate::cloud::provider_key().is_none());
+            let err = ask(&gateway_model()).unwrap_err();
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            assert!(err.contains(crate::cloud::NOT_ACTIVE) && !err.contains(OWN), "{}", err);
+        }
+        std::env::remove_var("LAERTES_API_KEY");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_401_byok_key_rejected_is_not_sent_again_and_the_provider_key_appears_nowhere() {
+        for streamed in [false, true] {
+            // the server message even echoes the key; it must not come out
+            let said = format!("The provider refused your key {}.", OWN);
+            let mut h = quota_headers("ok", Some("byok_key_rejected"));
+            h.push(("x-laertes-billing", "own_key".to_string()));
+            h.push(("x-laertes-fee", "0.042".to_string()));
+            let (address, seen) = fake::serve_with_headers(vec![(401, h, refusal_body(&said, "byok_key_rejected")), (200, quota_headers("ok", None), ok_body("unused"))]);
+            let _g = crate::cloud::switch_test::set(true, Some(&format!("{}/api/v1/messages", address)));
+            std::env::set_var("LAERTES_API_KEY", GW_KEY);
+            std::env::set_var("LAERTES_PROVIDER_KEY", OWN);
+            let err = if streamed { ask_stream(&gateway_model()) } else { ask(&gateway_model()) }.unwrap_err();
+            let q = crate::cloud::quota_info().unwrap();
+            let status = q.status_text(1_900_000_000);
+            let stored = q.to_json().to_string();
+            let notice = QuotaInfoNotice::of(&q);
+            std::env::remove_var("LAERTES_PROVIDER_KEY");
+            std::env::remove_var("LAERTES_API_KEY");
+            assert_eq!(err, "The provider refused your key [key].");
+            assert_eq!(seen.lock().unwrap().len(), 1, "a rejected key is not sent again");
+            assert_eq!((q.billing.as_str(), q.fee.as_str(), q.reason.as_str()), ("own_key", "0.042", "byok_key_rejected"));
+            for (what, text) in [("error", &err), ("status", &status), ("stored quota", &stored), ("notice", &notice.0)] {
+                assert!(!text.to_lowercase().contains(&OWN.to_lowercase()), "{} leaks the key: {}", what, text);
+            }
+        }
+    }
+
+    /// The notice a warn would give, so the leak scan covers it too.
+    struct QuotaInfoNotice(String);
+    impl QuotaInfoNotice {
+        fn of(q: &crate::cloud::QuotaInfo) -> QuotaInfoNotice {
+            let mut warn = q.clone();
+            warn.state = "warn".to_string();
+            QuotaInfoNotice(warn.notice(1_900_000_000))
+        }
     }
 
     #[test]
@@ -888,12 +1512,17 @@ pub mod fake {
 
     /// Starts the server on a free port. Returns its address and the list of received requests.
     pub fn serve(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        serve_with_headers(replies.into_iter().map(|(status, body)| (status, Vec::new(), body)).collect())
+    }
+
+    /// Like `serve`, with response headers (name, value) per reply.
+    pub fn serve_with_headers(replies: Vec<(u16, Vec<(&'static str, String)>, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for (status, reply) in replies {
+            for (status, extra, reply) in replies {
                 let Ok((stream, _)) = listener.accept() else { return };
                 let mut reader = BufReader::new(stream);
                 let (mut first, mut headers, mut length) = (String::new(), Vec::new(), 0usize);
@@ -914,7 +1543,8 @@ pub mod fake {
                 log.lock().unwrap().push(Seen { path: first.split_whitespace().nth(1).unwrap_or("").to_string(), headers,
                                                 body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null) });
                 let mut stream = reader.into_inner();
-                let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reply.len(), reply);
+                let more: String = extra.iter().map(|(n, v)| format!("{}: {}\r\n", n, v)).collect();
+                let _ = write!(stream, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}", status, more, reply.len(), reply);
                 let _ = stream.flush();
             }
         });

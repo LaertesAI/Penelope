@@ -199,12 +199,13 @@ fn parse_bing(html: &str) -> Vec<Hit> {
     let block = match regex::Regex::new(r#"(?is)<li class="b_algo".*?</li>"#) { Ok(r) => r, Err(_) => return hits };
     let link = regex::Regex::new(r#"(?is)<h2[^>]*>\s*<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>"#).ok();
     let text = regex::Regex::new(r"(?is)<[^>]+>").ok();
+    let para = regex::Regex::new(r"(?is)<p[^>]*>(.*?)</p>").ok();
     for cap in block.captures_iter(html) {
         let Some(l) = link.as_ref().and_then(|r| r.captures(&cap[0])) else { continue };
         let title = text.as_ref().map(|r| r.replace_all(&l[2], "").to_string()).unwrap_or_else(|| l[2].to_string());
         let title = untag(&title);
         let url = unbing(&l[1]);
-        let snippet = regex::Regex::new(r"(?is)<p[^>]*>(.*?)</p>").ok().and_then(|r| r.captures(&cap[0])).map(|c| untag(&c[1])).unwrap_or_default();
+        let snippet = para.as_ref().and_then(|r| r.captures(&cap[0])).map(|c| untag(&c[1])).unwrap_or_default();
         if url.starts_with("http") && title.len() > 2 {
             hits.push(Hit { title, url, snippet, engine: "bing".into(), ..Default::default() });
         }

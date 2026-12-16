@@ -324,6 +324,14 @@ fn save_registry(ctx: &Ctx, value: &Value) -> Result<(), String> {
 
 /// Every folder under `.penelope/apps` with a readable manifest, sorted by name. A broken folder is left out instead
 /// of breaking the launcher; `load_dir` names the reason when the folder is used directly.
+/// `{apps: [{name, folder, billing}]}`: the billing source of every installed app. Hosted apps count as always on.
+pub fn billing_rows(ctx: &Ctx) -> Value {
+    json!({"apps": installed(ctx).iter().map(|a| json!({
+        "name": a.name, "folder": a.folder,
+        "billing": crate::billing::row(ctx, "apps", &a.folder, a.dir.join(".penelope-hosted.json").is_file()),
+    })).collect::<Vec<_>>()})
+}
+
 pub fn installed(ctx: &Ctx) -> Vec<App> {
     let Ok(entries) = fs::read_dir(apps_dir(ctx)) else { return Vec::new() };
     let reg = registry(ctx);

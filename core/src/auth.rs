@@ -134,7 +134,7 @@ fn now() -> u64 {
 
 /// The status of the Claude command as one line without the e-mail address.
 pub fn claude_status() -> String {
-    let out = match Command::new("claude").args(["auth", "status"]).output() {
+    let out = match Command::new("claude").args(["auth", "status", "--json"]).output() {
         Ok(o) => o,
         Err(_) => return "claude: the claude command is not on the PATH".to_string(),
     };
@@ -201,7 +201,10 @@ pub fn login(provider: &str) -> Result<String, String> {
     let Some(p) = crate::providers::get(&name) else {
         return Err(format!("NOT logged in. No provider {} in the table and no search key. penelope providers lists the names.", name));
     };
-    if p.key_env.is_empty() || p.kind == "laertes" {
+    if p.kind == "laertes" {
+        return Err("laertes takes the Laertes key of `penelope cloud login` (or LAERTES_API_KEY).".to_string());
+    }
+    if p.key_env.is_empty() {
         return Err(format!("{} takes no API key.", p.name));
     }
     let key = read_secret(&format!("{}: paste the API key (it is not shown): ", p.name))?;
@@ -219,14 +222,22 @@ fn verify_one(ctx: &Ctx, role: &str) -> String {
     let started = std::time::Instant::now();
     if kind == "claude-cli" {
         let status = claude_status();
-        let ok = status.contains("signed in");
+        let ok = status.starts_with("claude: signed in");
         return format!("{}: {} — {} · {}", role, if ok { "ok" } else { "FAIL" }, status, elapsed(started));
     }
     if kind == "laertes" {
         return format!("{}: FAIL — {} / {} · a Laertes family is in training and cannot answer yet", role, name, model);
     }
     let env = m["api_key_env"].as_str().filter(|s| !s.is_empty()).or_else(|| provider.map(|p| p.key_env)).unwrap_or("");
-    let key = std::env::var(env).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| get(name));
+    let resolved;
+    let m = if crate::providers::is_gateway(m) {
+        match crate::providers::gateway_setting(m) {
+            Ok(v) => { resolved = v; &resolved }
+            Err(e) => return format!("{}: FAIL — {} / {} · {}", role, name, model, e),
+        }
+    } else { m };
+    let key = if crate::providers::is_gateway(m) { crate::providers::key(m) }
+        else { std::env::var(env).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| get(name)) };
     if key.is_empty() && !(provider.map(|p| p.key_optional).unwrap_or(false) || model.starts_with("local")) {
         return format!("{}: FAIL — {} / {} · no key in {}", role, name, model, if env.is_empty() { "the environment" } else { env });
     }
@@ -304,14 +315,23 @@ fn verify_anthropic_chat(base: &str, model: &str, key: &str) -> Result<String, S
 
 /// `penelope auth verify [main|weak|scout]`: one real request per model setting. It verifies the login, not the bill.
 pub fn verify(ctx: &Ctx, only: Option<&str>) -> String {
+    let all = matches!(only.map(str::trim), Some("--all") | Some("all"));
     let roles: Vec<&str> = match only.map(str::trim).filter(|s| !s.is_empty()) {
         Some(role @ ("main" | "weak" | "scout")) => vec![role],
-        Some(other) => return format!("verify takes main, weak or scout, not {}", other),
-        None => vec!["main", "weak", "scout"],
+        Some("--all") | Some("all") | None => vec!["main", "weak", "scout"],
+        Some(other) => return format!("verify takes main, weak, scout or --all, not {}", other),
     };
     let mut out = format!("{} \n", claude_status());
     for role in roles {
         out.push_str(&verify_one(ctx, role));
+        out.push('\n');
+    }
+    if all {
+        out.push_str("search and reader keys\n");
+        for (name, env) in crate::search::SEARCH_KEYS {
+            let present = std::env::var(env).ok().filter(|v| !v.trim().is_empty()).is_some() || has(name);
+            out.push_str(&format!(" {}: {}\n", name, if present { "key set" } else { "no key (penelope login NAME stores it)" }));
+        }
         out.push('\n');
     }
     out.push_str("\nA verify call uses the Claude auth status, or asks an HTTP provider for its model list (a one-token ping when there is no list). It sends no prompt of yours.\n");
@@ -323,15 +343,29 @@ pub fn status(ctx: &Ctx) -> String {
     let mut out = format!("{} \n", claude_status());
     let path = auth_file();
     out.push_str(&format!("auth file: {}\n\n", crate::files::show(&path)));
-    out.push_str(&format!("{:<14} {:<16} {:<22} {}\n", "provider", "key", "variable", "address"));
+    out.push_str(&format!("{:<14} {:<12} {:<24} {}\n", "provider", "key", "variable", "address"));
+    let active_name = crate::providers::of(&ctx.cfg["main"]).map(|x| x.name).unwrap_or("");
+    let mut configured = Vec::new();
+    let mut others = Vec::new();
     for p in crate::providers::TABLE.iter().filter(|p| !p.key_env.is_empty()) {
         let env = crate::providers::key_state(p.key_env, p.key_optional);
-        let stored = if has(p.name) { "stored" } else { "no login" };
-        let state = if env == "key set" { "env set" } else if stored == "stored" { "stored" } else { "no key" };
-        let mark = if p.name == crate::providers::of(&ctx.cfg["main"]).map(|x| x.name).unwrap_or("") { "*" } else { " " };
-        out.push_str(&format!("{}{:<13} {:<16} {:<22} {}\n", mark, p.name, state,
-                              if p.key_env.is_empty() { "-" } else { p.key_env }, p.base));
+        let stored = has(p.name);
+        let state = if env == "key set" { "env set" } else if stored { "stored" } else { "no key" };
+        let is_active = p.name == active_name;
+        let mark = if is_active { "*" } else { " " };
+        let addr = if p.base.is_empty() { "-" } else { p.base };
+        let line = format!("{}{:<13} {:<12} {:<24} {}\n", mark, p.name, state, p.key_env, addr);
+        if is_active || state != "no key" {
+            configured.push(line);
+        } else {
+            others.push(line);
+        }
     }
+    for line in &configured { out.push_str(line); }
+    if !configured.is_empty() && !others.is_empty() {
+        out.push_str(&format!("{}\n", "-".repeat(66)));
+    }
+    for line in &others { out.push_str(line); }
     out.push_str("\nsearch and reader keys\n");
     for (name, env) in crate::search::SEARCH_KEYS {
         let state = if std::env::var(env).ok().filter(|v| !v.trim().is_empty()).is_some() { "env set" }
@@ -380,6 +414,22 @@ mod tests {
         assert!(said.starts_with("main: ok"), "{}", said);
         assert!(said.contains("2 models") && !said.contains("secret-verify-key"), "{}", said);
         std::env::remove_var("PENELOPE_VERIFY_TEST_KEY");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_all_lists_the_search_and_reader_key_states() {
+        let dir = std::env::temp_dir().join(format!("penelope-auth-verify-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        std::env::set_var("PENELOPE_VERIFY_ALL_TEST_TAVILY", "tavily-test-key-0123456789");
+        std::env::set_var("TAVILY_API_KEY", "tavily-test-key-0123456789");
+        let said = verify(&ctx, Some("--all"));
+        assert!(said.contains("search and reader keys"), "{}", said);
+        assert!(said.contains("tavily: key set"), "{}", said);
+        assert!(!said.contains("tavily-test-key-0123456789"), "no key value is printed: {}", said);
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("PENELOPE_VERIFY_ALL_TEST_TAVILY");
         let _ = fs::remove_dir_all(&dir);
     }
 }

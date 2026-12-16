@@ -4,7 +4,8 @@ A plan, not a promise. Each row has a reason, a first step and a way to see whet
 working tree of 0.11.0; the rest is ordered by risk to the user, not by how interesting it is.
 
 > The detailed gap audit and the 0.11.1–1.0 sequence, with acceptance tests and effort, are in
-> [`PLAN-0.12.md`](PLAN-0.12.md). This file stays the short status list.
+> [`PLAN-0.12.md`](PLAN-0.12.md). The 2026-12-01 Harness/CLI audit, workflow improvements and 0.13–1.0 roadmap are in
+> [`PLAN-0.13.md`](PLAN-0.13.md). This file stays the short status list.
 
 ## Now (the second 0.11.0 pass)
 

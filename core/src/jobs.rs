@@ -6,7 +6,9 @@ use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 /// Jobs that may run at the same time.
 const MAX_RUNNING: usize = 8;
@@ -84,6 +86,9 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sh -c \"$0\"; echo $? > \"$1\"").arg(command).arg(folder.join("exit"))
+            .env_remove("PENELOPE_APPROVE_DIR")
+            .env_remove("PENELOPE_ASK_DIR")
+            .env_remove("PENELOPE_DESKTOP")
             .stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
         if !cwd.is_empty() {
             cmd.current_dir(cwd);
@@ -92,8 +97,10 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
     };
     #[cfg(windows)]
     let child = {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command).stdin(Stdio::null()).stdout(out).stderr(err);
+        let exit_path = folder.join("exit");
+        let wrapped = format!("({}) & call echo %errorlevel%>\"{}\"", command, exit_path.display());
+        let mut cmd = crate::platform::shell(&wrapped);
+        cmd.stdin(Stdio::null()).stdout(out).stderr(err);
         if !cwd.is_empty() {
             cmd.current_dir(cwd);
         }

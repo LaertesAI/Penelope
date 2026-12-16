@@ -1,10 +1,11 @@
-//! A read-only LSP tool backed by rust-analyzer.
+//! A read-only LSP tool backed by one language server per file type.
 //!
-//! One `lsp` call starts a rust-analyzer child, speaks the Language Server Protocol with Content-Length framing,
-//! opens the named Rust file, waits for an answer with a timeout and shuts the server down again. Diagnostics,
+//! One `lsp` call starts the server of the file (rust-analyzer, typescript-language-server,
+//! pyright-langserver or gopls), speaks the Language Server Protocol with Content-Length framing,
+//! opens the named file, waits for an answer with a timeout and shuts the server down again. Diagnostics,
 //! the type at a position and the definition of a symbol are read from the server; no file is ever changed.
 //!
-//! rust-analyzer publishes an empty diagnostic list before `cargo check` has finished. An empty list is therefore
+//! A server publishes an empty diagnostic list before its first build has finished. An empty list is therefore
 //! not trusted at once: it must stay quiet for a few seconds before the answer counts as "no diagnostics". A
 //! missing binary, a timeout and a crashed server are ordinary errors; none of them can hang a turn.
 
@@ -139,12 +140,12 @@ fn definition(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) ->
     Ok(format!("definition of {}:{}:{}:\n{}", shown, line, column, places.join("\n")))
 }
 
-/// The path and text of the file, or a clear refusal for a path that is not a readable Rust file.
+/// The path and text of the file, or a clear refusal for a path that is not a readable source file.
 fn source_file(path: &str, cwd: &str) -> Result<PathBuf, String> {
     let raw = crate::files::resolve(path, cwd);
     let shown = crate::files::show(&raw);
-    if raw.extension().and_then(|e| e.to_str()) != Some("rs") {
-        return Err(format!("NOT done. lsp speaks Rust through rust-analyzer; {} is not a .rs file.", shown));
+    if language_of(&raw).is_none() {
+        return Err(format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; {} is none of those.", shown));
     }
     let file = std::fs::canonicalize(&raw)
         .map_err(|e| format!("NOT done. cannot read {}: {}", shown, e))?;
@@ -249,46 +250,82 @@ fn timeout_of(ctx: &Ctx) -> Duration {
         .map(|s| Duration::from_secs(s.min(120))).unwrap_or(DEFAULT_TIMEOUT)
 }
 
-/// The configured rust-analyzer, or the one on PATH. A missing program names the install command.
-fn server_path(ctx: &Ctx) -> Result<String, String> {
-    let configured = ctx.cfg["lsp"]["rust_analyzer"].as_str().unwrap_or("").trim();
+/// One language the `lsp` tool speaks: file extensions, the language id for
+/// `textDocument/didOpen`, the marker files of the workspace root, the server
+/// command (config key first, PATH after), and the install hint.
+pub struct Language {
+    pub extensions: &'static [&'static str],
+    pub language_id: &'static str,
+    pub markers: &'static [&'static str],
+    pub config_key: &'static str,
+    pub program: &'static str,
+    pub hint: &'static str,
+}
+
+pub const LANGUAGES: &[Language] = &[
+    Language { extensions: &["rs"], language_id: "rust",
+        markers: &["Cargo.toml"], config_key: "rust_analyzer", program: "rust-analyzer",
+        hint: "Install it with `rustup component add rust-analyzer` (or `cargo install rust-analyzer`)" },
+    Language { extensions: &["ts", "tsx", "js", "jsx", "mts", "cts"], language_id: "typescript",
+        markers: &["package.json", "tsconfig.json"], config_key: "typescript_server", program: "typescript-language-server",
+        hint: "Install it with `npm install -g typescript-language-server typescript`" },
+    Language { extensions: &["py"], language_id: "python",
+        markers: &["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"], config_key: "pyright", program: "pyright-langserver",
+        hint: "Install it with `npm install -g pyright` (or `pip install pyright`)" },
+    Language { extensions: &["go"], language_id: "go",
+        markers: &["go.mod"], config_key: "gopls", program: "gopls",
+        hint: "Install it with `go install golang.org/x/tools/gopls@latest`" },
+];
+
+/// The language of a file by its extension. None for anything else.
+pub fn language_of(path: &Path) -> Option<&'static Language> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    LANGUAGES.iter().find(|l| l.extensions.contains(&ext.as_str()))
+}
+
+/// The configured server of a language, or the one on PATH. A missing program names the install command.
+fn server_path(ctx: &Ctx, lang: &Language) -> Result<String, String> {
+    let configured = ctx.cfg["lsp"][lang.config_key].as_str().unwrap_or("").trim();
     let found = if configured.is_empty() {
-        crate::config::which("rust-analyzer")
+        crate::config::which(lang.program)
     } else {
         crate::config::which(configured)
     };
     match found {
         Some(path) => Ok(path.to_string_lossy().to_string()),
         None => {
-            let what = if configured.is_empty() { "rust-analyzer".to_string() } else { format!("rust-analyzer at {}", configured) };
-            Err(format!("NOT done. {} was not found. Install it with `rustup component add rust-analyzer` \
-                         (or `cargo install rust-analyzer`), or set lsp.rust_analyzer in .penelope/config.json.",
-                        what))
+            let what = if configured.is_empty() { lang.program.to_string() } else { format!("{} at {}", lang.program, configured) };
+            Err(format!("NOT done. {} was not found. {} (or set lsp.{} in .penelope/config.json).",
+                        what, lang.hint, lang.config_key))
         }
     }
 }
 
-/// Starts rust-analyzer in the cargo root of the file, performs the handshake and opens the file.
+/// Starts the language server of the file in its workspace root, performs the handshake and opens the file.
 fn start(ctx: &Ctx, file: &Path, text: &str) -> Result<Client, String> {
-    let command = server_path(ctx)?;
-    let root = workspace_root(file);
+    let lang = language_of(file).ok_or_else(|| {
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("?");
+        format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; .{} is none of those.", ext)
+    })?;
+    let command = server_path(ctx, lang)?;
+    let root = workspace_root(file, lang.markers);
     let root_uri = file_uri(&root);
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string();
     let mut child = Command::new(&command)
         .current_dir(&root)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .args(server_args(lang))
         .spawn()
-        .map_err(|e| format!("NOT done. rust-analyzer could not start ({}): {}. Install it with \
-                              `rustup component add rust-analyzer`.", command, e))?;
+        .map_err(|e| format!("NOT done. {} could not start ({}): {}. {}.", lang.program, command, e, lang.hint))?;
     let Some(input) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("NOT done. rust-analyzer has no stdin.".to_string());
+        return Err(format!("NOT done. {} has no stdin.", lang.program));
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("NOT done. rust-analyzer has no stdout.".to_string());
+        return Err(format!("NOT done. {} has no stdout.", lang.program));
     };
     let (tx, rx) = channel();
     std::thread::spawn(move || read_loop(stdout, tx));
@@ -309,20 +346,29 @@ fn start(ctx: &Ctx, file: &Path, text: &str) -> Result<Client, String> {
         }
     }), INIT_TIMEOUT)?;
     if hello["capabilities"].is_null() {
-        return Err(format!("rust-analyzer refused initialize: {}", hello));
+        return Err(format!("{} refused initialize: {}", lang.program, hello));
     }
     client.notify("initialized", json!({}))?;
     client.ready = true;
     client.notify("textDocument/didOpen", json!({
-        "textDocument": {"uri": file_uri(file), "languageId": "rust", "version": 1, "text": text}
+        "textDocument": {"uri": file_uri(file), "languageId": lang.language_id, "version": 1, "text": text}
     }))?;
     Ok(client)
 }
 
-/// The nearest folder above the file that holds a Cargo.toml, else the folder of the file.
-fn workspace_root(file: &Path) -> PathBuf {
+/// Extra arguments some servers need on start.
+fn server_args(lang: &Language) -> Vec<&'static str> {
+    match lang.program {
+        "typescript-language-server" => vec!["--stdio"],
+        "pyright-langserver" => vec!["--stdio"],
+        _ => Vec::new(),
+    }
+}
+
+/// The nearest folder above the file that holds one of the marker files, else the folder of the file.
+fn workspace_root(file: &Path, markers: &[&str]) -> PathBuf {
     for dir in file.ancestors().skip(1) {
-        if dir.join("Cargo.toml").is_file() {
+        if markers.iter().any(|m| dir.join(m).is_file()) {
             return dir.to_path_buf();
         }
     }

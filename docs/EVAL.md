@@ -81,10 +81,11 @@ outside. The eval is a measurement, not a sandbox; use a disposable machine acco
 | `large-subagents` | `agents::run` with one worker and one judge | `main` for lead, worker and judge |
 | `cluster` | `clusters::orchestrate` with the profile `eval-small` (one worker, one validator) | `weak` |
 | `cluster-cascade` | the same cluster as profile `eval-small-cascade`: validator on, `escalate_model: "main"` | `weak`, then `main` for a part that failed |
+| `cluster-split` | `clusters::orchestrate` without a profile hint and in parallel: the planner on the weak model splits the task into 1 to 4 clusters; the task text tells it to use `eval-small-cascade` for each | `weak`, then `main` for a part that failed |
 | `agent-subagents` | the normal chat path; the model may call `agent`, `scout` and `scouts` and decides itself | `main`; the roles `worker` and `judge` and the scout model are pinned to `main`, so its subagents run on the same model; `router` is off as in `large-subagents` |
 | `orchestrator` | the normal chat path on the weak model, with the cluster tools; it decides how many clusters it starts and whether a validator part is needed | `weak` for the session and for every part, `main` included |
 
-`--setup all` runs the first three in that order; the other three are named by hand. The task text of every setup
+`--setup all` runs the first three in that order; the other four are named by hand. The task text of every setup
 ends with "Do not start a cluster or a subagent of your own" except `agent-subagents` and `orchestrator`, which do not
 carry that sentence. For each task the runner records:
 

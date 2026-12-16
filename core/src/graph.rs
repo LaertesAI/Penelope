@@ -18,6 +18,7 @@
 use crate::config::Ctx;
 use crate::memory::Memory;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -181,6 +182,8 @@ pub struct Graph {
     /// How many waypoints and entries exist before the cap cut the list.
     pub total: usize,
     pub truncated: bool,
+    /// Built without the `link_text` pass: no derived file/link nodes until a query asks for them.
+    pub lean: bool,
     index: HashMap<String, usize>,
     adjacent: Vec<Vec<usize>>,
     /// The word lists of `find`, built on the first search and kept as long as the graph.
@@ -443,6 +446,17 @@ impl Graph {
     }
 
     pub fn build_with(ctx: &Ctx, opts: &Opts) -> Graph {
+        Graph::build_inner(ctx, opts, true)
+    }
+
+    /// Fabrik-H8.3: the same nodes as `build_with`, without the cross-link pass. `find` reads only the nodes and the
+    /// word lists, so a search for names and text needs no derived file/link nodes. The cache marks the result so a
+    /// query that names a path or URL can ask for the full graph instead.
+    pub fn build_lean(ctx: &Ctx) -> Graph {
+        Graph::build_inner(ctx, &Opts::for_find(), false)
+    }
+
+    fn build_inner(ctx: &Ctx, opts: &Opts, links: bool) -> Graph {
         let mut nodes: Vec<Node> = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
         let mut stamps: HashMap<String, (u128, u64)> = HashMap::new();
@@ -450,10 +464,14 @@ impl Graph {
         let shared = crate::memory::shared(ctx);
         let stamp = |dir: &Path| fs::metadata(dir.join("map.json")).and_then(|m| m.modified()).map(secs).unwrap_or(opts.now);
         if opts.person {
+            let _t = crate::timing::span("graph build: waypoints");
             memory_nodes(&project, "p", Scope::Project, stamp(&project.dir), &mut nodes, &mut edges, &mut stamps);
             memory_nodes(&shared, "g", Scope::Global, stamp(&shared.dir), &mut nodes, &mut edges, &mut stamps);
         }
+        let _t_entries = crate::timing::span("graph build: cluster logs");
         let mut entries = cluster_nodes(ctx, opts.log_tail);
+        entries.extend(blob_nodes(ctx));
+        drop(_t_entries);
         entries.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.id.cmp(&b.id)));
         let total = nodes.len() + entries.len();
         let room = opts.max_nodes.saturating_sub(nodes.len());
@@ -466,8 +484,14 @@ impl Graph {
         // A child edge to a waypoint the cap cut would point nowhere.
         let known: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
         graph.edges.retain(|e| known.contains(e.to.as_str()) && known.contains(e.from.as_str()));
-        graph.link_text(opts.max_nodes, opts.mentions);
+        if links {
+            let _t = crate::timing::span("graph build: link_text");
+            graph.link_text(opts.max_nodes, opts.mentions);
+        }
+        graph.lean = !links;
+        let _t = crate::timing::span("graph build: reindex");
         graph.reindex();
+        drop(_t);
         graph
     }
 
@@ -905,7 +929,10 @@ impl Graph {
         if words.is_empty() {
             return Vec::new();
         }
+        let _t = crate::timing::span("find: word index");
         let ix = self.finder();
+        drop(_t);
+        let _t = crate::timing::span("find: score");
         let mut sums: HashMap<u32, f64> = HashMap::new();
         let mut known = 0usize;
         for w in &words {
@@ -979,7 +1006,7 @@ fn stamp(path: &Path) -> (PathBuf, u128, u64) {
 
 /// The files whose change makes a built graph stale: the map and the use counts of both memories (every note writes the
 /// map) and every cluster log.
-fn shared_dir(ctx: &Ctx) -> PathBuf {
+pub(crate) fn shared_dir(ctx: &Ctx) -> PathBuf {
     match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
         None => crate::memory::global_dir(),
@@ -1011,11 +1038,38 @@ pub static FULL_BUILDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(V
 /// if the change is of another kind or somebody still holds the old graph. A model that calls `memory_find` several
 /// times in a turn does not read every note each time, and the first find after a write costs milliseconds, not a
 /// full read of the memory.
+fn cache() -> &'static std::sync::Mutex<HashMap<PathBuf, Cached>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Cached>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// `PENELOPE_GRAPH_LEAN=1` builds the cache entry without the cross-link pass. The startup prefetch uses it for
+/// large stores; a query that needs derived file/link nodes upgrades through `upgrade`.
 pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let lean = std::env::var("PENELOPE_GRAPH_LEAN").as_deref() == Ok("1");
+    cached_with(ctx, lean, true, true)
+}
+
+fn cached_with(ctx: &Ctx, lean: bool, use_snapshot: bool, write_snapshot: bool) -> std::sync::Arc<Graph> {
+    use std::sync::Arc;
+    let cache = cache();
     let signature = watched(ctx);
+    let snap_env = std::env::var("PENELOPE_GRAPH_SNAPSHOT").as_deref() == Ok("1");
+    let load_snapshot_on = use_snapshot && snap_env;
+    let snapshot_on = write_snapshot && snap_env;
+    let hash = signature_hash(&signature);
+    if load_snapshot_on {
+        if let Ok(graph) = load_snapshot(&snapshot_path(ctx), hash) {
+            if graph.lean == lean {
+                let graph = Arc::new(graph);
+                if let Ok(mut map) = cache.lock() {
+                    map.insert(ctx.root.clone(), (signature, std::time::Instant::now(), Arc::clone(&graph)));
+                }
+                crate::timing::mark("graph snapshot loaded", "");
+                return graph;
+            }
+        }
+    }
     let taken = cache.lock().ok().and_then(|mut map| map.remove(&ctx.root));
     if let Some((old, at, mut graph)) = taken {
         if at.elapsed().as_secs() < 30 {
@@ -1036,7 +1090,15 @@ pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
     }
     #[cfg(test)]
     FULL_BUILDS.lock().unwrap().push(ctx.root.clone());
-    let graph = Arc::new(Graph::build_with(ctx, &Opts::for_find()));
+    let graph = Arc::new(if lean { Graph::build_lean(ctx) } else { Graph::build_with(ctx, &Opts::for_find()) });
+    if snapshot_on {
+        let _ = graph.finder();
+        if let Err(e) = save_snapshot(&graph, &snapshot_path(ctx), hash) {
+            crate::timing::mark("graph snapshot save failed", &e.to_string());
+        } else {
+            crate::timing::mark("graph snapshot saved", "");
+        }
+    }
     if let Ok(mut map) = cache.lock() {
         if map.len() >= 8 {
             map.clear();
@@ -1046,17 +1108,43 @@ pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
     graph
 }
 
+/// Replace a lean cache entry with the full graph. Called only when a query names a path or URL. The snapshot is
+/// bypassed here: a lean snapshot would otherwise be loaded again and the upgrade would never happen.
+pub fn upgrade(ctx: &Ctx) -> std::sync::Arc<Graph> {
+    let _ = cache().lock().map(|mut map| map.remove(&ctx.root));
+    // Save the full graph as well, so a later cached() with LEAN=1 does not reload the old lean snapshot.
+    cached_with(ctx, false, false, true)
+}
+
 /// The text of the built-in `memory_find` tool.
-pub fn find_text(ctx: &Ctx, query: &str, limit: usize) -> String {
+/// The cache entry a query must be scored against. A lean graph has no derived file/link nodes, so a query that
+/// names a path or URL gets the full graph first. Every `memory_find` path goes through this function.
+pub fn cached_for_query(ctx: &Ctx, query: &str) -> std::sync::Arc<Graph> {
     let graph = cached(ctx);
-    let pointers = graph.find(query, limit.clamp(1, 20), true);
-    if pointers.is_empty() {
+    if !graph.lean {
+        return graph;
+    }
+    let lower = query.to_lowercase();
+    let needs_links = lower.contains('/') || lower.contains('\\') || lower.contains("http")
+        || [".md", ".rs", ".py", ".toml", ".json", ".log"].iter().any(|e| lower.contains(e));
+    if needs_links { upgrade(ctx) } else { graph }
+}
+
+pub fn find_text(ctx: &Ctx, query: &str, limit: usize) -> String {
+    let graph = cached_for_query(ctx, query);
+    let limit = limit.clamp(1, 20);
+    let pointers = graph.find(query, limit, true);
+    // The stored conversations are a fourth kind of node: `session`, level 3 like the notes of the person.
+    let (sessions, _) = crate::sessindex::pointer_lines(ctx, query, limit, true, pointers.len());
+    if pointers.is_empty() && sessions.is_empty() {
         return format!("unknown: nothing stored about \"{}\"; note it after the session with memory_add or /note", one_line(query, 80));
     }
-    pointers.iter().enumerate().map(|(i, p)| {
+    let mut rows: Vec<String> = pointers.iter().enumerate().map(|(i, p)| {
         format!("{}. {} · {} · \"{}\" · {} · L{} {} · score {:.2}{}", i + 1, p.id, p.title, p.line, p.path, p.level, p.scope, p.score,
                 match read_hint(&p.id) { h if h.is_empty() => String::new(), h => format!(" · read: {}", h) })
-    }).collect::<Vec<_>>().join("\n")
+    }).collect();
+    rows.extend(sessions);
+    rows.join("\n")
 }
 
 // ---------------------------------------------------------------- export
@@ -1210,6 +1298,244 @@ pub fn export_cmd(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 }
 
+// Fabrik-H8.4: a compact snapshot of the graph and its word lists. A fresh process reads one file instead of parsing
+// 50,000 log lines and rebuilding 2.5 million word postings. The signature of the watched files is stored in the
+// header, so a changed memory falls back to a normal build. The file is a cache under ctx.root, never a source of
+// truth: every value in it comes from nodes that were read from the real memory.
+const SNAP_MAGIC: [u8; 4] = *b"PGS1";
+
+struct BinWriter {
+    body: Vec<u8>,
+    table: Vec<String>,
+    seen: HashMap<String, u32>,
+}
+
+impl BinWriter {
+    fn new() -> Self {
+        Self { body: Vec::new(), table: Vec::new(), seen: HashMap::new() }
+    }
+    fn s(&mut self, s: &str) -> u32 {
+        let at = match self.seen.get(s) {
+            Some(&at) => at,
+            None => {
+                let at = self.table.len() as u32;
+                self.table.push(s.to_string());
+                self.seen.insert(s.to_string(), at);
+                at
+            }
+        };
+        self.u32(at);
+        at
+    }
+    fn u8(&mut self, v: u8) {
+        self.body.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.body.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.body.extend_from_slice(&v.to_le_bytes());
+    }
+    fn finish(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.body.len() + 8);
+        out.extend_from_slice(&SNAP_MAGIC);
+        out.extend_from_slice(&(self.table.len() as u32).to_le_bytes());
+        for s in &self.table {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    table: Vec<String>,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 8 || data.get(..4) != Some(&SNAP_MAGIC[..]) {
+            return Err("not a graph snapshot".into());
+        }
+        let mut r = Self { data, pos: 4, table: Vec::new() };
+        let n = r.u32()? as usize;
+        for _ in 0..n {
+            let len = r.u32()? as usize;
+            let s = r.bytes(len)?;
+            r.table.push(s);
+        }
+        Ok(r)
+    }
+    fn bytes(&mut self, n: usize) -> Result<String, String> {
+        let end = self.pos.checked_add(n).ok_or("snapshot overflow")?;
+        let slice = self.data.get(self.pos..end).ok_or("snapshot truncated")?;
+        let s = std::str::from_utf8(slice).map_err(|_| "snapshot not utf8")?.to_string();
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        let v = *self.data.get(self.pos).ok_or("snapshot truncated")?;
+        self.pos += 1;
+        Ok(v)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.data.get(self.pos..self.pos + 4).ok_or("snapshot truncated")?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.data.get(self.pos..self.pos + 8).ok_or("snapshot truncated")?;
+        self.pos += 8;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn s(&mut self) -> Result<String, String> {
+        let at = self.u32()? as usize;
+        self.table.get(at).cloned().ok_or_else(|| format!("snapshot string index {} of {} at byte {} near {:?} len {}", at, self.table.len(), self.pos, &self.data[self.pos.saturating_sub(8)..self.pos.min(self.data.len())], self.data.len()))
+    }
+    fn done(&self) -> bool {
+        self.pos == self.data.len()
+    }
+}
+
+fn kind_byte(k: Kind) -> u8 {
+    match k { Kind::Note => 0, Kind::Rule => 1, Kind::ClusterEntry => 2, Kind::File => 3, Kind::Link => 4 }
+}
+fn kind_of(b: u8) -> Kind {
+    match b { 1 => Kind::Rule, 2 => Kind::ClusterEntry, 3 => Kind::File, 4 => Kind::Link, _ => Kind::Note }
+}
+fn scope_byte(s: Scope) -> u8 {
+    match s { Scope::Project => 0, Scope::Global => 1, Scope::Cluster => 2, Scope::Derived => 3 }
+}
+fn scope_of(b: u8) -> Scope {
+    match b { 1 => Scope::Global, 2 => Scope::Cluster, 3 => Scope::Derived, _ => Scope::Project }
+}
+fn edge_byte(k: EdgeKind) -> u8 {
+    match k { EdgeKind::Child => 0, EdgeKind::Mention => 1, EdgeKind::File => 2, EdgeKind::Link => 3 }
+}
+fn edge_of(b: u8) -> EdgeKind {
+    match b { 1 => EdgeKind::Mention, 2 => EdgeKind::File, 3 => EdgeKind::Link, _ => EdgeKind::Child }
+}
+
+fn snapshot_path(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("graph-cache.pgs")
+}
+
+fn signature_hash(sig: &[(PathBuf, u128, u64)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (p, t, l) in sig {
+        p.hash(&mut h);
+        t.hash(&mut h);
+        l.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn save_snapshot(graph: &Graph, path: &Path, sig: u64) -> std::io::Result<()> {
+    let mut w = BinWriter::new();
+    w.u64(sig);
+    w.u32(graph.nodes.len() as u32);
+    w.u32(graph.edges.len() as u32);
+    w.u64(graph.total as u64);
+    w.u8(graph.truncated as u8);
+    w.u8(graph.lean as u8);
+    for n in &graph.nodes {
+        w.s(&n.id);
+        w.s(&n.title);
+        w.s(&n.text);
+        w.s(&n.path);
+        w.u8(kind_byte(n.kind));
+        w.u8(scope_byte(n.scope));
+        w.u8(n.level);
+        w.u64(n.uses);
+        w.u64(n.added);
+        w.u64(n.changed);
+    }
+    for e in &graph.edges {
+        w.s(&e.from);
+        w.s(&e.to);
+        w.u8(edge_byte(e.kind));
+    }
+    let ix = graph.finder();
+    for map in [&ix.title, &ix.id, &ix.body, &ix.stem] {
+        w.u32(map.len() as u32);
+        for (key, list) in map {
+            w.s(key);
+            w.u32(list.len() as u32);
+            for &v in list {
+                w.u32(v);
+            }
+        }
+    }
+    w.u32(ix.path.len() as u32);
+    for p in &ix.path {
+        w.s(p);
+    }
+    let bytes = w.finish();
+    fs::write(path, bytes)
+}
+
+fn load_snapshot(path: &Path, sig: u64) -> Result<Graph, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut r = BinReader::new(&bytes)?;
+    if r.u64()? != sig {
+        return Err("snapshot signature changed".into());
+    }
+    let n_nodes = r.u32()? as usize;
+    let n_edges = r.u32()? as usize;
+    let total = r.u64()? as usize;
+    let truncated = r.u8()? != 0;
+    let lean = r.u8()? != 0;
+    let mut nodes = Vec::with_capacity(n_nodes);
+    for _ in 0..n_nodes {
+        let id = r.s()?;
+        let title = r.s()?;
+        let text = r.s()?;
+        let path = r.s()?;
+        let kind = kind_of(r.u8()?);
+        let scope = scope_of(r.u8()?);
+        let level = r.u8()?;
+        let uses = r.u64()?;
+        let added = r.u64()?;
+        let changed = r.u64()?;
+        nodes.push(Node { id, title, kind, scope, level, uses, added, changed, text, path });
+    }
+    let mut edges = Vec::with_capacity(n_edges);
+    for _ in 0..n_edges {
+        let from = r.s()?;
+        let to = r.s()?;
+        let kind = edge_of(r.u8()?);
+        edges.push(Edge { from, to, kind });
+    }
+    let mut ix = FindIndex::default();
+    for map in [&mut ix.title, &mut ix.id, &mut ix.body, &mut ix.stem] {
+        let n = r.u32()? as usize;
+        for _ in 0..n {
+            let key = r.s()?;
+            let len = r.u32()? as usize;
+            let mut list = Vec::with_capacity(len);
+            for _ in 0..len {
+                list.push(r.u32()?);
+            }
+            map.insert(key, list);
+        }
+    }
+    let n_paths = r.u32()? as usize;
+    for _ in 0..n_paths {
+        ix.path.push(r.s()?);
+    }
+    if !r.done() {
+        return Err("snapshot has trailing bytes".into());
+    }
+    let mut graph = Graph { nodes, edges, total, truncated, lean, ..Graph::default() };
+    graph.reindex();
+    let _ = graph.finder.set(ix);
+    Ok(graph)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1244,6 +1570,40 @@ pub mod tests {
 
     fn edge(g: &Graph, from: &str, to: &str, kind: EdgeKind) -> bool {
         g.edges.iter().any(|e| e.from == from && e.to == to && e.kind == kind)
+    }
+
+    #[test]
+    fn snapshot_round_trip_keeps_find_answers_and_rejects_a_changed_signature() {
+        let (dir, ctx) = filled("snapshot");
+        let g = Graph::build_with(&ctx, &Opts::for_find());
+        let path = dir.join("graph-cache.pgs");
+        save_snapshot(&g, &path, 42).unwrap();
+        let loaded = load_snapshot(&path, 42).unwrap();
+        let ids = |graph: &Graph| graph.find("rust errors", 8, true).iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&g), ids(&loaded), "the snapshot answers the same find");
+        assert_eq!(g.nodes.len(), loaded.nodes.len());
+        assert!(load_snapshot(&path, 43).is_err(), "a changed signature invalidates the snapshot");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lean_graph_keeps_plain_finds_and_upgrades_for_paths() {
+        let (dir, ctx) = filled("lean");
+        let full = Graph::build_with(&ctx, &Opts::for_find());
+        let lean = Graph::build_lean(&ctx);
+        assert!(lean.lean && !full.lean);
+        assert!(!lean.nodes.iter().any(|n| n.kind == Kind::File || n.kind == Kind::Link));
+        let ids = |g: &Graph, q: &str| g.find(q, 8, true).iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let core = |v: Vec<String>| v.into_iter().filter(|id| !id.starts_with("f:") && !id.starts_with("u:")).collect::<Vec<_>>();
+        assert_eq!(core(ids(&full, "rust errors")), core(ids(&lean, "rust errors")), "waypoint and log hits need no derived nodes");
+        // The known cost of the lean build: a derived link can match a plain query. `cached_for_query` cannot see it
+        // from the query alone, so H8.3 must measure whether any of the bench facts lose a hit.
+        assert!(ids(&full, "rust errors").iter().any(|id| id.starts_with("u:")));
+        assert!(!ids(&full, "src/main.rs").is_empty());
+        assert!(ids(&lean, "src/main.rs").iter().all(|id| !id.starts_with("f:")), "no file node without the link pass");
+        let upgraded = upgrade(&ctx);
+        assert!(!upgraded.lean, "a path query gets the full graph");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1686,4 +2046,192 @@ pub mod tests {
         assert_eq!(crate::inbox::list(&ctx, false, None, 10).len(), 1, "no change, no second line");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn blob_reflections_isolate_namespaces_and_auto_promote_to_shared() {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-graph-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        let t1 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        assert_eq!(t1.scope, "blob:reviewer");
+        assert_eq!(t1.uses, 1);
+        assert!(blob_top_k(&ctx, "coder", "cargo fixture", 5).is_empty(), "unpromoted node stays isolated");
+        assert_eq!(blob_top_k(&ctx, "reviewer", "cargo fixture", 5).len(), 1);
+
+        let _ = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        let t3 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+        assert_eq!(t3.uses, 3);
+        assert!(t3.utility >= 0.80, "utility {}", t3.utility);
+        assert_eq!(t3.scope, "shared", "repeated confirmed triple auto-promotes to shared");
+
+        let shared_for_coder = blob_top_k(&ctx, "coder", "cargo fixture", 5);
+        assert_eq!(shared_for_coder.len(), 1);
+        assert_eq!(shared_for_coder[0].scope, "shared");
+
+        let g = Graph::build(&ctx);
+        assert!(g.nodes.iter().any(|n| n.id.starts_with("blob:") && n.text.contains("run fixture check")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Episodic Blob self-reflection triple stored in the Master Knowledge Graph (§8.2).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BlobTriple {
+    pub trigger: String,
+    pub cause: String,
+    pub rule: String,
+    pub uses: u32,
+    pub utility: f64,
+    pub scope: String,
+    pub updated_at: u64,
+}
+
+fn blob_reflections_path(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("memory").join("blob-reflections.json")
+}
+
+fn load_blob_reflections(ctx: &Ctx) -> Vec<BlobTriple> {
+    fs::read_to_string(blob_reflections_path(ctx))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<BlobTriple>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_blob_reflections(ctx: &Ctx, list: &[BlobTriple]) -> Result<(), String> {
+    let path = blob_reflections_path(ctx);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create memory dir: {}", e))?;
+    }
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(list).unwrap_or_default().as_bytes())
+        .map_err(|e| format!("cannot save blob reflections: {}", e))
+}
+
+/// Records and deduplicates one Blob self-reflection triple `(trigger, cause, rule)`.
+/// Confirmed rules (`uses >= 3 && utility >= 0.80`) automatically promote from `blob:<name>` to `shared`.
+pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str, rule: &str) -> Result<BlobTriple, String> {
+    let b = blob.trim().trim_start_matches('$').to_lowercase();
+    let tr = trigger.trim();
+    let ca = cause.trim();
+    let ru = rule.trim();
+    if b.is_empty() || tr.is_empty() || ru.is_empty() {
+        return Err("blob, trigger and rule must be non-empty".to_string());
+    }
+    let _lock = crate::fslock::Lock::take(&ctx.root, "blob-reflections.lock")?;
+    let mut all = load_blob_reflections(ctx);
+    let ts = now();
+    let own_scope = format!("blob:{}", b);
+    let idx = all.iter().position(|x| {
+        (x.scope == own_scope || x.scope == "shared")
+            && x.trigger.eq_ignore_ascii_case(tr)
+            && x.rule.eq_ignore_ascii_case(ru)
+    });
+    let updated = if let Some(i) = idx {
+        let entry = &mut all[i];
+        entry.uses = entry.uses.saturating_add(1);
+        entry.utility = (entry.utility * 0.85 + 0.35).min(1.0);
+        if !ca.is_empty() {
+            entry.cause = ca.to_string();
+        }
+        entry.updated_at = ts;
+        if entry.uses >= 3 && entry.utility >= 0.80 {
+            entry.scope = "shared".to_string();
+        }
+        entry.clone()
+    } else {
+        let item = BlobTriple {
+            trigger: tr.to_string(),
+            cause: ca.to_string(),
+            rule: ru.to_string(),
+            uses: 1,
+            utility: 0.60,
+            scope: own_scope,
+            updated_at: ts,
+        };
+        all.push(item.clone());
+        item
+    };
+    save_blob_reflections(ctx, &all)?;
+    Ok(updated)
+}
+
+/// Shared outcome-to-triple helper for post-turn (`agentchat`) and post-part (`clusters`) reflection (§8.2).
+pub fn record_outcome_reflection(ctx: &Ctx, blob: &str, task: &str, ok: bool, failure_detail: &str, output: &str) {
+    let trigger: String = task
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+    if trigger.is_empty() {
+        return;
+    }
+    let fail = failure_detail.trim();
+    let (cause, rule) = if !ok || !fail.is_empty() {
+        if fail == "stopped" {
+            return;
+        }
+        let c: String = crate::backend::first_line(if fail.is_empty() { "step failed" } else { fail }).chars().take(160).collect();
+        let r: String = format!("verify preconditions before retrying: {}", c).chars().take(180).collect();
+        (c, r)
+    } else {
+        let line: String = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect();
+        if line.len() < 16 {
+            return;
+        }
+        ("completed cleanly".to_string(), line)
+    };
+    let _ = record_blob_reflection(ctx, blob, &trigger, &cause, &rule);
+}
+
+/// Returns up to `k` highest-scoring Blob reflection triples visible to `blob` (its namespace plus `shared`),
+/// weighted by time-decayed utility and query token overlap.
+pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTriple> {
+    let b = blob.trim().trim_start_matches('$').to_lowercase();
+    let own_scope = format!("blob:{}", b);
+    let ts = now();
+    let q_words: HashSet<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut scored: Vec<(f64, BlobTriple)> = load_blob_reflections(ctx)
+        .into_iter()
+        .filter(|t| t.scope == own_scope || t.scope == "shared")
+        .map(|t| {
+            let age_days = ts.saturating_sub(t.updated_at) as f64 / (DAY as f64);
+            let decayed = t.utility * 0.99_f64.powf(age_days.max(0.0));
+            let hay = format!("{} {} {}", t.trigger, t.cause, t.rule).to_lowercase();
+            let hits = q_words.iter().filter(|w| hay.contains(w.as_str())).count() as f64;
+            let score = decayed + 0.25 * hits;
+            (score, t)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(k.clamp(1, 20)).map(|(_, t)| t).collect()
+}
+
+fn blob_nodes(ctx: &Ctx) -> Vec<Node> {
+    let rel_path = blob_reflections_path(ctx).to_string_lossy().to_string();
+    load_blob_reflections(ctx)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let shared = t.scope == "shared";
+            Node {
+                id: format!("blob:{}:{}", t.scope, i + 1),
+                title: t.trigger.clone(),
+                kind: if shared { Kind::Rule } else { Kind::Note },
+                scope: if shared { Scope::Global } else { Scope::Project },
+                level: if shared { 3 } else { 2 },
+                uses: t.uses as u64,
+                added: t.updated_at,
+                changed: t.updated_at,
+                text: format!("Trigger: {}\nCause: {}\nRule: {} (utility {:.2}, scope {})", t.trigger, t.cause, t.rule, t.utility, t.scope),
+                path: rel_path.clone(),
+            }
+        })
+        .collect()
 }

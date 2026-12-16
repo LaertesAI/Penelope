@@ -299,7 +299,7 @@ pub fn question_for(spec: &Spec, f: &Field) -> Question {
         None => (f.question.to_string(), f.opts.iter().map(|(l, d)| crate::ask::Opt { label: l.to_string(), description: d.to_string() }).collect()),
     };
     let goal = spec.get("goal").map(|g| format!("{}\n\n", g.chars().take(200).collect::<String>())).unwrap_or_default();
-    Question { question: format!("{}{}", if f.key == "goal" { String::new() } else { goal }, text), header: f.header.to_string(), options: opts, multi_select: f.multi, allow_text: true }
+    Question::plain(format!("{}{}", if f.key == "goal" { String::new() } else { goal }, text), f.header.to_string(), opts, f.multi, true)
 }
 
 /// Writes the answer to a field into the spec. A closed answer leaves it empty.
@@ -352,15 +352,13 @@ pub fn clarify_with(kind: Kind, request: &str, preset: &Map<String, Value>, inte
     if let Some(f) = spec.missing().first() {
         return Err(format!("NOT created. The field {} has no answer.", f.header));
     }
-    let ask_yes = Question {
-        question: format!("Create this {}: {}?\n{}", kind.name(), spec.title(), spec.summary()),
-        header: "Create?".to_string(),
+    let ask_yes = Question::plain(
+        format!("Create this {}: {}?\n{}", kind.name(), spec.title(), spec.summary()),
+        "Create?".to_string(),
         // the safe answer comes first, so the cursor opens on it
-        options: vec![crate::ask::Opt { label: "No, do not create".to_string(), description: "nothing is created".to_string() },
-                      crate::ask::Opt { label: "Yes, create it".to_string(), description: "write the spec into it and start".to_string() }],
-        multi_select: false,
-        allow_text: false,
-    };
+        vec![crate::ask::Opt { label: "No, do not create".to_string(), description: "nothing is created".to_string() },
+             crate::ask::Opt { label: "Yes, create it".to_string(), description: "write the spec into it and start".to_string() }],
+        false, false);
     match confirm(std::slice::from_ref(&ask_yes)) {
         Reply::Answers(a) if a.first().map(|a| a.labels.first().map(|l| l.starts_with("Yes")).unwrap_or(false)).unwrap_or(false) => {
             spec.confirmed = true;

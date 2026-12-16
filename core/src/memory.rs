@@ -130,9 +130,21 @@ fn default_map() -> Value {
     json!({"": {"title": "start", "signs": [], "children": []}})
 }
 
-/// The clean id of a path: lower case, spaces as dashes, empty parts dropped.
-fn clean_id(path: &str) -> String {
-    path.split('/').map(|p| p.trim().to_lowercase().replace(' ', "-")).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+/// The clean id of a path: lower case, spaces as dashes, empty/traversal/control parts dropped.
+pub(crate) fn clean_id(path: &str) -> String {
+    path.replace('\\', "/")
+        .split('/')
+        .map(|p| {
+            p.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_lowercase()
+                .replace(' ', "-")
+        })
+        .filter(|p| !p.is_empty() && p != "." && p != "..")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Creates the node and every missing parent in a map. Returns the clean id.
@@ -306,7 +318,7 @@ impl Memory {
         rows.sort();
         let mut out = String::new();
         for (id, n) in rows.into_iter().take(max) {
-            out.push_str(&format!("{} ({} notes) · memory_go \"{}\"\n", id, n, id.replace('/', " ")));
+            out.push_str(&format!("{} ({} {}) · memory_go \"{}\"\n", id, n, if n == 1 { "note" } else { "notes" }, id.replace('/', " ")));
         }
         out
     }
@@ -376,7 +388,9 @@ impl Memory {
     fn save(&mut self) -> Result<(), String> {
         self.write("map.json", serde_json::to_string_pretty(&self.map).unwrap().as_bytes())?;
         self.map_stamp = stamp_of(&self.dir.join("map.json"));
-        self.save_paths()
+        let saved = self.save_paths();
+        crate::mapdb::refresh(&self.dir); // the lookup map follows every write; a failure only delays it to the next lookup
+        saved
     }
 
     fn save_paths(&mut self) -> Result<(), String> {
@@ -409,7 +423,8 @@ impl Memory {
     }
 
     fn note_file(&self, id: &str) -> PathBuf {
-        let name = if id.is_empty() { "start".to_string() } else { id.replace('/', "__") };
+        let safe = clean_id(id);
+        let name = if safe.is_empty() { "start".to_string() } else { safe.replace('/', "__") };
         self.dir.join("notes").join(format!("{}.md", name))
     }
 
@@ -681,7 +696,7 @@ impl Memory {
         while let Some((id, depth)) = stack.pop() {
             let notes = read_text(&self.note_file(&id)).map(|b| b.lines().filter(|l| l.starts_with("- ")).count()).unwrap_or(0);
             let title = if id.is_empty() { "start".to_string() } else { id.rsplit('/').next().unwrap().to_string() };
-            out.push_str(&format!("{}{} ({} notes)\n", "  ".repeat(depth), title, notes));
+            out.push_str(&format!("{}{} ({} {})\n", "  ".repeat(depth), title, notes, if notes == 1 { "note" } else { "notes" }));
             let mut kids = self.children(&id);
             kids.sort();
             for k in kids.into_iter().rev() {
@@ -689,7 +704,7 @@ impl Memory {
             }
         }
         let n = self.paths.as_object().map(|m| m.len()).unwrap_or(0);
-        out.push_str(&format!("{} stored walks\n", n));
+        out.push_str(&format!("{} stored {}\n", n, if n == 1 { "walk" } else { "walks" }));
         out
     }
 }
@@ -727,7 +742,7 @@ mod tests {
         m.note("rust/errors", "No unwrap in library code.");
         m.note("rust/build", "cargo test --release is the fast check.");
         let index = m.index(10);
-        assert!(index.contains("rust/errors (2 notes)") && index.contains("rust/build (1 notes)") && !index.contains("anyhow"), "{}", index);
+        assert!(index.contains("rust/errors (2 notes)") && index.contains("rust/build (1 note)") && !index.contains("anyhow"), "{}", index);
         assert_eq!(m.forget("No unwrap in library code.").as_deref(), Some("rust/errors"));
         assert!(!m.notes_at("rust/errors").iter().any(|n| n.contains("unwrap")));
         assert!(m.forget("not there").is_none());

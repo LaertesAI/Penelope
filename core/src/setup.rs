@@ -34,13 +34,18 @@ fn text(input: &mut dyn BufRead, out: &mut dyn Write, question: &str, current: &
 fn model(input: &mut dyn BufRead, out: &mut dyn Write, title: &str, cfg: &Value, names: &[(&str, &str)]) -> Value {
     use crate::providers::{self, TABLE};
     let now = providers::of(cfg).map(|p| p.name).unwrap_or("custom");
-    let help: Vec<String> = TABLE.iter().map(|p| format!("{} ({}, {})", p.label, p.kind, providers::state_of(p))).collect();
-    let mut options: Vec<(&str, &str)> = TABLE.iter().zip(help.iter()).map(|(p, h)| (p.name, h.as_str())).collect();
+    let callable: Vec<&providers::Provider> = TABLE.iter().filter(|p| p.kind != "laertes").collect();
+    let help: Vec<String> = callable.iter().map(|p| format!("{} ({}, {})", p.label, p.kind, providers::state_of(p))).collect();
+    let mut options: Vec<(&str, &str)> = callable.iter().zip(help.iter()).map(|(p, h)| (p.name, h.as_str())).collect();
     options.push(("custom", "another address in the format of OpenAI"));
     let chosen = choose(input, out, &format!("{}: where does it run?", title), &options, now);
     if chosen == "claude-cli" {
-        let current = if now == "claude-cli" { cfg["model"].as_str().unwrap_or(names[0].0) } else { names[0].0 };
+        let same = now == "claude-cli";
+        let current = if same { cfg["model"].as_str().unwrap_or(names[0].0) } else { names[0].0 };
         let name = choose(input, out, &format!("{}: which model?", title), names, current);
+        if same && name == current {
+            return cfg.clone();
+        }
         let mut v = json!({"kind": "claude-cli", "model": name});
         let level = providers::default_effort("claude-cli", &name);
         if !level.is_empty() { v["effort"] = json!(level); }
@@ -62,7 +67,11 @@ fn model(input: &mut dyn BufRead, out: &mut dyn Write, title: &str, cfg: &Value,
     };
     let same = now == p.name;
     let name = text(input, out, "name of the model", if same { cfg["model"].as_str().unwrap_or(p.model) } else { p.model });
-    let _ = writeln!(out, "  key: {}{}", providers::state_of(p), if p.key_env.is_empty() { String::new() } else { format!(" in {}", p.key_env) });
+    let state = providers::state_of(p);
+    let _ = writeln!(out, "  key: {}{}", state, if p.key_env.is_empty() { String::new() } else { format!(" in {}", p.key_env) });
+    if state == "no key" {
+        let _ = writeln!(out, "  hint: run 'penelope login {}' or set {} before starting", p.name, p.key_env);
+    }
     if same {          // the same provider keeps its other fields, such as max_tokens
         let mut kept = cfg.clone();
         kept["model"] = json!(name);
@@ -97,7 +106,8 @@ pub fn wizard(input: &mut dyn BufRead, out: &mut dyn Write, mut cfg: Value) -> V
     cfg["run_policy"] = json!(choose(input, out, "Which commands run without a question?",
         &[("safe", "read-only and build commands, every other command asks"), ("all", "every command")], &cur(&cfg, "run_policy", "safe")));
     cfg["edit_policy"] = json!(choose(input, out, "May the main model change files without a question?",
-        &[("ask", "every change asks, one answer can allow all in the session"), ("all", "every change happens at once")], &cur(&cfg, "edit_policy", "ask")));
+        &[("ask", "every change asks, one answer can allow all in the session"), ("all", "every change happens at once"),
+          ("worktree", "changes go to a turn worktree; one judge verdict plus one apply question at the end")], &cur(&cfg, "edit_policy", "ask")));
     let search = choose(input, out, "Which source answers a web search?",
         &[("auto", "the search tool of the claude command if the weaker model runs there, else DuckDuckGo"), ("claude", "the search tool of the claude command"),
           ("duckduckgo", "no key, refuses after a few queries"), ("searxng", "your own SearXNG instance"), ("brave", "the Brave Search API with a key"), ("off", "no web search")],
@@ -110,7 +120,14 @@ pub fn wizard(input: &mut dyn BufRead, out: &mut dyn Write, mut cfg: Value) -> V
         _ => {}
     }
     cfg["search"] = search_cfg;
-    let _ = writeln!(out, "\nSettings:\n{}", serde_json::to_string_pretty(&cfg).unwrap());
+    let _ = writeln!(out, "\nSummary:");
+    let _ = writeln!(out, "  main      {} ({})", cfg["main"]["model"].as_str().unwrap_or("?"), cfg["main"]["kind"].as_str().unwrap_or("?"));
+    let _ = writeln!(out, "  weak      {} ({})", cfg["weak"]["model"].as_str().unwrap_or("?"), cfg["weak"]["kind"].as_str().unwrap_or("?"));
+    let _ = writeln!(out, "  policies  run={}, edit={}, privacy={}, delegate={}, search={}",
+                     cfg["run_policy"].as_str().unwrap_or("safe"), cfg["edit_policy"].as_str().unwrap_or("ask"),
+                     cfg["privacy"].as_str().unwrap_or("rules"), cfg["delegate"].as_str().unwrap_or("auto"),
+                     cfg["search"]["kind"].as_str().unwrap_or("auto"));
+    let _ = writeln!(out, "  next      run 'penelope' to start (or 'penelope doctor' to verify)");
     cfg
 }
 

@@ -18,6 +18,13 @@
 //!   the model. Exit code 2 marks the line as an error.
 //! - `user_prompt`: what the hook prints reaches the model as a note with the request. Exit code 2 refuses the prompt.
 //!
+//! Five more events belong to the orchestration of clusters: `part_done`, `part_failed`, `validator_fail`,
+//! `cluster_stuck` and `cluster_done`. The hook gets one JSON object on stdin (`event`, `cluster`, `profile`, `part`,
+//! `state`, `error`, `result`), and `match` names the part (`*` for all). Exit code 2 blocks and returns the hook's
+//! text to the orchestrator: a `part_done` hook refuses the part's result (the part fails with that text), a
+//! `validator_fail` hook adds its text to the feedback of the next round, the other events put the text into the
+//! cluster's memory and report stream and into the summary line. Any other exit code lets the cluster go on.
+//!
 //! `match` is a tool name, several names with `|`, or `*`. A hook over its `timeout` (default 30 s, at most 300 s) is
 //! killed with its children. Output over 4000 characters is cut. Commands run through the shell with the rights of the
 //! person, like the clipboard and `claude.command` settings: they come from `config.json`, never from the model.
@@ -192,6 +199,34 @@ pub fn user_prompt(ctx: &Ctx, prompt: &str) -> Result<String, String> {
     Ok(added.join("\n"))
 }
 
+/// The events of the orchestration of clusters.
+pub const ORCH_EVENTS: [&str; 5] = ["part_done", "part_failed", "validator_fail", "cluster_stuck", "cluster_done"];
+
+/// Runs the hooks of one orchestration event. `part` is the part the event is about, empty for a cluster event; a hook's
+/// `match` is compared with it. The first hook that exits with 2 stops the rest and its text comes back; a hook over its
+/// timeout is killed and does not block, a stuck hook must not stop a cluster.
+pub fn orchestration(ctx: &Ctx, event: &str, part: &str, payload: &Value) -> Option<String> {
+    if !ORCH_EVENTS.contains(&event) {
+        return None;
+    }
+    let list = hooks_for(ctx, event);
+    if list.is_empty() {
+        return None;
+    }
+    let mut input = payload.clone();
+    input["event"] = json!(event);
+    input["part"] = json!(part);
+    let cwd = cwd_of(payload);
+    for h in list.iter().filter(|h| matches(&h.matcher, part)) {
+        let o = run(h, event, part, &input, &cwd);
+        if o.code == 2 && !o.timed_out {
+            let why = if o.text.is_empty() { "no reason given".to_string() } else { o.text };
+            return Some(format!("The hook `{}` blocked on {}: {}", h.command, event, why));
+        }
+    }
+    None
+}
+
 /// The hooks as text for `/hooks` and `penelope hooks`.
 pub fn report(ctx: &Ctx) -> String {
     let mut out = String::new();
@@ -199,14 +234,14 @@ pub fn report(ctx: &Ctx) -> String {
         out.push_str("hooks are switched off (hooks_enabled is false)\n\n");
     }
     let mut n = 0;
-    for event in ["pre_tool", "post_tool", "user_prompt"] {
+    for event in ["pre_tool", "post_tool", "user_prompt", "part_done", "part_failed", "validator_fail", "cluster_stuck", "cluster_done"] {
         for h in hooks_for(ctx, event) {
             n += 1;
             out.push_str(&format!("{:<11} {:<14} {} (timeout {} s)\n", event, h.matcher, h.command, h.timeout));
         }
     }
     if n == 0 {
-        out.push_str("no hooks. Add them to config.json, for example:\n\n  \"hooks\": {\"pre_tool\": [{\"match\": \"run\", \"command\": \"./guard.sh\"}],\n             \"post_tool\": [{\"match\": \"write|edit\", \"command\": \"cargo fmt --check\"}]}\n\npre_tool: exit 2 blocks the call and the message goes to the model.\npost_tool: the output is added to the tool result.\nuser_prompt: the output goes to the model with the request; exit 2 refuses it.\n");
+        out.push_str("no hooks. Add them to config.json, for example:\n\n  \"hooks\": {\"pre_tool\": [{\"match\": \"run\", \"command\": \"./guard.sh\"}],\n             \"post_tool\": [{\"match\": \"write|edit\", \"command\": \"cargo fmt --check\"}]}\n\npre_tool: exit 2 blocks the call and the message goes to the model.\npost_tool: the output is added to the tool result.\nuser_prompt: the output goes to the model with the request; exit 2 refuses it.\npart_done, part_failed, validator_fail, cluster_stuck, cluster_done: cluster events; exit 2 returns the text to the orchestrator.\n");
     }
     out
 }
@@ -290,5 +325,26 @@ mod tests {
     fn the_matcher_takes_names_alternatives_and_a_star() {
         assert!(matches("*", "run") && matches("", "run") && matches("write|edit", "edit") && matches(" write | edit ", "edit"));
         assert!(!matches("write", "writer") && !matches("write|edit", "run"));
+    }
+
+    #[test]
+    fn an_orchestration_hook_gets_the_event_as_json_and_exit_2_returns_its_text() {
+        let copy = sh("cat > ev.json; echo 'no merge before review' >&2; exit 2", "findstr \"^\" > ev.json & (echo no merge before review) 1>&2 & exit 2");
+        let (dir, ctx) = ctx_with("orch", json!({"part_done": [{"match": "coder", "command": copy}], "cluster_done": [{"command": "exit 1"}]}));
+        let cwd = dir.to_string_lossy().to_string();
+        let said = orchestration(&ctx, "part_done", "coder", &json!({"cluster": "c1", "profile": "solo", "result": "done", "cwd": cwd})).unwrap();
+        assert!(said.contains("blocked on part_done: no merge before review"), "{}", said);
+        let seen: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ev.json")).unwrap()).unwrap();
+        assert_eq!((seen["event"].as_str(), seen["part"].as_str(), seen["cluster"].as_str()), (Some("part_done"), Some("coder"), Some("c1")));
+        // another part, another event, an exit code other than 2, and an unknown event do not block
+        assert!(orchestration(&ctx, "part_done", "tester", &json!({"cwd": cwd})).is_none());
+        assert!(orchestration(&ctx, "cluster_done", "", &json!({"cwd": cwd})).is_none());
+        assert!(orchestration(&ctx, "pre_tool", "coder", &json!({})).is_none());
+        let (_, mut off) = ctx_with("orchoff", json!({"cluster_done": [{"command": "echo x >&2; exit 2"}]}));
+        assert!(orchestration(&off, "cluster_done", "", &json!({})).is_some() || cfg!(windows));
+        off.cfg["hooks_enabled"] = json!(false);
+        assert!(orchestration(&off, "cluster_done", "", &json!({})).is_none());
+        assert!(report(&ctx).contains("part_done"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

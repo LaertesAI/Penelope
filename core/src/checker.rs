@@ -1125,6 +1125,13 @@ safe list (for example `pytest {{test}}`), or the user allows every command with
 /// Builds a job from the settings and passes the gate: the time budget, bubblewrap when `sandbox` is `bwrap`, and the
 /// permission of the commands.
 fn prepared(ctx: &Ctx, cwd: &str, test: &str, run: &str, module: &str) -> Result<Job, String> {
+    // Isolated turn (Ablauf 1): the check runs where the writes went.
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+    let cwd_owned;
+    let cwd = if crate::isolated::active(ctx) {
+        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
+        cwd_owned.as_str()
+    } else { cwd };
     let s = settings(ctx);
     let mut job = Job::new(&task_dir(cwd), test, run, module, s.timeout)?.budget(s.budget);
     if ctx.cfg["sandbox"].as_str().unwrap_or("off") == "bwrap" {

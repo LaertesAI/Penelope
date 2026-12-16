@@ -1,0 +1,32 @@
+# The agent of a hosted Laertes server. It polls the backend and keeps the local factories in step.
+# Install:  sudo useradd --system --create-home --home-dir /var/lib/penelope --shell /usr/sbin/nologin penelope
+#           sudo loginctl enable-linger penelope
+#           sudo install -d -m 0750 -o root -g penelope /etc/penelope
+#           sudo install -m 0640 -o root -g penelope agent.env /etc/penelope/agent.env
+#           sudo cp penelope-cloud-agent.service /etc/systemd/system/ && sudo systemctl enable --now penelope-cloud-agent
+# /etc/penelope/agent.env holds LAERTES_AGENT_TOKEN=lai_... and, for the user timers of the factories,
+# XDG_RUNTIME_DIR=/run/user/UID and DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/UID/bus (UID of `id -u penelope`).
+# Optional: LAERTES_API=https://laertes.ai
+# This unit must match penelope-cloud-agent.service in backend/cloud/templates/cloud/cloud-init.yaml of the web repository.
+[Unit]
+Description=Penelope cloud agent (hosted factories)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=penelope
+Group=penelope
+WorkingDirectory=/var/lib/penelope
+EnvironmentFile=/etc/penelope/agent.env
+Environment=HOME=/var/lib/penelope
+ExecStart=/usr/local/bin/penelope cloud agent
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/penelope
+
+[Install]
+WantedBy=multi-user.target

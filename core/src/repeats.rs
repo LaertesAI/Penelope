@@ -133,6 +133,12 @@ pub fn note(ctx: &Ctx, request: &str) -> Option<String> {
     line
 }
 
+/// How often a request like this one was counted, 0 when it was never seen. The same-request rule is the one of `note`.
+pub fn count_of(ctx: &Ctx, request: &str) -> u64 {
+    let Some(w) = countable(request) else { return 0 };
+    load(ctx).iter().filter(|i| overlap(&w, &item_words(i)) >= SAME).map(|i| i["count"].as_u64().unwrap_or(0)).max().unwrap_or(0)
+}
+
 /// True when a factory with a similar goal already exists: the line would only repeat what the person has.
 fn covered(ctx: &Ctx, w: &BTreeSet<String>) -> bool {
     crate::factories::goals(ctx).iter().any(|g| overlap(w, &words(g)) >= 0.5)

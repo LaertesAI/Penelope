@@ -42,6 +42,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     Value::Array(all.into_iter().filter(|t| {
         let name = t["name"].as_str().unwrap_or("");
         (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
+            && crate::agentchat::tool_visible(ctx, role, name)
     }).collect())
 }
 
@@ -68,7 +69,17 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// A cluster validator sets `PENELOPE_TOOL_LOG`: every call is then written there as one JSON line, so the cluster can
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
-    let result = call_raw_inner(ctx, name, a);
+    let result = {
+        // A raw output of a call with `"as": "handle"` is not written to a log that `read` or `cat` could open.
+        let _sealing = crate::handles::sealing(name, a);
+        call_raw_inner(ctx, name, a)
+    };
+    // `"as": "handle"` keeps the text out of the context (Hermes handles): the model gets a token line, and a call that
+    // made one taints nothing. The host budget still counts what the call sent.
+    let (result, handled) = crate::handles::seal_result(ctx, name, a, result);
+    // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
+    // call read taints the session in this one place, so no path can skip it.
+    if handled { crate::gates::observe_handle(name, a); } else { crate::gates::observe(ctx, name, a); }
     if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
         if !path.trim().is_empty() {
             let line = json!({"name": name, "args": a, "ok": result.is_ok(),
@@ -82,12 +93,24 @@ pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, Strin
             }
         }
     }
-    result
+    // A part of a cluster reads its mailbox and its steer note here, at the boundary between two calls. The tool log
+    // above keeps the result as the tool wrote it.
+    match result {
+        Ok(text) => {
+            let notes = crate::orch::current_notes(ctx);
+            Ok(if notes.is_empty() { text } else { format!("{}\n\n{}", text, notes) })
+        }
+        err => err,
+    }
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
+        return Err(refusal);
+    }
+    // The tables of the handles (key, sealed values, text of C >= 2) are out of reach of the structured tools too.
+    if let Some(refusal) = crate::protect::handle_tables_refusal(ctx, name, a) {
         return Err(refusal);
     }
     if let Some(refusal) = eval_record_refusal(ctx, name, a) {
@@ -122,6 +145,19 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "main".to_string());
             crate::inbox::send_message(ctx, &s("to"), &s("text"), &from)
         }
+        "agent_send" => crate::agentchat::tool_send(ctx, a),
+        "agent_replies" => crate::agentchat::tool_replies(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "agent_create" => crate::agentchat::tool_create(ctx, a),
+        "agent_configure" => crate::agentchat::tool_configure(ctx, a),
+        "agent_note" => crate::agentchat::tool_note(ctx, a),
+        "team_create" => crate::teams::tool_create(ctx, a),
+        "mesh_request" => crate::agentchat::tool_mesh_request(ctx, a),
+        "team_post" => crate::teams::tool_post(ctx, a),
+        "team_read" => crate::teams::tool_read(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "team_send" => crate::teams::tool_send(ctx, a),
+        "task_add" => crate::tasks::tool_add(ctx, a),
+        "task_list" => crate::tasks::tool_list(ctx, a).map(|t| tools::guard(ctx, &t)),
+        "task_done" => crate::tasks::tool_done(ctx, a),
         "read" => Ok(crate::files::read(ctx, &s("path"), n("offset"), n("limit"), &s("cwd"))),
         "write" => Ok(crate::files::write(ctx, &s("path"), &s("text"), &s("cwd"))),
         "edit" => {
@@ -141,6 +177,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "scout" => Ok(crate::scout::run(ctx, &s("task"), &s("cwd"))),
         "tree" => Ok(crate::files::tree(&s("dir"), n("depth"), &s("cwd"))),
         "outline" => Ok(crate::files::outline(ctx, &s("path"), &s("cwd"))),
+        "repo_map" => Ok(tools::guard(ctx, &crate::repomap::map_text_in(ctx, a["limit"].as_u64().unwrap_or(20) as usize, &s("cwd")))),
+        "graph_locate" => Ok(tools::guard(ctx, &crate::repomap::locate_in(ctx, &s("symbol"), &s("cwd")))),
         "lsp" => {
             // The eval task folder is the default cwd, as for every file tool.
             let mut args = a.clone();
@@ -155,15 +193,22 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "memory_note" => Ok(tools::memory_note_scope(ctx, &s("path"), &s("text"), &s("scope"))),
         "memory_forget" => Ok(tools::guard(ctx, &tools::memory_forget(ctx, &s("text"), &s("scope")))),
         "memory_map" => Ok(tools::guard(ctx, &tools::memory_map(ctx))),
+        "memory_lookup" => Ok(tools::guard(ctx, &tools::memory_lookup(ctx, &s("query"), a["budget"].as_u64().map(|b| b as usize), &a["open"]))),
         "memory_find" => Ok(tools::guard(ctx, &crate::graph::find_text(ctx, &s("query"), a["limit"].as_u64().unwrap_or(8) as usize))),
         "board_write" => crate::board::tool_write(ctx, a),
         "board_read" => crate::board::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
         "board_pin" => crate::board::tool_pin(ctx, a),
+        "board_send" => crate::board::tool_send(ctx, a),
+        "board_claim" => crate::board::tool_claim(ctx, a),
         "board_resolve" => crate::board::tool_resolve(ctx, a),
         "skill" => Ok(tools::guard(ctx, &crate::plugins::skill_body(ctx, &s("name")))),
+        "skill_new" if !ctx.cfg["skills"]["allow_skill_new"].as_bool().unwrap_or(false) => Err(
+            "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Do not retry. Keep the procedure in your answer or in a memory_note; the person can set skills.allow_skill_new to true to let a model write a skill by hand.".to_string()),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
         "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
-        "pr_create" => Ok(tools::pr_create(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"))),
+        "pr_create" => Ok(tools::pr_create_full(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"), a["push"].as_bool().unwrap_or(false))),
+        "pr_view" => Ok(crate::git::pr_view_tool(ctx, &s("pr"), &s("cwd"))),
+        "pr_merge" => Ok(crate::git::pr_merge_tool(ctx, &s("pr"), &s("method"), &s("cwd"))),
         "check" => Ok(tools::check(ctx, &s("claim"), &s("evidence"))),
         "verify_fix" => Ok(crate::checker::verify(ctx, a)),
         "scouts" => Ok(tools::scouts(ctx, &a["tasks"], &s("cwd"))),
@@ -186,7 +231,12 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
         "http_request" => Ok(tools::http_request(ctx, a)),
+        "json_query" if a["handle"].as_str().is_some_and(|h| !h.is_empty()) => crate::handles::json_query(ctx, &s("handle"), &s("pointer")),
+        "json_query" if s("path").is_empty() => Err("json_query needs a path or a handle".to_string()),
         "json_query" => Ok(tools::json_query(ctx, &s("path"), &s("pointer"))),
+        "regex_extract" => crate::handles::regex_extract(ctx, a),
+        "diff_handles" => crate::handles::diff_handles(ctx, a),
+        "handle_show" => crate::handles::handle_show(ctx, a),
         "git_diff" => Ok(tools::git_diff(ctx, &s("path"), a["staged"].as_bool().unwrap_or(false), &s("cwd"))),
         "clipboard" => Ok(tools::clipboard(ctx, &s("action"), &s("text"))),
         "agent" => Ok(tools::agent(ctx, a)),
@@ -204,6 +254,9 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_status" => Ok(crate::clusters::status_text(ctx, a["id"].as_str())),
         "cluster_kill" => Ok(crate::clusters::kill(ctx, &s("id"))),
         "cluster_dump" => Ok(crate::clusters::dump(ctx, &s("id"))),
+        "cluster_steer" => crate::clusters::steer(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_resume" => crate::clusters::resume(ctx, &s("id"), &s("part"), &s("text")),
+        "cluster_tail" => crate::clusters::part_tail(ctx, &s("id"), &s("part"), a["lines"].as_u64().unwrap_or(20) as usize),
         "cluster_respawn" => Ok(crate::clusters::respawn(ctx, &s("id"), &s("extra"))),
         // The permissions of a profile narrow an unattended run; a model may neither set, widen nor remove them here.
         "cluster_profile" if a["fields"].get("permissions").is_some() =>
@@ -226,8 +279,12 @@ pub fn set_root_given(given: bool) {
     ROOT_GIVEN.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Tools that take a file or folder in `path`, `dir` or `cwd`.
-const PATH_TOOLS: &[&str] = &["read", "find", "grep", "tree", "outline", "lsp", "json_query", "git_diff", "write", "edit", "unzip"];
+/// Tools that take a file or folder in `path`, `dir`, `cwd`, `test` or `files`.
+const PATH_TOOLS: &[&str] = &[
+    "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "json_query", "git_diff", "git_commit",
+    "write", "edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
+    "scout", "scouts",
+];
 
 fn settle(path: &std::path::Path) -> std::path::PathBuf {
     // Lexical `..` first, then the real path of the deepest part that exists, so a symlink cannot lead out.
@@ -288,12 +345,20 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
         }
     }
     let cwd = args["cwd"].as_str().unwrap_or("");
-    for field in ["path", "dir", "cwd", "archive", "into"] {
+    for field in ["path", "dir", "cwd", "archive", "into", "test"] {
         let Some(text) = args[field].as_str().filter(|t| !t.is_empty()) else { continue };
         let base = if field == "cwd" { "" } else { cwd };
         let resolved = settle(&crate::files::resolve(text, base));
         if !allowed.iter().any(|a| resolved.starts_with(a)) {
             return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
+        }
+    }
+    if let Some(files) = args["files"].as_array() {
+        for text in files.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()) {
+            let resolved = settle(&crate::files::resolve(text, cwd));
+            if !allowed.iter().any(|a| resolved.starts_with(a)) {
+                return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
+            }
         }
     }
     None
@@ -323,6 +388,12 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
+    if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
+        if !path.trim().is_empty() {
+            let _ = std::fs::write(path.trim(), std::process::id().to_string());
+        }
+    }
     // Fabrik-H8.2: optional warm-up. The first `memory_find` otherwise builds the graph in the request path.
     if std::env::var("PENELOPE_GRAPH_PREFETCH").as_deref() == Ok("1") {
         let _ = crate::graph::cached(ctx);
@@ -334,6 +405,10 @@ pub fn serve(ctx: &Ctx) {
     let mut mitos = false;
     // True after the client announced version 1 with the `attachments` feature; then a long result is a resource_link.
     let mut attach = false;
+    // A tool list with index entries for a client that does not speak Mitos (the claude command): `PENELOPE_TOOL_LIST`
+    // names it, `PENELOPE_CORE_TOOLS` adds tools with a full schema.
+    let list_model = lazy_model();
+    let mut lazy: Option<crate::tools::Lazy> = None;
     let mut input = stdin.lock();
     let mut raw: Vec<u8> = Vec::new();
     loop {
@@ -372,7 +447,11 @@ pub fn serve(ctx: &Ctx) {
             "ping" => json!({}),
             "tools/list" => {
                 let specs = tool_specs_for(ctx, &crate::route::current_role());
-                crate::mitos::tools_list(specs.as_array().map(Vec::as_slice).unwrap_or(&[]), mitos)
+                let specs = specs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                match &list_model {
+                    Some(m) if !mitos => json!({"tools": crate::calibrate::shape_tools(m, specs.to_vec(), String::new()).0}),
+                    _ => crate::mitos::tools_list(specs, mitos),
+                }
             }
             "mitos/describe" => {
                 let specs = tool_specs_for(ctx, &crate::route::current_role());
@@ -387,16 +466,37 @@ pub fn serve(ctx: &Ctx) {
                 }
             },
             "tools/call" => {
-                crate::gates::refresh_live();
+                // A new live turn opens the turn line of the flight recorder: this child process has no `begin_turn` of its own.
+                // A restarted or second child reads an emptied user text with a seq it has not seen: no second turn line.
+                if let Some(user) = crate::gates::refresh_live().filter(|u| !u.is_empty()) {
+                    crate::recorder::begin_turn(ctx, &user);
+                }
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = &msg["params"]["arguments"];
                 let role = crate::route::current_role();
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {
-                    Some(refusal) => (refusal, false),
-                    None => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
+                    Some(refusal) => {
+                        crate::recorder::note(ctx, name, args, &refusal, false);          // a refusal before the dispatch is a step too
+                        (refusal, false)
+                    }
+                    None => match &list_model {
+                        Some(m) if !mitos => {
+                            let l = lazy.get_or_insert_with(|| {
+                                let specs = tool_specs_for(ctx, &role);
+                                crate::tools::Lazy::new(m, specs.as_array().map(Vec::as_slice).unwrap_or(&[])).expect("an indexed list")
+                            });
+                            l.call(ctx, name, args, || crate::tools::dispatch_retry_plain(ctx, &role, name, args))
+                        }
+                        _ => crate::tools::dispatch_retry_plain(ctx, &role, name, args),
+                    },
                 };
-                let level = crate::attach::result_level(ctx, name, args);
+                // A handle line or a projection holds no outside text: the level is the handle's, not the tool's.
+                let level = match crate::handles::result_level(ctx, name, args) {
+                    Some(l) if ok => l,
+                    Some(_) => crate::mitos::origin_level(name),
+                    None => crate::attach::result_level(ctx, name, args),
+                };
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {
@@ -408,6 +508,13 @@ pub fn serve(ctx: &Ctx) {
         let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
         let _ = out.flush();
     }
+}
+
+/// The model setting of an MCP process that serves index entries, from the environment; None for the full list.
+fn lazy_model() -> Option<Value> {
+    let list = std::env::var("PENELOPE_TOOL_LIST").ok().filter(|l| crate::calibrate::indexed_list(l))?;
+    let core: Vec<String> = std::env::var("PENELOPE_CORE_TOOLS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+    Some(json!({"tool_list": list, "core_tools": core}))
 }
 
 #[cfg(test)]
@@ -536,5 +643,20 @@ mod tests {
         })).unwrap();
         assert!(out.contains("5 bytes") && out.contains("a.txt"), "{}", out);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_sandbox_covers_run_git_commit_and_verify_fix() {
+        let dir = temp("root-sandbox");
+        let outside = std::env::temp_dir().join(format!("penelope-outside-{}", std::process::id()));
+        let _ = fs::create_dir_all(&outside);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let out_str = outside.to_string_lossy().to_string();
+        assert!(outside_root_refusal(&ctx, "run", &json!({"command": "echo hi", "cwd": out_str}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "git_commit", &json!({"files": [outside.join("a.txt").to_string_lossy()]}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "verify_fix", &json!({"test": outside.join("t.rs").to_string_lossy()}), true).is_some());
+        assert!(outside_root_refusal(&ctx, "run", &json!({"command": "echo hi", "cwd": dir.to_string_lossy()}), true).is_none());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

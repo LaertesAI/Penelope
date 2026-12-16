@@ -14,7 +14,9 @@ use ratatui::Frame;
 /// Added lines. The palette of a mod has no green, so this one stays fixed.
 const GREEN: art::Rgb = (0x7F, 0xD1, 0x8B);
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Smooth Loom shuttle wave frames (replaces generic Braille spinner and respects reduced motion & ASCII mode).
+const LOOM_PULSE: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▄", "▂"];
+const LOOM_PULSE_ASCII: [&str; 8] = ["~", "-", "=", "^", "=", "-", "_", "-"];
 
 pub(super) fn fg(c: art::Rgb) -> Style {
     Style::default().fg(col(c))
@@ -54,7 +56,11 @@ pub(super) fn fill(f: &mut Frame, area: Rect, bg: art::Rgb) {
 }
 
 fn spinner(app: &App) -> &'static str {
-    SPINNER[(app.tick as usize) % SPINNER.len()]
+    let frames = if weave::ascii(&app.ctx.cfg) { &LOOM_PULSE_ASCII } else { &LOOM_PULSE };
+    if weave::reduced(&app.ctx.cfg) {
+        return frames[0];
+    }
+    frames[((app.tick / 2) as usize) % frames.len()]
 }
 
 fn model_line(app: &App, weak: bool) -> (String, String) {
@@ -95,7 +101,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// A path with the home folder written as `~`, so that no screen picture shows the name of the account.
 fn tilde(path: &str) -> String {
     let home = penelope_core::platform::home_str();
-    if !home.is_empty() && path.starts_with(&home) { format!("~{}", &path[home.len()..]) } else { path.to_string() }
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() { return path.to_string(); }
+    if path == home {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') { format!("~{}", rest) } else { path.to_string() }
+    } else {
+        path.to_string()
+    }
 }
 
 /// The stored sessions as tabs, oldest on the left. The open one is marked. A session without an answer yet shows as "new".
@@ -108,7 +122,8 @@ fn tabs(f: &mut Frame, app: &App, area: Rect) {
         labels.push((" + new ".to_string(), true));
     }
     let hint = "f2 list · f3 f4 change ";
-    let room = (area.width as usize).saturating_sub(hint.len() + 2);
+    let hint_w = width(hint);
+    let room = (area.width as usize).saturating_sub(hint_w + 2);
     let at = labels.iter().position(|(_, on)| *on).unwrap_or(0);
     let (mut first, mut last, mut used) = (at, at, width(&labels[at].0));
     loop {                                                   // grow the window to both sides while it fits
@@ -131,29 +146,37 @@ fn tabs(f: &mut Frame, app: &App, area: Rect) {
         put(f, area, x, area.y, label, if *on_tab { on(INK, CLAY).add_modifier(Modifier::BOLD) } else { on(ASH, NIGHT) });
         x += width(label) as u16;
     }
-    put(f, area, area.right().saturating_sub(hint.len() as u16), area.y, hint, on(DIM, NIGHT));
+    put(f, area, area.right().saturating_sub(hint_w as u16), area.y, hint, on(DIM, NIGHT));
 }
 
 /// The same for a text that holds a path somewhere inside.
 fn tilde_all(text: &str) -> String {
     let home = penelope_core::platform::home_str();
-    if home.len() > 1 { text.replace(&home, "~") } else { text.to_string() }
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.len() <= 1 { return text.to_string(); }
+    text.replace(&format!("{}/", home), "~/").replace(&format!("{}\\", home), "~\\")
 }
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
     let cwd = tilde(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
     let right = format!("penelope {}", env!("CARGO_PKG_VERSION"));
-    // The inbox counter sits right of the folder; the folder gives it room.
+    let model = app.footer_label();
+    let policy = penelope_core::mode::current(&app.ctx);
+    let badge = if policy != "auto" && !policy.is_empty() { format!("[{}] ", policy) } else { String::new() };
+    let full = format!("{}{}", badge, model);
+    // The inbox counter sits right of the folder; the folder reserves room for both it and the model badge.
     let mark = if app.inbox_unread > 0 { format!("✉ {}", app.inbox_unread) } else { String::new() };
-    let reserved = if mark.is_empty() { 0 } else { width(&mark) + 3 };
-    let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved));
+    let reserved = (if mark.is_empty() { 0 } else { width(&mark) + 3 }) + width(&full) + 4;
+    let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved).max(12));
     put(f, area, area.x + 2, area.y, &shown, fg(DIM));
     put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
     // The model and its effort sit left of the version, so an effort change shows at once.
-    let model = app.footer_label();
-    let at = area.right().saturating_sub((width(&right) + width(&model) + 6) as u16);
-    if at > area.x + 2 + width(&cwd).min(12) as u16 {
-        put(f, area, at, area.y, &model, fg(SEA));
+    let at = area.right().saturating_sub((width(&right) + width(&full) + 6) as u16);
+    if at > area.x + 2 + width(&shown) as u16 + (if mark.is_empty() { 1 } else { width(&mark) as u16 + 4 }) {
+        if !badge.is_empty() {
+            put(f, area, at, area.y, &badge, bold(CLAY));
+        }
+        put(f, area, at + width(&badge) as u16, area.y, &model, fg(SEA));
     }
     if !mark.is_empty() {
         put(f, area, area.x + 2 + width(&shown) as u16 + 2, area.y, &mark, bold(CLAY).bg(col(NIGHT)));
@@ -235,11 +258,27 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
         // no status line: the toast, the spinner and the learning line stay out
     } else if let Some(text) = toast {
         let text = clip(text, (area.width as usize).saturating_sub(4));
-        put(f, area, area.x + 2, area.y, &text, fg(ASH));
+        let lower = text.to_lowercase();
+        let colour = if lower.starts_with("not ") || lower.contains("failed") || lower.contains("error") || lower.contains("missing ") {
+            RED
+        } else if lower.contains("warning") || lower.contains("not configured") {
+            CLAY
+        } else {
+            ASH
+        };
+        put(f, area, area.x + 2, area.y, &text, fg(colour));
         used = width(&text) + 4;
     } else if let Some(since) = app.busy {
         let working = app.mood() == Mood::Working;
-        let text = format!("{} {} {}s", spinner(app), if working { "a tool runs" } else { "Penelope thinks" }, since.elapsed().as_secs());
+        let est_tok = app.live_chars / 4;
+        let tok_part = if est_tok > 0 { format!(" · ~{} tok", num(est_tok)) } else { String::new() };
+        let text = format!(
+            "{} {} {}s{}",
+            spinner(app),
+            if working { "a tool runs" } else { "Penelope thinks" },
+            since.elapsed().as_secs(),
+            tok_part
+        );
         put(f, area, area.x + 2, area.y, &text, fg(SEA));
         put(f, area, area.x + 4 + width(&text) as u16, area.y, "esc stops", fg(DIM));
         used = width(&text) + 15;
@@ -251,13 +290,22 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
     if app.ui.hidden("hints") {
         return;
     }
-    let parts = [("enter", "send"), ("alt+enter", "new line"), ("/", "commands"), ("ctrl+p", "palette"), ("f5", "new"), ("f6", "delete"), ("f1", "help")];
-    let total: usize = parts.iter().map(|(k, v)| k.len() + v.len() + 4).sum::<usize>() - 2;
-    if used + total + 2 > area.width as usize {
+    let parts = [("enter", "send"), ("alt+enter", "new line"), ("/", "commands"), ("ctrl+p", "palette"), ("f1", "help"), ("f5", "new"), ("f6", "delete")];
+    let avail = (area.width as usize).saturating_sub(used + 2);
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    let mut total = 0usize;
+    for (k, v) in parts {
+        let piece = k.len() + v.len() + 1 + if kept.is_empty() { 0 } else { 3 };
+        if total + piece <= avail {
+            total += piece;
+            kept.push((k, v));
+        }
+    }
+    if kept.is_empty() {
         return;
     }
-    let mut x = area.right() - total as u16 - 1;
-    for (k, v) in parts {
+    let mut x = area.right().saturating_sub(total as u16 + 1);
+    for (k, v) in kept {
         put(f, area, x, area.y, k, fg(ASH));
         put(f, area, x + k.len() as u16 + 1, area.y, v, fg(DIM));
         x += (k.len() + v.len() + 4) as u16;
@@ -281,8 +329,10 @@ fn slash_popup(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit:
         fill(f, rect, if chosen { CLAY } else { RAISED });
         let (name, help) = if chosen { (on(INK, CLAY).add_modifier(Modifier::BOLD), on(INK, CLAY)) } else { (on(CLAY, RAISED), on(ASH, RAISED)) };
         put(f, rect, x + 2, y, cmd.name, name);
-        put(f, rect, x + 14, y, cmd.help, help);
-        if !cmd.key.is_empty() && w as usize > 30 + cmd.help.len() + cmd.key.len() {
+        let key_w = if cmd.key.is_empty() { 0 } else { cmd.key.len() + 3 };
+        let help_w = (w as usize).saturating_sub(17 + key_w);
+        put(f, rect, x + 16, y, &clip(cmd.help, help_w), help);
+        if !cmd.key.is_empty() && w as usize > 24 + cmd.key.len() {
             put(f, rect, rect.right() - cmd.key.len() as u16 - 2, y, cmd.key, help);
         }
     }
@@ -333,6 +383,12 @@ fn home(f: &mut Frame, app: &App, area: Rect) {
     let bottom = (y + 4 + (input_rows(&app.input, app.cursor, (w as usize).saturating_sub(4)).0.len().min(8) as u16 - 1)).min(area.bottom() - 1);
     let top = input_box(f, app, x, bottom, w, area.y, !show_side);
     hints(f, app, Rect::new(x, bottom, w, 1));
+    if !app.ui.hidden("status") && bottom + 1 < area.bottom() {
+        if let Some(warn) = app.readiness_hint() {
+            let line = clip(&warn, (w as usize).saturating_sub(4));
+            put(f, area, x + w.saturating_sub(width(&line) as u16) / 2, bottom + 1, &line, fg(CLAY));
+        }
+    }
     slash_popup(f, app, x, top, w, area.y);
 }
 
@@ -522,8 +578,6 @@ fn finished_steps(app: &App) -> usize {
 /// look different. Below it the tail of the model's thinking, when the provider streams it.
 pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
     let look = look_of(app);
-    let params = weave::Params { look, tick: app.tick, width: w.saturating_sub(2), steps: finished_steps(app), reduced: weave::reduced(&app.ctx.cfg), ascii: weave::ascii(&app.ctx.cfg) };
-    let rows = weave::frame(&params);
     let phase = match look {
         Look::Waiting => "waiting for you".to_string(),
         Look::Tool => "a tool runs".to_string(),
@@ -531,12 +585,16 @@ pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
         Look::Error => "a thread broke".to_string(),
         Look::Thinking => LOOM_PHASES[(secs / 3) as usize % LOOM_PHASES.len()].to_string(),
     };
+    let label = format!("  {} · {}s", phase, secs);
+    let loom_w = w.saturating_sub(width(&label) + 2).max(12);
+    let params = weave::Params { look, tick: app.tick, width: loom_w, steps: finished_steps(app), reduced: weave::reduced(&app.ctx.cfg), ascii: weave::ascii(&app.ctx.cfg) };
+    let rows = weave::frame(&params);
     let mut out: Vec<Line<'static>> = Vec::new();
     let shed = if rows.len() == 1 { 0 } else { 1 };
     for (i, row) in rows.iter().enumerate() {
         let mut spans = weave_line(row);
         if i == shed {
-            spans.push(Span::styled(format!("  {} · {}s", phase, secs), fg(ASH)));
+            spans.push(Span::styled(label.clone(), fg(ASH)));
         }
         out.push(Line::from(spans));
     }
@@ -616,7 +674,7 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
         if !collapsed {
             for (key, value, colour) in rows {
                 put(f, inner, x, y, &key, on(ASH, NIGHT));
-                let vx = x + if key.is_empty() { 0 } else { 9 };
+                let vx = x + if key.is_empty() { 0 } else { 10 };
                 put(f, inner, vx, y, &clip(&value, (inner.right().saturating_sub(vx)) as usize), on(colour, NIGHT));
                 y += 1;
             }
@@ -812,7 +870,7 @@ fn plugin_rows(app: &App) -> Vec<Row> {
         ("cursor".into(), if app.side.cursor { "● own cursor".into() } else { "○ no cursor command".into() }, if app.side.cursor { SEA } else { DIM }),
         ("plugins".into(), format!("{}", app.side.plugins), PAPER),
         ("clusters".into(), if app.side.clusters > 0 { format!("{} working", app.side.clusters) } else { "none working".to_string() }, if app.side.clusters > 0 { CLAY } else { DIM }),
-        ("policy".into(), app.ctx.cfg["run_policy"].as_str().unwrap_or("safe").to_string(), PAPER),
+        ("access".into(), penelope_core::access::current(&app.ctx.cfg).to_string(), PAPER),
     ]
 }
 
@@ -831,10 +889,10 @@ pub(super) fn dialog(f: &mut Frame, area: Rect, title: &str, want_w: u16, want_h
 
 fn provider_state(p: &penelope_core::providers::Provider, claude: &str) -> (&'static str, art::Rgb) {
     if p.kind == "laertes" {
-        return ("in training", GOLD);
+        return if penelope_core::cloud::gateway_key().is_some() { ("key set", GOLD) } else { ("no key", CLAY) };
     }
     if p.name == "claude-cli" {
-        let signed = claude.contains("signed in");
+        let signed = claude.starts_with("claude: signed in");
         return (if signed { "signed in" } else { "no login" }, if signed { SEA } else { CLAY });
     }
     if p.key_optional {
@@ -895,7 +953,7 @@ fn providers_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, target: &s
     let detail = format!("{} · example {} · {}", base, p.model, p.note);
     put(f, inner, inner.x, inner.bottom().saturating_sub(2), &clip(&detail, inner.width as usize), on(DIM, RAISED));
     let hint = if p.kind == "claude-cli" { "enter signs in with the official claude command" }
-        else if p.kind == "laertes" { "this family is in training" }
+        else if p.kind == "laertes" { "enter uses the key of penelope cloud login, tokens count against the plan" }
         else { "enter opens the masked API-key window" };
     put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip(hint, inner.width.saturating_sub(20) as usize), on(CLAY, RAISED));
     put(f, inner, inner.right().saturating_sub(19), inner.bottom().saturating_sub(1), "tab main/weak · esc", on(DIM, RAISED));
@@ -953,12 +1011,14 @@ fn plugins_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, scroll: usiz
         let y = inner.y + 3 + i as u16;
         let chosen = first + i == sel.min(matches.len().saturating_sub(1));
         let bg = if chosen { NIGHT } else { RAISED };
-        fill(f, Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1), bg);
+        fill(f, Rect::new(inner.x.saturating_sub(1), y, list_w + 1, 1), bg);
         put(f, inner, inner.x, y, if entry.allow { "●" } else { "○" }, on(if entry.allow { SEA } else { CLAY }, bg));
         put(f, inner, inner.x + 2, y, &clip(&entry.name, 28), on(PAPER, bg).add_modifier(if chosen { Modifier::BOLD } else { Modifier::empty() }));
         let counts = format!("{}c {}s {}m", entry.commands.len(), entry.skills.len(), entry.servers.len());
         put(f, inner, inner.x + 32, y, &clip(&counts, list_w.saturating_sub(34) as usize), on(DIM, bg));
     }
+    put(f, inner, inner.x, inner.bottom().saturating_sub(1),
+        &clip("↑↓ · type filters · tab view · enter commands · A allow · U update · XX remove · esc", inner.width as usize), on(CLAY, RAISED));
     let Some(entry) = matches.get(sel.min(matches.len().saturating_sub(1))).and_then(|i| entries.get(*i)) else { return; };
     let x = inner.x + list_w + 2;
     let detail_w = inner.right().saturating_sub(x);
@@ -993,8 +1053,6 @@ fn plugins_dialog(f: &mut Frame, app: &App, area: Rect, sel: usize, scroll: usiz
         line(&mut y, "MCP servers", CLAY);
         for name in entry.servers.iter().take(4) { line(&mut y, name, ASH); }
     }
-    put(f, inner, inner.x, inner.bottom().saturating_sub(1),
-        "↑↓ · type filters · tab view · enter commands · A allow · U update · XX remove · esc", on(CLAY, RAISED));
 }
 
 fn plugin_commands_dialog(f: &mut Frame, app: &App, area: Rect, plugin: &str, sel: usize, scroll: usize) {
@@ -1098,10 +1156,10 @@ fn api_key_dialog(f: &mut Frame, app: &App, area: Rect, label: &str, input: &[ch
     } else {
         let first: String = input.iter().take(4).collect();
         let rest = input.len().saturating_sub(4).min(32);
-        format!("{}{}", first, "•".repeat(rest.max(1)))
+        format!("{}{}", first, "•".repeat(rest))
     };
     put(f, inner, inner.x, inner.y + 2, &masked, on(if input.is_empty() { DIM } else { PAPER }, RAISED));
-    let at = (cursor.min(input.len()).min(4)) as u16;
+    let at = (cursor.min(input.len()).min(36)) as u16;
     f.set_cursor_position(Position::new(inner.x + at, inner.y + 2));
     if !error.is_empty() {
         put(f, inner, inner.x, inner.y + 4, &clip(error, inner.width as usize), on(RED, RAISED));
@@ -1149,7 +1207,8 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 let row = Rect::new(inner.x.saturating_sub(1), y, inner.width + 2, 1);
                 fill(f, row, bg);
                 put(f, row, inner.x, y, cmd.name, on(name, bg).add_modifier(Modifier::BOLD));
-                put(f, row, inner.x + 11, y, &clip(cmd.help, (inner.width as usize).saturating_sub(13 + cmd.key.len())), on(help, bg));
+                let key_w = if cmd.key.is_empty() { 0 } else { cmd.key.len() + 2 };
+                put(f, row, inner.x + 15, y, &clip(cmd.help, (inner.width as usize).saturating_sub(16 + key_w)), on(help, bg));
                 put(f, row, inner.right().saturating_sub(cmd.key.len() as u16), y, cmd.key, on(if chosen { INK } else { DIM }, bg));
             }
         }
@@ -1161,8 +1220,9 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 lines.push((None, provider, n));
                 for i in first..first + n { lines.push((Some(i), String::new(), 0)); }
             }
-            let shown = 20usize;
-            let inner = dialog(f, area, &format!("Models · {}", target_label(target)), 84, lines.len().min(shown) as u16 + 10);
+            let want = lines.len().min(20);
+            let inner = dialog(f, area, &format!("Models · {}", target_label(target)), 84, want as u16 + 10);
+            let shown = (inner.height as usize).saturating_sub(4).max(1);
             let current = target_value(app, target)["model"].as_str().unwrap_or("?").to_string();
             let current_levels = app.model_efforts(target, &current);
             let current_effort = if current_levels.is_empty() { "no effort".to_string() }
@@ -1196,7 +1256,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
                 let effort = app.provider_efforts(row_provider, name).join(" ");
                 put(f, inner, inner.x + 59, y, &clip(if effort.is_empty() { "no effort" } else { &effort }, 24), on(DIM, bg));
             }
-            let (selected_provider, selected) = rows.get(*sel).cloned().unwrap_or_default();
+            let (selected_provider, selected) = rows.get(at).cloned().unwrap_or_default();
             let selected_label = app.model_cache.get(&selected_provider).and_then(|list| list.iter().find(|m| m.id == selected)).map(|m| m.label.clone())
                 .or_else(|| penelope_core::providers::models(&selected_provider).iter().find(|m| m.id == selected).map(|m| m.label.to_string()))
                 .unwrap_or_else(|| selected.clone());
@@ -1211,14 +1271,14 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             for l in lines {
                 rows.extend(wrap_plain(l, inner.width as usize));
             }
-            let h = inner.height as usize;
+            let h = inner.height.saturating_sub(1).max(1) as usize;
             let start = (*scroll).min(rows.len().saturating_sub(h));
             for (i, row) in rows.iter().skip(start).take(h).enumerate() {
                 put(f, inner, inner.x, inner.y + i as u16, row, on(PAPER, RAISED));
             }
             if rows.len() > h {
                 let more = format!("{} to {} of {} · up and down scroll", start + 1, (start + h).min(rows.len()), rows.len());
-                put(f, inner, inner.x, inner.bottom(), &more, on(DIM, RAISED));
+                put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip(&more, inner.width as usize), on(DIM, RAISED));
             }
         }
         Overlay::Question { question, options, sel, .. } => {
@@ -1244,19 +1304,17 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
         Overlay::Ask { dialog, .. } => super::ask::draw(f, area, dialog, penelope_core::ask::now_secs()),
         Overlay::Sessions { sel, archived, ask } => super::sessions_ui::draw(f, area, app, *sel, *archived, ask),
         Overlay::Graph(view) => super::graph::draw(f, area, view),
-        Overlay::Brain { scroll } => {
-            let body = penelope_core::brain::ascii(&app.ctx);
-            let lines: Vec<&str> = body.lines().collect();
+        Overlay::Brain { lines, scroll } => {
             let widest = lines.iter().map(|l| width(l)).max().unwrap_or(40) as u16;
             let inner = dialog(f, area, "The brain · the memory map as a graph", (widest + 6).clamp(56, 104), lines.len() as u16 + 7);
-            let h = inner.height as usize;
+            let h = inner.height.saturating_sub(1).max(1) as usize;
             let start = (*scroll).min(lines.len().saturating_sub(h));
             for (i, line) in lines.iter().skip(start).take(h).enumerate() {
                 let colour = if line.contains('●') { CLAY } else if line.contains('○') { DIM }
                     else if line.contains("waypoints") { SEA } else if line.starts_with("The same") { SEA } else { ASH };
                 put(f, inner, inner.x, inner.y + i as u16, &clip(line, inner.width as usize), on(colour, RAISED));
             }
-            put(f, inner, inner.x, inner.bottom(), "w writes an Obsidian vault · up/down scroll · a full note: penelope memory go", on(DIM, RAISED));
+            put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip("w writes an Obsidian vault · up/down scroll · a full note: penelope memory go", inner.width as usize), on(DIM, RAISED));
         }
         Overlay::Approve { command, cwd, file, diff, .. } => {
             let widest = diff.iter().map(|l| width(l)).max().unwrap_or(0) as u16;

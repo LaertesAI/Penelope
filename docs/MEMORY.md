@@ -2,6 +2,90 @@
 
 Measured on 2026-11-28 with `cli/tests/data/memory_bench.py` against synthetic stores. No model is called. The owner's real memory is never read.
 
+## Tokens per lookup (1.12.2026)
+
+What a model pays in tokens when it reads memory, before and after the memory map (`core/src/mapdb.rs`). Tokens are characters divided by 4, rounded up, the estimate of `core/src/timing.rs`; a real tokenizer differs by 10 to 30 percent but the same way before and after. No model is called.
+
+### Store and questions
+
+`cli/tests/data/memory_tokens_bench.py` builds 300 waypoints in 15 domains, 2,000 notes (60 of them facts with a unique value), 12 shared rules, 28 tool lessons (8 written as near duplicates of others) and 5 Kerkis logs of 100 entries (12 facts). 82 questions: 60 about a note fact (kind A uses the words of the note, B names the attribute with a synonym, C gives topic and attribute without the domain, so the topic matches 15 waypoints), 12 about a log fact, 10 that nothing answers. A hit means the answer value is in the output. "Flow" is what a model does: `memory_find`, then `memory_go` on the first waypoint when the find line does not hold the answer.
+
+```
+python3 cli/tests/data/memory_tokens_bench.py --old OLD_BIN --new NEW_BIN --dir /abs/path/store --json result.json
+```
+
+### Result
+
+| per question, 82 questions | tokens mean | tokens p95 | hit A / B / C (note facts) | hit, log facts | answer to the 10 unanswerable | latency p50 / p95 ms (CLI process) |
+|---|---|---|---|---|---|---|
+| `memory_go` before | 258 | 348 | 1.00 / 1.00 / 0.40 | 0.00 | 10 of 10 return notes | 4.7 / 5.8 |
+| `memory_find` before | 339 | 412 | 0.95 / 0.10 / 0.80 | 0.00 | 1 of 10 | 16.1 / 17.8 |
+| find, then go, before | 421 | 707 | 1.00 / 1.00 / 0.90 | 0.00 | 1 of 10 | 16.7 / 21.8 |
+| `memory lookup` after, budget 160 (default) | 77 | 160 | 1.00 / 1.00 / 0.95 | 1.00 | 1 of 10 | 5.2 / 7.4 |
+| `memory lookup`, budget 80 | 50 | 82 | 1.00 / 1.00 / 0.90 | 1.00 | 1 of 10 | 4.7 / 5.7 |
+| `memory lookup`, budget 320 | 89 | 216 | 1.00 / 1.00 / 0.95 | 1.00 | 1 of 10 | 5.2 / 6.3 |
+
+Against the flow a model follows today, a default lookup uses 82 percent fewer tokens (421 to 77) and finds more facts: the old flow cannot reach cluster logs from the built-in tools, and kind C drops from 0.90 to 0.95. Against the single call `memory_go` it is 70 percent fewer (258 to 77). The one false answer to an unanswerable question is a line that shares two common words with the question; the old `memory_go` returns notes for every question.
+
+Kerkis server, 12 log questions, tokens per answer: `memory_find` (JSON pointers) plus `memory_get` 601, compact `memory_find` 38 (94 percent fewer), hit 1.00 both. Warm latency of the compact call is 2.3 ms against 0.2 ms for the cached graph: the map compares the file stamps at the start of every call.
+
+Memory text of a prompt (`penelope memory block`; 9 requests, lessons, area list, standing rules, notes for the request): 673 tokens mean (759 max) before, 338 (454 max) after, a drop of 50 percent. Without any hit, a prompt carries 540 tokens before and 254 after (53 percent fewer). The new tool costs 118 tokens of description and schema in the tool list; `memory_go` costs 89 and `memory_find` 109, and both stay.
+
+At scale (`memory_bench.py` stores, one question): 10,000 notes, warm lookup 12 ms against 109 ms for `memory find`; 50,000 notes, 44 ms against 598 ms. The first lookup builds the map once: 52 ms at 2,500 rows, 0.37 s at 10,000 notes, 1.9 s at 50,000. A `memory note` costs 3.5 to 5.1 ms at 1,000 notes, 16 to 24 ms at 10,000, 75 to 105 ms at 50,000 (the map update). The database is 1.0 MB for the 2,500-row store, 8.3 MB at 10,000 notes, 40 MB at 50,000.
+
+Not remeasured: the whiteboard index (369 tokens worst case, [`WHITEBOARD.md`](WHITEBOARD.md)); it is off by default and was left unchanged.
+
+### What was wrong before
+
+1. A prompt carried 540 tokens of memory in every turn without a hit: 900 characters of tool lessons (near duplicates are not caught: the bench store has 8 among 28) and 14 lines `id (n notes) · memory_go "id"`, written out per area.
+2. A turn with a request added up to 1,600 characters (about 400 tokens) from the walk plus the whole shared memory, whether or not a note answered. The walk ends at the first waypoint whose words win, so a question that names the topic but not the domain gets 5 to 8 unrelated lines.
+3. The memory lines sat after the lines that depend on the request (skills, hooks), so a change in the request moved the cacheable prefix.
+4. `memory_find` answers 8 pointers of 40 to 50 tokens each (id, title, line, path, level, scope, score, read hint); the Kerkis server answers the same as JSON with `_meta` per row (about 600 tokens for one question after the `memory_get`).
+5. `memory_go` and `memory_find` cannot find a log entry from the notes tools, and `memory_go` returns notes for a question nothing answers.
+
+Not broken: the privacy rule. Notes are level 3, a default export leaves them out, the Kerkis server points at them only with `--allow-person`, and `penelope memory find` (the person's own command) shows them. The new compact calls keep this: the level filter is inside the SQL query, a test checks it for the Kerkis server with and without the flag, and `open` refuses a level 3 line without the flag.
+
+### Method
+
+The map is one SQLite file per memory folder (`memory/index.db`, `global-memory/index.db`). SQLite is chosen over a JSON or binary file because it updates one waypoint without rewriting the rest, several processes can write it (WAL, 5 s busy timeout), FTS5 gives bm25 ranking and prefix search, and the build is bundled (`rusqlite` with the `bundled` feature; it adds the C build of SQLite and 1.9 MB to the release binary, 21.7 to 23.6 MB).
+
+- One row per note line and per cluster log entry: waypoint, line number, level, size in tokens, time. The words live in an FTS5 table with the columns waypoint path and text. Notes are level 3; a log entry has the `L` of its line.
+- The note files and the logs stay the source of truth. At the start of every lookup the map compares the (mtime, size) of each note file and the length of each log and reads only what changed (a log is read from its old end). `memory note`, `forget` and `unravel` update it too. `penelope memory reindex` rebuilds it.
+- Ranking: candidates by FTS5 bm25 (path weighted 3 against text 1, words of 5 letters or more match by their first 5 letters), then each candidate scores the share of the idf weight of the known query words that it holds. A word in the waypoint path counts 1.5 times. A word that occurs nowhere in the store is dropped, so a synonym that no note uses does not lower the score. Hits under 70 percent of the best score or under 0.33 are cut. Ties go by bm25, newer, handle. The same store gives the same answer.
+- Output: hits grouped by waypoint, `rust/errors: 2 text | 5 text`, handles `wp#N`, `g:wp#N` (shared), `c:CLUSTER:LINE`. The first two hits carry their line (200 characters), the others a key of 56 characters; a hit shrinks to its handle when the budget is short, and what does not fit is counted (`+3 more`). `open` returns the whole line.
+- Tools: built-in `memory_lookup {query, budget, open}`, `penelope memory lookup [--budget N] QUERY`, `penelope memory open HANDLE...`, Kerkis `memory_find {compact: true, budget}`. The old commands and their output did not change.
+- Prompt: `context::memory_digest` is one line of area counts plus up to 450 characters of deduplicated lessons, first in the dynamic part so the same store gives the same bytes. `tools::recall_prompt` replaces the 1,600 character walk: shared notes (300 characters, each once) plus the hits for the request within 200 tokens. A folder that cannot hold a database falls back to the old walk.
+
+### Safety of the map file
+
+- The prompt block takes notes only. A cluster log entry has an origin level that the taint gate must see; it reaches a model only through `memory_lookup` or the Kerkis `memory_find`, whose result carries the level of the call.
+- `memory/index.db`, `-wal` and `-shm` (and the shared `global-memory` one) are protected paths: write, edit and shell tools refuse them.
+- A file that is not a database or is corrupt is deleted and built again once, from the notes and logs. `penelope memory reindex` reports a file it cannot remove instead of printing "map rebuilt".
+- A forgotten note leaves no text behind: `secure_delete` zeroes freed pages, and after a line left the map the FTS5 segments are merged and the write-ahead log is truncated. A test reads the database files for the forgotten words.
+- A log is read again from its start when it is shorter than before or when a hash of its first 64 bytes changed. A same-length edit further in the file is not seen until `reindex`.
+- The first opener creates the tables under one write lock; a query is cut to 512 characters and 12 distinct words.
+
+### Sources
+
+Read in the source, as quoted:
+
+- MemGPT, Packer et al. 2023, https://arxiv.org/abs/2310.08560: a small main context and external stores that the model pages through. Retrieval there is model driven; here it is a query.
+- A-MEM, Xu et al. 2025, https://arxiv.org/abs/2502.12110: notes with keywords and tags; the paper states about 1,200 tokens per memory operation against 16,900 for the baselines. Its writes need a model call; the map takes the keywords from the words of the line.
+- Mem0, Chhikara et al. 2025, https://arxiv.org/abs/2504.19413: 1,764 tokens per query against 26,031 for full context on LOCOMO, at a lower score (66.9 against 72.9). The same trade-off shows here in the budget rows.
+- Zep and Graphiti, Rasmussen et al. 2025, https://arxiv.org/abs/2501.13956; HippoRAG, https://arxiv.org/abs/2405.14831, and HippoRAG 2, https://arxiv.org/abs/2502.14802; LightRAG, https://arxiv.org/abs/2410.05779; GraphRAG, https://arxiv.org/abs/2404.16130; RAPTOR, https://arxiv.org/abs/2401.18059: graph and tree indexes that an LLM builds at write time. They are not used, because a write would need a model call and the read path would need an embedding or graph model.
+- LLMLingua, https://arxiv.org/abs/2310.05736, and LongLLMLingua, https://arxiv.org/abs/2310.06839 (up to 20 times compression; about 4 times fewer tokens at higher accuracy on NaturalQuestions): need a small language model at read time. Not used. The budget packing takes the idea of one budget over the retrieved parts.
+- Progressive disclosure: Anthropic, Agent Skills, https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills (name and description first, body on demand); Anthropic, advanced tool use, https://www.anthropic.com/engineering/advanced-tool-use (72K tokens of tool definitions down to 8.7K with deferred loading). The hit list with handles and `open` is the same two steps.
+- Cache layout: Anthropic prompt caching, https://platform.claude.com/docs/en/build-with-claude/prompt-caching (a hit needs an identical prefix; cache reads cost 0.1 of the input price for most models); Manus, https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus (stable prefix, deterministic serialization). The memory lines now come first and are byte-stable.
+- SQLite FTS5, https://www.sqlite.org/fts5.html: `bm25()` with column weights, prefix queries, `fts5vocab` (used for the document frequency of a word).
+
+### Limits
+
+- The search is lexical. A question with no word in common with the note finds nothing; kind B works only because the topic words match the waypoint path.
+- Budget 80 drops kind C from 0.95 to 0.90. The trade is 26 tokens.
+- The bench store is synthetic and written in templates; its notes are shorter and more regular than real ones. The token estimate is characters over 4.
+- The map is a second copy of every note in a file next to the notes (level 3 text). It lives in the memory folder under the same rights as the notes and no export reads it.
+- `graph::tests` count full builds in a shared cache of 8 entries; run in parallel with many other tests they can fail on an unrelated cache clear (they pass alone and with `--test-threads=1`). This was already so before this change.
+
 ## What N means
 
 N notes are N lines in waypoint notes (5 per waypoint) and N entries in Kerkis `memory.log` files (100 per cluster). 50 of them are known facts with unique tokens; the rest is noise from 4,000 made-up words. At 50,000 the store has 10,000 waypoints, 500 clusters, 19.4 MB of data and 57.9 MB on disk.

@@ -95,7 +95,9 @@ pub fn run(ctx: &Ctx) -> String {
         }
     }
     out.insert_str(0, &format!("Leak audit of {}\n\n", crate::files::show(&ctx.root)));
-    out.push_str(&format!("\n{} text files scanned, {} findings.\n", scanned, findings));
+    out.push_str(&format!("\n{} text {} scanned, {} {}.\n",
+        scanned, if scanned == 1 { "file" } else { "files" },
+        findings, if findings == 1 { "finding" } else { "findings" }));
     out.push_str("Every HTTP client uses redirects=0, so a key header cannot follow a Location to another host. The model calls have\n\
 a timeout; the ScreenCodec and MCP clients start one process per call and stop it. Penelope listens on no port itself:\n\
 the MCP server speaks stdin/stdout, background jobs write files, and a local model server is reached as a client.\n");
