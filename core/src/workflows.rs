@@ -297,8 +297,13 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         if crate::agents::load(&st.ctx, &name).is_none() {
             return Err(fail(format!("no stored agent '{}'. penelope agents list shows the blobs.", name)));
         }
-        crate::agentchat::send_message(&st.ctx, &name, prompt, Some(cancel.as_ref()), &mut |_| {})
-            .map_err(|e| fail(format!("agent {}: {}", name, e)))?
+        let report = crate::agentchat::send_message_report(&st.ctx, &name, prompt, Some(cancel.as_ref()), &mut |_| {})
+            .map_err(|e| fail(format!("agent {}: {}", name, e)))?;
+        // A refused call means the step did not do its task: fail with the reason (Freigabe des Blobs oder /permissions).
+        if !report.refused.is_empty() {
+            return Err(fail(format!("agent {}: ohne Freigabe nicht ausgeführt: {}", name, report.refused.join(" · "))));
+        }
+        report.text
     } else if worktree {
         let name = format!("wf-{}-{}-{}", st.id, if label.is_empty() { "part" } else { &label }, &k[..8]);
         // A resumed run names the same worktree as the failed run before it and continues there.

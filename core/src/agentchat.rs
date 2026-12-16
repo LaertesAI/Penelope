@@ -433,6 +433,8 @@ pub struct Report {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub eur: f64,
+    /// Tool calls a permission or a gate refused in this turn, as "tool: reason".
+    pub refused: Vec<String>,
 }
 
 fn log_item(ctx: &Ctx, name: &str, mut item: Value) {
@@ -447,6 +449,14 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
     // An agent with a virtual desktop (or `screen` in `agents.tools`) keeps `screen` and `cursor` whatever its role is,
     // on an HTTP model and on the claude command alike (the MCP server of that run gets the grant in its env).
     let screen = crate::agents::needs_screen(ctx, name);
+    // The approval mode of the Blob narrows the permissions of the person for this turn (`agents::access`).
+    let mode = crate::agents::access(ctx, name);
+    let mut scoped = crate::permissions::scoped(ctx, crate::agents::access_permissions(&mode).as_ref());
+    // Only the person's own turn may ask; a wake from the inbox or a team gets a clear refusal instead.
+    if !person {
+        scoped.cfg["_ask_person"] = json!(false);
+    }
+    let ctx = &scoped;
     crate::route::with_screen(screen, || run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen))
 }
 
@@ -724,12 +734,16 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
         let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
-        let out = crate::agents::claude_task(&c, &system_spec, &step, &active_model, &digest);
+        let out = crate::agents::claude_task_live(&c, &system_spec, &step, &active_model, &digest, cancel, &mut |ev| (*events.borrow_mut())(ev));
         let mapped = match out {
             Ok(d) => {
                 report.tokens_in = d.tokens_in;
                 report.tokens_out = d.tokens_out;
-                (*events.borrow_mut())(Event::Text(d.text.clone()));
+                if !d.refused.is_empty() {
+                    (*events.borrow_mut())(Event::Notice(format!("Ohne Freigabe nicht ausgeführt: {}", d.refused.join(" · "))));
+                }
+                report.refused = d.refused;
+                // The stream already sent every text block as Event::Text.
                 Ok(d.text)
             }
             Err(e) => Err(e),

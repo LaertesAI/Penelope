@@ -412,6 +412,21 @@ impl Parse {
     }
 }
 
+/// The parser of one claude stream-json run, for callers outside this module (`agents::claude_task_live`). It sends
+/// the same events as a session turn: text pieces, tool start and end, thinking.
+#[derive(Default)]
+pub(crate) struct ClaudeStream(Parse);
+
+impl ClaudeStream {
+    pub(crate) fn feed(&mut self, v: &Value, on: &mut dyn FnMut(Event)) {
+        self.0.feed(v, on)
+    }
+    /// The final `result` line, once the run sent it.
+    pub(crate) fn result(&self) -> Option<&Value> {
+        self.0.result.as_ref()
+    }
+}
+
 /// True when the MCP server of a claude process wrote its id and that process no longer lives. A missing file says
 /// nothing: the server may not have started yet, and the init line of the next turn reports it.
 fn mcp_server_gone(pidfile: &std::path::Path) -> bool {

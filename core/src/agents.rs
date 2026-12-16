@@ -820,6 +820,42 @@ pub fn kind_fields(ctx: &Ctx, a: &Value, name: &str) -> Value {
 }
 
 /// Structured list of all stored agents, split into active and archived, for Desktop and CLI views.
+/// The approval mode of a stored Blob: `ask` asks the person before commands, file changes, subagents, new extensions,
+/// MCP tools and computer use; `auto` keeps the settings of the person; `read` switches those groups off. Default `auto`.
+pub fn access(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|e| e["access"].as_str().map(|s| s.trim().to_lowercase()))
+        .filter(|m| matches!(m.as_str(), "ask" | "auto" | "read"))
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+/// The permission layer of an approval mode, for `permissions::scoped`. `auto` adds none.
+pub fn access_permissions(mode: &str) -> Option<Value> {
+    let groups = ["shell", "write", "subagents", "create", "mcp", "computer"];
+    let level = match mode {
+        "ask" => "ask",
+        "read" => "deny",
+        _ => return None,
+    };
+    Some(Value::Object(groups.iter().map(|g| (g.to_string(), json!(level))).collect()))
+}
+
+pub fn set_access(ctx: &Ctx, name: &str, mode: &str) -> Result<Value, String> {
+    let clean = name.trim().trim_start_matches('$').to_lowercase();
+    let norm = mode.trim().to_lowercase();
+    if !matches!(norm.as_str(), "ask" | "auto" | "read") {
+        return Err("Freigabe muss ask, auto oder read sein.".to_string());
+    }
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["access"] = json!(norm);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
 pub fn rows_json(ctx: &Ctx) -> Value {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
     let counts = run_counts(ctx);
@@ -841,6 +877,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
             "model": a["model"].as_str().unwrap_or(""),
             "auto_route": a["auto_route"].as_bool().unwrap_or_else(|| ctx.cfg["agents"]["auto_route"].as_bool().unwrap_or(true)),
+            "access": access(ctx, &name),
             "verify": a["verify"].as_bool().unwrap_or(true),
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
@@ -1117,6 +1154,8 @@ pub(crate) struct Done {
     pub(crate) text: String,
     pub(crate) tokens_in: u64,
     pub(crate) tokens_out: u64,
+    /// Tool calls a permission or a gate refused in this task, as "tool: reason".
+    pub(crate) refused: Vec<String>,
 }
 
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
@@ -1168,7 +1207,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         other => other,
     };
     crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
-    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
+    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new() })
 }
 
 /// The environment of the Penelope MCP server that a claude command gets for one step. `PENELOPE_SCREEN=1` hands the
@@ -1188,6 +1227,10 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    // A Blob turn the person started in a window that shows the question dialog may ask, like the main chat.
+    if ctx.cfg["_ask_person"].as_bool() == Some(true) {
+        env[crate::ask::PERSON_ENV] = json!("1");
+    }
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);
     }
@@ -1198,6 +1241,14 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 }
 
 pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
+    claude_task_live(ctx, spec, step, model, previous, None, &mut |_| {})
+}
+
+/// `claude_task` as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
+/// `cancel` ends the command and its children within a quarter second.
+pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
+                               cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
+    use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
     let env = claude_env(ctx, step.role);
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
@@ -1206,14 +1257,64 @@ pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, pr
 Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), spec.goal,
                          if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", &step.text, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
+    cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
               "--append-system-prompt", &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
     }
-    let out = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("cannot start the claude command: {}", e))?;
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| format!("the claude command ended with {} and no result", out.status))?;
+    let pid = child.id() as u64;
+    let stdout = child.stdout.take().ok_or("the claude command has no output")?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            match line { Ok(l) => { if tx.send(l).is_err() { break } } Err(_) => break }
+        }
+    });
+    let mut stream = crate::backend::ClaudeStream::default();
+    let mut stopped = false;
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let mut watch = |ev: crate::backend::Event| {
+        match &ev {
+            crate::backend::Event::ToolStart { id, name, .. } => names.push((id.clone(), name.clone())),
+            crate::backend::Event::ToolEnd { id, ok: false, summary, .. } if refusal(summary) => {
+                let tool = names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                refused.push(format!("{}: {}", tool, summary.chars().take(240).collect::<String>()));
+            }
+            _ => {}
+        }
+        on(ev)
+    };
+    loop {
+        if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            crate::platform::kill_tree(pid);
+            stopped = true;
+            break;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    stream.feed(&v, &mut watch);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait();
+    let _ = reader.join();
+    if stopped {
+        return Err("stopped".to_string());
+    }
+    let v = stream.result().cloned().ok_or_else(|| format!("the claude command ended with {} and no result",
+        status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())))?;
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
@@ -1221,7 +1322,14 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
-    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out })
+    drop(watch);
+    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused })
+}
+
+/// True for the result of a tool call that a permission, a mode or a gate refused (and nothing else went wrong).
+pub(crate) fn refusal(summary: &str) -> bool {
+    let s = summary.trim_start();
+    s.starts_with("NOT called") || s.contains("E:TaintedSink") || s.contains("declined to run") || s.contains("needs a yes")
 }
 
 /// One task on one role, without a plan. The tool role uses this to drive the computer: the lead hands a task to a
@@ -1746,5 +1854,73 @@ mod tests {
         assert_eq!(ent["last_sync"], json!(1_700_000_123u64));
         assert_eq!(ent["auto_route"], json!(false));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_task_tests {
+    use super::*;
+
+    #[test]
+    fn the_approval_modes_narrow_the_right_groups() {
+        let ask = access_permissions("ask").unwrap();
+        let read = access_permissions("read").unwrap();
+        for g in ["shell", "write", "subagents", "create", "mcp", "computer"] {
+            assert_eq!(ask[g], "ask", "{}", g);
+            assert_eq!(read[g], "deny", "{}", g);
+        }
+        assert!(ask.get("web").is_none() && ask.get("memory").is_none());
+        assert!(access_permissions("auto").is_none());
+    }
+
+    #[test]
+    fn a_refused_call_is_told_apart_from_a_failed_one() {
+        assert!(refusal("NOT called. run needs a yes (permissions.shell is ask), and only the main chat can ask."));
+        assert!(refusal("E:TaintedSink shell: the user declined to run `cargo test`"));
+        assert!(!refusal("exit code 101\ntest failed"));
+        assert!(!refusal("No such file or directory"));
+    }
+
+    #[test]
+    fn a_person_turn_in_the_desktop_lets_the_mcp_child_ask() {
+        let dir = std::env::temp_dir().join(format!("penelope-askperson-{}", std::process::id()));
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(claude_env(&ctx, "lead").get(crate::ask::PERSON_ENV).is_none());
+        ctx.cfg["_ask_person"] = json!(true);
+        assert_eq!(claude_env(&ctx, "lead")[crate::ask::PERSON_ENV], "1");
+    }
+
+    /// The claude command streams: every tool call reaches the caller while it runs, a refusal is counted, and the
+    /// answer is the result line.
+    #[cfg(unix)]
+    #[test]
+    fn a_streamed_task_reports_tools_as_they_run_and_counts_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-livetask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        std::fs::write(&script, r#"#!/bin/sh
+case " $* " in *" stream-json "*) ;; *) echo '{"type":"result","result":"wrong format"}'; exit 0;; esac
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__penelope__run","input":{"command":"cargo test"}}],"usage":{}}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"E:TaintedSink shell: the user declined to run cargo test"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Keine Freigabe."}],"usage":{}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usage":{"input_tokens":5,"output_tokens":2}}'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        let spec = Spec { name: "t".to_string(), role: "lead".to_string(), thinking: "low".to_string(), goal: "test".to_string(), max_sub_agents: 0,
+                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new() };
+        let step = Step { name: "chat".to_string(), role: "lead", text: "run the tests".to_string(), needs: Vec::new() };
+        let mut seen: Vec<String> = Vec::new();
+        let done = claude_task_live(&ctx, &spec, &step, &json!({"model": "haiku"}), "", None, &mut |ev| {
+            if let crate::backend::Event::ToolStart { name, .. } = ev { seen.push(name) }
+        }).unwrap();
+        assert_eq!(done.text, "Keine Freigabe.");
+        assert_eq!((done.tokens_in, done.tokens_out), (5, 2));
+        assert_eq!(seen, vec!["run".to_string()]);
+        assert_eq!(done.refused.len(), 1, "{:?}", done.refused);
+        assert!(done.refused[0].starts_with("run: E:TaintedSink"), "{:?}", done.refused);
     }
 }

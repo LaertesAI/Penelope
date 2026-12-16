@@ -346,7 +346,8 @@ pub fn where_to_ask(main_turn: bool, dialog: bool, terminal: bool) -> Where {
 
 /// The confirm question of this process: the answer function, or None when nobody can answer.
 pub fn confirm_here(ctx: &Ctx) -> Option<Box<dyn Fn(&[Question]) -> Reply>> {
-    match where_to_ask(main_turn_here(), available(), terminal_here()) {
+    let main = main_turn_here() || ctx.cfg["_ask_person"].as_bool() == Some(true);
+    match where_to_ask(main, available(), terminal_here()) {
         Where::Dialog => {
             let timeout = timeout_secs(ctx);
             Some(Box::new(move |qs| ask_confirm(qs, timeout)))
@@ -390,6 +391,9 @@ pub fn current_session() -> String {
     if own.is_empty() { std::env::var("PENELOPE_ACP_SESSION").unwrap_or_default() } else { own }
 }
 
+/// Set for the MCP child of a Blob turn that the person started in Penelope Desktop: that turn may ask like the main chat.
+pub const PERSON_ENV: &str = "PENELOPE_PERSON_TURN";
+
 /// True for the interactive main turn. A scout, a part of a cluster and a subagent inherit the question folder but
 /// must not put a dialog in front of the person.
 pub fn is_main_turn(scout: bool, cluster: Option<&str>, role: &str) -> bool {
@@ -398,6 +402,10 @@ pub fn is_main_turn(scout: bool, cluster: Option<&str>, role: &str) -> bool {
 
 /// `is_main_turn` for this process.
 pub fn main_turn_here() -> bool {
+    let person = std::env::var(PERSON_ENV).map(|v| v == "1").unwrap_or(false);
+    if person && !crate::scout::inside() && crate::clusters::current_cluster().map(|c| c.trim().is_empty()).unwrap_or(true) {
+        return true;
+    }
     is_main_turn(crate::scout::inside(), crate::clusters::current_cluster().as_deref(), &std::env::var("PENELOPE_ROLE").unwrap_or_default())
 }
 
