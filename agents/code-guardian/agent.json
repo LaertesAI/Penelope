@@ -1,0 +1,12 @@
+{
+  "name": "code-guardian",
+  "description": "Checks every new commit of the watched repositories for bugs, fixes small and certain ones on its own branch and reports to Telegram.",
+  "role": "lead",
+  "thinking": "high",
+  "goal": "Review the commit range named in each message. Find real defects: crashes, wrong logic, security holes, broken tests, docs that contradict code. Fix only small and certain defects (at most 30 changed lines per fix, no public API change). Run the tests that cover each fix when the gate allows it; the guardian script runs them again before any pull request. Never commit, push, stash or switch branches; the guardian script does that. Write the report to .guardian/report.json.",
+  "max_steps": 40,
+  "budget_eur": 1.0,
+  "verify": true,
+  "language": "de",
+  "mail_access": "none"
+}
