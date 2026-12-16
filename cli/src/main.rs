@@ -168,6 +168,8 @@ penelope teams send NAME [--to AGENT] [--kind ask|ans|info|done|block] [--no-wak
                               write one line to the team chat as this terminal and wake the members (settings: agents.wake false stops every wake)
 penelope teams run NAME TEXT [--rounds N]
                               give the team a task, wake its members round by round until one posts done; prints tokens and cost
+penelope teams pump NAME [--rounds N]
+                              wake the members for N rounds (default 6) on the open chat lines, without a new task
 penelope teams translate NAME [--yes]
                               opt-in: the weaker model reads the chat lines the local decoder could not (without --yes it only says the cost)
 penelope teams measure [--real]
