@@ -1081,7 +1081,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             // worktree with one question (`penelope work apply turn-<id>`).
             if isolated {
                 let diff = crate::isolated::turn_diff(ctx, turn_session.as_deref());
-                if !diff.starts_with("the worktree has no change") && !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
+                if diff.starts_with("the worktree has no change") {
+                    crate::isolated::drop_if_clean(ctx, turn_session.as_deref());
+                } else if !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
                     let evidence: String = self.trace.iter()
                         .filter(|(n, ..)| matches!(n.as_str(), "run" | "verify_fix" | "check"))
                         .map(|(n, detail, ok, sum)| format!("{} ({}): {} -> {}", n, if *ok { "ok" } else { "fail" }, detail, sum))
