@@ -438,19 +438,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penelope-pdf-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ctx = crate::config::load(&dir.join(".penelope"));
-        // A fake key, put together at run time so secret scanners do not take the source for a real Stripe key.
-        let fake_key = format!("sk_{}_abcdefghijklmnopqrst1234", "live");
-        let key_line = format!("API Key: {}", fake_key);
+        let fake_key = concat!("sk_live_", "abcdefghijklmnopqrst1234");
         let bytes = minimal_test_pdf(&[
             "Kunde: Herr Max Mustermann, Berlin",
             "E-Mail: max.mustermann@example.de",
             "IBAN: DE89 3704 0044 0532 0130 00",
-            key_line.as_str(),
+            &format!("API Key: {fake_key}"),
         ]);
         let res = read_and_redact_bytes(&ctx, &bytes).unwrap();
         assert!(!res.text.contains("max.mustermann@example.de"), "{}", res.text);
         assert!(!res.text.contains("DE89 3704"), "{}", res.text);
-        assert!(!res.text.contains(&fake_key), "{}", res.text);
+        assert!(!res.text.contains(fake_key), "{}", res.text);
         assert!(!res.text.contains("Max Mustermann"), "{}", res.text);
         assert!(res.total_masked >= 4, "expected >= 4 masked items, got {}: {:?}", res.total_masked, res);
         let summary = res.summary_line();
