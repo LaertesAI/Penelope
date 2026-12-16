@@ -2206,6 +2206,322 @@ pub fn subgraph_for_file(ctx: &Ctx, file_path: &str, cwd: &str, max_neighbors: u
     out
 }
 
+/// Personalized PageRank damping factor and global PageRank floor mix weight.
+pub const PPR_ALPHA: f64 = 0.85;
+pub const PPR_GLOBAL_FLOOR: f64 = 0.20;
+
+/// Directed dependency and symbol-call graph over indexed repository files.
+#[derive(Debug, Clone, Default)]
+pub struct FileGraph {
+    pub nodes: Vec<String>,
+    pub edges: Vec<Vec<(usize, f64)>>,
+    pub symbol_counts: Vec<usize>,
+    pub symbols: Vec<Vec<(u64, String)>>,
+    pub path_to_idx: HashMap<String, usize>,
+}
+
+fn ppr_query_tokens(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.') {
+        let t = raw.trim_matches(|c: char| c == '.' || c == '/').to_ascii_lowercase();
+        if t.len() < 2 {
+            continue;
+        }
+        if matches!(
+            t.as_str(),
+            "the" | "and" | "for" | "with" | "from" | "this" | "that" | "into" | "file" | "code" | "fix" | "add" | "update"
+        ) {
+            continue;
+        }
+        if seen.insert(t.clone()) {
+            out.push(t.clone());
+        }
+        for sub in t.split(['/', '.']) {
+            if sub.len() >= 2 && seen.insert(sub.to_string()) {
+                out.push(sub.to_string());
+            }
+        }
+    }
+    out
+}
+
+impl FileGraph {
+    /// Builds a `FileGraph` by refreshing the repomap index for `cwd`.
+    pub fn build(ctx: &Ctx, cwd: &str) -> Self {
+        let (_, _, index) = refresh_index_in(ctx, cwd);
+        Self::from_index(&index)
+    }
+
+    /// Loads a `FileGraph` from the cached repomap index without walking the filesystem.
+    pub fn from_saved_index(ctx: &Ctx) -> Option<Self> {
+        let index = load_index(ctx);
+        if index.is_empty() {
+            None
+        } else {
+            Some(Self::from_index(&index))
+        }
+    }
+
+    fn from_index(index: &HashMap<String, FileEntry>) -> Self {
+        if index.is_empty() {
+            return Self::default();
+        }
+        let mut keys: Vec<String> = index.keys().cloned().collect();
+        keys.sort();
+
+        let n = keys.len();
+        let mut path_to_idx = HashMap::with_capacity(n);
+        let mut symbol_counts = Vec::with_capacity(n);
+        let mut symbols = Vec::with_capacity(n);
+        let mut by_cpath: HashMap<String, usize> = HashMap::with_capacity(n);
+        let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(n);
+        let mut by_symbol_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(n * 2);
+
+        for (i, path) in keys.iter().enumerate() {
+            path_to_idx.insert(path.clone(), i);
+            let entry = &index[path];
+            symbol_counts.push(entry.symbols.len());
+            symbols.push(entry.symbols.clone());
+
+            let cpath = path.replace('\\', "/");
+            let file = cpath.rsplit('/').next().unwrap_or(&cpath);
+            let stem = file.split('.').next().unwrap_or(file).to_string();
+            by_stem.entry(stem).or_default().push(i);
+            by_cpath.entry(cpath).or_insert(i);
+
+            for (_, sig) in &entry.symbols {
+                for ident in sig.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if ident.len() >= 3
+                        && !is_rust_keyword(ident)
+                        && !is_python_keyword(ident)
+                        && !is_jsts_keyword(ident)
+                    {
+                        by_symbol_name.entry(ident.to_string()).or_default().push(i);
+                    }
+                }
+            }
+        }
+
+        let mut edge_weights: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
+        for (src_i, path) in keys.iter().enumerate() {
+            let entry = &index[path];
+            for r in &entry.refs {
+                let norm = r.replace("::", "/");
+                let mut targets = HashSet::new();
+                if let Some(&dst) = by_cpath.get(norm.as_str()) {
+                    if dst != src_i {
+                        targets.insert(dst);
+                    }
+                }
+                for (slash_at, _) in norm.match_indices('/') {
+                    if let Some(&dst) = by_cpath.get(&norm[slash_at + 1..]) {
+                        if dst != src_i {
+                            targets.insert(dst);
+                        }
+                    }
+                }
+                for seg in norm.split('/').filter(|s| !s.is_empty()) {
+                    if let Some(cands) = by_stem.get(seg) {
+                        for &dst in cands {
+                            if dst != src_i {
+                                targets.insert(dst);
+                            }
+                        }
+                    }
+                }
+                for dst in targets {
+                    *edge_weights[src_i].entry(dst).or_insert(0.0) += 1.0;
+                    *edge_weights[dst].entry(src_i).or_insert(0.0) += 0.2;
+                }
+            }
+            for call in &entry.calls {
+                let tail = call.rsplit('.').next().unwrap_or(call);
+                if let Some(cands) = by_symbol_name.get(tail) {
+                    if cands.len() <= 4 {
+                        for &dst in cands {
+                            if dst != src_i {
+                                *edge_weights[src_i].entry(dst).or_insert(0.0) += 0.5;
+                                *edge_weights[dst].entry(src_i).or_insert(0.0) += 0.1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let edges = edge_weights
+            .into_iter()
+            .map(|m| {
+                let mut v: Vec<(usize, f64)> = m.into_iter().collect();
+                v.sort_by_key(|&(dst, _)| dst);
+                v
+            })
+            .collect();
+
+        Self {
+            nodes: keys,
+            edges,
+            symbol_counts,
+            symbols,
+            path_to_idx,
+        }
+    }
+
+    /// Computes normalized seed teleportation distribution for `query`.
+    pub fn seed_scores_for_query(&self, query: &str) -> (Vec<f64>, bool) {
+        let n = self.nodes.len();
+        if n == 0 {
+            return (Vec::new(), false);
+        }
+        let tokens = ppr_query_tokens(query);
+        if tokens.is_empty() {
+            return (vec![1.0 / n as f64; n], false);
+        }
+        let mut raw = vec![0.0f64; n];
+        for (i, path) in self.nodes.iter().enumerate() {
+            let low_path = path.replace('\\', "/").to_ascii_lowercase();
+            let file = low_path.rsplit('/').next().unwrap_or(&low_path);
+            let stem = file.split('.').next().unwrap_or(file);
+            for tok in &tokens {
+                if stem == tok || file == tok {
+                    raw[i] += 4.0;
+                } else if low_path.contains(tok.as_str()) {
+                    raw[i] += 2.5;
+                }
+                for (_, sig) in &self.symbols[i] {
+                    if sig.to_ascii_lowercase().contains(tok.as_str()) {
+                        raw[i] += 2.0;
+                        break;
+                    }
+                }
+            }
+        }
+        let sum: f64 = raw.iter().sum();
+        if sum <= 0.0 {
+            (vec![1.0 / n as f64; n], false)
+        } else {
+            for v in &mut raw {
+                *v /= sum;
+            }
+            (raw, true)
+        }
+    }
+
+    fn run_pagerank(&self, seed: &[f64], alpha: f64, iterations: usize) -> Vec<f64> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut norm_seed = seed.to_vec();
+        let seed_sum: f64 = norm_seed.iter().sum();
+        if seed_sum <= 0.0 {
+            norm_seed.fill(1.0 / n as f64);
+        } else {
+            for v in &mut norm_seed {
+                *v /= seed_sum;
+            }
+        }
+
+        let out_sums: Vec<f64> = self
+            .edges
+            .iter()
+            .map(|adj| adj.iter().map(|&(_, w)| w).sum::<f64>())
+            .collect();
+
+        let mut rank = norm_seed.clone();
+        for _ in 0..iterations.max(1) {
+            let mut next = vec![0.0f64; n];
+            let mut dangling = 0.0f64;
+            for (u, adj) in self.edges.iter().enumerate() {
+                let wsum = out_sums[u];
+                if wsum <= 0.0 {
+                    dangling += rank[u];
+                } else {
+                    for &(v, w) in adj {
+                        next[v] += alpha * rank[u] * (w / wsum);
+                    }
+                }
+            }
+            for i in 0..n {
+                next[i] += (1.0 - alpha + alpha * dangling) * norm_seed[i];
+            }
+            let total: f64 = next.iter().sum();
+            if total > 0.0 {
+                for v in &mut next {
+                    *v /= total;
+                }
+            }
+            rank = next;
+        }
+        rank
+    }
+
+    /// Computes global PageRank scores with damping `alpha`.
+    pub fn global_pagerank(&self, alpha: f64, iterations: usize) -> Vec<f64> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let uniform = vec![1.0 / n as f64; n];
+        self.run_pagerank(&uniform, alpha, iterations)
+    }
+
+    /// Computes query-seeded Personalized PageRank (`alpha = 0.85`) blended with a 20% global PageRank floor.
+    pub fn personalized_pagerank(&self, query: &str) -> Vec<(String, f64)> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let global = self.global_pagerank(PPR_ALPHA, 25);
+        let (seed, has_match) = self.seed_scores_for_query(query);
+        let ppr = if has_match {
+            self.run_pagerank(&seed, PPR_ALPHA, 25)
+        } else {
+            global.clone()
+        };
+        let mut out: Vec<(usize, f64)> = (0..self.nodes.len())
+            .map(|i| {
+                let blended = (1.0 - PPR_GLOBAL_FLOOR) * ppr[i] + PPR_GLOBAL_FLOOR * global[i];
+                let floored = blended.max(PPR_GLOBAL_FLOOR * global[i]);
+                (i, floored)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then(self.symbol_counts[b.0].cmp(&self.symbol_counts[a.0]))
+                .then(self.nodes[a.0].cmp(&self.nodes[b.0]))
+        });
+        out.into_iter()
+            .map(|(i, s)| (self.nodes[i].clone(), s))
+            .collect()
+    }
+
+    /// Returns concise node metadata (symbols and graph neighbor features) for context packing.
+    pub fn top_symbols(&self, path: &str, max: usize) -> Vec<(u64, String)> {
+        let Some(&idx) = self.path_to_idx.get(path) else {
+            return Vec::new();
+        };
+        self.symbols[idx].iter().take(max).cloned().collect()
+    }
+
+    /// Returns normalized graph/symbol overlap features for submodular redundancy modeling.
+    pub fn overlap_features(&self, path: &str) -> Vec<(String, f64)> {
+        let Some(&idx) = self.path_to_idx.get(path) else {
+            return Vec::new();
+        };
+        let mut feats = Vec::new();
+        feats.push((format!("node:{}", path), 0.65));
+        if let Some(dir) = path.rsplit_once('/').map(|(d, _)| d) {
+            feats.push((format!("dir:{dir}"), 0.15));
+        }
+        for &(nbr, w) in self.edges[idx].iter().take(6) {
+            let weight = (0.20 * w.min(1.0)).max(0.05);
+            feats.push((format!("edge:{}", self.nodes[nbr]), weight));
+        }
+        feats
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2468,5 +2784,44 @@ export class ApiHandler {
         assert!(ts.refs.contains(&"core/config".to_string()), "{:?}", ts.refs);
         assert!(ts.calls.contains(&"formatId".to_string()), "template interpolation call must be extracted: {:?}", ts.calls);
         assert!(ts.calls.contains(&"loadConfig".to_string()) && ts.calls.contains(&"this.render".to_string()), "{:?}", ts.calls);
+    }
+
+    #[test]
+    fn file_graph_personalized_pagerank_boosts_seeded_neighbors_and_keeps_global_floor() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-ppr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/core.rs"), "pub fn core_init() {}\n").unwrap();
+        std::fs::write(dir.join("src/hub_a.rs"), "use crate::core::core_init;\npub fn hub_a() { core_init(); }\n").unwrap();
+        std::fs::write(dir.join("src/hub_b.rs"), "use crate::core::core_init;\npub fn hub_b() { core_init(); }\n").unwrap();
+        std::fs::write(dir.join("src/auth.rs"), "pub fn verify_jwt() {}\n").unwrap();
+        std::fs::write(dir.join("src/session.rs"), "use crate::auth::verify_jwt;\npub fn check_session() { verify_jwt(); }\n").unwrap();
+
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let graph = FileGraph::build(&ctx, "");
+        assert_eq!(graph.nodes.len(), 5);
+
+        let global = graph.global_pagerank(PPR_ALPHA, 25);
+        let auth_ppr = graph.personalized_pagerank("fix verify_jwt session");
+        assert_eq!(auth_ppr.len(), 5);
+
+        // Query-seeded PPR should rank the auth/session cluster at the top.
+        let top2: Vec<&str> = auth_ppr.iter().take(2).map(|(p, _)| p.as_str()).collect();
+        assert!(top2.contains(&"src/auth.rs") && top2.contains(&"src/session.rs"), "top2={top2:?} all={auth_ppr:?}");
+
+        // Every node strictly respects the 20% global PageRank floor.
+        for (path, score) in &auth_ppr {
+            let idx = graph.path_to_idx[path];
+            assert!(
+                *score + 1e-12 >= PPR_GLOBAL_FLOOR * global[idx],
+                "{path}: score {score} below 20% global floor {}",
+                PPR_GLOBAL_FLOOR * global[idx]
+            );
+        }
+
+        // Non-matching query falls back to global PageRank (where core.rs has the highest inbound mass).
+        let unseeded = graph.personalized_pagerank("zxqv_nonexistent_token");
+        assert_eq!(unseeded[0].0, "src/core.rs", "unseeded={unseeded:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

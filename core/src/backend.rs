@@ -1051,6 +1051,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
         }
+        let cwd = ctx.root.parent().unwrap_or(&ctx.root);
+        if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 750) {
+            dynamic.push_str(&format!(
+                "Relevant repository context (PPR + churn submodular pack):\n{}\n\n",
+                packed.text
+            ));
+        }
         let disabled_plugins = crate::plugins::disabled_matches(ctx, user, 3);
         if !disabled_plugins.is_empty() {
             let names: Vec<String> = disabled_plugins.iter().map(|p| p.name.clone()).collect();

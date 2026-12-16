@@ -11,6 +11,7 @@
 
 use crate::config::Ctx;
 use crate::memory::Memory;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 
 /// The files that hold instructions for a project, nearest folder first, in this order inside one folder.
@@ -426,6 +427,266 @@ pub fn memory_digest(ctx: &Ctx) -> String {
     out
 }
 
+/// Candidate repository context unit for greedy submodular knapsack packing.
+#[derive(Debug, Clone)]
+pub struct PackCandidate {
+    pub path: String,
+    pub cost: usize,
+    pub base_value: f64,
+    pub features: Vec<(String, f64)>,
+    pub text: String,
+}
+
+/// Result of greedy submodular knapsack packing within a token budget.
+#[derive(Debug, Clone, Default)]
+pub struct PackedContext {
+    pub selected_paths: Vec<String>,
+    pub total_cost: usize,
+    pub total_value: f64,
+    pub text: String,
+}
+
+fn submodular_eval(
+    exposure: &HashMap<String, f64>,
+    elem_utility: &HashMap<String, f64>,
+) -> f64 {
+    exposure
+        .iter()
+        .map(|(feat, &x)| {
+            let u = elem_utility.get(feat).copied().unwrap_or(0.0);
+            u * (1.0 - (-x).exp())
+        })
+        .sum()
+}
+
+fn marginal_gain_for(
+    cand_feats: &[(String, f64)],
+    exposure: &HashMap<String, f64>,
+    elem_utility: &HashMap<String, f64>,
+) -> f64 {
+    let mut gain = 0.0f64;
+    for (feat, inc) in cand_feats {
+        if *inc <= 0.0 {
+            continue;
+        }
+        let u = elem_utility.get(feat).copied().unwrap_or(0.0);
+        if u <= 0.0 {
+            continue;
+        }
+        let cur = exposure.get(feat).copied().unwrap_or(0.0);
+        let before = 1.0 - (-cur).exp();
+        let after = 1.0 - (-(cur + inc)).exp();
+        gain += u * (after - before).max(0.0);
+    }
+    gain
+}
+
+fn candidate_feature_map(cand: &PackCandidate) -> Vec<(String, f64)> {
+    // Combine an item-unique base term with its shared graph/module features so overlapping files saturate.
+    let mut merged: BTreeMap<String, f64> = BTreeMap::new();
+    merged.insert(format!("item:{}", cand.path), 1.0);
+    for (k, w) in &cand.features {
+        if *w > 0.0 {
+            *merged.entry(k.clone()).or_insert(0.0) += *w;
+        }
+    }
+    merged.into_iter().collect()
+}
+
+/// Greedily packs context candidates under `budget` using monotone submodular concave coverage density
+/// `rho_i(S) = (f(S U {i}) - f(S)) / cost_i`, compared against the best feasible singleton item.
+pub fn submodular_pack(candidates: &[PackCandidate], budget: usize) -> PackedContext {
+    if candidates.is_empty() || budget == 0 {
+        return PackedContext::default();
+    }
+
+    let mut feat_vecs: Vec<Vec<(String, f64)>> = Vec::with_capacity(candidates.len());
+    let mut elem_utility: HashMap<String, f64> = HashMap::new();
+
+    for c in candidates {
+        let fv = candidate_feature_map(c);
+        for (k, w) in &fv {
+            let scaled = if k.starts_with("item:") {
+                0.55 * c.base_value.max(0.0)
+            } else {
+                0.45 * c.base_value.max(0.0) * w.min(1.0)
+            };
+            elem_utility
+                .entry(k.clone())
+                .and_modify(|cur| {
+                    if scaled > *cur {
+                        *cur = scaled;
+                    }
+                })
+                .or_insert(scaled);
+        }
+        feat_vecs.push(fv);
+    }
+
+    let mut selected_idx: Vec<usize> = Vec::new();
+    let mut used = vec![false; candidates.len()];
+    let mut exposure: HashMap<String, f64> = HashMap::new();
+    let mut total_cost = 0usize;
+
+    loop {
+        let mut best: Option<(usize, f64, f64)> = None; // (idx, rho, gain)
+        for (i, c) in candidates.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let cost = c.cost.max(1);
+            if total_cost + cost > budget {
+                continue;
+            }
+            let gain = marginal_gain_for(&feat_vecs[i], &exposure, &elem_utility);
+            let rho = gain / cost as f64;
+            let better = match best {
+                None => gain > 0.0,
+                Some((bi, brho, _)) => {
+                    rho > brho + 1e-12
+                        || ((rho - brho).abs() <= 1e-12 && candidates[i].path < candidates[bi].path)
+                }
+            };
+            if better {
+                best = Some((i, rho, gain));
+            }
+        }
+        let Some((pick, _, _)) = best else {
+            break;
+        };
+        used[pick] = true;
+        total_cost += candidates[pick].cost.max(1);
+        for (feat, inc) in &feat_vecs[pick] {
+            *exposure.entry(feat.clone()).or_insert(0.0) += *inc;
+        }
+        selected_idx.push(pick);
+    }
+
+    let greedy_val = submodular_eval(&exposure, &elem_utility);
+
+    // Best feasible singleton safeguard: guarantees (1 - e^-1)/2 worst-case approximation even with heavy items.
+    let mut best_single: Option<(usize, f64)> = None;
+    for (i, c) in candidates.iter().enumerate() {
+        let cost = c.cost.max(1);
+        if cost > budget {
+            continue;
+        }
+        let val = marginal_gain_for(&feat_vecs[i], &HashMap::new(), &elem_utility);
+        let better = match best_single {
+            None => val > 0.0,
+            Some((bi, bval)) => {
+                val > bval + 1e-12
+                    || ((val - bval).abs() <= 1e-12 && candidates[i].path < candidates[bi].path)
+            }
+        };
+        if better {
+            best_single = Some((i, val));
+        }
+    }
+
+    let (final_idx, final_cost, final_val) = match best_single {
+        Some((si, sval)) if sval > greedy_val + 1e-12 => {
+            (vec![si], candidates[si].cost.max(1), sval)
+        }
+        _ => (selected_idx, total_cost, greedy_val),
+    };
+
+    let selected_paths: Vec<String> = final_idx
+        .iter()
+        .map(|&i| candidates[i].path.clone())
+        .collect();
+    let text = final_idx
+        .iter()
+        .map(|&i| candidates[i].text.trim_end())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    PackedContext {
+        selected_paths,
+        total_cost: final_cost,
+        total_value: final_val,
+        text,
+    }
+}
+
+/// Ranks files with Personalized PageRank + Thalamos Merkle churn weights and packs the densest
+/// submodular context snippet that fits inside `token_budget`.
+pub fn pack_query_context_with_graph(
+    graph: &crate::repomap::FileGraph,
+    churn: &BTreeMap<String, f64>,
+    query: &str,
+    token_budget: usize,
+) -> Option<PackedContext> {
+    if token_budget == 0 || query.trim().is_empty() || graph.nodes.is_empty() {
+        return None;
+    }
+    let ranked = graph.personalized_pagerank(query);
+    if ranked.is_empty() {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    for (path, ppr_score) in ranked.into_iter().take(32) {
+        let norm_path = path.replace('\\', "/");
+        let churn_score = churn
+            .get(&norm_path)
+            .or_else(|| churn.get(&path))
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let base_value = ppr_score * (1.0 + 0.5 * churn_score);
+        let syms = graph.top_symbols(&path, 4);
+        let mut snippet = if churn_score > 0.0 {
+            format!("- {} (ppr={:.3}, churn={:.2})", path, ppr_score, churn_score)
+        } else {
+            format!("- {} (ppr={:.3})", path, ppr_score)
+        };
+        if !syms.is_empty() {
+            let sym_line: Vec<String> = syms
+                .into_iter()
+                .map(|(line, sig)| format!(":{} {}", line, sig.chars().take(64).collect::<String>()))
+                .collect();
+            snippet.push_str(&format!(" | {}", sym_line.join("; ")));
+        }
+        let cost = crate::timing::tokens(&snippet).max(1);
+        let mut features = graph.overlap_features(&path);
+        if churn_score > 0.0 {
+            features.push(("signal:churn".to_string(), 0.1 * churn_score));
+        }
+        candidates.push(PackCandidate {
+            path,
+            cost,
+            base_value,
+            features,
+            text: snippet,
+        });
+    }
+
+    let packed = submodular_pack(&candidates, token_budget);
+    if packed.selected_paths.is_empty() || packed.text.trim().is_empty() {
+        None
+    } else {
+        Some(packed)
+    }
+}
+
+/// Loads the cached `FileGraph` + `thalamos` Merkle churn weights and produces a packed context snippet
+/// suitable for the trailing user-message envelope (keeping `system` prompt cache prefix byte-identical).
+pub fn pack_query_context(
+    ctx: &Ctx,
+    cwd: &std::path::Path,
+    query: &str,
+    token_budget: usize,
+) -> Option<PackedContext> {
+    let graph = crate::repomap::FileGraph::from_saved_index(ctx)?;
+    let mut churn = crate::thalamos::merkle_churn_weights(&ctx.root, None, 24);
+    if churn.is_empty() && cwd != ctx.root {
+        churn = crate::thalamos::merkle_churn_weights(cwd, None, 24);
+    }
+    pack_query_context_with_graph(&graph, &churn, query, token_budget)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -571,6 +832,84 @@ mod tests {
         let e = expand(&ctx, &format!("siehe @{} bitte", img.display()));
         assert!(e.text.contains("[Angehängtes Bild @"), "{}", e.text);
         assert!(e.text.contains("8 Bytes"), "{}", e.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submodular_pack_prefers_marginal_density_and_diverse_clusters_under_budget() {
+        let candidates = vec![
+            PackCandidate {
+                path: "src/auth_a.rs".into(),
+                cost: 10,
+                base_value: 1.0,
+                features: vec![("cluster:auth".into(), 0.9)],
+                text: "auth_a".into(),
+            },
+            PackCandidate {
+                path: "src/auth_b.rs".into(),
+                cost: 10,
+                base_value: 0.95,
+                // Overlaps completely with auth_a on cluster:auth, reducing marginal gain after auth_a is picked.
+                features: vec![("cluster:auth".into(), 0.9)],
+                text: "auth_b".into(),
+            },
+            PackCandidate {
+                path: "src/db.rs".into(),
+                cost: 10,
+                base_value: 0.90,
+                features: vec![("cluster:db".into(), 0.9)],
+                text: "db".into(),
+            },
+        ];
+
+        let packed = submodular_pack(&candidates, 20);
+        assert_eq!(packed.total_cost, 20);
+        assert_eq!(packed.selected_paths, vec!["src/auth_a.rs", "src/db.rs"]);
+
+        // Heavy high-value singleton beats multiple low-value items if budget fits only the heavy one.
+        let heavy_vs_tiny = vec![
+            PackCandidate {
+                path: "src/tiny.rs".into(),
+                cost: 2,
+                base_value: 0.2,
+                features: vec![],
+                text: "tiny".into(),
+            },
+            PackCandidate {
+                path: "src/heavy.rs".into(),
+                cost: 9,
+                base_value: 1.0,
+                features: vec![("big".into(), 0.8)],
+                text: "heavy".into(),
+            },
+        ];
+        let packed_single = submodular_pack(&heavy_vs_tiny, 10);
+        assert!(packed_single.selected_paths.contains(&"src/heavy.rs".to_string()), "{packed_single:?}");
+    }
+
+    #[test]
+    fn pack_query_context_combines_repomap_ppr_and_thalamos_merkle_churn() {
+        let dir = std::env::temp_dir().join(format!("penelope-context-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/cold_auth.rs"), "pub fn verify_old() {}\n").unwrap();
+        fs::write(dir.join("src/hot_auth.rs"), "pub fn verify_new() {}\n").unwrap();
+        fs::write(dir.join("src/other.rs"), "pub fn unrelated() {}\n").unwrap();
+
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        crate::thalamos::init(&ctx.root, None).unwrap();
+        crate::thalamos::snapshot_dir(&ctx.root, "repo", &dir, "u1", None).unwrap();
+        fs::write(dir.join("src/hot_auth.rs"), "pub fn verify_new_v2() {}\n").unwrap();
+        crate::thalamos::snapshot_dir(&ctx.root, "repo", &dir, "u1", None).unwrap();
+
+        let (files, _) = crate::repomap::refresh(&ctx);
+        assert_eq!(files, 3);
+
+        let packed = pack_query_context(&ctx, &dir, "verify token check", 60)
+            .expect("saved index + thalamos churn should produce packed context");
+        assert!(!packed.selected_paths.is_empty());
+        assert_eq!(packed.selected_paths[0], "src/hot_auth.rs", "{packed:?}");
+        assert!(packed.text.contains("churn="), "{}", packed.text);
         let _ = fs::remove_dir_all(&dir);
     }
 }
