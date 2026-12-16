@@ -46,6 +46,8 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE|--all]   one real request per model setting, --all also lists search/reader keys
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
+penelope error \"TEXT\"         report a bug of Penelope to the Blob argos, which fixes it in its own worktrees and opens a PR
+penelope error list|show ID   the reports, their state and pull request (also /error in the app and the terminal UI)
 penelope reports on|off|status|show
                               error reports to Laertes: on or off (off deletes the queue), the state, the queued reports;
                               PENELOPE_REPORTS=0 always switches them off; never used for training
@@ -484,6 +486,28 @@ fn main() {
                 }
             }
             _ => print!("{}", forge::list(&ctx)),
+        },
+        // `penelope error TEXT`: the person reports a bug of the harness; the Blob argos fixes it in the background.
+        "error" => match args.get(1).map(String::as_str) {
+            None | Some("list") => print!("{}", penelope_core::bugs::list_text(30)),
+            Some("show") => match args.get(2).and_then(|id| penelope_core::bugs::get(id)) {
+                Some(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()),
+                None => {
+                    loom::warn("error show: no report with this id. penelope error list shows them.");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                let text = args[1..].join(" ");
+                let context = serde_json::json!({"from": "penelope error", "cwd": std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default(), "version": env!("CARGO_PKG_VERSION")});
+                match penelope_core::bugs::report(&text, "person", &context) {
+                    Ok(r) => println!("{}", penelope_core::bugs::receipt(&r)),
+                    Err(e) => {
+                        loom::warn(&e);
+                        std::process::exit(2);
+                    }
+                }
+            }
         },
         "workflow" => match args.get(1).map(String::as_str) {
             Some("run") if args.len() >= 3 => {

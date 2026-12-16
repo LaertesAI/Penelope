@@ -1,0 +1,13 @@
+[Unit]
+Description=Penelope Argos: fix reported harness bugs and open pull requests
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/penelope/argos/argos.sh
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=200%
+MemoryMax=4G
+TimeoutStartSec=3h

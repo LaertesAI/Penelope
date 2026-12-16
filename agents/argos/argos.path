@@ -1,0 +1,10 @@
+[Unit]
+Description=Start Penelope Argos when a bug report appears in ~/.penelope/bugs
+
+[Path]
+PathChanged=%h/.penelope/bugs
+MakeDirectory=true
+Unit=argos.service
+
+[Install]
+WantedBy=default.target
