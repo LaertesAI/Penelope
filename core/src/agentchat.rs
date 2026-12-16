@@ -599,6 +599,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                         ltp_cfg.initial_temperature = 0.0;
                         ltp_cfg.micro_repair_temperature = 0.25;
                         ltp_cfg.max_local_retries = 2;
+                        ltp_cfg.execution_mode = crate::triangle::repair::ExecutionMode::Interactive;
                         let task_id = format!("blob-{}-{}", name, now());
                         match pipe.plan_and_run_v2(
                             &backend,

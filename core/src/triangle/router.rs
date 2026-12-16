@@ -222,8 +222,53 @@ where
     }
 }
 
+const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn probe_cache_key(ctx: &Ctx) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        ctx.cfg["triangle"]["slots"],
+        ctx.cfg["main"],
+        ctx.cfg["weak"],
+        ctx.cfg["providers"],
+    )
+}
+
+type ProbeCacheMap = std::collections::HashMap<String, (std::time::Instant, LocalSpecialistStatus)>;
+
+fn probe_cache() -> &'static std::sync::Mutex<ProbeCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCacheMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn probe_local_specialists_cached_at_with<F>(
+    ctx: &Ctx,
+    now: std::time::Instant,
+    probe: F,
+) -> LocalSpecialistStatus
+where
+    F: Fn(&str) -> bool,
+{
+    let key = probe_cache_key(ctx);
+    if let Ok(guard) = probe_cache().lock() {
+        if let Some((ts, status)) = guard.get(&key) {
+            if now.duration_since(*ts) < PROBE_CACHE_TTL {
+                return status.clone();
+            }
+        }
+    }
+    let fresh = probe_local_specialists_with(ctx, probe);
+    if let Ok(mut guard) = probe_cache().lock() {
+        if guard.len() > 64 {
+            guard.retain(|_, (ts, _)| now.duration_since(*ts) < PROBE_CACHE_TTL);
+        }
+        guard.insert(key, (now, fresh.clone()));
+    }
+    fresh
+}
+
 pub fn probe_local_specialists(ctx: &Ctx) -> LocalSpecialistStatus {
-    probe_local_specialists_with(ctx, probe_tcp_ready)
+    probe_local_specialists_cached_at_with(ctx, std::time::Instant::now(), probe_tcp_ready)
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -798,5 +843,43 @@ mod tests {
             status(true, false, false),
         );
         assert!(edit_offline.active_nostos_cfg.is_none());
+    }
+
+    #[test]
+    fn probe_local_specialists_caches_for_20s_ttl_and_refreshes_after_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("penelope-tri-router-ttl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["triangle"]["slots"]["nostos"] = json!("http://127.0.0.1:19435/v1");
+
+        let calls = AtomicUsize::new(0);
+        let t0 = std::time::Instant::now();
+        let s1 = probe_local_specialists_cached_at_with(&ctx, t0, |addr| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            addr == "127.0.0.1:19435"
+        });
+        assert!(s1.nostos_online);
+        let after_first = calls.load(Ordering::SeqCst);
+        assert_eq!(after_first, 3);
+
+        // Within 20s TTL: cache hit -> zero additional probe calls
+        let s2 = probe_local_specialists_cached_at_with(&ctx, t0 + std::time::Duration::from_secs(10), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(s2.nostos_online);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Past 20s TTL: cache expired -> re-probes
+        let s3 = probe_local_specialists_cached_at_with(&ctx, t0 + std::time::Duration::from_secs(21), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(!s3.nostos_online);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

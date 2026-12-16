@@ -21,7 +21,7 @@ use crate::triangle::protocol::{
     decode_packet, encode_packet, DualModeHandoff, FrameTelemetry, KnowledgePacket,
     LatentPlugPayload, MsgKind, LPLG_FLAG_SUBQ4, LTP_V2_PROTOCOL,
 };
-use crate::triangle::repair::execute_slot_with_micro_repair_checked;
+use crate::triangle::repair::{execute_slot_with_micro_repair_checked_with_mode, ExecutionMode};
 use crate::triangle::roles::{TriangleRole, UtisShield};
 use crate::triangle::slots::{ModuleSkeleton, SlotFillConfig, SlotSpec};
 use crate::triangle::store::{ArtifactStore, LtpJournal};
@@ -588,6 +588,8 @@ pub struct LtpV2Config {
     pub overwrite_existing_files: bool,
     #[serde(default)]
     pub external_check_cmd: Option<String>,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
 }
 
 impl Default for LtpV2Config {
@@ -604,6 +606,7 @@ impl Default for LtpV2Config {
             monolith_baseline_tokens: MONOLITH_BASELINE_TOKENS,
             overwrite_existing_files: true,
             external_check_cmd: None,
+            execution_mode: ExecutionMode::Batch,
         }
     }
 }
@@ -2208,6 +2211,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
         let mut micro_repaired_slots = 0usize;
         let mut escalated_slots = 0usize;
         let mut continuations_used = 0usize;
+        let mut sisyphus_interventions = 0usize;
+        let mut cascade_escalations = 0usize;
         let mut dag_nodes_completed = 0usize;
         let mut module_gates_passed = 0usize;
         let mut git_checkpoints = 0usize;
@@ -2284,6 +2289,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
             micro_repaired_slots: usize,
             escalated_slots: usize,
             continuations_used: usize,
+            sisyphus_interventions: usize,
+            cascade_escalations: usize,
             effective_skeleton: ModuleSkeleton,
         }
 
@@ -2490,11 +2497,14 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                             let mut w_micro_repaired_slots = 0usize;
                             let mut w_escalated_slots = 0usize;
                             let mut w_continuations_used = 0usize;
+                            let mut w_sisyphus_interventions = 0usize;
+                            let mut w_cascade_escalations = 0usize;
+                            let mut sisyphus = SisyphusMonitor::default();
 
                             let mut slot_errors: Vec<String> = Vec::new();
                             let mut escalated_in_slot_loop: std::collections::HashSet<String> = std::collections::HashSet::new();
                             for slot in &effective_skeleton.slots {
-                                let local_res = execute_slot_with_micro_repair_checked(
+                                let local_res = execute_slot_with_micro_repair_checked_with_mode(
                                     backend,
                                     &mut node_patcher,
                                     work_root,
@@ -2505,7 +2515,20 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                     &node_slot_cfg,
                                     cfg.micro_repair_temperature,
                                     node_external_check,
+                                    cfg.execution_mode,
                                 )?;
+
+                                for att in &local_res.attempts {
+                                    let (_, s_act) = sisyphus.record(StepRecord::new(
+                                        "edit",
+                                        &json!({"path": node.path, "slot": slot.slot_id}),
+                                        att.error.is_none(),
+                                        att.error.as_deref(),
+                                    ));
+                                    if !matches!(s_act, StrategyAction::Continue) {
+                                        w_sisyphus_interventions += 1;
+                                    }
+                                }
 
                                 let repair_feedback_ref = if local_res.passed_locally && local_res.micro_repaired {
                                     let first_fail = local_res.attempts.first();
@@ -2565,7 +2588,25 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                     effective_skeleton.skeleton_code = latest.to_string();
                                 }
 
-                                if local_res.passed_locally {
+                                let last_cont = local_res.attempts.last().map(|a| a.continuations_used).unwrap_or(0);
+                                let gate_logits = if !local_res.passed_locally {
+                                    [0.5_f32, 0.5_f32]
+                                } else if last_cont >= 2 {
+                                    [1.4_f32, 0.4_f32]
+                                } else if local_res.micro_repaired || last_cont > 0 {
+                                    [2.6_f32, 0.0_f32]
+                                } else {
+                                    [3.2_f32, 0.0_f32]
+                                };
+                                let conformal_escalate = matches!(
+                                    self.cascade_gate.decide(&gate_logits),
+                                    CascadeDecision::Escalate { .. }
+                                );
+                                if conformal_escalate {
+                                    w_cascade_escalations += 1;
+                                }
+
+                                if local_res.passed_locally && !conformal_escalate {
                                     w_local_slots_passed += 1;
                                     if local_res.micro_repaired {
                                         w_micro_repaired_slots += 1;
@@ -2573,7 +2614,11 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 } else {
                                     let raw_err = local_res
                                         .last_error
-                                        .unwrap_or_else(|| "slot test failed after max_local_retries".into());
+                                        .unwrap_or_else(|| if conformal_escalate {
+                                            "ConformalGate abstained on local slot confidence".into()
+                                        } else {
+                                            "slot test failed after max_local_retries".into()
+                                        });
                                     slot_errors.push(format!("{}: {}", slot.slot_id, raw_err));
                                     let shielded_err = self.shield.sanitize_for_cloud(&json!({ "error": raw_err }));
                                     let esc_err_text = shielded_err.value["error"].as_str().unwrap_or("slot failed").to_string();
@@ -2668,6 +2713,22 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                             for _gate_round in 0..max_gate_rounds {
                                 if gate_res.passed || effective_skeleton.slots.is_empty() {
                                     break;
+                                }
+                                let (_, gate_s_act) = sisyphus.record(StepRecord::new(
+                                    "run",
+                                    &json!({"command": node.path}),
+                                    false,
+                                    Some(&gate_res.output),
+                                ));
+                                match gate_s_act {
+                                    StrategyAction::Continue => {}
+                                    StrategyAction::InjectOrthogonalHint { .. } => {
+                                        w_sisyphus_interventions += 1;
+                                    }
+                                    StrategyAction::Escalate { .. } => {
+                                        w_sisyphus_interventions += 1;
+                                        break;
+                                    }
                                 }
                                 let cur_src = std::fs::read_to_string(work_root.join(&node.path)).unwrap_or_default();
                                 let mut traced = trace_attribute_mutator_slots(&cur_src, &gate_res.output, &effective_skeleton.slots);
@@ -2794,6 +2855,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 micro_repaired_slots: w_micro_repaired_slots,
                                 escalated_slots: w_escalated_slots,
                                 continuations_used: w_continuations_used,
+                                sisyphus_interventions: w_sisyphus_interventions,
+                                cascade_escalations: w_cascade_escalations,
                                 effective_skeleton,
                             })
                         })();
@@ -2833,6 +2896,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                     micro_repaired_slots += outcome.micro_repaired_slots;
                     escalated_slots += outcome.escalated_slots;
                     continuations_used += outcome.continuations_used;
+                    sisyphus_interventions += outcome.sisyphus_interventions;
+                    cascade_escalations += outcome.cascade_escalations;
 
                     for f in outcome.frames {
                         emit_frame(
@@ -2891,6 +2956,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                         micro_repaired_slots: 0,
                         escalated_slots: 0,
                         continuations_used: 0,
+                        sisyphus_interventions: 0,
+                        cascade_escalations: 0,
                         effective_skeleton: outcome.effective_skeleton,
                     };
                     let idx = module_results.len() + pending_verify.len();
@@ -3007,8 +3074,8 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
             p50_frame_us: (p50 * 100.0).round() / 100.0,
             p99_frame_us: (p99 * 100.0).round() / 100.0,
             packet_loss_count,
-            sisyphus_interventions: 0,
-            cascade_escalations: escalated_slots,
+            sisyphus_interventions,
+            cascade_escalations: cascade_escalations.max(escalated_slots),
             speculate_hits: 0,
             budget_regime: "Normal".to_string(),
             orchestrator_tokens,
@@ -4478,6 +4545,78 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         assert!(res.metrics.succeeded, "{:?}", res);
         assert_eq!(res.metrics.dag_nodes_completed, 4);
         assert_eq!(res.metrics.git_checkpoints, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_v2_wires_sisyphus_monitor_and_conformal_gate_into_metrics() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+
+        struct SisyphusLoopBackend;
+        impl LtpInferenceBackend for SisyphusLoopBackend {
+            fn role_is_local(&self, role: TriangleRole) -> bool {
+                !matches!(role, TriangleRole::CloudWorker | TriangleRole::Orchestrator)
+            }
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                let text = match req.role {
+                    TriangleRole::Telemach => "    return a - b".to_string(),
+                    _ => "    return a + b".to_string(),
+                };
+                Ok(CompletionResponse {
+                    text,
+                    finish_reason: "stop".into(),
+                    in_tokens: 15,
+                    out_tokens: 5,
+                    latency_ms: 2,
+                    is_local: self.role_is_local(req.role),
+                })
+            }
+        }
+
+        let (dir, pipe) = temp_pipe("v2-sisyphus-conformal");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let plan = LtpV2TaskPlan {
+            task: "sisyphus + conformal".into(),
+            modules: vec![LtpV2ModulePlan {
+                node: DagNode {
+                    id: "calc".into(),
+                    path: "calc.py".into(),
+                    depends_on: vec![],
+                    summary: "calc".into(),
+                    language: "python".into(),
+                },
+                skeleton: ModuleSkeleton {
+                    file_path: "calc.py".into(),
+                    header_imports: String::new(),
+                    skeleton_code: "def add(a: int, b: int) -> int:\n    pass\n".into(),
+                    slots: vec![SlotSpec {
+                        slot_id: "calc.py::add".into(),
+                        file_path: "calc.py".into(),
+                        class_name: None,
+                        func_name: "add".into(),
+                        signature: "def add(a: int, b: int) -> int:".into(),
+                        indent: "    ".into(),
+                        description: "add".into(),
+                        unit_test_code: "assert add(2, 3) == 5".into(),
+                        external_test_context: String::new(),
+                    }],
+                    module_integration_test: "assert add(2, 3) == 5".into(),
+                },
+            }],
+            monolith_baseline_tokens: Some(1000),
+        };
+        let cfg = LtpV2Config {
+            max_local_retries: 2,
+            git_checkpoints: false,
+            overwrite_existing_files: true,
+            execution_mode: ExecutionMode::Batch,
+            ..LtpV2Config::default()
+        };
+        let res = pipe.run_v2_inner(&SisyphusLoopBackend, &work, "t-v2-sis", &plan, &cfg, None, 0, None).unwrap();
+        assert!(res.metrics.succeeded, "{:?}", res);
+        assert!(res.metrics.sisyphus_interventions >= 1, "expected SisyphusMonitor intervention in metrics: {:?}", res.metrics);
+        assert!(res.metrics.cascade_escalations >= 1, "expected ConformalGate escalation in metrics: {:?}", res.metrics);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
