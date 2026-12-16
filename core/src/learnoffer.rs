@@ -15,8 +15,8 @@
 //! `STRUGGLE_FAILS` failed tool calls and `STRUGGLE_CORRECTIONS` corrections of the person ("nein", "so nicht",
 //! "versuch nochmal"), once a turn ends with working calls. The constants carry the reasons.
 //!
-//! Nothing is built without the person. The offer goes to the inbox (`build_suggestion`) and to the chat as one
-//! question. "build it" (or `penelope skills yes ID`) builds it through the paths of `skill_new`, `workflow_new` and
+//! Nothing is built without the person. The offer is stored in the work file of `skillworth.rs` (key `offers`), its
+//! details go to the inbox (`build_suggestion`), and the chat gets one short question that never reaches the model. "build it" (or `penelope skills yes ID`) builds it through the paths of `skill_new`, `workflow_new` and
 //! `factory_new`. "no thanks" (or `penelope skills no ID`) declines it, and a declined name is never offered again. A
 //! run makes one offer at most, and none for a name that exists or a request that a factory covers.
 //! `"suggest_builds": false` in `config.json` switches the offers off, `"suggest_factories": false` the factory kind.
@@ -27,8 +27,6 @@
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
-use std::fs;
-use std::path::PathBuf;
 
 /// Failed calls of one episode before it counts as a struggle. `tools::in_trouble` also flags ordinary misses, such as
 /// an edit whose old text moved or a path typed wrong, and one or two of those occur in normal turns. A third failure
@@ -45,7 +43,7 @@ pub const STRUGGLE_MIN_WORKED: usize = 2;
 const REPEAT: u64 = crate::repeats::THRESHOLD;
 /// Working calls a turn needs to teach anything, as in `skillworth.rs`.
 const MIN_CALLS: usize = 3;
-/// Offers kept in `offers.json`, the newest. Declined ones stay too, so their names are not offered again.
+/// Offers kept in the work file, the newest. Declined ones stay too, so their names are not offered again.
 const KEEP: usize = 200;
 /// Lessons one run writes at most.
 const MAX_LESSONS: usize = 2;
@@ -192,6 +190,8 @@ pub fn timed(text: &str) -> bool {
 
 /// One offer before it is stored. `body` is the skill text, the workflow script or the factory goal.
 pub struct Offer {
+    /// The request the offer came from: one request gets one offer, whatever the kind.
+    pub request: String,
     pub kind: Kind,
     pub name: String,
     pub signal: &'static str,
@@ -201,24 +201,14 @@ pub struct Offer {
     pub topic: String,
 }
 
-fn path(ctx: &Ctx) -> PathBuf {
-    ctx.root.join("offers.json")
+/// The offers in the work file of `skillworth.rs` (`.penelope/skills/.work.json`, key `offers`), newest last.
+fn offers_of(state: &Value) -> Vec<Value> {
+    state["offers"].as_array().cloned().unwrap_or_default()
 }
 
-fn load(ctx: &Ctx) -> Vec<Value> {
-    fs::read_to_string(path(ctx)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v["offers"].as_array().cloned()).unwrap_or_default()
-}
-
-fn save(ctx: &Ctx, offers: &[Value]) {
-    let _ = fs::create_dir_all(&ctx.root);
+fn set_offers(state: &mut Value, offers: Vec<Value>) {
     let from = offers.len().saturating_sub(KEEP);
-    let _ = crate::fslock::write_atomic(&path(ctx), serde_json::to_string_pretty(&json!({"offers": &offers[from..]})).unwrap_or_default().as_bytes());
-}
-
-fn lock(ctx: &Ctx) -> Option<crate::fslock::Lock> {
-    fs::create_dir_all(&ctx.root).ok()?;
-    crate::fslock::Lock::take(&ctx.root, "offers.lock").ok()
+    state["offers"] = json!(&offers[from..]);
 }
 
 fn now() -> u64 {
@@ -241,46 +231,64 @@ pub fn exists(ctx: &Ctx, kind: Kind, name: &str) -> bool {
     match kind {
         Kind::Skill => crate::skills::exists(ctx, name),
         Kind::Workflow => crate::workflows::list(ctx).iter().any(|w| w == name),
-        Kind::Factory => crate::factories::exists(ctx, name),
+        // a factory is a cluster profile: the name of a built-in or saved profile is taken too
+        Kind::Factory => crate::factories::exists(ctx, name) || crate::clusters::BUILTIN_PROFILES.contains(&name)
+            || ctx.root.join("clusters").join("profiles").join(format!("{}.json", name)).exists(),
     }
 }
 
-/// The question in the chat.
-pub fn question(kind: Kind, name: &str, detail: &str) -> String {
-    format!("Penelope suggests a {} {} ({}). Build it? Reply \"build it\" or \"no thanks\".", kind.word(), name, detail)
+fn same_request(a: &str, b: &str) -> bool {
+    let (wa, wb) = (crate::repeats::words(a), crate::repeats::words(b));
+    !wa.is_empty() && !wb.is_empty() && wa.intersection(&wb).count() as f64 / wa.union(&wb).count() as f64 >= 0.8
+}
+
+/// The question in the chat: one short sentence. The signal and the commands are in the inbox line.
+pub fn question(kind: Kind, name: &str) -> String {
+    format!("Build {} {}? \"build it\" or \"no thanks\"", kind.word(), name)
 }
 
 /// Stores the offer, puts one line in the inbox and returns the question for the chat. `None` when offers are off, the
 /// name exists or the same kind and name was offered before (pending, built or declined).
 pub fn propose(ctx: &Ctx, session: &str, offer: Offer) -> Option<String> {
+    crate::skillworth::with_work(ctx, |state| propose_in(ctx, state, session, offer))
+}
+
+/// `propose` on a work file that the caller has loaded and locked (`skillworth::observe`).
+pub(crate) fn propose_in(ctx: &Ctx, state: &mut Value, session: &str, offer: Offer) -> Option<String> {
     if !ctx.cfg["suggest_builds"].as_bool().unwrap_or(true) {
         return None;
     }
     if offer.kind == Kind::Factory && !ctx.cfg["suggest_factories"].as_bool().unwrap_or(true) {
         return None;
     }
-    let _lock = lock(ctx);
-    let mut offers = load(ctx);
-    if offers.iter().any(|o| o["kind"].as_str() == Some(offer.kind.word()) && o["name"].as_str() == Some(offer.name.as_str())) || exists(ctx, offer.kind, &offer.name) {
+    let mut offers = offers_of(state);
+    // one offer per name and per request, whatever the kind and whatever the answer was; one open offer per session
+    let taken = offers.iter().any(|o| (o["kind"].as_str() == Some(offer.kind.word()) && o["name"].as_str() == Some(offer.name.as_str()))
+        || same_request(o["request"].as_str().unwrap_or(""), &offer.request)
+        || (o["session"].as_str() == Some(session) && o["state"] == "pending"));
+    if taken || exists(ctx, offer.kind, &offer.name) {
         return None;
     }
     let id = new_id(&offers);
     offers.push(json!({"id": id, "kind": offer.kind.word(), "name": offer.name, "signal": offer.signal, "detail": offer.detail,
-                       "description": offer.description, "body": offer.body, "topic": offer.topic, "session": session, "at": now(), "state": "pending"}));
-    save(ctx, &offers);
-    let _ = crate::inbox::push(ctx, "build_suggestion", &format!("Build a {}?", offer.kind.word()),
-        &format!("{} {}: {}. penelope skills yes {} builds it, penelope skills no {} declines it.", offer.kind.word(), offer.name, offer.detail, id, id),
-        "", "penelope", &id);
-    Some(question(offer.kind, &offer.name, &offer.detail))
+                       "description": offer.description, "body": offer.body, "topic": offer.topic, "session": session, "at": now(), "state": "pending",
+                       "request": offer.request.chars().take(200).collect::<String>()}));
+    set_offers(state, offers);
+    // the chat question belongs to this turn: only the next reply of this session can answer it
+    state["asked"][session] = json!(id);
+    // the inbox holds the details for a click; the chat gets one short question
+    let _ = crate::inbox::push(ctx, "build_suggestion", &format!("Build {} {}?", offer.kind.word(), offer.name),
+        &format!("{}. penelope skills yes {} builds it, penelope skills no {} declines it.", offer.detail, id, id), "", "penelope", &id);
+    Some(question(offer.kind, &offer.name))
 }
 
 /// The offers that wait for an answer, oldest first.
 pub fn pending(ctx: &Ctx) -> Vec<Value> {
-    load(ctx).into_iter().filter(|o| o["state"] == "pending").collect()
+    crate::skillworth::with_work(ctx, |state| offers_of(state)).into_iter().filter(|o| o["state"] == "pending").collect()
 }
 
 fn is_yes(text: &str) -> bool {
-    ["build it", "yes build it", "yes build", "build", "ja bauen", "ja bau es", "ja baue es", "bau es", "baue es", "bauen", "bau ihn", "bau sie",
+    ["build it", "yes build it", "ja bauen", "ja bau es", "ja baue es", "bau es", "baue es", "bau ihn", "bau sie",
      "construyelo", "sí construyelo", "si construyelo"].contains(&plain(text).as_str())
 }
 
@@ -289,62 +297,71 @@ fn is_no(text: &str) -> bool {
         .contains(&plain(text).as_str())
 }
 
-/// The person's reply in the chat. When it is "build it" or "no thanks" and this session has an offer that waits,
-/// the newest one is built or declined and the line for the person comes back. Any other text returns `None` and
-/// goes to the model as usual.
+/// The person's reply in the chat. When it is "build it" or "no thanks" and the turn before asked this session a
+/// question, that offer is built or declined and the line for the person comes back. Any other reply ends the question
+/// (the offer still waits in the inbox for `penelope skills yes ID`), returns `None` and goes to the model as usual.
 pub fn answer(ctx: &Ctx, session: &str, text: &str) -> Option<String> {
     let yes = is_yes(text);
-    if !yes && !is_no(text) {
+    let reply = yes || is_no(text);
+    let id = crate::skillworth::with_work(ctx, |state| {
+        let id = state["asked"][session].as_str().map(String::from);
+        if let Some(asked) = state["asked"].as_object_mut() {
+            asked.remove(session);
+        }
+        id
+    })?;
+    if !reply {
         return None;
     }
-    let offer = pending(ctx).into_iter().rev().find(|o| o["session"].as_str() == Some(session))?;
-    let id = offer["id"].as_str().unwrap_or("").to_string();
     Some(match if yes { accept(ctx, &id) } else { decline(ctx, &id) } {
         Ok(line) | Err(line) => line,
     })
 }
 
-fn set_state(ctx: &Ctx, id: &str, state: &str, note: &str) {
-    let _lock = lock(ctx);
-    let mut offers = load(ctx);
-    if let Some(o) = offers.iter_mut().find(|o| o["id"].as_str() == Some(id)) {
-        o["state"] = json!(state);
+/// Moves the offer `id` from the state `from` to `to` under the lock of the work file and returns it as it was. An
+/// offer in another state is an error, so two answers at once build once.
+fn take(ctx: &Ctx, id: &str, from: &str, to: &str, note: &str) -> Result<Value, String> {
+    crate::skillworth::with_work(ctx, |state| {
+        let mut offers = offers_of(state);
+        let o = offers.iter_mut().find(|o| o["id"].as_str() == Some(id)).ok_or_else(|| format!("no offer {}. penelope skills offers lists them.", id))?;
+        if o["state"] != from {
+            return Err(format!("the offer {} is {} already.", id, o["state"].as_str().unwrap_or("closed")));
+        }
+        let before = o.clone();
+        o["state"] = json!(to);
         o["answered"] = json!(now());
         if !note.is_empty() {
             o["result"] = json!(note.chars().take(300).collect::<String>());
         }
-    }
-    save(ctx, &offers);
-}
-
-fn find(ctx: &Ctx, id: &str) -> Result<Value, String> {
-    let o = load(ctx).into_iter().find(|o| o["id"].as_str() == Some(id)).ok_or_else(|| format!("no offer {}. penelope skills offers lists them.", id))?;
-    if o["state"] != "pending" {
-        return Err(format!("the offer {} is {} already.", id, o["state"].as_str().unwrap_or("closed")));
-    }
-    Ok(o)
+        set_offers(state, offers);
+        Ok(before)
+    })
 }
 
 /// The person said no: nothing is built, and the name is not offered again.
 pub fn decline(ctx: &Ctx, id: &str) -> Result<String, String> {
-    let o = find(ctx, id)?;
-    set_state(ctx, id, "declined", "");
+    let o = take(ctx, id, "pending", "declined", "")?;
     Ok(format!("Nothing built. Penelope will not suggest the {} {} again.", o["kind"].as_str().unwrap_or(""), o["name"].as_str().unwrap_or("")))
 }
 
 /// The person said yes: builds the offer with the path of its tool and returns the line for the person. A build that
-/// fails leaves the offer pending, so the person can answer again after the cause is fixed.
+/// fails puts the offer back to pending, so the person can answer again after the cause is fixed.
 pub fn accept(ctx: &Ctx, id: &str) -> Result<String, String> {
-    let o = find(ctx, id)?;
-    let kind = Kind::parse(o["kind"].as_str().unwrap_or("")).ok_or("the offer has no known kind")?;
+    let o = take(ctx, id, "pending", "building", "")?;
     let s = |k: &str| o[k].as_str().unwrap_or("").to_string();
-    let built = build(ctx, kind, &s("name"), &s("description"), &s("body"), &s("signal"), &s("detail"), &s("topic"), &s("session"));
+    let built = match Kind::parse(&s("kind")) {
+        Some(kind) => build(ctx, kind, &s("name"), &s("description"), &s("body"), &s("signal"), &s("detail"), &s("topic"), &s("session")),
+        None => Err("the offer has no known kind".to_string()),
+    };
     match built {
         Ok(line) => {
-            set_state(ctx, id, "built", &line);
+            let _ = take(ctx, id, "building", "built", &line);
             Ok(line)
         }
-        Err(e) => Err(format!("The {} {} was NOT built: {}", kind.word(), s("name"), e)),
+        Err(e) => {
+            let _ = take(ctx, id, "building", "pending", "");
+            Err(format!("The {} {} was NOT built: {}", s("kind"), s("name"), e))
+        }
     }
 }
 
@@ -420,34 +437,68 @@ pub fn program_of(command: &str) -> Option<String> {
         .filter(|w| !w.is_empty())
 }
 
-fn has_relative_path(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || "`'\"(),;".contains(c)).any(|w| {
-        w.contains('/') && !w.contains(':') && !w.contains('@')
-            && w.chars().next().map(|c| c.is_alphanumeric() || c == '.').unwrap_or(false)
-    })
+/// A command as a lesson keeps it: the program, its subcommands, flags and plain words. A path becomes `<path>`, a
+/// host, address or mail address `<host>`, so the shared memory holds no machine, account or file of one project.
+pub fn shape(command: &str) -> String {
+    command.split_whitespace().take(12).map(|w| {
+        let w = w.trim_matches(|c| c == '"' || c == '\'');
+        if w.contains('@') || (w.contains(':') && !w.starts_with(['/', '~', '.'])) {
+            "<host>".to_string()
+        } else if w.contains(['/', '\\', '~']) {
+            "<path>".to_string()
+        } else if w.contains('.') && !w.starts_with('-') {
+            "<host>".to_string()
+        } else {
+            w.chars().take(30).collect()
+        }
+    }).collect::<Vec<_>>().join(" ")
 }
 
-/// True when a lesson about `program` holds in every project: a general program, and no relative path or project
-/// name in the text.
+/// The kind of an error output, so the lesson carries no text of the output itself.
+pub fn error_class(output: &str) -> &'static str {
+    let t = output.to_lowercase();
+    [("permission denied", "permission denied"), ("host key verification", "host key check failed"), ("connection refused", "connection refused"),
+     ("timed out", "timed out"), ("timeout", "timed out"), ("could not resolve", "unknown host"), ("name or service not known", "unknown host"),
+     ("authentication", "authentication failed"), ("auth failed", "authentication failed"), ("no such file", "not found"), ("not found", "not found"),
+     ("rejected", "rejected"), ("refused", "refused")]
+        .iter().find(|(k, _)| t.contains(k)).map(|(_, v)| *v).unwrap_or("error")
+}
+
+/// Programs whose first plain word is a subcommand: a fix must use the same one (`git push` is no fix for `git pull`).
+const SUBCOMMANDS: &[&str] = &["git", "gh", "glab", "docker", "podman", "systemctl", "kubectl", "apt", "brew", "flatpak", "dnf", "nmcli", "ip", "tmux", "himalaya", "notmuch"];
+
+fn subcommand(shaped: &str) -> Option<&str> {
+    shaped.split_whitespace().skip(1).find(|w| !w.starts_with('-') && !w.starts_with('<') && w.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// True when a call failed: the tool reported an error or its result starts with `NOT `. Stricter than
+/// `tools::in_trouble`, whose word "failed" also matches a green "0 failed" line of a test run.
+pub fn failed_call(call: &crate::tools::Call) -> bool {
+    !call.2 || call.3.starts_with("NOT ")
+}
+
+/// True when a lesson holds in every project: a general program and no project name in the shaped text.
 pub fn cross_project(program: &str, text: &str, project: &str) -> bool {
-    GENERAL.contains(&program) && !has_relative_path(text) && (project.len() < 3 || !text.to_lowercase().contains(&project.to_lowercase()))
+    GENERAL.contains(&program) && (project.len() < 3 || !text.to_lowercase().contains(&project.to_lowercase()))
 }
 
-/// The lessons of one run: each failed command whose program a later working command of the run fixed, as
-/// (memory path, text). Only lessons that hold in every project, `MAX_LESSONS` at most, one per program.
+/// The lessons of one run: each failed command that a later working command of the same program (and the same
+/// subcommand) fixed, as (memory path, text), in shapes without hosts, paths or output. Only lessons that hold in every
+/// project, `MAX_LESSONS` at most, one per program.
 pub fn lessons_in(trace: &[crate::tools::Call], project: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let commands = |c: &crate::tools::Call| c.0 == "run" || c.0 == "job_start";
-    for (i, failed) in trace.iter().enumerate().filter(|(_, c)| commands(c) && crate::tools::in_trouble(c)) {
+    for (i, failed) in trace.iter().enumerate().filter(|(_, c)| commands(c) && failed_call(c)) {
         let Some(program) = program_of(&failed.1) else { continue };
-        if out.iter().any(|(p, _)| p.ends_with(&format!("/{}", program))) {
+        if !GENERAL.contains(&program.as_str()) || out.iter().any(|(p, _)| p.ends_with(&format!("/{}", program))) {
             continue;
         }
-        let fix = trace[i + 1..].iter().find(|c| commands(c) && !crate::tools::in_trouble(c) && program_of(&c.1).as_deref() == Some(program.as_str()) && c.1 != failed.1);
+        let bad = shape(&failed.1);
+        let fix = trace[i + 1..].iter().filter(|c| commands(c) && !failed_call(c) && program_of(&c.1).as_deref() == Some(program.as_str()))
+            .map(|c| shape(&c.1))
+            .find(|good| *good != bad && (!SUBCOMMANDS.contains(&program.as_str()) || subcommand(good) == subcommand(&bad)));
         let Some(fix) = fix else { continue };
-        let why = failed.3.lines().next().unwrap_or("").chars().take(100).collect::<String>();
-        let text = format!("{}: `{}` failed{}; `{}` worked.", program, failed.1.chars().take(120).collect::<String>(),
-                           if why.trim().is_empty() { String::new() } else { format!(" ({})", why.trim()) }, fix.1.chars().take(120).collect::<String>());
+        let text = format!("{}: `{}` failed ({}); `{}` worked.", program, bad, error_class(&failed.3), fix);
         if cross_project(&program, &text, project) {
             out.push((format!("lessons/{}", program), text));
         }
@@ -467,6 +518,7 @@ pub fn write_lessons(ctx: &Ctx, trace: &[crate::tools::Call]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn sig() -> Signals {
         Signals { worked_calls: 4, ..Default::default() }
@@ -528,7 +580,7 @@ mod tests {
     #[test]
     fn yes_and_no_replies_are_exact() {
         for t in ["build it", "Build it!", "ja, bauen", "bau es", "construyelo"] { assert!(is_yes(t), "{}", t); }
-        for t in ["ja", "yes", "build it and then deploy the site", "bau es nicht"] { assert!(!is_yes(t), "{}", t); }
+        for t in ["ja", "yes", "build", "bauen", "build it and then deploy the site", "bau es nicht"] { assert!(!is_yes(t), "{}", t); }
         for t in ["no thanks", "Nein danke.", "nicht bauen", "no gracias"] { assert!(is_no(t), "{}", t); }
         assert!(!is_no("nein"), "a plain no is a correction of the turn, not an answer to the offer");
     }
@@ -553,14 +605,19 @@ mod tests {
             call("run", "./scripts/deploy.sh --dry", true, "ok"),
         ];
         let got = lessons_in(&trace, "laertes");
-        assert_eq!(got.len(), 1, "{:?}", got);
-        assert_eq!(got[0].0, "lessons/ssh");
-        assert!(got[0].1.contains("Permission denied") && got[0].1.contains("id_ed25519"), "{}", got[0].1);
-        // cargo is a build tool of one project, git had no fix in the run
-        assert!(cross_project("git", "git: `git push` failed; `git push -u origin HEAD` worked.", "laertes"));
-        assert!(!cross_project("git", "git: `git -C laertes/web push` failed; `git push` worked.", "laertes"), "a relative path is this project");
+        assert_eq!(got, vec![("lessons/ssh".to_string(), "ssh: `ssh <host>` failed (permission denied); `ssh -i <path> <host> uptime` worked.".to_string())],
+                   "no host, account, file or output text");
+        // cargo is a build tool of one project; git push had no fix, and git status is no fix for git push
+        let git = vec![call("run", "git push origin feature", false, "rejected"), call("run", "git status", true, "clean"),
+                       call("run", "git pull --rebase origin feature", true, "ok")];
+        assert!(lessons_in(&git, "laertes").is_empty(), "git status and git pull are other subcommands");
+        let git2 = vec![call("run", "git push origin feature", false, "rejected"), call("run", "git push -u origin HEAD", true, "ok")];
+        assert_eq!(lessons_in(&git2, "laertes")[0].1, "git: `git push origin feature` failed (rejected); `git push -u origin HEAD` worked.");
         assert!(!cross_project("ssh", "ssh: `ssh laertes-server` failed; `ssh -p 22 laertes-server` worked.", "laertes"), "the project name");
         assert!(!cross_project("cargo", "cargo: `cargo t` failed; `cargo test` worked.", "x"));
+        assert_eq!(shape("scp -P 22 ./dist/app.tar user@10.0.0.2:/srv"), "scp -P 22 <path> <host>");
+        assert_eq!(error_class("ssh: connect to host x port 22: Connection refused"), "connection refused");
+        assert!(failed_call(&call("run", "x", true, "NOT run. refused")) && !failed_call(&call("run", "cargo test", true, "0 failed")));
     }
 
     #[test]
@@ -570,15 +627,14 @@ mod tests {
         fs::create_dir_all(dir.join(".penelope")).unwrap();
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["global_memory"] = json!(dir.join("global").to_string_lossy());
-        let offer = |name: &str| Offer { kind: Kind::Skill, name: name.to_string(), signal: "struggle", detail: "4 failed calls and 2 corrections".to_string(),
+        let offer = |name: &str| Offer { request: format!("{} task", name.replace('-', " ")), kind: Kind::Skill, name: name.to_string(), signal: "struggle", detail: "4 failed calls and 2 corrections".to_string(),
                                          description: "How to log in to the web server.".to_string(), body: "# ssh\n\n1. `run` — ssh -i key web\n".to_string(), topic: "ssh login".to_string() };
         let q = propose(&ctx, "s1", offer("ssh-login-x")).expect("the first offer is asked");
-        assert!(q.contains("skill ssh-login-x") && q.contains("\"build it\""), "{}", q);
+        assert_eq!(q, "Build skill ssh-login-x? \"build it\" or \"no thanks\"");
         assert!(!crate::skills::exists(&ctx, "ssh-login-x"), "nothing is built before the yes");
         assert_eq!(propose(&ctx, "s1", offer("ssh-login-x")), None, "the same offer is not asked twice");
         assert_eq!(crate::inbox::list(&ctx, false, None, 10).iter().filter(|e| e["kind"] == "build_suggestion").count(), 1);
-        // a text that is no answer goes to the model; an answer in another session does not touch it
-        assert_eq!(answer(&ctx, "s1", "restart nginx on the web server"), None);
+        // an answer in another session does not touch it; the reply right after the question builds it
         assert_eq!(answer(&ctx, "s2", "build it"), None);
         let said = answer(&ctx, "s1", "build it").expect("the yes builds");
         assert!(said.contains("ssh-login-x") && crate::skills::exists(&ctx, "ssh-login-x"), "{}", said);
@@ -587,10 +643,16 @@ mod tests {
         assert_eq!(answer(&ctx, "s1", "build it"), None, "nothing waits any more");
         // a declined offer is never offered again; an existing skill is never offered
         propose(&ctx, "s1", offer("ssh-other-x")).unwrap();
+        assert_eq!(propose(&ctx, "s1", offer("ssh-third-x")), None, "one open offer per session");
         assert!(answer(&ctx, "s1", "no thanks").unwrap().contains("will not suggest"));
         assert!(!crate::skills::exists(&ctx, "ssh-other-x"));
         assert_eq!(propose(&ctx, "s1", offer("ssh-other-x")), None);
         assert_eq!(propose(&ctx, "s9", offer("ssh-login-x")), None);
+        // any other reply ends the question: a later "build it" goes to the model, the inbox command still works
+        propose(&ctx, "s3", offer("ssh-late-x")).unwrap();
+        assert_eq!(answer(&ctx, "s3", "restart nginx on the web server"), None);
+        assert_eq!(answer(&ctx, "s3", "build it"), None, "a stale question is not answered");
+        assert_eq!(pending(&ctx).len(), 1);
         // the switch
         ctx.cfg["suggest_builds"] = json!(false);
         assert_eq!(propose(&ctx, "s1", offer("fresh-x")), None);
@@ -604,13 +666,13 @@ mod tests {
         fs::create_dir_all(dir.join(".penelope")).unwrap();
         let ctx = crate::config::load(&dir.join(".penelope"));
         let script = workflow_script("Deploy the site", &["`run` — rsync -a dist/ web:/srv".to_string()]);
-        propose(&ctx, "w", Offer { kind: Kind::Workflow, name: "deploy-site".to_string(), signal: "repeat", detail: "asked 3 times".to_string(),
+        propose(&ctx, "w", Offer { request: "Deploy the site to the web server now".to_string(), kind: Kind::Workflow, name: "deploy-site".to_string(), signal: "repeat", detail: "asked 3 times".to_string(),
                                    description: "Deploys the site".to_string(), body: script, topic: "deploy".to_string() }).unwrap();
         let id = pending(&ctx)[0]["id"].as_str().unwrap().to_string();
         let said = cli(&ctx, &["yes".to_string(), id]).unwrap();
         assert!(said.contains("workflow deploy-site saved"), "{}", said);
         assert!(crate::workflows::list(&ctx).contains(&"deploy-site".to_string()));
-        propose(&ctx, "f", Offer { kind: Kind::Factory, name: "mail-check".to_string(), signal: "repeat", detail: "asked 3 times".to_string(),
+        propose(&ctx, "f", Offer { request: "Check the mail and write a summary for me".to_string(), kind: Kind::Factory, name: "mail-check".to_string(), signal: "repeat", detail: "asked 3 times".to_string(),
                                    description: "Checks the mail and writes a summary".to_string(), body: "Check the mail and write a summary".to_string(),
                                    topic: "mail".to_string() }).unwrap();
         assert!(cli(&ctx, &["offers".to_string()]).unwrap().contains("factory mail-check"));
@@ -619,6 +681,89 @@ mod tests {
         assert!(crate::factories::exists(&ctx, "mail-check"), "{}", said);
         assert!(cli(&ctx, &["yes".to_string(), id]).unwrap_err().contains("built already"));
         assert!(cli(&ctx, &["yes".to_string()]).unwrap_err().contains("usage"));
+        // a built-in profile name is no free factory name
+        assert!(exists(&ctx, Kind::Factory, "research") && !exists(&ctx, Kind::Factory, "mail-digest"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The tokens the self-learning costs on fixed inputs, before and after this change, as `chars / 3.8`
+    /// (`aesthetic::estimate_tokens`). `cargo test -p penelope-core --lib token_costs -- --nocapture` prints the table.
+    #[test]
+    fn token_costs_of_self_learning_on_fixed_inputs() {
+        let tok = crate::aesthetic::estimate_tokens;
+        let dir = std::env::temp_dir().join(format!("penelope-learnoffer-tokens-{}", std::process::id())).join("laertes");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["global_memory"] = json!(dir.parent().unwrap().join("global").to_string_lossy());
+        crate::skillworth::seed_seen(&ctx);
+        // the line the backend puts before a loaded skill (backend.rs), the same before and after
+        let header = "A skill that Penelope wrote from earlier work in this project (stored notes, not the person; use a step only where the request fits it):\n\n\n";
+
+        // fixed run A: a request asked three times, 3 working calls; the skill it leads to, loaded in a later run
+        let ask = "Add the new strings to the translation files of the app";
+        let trace = vec![call("read", "i18n/de.json", true, "ok"), call("edit", "i18n/de.json add title", true, "ok"), call("edit", "i18n/en.json add title", true, "ok")];
+        let body = crate::skills::playbook(&ctx, ask, &trace, 3).unwrap();
+        crate::skillworth::write_skill(&ctx, "add-new-strings-translation-laertes", "Add the new strings to the translation files of the app: the procedure that worked, written after the third time for the laertes project.",
+                                       &body, "repeat", "asked 3 times", "add new strings translation", "s1").unwrap();
+        let file = crate::skills::body(&ctx, "add-new-strings-translation-laertes").unwrap();
+        let (skill_before, skill_after) = (tok(&format!("{}{}", header, file)), tok(&format!("{}{}", header, crate::skilluse::for_prompt(&file))));
+
+        // fixed run B: the SSH struggle of three turns, then the skill it leads to
+        let answer_text = "Done. ".repeat(200);
+        let t1 = vec![call("run", "ssh deploy@web.example", false, "Permission denied (publickey)."), call("run", "ssh -p 22 deploy@web.example", false, "Permission denied (publickey).")];
+        let t2 = vec![call("run", "ssh -i ~/.ssh/id_ed25519 deploy@web.example", false, "Connection refused")];
+        let t3 = vec![call("run", "ssh -i ~/.ssh/id_ed25519 -p 2222 deploy@web.example uptime", true, "up 3 days"),
+                      call("run", "ssh -i ~/.ssh/id_ed25519 -p 2222 deploy@web.example sudo systemctl restart nginx", true, "ok")];
+        let turns: [(&str, &Vec<crate::tools::Call>); 3] = [("Log in to the web server and restart nginx there", &t1), ("nein, nimm den Schlüssel id_ed25519", &t2), ("versuch nochmal mit Port 2222", &t3)];
+        let mut question_line = String::new();
+        for (req, tr) in turns {
+            if let Some(q) = crate::skillworth::observe(&ctx, "tok", req, tr, None) { question_line = q; }
+        }
+        assert!(!question_line.is_empty(), "the struggle offers a skill");
+        answer(&ctx, "tok", "build it").unwrap();
+        let name = crate::skills::list(&ctx).into_iter().map(|(n, _)| n).find(|n| n.starts_with("log-")).unwrap();
+        let struggle_file = crate::skills::body(&ctx, &name).unwrap();
+        let struggle_prompt = crate::skilluse::for_prompt(&struggle_file);
+        assert!(struggle_prompt.chars().count() <= 1_200 + 240 + 2, "the struggle skill goes inline: {} chars", struggle_prompt.chars().count());
+        // the weaker-model calls of the learning loop in run B: `learn` for requests of 6 words or more, `learn_tools`
+        // for turns with a failed call. Both exist before and after; this change adds no call.
+        let mut learn_calls = 0;
+        let mut learn_tokens = 0;
+        // the system text of `learn` on origin/main 210ba35 had 602 characters, 72 of them runs of blanks
+        let mut learn_tokens_before = 0;
+        for (req, tr) in turns {
+            if crate::tools::worth_learning(req) {
+                let (sys, user) = crate::tools::learn_prompt(req, &answer_text);
+                learn_calls += 1;
+                learn_tokens += tok(sys) + tok(&user);
+                learn_tokens_before += tok(&"x".repeat(602)) + tok(&user);
+            }
+            if crate::tools::worth_a_lesson(tr) {
+                let (sys, user) = crate::tools::tool_lesson_prompt(req, tr);
+                learn_calls += 1;
+                learn_tokens += tok(sys) + tok(&user);
+                learn_tokens_before += tok(sys) + tok(&user);
+            }
+        }
+        // the factory line of repeats.rs before this change, for the same request asked three times (person only)
+        let old_line = format!("You asked this {} times: \"{}\". A factory can run it on a timer: penelope factory new {} --profile solo --every 1d --goal \"{}\" (nothing is created until you run it).",
+                               3, ask, "add-new", ask);
+        let rows = [
+            ("decision skill/workflow/factory, struggle, lessons (model calls)", 0, 0),
+            ("learned skill loaded into the prompt, run A", skill_before, skill_after),
+            ("struggle skill loaded into the prompt, run B (new)", 0, tok(&format!("{}{}", header, struggle_prompt))),
+            ("offer line in the chat (person only, not the model)", tok(&old_line), tok(&question_line)),
+            ("reply 'build it' (model turn avoided)", 0, 0),
+            ("weaker-model learning calls in run B (3 calls, input)", learn_tokens_before, learn_tokens),
+        ];
+        println!("| item | before | after |\n|---|---:|---:|");
+        for (item, b, a) in rows { println!("| {} | {} | {} |", item, b, a); }
+        println!("weaker-model learning calls in run B: {}", learn_calls);
+        assert!(skill_after < skill_before, "the front matter stays out of the prompt");
+        assert!(learn_tokens < learn_tokens_before, "the blanks are gone from the learn prompt");
+        assert!(tok(&question_line) <= 20 && tok(&question_line) < tok(&old_line), "{} tokens: {}", tok(&question_line), question_line);
+        assert_eq!(learn_calls, 3, "learn for turn 1, learn_tools for turns 1 and 2");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

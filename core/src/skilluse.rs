@@ -147,6 +147,17 @@ pub struct Start {
     pub body: Option<String>,
 }
 
+/// A skill as the model reads it: the description line and the body. The rest of the front matter (name, source,
+/// project, topic, signal, signal detail, sessions, created) serves `penelope skills why` and the care run; the model
+/// gains nothing from it, so it stays out of the prompt.
+pub(crate) fn for_prompt(text: &str) -> String {
+    let Some(rest) = text.strip_prefix("---\n") else { return text.to_string() };
+    let Some((front, body)) = rest.split_once("\n---") else { return text.to_string() };
+    let description = front.lines().find_map(|l| l.strip_prefix("description:")).map(str::trim).unwrap_or("");
+    let body = body.trim_start_matches('-').trim();
+    if description.is_empty() { body.to_string() } else { format!("{}\n\n{}", description, body) }
+}
+
 /// The lookup with the graph pointers and the asking function given, so a test needs no dialog.
 pub fn start_with(ctx: &Ctx, request: &str, graph: &[(String, f64)], can_ask: bool, ask: &dyn Fn(&[Question]) -> Reply) -> Start {
     let mut start = Start::default();
@@ -166,7 +177,7 @@ pub fn start_with(ctx: &Ctx, request: &str, graph: &[(String, f64)], can_ask: bo
     crate::skillcare::touch(ctx, &hit.name);
     let why = crate::skillcare::why_text(ctx, &hit.name).ok().and_then(|t| t.lines().nth(1).map(|l| l.trim().to_string())).unwrap_or_default();
     start.lines.push(format!("skill {} {} (score {:.2}). {}", hit.name, if asked { "loaded after your yes" } else { "loaded without asking" }, hit.score, why));
-    start.body = Some(body.chars().take(12_000).collect());
+    start.body = Some(for_prompt(&body).chars().take(12_000).collect());
     start
 }
 
@@ -216,7 +227,7 @@ pub fn for_turn(ctx: &Ctx, request: &str, already: &BTreeSet<String>) -> Option<
     let hit = hits.into_iter().find(|h| h.score >= high && h.proven && !already.contains(&h.name))?;
     let body = crate::skills::body(ctx, &hit.name)?;
     crate::skillcare::touch(ctx, &hit.name);
-    Some((hit.name, body.chars().take(12_000).collect()))
+    Some((hit.name, for_prompt(&body).chars().take(12_000).collect()))
 }
 
 /// Zero-cost error-triggered skill lookup: when a tool fails, returns a 1-line hint if a proven learned skill matches.

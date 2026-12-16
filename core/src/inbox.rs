@@ -1066,7 +1066,7 @@ mod tests {
         let events = list(&ctx, false, None, 10);
         assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["skill_learned", "build_suggestion", "memory_updated", "memory_updated"]);
         assert_eq!((events[0]["ref"].as_str(), events[0]["title"].as_str()), (Some(name.as_str()), Some(format!("Skill {} learned", name).as_str())));
-        assert!(events[1]["text"].as_str().unwrap().contains(&name), "the offer names the skill");
+        assert!(events[1]["title"].as_str().unwrap().contains(&name), "the offer names the skill");
         assert!(events[3]["text"].as_str().unwrap().starts_with("note at ") && events[2]["text"].as_str().unwrap().contains("taken back"));
         assert!(!json(&ctx).to_string().contains("plum"), "the inbox holds no note text");
         let _ = fs::remove_dir_all(&dir);

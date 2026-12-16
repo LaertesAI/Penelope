@@ -2174,9 +2174,6 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
                 for id in tools::consolidate(ctx, &[text.to_string()]) {
                     note(&format!("kept for every project: {}", id));
                 }
-                if let Some(line) = penelope_core::skillworth::observe(ctx, chat.session.as_deref().unwrap_or(""), text, &chat.trace, chat.taint()) {
-                    note(&format!("skill: {}", line));
-                }
             }
             true
         }
