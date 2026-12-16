@@ -2316,6 +2316,14 @@ fn teams_command(ctx: &config::Ctx, args: &[String]) {
             let (to, kind) = (flag("--to").unwrap_or_else(|| "*".to_string()), flag("--kind").unwrap_or_else(|| "ask".to_string()));
             let text: Vec<&String> = args[2..].iter().enumerate().filter(|(i, a)| !(a.starts_with("--") || (*i > 0 && matches!(args[2 + i - 1].as_str(), "--to" | "--kind")))).map(|(_, a)| a).collect();
             let text = text.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+            // `/workflow NAME [input]` starts a saved workflow from the team chat; it wakes nobody.
+            if let Some(started) = workflows::team_post_command(ctx, &name, "session-cli", &text) {
+                match started {
+                    Ok(line) => println!("{}", line),
+                    Err(e) => fail(&e),
+                }
+                return;
+            }
             match teams::post(ctx, &name, "session-cli", &to, &kind, &text) {
                 Ok(id) => {
                     println!("M:{} written", id);

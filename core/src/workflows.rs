@@ -288,7 +288,18 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     let budget = (st.budget_eur, st.start_eur);
     let (model, effort) = opts_model(opts);
     let mut kept = Value::Null;
-    let text = if worktree {
+    // `agent: "NAME"` (or `blob:`) gives the step to a stored blob: its folder, its model, its rights and its memory.
+    let blob = opts.get("agent").or_else(|| opts.get("blob")).map(|v| v.to_string().trim().to_string()).filter(|s| !s.is_empty());
+    let text = if let Some(name) = blob {
+        if worktree {
+            return Err(fail("agent and worktree do not go together: a blob works in its own folder".to_string()));
+        }
+        if crate::agents::load(&st.ctx, &name).is_none() {
+            return Err(fail(format!("no stored agent '{}'. penelope agents list shows the blobs.", name)));
+        }
+        crate::agentchat::send_message(&st.ctx, &name, prompt, Some(cancel.as_ref()), &mut |_| {})
+            .map_err(|e| fail(format!("agent {}: {}", name, e)))?
+    } else if worktree {
         let name = format!("wf-{}-{}-{}", st.id, if label.is_empty() { "part" } else { &label }, &k[..8]);
         // A resumed run names the same worktree as the failed run before it and continues there.
         let (path, branch) = crate::work::create_or_reuse(&project(&ctx), &name)
@@ -1029,6 +1040,39 @@ Which fits: \"{}\" if you want to read the file before it runs, \"{}\" if the pr
     format!("{}\nStart it with workflow_run or penelope workflow run {}.", saved, name)
 }
 
+/// A line the person typed in a team chat: `/workflow NAME [input]` starts the saved workflow NAME. The person's own
+/// command is the yes, so nothing asks again. None when the line is no workflow command.
+pub fn team_command(ctx: &Ctx, text: &str) -> Option<Result<String, String>> {
+    let rest = text.trim().strip_prefix("/workflow")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    let (name, input) = rest.split_once(char::is_whitespace).map(|(n, i)| (n, i.trim())).unwrap_or((rest, ""));
+    if name.is_empty() {
+        let known = list(ctx);
+        return Some(Err(format!("/workflow NAME [Eingabe] startet einen gespeicherten Workflow. Gespeichert: {}.",
+                                if known.is_empty() { "keiner".to_string() } else { known.join(", ") })));
+    }
+    let path = match named_path(ctx, name) { Ok(p) => p, Err(e) => return Some(Err(e)) };
+    if !path.is_file() {
+        let known = list(ctx);
+        return Some(Err(format!("Kein Workflow namens {}. Gespeichert: {}.", name, if known.is_empty() { "keiner".to_string() } else { known.join(", ") })));
+    }
+    let args = if input.is_empty() { json!({}) } else { json!({"input": input}) };
+    Some(spawn_run(ctx, name, &args, 1.0))
+}
+
+/// `team_command` inside a team chat: the person's line and the start (or the reason it did not start) land in the chat
+/// as info lines, and no member wakes, so the command costs no tokens. None when the line is no workflow command.
+pub fn team_post_command(ctx: &Ctx, team: &str, from: &str, text: &str) -> Option<Result<String, String>> {
+    let result = team_command(ctx, text)?;
+    let _ = crate::teams::post(ctx, team, from, "*", "info", text.trim());
+    let line = match &result { Ok(t) | Err(t) => t.clone() };
+    let _ = crate::teams::post(ctx, team, "workflow", "*", if result.is_ok() { "info" } else { "block" }, &line);
+    Some(result)
+}
+
 /// The model tool `workflow_run`: starts a saved workflow in its own process after the person's yes, so the run
 /// survives the end of the turn. The journal and `penelope workflow runs` show its state.
 pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
@@ -1357,6 +1401,45 @@ mod tests {
         let second = run(&ctx, &path, RunOptions { confirm: false, resume_id: Some(first.id.clone()), ..RunOptions::default() }).unwrap();
         assert_eq!(second.output, json!("done"));
         assert!(second.journal.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_with_agent_goes_to_the_stored_blob_and_a_missing_blob_is_named() {
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "blob done"}}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+        let (ctx, dir) = ctx_with_fake(vec![(200, reply)]);
+        crate::agents::save(&ctx, &crate::agents::parse("$ann(role=worker)").unwrap()).unwrap();
+        let path = dir.join("blob.rhai");
+        fs::write(&path, "agent(\"write the note\", #{agent: \"ann\"})").unwrap();
+        let out = run(&ctx, &path, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(out.output, json!("blob done"));
+        let said = crate::agentchat::conversation(&ctx, "ann", 10);
+        assert!(said.iter().any(|i| i["text"].as_str() == Some("write the note")), "the blob got the step: {:?}", said);
+
+        let ghost = dir.join("ghost.rhai");
+        fs::write(&ghost, "agent(\"x\", #{blob: \"ghost\"})").unwrap();
+        let err = run(&ctx, &ghost, RunOptions { confirm: false, ..RunOptions::default() }).unwrap_err();
+        assert!(err.contains("no stored agent 'ghost'"), "{}", err);
+        let both = dir.join("both.rhai");
+        fs::write(&both, "agent(\"x\", #{agent: \"ann\", worktree: true})").unwrap();
+        let err = run(&ctx, &both, RunOptions { confirm: false, ..RunOptions::default() }).unwrap_err();
+        assert!(err.contains("agent and worktree"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_team_line_starts_a_workflow_only_with_the_command() {
+        let dir = std::env::temp_dir().join(format!("penelope-wf-team-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(team_command(&ctx, "bitte den workflow starten").is_none());
+        assert!(team_command(&ctx, "/workflowx a").is_none());
+        let empty = team_command(&ctx, "/workflow").unwrap().unwrap_err();
+        assert!(empty.contains("Gespeichert: keiner"), "{}", empty);
+        let missing = team_command(&ctx, "/workflow ghost los").unwrap().unwrap_err();
+        assert!(missing.contains("Kein Workflow namens ghost"), "{}", missing);
+        assert!(team_command(&ctx, "/workflow ../x").unwrap().is_err(), "a name cannot leave the folder");
         let _ = fs::remove_dir_all(&dir);
     }
 
