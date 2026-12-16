@@ -1114,6 +1114,22 @@ pub fn wake_team(ctx: &Ctx, team: &str) {
 // Team pump: wake the members that have unread lines
 // ---------------------------------------------------------------------------------------------------------------
 
+/// True for a line the person wrote: from a session (`session-…`) or the person directly.
+fn from_person(from: &str) -> bool {
+    from.starts_with("session-") || from == "person"
+}
+
+fn kind_is_done(kind: &Option<String>) -> bool {
+    kind.as_deref() == Some("done")
+}
+
+/// True when the member has an unread line of the person to everyone: it still owes an answer.
+fn owes_person(ctx: &Ctx, team: &str, member: &str) -> bool {
+    crate::teams::peek_for(ctx, team, member, crate::teams::READ_DEFAULT)
+        .map(|(lines, _)| lines.iter().any(|l| l.to == "*" && from_person(&l.from)))
+        .unwrap_or(false)
+}
+
 /// The members that have unread lines for them and can still run.
 fn waiting_members(ctx: &Ctx, team: &str) -> Vec<String> {
     crate::teams::members(ctx, team).into_iter()
@@ -1352,7 +1368,10 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
             // `done` ends the run. So does `block` to everyone or to a session: the sender cannot go on, and waking the other
             // members for it costs a full turn each (4,000 to 5,000 tokens) without a change in the situation.
             let ended = crate::teams::read_lines(ctx, team).iter().find(|l| l.id > start_id && matches!(l.kind.as_str(), "done" | "block") && (l.to == "*" || l.to.starts_with("session-"))).map(|l| l.kind.clone());
-            if let Some(kind) = ended {
+            // A line of the person to everyone is answered by every member: a `done` of one member waits until each member
+            // that still owes the person an answer had its turn. A `block` still ends the run at once.
+            let owed = kind_is_done(&ended) && waiting[cursor..].iter().any(|m| owes_person(ctx, team, m));
+            if let Some(kind) = ended.filter(|_| !owed) {
                 done = kind == "done";
                 blocked = kind == "block";
                 break 'rounds;
@@ -2199,6 +2218,26 @@ mod tests {
         assert_eq!(rep["done"], false);
         assert_eq!(rep["turns"].as_array().unwrap().len(), 1, "the other member is not woken for a block");
         assert_eq!(seen.lock().unwrap().len(), 2, "one turn: the call and the closing text");
+    }
+
+    /// The person asks everyone; the first member answers and posts `done`. The second member still answers the
+    /// person before the run ends.
+    #[test]
+    fn a_done_waits_until_every_member_answered_the_person() {
+        let (ctx, seen) = project("doneall", vec![
+            call("team_post", json!({"to": "*", "kind": "done", "text": "mir geht es gut"})), say("ok"),
+            call("team_post", json!({"to": "*", "kind": "ans", "text": "mir auch"})), say("ok"),
+            say("never"),
+        ]);
+        store(&ctx, &["ari", "bo"]);
+        crate::teams::create(&ctx, "da", &["ari".into(), "bo".into()], "person").unwrap();
+        crate::teams::post(&ctx, "da", "session-cli", "*", "ask", "Hallo, wie geht es euch?").unwrap();
+        let rep = pump_team(&ctx, "da", 6, None, &mut |_| {}).unwrap();
+        let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
+        assert_eq!(agents.len(), 2, "both members answered: {}", rep);
+        assert!(agents.contains(&"ari".to_string()) && agents.contains(&"bo".to_string()), "{:?}", agents);
+        assert_eq!(rep["done"], true, "the done still ends the run after both turns");
+        assert_eq!(seen.lock().unwrap().len(), 4, "two turns of two requests each");
     }
 
     fn broken() -> (u16, String) {
