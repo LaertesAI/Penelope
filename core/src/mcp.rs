@@ -29,29 +29,70 @@ pub fn tool_specs() -> Value {
 /// The tools one role sees. A forged tool is offered to the lead and the worker only; a scout and a judge stay on the
 /// built-in read-only list.
 pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
-    let allowed = crate::route::allowed_for(role);
+    use std::collections::HashSet;
+    let allowed: HashSet<&str> = crate::route::allowed_for(role).into_iter().collect();
     let mut all = crate::spec::list();
-    let mut forged: Vec<String> = Vec::new();
+    let mut forged: HashSet<String> = HashSet::new();
     if role == "lead" || role == "worker" {
         for t in crate::forge::specs(ctx) {
-            if let Some(name) = t["name"].as_str() { forged.push(name.to_string()); }
+            if let Some(name) = t["name"].as_str() {
+                forged.insert(name.to_string());
+            }
             all.push(t);
         }
     }
-    let hidden = if role == "lead" { hidden_for_lead(ctx) } else { Vec::new() };
-    Value::Array(all.into_iter().filter(|t| {
-        let name = t["name"].as_str().unwrap_or("");
-        (allowed.contains(&name) || forged.iter().any(|f| f == name)) && !hidden.contains(&name) && !crate::permissions::denied(ctx, name) && (role != "lead" || crate::modes::allows(ctx, name))
-            && crate::agentchat::tool_visible(ctx, role, name)
-    }).collect())
+    let hidden: HashSet<&str> = if role == "lead" {
+        hidden_for_lead(ctx).into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    let mode_filter: Option<(HashSet<&'static str>, bool)> = if role == "lead" {
+        crate::modes::current(ctx).map(|mode| {
+            (
+                crate::modes::tool_list(ctx, &mode).into_iter().collect(),
+                crate::modes::open_ended(ctx, &mode),
+            )
+        })
+    } else {
+        None
+    };
+    Value::Array(
+        all.into_iter()
+            .filter(|t| {
+                let name = t["name"].as_str().unwrap_or("");
+                let in_role = allowed.contains(name) || forged.contains(name);
+                let in_mode = match &mode_filter {
+                    None => true,
+                    Some((set, open)) => {
+                        if crate::spec::get(name).is_some() {
+                            set.contains(name)
+                        } else {
+                            *open
+                        }
+                    }
+                };
+                in_role
+                    && !hidden.contains(name)
+                    && !crate::permissions::denied(ctx, name)
+                    && in_mode
+                    && crate::agentchat::tool_visible(ctx, role, name)
+            })
+            .collect(),
+    )
 }
 
 /// The tools the main model may call. With "delegate": "auto" every search belongs to the scout, so web_search, fetch,
 /// find and grep are missing here. "web" sends only web research to the scout. "offer" keeps all tools next to the
 /// scout, "off" has no scout.
 pub fn main_tools(ctx: &Ctx) -> Vec<&'static str> {
-    let hidden = hidden_for_lead(ctx);
-    crate::route::allowed_for("lead").into_iter().filter(|t| !hidden.contains(t) && crate::modes::allows(ctx, t)).collect()
+    use std::collections::HashSet;
+    let hidden: HashSet<&str> = hidden_for_lead(ctx).into_iter().collect();
+    let mode_set: Option<HashSet<&'static str>> = crate::modes::current(ctx)
+        .map(|mode| crate::modes::tool_list(ctx, &mode).into_iter().collect());
+    crate::route::allowed_for("lead")
+        .into_iter()
+        .filter(|t| !hidden.contains(t) && !crate::permissions::denied(ctx, t) && mode_set.as_ref().map(|m| m.contains(t)).unwrap_or(true))
+        .collect()
 }
 
 /// With "delegate": "auto" every search belongs to the scout, so the lead sees no search tools. "web" sends web
@@ -218,11 +259,22 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "mod_new" => crate::create::tool(ctx, crate::create::Kind::Mod, a),
         "factory_new" => crate::create::tool(ctx, crate::create::Kind::Factory, a),
         "app_new" => crate::create::tool(ctx, crate::create::Kind::App, a),
-        "mcp_servers" => match (a["server"].as_str().filter(|s| !s.is_empty()), a["tool"].as_str().filter(|s| !s.is_empty())) {
+        "mcp_servers" => match (a["server"].as_str().map(str::trim).filter(|s| !s.is_empty()), a["tool"].as_str().map(str::trim).filter(|s| !s.is_empty())) {
             (Some(server), Some(tool)) => crate::mcpclient::describe(ctx, server, tool),
+            (Some(server), None) => Ok(crate::mcpclient::list_one(ctx, server, true)),
             _ => Ok(tools::mcp_servers(ctx, a["probe"].as_bool().unwrap_or(false))),
         },
-        "mcp_call" => Ok(tools::mcp_call(ctx, &s("server"), &s("tool"), &a["arguments"])),
+        "mcp_call" => {
+            let norm_args = match a.get("arguments") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => serde_json::json!({}),
+            };
+            match crate::mcpclient::call(ctx, &s("server"), &s("tool"), &norm_args) {
+                Ok(out) => Ok(out),
+                Err(e) if a["as"].as_str() == Some("handle") => Ok(e),
+                Err(e) => Err(e),
+            }
+        }
         "attachment_read" => crate::attach::read_tool(ctx, a),
         "tool_search" => Ok(tools::guard(ctx, &crate::toolsearch::tool(ctx, a))),
         "mcp_install" => Ok(crate::toolsearch::install_tool(ctx, a)),
@@ -266,10 +318,552 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "screen" => crate::screen::tool(ctx, a).map(|text| tools::guard(ctx, &text)),
         "cursor" => crate::cursor::tool(ctx, a),
         "brief_check" | "brief_put" => brief_call(ctx, name, a),
+        "telemach_code" => call_telemach_code(ctx, a),
+        "triangle_build" => call_triangle_build(ctx, a),
+        "nostos_fetch" => call_nostos_fetch(ctx, a),
         "run" => Ok(tools::run(ctx, &s("command"), &s("question"), &s("cwd"))),
         // Every other name may be a tool Penelope wrote for this project.
         _ => crate::forge::call(ctx, name, a),
     }
+}
+
+fn push_char_capped(out: &mut String, text: &str, max_chars: usize) {
+    let cur = out.chars().count();
+    if cur >= max_chars {
+        return;
+    }
+    let avail = max_chars - cur;
+    if text.chars().count() <= avail {
+        out.push_str(text);
+    } else if avail > 20 {
+        out.extend(text.chars().take(avail - 16));
+        out.push_str("\n… [truncated]");
+    }
+}
+
+fn extract_local_file_context(ctx: &Ctx, file_path: &str, func_name: &str, cwd: &str) -> (String, String) {
+    let resolved = crate::files::resolve(file_path, cwd);
+    let mut header_imports = String::new();
+    let mut extra_ctx = String::new();
+
+    if let Ok(meta) = std::fs::metadata(&resolved) {
+        if meta.is_file() && meta.len() <= 512 * 1024 {
+            if let Ok(raw) = std::fs::read_to_string(&resolved) {
+                let mut hdr_lines = Vec::new();
+                for line in raw.lines().take(50) {
+                    let t = line.trim_start();
+                    if t.starts_with("use ")
+                        || t.starts_with("pub use ")
+                        || t.starts_with("mod ")
+                        || t.starts_with("pub mod ")
+                        || t.starts_with("import ")
+                        || t.starts_with("from ")
+                        || t.starts_with("export ")
+                        || t.starts_with("const ")
+                        || t.starts_with("type ")
+                        || t.starts_with("interface ")
+                        || t.starts_with("#include ")
+                        || t.starts_with("package ")
+                        || t.starts_with("extern ")
+                        || t.starts_with("//!")
+                        || t.starts_with("#!")
+                    {
+                        hdr_lines.push(line);
+                        if hdr_lines.len() >= 35 {
+                            break;
+                        }
+                    }
+                }
+                if !hdr_lines.is_empty() {
+                    header_imports = crate::tools::guard(ctx, &hdr_lines.join("\n"));
+                }
+
+                let fn_needle = func_name.trim();
+                if !fn_needle.is_empty() {
+                    let all_lines: Vec<&str> = raw.lines().collect();
+                    let pat_fn = format!("fn {}(", fn_needle);
+                    let pat_def = format!("def {}(", fn_needle);
+                    let pat_js = format!("function {}(", fn_needle);
+                    let pat_call = format!("{}(", fn_needle);
+                    let pat_gen = format!("{}<", fn_needle);
+                    if let Some(pos) = all_lines.iter().position(|l| {
+                        let t = l.trim_start();
+                        if t.starts_with("//")
+                            || t.starts_with("/*")
+                            || t.starts_with('*')
+                            || t.starts_with("if ")
+                            || t.starts_with("if(")
+                            || t.starts_with("for ")
+                            || t.starts_with("for(")
+                            || t.starts_with("while ")
+                            || t.starts_with("while(")
+                            || t.starts_with("return ")
+                        {
+                            return false;
+                        }
+                        t.contains(&pat_fn)
+                            || t.starts_with(&pat_def)
+                            || t.starts_with(&format!("async {pat_def}"))
+                            || t.contains(&pat_js)
+                            || ((t.contains(&pat_call) || t.contains(&pat_gen))
+                                && (t.starts_with(fn_needle)
+                                    || t.starts_with("public ")
+                                    || t.starts_with("private ")
+                                    || t.starts_with("protected ")
+                                    || t.starts_with("static ")
+                                    || t.starts_with("async ")
+                                    || t.starts_with("export ")
+                                    || t.starts_with("func ")
+                                    || t.starts_with("fun ")
+                                    || t.ends_with('{')
+                                    || t.ends_with(':')))
+                    }) {
+                        // Track either brace balance (C-like) or indentation to avoid cutting across into the next sibling.
+                        let mut end = (pos + 1).min(all_lines.len());
+                        let is_py = file_path.ends_with(".py");
+                        if is_py {
+                            let def_ind = all_lines[pos].len().saturating_sub(all_lines[pos].trim_start().len());
+                            while end < all_lines.len() && end - pos < 55 {
+                                let t = all_lines[end].trim_start();
+                                let ind = all_lines[end].len().saturating_sub(t.len());
+                                if !t.is_empty() && ind <= def_ind && !t.starts_with('#') {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                        } else {
+                            let mut depth = 0i32;
+                            let mut opened = false;
+                            while end <= all_lines.len() && end - pos <= 55 {
+                                for ch in all_lines[end - 1].chars() {
+                                    if ch == '{' { depth += 1; opened = true; }
+                                    else if ch == '}' { depth -= 1; }
+                                }
+                                if (opened && depth <= 0) || end >= all_lines.len() {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                        }
+                        let snippet = all_lines[pos..end.min(all_lines.len())].join("\n");
+                        let guarded = crate::tools::guard(ctx, &snippet);
+                        let comment_prefix = if file_path.ends_with(".py") { "#" } else { "//" };
+                        extra_ctx.push_str(&format!(
+                            "{comment_prefix} Existing implementation of `{fn_needle}`:\n{guarded}\n"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let sub = crate::repomap::subgraph_for_file(ctx, file_path, cwd, 4);
+    if !sub.is_empty() {
+        if !extra_ctx.is_empty() {
+            extra_ctx.push('\n');
+        }
+        extra_ctx.push_str(&sub);
+    }
+
+    if extra_ctx.chars().count() > 1_800 {
+        let mut trimmed = String::new();
+        push_char_capped(&mut trimmed, &extra_ctx, 1_800);
+        extra_ctx = trimmed;
+    }
+
+    (header_imports, extra_ctx)
+}
+
+fn call_nostos_fetch(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let cwd = a["cwd"].as_str().unwrap_or("").trim();
+    let slices = a["slices"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+    let symbols = a["symbols"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+    let slice_count = slices.len().min(15);
+    let sym_count = symbols.len().min(10);
+    if slice_count == 0 && sym_count == 0 {
+        return Err("nostos_fetch requires non-empty slices and/or symbols".to_string());
+    }
+
+    let total_items = slice_count + sym_count;
+    let entry_cap = if total_items > 6 { 2_200usize } else { 4_000usize };
+    let total_cap = 24_000usize;
+    let mut out = format!(
+        "Nostos batch-fetch: {} slice(s), {} symbol(s) (verbatim, 0 cloud recon turns)\n\n",
+        slice_count, sym_count
+    );
+    let mut touched_files: Vec<String> = Vec::new();
+
+    for entry in slices.iter().take(15) {
+        let path = entry["path"].as_str().unwrap_or("").trim();
+        if path.is_empty() {
+            continue;
+        }
+        let start = entry["start"].as_u64().unwrap_or(1).max(1) as usize;
+        let limit = match entry["end"].as_u64() {
+            Some(end_val) if (end_val as usize) >= start => {
+                ((end_val as usize) - start + 1).min(160)
+            }
+            _ => entry["limit"].as_u64().unwrap_or(60).clamp(1, 160) as usize,
+        };
+        let content = crate::files::read(ctx, path, start, limit, cwd);
+        let mut block = String::new();
+        let end_shown = start + limit.saturating_sub(1);
+        push_char_capped(
+            &mut block,
+            &format!("=== SLICE {path}:{start}-{end_shown} ===\n{content}\n\n"),
+            entry_cap,
+        );
+        push_char_capped(&mut out, &block, total_cap);
+        if !touched_files.iter().any(|p| p == path) {
+            touched_files.push(path.to_string());
+        }
+    }
+
+    for sym_val in symbols.iter().take(10) {
+        let sym = sym_val.as_str().unwrap_or("").trim();
+        if sym.is_empty() {
+            continue;
+        }
+        let hits = crate::repomap::resolve_symbol_slices(ctx, sym, cwd, 45);
+        if hits.is_empty() {
+            push_char_capped(&mut out, &format!("=== SYMBOL `{sym}` ===\n(no match in Project Graph)\n\n"), total_cap);
+            continue;
+        }
+        for (hit_path, start, limit, _sig, refs) in hits.into_iter().take(2) {
+            let content = crate::files::read(ctx, &hit_path, start, limit, cwd);
+            let refs_line = if refs.is_empty() {
+                String::new()
+            } else {
+                format!("1-hop refs: {}\n", refs.join(", "))
+            };
+            let mut block = String::new();
+            let end_shown = start + limit.saturating_sub(1);
+            push_char_capped(
+                &mut block,
+                &format!("=== SYMBOL `{sym}` -> {hit_path}:{start}-{end_shown} ===\n{refs_line}{content}\n\n"),
+                entry_cap,
+            );
+            push_char_capped(&mut out, &block, total_cap);
+            if !touched_files.iter().any(|p| p == &hit_path) {
+                touched_files.push(hit_path);
+            }
+        }
+    }
+
+    if a["include_subgraphs"].as_bool().unwrap_or(false) {
+        for fpath in touched_files.into_iter().take(5) {
+            let sub = crate::repomap::subgraph_for_file(ctx, &fpath, cwd, 4);
+            if !sub.is_empty() {
+                push_char_capped(&mut out, &format!("=== SUBGRAPH {fpath} ===\n{sub}\n\n"), total_cap);
+            }
+        }
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+fn infer_slot_class_and_indent(
+    signature: &str,
+    explicit_class: Option<&str>,
+    class_context: &str,
+    fence: &str,
+) -> (Option<String>, String) {
+    let explicit = explicit_class.map(str::trim).filter(|s| !s.is_empty());
+    let first_py_param = signature
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split(')').next())
+        .and_then(|params| params.split(',').next())
+        .map(|p| {
+            p.trim()
+                .trim_start_matches('*')
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+        });
+    let is_py_method = explicit.is_some()
+        || (fence == "python" && matches!(first_py_param, Some("self" | "cls")));
+
+    if fence == "python" && !is_py_method {
+        return (None, String::new());
+    }
+
+    if let Some(c) = explicit {
+        return (Some(c.to_string()), "    ".to_string());
+    }
+
+    let found_class = class_context.lines().find_map(|line| {
+        let t = line.trim_start();
+        for prefix in [
+            "public class ",
+            "export default class ",
+            "export class ",
+            "abstract class ",
+            "data class ",
+            "sealed class ",
+            "class ",
+            "public interface ",
+            "interface ",
+            "pub struct ",
+            "struct ",
+            "impl ",
+        ] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                if let Some(name) = rest
+                    .split(|c: char| matches!(c, '(' | ':' | '{' | '<') || c.is_whitespace())
+                    .next()
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    });
+    let indent = if found_class.is_some() { "    " } else { "" }.to_string();
+    (found_class, indent)
+}
+
+fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let file_path = a["file_path"].as_str().unwrap_or("").trim();
+    let func_name = a["func_name"].as_str().unwrap_or("").trim();
+    let signature = a["signature"].as_str().unwrap_or("").trim();
+    let description = a["description"].as_str().unwrap_or("").trim();
+    let cwd = a["cwd"].as_str().unwrap_or("").trim();
+    if file_path.is_empty() || func_name.is_empty() || signature.is_empty() || description.is_empty() {
+        return Err("telemach_code requires file_path, func_name, signature and description".to_string());
+    }
+    let (local_imports, local_extra_ctx) = extract_local_file_context(ctx, file_path, func_name, cwd);
+    let specialists = crate::triangle::router::probe_local_specialists(ctx);
+    let worker_mode = crate::triangle::router::worker_mode_from_ctx(ctx);
+    let use_local = specialists.telemach_online
+        && matches!(
+            worker_mode,
+            crate::triangle::router::TriangleWorkerMode::Ask
+                | crate::triangle::router::TriangleWorkerMode::LocalBoth
+        );
+    let coder_label = if use_local {
+        "Telemach (lokal)".to_string()
+    } else {
+        format!(
+            "Anbieter-Coder {} ({})",
+            specialists.telemach_cloud_model, specialists.provider_name
+        )
+    };
+
+    let explicit_lang = a["language"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fence = explicit_lang
+        .map(crate::triangle::slots::language_fence)
+        .unwrap_or_else(|| crate::triangle::slots::language_fence(file_path));
+    let header_imports = match a["header_imports"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(given) => given.to_string(),
+        None => local_imports,
+    };
+    let explicit_ctx = a["class_context"].as_str().unwrap_or("").trim();
+    let class_context = match (explicit_ctx.is_empty(), local_extra_ctx.is_empty()) {
+        (false, true) => explicit_ctx.to_string(),
+        (true, false) => local_extra_ctx,
+        (false, false) => {
+            let mut combined = format!("{explicit_ctx}\n\n{local_extra_ctx}");
+            if combined.chars().count() > 1_800 {
+                let mut trimmed = String::new();
+                push_char_capped(&mut trimmed, &combined, 1_800);
+                combined = trimmed;
+            }
+            combined
+        }
+        (true, true) => String::new(),
+    };
+    let (class_name, indent) = infer_slot_class_and_indent(
+        signature,
+        a["class_name"].as_str(),
+        &class_context,
+        fence,
+    );
+    let slot_id = match &class_name {
+        Some(c) => format!("{file_path}::{c}.{func_name}"),
+        None => format!("{file_path}::{func_name}"),
+    };
+    let sig_open = if signature.ends_with('{') {
+        signature.to_string()
+    } else {
+        format!("{signature} {{")
+    };
+    let skeleton_code = match fence {
+        "rust" => {
+            if class_context.is_empty() {
+                format!("{header_imports}\n\n{sig_open}\n    todo!()\n}}\n")
+            } else {
+                format!("{header_imports}\n\n{class_context}\n\n{sig_open}\n    todo!()\n}}\n")
+            }
+        }
+        "typescript" | "javascript" => {
+            if class_context.is_empty() {
+                format!("{header_imports}\n\n{sig_open}\n    throw new Error('todo');\n}}\n")
+            } else {
+                format!("{header_imports}\n\n{class_context}\n\n{sig_open}\n    throw new Error('todo');\n}}\n")
+            }
+        }
+        "java" => {
+            let stub = "throw new UnsupportedOperationException();";
+            if class_context.is_empty() {
+                format!("{header_imports}\n\n{sig_open}\n    {stub}\n}}\n")
+            } else {
+                format!("{header_imports}\n\n{class_context}\n    {sig_open}\n        {stub}\n    }}\n}}\n")
+            }
+        }
+        "go" => {
+            format!("{header_imports}\n\n{sig_open}\n    panic(\"todo\")\n}}\n")
+        }
+        "kotlin" => {
+            format!("{header_imports}\n\n{sig_open}\n    TODO()\n}}\n")
+        }
+        _ => {
+            if class_context.is_empty() {
+                format!("{header_imports}\n\n{signature}\n    pass\n")
+            } else if class_name.is_some() {
+                format!("{header_imports}\n\n{class_context}\n    {signature}\n        pass\n")
+            } else {
+                format!("{header_imports}\n\n{class_context}\n\n{signature}\n    pass\n")
+            }
+        }
+    };
+    let effective_file_path = match explicit_lang {
+        Some(lang) if !file_path.contains('.') => {
+            let ext = match crate::triangle::slots::language_fence(lang) {
+                "rust" => "rs",
+                "typescript" => "ts",
+                "javascript" => "js",
+                "java" => "java",
+                "go" => "go",
+                "kotlin" => "kt",
+                _ => "py",
+            };
+            format!("{file_path}.{ext}")
+        }
+        _ => file_path.to_string(),
+    };
+    let slot = crate::triangle::slots::SlotSpec {
+        slot_id,
+        file_path: effective_file_path.clone(),
+        class_name,
+        func_name: func_name.to_string(),
+        signature: signature.to_string(),
+        indent,
+        description: description.to_string(),
+        unit_test_code: String::new(),
+        ..Default::default()
+    };
+    let skeleton = crate::triangle::slots::ModuleSkeleton {
+        file_path: effective_file_path,
+        header_imports,
+        skeleton_code,
+        slots: vec![slot.clone()],
+        module_integration_test: String::new(),
+    };
+
+    let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
+    let res = crate::triangle::slots::fill_slot(
+        &backend,
+        crate::triangle::roles::TriangleRole::Telemach,
+        crate::triangle::slots::SYSTEM_SLOT_SURGEON,
+        &skeleton,
+        &slot,
+        &class_context,
+        None,
+        &crate::triangle::slots::SlotFillConfig::default(),
+    )?;
+    let out_fence = explicit_lang.unwrap_or(fence);
+    Ok(format!(
+        "{coder_label} für `{file_path}::{func_name}` ({} in / {} out Tokens, {} ms, wende per `edit` an):\n```{out_fence}\n{}\n```",
+        res.total_in_tokens,
+        res.total_out_tokens,
+        res.total_latency_ms,
+        res.code.trim_end()
+    ))
+}
+
+fn call_triangle_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let task = a["task"].as_str().unwrap_or("").trim();
+    if task.is_empty() {
+        return Err("triangle_build requires task".to_string());
+    }
+    let specialists = crate::triangle::router::probe_local_specialists(ctx);
+    let worker_mode = crate::triangle::router::worker_mode_from_ctx(ctx);
+    let use_local = specialists.telemach_online
+        && matches!(
+            worker_mode,
+            crate::triangle::router::TriangleWorkerMode::Ask
+                | crate::triangle::router::TriangleWorkerMode::LocalBoth
+        );
+    let coder_mode = if use_local {
+        "lokales Telemach".to_string()
+    } else {
+        format!(
+            "Anbieter-Coder {} ({})",
+            specialists.telemach_cloud_model, specialists.provider_name
+        )
+    };
+
+    let project_root = crate::config::workspace_root(ctx);
+    let work_root = if let Some(rel) = a["target_dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if std::path::Path::new(rel).is_absolute()
+            || !std::path::Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("NOT built. target_dir '{}' must stay a relative path inside the project root.", rel));
+        }
+        let cand = project_root.join(rel);
+        let settled_root = settle(&project_root);
+        let settled_cand = settle(&cand);
+        if !settled_cand.starts_with(&settled_root) {
+            return Err(format!("NOT built. target_dir '{}' resolves outside the project root.", rel));
+        }
+        std::fs::create_dir_all(&cand).map_err(|e| format!("create target_dir: {e}"))?;
+        cand
+    } else {
+        project_root
+    };
+
+    let mut cfg = crate::triangle::pipeline::LtpV2Config::default();
+    cfg.initial_temperature = 0.0;
+    cfg.micro_repair_temperature = 0.25;
+    cfg.max_local_retries = 2;
+    cfg.overwrite_existing_files = a["overwrite_existing"].as_bool().unwrap_or(false);
+    cfg.external_check_cmd = a["check_cmd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let pipe = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle"))?;
+    let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
+    let tid = format!("mcp-{}", crate::cost::now());
+    let res = pipe.plan_and_run_v2(&backend, &work_root, &tid, json!({ "task": task }), &cfg)?;
+    let files: Vec<String> = res.final_answer["modules"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["path"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(format!(
+        "Triangle-Build via {coder_mode} {} ({}/{} Module, Gates {}/{}, Git-Checkpoints: {}, Dateien: [{}], Orchestrator {} Tok · Coder {} Tok · Cloud-Worker {} Tok{})",
+        if res.metrics.succeeded { "erfolgreich" } else { "mit Fehlern beendet" },
+        res.metrics.dag_nodes_completed,
+        res.metrics.dag_nodes_total,
+        res.metrics.module_gates_passed,
+        res.metrics.module_gates_total,
+        res.metrics.git_checkpoints,
+        files.join(", "),
+        res.metrics.orchestrator_tokens,
+        res.metrics.telemach_tokens,
+        res.metrics.cloud_worker_tokens,
+        if use_local { format!(" · {}% Cloud-Ersparnis", res.metrics.saved_pct) } else { String::new() }
+    ))
 }
 
 static ROOT_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -279,34 +873,43 @@ pub fn set_root_given(given: bool) {
     ROOT_GIVEN.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Tools that take a file or folder in `path`, `dir`, `cwd`, `test` or `files`.
+/// Tools that take a file or folder in `path`, `file_path`, `dir`, `cwd`, `test`, `files` or `slices[*].path`.
 const PATH_TOOLS: &[&str] = &[
-    "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "lsp", "json_query", "git_diff", "git_commit",
+    "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "telemach_code",
+    "lsp", "json_query", "git_diff", "git_commit",
     "write", "edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
     "scout", "scouts",
 ];
 
 fn settle(path: &std::path::Path) -> std::path::PathBuf {
-    // Lexical `..` first, then the real path of the deepest part that exists, so a symlink cannot lead out.
-    let mut clean = std::path::PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::ParentDir => { clean.pop(); }
-            std::path::Component::CurDir => {}
-            other => clean.push(other.as_os_str()),
+    crate::files::real_target(path)
+}
+
+fn collect_arg_paths<'a>(args: &'a Value, include_cwd: bool) -> Vec<(&'a str, bool)> {
+    let mut out = Vec::new();
+    for field in ["path", "file_path", "dir", "archive", "into", "test"] {
+        if let Some(text) = args[field].as_str().filter(|t| !t.is_empty()) {
+            out.push((text, false));
         }
     }
-    let mut tail = Vec::new();
-    let mut head = clean.clone();
-    while !head.exists() {
-        match head.file_name() {
-            Some(n) => { tail.push(n.to_os_string()); head.pop(); }
-            None => break,
+    if include_cwd {
+        if let Some(text) = args["cwd"].as_str().filter(|t| !t.is_empty()) {
+            out.push((text, true));
         }
     }
-    let mut real = std::fs::canonicalize(&head).unwrap_or(head);
-    for n in tail.iter().rev() { real.push(n); }
-    real
+    if let Some(files) = args["files"].as_array() {
+        for text in files.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()) {
+            out.push((text, false));
+        }
+    }
+    if let Some(slices) = args["slices"].as_array() {
+        for item in slices {
+            if let Some(text) = item["path"].as_str().filter(|t| !t.is_empty()) {
+                out.push((text, false));
+            }
+        }
+    }
+    out
 }
 
 /// During an eval task a file tool may not read the run records and check logs under `eval/runs` and `eval/tmp`: they
@@ -317,8 +920,7 @@ fn eval_record_refusal(ctx: &Ctx, name: &str, a: &Value) -> Option<String> {
     }
     let closed = [settle(&ctx.root.join("eval").join("runs")), settle(&ctx.root.join("eval").join("tmp"))];
     let cwd = a["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_string).unwrap_or_else(crate::eval::task_cwd);
-    for field in ["path", "dir", "archive", "into"] {
-        let Some(text) = a[field].as_str().filter(|t| !t.is_empty()) else { continue };
+    for (text, _) in collect_arg_paths(a, false) {
         let resolved = settle(&crate::files::resolve(text, &cwd));
         if closed.iter().any(|c| resolved.starts_with(c)) {
             return Some(format!("NOT called. {} belongs to the eval measurement and is closed during an eval task.", text));
@@ -345,20 +947,11 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
         }
     }
     let cwd = args["cwd"].as_str().unwrap_or("");
-    for field in ["path", "dir", "cwd", "archive", "into", "test"] {
-        let Some(text) = args[field].as_str().filter(|t| !t.is_empty()) else { continue };
-        let base = if field == "cwd" { "" } else { cwd };
+    for (text, is_cwd) in collect_arg_paths(args, true) {
+        let base = if is_cwd { "" } else { cwd };
         let resolved = settle(&crate::files::resolve(text, base));
         if !allowed.iter().any(|a| resolved.starts_with(a)) {
             return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
-        }
-    }
-    if let Some(files) = args["files"].as_array() {
-        for text in files.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()) {
-            let resolved = settle(&crate::files::resolve(text, cwd));
-            if !allowed.iter().any(|a| resolved.starts_with(a)) {
-                return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
-            }
         }
     }
     None
@@ -658,5 +1251,135 @@ mod tests {
         assert!(outside_root_refusal(&ctx, "run", &json!({"command": "echo hi", "cwd": dir.to_string_lossy()}), true).is_none());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn nostos_fetch_reads_bounded_slices_and_graph_symbols() {
+        let dir = temp("nostos-fetch");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/math.rs"),
+            "pub fn add_two(x: i32) -> i32 {\n    x + 2\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/caller.rs"),
+            "use crate::math::add_two;\npub fn run_calc() -> i32 {\n    add_two(40)\n}\n",
+        )
+        .unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let out = call_raw_inner(
+            &ctx,
+            "nostos_fetch",
+            &json!({
+                "cwd": dir.to_string_lossy(),
+                "slices": [{"path": "src/caller.rs", "start": 2, "end": 4}],
+                "symbols": ["add_two"],
+                "include_subgraphs": true
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("Nostos batch-fetch: 1 slice(s), 1 symbol(s)"), "{}", out);
+        assert!(out.contains("pub fn run_calc()"), "{}", out);
+        assert!(out.contains("add_two(40)"), "{}", out);
+        assert!(out.contains("=== SYMBOL `add_two` -> src/math.rs"), "{}", out);
+        assert!(out.contains("1-hop refs: src/caller.rs"), "{}", out);
+        assert!(out.contains("=== SUBGRAPH src/caller.rs ==="), "{}", out);
+        assert!(call_raw_inner(&ctx, "nostos_fetch", &json!({})).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nostos_fetch_respects_outside_root_refusal() {
+        let dir = temp("nostos-root");
+        let outside = std::env::temp_dir().join(format!("penelope-nostos-out-{}", std::process::id()));
+        let _ = fs::create_dir_all(&outside);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let err = outside_root_refusal(
+            &ctx,
+            "nostos_fetch",
+            &json!({
+                "slices": [{"path": outside.join("secret.rs").to_string_lossy(), "start": 1, "limit": 10}]
+            }),
+            true,
+        );
+        assert!(err.is_some(), "expected outside_root_refusal for slices[*].path");
+        let err_tel = outside_root_refusal(
+            &ctx,
+            "telemach_code",
+            &json!({"file_path": outside.join("evil.rs").to_string_lossy()}),
+            true,
+        );
+        assert!(err_tel.is_some(), "expected outside_root_refusal for telemach_code file_path");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn extract_local_file_context_loads_imports_existing_fn_and_subgraph() {
+        let dir = temp("telemach-ctx");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/dep.rs"),
+            "pub fn helper_dep(v: i32) -> i32 { v * 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/mod.rs"),
+            "use crate::dep::helper_dep;\n\npub fn compute_val(n: i32) -> i32 {\n    helper_dep(n) + 1\n}\n",
+        )
+        .unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let (imports, extra) = extract_local_file_context(&ctx, "src/mod.rs", "compute_val", &dir.to_string_lossy());
+        assert!(imports.contains("use crate::dep::helper_dep;"), "{}", imports);
+        assert!(extra.contains("Existing implementation of `compute_val`"), "{}", extra);
+        assert!(extra.contains("helper_dep(n) + 1"), "{}", extra);
+        assert!(extra.contains("1-hop Project Graph for src/mod.rs"), "{}", extra);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_root_refusal_blocks_dangling_symlink_escape() {
+        let dir = temp("nostos-dangling");
+        let outside = std::env::temp_dir().join(format!("penelope-nostos-dangle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        std::os::unix::fs::symlink(outside.join("missing/target.rs"), dir.join("escape_link.rs")).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let err = outside_root_refusal(
+            &ctx,
+            "nostos_fetch",
+            &json!({"slices": [{"path": "escape_link.rs", "start": 1, "limit": 5}]}),
+            true,
+        );
+        assert!(err.is_some(), "expected dangling symlink pointing outside root to be blocked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_slot_class_and_indent_distinguishes_python_top_level_and_methods() {
+        let top = infer_slot_class_and_indent(
+            "def usage_summary(request):",
+            None,
+            "class Invalid(Exception):\n    pass",
+            "python",
+        );
+        assert_eq!(top, (None, String::new()));
+
+        let method = infer_slot_class_and_indent(
+            "def handle(self, request):",
+            None,
+            "class Store:\n    pass",
+            "python",
+        );
+        assert_eq!(method, (Some("Store".to_string()), "    ".to_string()));
+
+        let explicit = infer_slot_class_and_indent(
+            "def helper(x):",
+            Some("MyBox"),
+            "",
+            "python",
+        );
+        assert_eq!(explicit, (Some("MyBox".to_string()), "    ".to_string()));
     }
 }

@@ -28,6 +28,24 @@ pub struct RunOptions {
     pub ask: Option<Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, String>>>,
     /// Continue the run with this id and take finished calls from its journal.
     pub resume_id: Option<String>,
+    /// Optional structured live event callback matching Desktop's `penelope://workflow` payload schema.
+    pub on_event: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("args", &self.args)
+            .field("budget_eur", &self.budget_eur)
+            .field("budget_tokens", &self.budget_tokens)
+            .field("max_parallel", &self.max_parallel)
+            .field("confirm", &self.confirm)
+            .field("cancel", &self.cancel)
+            .field("ask", &self.ask.as_ref().map(|_| "<fn>"))
+            .field("resume_id", &self.resume_id)
+            .field("on_event", &self.on_event.as_ref().map(|_| "<cb>"))
+            .finish()
+    }
 }
 
 impl Default for RunOptions {
@@ -41,6 +59,7 @@ impl Default for RunOptions {
             cancel: Arc::new(AtomicBool::new(false)),
             ask: None,
             resume_id: None,
+            on_event: None,
         }
     }
 }
@@ -70,6 +89,84 @@ pub struct RunResult {
     pub journal: PathBuf,
 }
 
+#[derive(Clone)]
+struct EventSink {
+    id: String,
+    name: String,
+    started: u64,
+    budget_eur: f64,
+    budget_tokens: u64,
+    planned_agents: usize,
+    cb: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+impl EventSink {
+    fn emit(
+        &self,
+        event: &str,
+        state_str: &str,
+        finished: Option<u64>,
+        eur: f64,
+        tokens: u64,
+        agents_done: usize,
+        phase: &str,
+        phases: &[String],
+        extra: Value,
+    ) {
+        let Some(cb) = &self.cb else { return };
+        let phase_rows: Vec<Value> = phases
+            .iter()
+            .map(|p| {
+                json!({
+                    "title": p,
+                    "state": if state_str == "running" && p == phase { "running" } else { "done" }
+                })
+            })
+            .collect();
+        let mut payload = json!({
+            "id": self.id,
+            "event": event,
+            "name": self.name,
+            "phase": phase,
+            "eur": eur,
+            "tokens": tokens,
+            "status": {
+                "id": self.id,
+                "name": self.name,
+                "state": state_str,
+                "can_stop": state_str == "running",
+                "can_resume": matches!(state_str, "failed" | "stopped" | "interrupted"),
+                "started": self.started,
+                "finished": finished,
+                "budget_eur": self.budget_eur,
+                "budget_tokens": self.budget_tokens,
+                "eur": eur,
+                "tokens": tokens,
+                "agents_done": agents_done,
+                "agents_total": self.planned_agents.max(agents_done),
+                "resumes": 0,
+                "phases": phase_rows,
+                "active": if state_str == "running" { json!({"phase": phase}) } else { Value::Null },
+                "error": extra["error"].as_str().unwrap_or(""),
+                "output": extra["output"].as_str().unwrap_or(""),
+            }
+        });
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        cb(payload);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 struct State {
     ctx: Ctx,
     id: String,
@@ -88,6 +185,37 @@ struct State {
     cancel: Arc<AtomicBool>,
     resume: HashMap<String, Value>,
     ask: Option<Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, String>>>,
+    agents_done: Arc<std::sync::atomic::AtomicUsize>,
+    current_phase: String,
+    phases: Vec<String>,
+    events: EventSink,
+}
+
+impl State {
+    fn record_phase(&mut self, phase: &str) {
+        let p = phase.trim();
+        if !p.is_empty() && !matches!(p, "parallel" | "pipeline" | "loop" | "ask") {
+            self.current_phase = p.to_string();
+            if !self.phases.iter().any(|x| x == p) {
+                self.phases.push(p.to_string());
+            }
+        }
+    }
+
+    fn emit(&self, event: &str, extra: Value) {
+        let done = self.agents_done.load(Ordering::SeqCst);
+        self.events.emit(
+            event,
+            "running",
+            None,
+            self.spent_eur,
+            self.spent_tokens,
+            done,
+            &self.current_phase,
+            &self.phases,
+            extra,
+        );
+    }
 }
 
 fn fail(msg: impl Into<String>) -> Box<EvalAltResult> {
@@ -276,10 +404,21 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     } else {
         key(prompt, opts)
     };
-    if let Some(v) = st.resume.get(&k) {
-        return dynamic(v.clone());
+    if let Some(v) = st.resume.get(&k).cloned() {
+        st.agents_done.fetch_add(1, Ordering::SeqCst);
+        st.record_phase(&phase);
+        return dynamic(v);
     }
     budget_left(st)?;
+    st.record_phase(&phase);
+    let step_phase = if phase.is_empty() { st.current_phase.clone() } else { phase.clone() };
+    st.emit("step_start", json!({
+        "key": k,
+        "label": label,
+        "phase": step_phase,
+        "prompt": prompt.chars().take(200).collect::<String>(),
+        "round": st.loop_round,
+    }));
     let before = crate::cost::total_eur(&st.ctx);
     let before_tokens = crate::cost::total_tokens(&st.ctx);
     let ctx = workflow_ctx(&st.ctx);
@@ -290,39 +429,56 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     let mut kept = Value::Null;
     // `agent: "NAME"` (or `blob:`) gives the step to a stored blob: its folder, its model, its rights and its memory.
     let blob = opts.get("agent").or_else(|| opts.get("blob")).map(|v| v.to_string().trim().to_string()).filter(|s| !s.is_empty());
-    let text = if let Some(name) = blob {
-        if worktree {
-            return Err(fail("agent and worktree do not go together: a blob works in its own folder".to_string()));
+    let text = match (|| -> Result<String, String> {
+        if let Some(name) = blob {
+            if worktree {
+                return Err("agent and worktree do not go together: a blob works in its own folder".to_string());
+            }
+            if crate::agents::load(&st.ctx, &name).is_none() {
+                return Err(format!("no stored agent '{}'. penelope agents list shows the blobs.", name));
+            }
+            let report = crate::agentchat::send_message_report(&st.ctx, &name, prompt, Some(cancel.as_ref()), &mut |_| {})
+                .map_err(|e| format!("agent {}: {}", name, e))?;
+            // A refused call means the step did not do its task: fail with the reason (Freigabe des Blobs oder /permissions).
+            if !report.refused.is_empty() {
+                return Err(format!("agent {}: ohne Freigabe nicht ausgeführt: {}", name, report.refused.join(" · ")));
+            }
+            Ok(report.text)
+        } else if worktree {
+            let name = format!("wf-{}-{}-{}", st.id, if label.is_empty() { "part" } else { &label }, &k[..8]);
+            // A resumed run names the same worktree as the failed run before it and continues there.
+            let (path, branch) = crate::work::create_or_reuse(&project(&ctx), &name)
+                .map_err(|e| format!("worktree: {}", e))?;
+            let goal = format!("{}\n\nWork in this worktree. The check is hidden.", prompt);
+            let out = crate::eval::with_task_cwd(&path, || {
+                run_with_stop(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget)
+            });
+            // The worktree stays: a build workflow must be able to inspect and use its result. The journal names it,
+            // and a later step without a schema also finds the path in its prompt.
+            kept = json!({"worktree": path.to_string_lossy(), "branch": branch});
+            let mut text = out?;
+            if schema.is_none() {
+                text.push_str(&format!("\n\nworktree {} on branch {}", path.display(), kept["branch"].as_str().unwrap_or("")));
+            }
+            Ok(text)
+        } else {
+            run_with_stop(&ctx, prompt, model, &effort, &cancel, &stop_path, budget)
         }
-        if crate::agents::load(&st.ctx, &name).is_none() {
-            return Err(fail(format!("no stored agent '{}'. penelope agents list shows the blobs.", name)));
+    })() {
+        Ok(t) => t,
+        Err(e) => {
+            let after = crate::cost::total_eur(&st.ctx);
+            let after_tokens = crate::cost::total_tokens(&st.ctx);
+            st.spent_eur += (after - before).max(0.0);
+            st.spent_tokens += after_tokens.saturating_sub(before_tokens);
+            st.emit("step_failed", json!({
+                "key": k,
+                "label": label,
+                "phase": step_phase,
+                "error": e,
+            }));
+            return Err(fail(e));
         }
-        let report = crate::agentchat::send_message_report(&st.ctx, &name, prompt, Some(cancel.as_ref()), &mut |_| {})
-            .map_err(|e| fail(format!("agent {}: {}", name, e)))?;
-        // A refused call means the step did not do its task: fail with the reason (Freigabe des Blobs oder /permissions).
-        if !report.refused.is_empty() {
-            return Err(fail(format!("agent {}: ohne Freigabe nicht ausgeführt: {}", name, report.refused.join(" · "))));
-        }
-        report.text
-    } else if worktree {
-        let name = format!("wf-{}-{}-{}", st.id, if label.is_empty() { "part" } else { &label }, &k[..8]);
-        // A resumed run names the same worktree as the failed run before it and continues there.
-        let (path, branch) = crate::work::create_or_reuse(&project(&ctx), &name)
-            .map_err(|e| fail(format!("worktree: {}", e)))?;
-        let goal = format!("{}\n\nWork in this worktree. The check is hidden.", prompt);
-        let out = crate::eval::with_task_cwd(&path, || {
-            run_with_stop(&ctx, &goal, model.clone(), &effort, &cancel, &stop_path, budget)
-        });
-        // The worktree stays: a build workflow must be able to inspect and use its result. The journal names it,
-        // and a later step without a schema also finds the path in its prompt.
-        kept = json!({"worktree": path.to_string_lossy(), "branch": branch});
-        let mut text = out.map_err(|e| fail(e))?;
-        if schema.is_none() {
-            text.push_str(&format!("\n\nworktree {} on branch {}", path.display(), kept["branch"].as_str().unwrap_or("")));
-        }
-        text
-    } else {
-        run_with_stop(&ctx, prompt, model, &effort, &cancel, &stop_path, budget).map_err(|e| fail(e))?
     };
     let after = crate::cost::total_eur(&st.ctx);
     let after_tokens = crate::cost::total_tokens(&st.ctx);
@@ -331,10 +487,30 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     st.spent_tokens += after_tokens.saturating_sub(before_tokens);
     let value = match schema {
         Some(schema) => {
-            let v: Value = serde_json::from_str(&text)
+            let v: Value = match serde_json::from_str(&text)
                 .or_else(|e| crate::orch::extract_json(&text).ok_or(e))
-                .map_err(|e| fail(format!("answer is not JSON: {}", e)))?;
-            validate(&schema, &v).map_err(fail)?;
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("answer is not JSON: {}", e);
+                    st.emit("step_failed", json!({
+                        "key": k,
+                        "label": label,
+                        "phase": step_phase,
+                        "error": msg,
+                    }));
+                    return Err(fail(msg));
+                }
+            };
+            if let Err(e) = validate(&schema, &v) {
+                st.emit("step_failed", json!({
+                    "key": k,
+                    "label": label,
+                    "phase": step_phase,
+                    "error": e,
+                }));
+                return Err(fail(e));
+            }
             v
         }
         None => Value::String(text),
@@ -343,8 +519,15 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     if !kept.is_null() { entry["worktree"] = kept; }
     journal_line(&st.dir, &entry).map_err(|e| fail(e))?;
     if let Some(v) = entry.get("value") {
-        st.resume.insert(k, v.clone());
+        st.resume.insert(k.clone(), v.clone());
     }
+    st.agents_done.fetch_add(1, Ordering::SeqCst);
+    st.emit("step_complete", json!({
+        "key": k,
+        "label": label,
+        "phase": step_phase,
+        "step_eur": eur,
+    }));
     dynamic(entry["value"].clone())
 }
 
@@ -407,9 +590,19 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let mut handles = Vec::new();
         for (index, (prompt, opts, schema, k, label, phase)) in jobs.iter().enumerate() {
             if let Some(v) = st.resume.get(k) {
+                st.agents_done.fetch_add(1, Ordering::SeqCst);
                 values[index] = Some(v.clone());
                 continue;
             }
+            st.record_phase(phase);
+            let step_phase = if phase.is_empty() { st.current_phase.clone() } else { phase.clone() };
+            st.emit("step_start", json!({
+                "key": k,
+                "label": label,
+                "phase": step_phase,
+                "index": index,
+                "parallel": true,
+            }));
             let (model, effort) = opts_model(opts);
             let c = ctx.clone();
             let prompt = prompt.clone();
@@ -420,10 +613,48 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let dir = st.dir.clone();
             let cancel = cancel.clone();
             let stop = stop.clone();
+            let events = st.events.clone();
+            let agents_done = st.agents_done.clone();
+            let phases_snap = st.phases.clone();
+            let spent_eur = st.spent_eur;
+            let spent_tokens = st.spent_tokens;
             handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
-                let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
-                let value = finish_call(&dir, &key, &phase, &label, text, schema.as_ref())?;
-                Ok((index, key, value))
+                let res = (|| -> Result<Value, String> {
+                    let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
+                    finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
+                })();
+                match res {
+                    Ok(value) => {
+                        let done = agents_done.fetch_add(1, Ordering::SeqCst) + 1;
+                        events.emit(
+                            "step_complete",
+                            "running",
+                            None,
+                            spent_eur,
+                            spent_tokens,
+                            done,
+                            &step_phase,
+                            &phases_snap,
+                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true}),
+                        );
+                        Ok((index, key, value))
+                    }
+                    Err(e) => {
+                        let done = agents_done.load(Ordering::SeqCst);
+                        events.emit(
+                            "step_failed",
+                            "running",
+                            None,
+                            spent_eur,
+                            spent_tokens,
+                            done,
+                            &step_phase,
+                            &phases_snap,
+                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
+                        );
+                        Err(e)
+                    }
+                }
             }));
         }
         let mut out = vec![Value::Null; jobs.len()];
@@ -481,8 +712,14 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let before = crate::cost::total_eur(&st.ctx);
         let before_tokens = crate::cost::total_tokens(&st.ctx);
         let resume = st.resume.clone();
+        let events = st.events.clone();
+        let agents_done = st.agents_done.clone();
+        let phases_snap = st.phases.clone();
+        let default_phase = st.current_phase.clone();
+        let spent_eur = st.spent_eur;
+        let spent_tokens = st.spent_tokens;
         let mut handles = Vec::new();
-        for item in items.iter() {
+        for (item_idx, item) in items.iter().enumerate() {
             let item = item.to_string();
             let specs = specs.clone();
             let c = ctx.clone();
@@ -490,10 +727,14 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let dir = dir.clone();
             let cancel = cancel.clone();
             let stop = stop.clone();
+            let events = events.clone();
+            let agents_done = agents_done.clone();
+            let phases_snap = phases_snap.clone();
+            let default_phase = default_phase.clone();
             handles.push(std::thread::spawn(move || -> Result<Vec<(String, String, String, Value)>, String> {
                 let mut out = Vec::new();
                 let mut current = item;
-                for (template, model, effort, schema, opts) in specs {
+                for (stage_idx, (template, model, effort, schema, opts)) in specs.into_iter().enumerate() {
                     if stop.is_file() || cancel.load(Ordering::SeqCst) {
                         return Err("workflow stopped".to_string());
                     }
@@ -501,11 +742,57 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                     let k = key_text(&prompt, &opts.to_string());
                     let label = opts["label"].as_str().unwrap_or("").to_string();
                     let phase = opts["phase"].as_str().unwrap_or("").to_string();
+                    let step_phase = if phase.is_empty() { default_phase.clone() } else { phase.clone() };
                     let value = if let Some(v) = resume.get(&k) {
+                        agents_done.fetch_add(1, Ordering::SeqCst);
                         v.clone()
                     } else {
-                        let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
-                        finish_call(&dir, &k, &phase, &label, text, schema.as_ref())?
+                        events.emit(
+                            "step_start",
+                            "running",
+                            None,
+                            spent_eur,
+                            spent_tokens,
+                            agents_done.load(Ordering::SeqCst),
+                            &step_phase,
+                            &phases_snap,
+                            json!({"key": k, "label": label, "phase": step_phase, "item_index": item_idx, "stage_index": stage_idx, "pipeline": true}),
+                        );
+                        let res = (|| -> Result<Value, String> {
+                            let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
+                            finish_call(&dir, &k, &phase, &label, text, schema.as_ref())
+                        })();
+                        match res {
+                            Ok(v) => {
+                                let done = agents_done.fetch_add(1, Ordering::SeqCst) + 1;
+                                events.emit(
+                                    "step_complete",
+                                    "running",
+                                    None,
+                                    spent_eur,
+                                    spent_tokens,
+                                    done,
+                                    &step_phase,
+                                    &phases_snap,
+                                    json!({"key": k, "label": label, "phase": step_phase, "item_index": item_idx, "stage_index": stage_idx, "pipeline": true}),
+                                );
+                                v
+                            }
+                            Err(e) => {
+                                events.emit(
+                                    "step_failed",
+                                    "running",
+                                    None,
+                                    spent_eur,
+                                    spent_tokens,
+                                    agents_done.load(Ordering::SeqCst),
+                                    &step_phase,
+                                    &phases_snap,
+                                    json!({"key": k, "label": label, "phase": step_phase, "item_index": item_idx, "stage_index": stage_idx, "pipeline": true, "error": e}),
+                                );
+                                return Err(e);
+                            }
+                        }
                     };
                     current = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
                     out.push((k, label, phase, value));
@@ -551,6 +838,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 let mut st = s.borrow_mut();
                 ensure_running(&st)?;
                 st.loop_round = round as u32 + 1;
+                st.emit("loop_iteration", json!({"round": round + 1, "stage": "start"}));
             }
             result = step.call_within_context(&ctx, ())?;
             {
@@ -562,6 +850,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let entry = json!({"phase": "loop", "round": round + 1, "result": value(&result)?, "stop": stop});
             let st = s.borrow();
             journal_line(&st.dir, &entry).map_err(|e| fail(e))?;
+            st.emit("loop_iteration", json!({"round": round + 1, "stage": "end", "stop": stop}));
             if stop { break; }
         }
         Ok(result)
@@ -580,8 +869,10 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
 
     let s = state.clone();
     e.register_fn("phase", move |title: ImmutableString| {
-        let st = s.borrow();
+        let mut st = s.borrow_mut();
+        st.record_phase(title.as_str());
         let _ = journal_line(&st.dir, &json!({"phase": title.as_str()}));
+        st.emit("phase", json!({"phase": title.as_str()}));
     });
 
     let s = state.clone();
@@ -633,6 +924,17 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     let _ = fs::remove_file(dir.join("stop"));
     let _mark = RunMark::start(&dir);
     let resume = load_resume(&dir);
+    let started = now_unix_secs();
+    let planned_agents = count_agents(&script);
+    let events = EventSink {
+        id: id.clone(),
+        name: name.clone(),
+        started,
+        budget_eur: options.budget_eur,
+        budget_tokens: options.budget_tokens,
+        planned_agents,
+        cb: options.on_event.clone(),
+    };
     let state = Rc::new(RefCell::new(State {
         ctx: ctx.clone(),
         id: id.clone(),
@@ -648,6 +950,10 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         cancel: options.cancel,
         resume,
         ask: options.ask,
+        agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        current_phase: String::new(),
+        phases: Vec::new(),
+        events: events.clone(),
     }));
     if options.confirm {
         let text = plan_text(path, options.budget_eur)?;
@@ -661,9 +967,45 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     let mut scope = Scope::new();
     scope.push_constant("args", dynamic(options.args).map_err(|e| e.to_string())?);
     scope.push_constant("budget", dynamic(json!({"eur": options.budget_eur, "tokens": options.budget_tokens})).map_err(|e| e.to_string())?);
-    let ast = engine.compile(&script).map_err(|e| format!("script {}: {}", path.display(), e))?;
-    let out = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
-        .map_err(|e| format!("workflow {}: {}", name, e))?;
+    let ast = match engine.compile(&script) {
+        Ok(ast) => ast,
+        Err(e) => {
+            let msg = format!("script {}: {}", path.display(), e);
+            let st = state.borrow();
+            st.events.emit(
+                "run_finish",
+                "failed",
+                Some(now_unix_secs()),
+                st.spent_eur,
+                st.spent_tokens,
+                st.agents_done.load(Ordering::SeqCst),
+                &st.current_phase,
+                &st.phases,
+                json!({"ok": false, "error": msg}),
+            );
+            return Err(msg);
+        }
+    };
+    let out = match engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast) {
+        Ok(out) => out,
+        Err(e) => {
+            let msg = format!("workflow {}: {}", name, e);
+            let st = state.borrow();
+            let final_state = if stopped(&st) { "stopped" } else { "failed" };
+            st.events.emit(
+                "run_finish",
+                final_state,
+                Some(now_unix_secs()),
+                st.spent_eur,
+                st.spent_tokens,
+                st.agents_done.load(Ordering::SeqCst),
+                &st.current_phase,
+                &st.phases,
+                json!({"ok": false, "error": msg}),
+            );
+            return Err(msg);
+        }
+    };
     let st = state.borrow();
     let result = RunResult {
         id,
@@ -675,6 +1017,21 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     fs::write(dir.join("result.json"), serde_json::to_string_pretty(&json!({
         "id": result.id, "output": result.output, "eur": result.eur, "tokens": result.tokens
     })).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write result: {}", e))?;
+    let output_preview: String = match &result.output {
+        Value::String(s) => s.chars().take(2000).collect(),
+        other => other.to_string().chars().take(2000).collect(),
+    };
+    st.events.emit(
+        "run_finish",
+        "done",
+        Some(now_unix_secs()),
+        result.eur,
+        result.tokens,
+        st.agents_done.load(Ordering::SeqCst),
+        &st.current_phase,
+        &st.phases,
+        json!({"ok": true, "output": output_preview}),
+    );
     Ok(result)
 }
 
@@ -1084,6 +1441,45 @@ pub fn run_tool(ctx: &Ctx, args: &Value) -> String {
     run_tool_with(ctx, args, crate::ask::main_turn_here() && crate::ask::available(), &ask_here(ctx), &spawn_run)
 }
 
+/// Runs a saved workflow when invoked through `mesh_request` (`workflow:<name>`). When an interactive
+/// ask dialog is attached, confirms via `ask`; inside Desktop / non-tainted mesh dispatches where no
+/// terminal ask dialog exists, validates cleanly and starts the workflow process directly.
+pub fn run_tool_for_mesh(ctx: &Ctx, args: &Value, by_person_or_desktop: bool) -> String {
+    run_tool_for_mesh_with(ctx, args, by_person_or_desktop, &spawn_run)
+}
+
+pub fn run_tool_for_mesh_with(
+    ctx: &Ctx,
+    args: &Value,
+    by_person_or_desktop: bool,
+    spawn: &Spawn<'_>,
+) -> String {
+    if crate::ask::main_turn_here() && crate::ask::available() {
+        return run_tool_with(ctx, args, true, &ask_here(ctx), spawn);
+    }
+    if !by_person_or_desktop && crate::gates::snapshot().is_some() {
+        return "NOT started. Workflow dispatch denied in a tainted agent turn without interactive confirmation.".to_string();
+    }
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let path = match named_path(ctx, &name) {
+        Ok(p) => p,
+        Err(e) => return format!("NOT started. {}", e),
+    };
+    if !path.is_file() {
+        let known = list(ctx);
+        return format!(
+            "NOT started. No workflow named {}. Saved: {}.",
+            name,
+            if known.is_empty() { "none".to_string() } else { known.join(", ") }
+        );
+    }
+    if !args["args"].is_null() && !args["args"].is_object() {
+        return "NOT started. args must be a JSON object.".to_string();
+    }
+    let budget = args["budget_eur"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(1.0);
+    spawn(ctx, &name, &args["args"], budget).unwrap_or_else(|e| format!("NOT started. {}", e))
+}
+
 pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply, spawn: &Spawn<'_>) -> String {
     let name = args["name"].as_str().unwrap_or("").trim().to_string();
     let path = match named_path(ctx, &name) { Ok(p) => p, Err(e) => return format!("NOT started. {}", e) };
@@ -1146,6 +1542,13 @@ mod tests {
             spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
+            agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current_phase: String::new(),
+            phases: Vec::new(),
+            events: EventSink {
+                id: "bare".to_string(), name: "bare".to_string(), started: 0,
+                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None,
+            },
         }))
     }
 
@@ -1552,6 +1955,13 @@ mod tests {
             spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
             max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
+            agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current_phase: String::new(),
+            phases: Vec::new(),
+            events: EventSink {
+                id: "stop-check".to_string(), name: "stop-check".to_string(), started: 0,
+                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None,
+            },
         };
         assert!(!stopped(&state));
         stop(&ctx, "stop-check").unwrap();
@@ -1660,5 +2070,84 @@ mod tests {
         assert!(run(&ctx, &path, no).unwrap_err().contains("said no"));
         assert_eq!(crate::inbox::list(&ctx, false, None, 10).len(), before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_event_receives_ordered_step_lifecycle_events() {
+        let ok = |txt: &str| {
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+                         "usage": {"prompt_tokens": 8, "completion_tokens": 2}}).to_string())
+        };
+        let (ctx, dir) = ctx_with_fake(vec![ok("step1"), ok("done")]);
+        let path = dir.join("events.rhai");
+        fs::write(
+            &path,
+            "phase(\"collect\");\n\
+             let a = agent(\"first\", #{label: \"first-step\", phase: \"collect\"});\n\
+             loop_until(|r| r == \"done\", || agent(\"second\", #{label: \"loop-step\", phase: \"verify\"}), #{max_iterations: 2})",
+        )
+        .unwrap();
+
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let opts = RunOptions {
+            confirm: false,
+            on_event: Some(Arc::new(move |ev| {
+                sink.lock().unwrap().push(ev);
+            })),
+            ..RunOptions::default()
+        };
+        let dbg = format!("{:?}", opts);
+        assert!(dbg.contains("on_event") && dbg.contains("<cb>"), "{}", dbg);
+
+        let res = run(&ctx, &path, opts).unwrap();
+        assert_eq!(res.output, json!("done"));
+
+        let events = seen.lock().unwrap();
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e["event"].as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "phase",
+                "step_start",
+                "step_complete",
+                "loop_iteration",
+                "step_start",
+                "step_complete",
+                "loop_iteration",
+                "run_finish",
+            ],
+            "unexpected event order: {:?}",
+            kinds
+        );
+        for ev in events.iter() {
+            assert_eq!(ev["id"].as_str(), Some(res.id.as_str()));
+            assert!(ev["status"].is_object(), "Desktop schema requires status object: {}", ev);
+            assert_eq!(ev["status"]["id"].as_str(), Some(res.id.as_str()));
+        }
+        let last = events.last().unwrap();
+        assert_eq!(last["status"]["state"], "done");
+        assert_eq!(last["status"]["agents_done"], 2);
+        assert!(last["status"]["finished"].is_u64());
+
+        // Failure case emits step_failed and run_finish with state=failed
+        let (ctx_err, dir_err) = ctx_with_fake(vec![(400, "{\"error\":\"boom\"}".to_string())]);
+        let path_err = dir_err.join("fail.rhai");
+        fs::write(&path_err, "agent(\"fail\", #{label: \"failing\"})").unwrap();
+        let seen_err: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_err = Arc::clone(&seen_err);
+        let err = run(&ctx_err, &path_err, RunOptions {
+            confirm: false,
+            on_event: Some(Arc::new(move |ev| { sink_err.lock().unwrap().push(ev); })),
+            ..RunOptions::default()
+        });
+        assert!(err.is_err());
+        let evs = seen_err.lock().unwrap();
+        let err_kinds: Vec<&str> = evs.iter().filter_map(|e| e["event"].as_str()).collect();
+        assert_eq!(err_kinds, vec!["step_start", "step_failed", "run_finish"]);
+        assert_eq!(evs.last().unwrap()["status"]["state"], "failed");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_err);
     }
 }

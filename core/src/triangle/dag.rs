@@ -4,7 +4,7 @@
 use crate::brief::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -88,6 +88,34 @@ impl ProjectDag {
         }
         Ok(ordered)
     }
+
+    /// Groups DAG nodes into deterministic topological waves so all nodes in a wave have their
+    /// `depends_on` satisfied by strictly earlier waves and can execute concurrently.
+    pub fn waves(&self) -> Result<Vec<Vec<&DagNode>>, String> {
+        let ordered = self.topological_order()?;
+        let mut depth_by_id: HashMap<&str, usize> = HashMap::with_capacity(ordered.len());
+        let mut max_depth = 0usize;
+        for node in &ordered {
+            let mut d = 0usize;
+            for dep in &node.depends_on {
+                if let Some(&dep_d) = depth_by_id.get(dep.trim()) {
+                    d = d.max(dep_d + 1);
+                }
+            }
+            depth_by_id.insert(node.id.trim(), d);
+            max_depth = max_depth.max(d);
+        }
+        let mut grouped: Vec<Vec<&DagNode>> = vec![Vec::new(); max_depth + usize::from(!ordered.is_empty())];
+        for node in ordered {
+            let d = depth_by_id[node.id.trim()];
+            grouped[d].push(node);
+        }
+        for wave in &mut grouped {
+            wave.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        grouped.retain(|w| !w.is_empty());
+        Ok(grouped)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +127,7 @@ pub struct ModuleContract {
     pub contract_hash: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContractRegistry {
     by_key: HashMap<String, ModuleContract>,
 }
@@ -120,65 +148,72 @@ fn validate_safe_relative(rel_path: &str) -> Result<PathBuf, String> {
 }
 
 pub fn extract_public_exports(source: &str, ext: &str) -> Vec<String> {
-    let mut exports = Vec::new();
-    let mut current_class: Option<String> = None;
-    for line in source.lines() {
-        let trimmed_end = line.trim_end();
-        let indent = line.len().saturating_sub(line.trim_start().len());
-        let t = line.trim_start();
-        if ext == "py" {
-            if indent == 0 {
-                if let Some(cls) = t.strip_prefix("class ") {
-                    let sig = cls.trim_end_matches(':').trim().to_string();
-                    let cname = sig.split(['(', ':']).next().unwrap_or(&sig).trim().to_string();
-                    current_class = Some(cname);
-                    exports.push(format!("class {sig}"));
-                    continue;
+    let lang = crate::repomap::StructuralLang::from_ext(ext);
+    if lang != crate::repomap::StructuralLang::Other {
+        let parsed = crate::repomap::parse_source(source, ext);
+        let mut exports = Vec::new();
+        for sym in parsed.symbols {
+            if let Some(attr) = sym.class_attr {
+                if !exports.contains(&attr) {
+                    exports.push(attr);
                 }
-                current_class = None;
-                if t.starts_with("def ") || t.starts_with("async def ") {
-                    exports.push(trimmed_end.trim().trim_end_matches(':').to_string());
-                }
-            } else if indent <= 4 {
-                if let Some(rest) = t.strip_prefix("async def ").or_else(|| t.strip_prefix("def ")) {
-                    let sig = rest.trim_end_matches(':').trim();
-                    let prefix = current_class
+                continue;
+            }
+            if lang == crate::repomap::StructuralLang::Python {
+                if sym.kind == "class" {
+                    exports.push(sym.text);
+                } else if sym.kind == "method" {
+                    let sig = sym
+                        .text
+                        .strip_prefix("async def ")
+                        .or_else(|| sym.text.strip_prefix("def "))
+                        .unwrap_or(&sym.text)
+                        .trim();
+                    let prefix = sym
+                        .scope
                         .as_deref()
                         .map(|c| format!("{c}."))
                         .unwrap_or_default();
                     exports.push(format!("{prefix}{sig}"));
-                } else if current_class.is_some()
-                    && !t.starts_with('#')
-                    && !t.starts_with('@')
-                    && !t.starts_with("return ")
-                    && t.contains(':')
-                    && t.split(':').next().map(|lhs| lhs.trim().chars().all(|c| c.is_alphanumeric() || c == '_')).unwrap_or(false)
-                {
-                    let prefix = current_class.as_deref().unwrap_or("");
-                    exports.push(format!("{prefix}.{t}"));
+                } else if sym.kind == "fn" {
+                    exports.push(sym.text);
                 }
-            } else if indent == 8 && current_class.is_some() && t.starts_with("self.") && t.contains('=') && !t.contains("==") {
-                let prefix = current_class.as_deref().unwrap_or("");
-                let attr_decl = format!("{prefix}.{}", t);
-                if !exports.contains(&attr_decl) {
-                    exports.push(attr_decl);
+            } else if sym.is_public
+                || matches!(sym.kind, "fn" | "struct" | "enum" | "trait" | "impl" | "class" | "interface" | "type")
+            {
+                if let Some(scope) = &sym.scope {
+                    if sym.kind == "method" {
+                        let qualified = format!("{scope}::{}", sym.text);
+                        if !exports.contains(&qualified) {
+                            exports.push(qualified);
+                        }
+                        continue;
+                    }
+                }
+                if !exports.contains(&sym.text) {
+                    exports.push(sym.text);
                 }
             }
-        } else if matches!(
-            ext,
-            "rs" | "ts" | "tsx" | "js" | "jsx"
-        ) {
-            if indent <= 4
-                && (t.starts_with("pub ")
-                    || t.starts_with("fn ")
-                    || t.starts_with("struct ")
-                    || t.starts_with("enum ")
-                    || t.starts_with("export "))
-            {
-                let sig = t.split('{').next().unwrap_or(t).trim().to_string();
-                if !sig.is_empty() {
-                    exports.push(sig);
-                }
+        }
+        return exports;
+    }
+
+    let mut exports = Vec::new();
+    for line in source.lines() {
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        let t = line.trim_start();
+        if matches!(ext, "java" | "go" | "kt" | "kts")
+            && indent <= 4
+            && (t.starts_with("public ")
+                || t.starts_with("interface ")
+                || t.starts_with("record ")
+                || t.starts_with("class ")
+                || t.starts_with("func ")
+                || t.starts_with("fun "))
+        {
+            let sig = t.split('{').next().unwrap_or(t).trim().to_string();
+            if !sig.is_empty() {
+                exports.push(sig);
             }
         }
     }
@@ -186,19 +221,27 @@ pub fn extract_public_exports(source: &str, ext: &str) -> Vec<String> {
 }
 
 pub fn extract_imports(source: &str, ext: &str) -> Vec<String> {
+    let lang = crate::repomap::StructuralLang::from_ext(ext);
+    if lang != crate::repomap::StructuralLang::Other {
+        return crate::repomap::parse_source(source, ext).imports;
+    }
     let mut imports = Vec::new();
     for line in source.lines() {
         let t = line.trim();
         let keep = match ext {
-            "py" => t.starts_with("import ") || t.starts_with("from "),
-            "rs" => t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("mod "),
-            _ => t.starts_with("import ") || t.starts_with("export ") && t.contains(" from "),
+            "java" | "kt" | "kts" => t.starts_with("package ") || t.starts_with("import "),
+            "go" => t.starts_with("package ") || t.starts_with("import ") || (t.starts_with('"') && t.ends_with('"')),
+            _ => t.starts_with("import ") || (t.starts_with("export ") && t.contains(" from ")),
         };
         if keep && !imports.contains(&t.to_string()) {
             imports.push(t.to_string());
         }
     }
     imports
+}
+
+pub fn extract_call_edges(source: &str, ext: &str) -> Vec<String> {
+    crate::repomap::parse_source(source, ext).calls
 }
 
 impl ContractRegistry {
@@ -244,6 +287,70 @@ impl ContractRegistry {
         self.by_key.get(id_or_path)
     }
 
+    /// Deterministically combines the frozen contract hashes of all resolved `depends_on`
+    /// upstream modules so multi-dependency nodes bind every 1-hop contract rather than only `.last()`.
+    pub fn compose_upstream_hash(&self, depends_on: &[String]) -> Option<String> {
+        let mut unique: BTreeMap<String, String> = BTreeMap::new();
+        for dep in depends_on {
+            if let Some(c) = self.by_key.get(dep.trim()) {
+                unique.insert(c.node_id.clone(), c.contract_hash.clone());
+            }
+        }
+        if unique.is_empty() {
+            return None;
+        }
+        if unique.len() == 1 {
+            return unique.into_values().next();
+        }
+        let mut joined = String::new();
+        for (id, hash) in unique {
+            joined.push_str(&id);
+            joined.push(':');
+            joined.push_str(&hash);
+            joined.push('\n');
+        }
+        Some(sha256_hex(joined.as_bytes()))
+    }
+
+    /// Persists frozen contracts atomically to `.penelope/triangle/contracts.lock.json`.
+    pub fn save_lockfile(&self, path: &Path) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink lockfile {}", path.display()));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create lockfile dir {}: {e}", parent.display()))?;
+        }
+        let mut by_node: BTreeMap<String, &ModuleContract> = BTreeMap::new();
+        for c in self.by_key.values() {
+            by_node.entry(c.node_id.clone()).or_insert(c);
+        }
+        let bytes = serde_json::to_vec_pretty(&by_node)
+            .map_err(|e| format!("serialize contracts.lock.json: {e}"))?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes)
+            .map_err(|e| format!("write temp lockfile {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("rename lockfile {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// Loads previously persisted `contracts.lock.json`.
+    pub fn load_lockfile(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read lockfile {}: {e}", path.display()))?;
+        let by_node: BTreeMap<String, ModuleContract> = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse lockfile {}: {e}", path.display()))?;
+        let mut reg = Self::default();
+        for (_, c) in by_node {
+            reg.by_key.insert(c.node_id.clone(), c.clone());
+            reg.by_key.insert(c.path.clone(), c);
+        }
+        Ok(reg)
+    }
+
     /// Builds ONLY the 1-hop dependency subgraph context for `node`, capped at `max_tokens`.
     pub fn build_1hop_subgraph(&self, node: &DagNode, max_tokens: usize) -> String {
         if node.depends_on.is_empty() {
@@ -261,8 +368,8 @@ impl ContractRegistry {
                     out.push('\n');
                 }
             }
-            if out.len() >= max_chars {
-                out.truncate(max_chars);
+            if out.chars().count() >= max_chars {
+                out = out.chars().take(max_chars).collect();
                 break;
             }
         }
@@ -396,5 +503,134 @@ mod tests {
         assert!(locks.acquire("storage.py").is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_1hop_truncation_composite_hash_and_lockfile_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "penelope-ltp-dag-lock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Multi-byte UTF-8 comment inside export header longer than 512 chars must never panic on truncation
+        let long_sig = "äöüß€".repeat(160);
+        std::fs::write(
+            dir.join("a.py"),
+            format!("def alpha_{long_sig}(x: int) -> int:\n    return x\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.py"),
+            "def beta(y: int) -> int:\n    return y + 1\n",
+        )
+        .unwrap();
+
+        let mut reg = ContractRegistry::default();
+        let ca = reg.freeze_module(&dir, "mod_a", "a.py").unwrap();
+        let cb = reg.freeze_module(&dir, "mod_b", "b.py").unwrap();
+
+        let node = DagNode {
+            id: "consumer".into(),
+            path: "c.py".into(),
+            depends_on: vec!["mod_a".into(), "mod_b".into()],
+            summary: "c".into(),
+            language: "python".into(),
+        };
+        let sub = reg.build_1hop_subgraph(&node, 128);
+        assert!(sub.contains("mod_a"), "{sub}");
+        assert!(sub.chars().count() <= 512);
+
+        let composed_ab = reg.compose_upstream_hash(&["mod_a".into(), "mod_b".into()]).unwrap();
+        let composed_ba = reg.compose_upstream_hash(&["mod_b".into(), "mod_a".into()]).unwrap();
+        assert_eq!(composed_ab, composed_ba);
+        assert_ne!(composed_ab, ca.contract_hash);
+        assert_ne!(composed_ab, cb.contract_hash);
+        assert_eq!(
+            reg.compose_upstream_hash(&["mod_a".into()]).as_deref(),
+            Some(ca.contract_hash.as_str())
+        );
+
+        let lock_path = dir.join("contracts.lock.json");
+        reg.save_lockfile(&lock_path).unwrap();
+        let loaded = ContractRegistry::load_lockfile(&lock_path).unwrap();
+        assert_eq!(loaded.get("mod_a").unwrap().contract_hash, ca.contract_hash);
+        assert_eq!(loaded.get("b.py").unwrap().contract_hash, cb.contract_hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_extractors_and_dag_waves_handle_nested_scopes_comments_and_strings() {
+        // 1. DAG waves group independent modules together before downstream dependents.
+        let mut dag = ProjectDag::default();
+        dag.nodes.push(DagNode {
+            id: "a".into(),
+            path: "a.rs".into(),
+            depends_on: vec![],
+            summary: "a".into(),
+            language: "rust".into(),
+        });
+        dag.nodes.push(DagNode {
+            id: "b".into(),
+            path: "b.rs".into(),
+            depends_on: vec![],
+            summary: "b".into(),
+            language: "rust".into(),
+        });
+        dag.nodes.push(DagNode {
+            id: "c".into(),
+            path: "c.rs".into(),
+            depends_on: vec!["a".into(), "b".into()],
+            summary: "c".into(),
+            language: "rust".into(),
+        });
+        let waves = dag.waves().unwrap();
+        assert_eq!(waves.len(), 2);
+        let w0: Vec<&str> = waves[0].iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(w0, vec!["a", "b"]);
+        assert_eq!(waves[1].iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["c"]);
+
+        // 2. Rust exports/imports/call edges skip comments & raw strings
+        let rs = r###"
+// pub fn fake_comment() {}
+/* use fake::block; */
+use crate::db::{open_pool, Pool};
+pub struct Repo {}
+impl Repo {
+    pub fn fetch(&self) -> Pool {
+        let _s = r#"pub fn fake_raw() {} fake_call()"#;
+        open_pool()
+    }
+}
+"###;
+        let rs_exp = extract_public_exports(rs, "rs");
+        assert!(rs_exp.iter().any(|e| e.contains("pub struct Repo")), "{rs_exp:?}");
+        assert!(rs_exp.iter().any(|e| e.contains("fetch")), "{rs_exp:?}");
+        assert!(!rs_exp.iter().any(|e| e.contains("fake")), "{rs_exp:?}");
+        let rs_imp = extract_imports(rs, "rs");
+        assert!(rs_imp.iter().any(|i| i.contains("open_pool")), "{rs_imp:?}");
+        let rs_calls = extract_call_edges(rs, "rs");
+        assert!(rs_calls.contains(&"open_pool".to_string()), "{rs_calls:?}");
+        assert!(!rs_calls.contains(&"fake_call".to_string()), "{rs_calls:?}");
+
+        // 3. Python exports/imports/call edges skip triple-quoted docstrings & # comments
+        let py = "\n\"\"\"\ndef fake_doc():\n    bad_call()\n\"\"\"\nimport os\nclass Svc:\n    def run(self):\n        return compute()\n";
+        let py_exp = extract_public_exports(py, "py");
+        assert!(py_exp.iter().any(|e| e.contains("class Svc")), "{py_exp:?}");
+        assert!(py_exp.iter().any(|e| e.contains("Svc.run") || e.contains("def run")), "{py_exp:?}");
+        assert!(!py_exp.iter().any(|e| e.contains("fake_doc")), "{py_exp:?}");
+        let py_calls = extract_call_edges(py, "py");
+        assert!(py_calls.contains(&"compute".to_string()) && !py_calls.contains(&"bad_call".to_string()), "{py_calls:?}");
+
+        // 4. TS template literals only expose ${expr} calls, ignoring literal text
+        let ts = "import { load } from './cfg';\nexport class App {\n  start() {\n    const t = `function fakeTpl() {} ${initApp()}`;\n    return load(t);\n  }\n}\n";
+        let ts_exp = extract_public_exports(ts, "ts");
+        assert!(ts_exp.iter().any(|e| e.contains("class App")), "{ts_exp:?}");
+        assert!(!ts_exp.iter().any(|e| e.contains("fakeTpl")), "{ts_exp:?}");
+        let ts_calls = extract_call_edges(ts, "ts");
+        assert!(ts_calls.contains(&"initApp".to_string()) && ts_calls.contains(&"load".to_string()), "{ts_calls:?}");
     }
 }

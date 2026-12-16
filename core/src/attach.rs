@@ -608,6 +608,11 @@ pub fn fetch(ctx: &Ctx, params: &Value) -> Result<Value, String> {
 fn fetch_in(ctx: &Ctx, params: &Value, local: bool) -> Result<Value, String> {
     let uri = params["uri"].as_str().unwrap_or("");
     let (att, data) = load_with(ctx, uri, local)?;
+    let is_text = is_text_mime(&att.mime) && std::str::from_utf8(&data).is_ok();
+    slice_payload(ctx, params, uri, &att, &data, is_text)
+}
+
+fn slice_payload(ctx: &Ctx, params: &Value, uri: &str, att: &Attachment, data: &[u8], is_text: bool) -> Result<Value, String> {
     let lines = range_of(params, "lines")?;
     let bytes = range_of(params, "bytes")?;
     if lines.is_some() && bytes.is_some() {
@@ -615,11 +620,10 @@ fn fetch_in(ctx: &Ctx, params: &Value, local: bool) -> Result<Value, String> {
     }
     let cap = fetch_cap(ctx);
     let total = data.len();
-    let is_text = is_text_mime(&att.mime) && std::str::from_utf8(&data).is_ok();
     let (start, end, truncated, next, range) = if let Some((first, last)) = lines {
         if !is_text { return Err(format!("NOT fetched. {} is binary and has no lines; ask for bytes.", att.mime)); }
         if first == 0 { return Err("NOT fetched. Lines count from 1.".to_string()); }
-        let text = std::str::from_utf8(&data).unwrap_or("");
+        let text = std::str::from_utf8(data).unwrap_or("");
         let mut offset = 0usize;
         let mut start: Option<usize> = None;
         let mut end = 0usize;
@@ -656,7 +660,7 @@ fn fetch_in(ctx: &Ctx, params: &Value, local: bool) -> Result<Value, String> {
         let mut want_end = (e as usize).min(total);
         if is_text {
             // A range of text starts and ends on a character boundary: the start moves back, the end moves back.
-            let text = std::str::from_utf8(&data).unwrap_or("");
+            let text = std::str::from_utf8(data).unwrap_or("");
             while s > 0 && !text.is_char_boundary(s) { s -= 1; }
             while want_end > s && !text.is_char_boundary(want_end) { want_end -= 1; }
             if want_end == s && s < total && (e as usize) > s {
@@ -667,7 +671,7 @@ fn fetch_in(ctx: &Ctx, params: &Value, local: bool) -> Result<Value, String> {
         }
         let mut e = want_end.min(s + cap);
         if is_text {
-            let text = std::str::from_utf8(&data).unwrap_or("");
+            let text = std::str::from_utf8(data).unwrap_or("");
             while e > s && !text.is_char_boundary(e) { e -= 1; }
             if e == s && s < want_end {
                 e = s + 1;
@@ -761,13 +765,25 @@ fn read_tool_as(ctx: &Ctx, role: &str, a: &Value) -> Result<String, String> {
             }
             crate::mcpclient::fetch_attachment(ctx, server, &params)?
         }
-        None => match fetch_in(ctx, &params, true) {
-            Ok(v) => v,
-            Err(e) => {
-                let issuers = servers_for(uri);
-                return Err(if issuers.is_empty() { e } else { format!("NOT fetched. This uri was issued by MCP server {}; call again with server={}.", issuers[0], issuers[0]) });
+        None => {
+            if let Ok((att, raw_bytes)) = load_with(ctx, uri, true) {
+                if att.mime == "application/pdf" || crate::pdf::is_pdf(Path::new(&att.name), &raw_bytes) {
+                    let res = crate::pdf::read_and_redact_bytes(ctx, &raw_bytes)?;
+                    let answer = slice_payload(ctx, &params, uri, &att, res.text.as_bytes(), true)?;
+                    return Ok(crate::tools::guard(
+                        ctx,
+                        &format!("[PDF {} · {}]\n{}", att.name, res.summary_line(), render_fetch(&answer)),
+                    ));
+                }
             }
-        },
+            match fetch_in(ctx, &params, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    let issuers = servers_for(uri);
+                    return Err(if issuers.is_empty() { e } else { format!("NOT fetched. This uri was issued by MCP server {}; call again with server={}.", issuers[0], issuers[0]) });
+                }
+            }
+        }
     };
     Ok(crate::tools::guard(ctx, &render_fetch(&answer)))
 }
@@ -1464,5 +1480,48 @@ mod tests {
         let end = first["_meta"][crate::mitos::EXTENSION_ID]["next"]["bytes"][0].as_u64().unwrap() as usize;
         assert!(text.is_char_boundary(end) && end <= 1001 && !first["content"][0]["text"].as_str().unwrap().contains('\u{fffd}'));
         for d in [dir, small.1] { let _ = fs::remove_dir_all(&d); }
+    }
+
+    #[test]
+    fn pdf_attachment_read_applies_lines_bytes_and_fetch_cap() {
+        let (mut c, dir) = ctx("pdf-slice");
+        c.cfg["mitos"]["fetch_cap_bytes"] = json!(256);
+        let mut stream = String::from("BT /F1 12 Tf 72 720 Td ");
+        let lines = [
+            "Alpha line one with enough text to help push total extracted length over cap",
+            "Beta line two second paragraph entry with extra words for padding length",
+            "Gamma line three third paragraph entry with extra words for padding length",
+            "Delta line four fourth paragraph entry with extra words for padding length",
+            "Epsilon line five fifth paragraph entry with extra words for padding length",
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 { stream.push_str("T* "); }
+            stream.push_str(&format!("({}) Tj ", line));
+        }
+        stream.push_str("ET");
+        let pdf_bytes = format!(
+            "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n\
+             4 0 obj << /Length {} >>\nstream\n{}\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
+            stream.len(), stream
+        ).into_bytes();
+        let att = store_bytes(&c, "fetch", "application/pdf", 0, &pdf_bytes).unwrap();
+
+        let capped = read_tool_as(&c, "lead", &json!({"uri": att.local_uri()})).unwrap();
+        assert!(capped.starts_with("[PDF "), "{capped}");
+        assert!(capped.contains("cut at the cap"), "{capped}");
+        assert!(!capped.contains("Epsilon line five"), "{capped}");
+
+        let by_lines = read_tool_as(&c, "lead", &json!({"uri": att.local_uri(), "lines": [2, 3]})).unwrap();
+        assert!(by_lines.contains("Beta line two") && by_lines.contains("Gamma line three"), "{by_lines}");
+        assert!(!by_lines.contains("Alpha line one") && !by_lines.contains("Epsilon line five"), "{by_lines}");
+
+        let by_bytes = read_tool_as(&c, "lead", &json!({"uri": att.local_uri(), "bytes": [0, 15]})).unwrap();
+        assert!(by_bytes.contains("Alpha line one"), "{by_bytes}");
+        assert!(!by_bytes.contains("Beta line two"), "{by_bytes}");
+
+        assert!(read_tool_as(&c, "lead", &json!({"uri": att.local_uri(), "lines": [1, 2], "bytes": [0, 10]})).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,6 +31,12 @@ pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_
         return;
     }
     let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !ctx.root.is_dir() {
+        return;
+    }
+    let Ok(_lock) = crate::fslock::Lock::take(&ctx.root, "usage.lock") else {
+        return;
+    };
     let path = ctx.root.join("usage.json");
     let mut v: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
     if !v["models"].is_object() {
@@ -74,7 +80,9 @@ pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_
             days.remove(&oldest);
         }
     }
-    let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = crate::fslock::write_atomic(&path, text.as_bytes());
+    }
 }
 
 /// Reads `usage.json`, lets `f` change it and writes it back, under the same lock as `record`.
@@ -83,11 +91,14 @@ pub fn update(ctx: &Ctx, f: impl FnOnce(&mut Value)) {
         return;
     }
     let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_lock) = crate::fslock::Lock::take(&ctx.root, "usage.lock") else {
+        return;
+    };
     let path = ctx.root.join("usage.json");
     let mut v: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
     f(&mut v);
     if let Ok(text) = serde_json::to_string_pretty(&v) {
-        let _ = fs::write(path, text);
+        let _ = crate::fslock::write_atomic(&path, text.as_bytes());
     }
 }
 

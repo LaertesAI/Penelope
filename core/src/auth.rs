@@ -73,15 +73,48 @@ fn keyring_remove(provider: &str) -> bool {
     secret(&["clear", "service", "penelope", "provider", provider], None).is_some()
 }
 
+fn auth_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), String>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn claude_status_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, String)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Invalidates the cached `claude auth status` string after login or logout.
+pub fn invalidate_claude_status() {
+    if let Ok(mut guard) = claude_status_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn invalidate_auth_cache(path: &std::path::Path, provider: &str) {
+    if let Ok(mut guard) = auth_cache().lock() {
+        guard.remove(&(path.to_path_buf(), provider.to_string()));
+    }
+}
+
 /// The stored key of a provider, from the keyring if its index says so, else from the file. Empty when none is stored.
 pub fn get(provider: &str) -> String {
     let path = auth_file();
+    let key_id = (path.clone(), provider.to_string());
+    if let Ok(guard) = auth_cache().lock() {
+        if let Some(cached) = guard.get(&key_id) {
+            return cached.clone();
+        }
+    }
     let v = read_file(&path);
-    match v["providers"][provider]["store"].as_str() {
+    let val = match v["providers"][provider]["store"].as_str() {
         Some("keyring") => keyring_get(provider).unwrap_or_default(),
         Some("file") => v["keys"][provider].as_str().unwrap_or("").to_string(),
         _ => String::new(),
+    };
+    if let Ok(mut guard) = auth_cache().lock() {
+        guard.insert(key_id, val.clone());
     }
+    val
 }
 
 /// True when the index says a key is stored for this provider. It does not ask the keyring, so a status page stays
@@ -104,11 +137,13 @@ pub fn store(provider: &str, key: &str) -> Result<&'static str, String> {
         }
         v["providers"][provider] = json!({"store": "keyring", "at": crate::sessions::stamp(now())});
         write_file(&path, &v)?;
+        invalidate_auth_cache(&path, provider);
         return Ok("the Secret Service");
     }
     v["keys"][provider] = json!(key.trim());
     v["providers"][provider] = json!({"store": "file", "at": crate::sessions::stamp(now())});
     write_file(&path, &v)?;
+    invalidate_auth_cache(&path, provider);
     Ok("the file ~/.penelope/auth.json (mode 0600)")
 }
 
@@ -125,6 +160,7 @@ pub fn remove(provider: &str) -> String {
     }
     let _ = write_file(&path, &v);
     let _ = keyring_remove(provider);
+    invalidate_auth_cache(&path, provider);
     if had { format!("{}: the stored key is removed", provider) } else { format!("{}: no stored key", provider) }
 }
 
@@ -132,22 +168,38 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The status of the Claude command as one line without the e-mail address.
+/// The status of the Claude command as one line without the e-mail address (cached 60s outside tests).
 pub fn claude_status() -> String {
-    let out = match Command::new("claude").args(["auth", "status", "--json"]).output() {
-        Ok(o) => o,
-        Err(_) => return "claude: the claude command is not on the PATH".to_string(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
-    if v["loggedIn"].as_bool().unwrap_or(false) {
-        format!("claude: signed in via {}{}", v["authMethod"].as_str().unwrap_or("account"),
-                v["subscriptionType"].as_str().map(|s| format!(" ({})", s)).unwrap_or_default())
-    } else if out.status.success() {
-        "claude: not signed in. Run: penelope login claude".to_string()
-    } else {
-        "claude: the status could not be read".to_string()
+    if !cfg!(test) {
+        if let Ok(guard) = claude_status_cache().lock() {
+            if let Some((at, ref text)) = *guard {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    return text.clone();
+                }
+            }
+        }
     }
+    let text = match Command::new("claude").args(["auth", "status", "--json"]).output() {
+        Ok(o) => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            let v: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+            if v["loggedIn"].as_bool().unwrap_or(false) {
+                format!("claude: signed in via {}{}", v["authMethod"].as_str().unwrap_or("account"),
+                        v["subscriptionType"].as_str().map(|s| format!(" ({})", s)).unwrap_or_default())
+            } else if o.status.success() {
+                "claude: not signed in. Run: penelope login claude".to_string()
+            } else {
+                "claude: the status could not be read".to_string()
+            }
+        }
+        Err(_) => "claude: the claude command is not on the PATH".to_string(),
+    };
+    if !cfg!(test) {
+        if let Ok(mut guard) = claude_status_cache().lock() {
+            *guard = Some((std::time::Instant::now(), text.clone()));
+        }
+    }
+    text
 }
 
 fn read_secret(prompt: &str) -> Result<String, String> {
@@ -188,6 +240,7 @@ pub fn login(provider: &str) -> Result<String, String> {
     };
     if name == "claude" || name == "claude-cli" {
         let status = Command::new("claude").args(["auth", "login"]).status().map_err(|e| format!("cannot start the claude command: {}", e))?;
+        invalidate_claude_status();
         if !status.success() {
             return Err(format!("the claude login ended with {}", status));
         }
@@ -202,7 +255,35 @@ pub fn login(provider: &str) -> Result<String, String> {
         return Err(format!("NOT logged in. No provider {} in the table and no search key. penelope providers lists the names.", name));
     };
     if p.kind == "laertes" {
-        return Err("laertes takes the Laertes key of `penelope cloud login` (or LAERTES_API_KEY).".to_string());
+        let root = crate::config::find_root(None);
+        let mut ctx = crate::config::load(&root);
+        let no_browser = std::env::var("NO_BROWSER").ok().map(|v| matches!(v.trim(), "1" | "true" | "yes")).unwrap_or(false);
+        let linux_headless = cfg!(target_os = "linux")
+            && std::env::var("DISPLAY").ok().map(|v| v.trim().is_empty()).unwrap_or(true)
+            && std::env::var("WAYLAND_DISPLAY").ok().map(|v| v.trim().is_empty()).unwrap_or(true);
+        let session = if no_browser || linux_headless {
+            crate::cloud::login_device_account(
+                &mut ctx,
+                None,
+                None,
+                |uri, code| eprintln!("Im Browser öffnen: {}\nGerätecode: {}", uri, code),
+                || {},
+            )?
+        } else {
+            crate::cloud::login_oauth(&mut ctx, None, std::time::Duration::from_secs(300), None, |step| match step {
+                crate::cloud::LoginStep::OpeningBrowser { authorize_url } => {
+                    eprintln!("laertes: Browser öffnet sich für die Anmeldung:\n{}", authorize_url);
+                }
+                crate::cloud::LoginStep::WaitingForBrowser => {
+                    eprintln!("laertes: warte auf Bestätigung im Browser …");
+                }
+                crate::cloud::LoginStep::ExchangingCode => {
+                    eprintln!("laertes: tausche Code gegen Sitzungs-Token …");
+                }
+                _ => {}
+            })?
+        };
+        return Ok(format!("laertes: angemeldet als {} · Plan: {} · {}", session.email, session.plan, session.site));
     }
     if p.key_env.is_empty() {
         return Err(format!("{} takes no API key.", p.name));
@@ -226,7 +307,13 @@ fn verify_one(ctx: &Ctx, role: &str) -> String {
         return format!("{}: {} — {} · {}", role, if ok { "ok" } else { "FAIL" }, status, elapsed(started));
     }
     if kind == "laertes" {
-        return format!("{}: FAIL — {} / {} · a Laertes family is in training and cannot answer yet", role, name, model);
+        if m["family"].as_str().map(|f| !f.is_empty()).unwrap_or(false) {
+            return format!("{}: FAIL — {} / {} · a Laertes family is in training and cannot answer yet", role, name, model);
+        }
+        return match crate::cloud::verify_laertes_token(ctx) {
+            Ok(session) => format!("{}: ok — {} / {} ({} · {}) · {}", role, name, model, session.email, session.plan, elapsed(started)),
+            Err(e) => format!("{}: FAIL — {} / {} · {}", role, name, model, e),
+        };
     }
     let env = m["api_key_env"].as_str().filter(|s| !s.is_empty()).or_else(|| provider.map(|p| p.key_env)).unwrap_or("");
     let resolved;

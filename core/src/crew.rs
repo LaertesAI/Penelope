@@ -40,6 +40,11 @@ pub fn family_of(model: &Value) -> Option<&'static str> {
         let said = model["family"].as_str().unwrap_or("").to_lowercase();
         return FAMILIES.iter().copied().find(|f| f.to_lowercase() == said);
     }
+    // A local or hosted OpenAI/Anthropic endpoint with an explicit base_url (e.g. local Nostos 127.0.0.1:11435 or
+    // Telemach 127.0.0.1:11436) is a runnable live endpoint, never an unbacked "in training" placeholder.
+    if model["base_url"].as_str().map(|u| !u.trim().is_empty()).unwrap_or(false) {
+        return None;
+    }
     let name = model["model"].as_str().unwrap_or("").trim().to_lowercase();
     if name.is_empty() {
         return None;
@@ -132,6 +137,8 @@ mod tests {
         clear(&ctx);
         assert!(list(&ctx).is_empty() && !dir.join(".penelope/crew").exists());
         assert_eq!(family_of(&json!({"model": "Telemach 1 Pro"})), Some("Telemach"));
+        assert_eq!(family_of(&json!({"kind": "openai", "base_url": "http://127.0.0.1:11435/v1", "model": "nostos"})), None);
+        assert_eq!(family_of(&json!({"kind": "openai", "base_url": "http://127.0.0.1:11436/v1", "model": "telemach"})), None);
         assert_eq!(family_of(&json!({"model": "claude-sonnet-5"})), None);
         let _ = fs::remove_dir_all(&dir);
     }

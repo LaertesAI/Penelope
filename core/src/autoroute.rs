@@ -250,8 +250,29 @@ fn endpoint(m: &Value) -> String {
     format!("{}|{}|{}", crate::llm::kind_of(m), provider, m["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase())
 }
 
+fn is_local_endpoint(m: &Value) -> bool {
+    let Some(raw) = m["base_url"].as_str().map(str::trim) else {
+        return false;
+    };
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .unwrap_or(raw);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    let low = host.to_ascii_lowercase();
+    matches!(low.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 fn same_kind(ctx: &Ctx) -> bool {
-    endpoint(&ctx.cfg["weak"]) == endpoint(&ctx.cfg["main"])
+    if endpoint(&ctx.cfg["weak"]) == endpoint(&ctx.cfg["main"]) {
+        return true;
+    }
+    ctx.cfg["_allow_local_weak"].as_bool().unwrap_or(false) && is_local_endpoint(&ctx.cfg["weak"])
 }
 
 /// True when `auto` is set and can run.
@@ -781,6 +802,22 @@ mod tests {
         start_task(&c, &a);
         assert!(status(&c, Some(&a.id)).contains("auto · haiku low") && status(&c, Some(&a.id)).contains("escalations this session 0"));
         assert!(command(&mut c, "sometimes", None).is_err());
+        let _ = fs::remove_dir_all(&c.root);
+    }
+
+    #[test]
+    fn local_weak_activates_only_when_triangle_opts_in() {
+        let mut c = ctx("local-weak", "auto");
+        c.cfg["main"] = json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "deepseek-v4.1-flash"});
+        c.cfg["weak"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:11435/v1", "model": "nostos"});
+        assert!(!active(&c));
+
+        c.cfg["_allow_local_weak"] = json!(true);
+        assert!(active(&c));
+        let rid = RouteId::new();
+        assert_eq!(pick(&c, &rid, "check")["model"], "nostos");
+        let _ = escalate_now(&c, Some(&rid.id));
+        assert_eq!(pick(&c, &rid, "check")["model"], "deepseek-v4.1-flash");
         let _ = fs::remove_dir_all(&c.root);
     }
 }

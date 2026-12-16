@@ -32,9 +32,20 @@ fn opener_for(ext: &str) -> Option<&'static [&'static str]> {
             "pub fn ", "pub async fn ", "pub(crate) fn ", "pub(crate) async fn ",
             "pub struct ", "pub(crate) struct ", "pub enum ", "pub trait ", "pub type ",
         ]),
-        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" => Some(&[
-            "function ", "async function ", "class ", "interface ",
-            "export function ", "export async function ", "export class ", "export const ", "export interface ",
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(&[
+            "function ", "async function ", "class ", "interface ", "type ", "enum ",
+            "export function ", "export async function ", "export default function ",
+            "export default async function ", "export class ", "export default class ",
+            "export const ", "export interface ", "export type ", "const ",
+            "public ", "private ", "protected ",
+        ]),
+        "java" => Some(&[
+            "class ", "interface ", "enum ", "record ",
+            "public ", "private ", "protected ", "abstract ", "final ", "static ",
+        ]),
+        "kt" | "kts" => Some(&[
+            "class ", "interface ", "object ", "enum ", "data class ", "sealed class ",
+            "fun ", "suspend fun ",
         ]),
         "py" => Some(&["def ", "async def ", "class "]),
         "go" => Some(&["func ", "type ", "const ", "var "]),
@@ -50,25 +61,1511 @@ fn is_source(path: &Path) -> bool {
 
 /// The symbols of one file: `(line, text)` of every definition line.
 fn symbols_of(text: &str, openers: &[&str]) -> Vec<(u64, String)> {
-    text.lines().enumerate().filter(|(_, l)| {
-        let t = l.trim_start();
-        let indent = l.len() - t.len();
-        if indent > 8 {
-            return false;
-        }
-        openers.iter().any(|o| t.starts_with(o))
-    }).map(|(i, l)| (i as u64 + 1, l.trim_end().chars().take(160).collect())).collect()
+    // Fallback used for non-Rust/Python/JS/TS languages (Java, Kotlin, Go, Markdown)
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t = l.trim_start();
+            let indent = l.len() - t.len();
+            if indent > 8 {
+                return false;
+            }
+            openers.iter().any(|o| t.starts_with(o))
+        })
+        .map(|(i, l)| (i as u64 + 1, l.trim_end().chars().take(160).collect()))
+        .collect()
 }
 
 fn push_ref(out: &mut Vec<String>, s: String) {
     let s = s.trim().trim_matches(|c| matches!(c, '.' | '/' | ':')).to_string();
-    if !s.is_empty() && s.len() < 120 && !out.contains(&s) && out.len() < 40 {
+    if !s.is_empty() && s.len() < 120 && !out.contains(&s) && out.len() < 60 {
         out.push(s);
     }
 }
 
+fn push_unique_capped(out: &mut Vec<String>, s: String, cap: usize) {
+    if !s.is_empty() && !out.contains(&s) && out.len() < cap {
+        out.push(s);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralLang {
+    Rust,
+    Python,
+    JsTs,
+    Other,
+}
+
+impl StructuralLang {
+    pub fn from_ext(ext: &str) -> Self {
+        match ext.trim().to_ascii_lowercase().as_str() {
+            "rs" => Self::Rust,
+            "py" => Self::Python,
+            "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Self::JsTs,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSymbol {
+    pub line: u64,
+    pub text: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub scope: Option<String>,
+    pub is_public: bool,
+    pub class_attr: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedFile {
+    pub symbols: Vec<ParsedSymbol>,
+    pub imports: Vec<String>,
+    pub refs: Vec<String>,
+    pub calls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokKind {
+    Ident,
+    Str,
+    Punct(char),
+    ColonColon,
+    Arrow,
+    FatArrow,
+    Newline,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: TokKind,
+    text: String,
+    line: u64,
+    indent: usize,
+}
+
+fn is_ident_start(b: u8, lang: StructuralLang) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || (lang == StructuralLang::JsTs && b == b'$')
+}
+
+fn is_ident_cont(b: u8, lang: StructuralLang) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || (lang == StructuralLang::JsTs && b == b'$')
+}
+
+fn try_rust_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize, bool)> {
+    // Matches r"...", r#"..."#, br"...", br#"..."#, rb"...", rb#"..."#
+    // Does NOT match raw identifier `r#ident`.
+    let mut i = start;
+    if i + 1 < bytes.len()
+        && ((bytes[i] == b'b' && bytes[i + 1] == b'r') || (bytes[i] == b'r' && bytes[i + 1] == b'b'))
+    {
+        i += 2;
+    } else if bytes[i] == b'r' {
+        i += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    // content starts at i + 1
+    Some((i + 1, hashes, true))
+}
+
+fn lex(source: &str, lang: StructuralLang) -> Vec<Tok> {
+    let bytes = source.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    let mut line: u64 = 1;
+    let mut at_line_start = true;
+    let mut line_indent = 0usize;
+    // JS/TS template interpolation state: (brace_depth_when_opened)
+    let mut brace_depth: usize = 0;
+    let mut tpl_stack: Vec<usize> = Vec::new();
+
+    let scan_template_chunk = |bytes: &[u8], mut idx: usize, line: &mut u64| -> (usize, bool, String) {
+        let mut s = String::new();
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\\' && idx + 1 < bytes.len() {
+                s.push(b as char);
+                let nxt = bytes[idx + 1];
+                if nxt == b'\n' {
+                    *line += 1;
+                }
+                s.push(nxt as char);
+                idx += 2;
+                continue;
+            }
+            if b == b'`' {
+                idx += 1;
+                return (idx, false, s);
+            }
+            if b == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'{' {
+                idx += 2;
+                return (idx, true, s);
+            }
+            if b == b'\n' {
+                *line += 1;
+            }
+            let ch = source[idx..].chars().next().unwrap();
+            s.push(ch);
+            idx += ch.len_utf8();
+        }
+        (idx, false, s)
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if at_line_start {
+            if b == b' ' {
+                line_indent += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'\t' {
+                line_indent += 4;
+                i += 1;
+                continue;
+            }
+            if b == b'\r' {
+                i += 1;
+                continue;
+            }
+        }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            toks.push(Tok {
+                kind: TokKind::Newline,
+                text: String::new(),
+                line,
+                indent: line_indent,
+            });
+            line += 1;
+            i += 1;
+            at_line_start = true;
+            line_indent = 0;
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        at_line_start = false;
+
+        // Comments
+        if lang == StructuralLang::Python && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(lang, StructuralLang::Rust | StructuralLang::JsTs)
+            && b == b'/'
+            && i + 1 < bytes.len()
+        {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if lang == StructuralLang::Rust
+                        && i + 1 < bytes.len()
+                        && bytes[i] == b'/'
+                        && bytes[i + 1] == b'*'
+                    {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Rust raw strings & byte strings
+        if lang == StructuralLang::Rust {
+            if let Some((content_start, hashes, _)) = try_rust_raw_string(bytes, i) {
+                let start_line = line;
+                let mut j = content_start;
+                let mut text = String::new();
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && j + 1 + h < bytes.len() && bytes[j + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if bytes[j] == b'\n' {
+                        line += 1;
+                    }
+                    let ch = source[j..].chars().next().unwrap();
+                    text.push(ch);
+                    j += ch.len_utf8();
+                }
+                toks.push(Tok {
+                    kind: TokKind::Str,
+                    text,
+                    line: start_line,
+                    indent: line_indent,
+                });
+                i = j;
+                continue;
+            }
+            if b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 1; // fall through to '"' handler
+            }
+        }
+
+        // Python triple-quoted and prefixed strings
+        if lang == StructuralLang::Python {
+            let mut prefix_len = 0usize;
+            while prefix_len < 2
+                && i + prefix_len < bytes.len()
+                && matches!(bytes[i + prefix_len], b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U')
+            {
+                prefix_len += 1;
+            }
+            if prefix_len > 0
+                && i + prefix_len < bytes.len()
+                && matches!(bytes[i + prefix_len], b'"' | b'\'')
+            {
+                let is_raw = bytes[i..i + prefix_len].iter().any(|c| *c == b'r' || *c == b'R');
+                let q = bytes[i + prefix_len];
+                let qstart = i + prefix_len;
+                let is_triple = qstart + 2 < bytes.len() && bytes[qstart + 1] == q && bytes[qstart + 2] == q;
+                let start_line = line;
+                if is_triple {
+                    let mut j = qstart + 3;
+                    let mut text = String::new();
+                    while j < bytes.len() {
+                        if !is_raw && bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            if bytes[j + 1] == b'\n' {
+                                line += 1;
+                            }
+                            let ch = source[j + 1..].chars().next().unwrap();
+                            text.push(ch);
+                            j += 1 + ch.len_utf8();
+                            continue;
+                        }
+                        if j + 2 < bytes.len() && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                            j += 3;
+                            break;
+                        }
+                        if bytes[j] == b'\n' {
+                            line += 1;
+                        }
+                        let ch = source[j..].chars().next().unwrap();
+                        text.push(ch);
+                        j += ch.len_utf8();
+                    }
+                    toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+                    i = j;
+                    continue;
+                } else {
+                    let mut j = qstart + 1;
+                    let mut text = String::new();
+                    while j < bytes.len() {
+                        if !is_raw && bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            let ch = source[j + 1..].chars().next().unwrap();
+                            if ch == '\n' {
+                                line += 1;
+                            }
+                            text.push(ch);
+                            j += 1 + ch.len_utf8();
+                            continue;
+                        }
+                        if bytes[j] == q {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == b'\n' {
+                            break;
+                        }
+                        let ch = source[j..].chars().next().unwrap();
+                        text.push(ch);
+                        j += ch.len_utf8();
+                    }
+                    toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+                    i = j;
+                    continue;
+                }
+            }
+            if matches!(b, b'"' | b'\'') {
+                let is_triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+                if is_triple {
+                    let start_line = line;
+                    let mut j = i + 3;
+                    let mut text = String::new();
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            if bytes[j + 1] == b'\n' {
+                                line += 1;
+                            }
+                            let ch = source[j + 1..].chars().next().unwrap();
+                            text.push(ch);
+                            j += 1 + ch.len_utf8();
+                            continue;
+                        }
+                        if j + 2 < bytes.len() && bytes[j] == b && bytes[j + 1] == b && bytes[j + 2] == b {
+                            j += 3;
+                            break;
+                        }
+                        if bytes[j] == b'\n' {
+                            line += 1;
+                        }
+                        let ch = source[j..].chars().next().unwrap();
+                        text.push(ch);
+                        j += ch.len_utf8();
+                    }
+                    toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        // JS/TS template literal
+        if lang == StructuralLang::JsTs && b == b'`' {
+            let start_line = line;
+            let (next_i, opened_expr, text) = scan_template_chunk(bytes, i + 1, &mut line);
+            toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+            if opened_expr {
+                tpl_stack.push(brace_depth);
+                brace_depth += 1;
+                toks.push(Tok { kind: TokKind::Punct('{'), text: "{".into(), line, indent: line_indent });
+            }
+            i = next_i;
+            continue;
+        }
+
+        // Normal quoted strings & Rust char vs lifetime
+        if b == b'"' || (b == b'\'' && lang != StructuralLang::Rust) {
+            let start_line = line;
+            let quote = b;
+            let mut j = i + 1;
+            let mut text = String::new();
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    let ch = source[j + 1..].chars().next().unwrap();
+                    if ch == '\n' {
+                        line += 1;
+                    }
+                    text.push(ch);
+                    j += 1 + ch.len_utf8();
+                    continue;
+                }
+                if bytes[j] == quote {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    if lang == StructuralLang::Python {
+                        break;
+                    }
+                    line += 1;
+                }
+                let ch = source[j..].chars().next().unwrap();
+                text.push(ch);
+                j += ch.len_utf8();
+            }
+            toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+            i = j;
+            continue;
+        }
+        if lang == StructuralLang::Rust && b == b'\'' {
+            // Distinguish char literal ('a', '\n', '\'') from lifetime ('a, 'static)
+            let start_line = line;
+            let mut handled_char = false;
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                let ch = source[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+                while j < bytes.len() && j - i <= 12 && bytes[j] != b'\n' {
+                    if bytes[j] == b'\'' {
+                        toks.push(Tok {
+                            kind: TokKind::Str,
+                            text: source[i + 1..j].to_string(),
+                            line: start_line,
+                            indent: line_indent,
+                        });
+                        i = j + 1;
+                        handled_char = true;
+                        break;
+                    }
+                    j += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\'' {
+                let ch = source[i + 1..].chars().next().unwrap();
+                let after = i + 1 + ch.len_utf8();
+                if after < bytes.len() && bytes[after] == b'\'' {
+                    toks.push(Tok {
+                        kind: TokKind::Str,
+                        text: ch.to_string(),
+                        line: start_line,
+                        indent: line_indent,
+                    });
+                    i = after + 1;
+                    handled_char = true;
+                }
+            }
+            if handled_char {
+                continue;
+            }
+            toks.push(Tok { kind: TokKind::Punct('\''), text: "'".into(), line, indent: line_indent });
+            i += 1;
+            continue;
+        }
+
+        // Rust raw identifier `r#ident`
+        if lang == StructuralLang::Rust
+            && b == b'r'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'#'
+            && is_ident_start(bytes[i + 2], lang)
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && is_ident_cont(bytes[j], lang) {
+                j += 1;
+            }
+            toks.push(Tok {
+                kind: TokKind::Ident,
+                text: source[i + 2..j].to_string(),
+                line,
+                indent: line_indent,
+            });
+            i = j;
+            continue;
+        }
+
+        // Identifiers / numbers
+        if is_ident_start(b, lang) {
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident_cont(bytes[j], lang) {
+                j += 1;
+            }
+            toks.push(Tok {
+                kind: TokKind::Ident,
+                text: source[i..j].to_string(),
+                line,
+                indent: line_indent,
+            });
+            i = j;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.') {
+                j += 1;
+            }
+            toks.push(Tok {
+                kind: TokKind::Ident,
+                text: source[i..j].to_string(),
+                line,
+                indent: line_indent,
+            });
+            i = j;
+            continue;
+        }
+
+        // Multi-char operators
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+            toks.push(Tok { kind: TokKind::ColonColon, text: "::".into(), line, indent: line_indent });
+            i += 2;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            toks.push(Tok { kind: TokKind::Arrow, text: "->".into(), line, indent: line_indent });
+            i += 2;
+            continue;
+        }
+        if b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            toks.push(Tok { kind: TokKind::FatArrow, text: "=>".into(), line, indent: line_indent });
+            i += 2;
+            continue;
+        }
+
+        // Braces + JS/TS template interpolation exit
+        let ch = source[i..].chars().next().unwrap();
+        if ch == '{' {
+            brace_depth += 1;
+            toks.push(Tok { kind: TokKind::Punct('{'), text: "{".into(), line, indent: line_indent });
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            toks.push(Tok { kind: TokKind::Punct('}'), text: "}".into(), line, indent: line_indent });
+            i += 1;
+            if lang == StructuralLang::JsTs && tpl_stack.last() == Some(&brace_depth) {
+                tpl_stack.pop();
+                let start_line = line;
+                let (next_i, opened_expr, text) = scan_template_chunk(bytes, i, &mut line);
+                toks.push(Tok { kind: TokKind::Str, text, line: start_line, indent: line_indent });
+                if opened_expr {
+                    tpl_stack.push(brace_depth);
+                    brace_depth += 1;
+                    toks.push(Tok { kind: TokKind::Punct('{'), text: "{".into(), line, indent: line_indent });
+                }
+                i = next_i;
+            }
+            continue;
+        }
+
+        toks.push(Tok {
+            kind: TokKind::Punct(ch),
+            text: ch.to_string(),
+            line,
+            indent: line_indent,
+        });
+        i += ch.len_utf8();
+    }
+
+    toks
+}
+
+fn join_toks(toks: &[Tok]) -> String {
+    let mut out = String::new();
+    let mut prev_word = false;
+    for t in toks {
+        if t.kind == TokKind::Newline {
+            continue;
+        }
+        let s = match t.kind {
+            TokKind::Str => format!("\"{}\"", t.text),
+            _ => t.text.clone(),
+        };
+        let is_word = matches!(t.kind, TokKind::Ident | TokKind::Str);
+        let space = match t.kind {
+            TokKind::Punct('(' | ')' | '[' | ']' | ',' | ';' | '.' | '<' | '>' | ':') | TokKind::ColonColon => false,
+            TokKind::Arrow | TokKind::FatArrow => true,
+            _ => prev_word && is_word || out.ends_with(',') || out.ends_with(':'),
+        };
+        if space && !out.is_empty() && !out.ends_with(' ') && !out.ends_with("::") && !out.ends_with('.') && !out.ends_with('(') {
+            out.push(' ');
+        }
+        out.push_str(&s);
+        if matches!(t.kind, TokKind::Arrow | TokKind::FatArrow) {
+            out.push(' ');
+        }
+        prev_word = is_word || matches!(t.kind, TokKind::Punct(')' | '>' | ']'));
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+}
+
+fn source_line_sig(source: &str, line_num: u64, fallback: &str) -> String {
+    source
+        .lines()
+        .nth(line_num.saturating_sub(1) as usize)
+        .map(|l| {
+            let trimmed = l.trim();
+            let cut = trimmed.split('{').next().unwrap_or(trimmed).trim();
+            if cut.is_empty() { fallback.to_string() } else { cut.chars().take(160).collect() }
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else" | "while" | "for" | "loop" | "match" | "return" | "fn" | "struct" | "enum" | "trait"
+            | "impl" | "mod" | "use" | "pub" | "let" | "mut" | "const" | "static" | "type" | "where"
+            | "async" | "await" | "move" | "unsafe" | "extern" | "crate" | "super" | "self" | "Self"
+            | "as" | "in" | "ref" | "break" | "continue" | "Some" | "None" | "Ok" | "Err" | "true" | "false"
+    )
+}
+
+fn is_python_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "elif" | "else" | "while" | "for" | "in" | "return" | "def" | "class" | "async" | "await"
+            | "with" | "as" | "try" | "except" | "finally" | "raise" | "import" | "from" | "pass" | "break"
+            | "continue" | "yield" | "lambda" | "and" | "or" | "not" | "is" | "assert" | "print" | "len"
+            | "str" | "int" | "float" | "bool" | "list" | "dict" | "set" | "tuple" | "range" | "super"
+            | "isinstance" | "type" | "True" | "False" | "None"
+    )
+}
+
+fn is_jsts_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else" | "while" | "for" | "switch" | "case" | "default" | "return" | "function" | "class"
+            | "interface" | "type" | "enum" | "import" | "export" | "from" | "as" | "const" | "let" | "var"
+            | "async" | "await" | "try" | "catch" | "finally" | "throw" | "new" | "typeof" | "instanceof"
+            | "void" | "delete" | "in" | "of" | "super" | "this" | "true" | "false" | "null" | "undefined"
+            | "require"
+    )
+}
+
+fn parse_rust(source: &str, toks: &[Tok]) -> ParsedFile {
+    let mut out = ParsedFile::default();
+    let mut brace_depth: usize = 0;
+    let mut scopes: Vec<(usize, String, &'static str)> = Vec::new();
+    let mut i = 0usize;
+
+    let in_fn = |scopes: &[(usize, String, &'static str)]| scopes.iter().any(|(_, _, k)| *k == "fn");
+    let current_container = |scopes: &[(usize, String, &'static str)]| -> Option<(String, &'static str)> {
+        scopes
+            .iter()
+            .rev()
+            .find(|(_, _, k)| matches!(*k, "impl" | "trait" | "mod"))
+            .map(|(_, n, k)| (n.clone(), *k))
+    };
+
+    let skip_parens_or_brackets = |toks: &[Tok], mut idx: usize, open: char, close: char| -> usize {
+        if idx >= toks.len() || toks[idx].kind != TokKind::Punct(open) {
+            return idx;
+        }
+        let mut d = 1usize;
+        idx += 1;
+        while idx < toks.len() && d > 0 {
+            if toks[idx].kind == TokKind::Punct(open) {
+                d += 1;
+            } else if toks[idx].kind == TokKind::Punct(close) {
+                d -= 1;
+            }
+            idx += 1;
+        }
+        idx
+    };
+
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == TokKind::Newline {
+            i += 1;
+            continue;
+        }
+        if t.kind == TokKind::Punct('{') {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if t.kind == TokKind::Punct('}') {
+            while scopes.last().map(|(d, _, _)| *d == brace_depth).unwrap_or(false) {
+                scopes.pop();
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        // Skip attributes `#[...]` / `#![...]`
+        if t.kind == TokKind::Punct('#') {
+            let mut j = i + 1;
+            if j < toks.len() && toks[j].kind == TokKind::Punct('!') {
+                j += 1;
+            }
+            if j < toks.len() && toks[j].kind == TokKind::Punct('[') {
+                i = skip_parens_or_brackets(toks, j, '[', ']');
+                continue;
+            }
+        }
+
+        // Call edge extraction inside function bodies
+        if in_fn(&scopes) {
+            if t.kind == TokKind::Ident
+                && i + 1 < toks.len()
+                && toks[i + 1].kind == TokKind::Punct('(')
+                && !is_rust_keyword(&t.text)
+            {
+                let mut callee = t.text.clone();
+                if i >= 2 && toks[i - 1].kind == TokKind::ColonColon && toks[i - 2].kind == TokKind::Ident {
+                    callee = format!("{}::{}", toks[i - 2].text, t.text);
+                } else if i >= 2 && toks[i - 1].kind == TokKind::Punct('.') && toks[i - 2].kind == TokKind::Ident {
+                    callee = format!("{}.{}", toks[i - 2].text, t.text);
+                }
+                push_unique_capped(&mut out.calls, callee, 80);
+            }
+            i += 1;
+            continue;
+        }
+
+        // Module/type/impl/fn level statements (fn_depth == 0)
+        let stmt_line = t.line;
+        let mut j = i;
+        let mut is_pub = false;
+        if toks[j].kind == TokKind::Ident && toks[j].text == "pub" {
+            is_pub = true;
+            j += 1;
+            if j < toks.len() && toks[j].kind == TokKind::Punct('(') {
+                j = skip_parens_or_brackets(toks, j, '(', ')');
+            }
+        }
+        while j < toks.len()
+            && toks[j].kind == TokKind::Ident
+            && matches!(toks[j].text.as_str(), "async" | "unsafe" | "const" | "default")
+        {
+            j += 1;
+        }
+        if j < toks.len() && toks[j].kind == TokKind::Ident && toks[j].text == "extern" {
+            j += 1;
+            if j < toks.len() && toks[j].kind == TokKind::Str {
+                j += 1;
+            }
+        }
+
+        if j < toks.len() && toks[j].kind == TokKind::Ident {
+            let kw = toks[j].text.as_str();
+            match kw {
+                "use" => {
+                    let mut end = j + 1;
+                    while end < toks.len() && toks[end].kind != TokKind::Punct(';') {
+                        end += 1;
+                    }
+                    let imp_str = format!("{};", join_toks(&toks[i..end]));
+                    push_unique_capped(&mut out.imports, imp_str, 80);
+
+                    // Extract module refs from `use` tree
+                    let mut segs: Vec<String> = Vec::new();
+                    let mut k = j + 1;
+                    while k < end {
+                        if toks[k].kind == TokKind::Ident {
+                            let s = toks[k].text.as_str();
+                            if s != "crate" && s != "super" && s != "self" && s != "as" {
+                                segs.push(s.to_string());
+                            }
+                        } else if matches!(toks[k].kind, TokKind::Punct('{' | ',' | ';')) && !segs.is_empty() {
+                            push_ref(&mut out.refs, segs.join("/"));
+                            if let Some(first) = segs.first() {
+                                push_ref(&mut out.refs, first.clone());
+                            }
+                            if toks[k].kind == TokKind::Punct(',') {
+                                segs.pop();
+                            } else if toks[k].kind == TokKind::Punct(';') {
+                                segs.clear();
+                            }
+                        }
+                        k += 1;
+                    }
+                    if !segs.is_empty() {
+                        push_ref(&mut out.refs, segs.join("/"));
+                        if let Some(first) = segs.first() {
+                            push_ref(&mut out.refs, first.clone());
+                        }
+                    }
+                    i = (end + 1).min(toks.len());
+                    continue;
+                }
+                "mod" => {
+                    if let Some(name_tok) = toks.get(j + 1).filter(|x| x.kind == TokKind::Ident) {
+                        let mod_name = name_tok.text.clone();
+                        let next = toks.get(j + 2).map(|x| &x.kind);
+                        if matches!(next, Some(TokKind::Punct(';'))) {
+                            let imp_str = format!("{};", join_toks(&toks[i..=j + 1]));
+                            push_unique_capped(&mut out.imports, imp_str, 80);
+                            push_ref(&mut out.refs, mod_name.clone());
+                            let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..=j + 1]));
+                            out.symbols.push(ParsedSymbol {
+                                line: stmt_line,
+                                text: sig,
+                                name: mod_name,
+                                kind: "mod",
+                                scope: current_container(&scopes).map(|(n, _)| n),
+                                is_public: is_pub,
+                                class_attr: None,
+                            });
+                            i = j + 3;
+                            continue;
+                        } else {
+                            let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..=j + 1]));
+                            out.symbols.push(ParsedSymbol {
+                                line: stmt_line,
+                                text: sig,
+                                name: mod_name.clone(),
+                                kind: "mod",
+                                scope: current_container(&scopes).map(|(n, _)| n),
+                                is_public: is_pub,
+                                class_attr: None,
+                            });
+                            let mut k = j + 2;
+                            while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';')) {
+                                k += 1;
+                            }
+                            if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                                brace_depth += 1;
+                                scopes.push((brace_depth, mod_name, "mod"));
+                                i = k + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                "struct" | "enum" | "trait" | "type" => {
+                    if let Some(name_tok) = toks.get(j + 1).filter(|x| x.kind == TokKind::Ident) {
+                        let name = name_tok.text.clone();
+                        let kind_str = match kw {
+                            "struct" => "struct",
+                            "enum" => "enum",
+                            "trait" => "trait",
+                            _ => "type",
+                        };
+                        let mut k = j + 2;
+                        while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';')) {
+                            k += 1;
+                        }
+                        let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                        let parent_scope = current_container(&scopes).map(|(n, _)| n);
+                        out.symbols.push(ParsedSymbol {
+                            line: stmt_line,
+                            text: sig,
+                            name: name.clone(),
+                            kind: kind_str,
+                            scope: parent_scope,
+                            is_public: is_pub,
+                            class_attr: None,
+                        });
+                        if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                            brace_depth += 1;
+                            scopes.push((brace_depth, name, kind_str));
+                            i = k + 1;
+                            continue;
+                        }
+                        i = (k + 1).min(toks.len());
+                        continue;
+                    }
+                }
+                "impl" => {
+                    let mut k = j + 1;
+                    let mut last_ident = String::new();
+                    let mut angle_depth = 0usize;
+                    while k < toks.len() && toks[k].kind != TokKind::Punct('{') && toks[k].kind != TokKind::Punct(';') {
+                        if toks[k].kind == TokKind::Ident && toks[k].text == "where" && angle_depth == 0 {
+                            while k < toks.len() && toks[k].kind != TokKind::Punct('{') {
+                                k += 1;
+                            }
+                            break;
+                        }
+                        if toks[k].kind == TokKind::Punct('<') {
+                            angle_depth += 1;
+                        } else if toks[k].kind == TokKind::Punct('>') {
+                            angle_depth = angle_depth.saturating_sub(1);
+                        } else if angle_depth == 0 && toks[k].kind == TokKind::Ident {
+                            last_ident = toks[k].text.clone();
+                        }
+                        k += 1;
+                    }
+                    let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                    out.symbols.push(ParsedSymbol {
+                        line: stmt_line,
+                        text: sig,
+                        name: last_ident.clone(),
+                        kind: "impl",
+                        scope: current_container(&scopes).map(|(n, _)| n),
+                        is_public: false,
+                        class_attr: None,
+                    });
+                    if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                        brace_depth += 1;
+                        scopes.push((brace_depth, last_ident, "impl"));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+                "fn" => {
+                    if let Some(name_tok) = toks.get(j + 1).filter(|x| x.kind == TokKind::Ident) {
+                        let name = name_tok.text.clone();
+                        let mut k = j + 2;
+                        while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';')) {
+                            k += 1;
+                        }
+                        let container = current_container(&scopes);
+                        let is_method = matches!(container.as_ref().map(|(_, ck)| *ck), Some("impl" | "trait"));
+                        let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                        out.symbols.push(ParsedSymbol {
+                            line: stmt_line,
+                            text: sig,
+                            name: name.clone(),
+                            kind: if is_method { "method" } else { "fn" },
+                            scope: container.map(|(n, _)| n),
+                            is_public: is_pub || is_method,
+                            class_attr: None,
+                        });
+                        if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                            brace_depth += 1;
+                            scopes.push((brace_depth, name, "fn"));
+                            i = k + 1;
+                            continue;
+                        }
+                        i = (k + 1).min(toks.len());
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_python(source: &str, toks: &[Tok]) -> ParsedFile {
+    let mut out = ParsedFile::default();
+
+    // Group tokens into logical lines (honoring (), [], {} continuations)
+    struct PyLine<'a> {
+        line: u64,
+        indent: usize,
+        toks: Vec<&'a Tok>,
+    }
+    let mut logical: Vec<PyLine<'_>> = Vec::new();
+    let mut cur: Vec<&Tok> = Vec::new();
+    let mut cur_line: u64 = 1;
+    let mut cur_indent: usize = 0;
+    let mut paren_depth: usize = 0;
+    for t in toks {
+        match t.kind {
+            TokKind::Newline if paren_depth == 0 => {
+                if !cur.is_empty() {
+                    logical.push(PyLine {
+                        line: cur_line,
+                        indent: cur_indent,
+                        toks: std::mem::take(&mut cur),
+                    });
+                }
+            }
+            TokKind::Newline => {}
+            _ => {
+                if cur.is_empty() {
+                    cur_line = t.line;
+                    cur_indent = t.indent;
+                }
+                if matches!(t.kind, TokKind::Punct('(' | '[' | '{')) {
+                    paren_depth += 1;
+                } else if matches!(t.kind, TokKind::Punct(')' | ']' | '}')) {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                cur.push(t);
+            }
+        }
+    }
+    if !cur.is_empty() {
+        logical.push(PyLine {
+            line: cur_line,
+            indent: cur_indent,
+            toks: cur,
+        });
+    }
+
+    let mut scopes: Vec<(usize, String, &'static str)> = Vec::new();
+    let raw_lines: Vec<&str> = source.lines().collect();
+
+    for l in logical {
+        if l.toks.is_empty() {
+            continue;
+        }
+        // Decorator lines don't pop class/def scopes above them unless lower indent, which already matches
+        while scopes.last().map(|(ind, _, _)| l.indent <= *ind).unwrap_or(false) {
+            scopes.pop();
+        }
+        if l.toks[0].kind == TokKind::Punct('@') {
+            continue;
+        }
+
+        let in_def = scopes.iter().any(|(_, _, k)| *k == "def");
+        let current_class = scopes
+            .iter()
+            .rev()
+            .find(|(_, _, k)| *k == "class")
+            .map(|(_, n, _)| n.clone());
+
+        // Scan call edges inside any function/method
+        if in_def {
+            for idx in 0..l.toks.len() {
+                let t = l.toks[idx];
+                if t.kind == TokKind::Ident
+                    && idx + 1 < l.toks.len()
+                    && l.toks[idx + 1].kind == TokKind::Punct('(')
+                    && !is_python_keyword(&t.text)
+                {
+                    let callee = if idx >= 2
+                        && l.toks[idx - 1].kind == TokKind::Punct('.')
+                        && l.toks[idx - 2].kind == TokKind::Ident
+                    {
+                        format!("{}.{}", l.toks[idx - 2].text, t.text)
+                    } else {
+                        t.text.clone()
+                    };
+                    push_unique_capped(&mut out.calls, callee, 80);
+                }
+            }
+        }
+
+        let owned: Vec<Tok> = l.toks.iter().map(|t| (*t).clone()).collect();
+        let first = l.toks[0];
+        if first.kind == TokKind::Ident && first.text == "import" {
+            let imp_str = join_toks(&owned);
+            push_unique_capped(&mut out.imports, imp_str, 80);
+            let mut k = 1usize;
+            while k < l.toks.len() {
+                if l.toks[k].kind == TokKind::Ident && l.toks[k].text == "as" {
+                    k += 2;
+                    continue;
+                }
+                if l.toks[k].kind == TokKind::Ident {
+                    let mut path = l.toks[k].text.clone();
+                    while k + 2 < l.toks.len()
+                        && l.toks[k + 1].kind == TokKind::Punct('.')
+                        && l.toks[k + 2].kind == TokKind::Ident
+                    {
+                        path.push('/');
+                        path.push_str(&l.toks[k + 2].text);
+                        k += 2;
+                    }
+                    push_ref(&mut out.refs, path);
+                }
+                k += 1;
+            }
+            continue;
+        }
+        if first.kind == TokKind::Ident && first.text == "from" {
+            let imp_str = join_toks(&owned);
+            push_unique_capped(&mut out.imports, imp_str, 80);
+            let mut mod_parts = Vec::new();
+            let mut k = 1usize;
+            while k < l.toks.len() {
+                if l.toks[k].kind == TokKind::Ident && l.toks[k].text == "import" {
+                    break;
+                }
+                if l.toks[k].kind == TokKind::Ident {
+                    mod_parts.push(l.toks[k].text.as_str());
+                }
+                k += 1;
+            }
+            if !mod_parts.is_empty() {
+                push_ref(&mut out.refs, mod_parts.join("/"));
+            }
+            continue;
+        }
+
+        if first.kind == TokKind::Ident && first.text == "class" {
+            if let Some(name_tok) = l.toks.get(1).filter(|t| t.kind == TokKind::Ident) {
+                let cname = name_tok.text.clone();
+                let raw_line = raw_lines
+                    .get(l.line.saturating_sub(1) as usize)
+                    .map(|s| s.trim().trim_end_matches(':').to_string())
+                    .unwrap_or_else(|| format!("class {cname}"));
+                out.symbols.push(ParsedSymbol {
+                    line: l.line,
+                    text: raw_line.chars().take(160).collect(),
+                    name: cname.clone(),
+                    kind: "class",
+                    scope: current_class,
+                    is_public: !cname.starts_with('_'),
+                    class_attr: None,
+                });
+                scopes.push((l.indent, cname, "class"));
+                continue;
+            }
+        }
+
+        let def_pos = if first.kind == TokKind::Ident && first.text == "def" {
+            Some(0usize)
+        } else if first.kind == TokKind::Ident
+            && first.text == "async"
+            && l.toks.get(1).map(|t| t.kind == TokKind::Ident && t.text == "def").unwrap_or(false)
+        {
+            Some(1usize)
+        } else {
+            None
+        };
+
+        if let Some(dp) = def_pos {
+            if let Some(name_tok) = l.toks.get(dp + 1).filter(|t| t.kind == TokKind::Ident) {
+                let fname = name_tok.text.clone();
+                let raw_line = raw_lines
+                    .get(l.line.saturating_sub(1) as usize)
+                    .map(|s| s.trim().trim_end_matches(':').to_string())
+                    .unwrap_or_else(|| join_toks(&owned).trim_end_matches(':').to_string());
+                let method_scope = if !in_def { current_class } else { None };
+                if !in_def {
+                    out.symbols.push(ParsedSymbol {
+                        line: l.line,
+                        text: raw_line.chars().take(160).collect(),
+                        name: fname.clone(),
+                        kind: if method_scope.is_some() { "method" } else { "fn" },
+                        scope: method_scope,
+                        is_public: !fname.starts_with('_') || fname == "__init__",
+                        class_attr: None,
+                    });
+                }
+                scopes.push((l.indent, fname, "def"));
+                continue;
+            }
+        }
+
+        // Class-level field annotations (`name: str`) or `self.attr = ...` inside methods (for ContractRegistry)
+        if let Some(cname) = current_class {
+            if !in_def
+                && l.toks.len() >= 3
+                && l.toks[0].kind == TokKind::Ident
+                && l.toks[1].kind == TokKind::Punct(':')
+            {
+                let raw = raw_lines
+                    .get(l.line.saturating_sub(1) as usize)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| join_toks(&owned));
+                out.symbols.push(ParsedSymbol {
+                    line: l.line,
+                    text: raw.chars().take(160).collect(),
+                    name: l.toks[0].text.clone(),
+                    kind: "field",
+                    scope: Some(cname.clone()),
+                    is_public: true,
+                    class_attr: Some(format!("{cname}.{raw}")),
+                });
+            } else if in_def
+                && l.toks.len() >= 4
+                && l.toks[0].kind == TokKind::Ident
+                && l.toks[0].text == "self"
+                && l.toks[1].kind == TokKind::Punct('.')
+                && l.toks[2].kind == TokKind::Ident
+                && l.toks[3].kind == TokKind::Punct('=')
+                && l.toks.get(4).map(|t| t.kind != TokKind::Punct('=')).unwrap_or(true)
+            {
+                let raw = raw_lines
+                    .get(l.line.saturating_sub(1) as usize)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| join_toks(&owned));
+                out.symbols.push(ParsedSymbol {
+                    line: l.line,
+                    text: raw.chars().take(160).collect(),
+                    name: l.toks[2].text.clone(),
+                    kind: "field",
+                    scope: Some(cname.clone()),
+                    is_public: true,
+                    class_attr: Some(format!("{cname}.{raw}")),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_jsts(source: &str, toks: &[Tok]) -> ParsedFile {
+    let mut out = ParsedFile::default();
+    let mut brace_depth: usize = 0;
+    let mut scopes: Vec<(usize, String, &'static str)> = Vec::new();
+    let mut i = 0usize;
+
+    let in_fn = |scopes: &[(usize, String, &'static str)]| scopes.iter().any(|(_, _, k)| *k == "fn");
+    let current_class = |scopes: &[(usize, String, &'static str)]| -> Option<(usize, String)> {
+        scopes
+            .iter()
+            .rev()
+            .find(|(_, _, k)| *k == "class" || *k == "interface")
+            .map(|(d, n, _)| (*d, n.clone()))
+    };
+
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == TokKind::Newline {
+            i += 1;
+            continue;
+        }
+        if t.kind == TokKind::Punct('{') {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if t.kind == TokKind::Punct('}') {
+            while scopes.last().map(|(d, _, _)| *d == brace_depth).unwrap_or(false) {
+                scopes.pop();
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        // Call edges (anywhere inside functions or top-level code, including `require(...)` refs)
+        if t.kind == TokKind::Ident
+            && i + 1 < toks.len()
+            && toks[i + 1].kind == TokKind::Punct('(')
+        {
+            if t.text == "require" {
+                if let Some(arg) = toks.get(i + 2).filter(|x| x.kind == TokKind::Str) {
+                    push_ref(&mut out.refs, arg.text.trim_start_matches('.').trim_start_matches('/').to_string());
+                }
+            } else if !is_jsts_keyword(&t.text) && in_fn(&scopes) {
+                let callee = if i >= 2
+                    && toks[i - 1].kind == TokKind::Punct('.')
+                    && toks[i - 2].kind == TokKind::Ident
+                {
+                    format!("{}.{}", toks[i - 2].text, t.text)
+                } else {
+                    t.text.clone()
+                };
+                push_unique_capped(&mut out.calls, callee, 80);
+            }
+        }
+
+        if in_fn(&scopes) {
+            i += 1;
+            continue;
+        }
+
+        let stmt_line = t.line;
+        let mut j = i;
+        let mut is_export = false;
+        if toks[j].kind == TokKind::Ident && toks[j].text == "export" {
+            is_export = true;
+            j += 1;
+            if j < toks.len() && toks[j].kind == TokKind::Ident && toks[j].text == "default" {
+                j += 1;
+            }
+        }
+        while j < toks.len()
+            && toks[j].kind == TokKind::Ident
+            && matches!(
+                toks[j].text.as_str(),
+                "async" | "declare" | "abstract" | "public" | "private" | "protected" | "static" | "readonly"
+            )
+        {
+            j += 1;
+        }
+
+        if j < toks.len() && toks[j].kind == TokKind::Ident {
+            let kw = toks[j].text.as_str();
+            if kw == "import" || (is_export && toks[j..].iter().take_while(|x| x.kind != TokKind::Punct(';') && x.kind != TokKind::Newline).any(|x| x.kind == TokKind::Ident && x.text == "from")) {
+                let mut end = j + 1;
+                while end < toks.len() {
+                    if toks[end].kind == TokKind::Punct(';') {
+                        break;
+                    }
+                    if toks[end].kind == TokKind::Newline
+                        && end > j + 1
+                        && toks[end - 1].kind == TokKind::Str
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let imp_str = join_toks(&toks[i..end]);
+                push_unique_capped(&mut out.imports, imp_str, 80);
+                for k in &toks[j..end] {
+                    if k.kind == TokKind::Str {
+                        push_ref(&mut out.refs, k.text.trim_start_matches('.').trim_start_matches('/').to_string());
+                    }
+                }
+                i = (end + 1).min(toks.len());
+                continue;
+            }
+
+            if kw == "function" {
+                let mut name_idx = j + 1;
+                if name_idx < toks.len() && toks[name_idx].kind == TokKind::Punct('*') {
+                    name_idx += 1;
+                }
+                if let Some(name_tok) = toks.get(name_idx).filter(|x| x.kind == TokKind::Ident) {
+                    let fname = name_tok.text.clone();
+                    let mut k = name_idx + 1;
+                    while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';')) {
+                        k += 1;
+                    }
+                    let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                    out.symbols.push(ParsedSymbol {
+                        line: stmt_line,
+                        text: sig,
+                        name: fname.clone(),
+                        kind: "fn",
+                        scope: current_class(&scopes).map(|(_, n)| n),
+                        is_public: is_export || brace_depth == 0,
+                        class_attr: None,
+                    });
+                    if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                        brace_depth += 1;
+                        scopes.push((brace_depth, fname, "fn"));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+
+            if matches!(kw, "class" | "interface" | "type" | "enum") {
+                if let Some(name_tok) = toks.get(j + 1).filter(|x| x.kind == TokKind::Ident) {
+                    let cname = name_tok.text.clone();
+                    let kind_str = match kw {
+                        "class" => "class",
+                        "interface" => "interface",
+                        "enum" => "enum",
+                        _ => "type",
+                    };
+                    let mut k = j + 2;
+                    while k < toks.len()
+                        && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';'))
+                    {
+                        k += 1;
+                    }
+                    let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                    out.symbols.push(ParsedSymbol {
+                        line: stmt_line,
+                        text: sig,
+                        name: cname.clone(),
+                        kind: kind_str,
+                        scope: current_class(&scopes).map(|(_, n)| n),
+                        is_public: is_export || brace_depth == 0,
+                        class_attr: None,
+                    });
+                    if k < toks.len() && toks[k].kind == TokKind::Punct('{') && matches!(kw, "class" | "interface") {
+                        brace_depth += 1;
+                        scopes.push((brace_depth, cname, kind_str));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+
+            if matches!(kw, "const" | "let" | "var") && brace_depth == 0 {
+                if let Some(name_tok) = toks.get(j + 1).filter(|x| x.kind == TokKind::Ident) {
+                    let cname = name_tok.text.clone();
+                    let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..toks.len().min(j + 4)]));
+                    out.symbols.push(ParsedSymbol {
+                        line: stmt_line,
+                        text: sig,
+                        name: cname.clone(),
+                        kind: "const",
+                        scope: None,
+                        is_public: is_export,
+                        class_attr: None,
+                    });
+                    // If assigned an arrow function `const foo = (...) => { ... }`, push fn scope when '{' opens
+                    let mut k = j + 2;
+                    let mut saw_fat_arrow = false;
+                    while k < toks.len()
+                        && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';'))
+                    {
+                        if toks[k].kind == TokKind::FatArrow {
+                            saw_fat_arrow = true;
+                        }
+                        k += 1;
+                    }
+                    if saw_fat_arrow && k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                        brace_depth += 1;
+                        scopes.push((brace_depth, cname, "fn"));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Class method inside `class Foo { ... }`
+            if let Some((class_depth, cname)) = current_class(&scopes) {
+                if brace_depth == class_depth
+                    && !is_jsts_keyword(kw)
+                    && toks.get(j + 1).map(|x| x.kind == TokKind::Punct('(')).unwrap_or(false)
+                {
+                    let mname = kw.to_string();
+                    let mut k = j + 2;
+                    let mut pdepth = 1usize;
+                    while k < toks.len() && pdepth > 0 {
+                        if toks[k].kind == TokKind::Punct('(') {
+                            pdepth += 1;
+                        } else if toks[k].kind == TokKind::Punct(')') {
+                            pdepth -= 1;
+                        }
+                        k += 1;
+                    }
+                    while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct('{') | TokKind::Punct(';')) {
+                        k += 1;
+                    }
+                    let sig = source_line_sig(source, stmt_line, &join_toks(&toks[i..k]));
+                    out.symbols.push(ParsedSymbol {
+                        line: stmt_line,
+                        text: sig,
+                        name: mname.clone(),
+                        kind: "method",
+                        scope: Some(cname),
+                        is_public: !mname.starts_with('_'),
+                        class_attr: None,
+                    });
+                    if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
+                        brace_depth += 1;
+                        scopes.push((brace_depth, mname, "fn"));
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+/// Parses a source file into structural symbols, imports, module refs, and intra-repo call edges
+/// using a zero-external-dependency lexer and brace/indentation-aware structural AST parsers.
+pub fn parse_source(source: &str, ext: &str) -> ParsedFile {
+    let lang = StructuralLang::from_ext(ext);
+    match lang {
+        StructuralLang::Rust => {
+            let toks = lex(source, lang);
+            parse_rust(source, &toks)
+        }
+        StructuralLang::Python => {
+            let toks = lex(source, lang);
+            parse_python(source, &toks)
+        }
+        StructuralLang::JsTs => {
+            let toks = lex(source, lang);
+            parse_jsts(source, &toks)
+        }
+        StructuralLang::Other => {
+            let openers = opener_for(&ext.to_ascii_lowercase()).unwrap_or(&[]);
+            let syms = symbols_of(source, openers)
+                .into_iter()
+                .map(|(line, text)| ParsedSymbol {
+                    line,
+                    text,
+                    name: String::new(),
+                    kind: "sym",
+                    scope: None,
+                    is_public: true,
+                    class_attr: None,
+                })
+                .collect();
+            ParsedFile {
+                symbols: syms,
+                imports: Vec::new(),
+                refs: legacy_refs_of(source),
+                calls: Vec::new(),
+            }
+        }
+    }
+}
+
 /// The import/reference edges out of one file: module paths from use/mod/import/from/require lines.
-fn refs_of(text: &str) -> Vec<String> {
+fn legacy_refs_of(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines().map(str::trim) {
         let t = line.trim_start_matches(|c| matches!(c, ' ' | '\t'));
@@ -99,33 +1596,12 @@ fn refs_of(text: &str) -> Vec<String> {
                 }
             }
         }
-        // Bare Rust paths: `use crate::util::helper;` or `mod util;`
-        if let Some(rest) = t.strip_prefix("pub use ").or_else(|| t.strip_prefix("use ")) {
-            let rest = rest.split(';').next().unwrap_or("").trim().trim_start_matches("crate::").trim_start_matches("super::");
-            let bare: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == ':' || *c == '_' || *c == '/').collect();
-            let bare = bare.trim_matches(':').to_string();
-            if bare.contains("::") || bare.contains('/') {
-                push_ref(&mut out, bare);
-            }
-        } else if let Some(rest) = t.strip_prefix("pub mod ").or_else(|| t.strip_prefix("mod ")) {
-            if rest.ends_with(';') {
-                let name = rest.trim_end_matches(';').trim();
-                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    push_ref(&mut out, name.to_string());
-                }
-            }
-        } else if let Some(rest) = t.strip_prefix("from ") {
-            if let Some(mod_part) = rest.split_whitespace().next() {
-                let norm = mod_part.trim_start_matches('.').replace('.', "/");
-                if !norm.is_empty() {
-                    push_ref(&mut out, norm);
-                }
-            }
-        } else if let Some(rest) = t.strip_prefix("import ") {
+        if let Some(rest) = t.strip_prefix("import ") {
             if !rest.starts_with('"') && !rest.starts_with('\'') && !rest.contains(" from ") {
-                for item in rest.split(',') {
-                    let mod_part = item.split_whitespace().next().unwrap_or("");
-                    let norm = mod_part.replace('.', "/");
+                let cleaned = rest.trim_start_matches("static ").trim_end_matches(';');
+                for item in cleaned.split(',') {
+                    let mod_part = item.trim().trim_end_matches(".*").split_whitespace().next().unwrap_or("");
+                    let norm = mod_part.trim_start_matches('.').trim_start_matches('/').replace('.', "/");
                     if !norm.is_empty() {
                         push_ref(&mut out, norm);
                     }
@@ -139,12 +1615,25 @@ fn refs_of(text: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
+fn refs_of(text: &str) -> Vec<String> {
+    let mut out = parse_source(text, "rs").refs;
+    for r in parse_source(text, "py").refs {
+        push_ref(&mut out, r);
+    }
+    for r in parse_source(text, "ts").refs {
+        push_ref(&mut out, r);
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default)]
 struct FileEntry {
     mtime: u64,
     size: u64,
     symbols: Vec<(u64, String)>,
     refs: Vec<String>,
+    calls: Vec<String>,
     refs_cached: bool,
 }
 
@@ -161,6 +1650,7 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
                 Some((s["line"].as_u64()?, s["text"].as_str()?.to_string()))
             }).collect()).unwrap_or_default(),
             refs: e["refs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
+            calls: e["calls"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
             refs_cached: e.get("refs").is_some(),
         });
     }
@@ -170,7 +1660,7 @@ fn load_index(ctx: &Ctx) -> HashMap<String, FileEntry> {
 fn save_index(ctx: &Ctx, index: &HashMap<String, FileEntry>) {
     let mut v = serde_json::Map::new();
     for (path, e) in index {
-        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size, "refs": e.refs,
+        v.insert(path.clone(), json!({"mtime": e.mtime, "size": e.size, "refs": e.refs, "calls": e.calls,
             "symbols": e.symbols.iter().map(|(l, t)| json!({"line": l, "text": t})).collect::<Vec<_>>()}));
     }
     let path = ctx.root.join(INDEX_FILE);
@@ -189,9 +1679,22 @@ fn mtime_size(path: &Path) -> Option<(u64, u64)> {
 
 fn index_entry(path: &Path, mtime: u64, size: u64) -> FileEntry {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let openers = opener_for(&ext).unwrap_or(&[]);
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    FileEntry { mtime, size, symbols: symbols_of(&text, openers), refs: refs_of(&text), refs_cached: true }
+    let parsed = parse_source(&text, &ext);
+    let symbols = parsed
+        .symbols
+        .into_iter()
+        .filter(|s| s.kind != "field")
+        .map(|s| (s.line, s.text))
+        .collect();
+    FileEntry {
+        mtime,
+        size,
+        symbols,
+        refs: parsed.refs,
+        calls: parsed.calls,
+        refs_cached: true,
+    }
 }
 
 fn root_for(ctx: &Ctx, cwd: &str) -> PathBuf {
@@ -211,7 +1714,7 @@ pub fn refresh(ctx: &Ctx) -> (usize, usize) {
     refresh_in(ctx, "")
 }
 
-pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
+fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, FileEntry>) {
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = root_for(ctx, cwd);
     let mut index = load_index(ctx);
@@ -259,6 +1762,11 @@ pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
     if changed {
         save_index(ctx, &index);
     }
+    (files, symbols, index)
+}
+
+pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
+    let (files, symbols, _) = refresh_index_in(ctx, cwd);
     (files, symbols)
 }
 
@@ -352,25 +1860,59 @@ fn rank_from_index(index: &HashMap<String, FileEntry>) -> Vec<(String, usize, us
     if index.is_empty() {
         return Vec::new();
     }
-    let mut hits: HashMap<String, usize> = HashMap::new();
-    for (path, entry) in index {
+    let paths: Vec<(&String, &FileEntry)> = index.iter().collect();
+    let mut by_cpath: HashMap<String, usize> = HashMap::with_capacity(paths.len());
+    let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(paths.len());
+    let mut path_idx: HashMap<&str, usize> = HashMap::with_capacity(paths.len());
+
+    for (i, (cand, _)) in paths.iter().enumerate() {
+        path_idx.insert(cand.as_str(), i);
+        let cpath = cand.replace('\\', "/");
+        let file = cpath.rsplit('/').next().unwrap_or(&cpath);
+        let stem = file.split('.').next().unwrap_or(file).to_string();
+        by_stem.entry(stem).or_default().push(i);
+        by_cpath.entry(cpath).or_insert(i);
+    }
+
+    let mut hit_counts = vec![0usize; paths.len()];
+    let mut matched: HashSet<usize> = HashSet::new();
+    for (src_path, entry) in &paths {
+        let Some(&src_i) = path_idx.get(src_path.as_str()) else { continue };
         for r in &entry.refs {
             let norm = r.replace("::", "/");
-            let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-            for cand in index.keys() {
-                if cand == path {
-                    continue;
+            matched.clear();
+            if let Some(&i) = by_cpath.get(norm.as_str()) {
+                if i != src_i {
+                    matched.insert(i);
                 }
-                let cpath = cand.replace('\\', "/");
-                let stem = cpath.rsplit('/').next().unwrap_or(&cpath);
-                let stem = stem.split('.').next().unwrap_or(stem);
-                if norm == cpath || norm.ends_with(&format!("/{}", cpath)) || segs.iter().any(|s| *s == stem) {
-                    *hits.entry(cand.clone()).or_insert(0) += 1;
+            }
+            for (slash_at, _) in norm.match_indices('/') {
+                let tail = &norm[slash_at + 1..];
+                if let Some(&i) = by_cpath.get(tail) {
+                    if i != src_i {
+                        matched.insert(i);
+                    }
                 }
+            }
+            for seg in norm.split('/').filter(|s| !s.is_empty()) {
+                if let Some(cands) = by_stem.get(seg) {
+                    for &i in cands {
+                        if i != src_i {
+                            matched.insert(i);
+                        }
+                    }
+                }
+            }
+            for &i in &matched {
+                hit_counts[i] += 1;
             }
         }
     }
-    let mut rows: Vec<(String, usize, usize)> = index.iter().map(|(p, e)| (p.clone(), *hits.get(p).unwrap_or(&0), e.symbols.len())).collect();
+    let mut rows: Vec<(String, usize, usize)> = paths
+        .into_iter()
+        .enumerate()
+        .map(|(i, (p, e))| (p.clone(), hit_counts[i], e.symbols.len()))
+        .collect();
     rows.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
     rows
 }
@@ -386,8 +1928,7 @@ pub fn map_text(ctx: &Ctx, limit: usize) -> String {
 }
 
 pub fn map_text_in(ctx: &Ctx, limit: usize, cwd: &str) -> String {
-    let (files, symbols) = refresh_in(ctx, cwd);
-    let index = load_index(ctx);
+    let (files, symbols, index) = refresh_index_in(ctx, cwd);
     let rows = rank_from_index(&index);
     if rows.is_empty() {
         return format!("repo map: {} files, {} symbols, no ranked file.", files, symbols);
@@ -414,8 +1955,7 @@ pub fn locate_in(ctx: &Ctx, symbol: &str, cwd: &str) -> String {
     if needle.is_empty() {
         return "NOT searched. graph_locate needs a symbol name.".to_string();
     }
-    let _ = refresh_in(ctx, cwd);
-    let index = load_index(ctx);
+    let (_, _, index) = refresh_index_in(ctx, cwd);
     if index.is_empty() {
         return "no source files indexed in code graph.".to_string();
     }
@@ -437,7 +1977,31 @@ pub fn locate_in(ctx: &Ctx, symbol: &str, cwd: &str) -> String {
             }
         }
     }
-    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    hits.sort_by(|a, b| {
+        let def_score = |sig: &str| -> u8 {
+            let pat_fn = format!("fn {needle}");
+            let pat_def = format!("def {needle}");
+            let pat_struct = format!("struct {needle}");
+            let pat_enum = format!("enum {needle}");
+            let pat_class = format!("class {needle}");
+            let pat_type = format!("type {needle}");
+            if sig.contains(&pat_fn)
+                || sig.contains(&pat_def)
+                || sig.contains(&pat_struct)
+                || sig.contains(&pat_enum)
+                || sig.contains(&pat_class)
+                || sig.contains(&pat_type)
+            {
+                0
+            } else {
+                1
+            }
+        };
+        def_score(&a.2)
+            .cmp(&def_score(&b.2))
+            .then(a.0.cmp(&b.0))
+            .then(a.1.cmp(&b.1))
+    });
     if hits.is_empty() {
         return format!("no symbol matching '{}' in code graph ({} indexed files).", needle, index.len());
     }
@@ -445,21 +2009,199 @@ pub fn locate_in(ctx: &Ctx, symbol: &str, cwd: &str) -> String {
     let mut out = format!("graph_locate '{}': {} match{} ({} indexed files)\n", needle, hits.len(), if hits.len() == 1 { "" } else { "es" }, index.len());
     for (path, line, text) in &shown {
         out.push_str(&format!("{}:{}  {}\n", path, line, text.chars().take(110).collect::<String>()));
-        let cpath = path.replace('\\', "/");
-        let stem = cpath.rsplit('/').next().unwrap_or(&cpath).split('.').next().unwrap_or(&cpath);
-        let mut refs: Vec<&str> = index.iter()
-            .filter(|(other, _)| *other != path)
-            .filter(|(_, other_entry)| other_entry.refs.iter().any(|r| {
-                let norm = r.replace("::", "/");
-                norm == cpath || norm.ends_with(&format!("/{}", cpath)) || norm.split('/').any(|seg| seg == stem)
-            }))
-            .map(|(other, _)| other.as_str())
-            .collect();
-        refs.sort();
-        refs.truncate(5);
+        let refs = find_inbound_refs(&index, path, 5);
         if !refs.is_empty() {
             out.push_str(&format!("  1-hop refs: {}\n", refs.join(", ")));
         }
+    }
+    out
+}
+
+fn find_inbound_refs(index: &HashMap<String, FileEntry>, target_path: &str, limit: usize) -> Vec<String> {
+    let cpath = target_path.replace('\\', "/");
+    let stem = cpath.rsplit('/').next().unwrap_or(&cpath).split('.').next().unwrap_or(&cpath);
+    let mut refs: Vec<String> = index
+        .iter()
+        .filter(|(other, _)| *other != target_path)
+        .filter(|(_, other_entry)| {
+            other_entry.refs.iter().any(|r| {
+                let norm = r.replace("::", "/");
+                norm == cpath || norm.ends_with(&format!("/{}", cpath)) || norm.split('/').any(|seg| seg == stem)
+            })
+        })
+        .map(|(other, _)| other.clone())
+        .collect();
+    refs.sort();
+    refs.truncate(limit);
+    refs
+}
+
+fn push_capped(buf: &mut String, piece: &str, max_chars: usize) -> bool {
+    if buf.chars().count() + piece.chars().count() <= max_chars {
+        buf.push_str(piece);
+        true
+    } else {
+        let rem = max_chars.saturating_sub(buf.chars().count());
+        if rem > 16 {
+            buf.extend(piece.chars().take(rem.saturating_sub(1)));
+            buf.push('…');
+        }
+        false
+    }
+}
+
+/// Resolves matching symbols from the Project Graph into bounded `(path, start_line, limit_lines, sig, inbound_refs)` tuples.
+pub fn resolve_symbol_slices(
+    ctx: &Ctx,
+    symbol: &str,
+    cwd: &str,
+    radius_lines: usize,
+) -> Vec<(String, usize, usize, String, Vec<String>)> {
+    let needle = symbol.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let (_, _, index) = refresh_index_in(ctx, cwd);
+    if index.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(String, u64, String)> = Vec::new();
+    for (path, entry) in &index {
+        for (line, text) in &entry.symbols {
+            if text.contains(needle) {
+                hits.push((path.clone(), *line, text.clone()));
+            }
+        }
+    }
+    if hits.is_empty() {
+        let low = needle.to_lowercase();
+        for (path, entry) in &index {
+            for (line, text) in &entry.symbols {
+                if text.to_lowercase().contains(&low) {
+                    hits.push((path.clone(), *line, text.clone()));
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| {
+        let def_score = |sig: &str| -> u8 {
+            let pat_fn = format!("fn {needle}");
+            let pat_def = format!("def {needle}");
+            let pat_struct = format!("struct {needle}");
+            let pat_enum = format!("enum {needle}");
+            let pat_class = format!("class {needle}");
+            let pat_type = format!("type {needle}");
+            if sig.contains(&pat_fn)
+                || sig.contains(&pat_def)
+                || sig.contains(&pat_struct)
+                || sig.contains(&pat_enum)
+                || sig.contains(&pat_class)
+                || sig.contains(&pat_type)
+            {
+                0
+            } else {
+                1
+            }
+        };
+        def_score(&a.2)
+            .cmp(&def_score(&b.2))
+            .then(a.0.cmp(&b.0))
+            .then(a.1.cmp(&b.1))
+    });
+    let limit_lines = radius_lines.clamp(10, 120);
+    hits.into_iter()
+        .take(5)
+        .map(|(path, line, text)| {
+            let start_line = (line as usize).saturating_sub(2).max(1);
+            let refs = find_inbound_refs(&index, &path, 5);
+            (path, start_line, limit_lines, text, refs)
+        })
+        .collect()
+}
+
+/// Returns a bounded 1-hop Project Graph subgraph summary (~1,400 chars max) for a target file.
+pub fn subgraph_for_file(ctx: &Ctx, file_path: &str, cwd: &str, max_neighbors: usize) -> String {
+    let mut norm = file_path.trim().replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    if norm.is_empty() {
+        return String::new();
+    }
+    let (_, _, index) = refresh_index_in(ctx, cwd);
+    if index.is_empty() {
+        return String::new();
+    }
+    let matched_key = if index.contains_key(&norm) {
+        Some(norm.clone())
+    } else {
+        let suffix = format!("/{}", norm);
+        let mut cands: Vec<&String> = index
+            .keys()
+            .filter(|k| {
+                let kc = k.replace('\\', "/");
+                kc == norm || kc.ends_with(&suffix)
+            })
+            .collect();
+        cands.sort_by_key(|k| k.len());
+        cands.first().map(|k| (*k).clone())
+    };
+    let Some(key) = matched_key else {
+        return String::new();
+    };
+    let Some(entry) = index.get(&key) else {
+        return String::new();
+    };
+    let cap = 1_400usize;
+    let limit_n = max_neighbors.max(1);
+    let mut out = format!("1-hop Project Graph for {}:\n", key);
+    if !entry.symbols.is_empty() {
+        if !push_capped(&mut out, "  Symbols:\n", cap) {
+            return out;
+        }
+        for (line, sig) in entry.symbols.iter().take(12) {
+            let piece = format!("    :{} {}\n", line, sig.chars().take(90).collect::<String>());
+            if !push_capped(&mut out, &piece, cap) {
+                return out;
+            }
+        }
+    }
+    let mut outbound: Vec<String> = Vec::new();
+    for r in &entry.refs {
+        let r_norm = r.replace("::", "/");
+        for cand in index.keys() {
+            if cand == &key || outbound.contains(cand) {
+                continue;
+            }
+            let cpath = cand.replace('\\', "/");
+            let stem = cpath.rsplit('/').next().unwrap_or(&cpath).split('.').next().unwrap_or(&cpath);
+            if r_norm == cpath || r_norm.ends_with(&format!("/{}", cpath)) || r_norm.split('/').any(|s| s == stem) {
+                outbound.push(cand.clone());
+            }
+        }
+    }
+    outbound.sort();
+    outbound.truncate(limit_n);
+    if !outbound.is_empty() {
+        if !push_capped(&mut out, "  Outbound imports:\n", cap) {
+            return out;
+        }
+        for dep in &outbound {
+            if !push_capped(&mut out, &format!("    {}\n", dep), cap) {
+                return out;
+            }
+            if let Some(dep_entry) = index.get(dep) {
+                for (line, sig) in dep_entry.symbols.iter().take(5) {
+                    if !push_capped(&mut out, &format!("      :{} {}\n", line, sig.chars().take(80).collect::<String>()), cap) {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    let inbound = find_inbound_refs(&index, &key, limit_n);
+    if !inbound.is_empty() {
+        let _ = push_capped(&mut out, &format!("  Inbound refs: {}\n", inbound.join(", ")), cap);
     }
     out
 }
@@ -557,5 +2299,174 @@ mod tests {
         drop(guard);
         assert!(found, "periodic refresh did not index newly written src/b.rs");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subgraph_and_symbol_slices_return_bounded_one_hop_context() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/store.rs"),
+            "pub struct Store {}\npub fn save_item(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/service.rs"),
+            "use crate::store::save_item;\npub fn run_service() -> i32 { save_item(2) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/handler.rs"),
+            "use crate::service::run_service;\npub fn handle_call() -> i32 {\n    run_service()\n}\n",
+        )
+        .unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let slices = resolve_symbol_slices(&ctx, "run_service", "", 30);
+        assert_eq!(slices.len(), 1, "{:?}", slices);
+        assert_eq!(slices[0].0, "src/service.rs");
+        assert!(slices[0].4.contains(&"src/handler.rs".to_string()), "{:?}", slices[0].4);
+
+        let sub = subgraph_for_file(&ctx, "src/service.rs", "", 4);
+        assert!(sub.chars().count() <= 1_400, "len={}", sub.chars().count());
+        assert!(sub.contains("1-hop Project Graph for src/service.rs"), "{}", sub);
+        assert!(sub.contains("run_service"), "{}", sub);
+        assert!(sub.contains("src/store.rs"), "{}", sub);
+        assert!(sub.contains("save_item"), "{}", sub);
+        assert!(sub.contains("Inbound refs: src/handler.rs"), "{}", sub);
+        assert!(subgraph_for_file(&ctx, "src/missing.rs", "", 4).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_parser_skips_comments_raw_triple_template_strings_and_tracks_scopes_and_calls() {
+        // Rust: nested block comments, raw strings r#"..."#, lifetimes 'a, nested mod/impl scopes, multiline use, call edges
+        let rs_src = r####"
+// fn fake_in_line_comment() {}
+/* outer /* nested block comment: fn fake_nested() {} use fake::mod; */ fn still_commented() {} */
+use crate::db::{
+    connect,
+    Pool,
+};
+
+pub struct Service<'a> {
+    name: &'a str,
+}
+
+impl<'a> Service<'a> {
+    pub fn process(&self) -> &'a str {
+        let raw = r#"
+            fn fake_inside_raw_string() {}
+            use fake::raw_import;
+            fake_raw_call();
+        "#;
+        let ch = '\'';
+        let _ = (raw, ch);
+        let conn = connect();
+        helper_fn(conn)
+    }
+}
+
+pub mod nested {
+    pub enum Mode { Fast, Safe }
+    pub fn inner_fn() {
+        Mode::Fast;
+        compute_value();
+    }
+}
+"####;
+        let rs = parse_source(rs_src, "rs");
+        let rs_names: Vec<&str> = rs.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(rs_names.contains(&"Service"), "{rs_names:?}");
+        assert!(rs_names.contains(&"process"), "{rs_names:?}");
+        assert!(rs_names.contains(&"nested"), "{rs_names:?}");
+        assert!(rs_names.contains(&"Mode"), "{rs_names:?}");
+        assert!(rs_names.contains(&"inner_fn"), "{rs_names:?}");
+        assert!(!rs_names.iter().any(|n| n.contains("fake")), "comment/raw string leaked: {rs_names:?}");
+        let proc_sym = rs.symbols.iter().find(|s| s.name == "process").unwrap();
+        assert_eq!(proc_sym.kind, "method");
+        assert_eq!(proc_sym.scope.as_deref(), Some("Service"));
+        assert!(rs.refs.contains(&"db/connect".to_string()) && rs.refs.contains(&"db/Pool".to_string()), "{:?}", rs.refs);
+        assert!(!rs.refs.iter().any(|r| r.contains("fake")), "{:?}", rs.refs);
+        assert!(rs.calls.contains(&"connect".to_string()) && rs.calls.contains(&"helper_fn".to_string()) && rs.calls.contains(&"compute_value".to_string()), "{:?}", rs.calls);
+        assert!(!rs.calls.contains(&"fake_raw_call".to_string()), "{:?}", rs.calls);
+
+        // Python: # comments, triple-quoted strings, multiline imports, class/method indentation scopes, call edges
+        let py_src = r#"
+"""
+def fake_in_docstring():
+    fake_doc_call()
+"""
+# class FakeComment:
+from services.auth import (
+    verify_token,
+    hash_pw,
+)
+
+class AuthController:
+    role: str
+
+    def __init__(self, secret: str) -> None:
+        self.secret = secret
+
+    async def handle(self, tok: str) -> bool:
+        doc = '''
+        def fake_nested_triple():
+            pass
+        '''
+        return verify_token(tok, self.secret)
+"#;
+        let py = parse_source(py_src, "py");
+        let py_names: Vec<&str> = py.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(py_names.contains(&"AuthController"), "{py_names:?}");
+        assert!(py_names.contains(&"handle"), "{py_names:?}");
+        assert!(!py_names.iter().any(|n| n.contains("fake") || n.contains("Fake")), "{py_names:?}");
+        let handle_sym = py.symbols.iter().find(|s| s.name == "handle").unwrap();
+        assert_eq!(handle_sym.kind, "method");
+        assert_eq!(handle_sym.scope.as_deref(), Some("AuthController"));
+        assert!(py.refs.contains(&"services/auth".to_string()), "{:?}", py.refs);
+        assert!(py.calls.contains(&"verify_token".to_string()), "{:?}", py.calls);
+        assert!(!py.calls.contains(&"fake_doc_call".to_string()), "{:?}", py.calls);
+
+        // JS/TS: line/block comments, template literals with ${...} interpolation, escaped quotes, nested class methods, imports, calls
+        let ts_src = r#"
+// export function fakeLineComment() {}
+/*
+export class FakeBlockComment {}
+*/
+import {
+    loadConfig,
+    saveConfig,
+} from "./core/config";
+
+export interface UserRecord {
+    id: string;
+}
+
+export class ApiHandler {
+    async dispatch(id: string): Promise<string> {
+        const msg = `function fakeInTemplate() {} \"escaped\" ${formatId(id)} end`;
+        const cfg = loadConfig(id);
+        return this.render(cfg, msg);
+    }
+
+    private render(cfg: unknown, msg: string): string {
+        return msg;
+    }
+}
+"#;
+        let ts = parse_source(ts_src, "ts");
+        let ts_names: Vec<&str> = ts.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(ts_names.contains(&"UserRecord"), "{ts_names:?}");
+        assert!(ts_names.contains(&"ApiHandler"), "{ts_names:?}");
+        assert!(ts_names.contains(&"dispatch"), "{ts_names:?}");
+        assert!(ts_names.contains(&"render"), "{ts_names:?}");
+        assert!(!ts_names.iter().any(|n| n.contains("fake") || n.contains("Fake")), "{ts_names:?}");
+        let disp = ts.symbols.iter().find(|s| s.name == "dispatch").unwrap();
+        assert_eq!(disp.kind, "method");
+        assert_eq!(disp.scope.as_deref(), Some("ApiHandler"));
+        assert!(ts.refs.contains(&"core/config".to_string()), "{:?}", ts.refs);
+        assert!(ts.calls.contains(&"formatId".to_string()), "template interpolation call must be extracted: {:?}", ts.calls);
+        assert!(ts.calls.contains(&"loadConfig".to_string()) && ts.calls.contains(&"this.render".to_string()), "{:?}", ts.calls);
     }
 }

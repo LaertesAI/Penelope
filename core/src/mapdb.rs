@@ -77,10 +77,16 @@ fn try_open(dir: &Path) -> rusqlite::Result<Connection> {
     fs::create_dir_all(dir).map_err(|_| rusqlite::Error::InvalidPath(dir.to_path_buf()))?;
     let mut conn = Connection::open(dir.join(FILE))?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    // a deleted line must not stay in a free page: the text of a forgotten note is level 3
+    // a deleted line must not stay in a free page: the text of a forgotten note is level 3.
+    // `secure_delete` and `synchronous` are per-connection settings so they must apply on fast-path opens too.
     let _ = conn.pragma_update(None, "secure_delete", "ON");
-    let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
+    if version == VERSION {
+        // Fast path: schema already initialized — avoid taking an IMMEDIATE write lock on pure reads.
+        return Ok(conn);
+    }
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
     // the version check and the table creation run under one write lock, so two first openers do not race
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -545,30 +551,20 @@ fn open_one(ctx: &Ctx, handle: &str, person: bool) -> String {
     if lines.is_empty() { format!("{}: too long, open one line", handle) } else if single { lines.join("\n") } else { format!("{}:\n{}", handle, lines.join("\n")) }
 }
 
-/// The lines of a system prompt about the memory: the top-level areas with their note counts, most notes first, as one
-/// line. No note text. Same store, same bytes, so the prompt prefix stays cached until a note changes.
-pub fn areas(ctx: &Ctx, max: usize) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for (dir, clusters) in sources(ctx) {
-        let global = clusters.is_none();
-        let Some(conn) = open_synced(&dir, None) else { continue };
-        let Ok(mut st) = conn.prepare(
-            "SELECT CASE WHEN instr(wp, '/') > 0 THEN substr(wp, 1, instr(wp, '/') - 1) ELSE wp END AS top, count(*) AS c FROM node \
-             WHERE kind = 'note' GROUP BY top ORDER BY c DESC, top ASC LIMIT ?1") else { continue };
-        let rows: Vec<(String, i64)> = st.query_map(params![max as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
-        if rows.is_empty() {
-            continue;
-        }
-        let list = rows.iter().map(|(t, c)| format!("{} {}", if t.is_empty() { "start" } else { t }, c)).collect::<Vec<_>>().join(", ");
-        parts.push(if global { format!("shared: {}", list) } else { format!("project: {}", list) });
+fn query_areas(conn: &Connection, max: usize, global: bool) -> Option<String> {
+    let mut st = conn.prepare(
+        "SELECT CASE WHEN instr(wp, '/') > 0 THEN substr(wp, 1, instr(wp, '/') - 1) ELSE wp END AS top, count(*) AS c FROM node \
+         WHERE kind = 'note' GROUP BY top ORDER BY c DESC, top ASC LIMIT ?1",
+    ).ok()?;
+    let rows: Vec<(String, i64)> = st.query_map(params![max as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+    if rows.is_empty() {
+        return None;
     }
-    parts.join("; ")
+    let list = rows.iter().map(|(t, c)| format!("{} {}", if t.is_empty() { "start" } else { t }, c)).collect::<Vec<_>>().join(", ");
+    Some(if global { format!("shared: {}", list) } else { format!("project: {}", list) })
 }
 
-/// The lessons of the `tools` waypoints as short lines for a prompt: the newest first, near duplicates dropped, at most
-/// `max_chars` characters. The weaker model writes lessons unchecked, so the same lesson often appears twice.
-pub fn lessons(ctx: &Ctx, max_chars: usize) -> Vec<String> {
-    let Some(conn) = open_synced(&ctx.root.join("memory"), None) else { return Vec::new() };
+fn query_lessons(conn: &Connection, max_chars: usize) -> Vec<String> {
     let Ok(mut st) = conn.prepare("SELECT node.wp, fts.text FROM node JOIN fts ON fts.rowid = node.id WHERE node.kind = 'note' AND (node.wp = 'tools' OR node.wp LIKE 'tools/%') ORDER BY node.ts DESC, node.wp ASC, node.n DESC") else { return Vec::new() };
     let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
     let mut kept: Vec<(HashSet<String>, String)> = Vec::new();
@@ -594,6 +590,44 @@ pub fn lessons(ctx: &Ctx, max_chars: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Opens each DB at most once and returns `(areas, lessons)` for `memory_digest`, or `None` if the project map cannot be opened.
+pub fn digest_parts(ctx: &Ctx, max_areas: usize, max_lesson_chars: usize) -> Option<(String, Vec<String>)> {
+    let mut area_parts = Vec::new();
+    let project_conn = open_synced(&ctx.root.join("memory"), None)?;
+    if let Some(a) = query_areas(&project_conn, max_areas, false) {
+        area_parts.push(a);
+    }
+    let lessons = query_lessons(&project_conn, max_lesson_chars);
+    drop(project_conn);
+    if let Some(shared_conn) = open_synced(&crate::graph::shared_dir(ctx), None) {
+        if let Some(a) = query_areas(&shared_conn, max_areas, true) {
+            area_parts.push(a);
+        }
+    }
+    Some((area_parts.join("; "), lessons))
+}
+
+/// The lines of a system prompt about the memory: the top-level areas with their note counts, most notes first, as one
+/// line. No note text. Same store, same bytes, so the prompt prefix stays cached until a note changes.
+pub fn areas(ctx: &Ctx, max: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (dir, clusters) in sources(ctx) {
+        let global = clusters.is_none();
+        let Some(conn) = open_synced(&dir, None) else { continue };
+        if let Some(part) = query_areas(&conn, max, global) {
+            parts.push(part);
+        }
+    }
+    parts.join("; ")
+}
+
+/// The lessons of the `tools` waypoints as short lines for a prompt: the newest first, near duplicates dropped, at most
+/// `max_chars` characters. The weaker model writes lessons unchecked, so the same lesson often appears twice.
+pub fn lessons(ctx: &Ctx, max_chars: usize) -> Vec<String> {
+    let Some(conn) = open_synced(&ctx.root.join("memory"), None) else { return Vec::new() };
+    query_lessons(&conn, max_chars)
 }
 
 /// True when the map of the project folder can be opened. Callers that need it for the prompt fall back to the walk of

@@ -179,3 +179,29 @@ pub fn run_benchmark(store_dir: &Path, frames: usize, journal_sample: usize) -> 
         packet_loss_count: loss_mpsc + loss_journal,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_handles_empty_single_and_sorted_percentiles() {
+        let mut empty = Vec::<f64>::new();
+        assert_eq!(TriangleMetrics::percentile_us(&mut empty, 0.99), 0.0);
+        let mut samples = vec![50.0, 10.0, 30.0, 20.0, 40.0];
+        assert_eq!(TriangleMetrics::percentile_us(&mut samples, 0.50), 30.0);
+        assert_eq!(TriangleMetrics::percentile_us(&mut samples, 0.99), 50.0);
+    }
+
+    #[test]
+    fn benchmark_runs_with_zero_packet_loss_and_positive_throughput() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rep = run_benchmark(&dir, 120, 8).unwrap();
+        assert_eq!(rep.frames, 120);
+        assert_eq!(rep.journaled_frames, 8);
+        assert_eq!(rep.packet_loss_count, 0);
+        assert!(rep.raw_frames_per_sec > 0.0 && rep.mpsc_frames_per_sec > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

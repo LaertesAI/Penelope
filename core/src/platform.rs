@@ -269,7 +269,7 @@ pub fn hyprctl() -> Command {
 pub fn pointer_position() -> Option<(i64, i64)> {
     #[cfg(windows)]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $p=[System.Windows.Forms.Cursor]::Position; Write-Output \"$($p.X) $($p.Y)\"";
+        let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public struct PT { public int X; public int Y; } public class P { [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool GetCursorPos(out PT p); }'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); $p=New-Object PT; if([P]::GetCursorPos([ref]$p)){ Write-Output \"$($p.X) $($p.Y)\" }";
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut parts = text.split_whitespace();
@@ -312,7 +312,7 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     #[cfg(windows)]
     {
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class P {{ [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e); }}'; [P]::SetCursorPos({x},{y}) | Out-Null; {}",
+            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class P {{ [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e); }}'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); [P]::SetCursorPos({x},{y}) | Out-Null; {}",
             if click { "[P]::mouse_event(0x0002,0,0,0,0); [P]::mouse_event(0x0004,0,0,0,0)" } else { "" });
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -343,6 +343,11 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     {
         let _ = click;          // the Unix path clicks after the move in cursor.rs
         if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("hyprctl").is_some() {
+            let out = hyprctl().args(["dispatch", "movecursor", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && text.trim() == "ok" {
+                return Ok(format!("cursor at {}, {}", x, y));
+            }
             let code = format!("hl.dispatch(hl.dsp.cursor.move({{x={},y={}}}))", x, y);
             let out = hyprctl().args(["eval", &code]).output().map_err(|e| e.to_string())?;
             let text = String::from_utf8_lossy(&out.stdout);
@@ -351,7 +356,7 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
             }
         }
         if crate::config::which("xdotool").is_some() {
-            let out = Command::new("xdotool").args(["mousemove", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
+            let out = Command::new("xdotool").args(["mousemove", "--", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("xdotool ended with {}", out.status));
             }

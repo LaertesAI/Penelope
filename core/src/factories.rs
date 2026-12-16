@@ -21,7 +21,7 @@ const MIN_EVERY: u64 = 10;
 /// A week. A factory that runs less often than this is a calendar entry, not a factory.
 const MAX_EVERY: u64 = 7 * 24 * 3600;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Factory {
     pub name: String,
     /// The profile the factory was copied from, for the list only.
@@ -43,6 +43,13 @@ pub struct Factory {
     pub runs: u64,
     pub last_run: u64,
     pub last_result: String,
+    pub context_note: String,
+    pub attach_graph: bool,
+    pub server_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_trigger: Option<String>,
 }
 
 /// One file of an operating-system timer. `name` is relative to the scheduler folder.
@@ -153,15 +160,28 @@ fn from_value(v: &Value) -> Option<Factory> {
         runs: v["runs"].as_u64().unwrap_or(0),
         last_run: v["last_run"].as_u64().unwrap_or(0),
         last_result: v["last_result"].as_str().unwrap_or("").to_string(),
+        context_note: v["context_note"].as_str().unwrap_or("").to_string(),
+        attach_graph: v["attach_graph"].as_bool().unwrap_or(true),
+        server_target: v["server_target"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
+        workflow_script: v["workflow_script"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
+        webhook_trigger: v["webhook_trigger"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
     })
 }
 
 fn to_value(f: &Factory) -> Value {
-    json!({
+    let mut obj = json!({
         "name": f.name, "base": f.base, "profile": f.profile, "goal": f.goal,
         "every": f.every, "at": f.at, "cron": f.cron, "armed": f.armed, "paused": f.paused, "installed": f.installed,
-        "created": f.created, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result
-    })
+        "created": f.created, "runs": f.runs, "last_run": f.last_run, "last_result": f.last_result,
+        "context_note": f.context_note, "attach_graph": f.attach_graph, "server_target": f.server_target
+    });
+    if let Some(script) = &f.workflow_script {
+        obj["workflow_script"] = json!(script);
+    }
+    if let Some(trigger) = &f.webhook_trigger {
+        obj["webhook_trigger"] = json!(trigger);
+    }
+    obj
 }
 
 /// Every factory, sorted by name. A broken registry is reported by the caller, never silently replaced.
@@ -388,6 +408,14 @@ pub fn show(ctx: &Ctx, name: &str) -> Result<String, String> {
         f.profile, if f.base.is_empty() || f.base == f.profile { String::new() } else { format!(" (copied from {})", f.base) },
         crate::permissions::line(&permissions_of(ctx, &f)));
     let runs = recent_runs(ctx, &f, 5);
+    let ctx_path = context_file(ctx, &f.name);
+    let has_ctx = ctx_path.is_file() || !f.context_note.trim().is_empty();
+    out.push_str(&format!("  graph_context: {} (own_context={})\n",
+                          if f.attach_graph { "repo-map + knowledge-graph" } else { "off" },
+                          if has_ctx { "yes" } else { "none" }));
+    if let Some(srv) = &f.server_target {
+        out.push_str(&format!("  server_target: {}\n", srv));
+    }
     out.push_str(&format!("  runs: {}\n", f.runs));
     if runs.is_empty() {
         out.push_str("  last runs: none yet. `penelope factory run NAME` runs one now.\n");
@@ -896,6 +924,8 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
         name: name.to_string(), base: base.name.clone(), profile: name.to_string(), goal: goal.clone(),
         every: every.clone(), at: at.clone(), cron: cron.clone(), armed: false, paused: false, installed: String::new(), created: now(),
         runs: 0, last_run: 0, last_result: String::new(),
+        context_note: String::new(), attach_graph: true, server_target: None,
+        workflow_script: None, webhook_trigger: None,
     };
     if dry {
         return Ok(format!("Dry run · no file written, no timer installed.\n\n{}", report(ctx, &f)));
@@ -944,6 +974,8 @@ pub fn new_task_timer(ctx: &Ctx, every: &str, yes: bool) -> Result<String, Strin
         name: crate::tasks::TICK_FACTORY.to_string(), base: String::new(), profile: crate::tasks::TICK_PROFILE.to_string(),
         goal: "Run one pass of the task board dispatcher.".to_string(), every: Some(every), at: None, cron: None, armed: false, paused: false,
         installed: String::new(), created: now(), runs: 0, last_run: 0, last_result: String::new(),
+        context_note: String::new(), attach_graph: true, server_target: None,
+        workflow_script: None, webhook_trigger: None,
     }))?;
     install(ctx, crate::tasks::TICK_FACTORY, !yes, yes)
 }
@@ -980,6 +1012,139 @@ pub fn set_approve_each_run(ctx: &Ctx, name: &str) -> Result<(), String> {
     fs::write(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
+/// Persistent context file (`.penelope/factories/<name>/context.md`) owned by one factory.
+pub fn context_file(ctx: &Ctx, name: &str) -> PathBuf {
+    log_dir(ctx, name).join("context.md")
+}
+
+/// Updates the persistent own context, Knowledge-Graph / Repo-Map attachment, and optional remote server link of a factory.
+pub fn set_context(
+    ctx: &Ctx,
+    name: &str,
+    note: Option<&str>,
+    attach_graph: Option<bool>,
+    server_target: Option<Option<&str>>,
+) -> Result<String, String> {
+    find(ctx, name)?;
+    let dir = log_dir(ctx, name);
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    if let Some(text) = note {
+        crate::fslock::write_atomic(&context_file(ctx, name), text.as_bytes())
+            .map_err(|e| format!("cannot write factory context: {e}"))?;
+    }
+    let updated = update(ctx, |all| {
+        if let Some(slot) = all.iter_mut().find(|x| x.name == name) {
+            if let Some(text) = note {
+                slot.context_note = text.chars().take(1200).collect();
+            }
+            if let Some(g) = attach_graph {
+                slot.attach_graph = g;
+            }
+            if let Some(srv) = server_target {
+                slot.server_target = srv.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            }
+            return Some(slot.clone());
+        }
+        None
+    })?;
+    let f = updated.ok_or_else(|| format!("no factory {name}"))?;
+    Ok(format!(
+        "factory {} context updated (attach_graph={}, server={})",
+        f.name,
+        f.attach_graph,
+        f.server_target.as_deref().unwrap_or("local")
+    ))
+}
+
+/// Attaches, updates, or clears an executable Rhai workflow script and optional webhook trigger on a factory.
+pub fn set_workflow_script(
+    ctx: &Ctx,
+    name: &str,
+    script: Option<String>,
+    webhook_trigger: Option<String>,
+) -> Result<Factory, String> {
+    find(ctx, name)?;
+    let norm_script = match script {
+        Some(s) if !s.trim().is_empty() => {
+            if s.len() > 64 * 1024 {
+                return Err("workflow_script exceeds 64 KB limit".to_string());
+            }
+            rhai::Engine::new_raw()
+                .compile(&s)
+                .map_err(|e| format!("invalid Rhai workflow_script: {e}"))?;
+            Some(s)
+        }
+        _ => None,
+    };
+    let norm_trigger = webhook_trigger
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty());
+    let updated = update(ctx, |all| {
+        if let Some(slot) = all.iter_mut().find(|x| x.name == name) {
+            slot.workflow_script = norm_script.clone();
+            slot.webhook_trigger = norm_trigger.clone();
+            return Some(slot.clone());
+        }
+        None
+    })?;
+    updated.ok_or_else(|| format!("no factory {name}"))
+}
+
+/// Builds a bounded stateful context bundle combining the factory's persistent `context.md`,
+/// last 3 run summaries, and (when `attach_graph` is true) a compact Repo-Map & Knowledge Graph snapshot
+/// so local and server-hosted factory runs always keep project continuity.
+pub fn build_factory_context_bundle(ctx: &Ctx, f: &Factory) -> String {
+    let mut sections = Vec::new();
+    sections.push(format!("# Factory: {}\nGoal: {}", f.name, one_line(&f.goal)));
+    if let Some(srv) = &f.server_target {
+        sections.push(format!("Server Target: {srv}"));
+    }
+    let file_note = fs::read_to_string(context_file(ctx, &f.name)).unwrap_or_default();
+    let own_ctx = if !file_note.trim().is_empty() {
+        file_note
+    } else {
+        f.context_note.clone()
+    };
+    if !own_ctx.trim().is_empty() {
+        sections.push(format!("## Persistent Factory Context\n{}", own_ctx.trim().chars().take(1800).collect::<String>()));
+    }
+    let past = recent_runs(ctx, f, 3);
+    if !past.is_empty() {
+        let mut hist = String::from("## Recent Runs");
+        for r in past.iter().rev() {
+            let ok = if r["ok"].as_bool().unwrap_or(false) { "ok" } else { "failed" };
+            let res = r["result"].as_str().unwrap_or("");
+            hist.push_str(&format!("\n- [{}] {ok}: {}", crate::sessions::stamp(r["at"].as_u64().unwrap_or(0)), res));
+        }
+        sections.push(hist);
+    }
+    if f.attach_graph {
+        let cwd = project_dir(ctx).to_string_lossy().to_string();
+        let rmap = crate::repomap::map_text_in(ctx, 18, &cwd);
+        let g = crate::graph::Graph::build_lean(ctx);
+        let gstats = g.stats(now());
+        let mut gblock = format!(
+            "## Knowledge Graph & Repo-Map (nodes={}, edges={}, recent_7d={})",
+            gstats.nodes, gstats.edges, gstats.added_7d
+        );
+        if !rmap.trim().is_empty() && !rmap.starts_with("no source files") {
+            let clipped: String = rmap.chars().take(1800).collect();
+            gblock.push_str("\n### Top Repo-Map Symbols\n");
+            gblock.push_str(&clipped);
+        }
+        let query_words = f.goal.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
+        let hits = g.find(&query_words, 6, false);
+        if !hits.is_empty() {
+            gblock.push_str("\n### Graph Waypoints");
+            for h in hits {
+                gblock.push_str(&format!("\n- {} ({}): {}", h.id, h.kind, h.title));
+            }
+        }
+        sections.push(gblock.chars().take(2800).collect());
+    }
+    sections.join("\n\n")
+}
+
 /// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     let f = find(ctx, name)?;
@@ -1009,6 +1174,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "armed": f.armed, "paused": f.paused, "installed": f.installed, "runs": f.runs, "last_run": f.last_run,
             "last_result": recent_runs(ctx, f, 1).last().and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| f.last_result.clone()),
             "last_ok": last_ok(ctx, f), "next_run": next_run_with(f, now, offset), "schedule_words": schedule_words_in(f, crate::i18n::of(&ctx.cfg)),
+            "context_note": f.context_note, "attach_graph": f.attach_graph, "server_target": f.server_target,
+            "workflow_script": f.workflow_script, "webhook_trigger": f.webhook_trigger,
             "permissions": permissions_of(ctx, f),
             "billing": crate::billing::row(ctx, "factories", &f.name, f.armed && !f.paused),
         })).collect::<Vec<_>>(),
@@ -1187,14 +1354,114 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
             }
         }
     }
-    let args = cluster_args(ctx, &f);
     let started_at = now();
     crate::runtime_ignore::ensure(&ctx.root);
     let dir = log_dir(ctx, &f.name);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    let runtime_ctx_path = dir.join("runtime_context.md");
+    let ctx_bundle = build_factory_context_bundle(ctx, &f);
+    let _ = crate::fslock::write_atomic(&runtime_ctx_path, ctx_bundle.as_bytes());
     let _running = RunningMark::start(&dir);
-    let out = match Command::new(&args[0]).args(&args[1..]).current_dir(project_dir(ctx)).env("PENELOPE_FACTORY_RUN", &f.name)
-        .stdin(Stdio::null()).output() {
+    if let Some(script) = f.workflow_script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let script_path = dir.join(format!("{}.rhai", safe(&f.name)));
+        crate::fslock::write_atomic(&script_path, script.as_bytes())
+            .map_err(|e| format!("cannot write {}: {}", script_path.display(), e))?;
+        let wf_args = json!({
+            "factory": f.name,
+            "goal": f.goal,
+            "context_file": runtime_ctx_path.to_string_lossy(),
+            "webhook_trigger": f.webhook_trigger,
+        });
+        let run_res = crate::workflows::run(
+            ctx,
+            &script_path,
+            crate::workflows::RunOptions {
+                confirm: false,
+                args: wf_args,
+                ..Default::default()
+            },
+        );
+        let finished = now();
+        let (ok, code, out_text, err_text) = match &run_res {
+            Ok(r) => {
+                let rendered = match &r.output {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (true, "0".to_string(), rendered, String::new())
+            }
+            Err(e) => (false, "1".to_string(), String::new(), e.clone()),
+        };
+        let body = format!(
+            "{} exit={} workflow={} goal={}\noutput:\n{}\nerror:\n{}\n\n",
+            crate::sessions::stamp(finished),
+            code,
+            script_path.display(),
+            f.goal,
+            out_text.trim_end(),
+            err_text.trim_end()
+        );
+        append_locked(&dir, "runs.log", &body);
+        let last_result = if ok {
+            let line = one_line(&out_text);
+            if line.is_empty() {
+                "workflow ok".to_string()
+            } else {
+                format!("workflow ok · {}", line.chars().take(120).collect::<String>())
+            }
+        } else {
+            format!("workflow failed · {}", one_line(&err_text).chars().take(120).collect::<String>())
+        };
+        let runs = update(ctx, |all| {
+            all.iter_mut().find(|x| x.name == f.name).map(|slot| {
+                slot.runs = slot.runs.saturating_add(1);
+                slot.last_run = finished;
+                slot.last_result = last_result.clone();
+                slot.runs
+            })
+        })?
+        .unwrap_or(f.runs + 1);
+        f.runs = runs;
+        let result_line = if ok {
+            last_result.clone()
+        } else {
+            format!("exit 1 · {}", one_line(&err_text).chars().take(200).collect::<String>())
+        };
+        append_locked(
+            &dir,
+            "runs.jsonl",
+            &format!(
+                "{}\n",
+                json!({
+                    "at": started_at,
+                    "secs": finished.saturating_sub(started_at),
+                    "exit": code,
+                    "ok": ok,
+                    "result": one_line(&result_line).chars().take(300).collect::<String>()
+                })
+            ),
+        );
+        notify_finished(ctx, &f.name, ok, &result_line);
+        return match run_res {
+            Ok(r) => Ok(format!(
+                "factory {} ran workflow · run {} · {:.4} EUR · {} tokens\n{}",
+                f.name, f.runs, r.eur, r.tokens, out_text
+            )),
+            Err(e) => Err(format!("NOT successful. factory {} workflow failed: {}", f.name, e)),
+        };
+    }
+    let args = cluster_args(ctx, &f);
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .current_dir(project_dir(ctx))
+        .env("PENELOPE_FACTORY_RUN", &f.name)
+        .env("PENELOPE_FACTORY_CONTEXT_FILE", &runtime_ctx_path)
+        .env("PENELOPE_FACTORY_GRAPH", if f.attach_graph { "1" } else { "0" })
+        .stdin(Stdio::null());
+    if let Some(srv) = &f.server_target {
+        cmd.env("PENELOPE_FACTORY_SERVER", srv);
+    }
+    let out = match cmd.output() {
         Ok(out) => out,
         Err(e) => {
             let text = format!("cannot start the runner {}: {}", args[0], e);
@@ -1672,6 +1939,27 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory stop NAME".to_string()); }
             stop(ctx, &name)
         }
+        "context" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() {
+                return Err("usage: penelope factory context NAME [--note TEXT] [--graph on|off] [--server URL]".to_string());
+            }
+            let note = args.windows(2).find(|w| w[0] == "--note").map(|w| w[1].as_str());
+            let graph = args.windows(2).find(|w| w[0] == "--graph").and_then(|w| match w[1].to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "ja" => Some(true),
+                "off" | "0" | "false" | "nein" => Some(false),
+                _ => None,
+            });
+            let server = args.windows(2).find(|w| w[0] == "--server").map(|w| {
+                let val = w[1].trim();
+                if val.is_empty() || val == "none" || val == "off" { None } else { Some(val) }
+            });
+            if note.is_none() && graph.is_none() && server.is_none() {
+                let f = find(ctx, &name)?;
+                return Ok(build_factory_context_bundle(ctx, &f));
+            }
+            set_context(ctx, &name, note, graph, server)
+        }
         "suggest" => {
             let found = crate::repeats::candidates(ctx);
             if found.is_empty() {
@@ -1817,7 +2105,9 @@ mod tests {
     fn timer(every: Option<&str>, at: Option<&str>, cron: Option<&str>) -> Factory {
         Factory {
             name: "n".into(), base: String::new(), profile: "n".into(), goal: String::new(), every: every.map(Into::into), at: at.map(Into::into),
-            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new() }
+            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new(),
+            context_note: String::new(), attach_graph: true, server_target: None,
+            workflow_script: None, webhook_trigger: None }
     }
 
     #[test]
@@ -1852,7 +2142,9 @@ mod tests {
     fn the_schedule_is_told_in_plain_words() {
         let f = |every: Option<&str>, at: Option<&str>, cron: Option<&str>| Factory {
             name: "n".into(), base: String::new(), profile: "n".into(), goal: String::new(), every: every.map(Into::into), at: at.map(Into::into),
-            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new() };
+            cron: cron.map(Into::into), armed: true, paused: false, installed: String::new(), created: 1000, runs: 0, last_run: 0, last_result: String::new(),
+            context_note: String::new(), attach_graph: true, server_target: None,
+            workflow_script: None, webhook_trigger: None };
         assert_eq!(schedule_words(&f(Some("3h"), None, None)), "every 3 hours");
         assert_eq!(schedule_words(&f(Some("1h"), None, None)), "every hour");
         assert_eq!(schedule_words(&f(Some("30m"), None, None)), "every 30 minutes");
@@ -2043,7 +2335,9 @@ mod tests {
         let (ctx, dir) = ctx();
         let f = Factory { name: "tick".into(), base: "base".into(), profile: "tick".into(), goal: "write one line".into(),
                           every: Some("1m".into()), at: None, cron: None, armed: false, paused: false, installed: String::new(), created: 0,
-                          runs: 0, last_run: 0, last_result: String::new() };
+                          runs: 0, last_run: 0, last_result: String::new(),
+                          context_note: String::new(), attach_graph: true, server_target: None,
+                          workflow_script: None, webhook_trigger: None };
         // The systemd renderer is called by name, so the check of its text runs on every host.
         let units = systemd_units(&ctx, &f);
         let target = dir.join("units");
@@ -2238,7 +2532,9 @@ mod tests {
     fn a_cron_schedule_has_a_systemd_a_launchd_and_a_task_scheduler_form_and_the_two_that_cannot_refuse() {
         let (ctx, dir) = ctx();
         let f = Factory { name: "mon".into(), base: "base".into(), profile: "mon".into(), goal: "check".into(), every: None, at: None,
-                          cron: Some("30 7 * * 1-5".into()), armed: false, paused: false, installed: String::new(), created: 0, runs: 0, last_run: 0, last_result: String::new() };
+                          cron: Some("30 7 * * 1-5".into()), armed: false, paused: false, installed: String::new(), created: 0, runs: 0, last_run: 0, last_result: String::new(),
+                          context_note: String::new(), attach_graph: true, server_target: None,
+                          workflow_script: None, webhook_trigger: None };
         let timer = &systemd_units(&ctx, &f)[1].body;
         assert!(timer.contains("OnCalendar=Mon..Fri *-*-* 07:30:00\nPersistent=true") && !timer.contains("OnUnitActiveSec"), "{}", timer);
         assert!(timer.contains("cron 30 7 * * 1-5 (Mon to Fri at 07:30)"), "the timer description names the schedule: {}", timer);
@@ -2331,6 +2627,113 @@ mod tests {
         assert!(cp720 >= CANARY_P_MIN, "cp720={cp720}");
         let bad = evaluate_canary("tampered", &[true; 30], false, 0.05);
         assert!(!bad.replay_gate_passed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_context_and_graph_bundle_attach_cleanly() {
+        let (ctx, dir) = ctx();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/app.rs"), "pub fn run_audit() -> bool { true }\n").unwrap();
+        new_factory(&ctx, "ctx-fac", "base", Some("1h"), None, None, "Check src/app.rs and publish audit report", false, false).unwrap();
+
+        let msg = set_context(
+            &ctx,
+            "ctx-fac",
+            Some("Behalte Offene Sicherheitsregeln im Blick und vergleiche gegen Vorlauf."),
+            Some(true),
+            Some(Some("https://laertes-srv.example")),
+        )
+        .unwrap();
+        assert!(msg.contains("attach_graph=true") && msg.contains("https://laertes-srv.example"), "{msg}");
+
+        let f = find(&ctx, "ctx-fac").unwrap();
+        let bundle = build_factory_context_bundle(&ctx, &f);
+        assert!(bundle.contains("Persistent Factory Context"), "{bundle}");
+        assert!(bundle.contains("Behalte Offene Sicherheitsregeln"), "{bundle}");
+        assert!(bundle.contains("Knowledge Graph & Repo-Map"), "{bundle}");
+        assert!(bundle.contains("run_audit") || bundle.contains("src/app.rs"), "{bundle}");
+        assert!(bundle.contains("Server Target: https://laertes-srv.example"), "{bundle}");
+
+        let rows = rows_json(&ctx);
+        let row = rows["factories"].as_array().unwrap().iter().find(|r| r["name"] == "ctx-fac").unwrap();
+        assert_eq!(row["attach_graph"], json!(true));
+        assert_eq!(row["server_target"], json!("https://laertes-srv.example"));
+
+        let printed = cli(&ctx, &["context".into(), "ctx-fac".into()]).unwrap();
+        assert!(printed.contains("Knowledge Graph & Repo-Map"), "{printed}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workflow_script_persists_and_executes_deterministically_while_legacy_goal_is_preserved() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "wf-fac", "base", Some("1h"), None, None, "Run nightly workflow", false, false).unwrap();
+
+        // Rejects invalid Rhai syntax without mutating the registry
+        let err = set_workflow_script(&ctx, "wf-fac", Some("let x = (".into()), None).unwrap_err();
+        assert!(err.contains("invalid Rhai"), "{err}");
+        assert!(find(&ctx, "wf-fac").unwrap().workflow_script.is_none());
+
+        // Persists workflow_script and webhook_trigger cleanly in factories.json
+        let script = r#"
+            phase("collect");
+            let out = agent("echo " + args.factory + " " + args.webhook_trigger, #{label: "run-step"});
+            out
+        "#
+        .to_string();
+        let saved = set_workflow_script(&ctx, "wf-fac", Some(script.clone()), Some("wh-github-1".into())).unwrap();
+        assert_eq!(saved.workflow_script.as_deref(), Some(script.as_str()));
+        assert_eq!(saved.webhook_trigger.as_deref(), Some("wh-github-1"));
+
+        let reloaded = find(&ctx, "wf-fac").unwrap();
+        assert_eq!(reloaded.workflow_script.as_deref(), Some(script.as_str()));
+        assert_eq!(reloaded.webhook_trigger.as_deref(), Some("wh-github-1"));
+        let rows = rows_json(&ctx);
+        let row = rows["factories"].as_array().unwrap().iter().find(|r| r["name"] == "wf-fac").unwrap();
+        assert_eq!(row["webhook_trigger"], json!("wh-github-1"));
+
+        // Execute the workflow_script factory against fake LLM
+        let reply = json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "wf-output-ok"}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+        })
+        .to_string();
+        let (addr, seen) = crate::llm::fake::serve(vec![(200, reply)]);
+        let mut run_ctx = ctx.clone();
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "test-model", "api_key_env": ""});
+        run_ctx.cfg["main"] = model.clone();
+        run_ctx.cfg["roles"]["worker"] = model;
+
+        let out = run(&run_ctx, "wf-fac").unwrap();
+        assert!(out.contains("ran workflow") && out.contains("wf-output-ok"), "{out}");
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].body.to_string().contains("wf-fac wh-github-1"), "{}", reqs[0].body);
+
+        let after = find(&run_ctx, "wf-fac").unwrap();
+        assert_eq!(after.runs, 1);
+        assert!(after.last_result.starts_with("workflow ok"), "{}", after.last_result);
+        let past = recent_runs(&run_ctx, &after, 5);
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0]["ok"], json!(true));
+
+        // Clearing workflow_script restores legacy goal execution path
+        let cleared = set_workflow_script(&run_ctx, "wf-fac", None, None).unwrap();
+        assert!(cleared.workflow_script.is_none());
+        assert!(cleared.webhook_trigger.is_none());
+        let raw_json = fs::read_to_string(registry_path(&run_ctx)).unwrap();
+        assert!(!raw_json.contains("\"workflow_script\""), "skip_serializing_if must omit None: {raw_json}");
+        let legacy_args = cluster_args(&run_ctx, &cleared);
+        assert!(legacy_args.contains(&"cluster".to_string()) && legacy_args.contains(&"Run nightly workflow".to_string()));
+
+        // Running a legacy goal factory does NOT invoke workflows::run; even if runner binary is missing in test env,
+        // no workflow run directory is created for a second run.
+        new_factory(&run_ctx, "legacy-fac", "base", Some("1h"), None, None, "Legacy goal check", false, false).unwrap();
+        let wf_before = crate::workflows::runs(&run_ctx).len();
+        let _ = run(&run_ctx, "legacy-fac");
+        assert_eq!(crate::workflows::runs(&run_ctx).len(), wf_before);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

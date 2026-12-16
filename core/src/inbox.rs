@@ -391,9 +391,21 @@ pub fn json(ctx: &Ctx) -> Value {
 // Messages between sessions
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The stored session a name points at: an id, the start of an id (when one session matches), or a title (exact,
-/// else one session whose title contains the text). Archived sessions count.
-fn resolve_session(ctx: &Ctx, to: &str) -> Result<String, String> {
+fn mode_target_alias(lower: &str) -> Option<&'static str> {
+    match lower.trim() {
+        "code" | "mode:code" | "code-session" | "code session" => Some("code"),
+        "work" | "mode:work" | "work-session" | "work session" => Some("work"),
+        "chat" | "mode:chat" | "chat-session" | "chat session" => Some("chat"),
+        "agents" | "mode:agents" | "agents-session" | "agents session" => Some("agents"),
+        "latest" | "letzte" | "last" => Some("*"),
+        _ => None,
+    }
+}
+
+/// The stored session a name points at: an id, the start of an id (when one session matches),
+/// a title (exact, else one session whose title contains the text), or a mode alias (`code`,
+/// `work`, `chat`, `agents`, `latest`) picking the newest active session in that mode.
+fn resolve_session(ctx: &Ctx, to: &str, from: &str) -> Result<String, String> {
     let all = crate::sessions::all(ctx);
     let id_of = |s: &Value| s["id"].as_str().unwrap_or("").to_string();
     if let Some(s) = all.iter().find(|s| s["id"].as_str() == Some(to)) {
@@ -407,13 +419,59 @@ fn resolve_session(ctx: &Ctx, to: &str) -> Result<String, String> {
     if let Some(s) = all.iter().find(|s| s["title"].as_str().map(|t| t.to_lowercase() == lower).unwrap_or(false)) {
         return Ok(id_of(s));
     }
+
+    if let Some(mode_target) = mode_target_alias(&lower) {
+        let mut candidates: Vec<&Value> = all
+            .iter()
+            .filter(|s| {
+                let id = s["id"].as_str().unwrap_or("");
+                let archived = s["archived"].as_bool().unwrap_or(false);
+                if id.is_empty() || id == from || archived {
+                    return false;
+                }
+                if mode_target == "*" {
+                    return true;
+                }
+                s["mode"].as_str().unwrap_or("").eq_ignore_ascii_case(mode_target)
+            })
+            .collect();
+        if candidates.is_empty() && mode_target == "code" {
+            candidates = all
+                .iter()
+                .filter(|s| {
+                    let id = s["id"].as_str().unwrap_or("");
+                    let archived = s["archived"].as_bool().unwrap_or(false);
+                    !id.is_empty()
+                        && id != from
+                        && !archived
+                        && s["mode"].as_str().unwrap_or("").trim().is_empty()
+                })
+                .collect();
+        }
+        candidates.sort_by_key(|s| {
+            (
+                s["last"].as_u64().unwrap_or(0),
+                s["started"].as_u64().unwrap_or(0),
+            )
+        });
+        if let Some(best) = candidates.pop() {
+            return Ok(id_of(best));
+        }
+        return Err(format!(
+            "NOT sent. No active {} session found. penelope sessions lists them.",
+            if mode_target == "*" { "target" } else { mode_target }
+        ));
+    }
+
     let by_title: Vec<&Value> = all.iter().filter(|s| s["title"].as_str().map(|t| t.to_lowercase().contains(&lower)).unwrap_or(false)).collect();
     match by_title.len() {
-        1 => Ok(id_of(by_title[0])),
-        0 if by_prefix.len() > 1 => Err(format!("NOT sent. {} sessions start with {}. Use the full id.", by_prefix.len(), to)),
-        0 => Err(format!("NOT sent. No session {}. penelope sessions lists them.", to)),
-        n => Err(format!("NOT sent. {} sessions have {} in their title. Use the id.", n, to)),
+        1 => return Ok(id_of(by_title[0])),
+        n if n > 1 => return Err(format!("NOT sent. {} sessions have {} in their title. Use the id.", n, to)),
+        0 if by_prefix.len() > 1 => return Err(format!("NOT sent. {} sessions start with {}. Use the full id.", by_prefix.len(), to)),
+        _ => {}
     }
+
+    Err(format!("NOT sent. No session {}. penelope sessions lists them.", to))
 }
 
 /// Leaves a message for another session. `to_session` is a session id, a session title or `all` (every stored,
@@ -456,7 +514,7 @@ pub fn send_message(ctx: &Ctx, to_session: &str, text: &str, from: &str) -> Resu
         push_with(ctx, "message", &title, &text, "*", from, "", &extra)?;
         return Ok(format!("message sent to {} session{}", targets.len(), if targets.len() == 1 { "" } else { "s" }));
     }
-    let id = resolve_session(ctx, to)?;
+    let id = resolve_session(ctx, to, from)?;
     if id == from {
         return Err("NOT sent. A session cannot leave a message for itself.".to_string());
     }
@@ -1050,6 +1108,34 @@ mod tests {
         assert!(pending(&ctx, "api-two").ids.is_empty() && pending(&ctx, "api-three").text.contains("- from api-two: to the rest"));
         assert!(crate::route::dispatch_as(&ctx, "lead", "session_message", &json!({"to": "api-two", "text": "x"})).unwrap_err().contains("itself"));
         crate::gates::set_live_session("");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_message_resolves_mode_names_to_newest_unarchived_session() {
+        let (ctx, dir) = ctx("mode-target");
+        crate::sessions::record_full(&ctx, "work-1", "Work Chat", 1, (1, 1), 0.0, "work").unwrap();
+        crate::sessions::record_full(&ctx, "code-old", "Refactor", 1, (1, 1), 0.0, "code").unwrap();
+        crate::sessions::record_full(&ctx, "code-new", "Feature Build", 2, (1, 1), 0.0, "code").unwrap();
+        crate::sessions::record_full(&ctx, "code-arch", "Archived Code", 3, (1, 1), 0.0, "code").unwrap();
+        crate::sessions::archive(&ctx, "code-arch", true).unwrap();
+
+        let mut list = crate::sessions::all(&ctx);
+        for s in &mut list {
+            match s["id"].as_str() {
+                Some("code-old") => { s["last"] = json!(100); }
+                Some("code-new") => { s["last"] = json!(500); }
+                Some("code-arch") => { s["last"] = json!(900); }
+                _ => {}
+            }
+        }
+        let path = dir.join("sessions.json");
+        fs::write(&path, serde_json::to_string_pretty(&list).unwrap()).unwrap();
+
+        let out = send_message(&ctx, "code", "Bitte übernehmen", "work-1").unwrap();
+        assert_eq!(out, "message sent to session code-new");
+        let delivered = deliver(&ctx, "code-new");
+        assert!(delivered.contains("- from work-1: Bitte übernehmen"), "{delivered}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

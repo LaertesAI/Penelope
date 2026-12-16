@@ -158,28 +158,40 @@ fn tilde_all(text: &str) -> String {
 }
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
-    let cwd = tilde(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
+    let cwd = tilde(&app.cwd_display);
     let right = format!("penelope {}", env!("CARGO_PKG_VERSION"));
     let model = app.footer_label();
     let policy = penelope_core::mode::current(&app.ctx);
     let badge = if policy != "auto" && !policy.is_empty() { format!("[{}] ", policy) } else { String::new() };
     let full = format!("{}{}", badge, model);
-    // The inbox counter sits right of the folder; the folder reserves room for both it and the model badge.
+    // The inbox counter and live status pill (? Frage / ✓ Fertig) sit right of the folder, reserving room cleanly.
     let mark = if app.inbox_unread > 0 { format!("✉ {}", app.inbox_unread) } else { String::new() };
-    let reserved = (if mark.is_empty() { 0 } else { width(&mark) + 3 }) + width(&full) + 4;
+    let status = app.status_notice.as_ref().map(|(s, q)| (s.as_str(), *q));
+    let mark_w = if mark.is_empty() { 0 } else { width(&mark) + 3 };
+    let status_w = status.map(|(s, _)| width(s) + 3).unwrap_or(0);
+    let reserved = mark_w + status_w + width(&full) + 4;
     let shown = clip(&cwd, (area.width as usize).saturating_sub(width(&right) + 6 + reserved).max(12));
     put(f, area, area.x + 2, area.y, &shown, fg(DIM));
     put(f, area, area.right().saturating_sub(width(&right) as u16 + 2), area.y, &right, fg(DIM));
     // The model and its effort sit left of the version, so an effort change shows at once.
     let at = area.right().saturating_sub((width(&right) + width(&full) + 6) as u16);
-    if at > area.x + 2 + width(&shown) as u16 + (if mark.is_empty() { 1 } else { width(&mark) as u16 + 4 }) {
+    let mut left_end = area.x + 2 + width(&shown) as u16;
+    if !mark.is_empty() && left_end + 2 + width(&mark) as u16 + 1 < at {
+        put(f, area, left_end + 2, area.y, &mark, bold(CLAY).bg(col(NIGHT)));
+        left_end += 2 + width(&mark) as u16;
+    }
+    if let Some((text, is_question)) = status {
+        if left_end + 2 + width(text) as u16 + 1 < at {
+            let st = if is_question { bold(RED).bg(col(NIGHT)) } else { bold(CLAY).bg(col(NIGHT)) };
+            put(f, area, left_end + 2, area.y, text, st);
+            left_end += 2 + width(text) as u16;
+        }
+    }
+    if at > left_end + 1 {
         if !badge.is_empty() {
             put(f, area, at, area.y, &badge, bold(CLAY));
         }
         put(f, area, at + width(&badge) as u16, area.y, &model, fg(SEA));
-    }
-    if !mark.is_empty() {
-        put(f, area, area.x + 2 + width(&shown) as u16 + 2, area.y, &mark, bold(CLAY).bg(col(NIGHT)));
     }
 }
 
@@ -433,9 +445,126 @@ fn chat(f: &mut Frame, app: &mut App, area: Rect) {
     slash_popup(f, app, x, top, w, main.y + 1);
 }
 
+fn item_fingerprint(item: &Item) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match item {
+        Item::User(text) => {
+            1u8.hash(&mut h);
+            text.hash(&mut h);
+        }
+        Item::Reply(text) => {
+            2u8.hash(&mut h);
+            text.hash(&mut h);
+        }
+        Item::Tool { name, detail, state, summary, edit, .. } => {
+            if matches!(state, ToolState::Running) {
+                return None;
+            }
+            3u8.hash(&mut h);
+            name.hash(&mut h);
+            detail.hash(&mut h);
+            matches!(state, ToolState::Done).hash(&mut h);
+            summary.hash(&mut h);
+            if let Some(e) = edit {
+                true.hash(&mut h);
+                e.path.hash(&mut h);
+                e.added.hash(&mut h);
+                e.removed.hash(&mut h);
+                e.open.hash(&mut h);
+                e.diff.len().hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        Item::Note { icon, label, text, colour } => {
+            4u8.hash(&mut h);
+            icon.hash(&mut h);
+            label.hash(&mut h);
+            text.hash(&mut h);
+            colour.hash(&mut h);
+        }
+        Item::Run(_) | Item::Error(_) => return None,
+    }
+    Some(h.finish())
+}
+
+fn render_item(app: &App, idx: usize, item: &Item, w: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    match item {
+        Item::User(text) => {
+            let inner = w.saturating_sub(3).max(1);
+            let bar = Span::styled("┃", on(CLAY, NIGHT));
+            let blank = Line::from(vec![bar.clone(), Span::styled(" ".repeat(w.saturating_sub(1)), on(PAPER, NIGHT))]);
+            out.push(blank.clone());
+            for row in wrap_plain(text, inner) {
+                let pad = inner.saturating_sub(width(&row));
+                out.push(Line::from(vec![bar.clone(), Span::styled(format!(" {}{} ", row, " ".repeat(pad)), on(PAPER, NIGHT))]));
+            }
+            out.push(blank);
+        }
+        Item::Reply(text) => {
+            for mut line in markdown(text, w.saturating_sub(4).max(1)) {
+                line.spans.insert(0, Span::raw("  "));
+                out.push(line);
+            }
+        }
+        Item::Tool { name, detail, state, summary, edit, .. } => {
+            let (icon, colour) = match state {
+                ToolState::Running => (spinner(app), CLAY),
+                ToolState::Done => ("●", SEA),
+                ToolState::Failed => ("●", RED),
+            };
+            let room = w.saturating_sub(width(name) + 8);
+            out.push(Line::from(vec![Span::raw("  "), Span::styled(icon, fg(colour)), Span::raw(" "), Span::styled(name.clone(), bold(PAPER)),
+                                     Span::raw("  "), Span::styled(clip(&tilde_all(detail), room), fg(ASH))]));
+            if let (Some(e), ToolState::Done) = (edit, state) {
+                // A file change shows the file and the real counts of added and removed lines.
+                let counts = format!(" +{} \u{2212}{}", e.added, e.removed);
+                let path = clip(&tilde_all(&e.path), w.saturating_sub(8 + width(&counts)));
+                out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(path, fg(ASH)),
+                                         Span::styled(format!(" +{}", e.added), bold(GREEN)), Span::styled(format!(" \u{2212}{}", e.removed), bold(RED))]));
+                if e.open {
+                    for row in e.diff.iter().take(26) {
+                        let style = match row.chars().next() { Some('+') => fg(GREEN), Some('-') => fg(RED), _ => fg(DIM) };
+                        out.push(Line::from(vec![Span::raw("      "), Span::styled(clip(row, w.saturating_sub(8)), style)]));
+                    }
+                }
+            } else if !summary.is_empty() {
+                out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(clip(&tilde_all(summary), w.saturating_sub(8)), fg(DIM))]));
+            }
+        }
+        Item::Run(card) => {
+            let selected = app.run_sel_id() == Some(card.id.as_str());
+            out.extend(super::runs::lines(card, selected, spinner(app), w));
+        }
+        Item::Note { icon, label, text, colour } => {
+            let room = w.saturating_sub(width(label) + 8);
+            out.push(Line::from(vec![Span::raw("  "), Span::styled(*icon, fg(*colour)), Span::raw(" "), Span::styled(*label, bold(*colour)),
+                                     Span::raw("  "), Span::styled(clip(text, room), fg(ASH))]));
+        }
+        Item::Error(text) => {
+            // the broken thread of a failed turn, once, under the last error
+            if idx + 1 == app.items.len() && app.busy.is_none() {
+                let rows = weave::frame(&weave::Params { look: Look::Error, tick: 0, width: w.saturating_sub(2), steps: 0, reduced: true, ascii: weave::ascii(&app.ctx.cfg) });
+                if let Some(row) = rows.get(1).or_else(|| rows.first()) {
+                    out.push(Line::from(weave_line(row)));
+                }
+            }
+            for (i, row) in wrap_plain(text, w.saturating_sub(6).max(1)).into_iter().enumerate() {
+                out.push(Line::from(vec![Span::styled(if i == 0 { "  ✖ " } else { "    " }, fg(RED)), Span::styled(row, fg(RED))]));
+            }
+        }
+    }
+    out
+}
+
 fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut last_small = false;
+    let compact = app.ui.compact();
+    let w16 = w as u16;
+    let len = app.items.len();
     for (idx, item) in app.items.iter().enumerate() {
         match item {
             Item::Tool { .. } if app.ui.hidden("transcript.tool") => continue,
@@ -443,74 +572,28 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
             _ => {}
         }
         let small = matches!(item, Item::Tool { .. } | Item::Note { .. } | Item::Run(_));
-        if !out.is_empty() && !(small && last_small) && !app.ui.compact() {
+        if !out.is_empty() && !(small && last_small) && !compact {
             out.push(Line::default());
         }
         last_small = small;
-        match item {
-            Item::User(text) => {
-                let inner = w.saturating_sub(3).max(1);
-                let bar = Span::styled("┃", on(CLAY, NIGHT));
-                let blank = Line::from(vec![bar.clone(), Span::styled(" ".repeat(w.saturating_sub(1)), on(PAPER, NIGHT))]);
-                out.push(blank.clone());
-                for row in wrap_plain(text, inner) {
-                    let pad = inner.saturating_sub(width(&row));
-                    out.push(Line::from(vec![bar.clone(), Span::styled(format!(" {}{} ", row, " ".repeat(pad)), on(PAPER, NIGHT))]));
-                }
-                out.push(blank);
+        let active_stream = app.streaming && idx + 1 == len;
+        let fp = if active_stream { None } else { item_fingerprint(item) };
+        if let Some(hash) = fp {
+            let hit = app
+                .render_cache
+                .borrow()
+                .get(&idx)
+                .filter(|(cw, cc, ch, _)| *cw == w16 && *cc == compact && *ch == hash)
+                .map(|(_, _, _, lines)| lines.clone());
+            if let Some(lines) = hit {
+                out.extend(lines);
+                continue;
             }
-            Item::Reply(text) => {
-                for mut line in markdown(text, w.saturating_sub(4).max(1)) {
-                    line.spans.insert(0, Span::raw("  "));
-                    out.push(line);
-                }
-            }
-            Item::Tool { name, detail, state, summary, edit, .. } => {
-                let (icon, colour) = match state {
-                    ToolState::Running => (spinner(app), CLAY),
-                    ToolState::Done => ("●", SEA),
-                    ToolState::Failed => ("●", RED),
-                };
-                let room = w.saturating_sub(width(name) + 8);
-                out.push(Line::from(vec![Span::raw("  "), Span::styled(icon, fg(colour)), Span::raw(" "), Span::styled(name.clone(), bold(PAPER)),
-                                         Span::raw("  "), Span::styled(clip(&tilde_all(detail), room), fg(ASH))]));
-                if let (Some(e), ToolState::Done) = (edit, state) {
-                    // A file change shows the file and the real counts of added and removed lines.
-                    let counts = format!(" +{} \u{2212}{}", e.added, e.removed);
-                    let path = clip(&tilde_all(&e.path), w.saturating_sub(8 + width(&counts)));
-                    out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(path, fg(ASH)),
-                                             Span::styled(format!(" +{}", e.added), bold(GREEN)), Span::styled(format!(" \u{2212}{}", e.removed), bold(RED))]));
-                    if e.open {
-                        for row in e.diff.iter().take(26) {
-                            let style = match row.chars().next() { Some('+') => fg(GREEN), Some('-') => fg(RED), _ => fg(DIM) };
-                            out.push(Line::from(vec![Span::raw("      "), Span::styled(clip(row, w.saturating_sub(8)), style)]));
-                        }
-                    }
-                } else if !summary.is_empty() {
-                    out.push(Line::from(vec![Span::styled("    ↳ ", fg(DIM)), Span::styled(clip(&tilde_all(summary), w.saturating_sub(8)), fg(DIM))]));
-                }
-            }
-            Item::Run(card) => {
-                let selected = app.run_sel_id() == Some(card.id.as_str());
-                out.extend(super::runs::lines(card, selected, spinner(app), w));
-            }
-            Item::Note { icon, label, text, colour } => {
-                let room = w.saturating_sub(width(label) + 8);
-                out.push(Line::from(vec![Span::raw("  "), Span::styled(*icon, fg(*colour)), Span::raw(" "), Span::styled(*label, bold(*colour)),
-                                         Span::raw("  "), Span::styled(clip(text, room), fg(ASH))]));
-            }
-            Item::Error(text) => {
-                // the broken thread of a failed turn, once, under the last error
-                if idx + 1 == app.items.len() && app.busy.is_none() {
-                    let rows = weave::frame(&weave::Params { look: Look::Error, tick: 0, width: w.saturating_sub(2), steps: 0, reduced: true, ascii: weave::ascii(&app.ctx.cfg) });
-                    if let Some(row) = rows.get(1).or_else(|| rows.first()) {
-                        out.push(Line::from(weave_line(row)));
-                    }
-                }
-                for (i, row) in wrap_plain(text, w.saturating_sub(6).max(1)).into_iter().enumerate() {
-                    out.push(Line::from(vec![Span::styled(if i == 0 { "  ✖ " } else { "    " }, fg(RED)), Span::styled(row, fg(RED))]));
-                }
-            }
+            let rendered = render_item(app, idx, item, w);
+            app.render_cache.borrow_mut().insert(idx, (w16, compact, hash, rendered.clone()));
+            out.extend(rendered);
+        } else {
+            out.extend(render_item(app, idx, item, w));
         }
     }
     if let Some(since) = app.busy.filter(|_| !app.streaming && !app.ui.hidden("transcript.loom")) {

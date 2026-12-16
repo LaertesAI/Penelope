@@ -19,7 +19,7 @@ pub struct ModuleGateResult {
     pub duration_ms: u64,
 }
 
-/// Runs compiler check (`py_compile`) + module integration test after all slots in a module pass.
+/// Runs language-appropriate syntax check + module integration test after all slots in a module pass.
 pub fn run_module_gate(work_root: &Path, skeleton: &ModuleSkeleton) -> ModuleGateResult {
     let started = Instant::now();
     let abs = work_root.join(&skeleton.file_path);
@@ -31,13 +31,109 @@ pub fn run_module_gate(work_root: &Path, skeleton: &ModuleSkeleton) -> ModuleGat
             duration_ms: started.elapsed().as_millis() as u64,
         };
     }
-    let test_res = execute_python_test(work_root, &skeleton.file_path, &skeleton.module_integration_test);
+    let ext = Path::new(&skeleton.file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let test_res = if ext == "py" {
+        execute_python_test(work_root, &skeleton.file_path, &skeleton.module_integration_test)
+    } else {
+        crate::triangle::repair::verify_non_python_module(
+            work_root,
+            &skeleton.file_path,
+            &skeleton.module_integration_test,
+        )
+    };
     ModuleGateResult {
         passed: test_res.passed,
-        compiler_ok: true,
+        compiler_ok: test_res.passed,
         output: test_res.output,
         duration_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// Runs a deterministic external shell check (e.g. `--check "python3 -m unittest test_ledger.py"`) in `work_root`.
+pub fn run_external_check_cmd(work_root: &Path, check_cmd: &str) -> ModuleGateResult {
+    let started = Instant::now();
+    let trimmed = check_cmd.trim();
+    if trimmed.is_empty() {
+        return ModuleGateResult {
+            passed: true,
+            compiler_ok: true,
+            output: "no external check configured".into(),
+            duration_ms: 0,
+        };
+    }
+    #[cfg(windows)]
+    let out = Command::new("cmd")
+        .args(["/C", trimmed])
+        .current_dir(work_root)
+        .stdin(Stdio::null())
+        .output();
+    #[cfg(not(windows))]
+    let out = Command::new("sh")
+        .args(["-c", trimmed])
+        .current_dir(work_root)
+        .stdin(Stdio::null())
+        .output();
+
+    let dur = started.elapsed().as_millis() as u64;
+    match out {
+        Ok(o) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+            .trim()
+            .to_string();
+            let capped: String = combined.chars().take(2400).collect();
+            ModuleGateResult {
+                passed: o.status.success(),
+                compiler_ok: o.status.success(),
+                output: if capped.is_empty() {
+                    if o.status.success() {
+                        "external check passed".into()
+                    } else {
+                        "external check failed with no output".into()
+                    }
+                } else {
+                    capped
+                },
+                duration_ms: dur,
+            }
+        }
+        Err(e) => ModuleGateResult {
+            passed: false,
+            compiler_ok: false,
+            output: format!("failed to run external check `{trimmed}`: {e}"),
+            duration_ms: dur,
+        },
+    }
+}
+
+/// Runs `run_module_gate` and, when `external_check_cmd` is provided, runs syntax verification followed
+/// directly by the authoritative external repository check command.
+pub fn run_module_gate_with_check(
+    work_root: &Path,
+    skeleton: &ModuleSkeleton,
+    external_check_cmd: Option<&str>,
+) -> ModuleGateResult {
+    if let Some(cmd) = external_check_cmd.map(str::trim).filter(|c| !c.is_empty()) {
+        let started = Instant::now();
+        let abs = work_root.join(&skeleton.file_path);
+        if let Err(err) = validate_syntax_file(&abs) {
+            return ModuleGateResult {
+                passed: false,
+                compiler_ok: false,
+                output: err,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        return run_external_check_cmd(work_root, cmd);
+    }
+    run_module_gate(work_root, skeleton)
 }
 
 /// Extracts `self.<attr>` names and `AttributeError` field names from a failing traceback.
@@ -307,6 +403,7 @@ class Worker:
                 indent: "    ".into(),
                 description: "init event".into(),
                 unit_test_code: "".into(),
+                ..Default::default()
             },
             SlotSpec {
                 slot_id: "worker.py::Worker.cancel".into(),
@@ -317,6 +414,7 @@ class Worker:
                 indent: "    ".into(),
                 description: "set event".into(),
                 unit_test_code: "".into(),
+                ..Default::default()
             },
             SlotSpec {
                 slot_id: "worker.py::Worker.is_stopped".into(),
@@ -327,6 +425,7 @@ class Worker:
                 indent: "    ".into(),
                 description: "check event".into(),
                 unit_test_code: "".into(),
+                ..Default::default()
             },
         ];
 
@@ -342,5 +441,47 @@ AttributeError: 'bool' object has no attribute 'is_set'"#;
             "tracer must blame `cancel` (non-__init__ mutator), not `is_stopped`: {guilty:?}"
         );
         assert!(!guilty.contains(&"worker.py::Worker.is_stopped".to_string()));
+    }
+
+    #[test]
+    fn module_gate_validates_rust_files_without_invoking_python3() {
+        let dir = std::env::temp_dir().join(format!("penelope-gate-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("calc.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )
+        .unwrap();
+        let skel = ModuleSkeleton {
+            file_path: "calc.rs".into(),
+            header_imports: String::new(),
+            skeleton_code: String::new(),
+            slots: Vec::new(),
+            module_integration_test: "assert add(1, 2) == 3".into(),
+        };
+        let gate = run_module_gate(&dir, &skel);
+        assert!(gate.passed, "expected Rust syntax gate to pass: {}", gate.output);
+        assert!(gate.compiler_ok);
+
+        let fail_ext = run_module_gate_with_check(&dir, &skel, Some("exit 1"));
+        assert!(!fail_ext.passed, "failing external check must fail gate");
+        let pass_ext = run_module_gate_with_check(&dir, &skel, Some("true"));
+        assert!(pass_ext.passed, "passing external check must pass gate: {}", pass_ext.output);
+
+        // Even if the planner echoes a shell check command into module_integration_test on .py,
+        // `run_module_gate_with_check` validates Python syntax and defers execution to `external_check_cmd`.
+        std::fs::write(dir.join("ok.py"), "def f():\n    return 1\n").unwrap();
+        let py_skel = ModuleSkeleton {
+            file_path: "ok.py".into(),
+            header_imports: String::new(),
+            skeleton_code: String::new(),
+            slots: Vec::new(),
+            module_integration_test: "python3 -m unittest test_ok.py".into(),
+        };
+        let py_pass = run_module_gate_with_check(&dir, &py_skel, Some("python3 -c 'import ok; assert ok.f() == 1'"));
+        assert!(py_pass.passed, "external check must bypass shell string in module_integration_test: {}", py_pass.output);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

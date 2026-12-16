@@ -15,5 +15,6 @@ pub mod pipeline;
 pub mod protocol;
 pub mod repair;
 pub mod roles;
+pub mod router;
 pub mod slots;
 pub mod store;

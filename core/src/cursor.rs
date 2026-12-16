@@ -304,12 +304,26 @@ pub fn input_allowed(ctx: &Ctx, what: &str) -> Result<(), String> {
 // The live cursor file, drawn by the desktop app.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// `state/cursor.json`: where the cursor is, who moves it, and whether this was a click.
+/// `state/cursor.json` and `state/cursors/<slug>.json`: where each actor's cursor is and whether it clicked.
 pub fn write_cursor_file(x: i64, y: i64, click: bool) {
     let a = current();
-    let v = json!({"x": x, "y": y, "label": a.label, "actor": a.kind, "agent": if a.kind == "agent" { a.name.clone() } else { String::new() },
-                   "display": a.display.clone().unwrap_or_else(|| "user".to_string()), "click": click, "ts": unix_ms() as u64});
-    write_json_atomic(&crate::autoroute::state_dir().join("cursor.json"), &v);
+    let slug = a.slug();
+    let coord_space = if cfg!(windows) { "physical" } else { "logical" };
+    let v = json!({
+        "x": x,
+        "y": y,
+        "label": a.label,
+        "actor": a.kind,
+        "agent": if a.kind == "agent" { a.name.clone() } else { String::new() },
+        "slug": slug,
+        "display": a.display.clone().unwrap_or_else(|| "user".to_string()),
+        "coord_space": coord_space,
+        "click": click,
+        "ts": unix_ms() as u64,
+    });
+    let state_dir = crate::autoroute::state_dir();
+    write_json_atomic(&state_dir.join("cursors").join(format!("{}.json", slug)), &v);
+    write_json_atomic(&state_dir.join("cursor.json"), &v);
 }
 
 /// Where the pointer is on `display` (xdotool) or, without one, on the real desktop.
@@ -416,7 +430,13 @@ fn run(ctx: &Ctx, x: i64, y: i64, label: &str, click: bool) -> Result<String, St
     let (moved_x, moved_y) = platform_move(ctx, x, y, click)?;
     if let Some((got_x, got_y)) = crate::platform::pointer_position() {
         if (got_x - moved_x).abs() > 2 || (got_y - moved_y).abs() > 2 {
-            return Err(format!("NOT moved. The command ran but the pointer stayed at {}, {} (Wayland?). Install ydotool with a running ydotoold, or set cursor.command.", got_x, got_y));
+            #[cfg(target_os = "linux")]
+            let hint = " (Wayland?). Install ydotool with a running ydotoold, or set cursor.command.";
+            #[cfg(target_os = "macos")]
+            let hint = ". Grant Accessibility permission or install cliclick.";
+            #[cfg(windows)]
+            let hint = ". Check UIPI/elevation or DPI scaling permissions.";
+            return Err(format!("NOT moved. The command ran but the pointer stayed at {}, {}{}", got_x, got_y, hint));
         }
     }
     write_cursor_file(moved_x, moved_y, click);
@@ -466,8 +486,8 @@ pub fn move_to(ctx: &Ctx, x: i64, y: i64, label: &str) -> Option<String> {
 pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
     let x = args["x"].as_i64().unwrap_or(0);
     let y = args["y"].as_i64().unwrap_or(0);
-    if !(0..=100_000).contains(&x) || !(0..=100_000).contains(&y) {
-        return Err("NOT moved. Give x and y in screen pixels.".to_string());
+    if !(-32_768..=100_000).contains(&x) || !(-32_768..=100_000).contains(&y) {
+        return Err("NOT moved. Give x and y in screen pixels (-32768..100000).".to_string());
     }
     let label = args["label"].as_str().unwrap_or("");
     run(ctx, x, y, label, args["click"].as_bool().unwrap_or(false))

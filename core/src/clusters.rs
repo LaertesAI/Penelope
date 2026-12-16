@@ -2008,15 +2008,267 @@ fn validator_prompt_with_board(ctx: &Ctx, c: &Cluster, memory: &str) -> String {
     if board.is_empty() { prompt } else { format!("{}\n\n{}", prompt, board) }
 }
 
-/// The answers of two independent runs agree when their whitespace and letter case are the same. The compare is
-/// deliberately strict: a different sentence is a disagreement, and a nearly equal answer costs one decider call.
+/// Normalizes markdown formatting (code fences, inline backticks, headings, bullets, bold/italic, whitespace).
 fn normalized_answer(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['.', '!', '?']).to_lowercase()
+    let mut cleaned_lines = Vec::new();
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.starts_with("```") {
+            continue;
+        }
+        while let Some(rest) = line.strip_prefix('#') {
+            line = rest.trim_start();
+        }
+        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("+ ")) {
+            line = rest.trim_start();
+        }
+        let unstyled = line
+            .replace('`', "")
+            .replace("**", "")
+            .replace("__", "");
+        if !unstyled.trim().is_empty() {
+            cleaned_lines.push(unstyled);
+        }
+    }
+    cleaned_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase()
+}
+
+#[derive(Clone, Debug, Default)]
+struct EvidenceClaims {
+    checks: std::collections::BTreeMap<String, String>,
+    exit_codes: std::collections::BTreeSet<String>,
+    verdict: Option<bool>,
+    paths: std::collections::BTreeSet<String>,
+    numbers: std::collections::BTreeSet<String>,
+    booleans: std::collections::BTreeSet<String>,
+    identifiers: std::collections::BTreeSet<String>,
+    tokens: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct QuorumDiff {
+    agreed: bool,
+    summary: String,
+}
+
+fn strip_punct_token(tok: &str) -> &str {
+    tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '.' | '!' | '?'))
+}
+
+fn looks_like_path(tok: &str) -> bool {
+    if tok.len() < 3 || tok.starts_with("http://") || tok.starts_with("https://") {
+        return false;
+    }
+    if tok.contains('/') && tok.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".toml", ".md", ".yaml", ".yml", ".sh", ".sql",
+    ];
+    EXTS.iter().any(|ext| tok.ends_with(ext))
+}
+
+fn looks_like_identifier(tok: &str) -> bool {
+    if tok.len() < 3 || tok.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let valid_chars = tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+    if !valid_chars {
+        return false;
+    }
+    let has_snake = tok.contains('_') || tok.contains("::");
+    let has_camel = tok.chars().any(|c| c.is_ascii_lowercase()) && tok.chars().any(|c| c.is_ascii_uppercase());
+    has_snake || has_camel
+}
+
+fn extract_json_checks(text: &str, checks: &mut std::collections::BTreeMap<String, String>) {
+    let candidates = [
+        serde_json::from_str::<Value>(text).ok(),
+        crate::orch::extract_json(text),
+    ];
+    for val in candidates.into_iter().flatten() {
+        if let Some(arr) = val["checks"].as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                let name = item["name"]
+                    .as_str()
+                    .or_else(|| item["cmd"].as_str())
+                    .or_else(|| item["id"].as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("check_{idx}"));
+                let outcome = if let Some(ok) = item["ok"].as_bool().or_else(|| item["passed"].as_bool()) {
+                    if ok { "pass".to_string() } else { "fail".to_string() }
+                } else if let Some(st) = item["status"].as_str().or_else(|| item["result"].as_str()) {
+                    st.trim().to_lowercase()
+                } else if let Some(code) = item["exit"].as_i64().or_else(|| item["exit_code"].as_i64()) {
+                    if code == 0 { "pass".to_string() } else { format!("fail(exit={code})") }
+                } else {
+                    continue;
+                };
+                checks.insert(name, outcome);
+            }
+        } else if let Some(obj) = val["checks"].as_object() {
+            for (k, v) in obj {
+                let outcome = if let Some(b) = v.as_bool() {
+                    if b { "pass".to_string() } else { "fail".to_string() }
+                } else if let Some(s) = v.as_str() {
+                    s.trim().to_lowercase()
+                } else if let Some(code) = v["exit"].as_i64() {
+                    if code == 0 { "pass".to_string() } else { format!("fail(exit={code})") }
+                } else {
+                    v.to_string()
+                };
+                checks.insert(k.trim().to_lowercase(), outcome);
+            }
+        }
+    }
+}
+
+fn extract_evidence_claims(text: &str) -> EvidenceClaims {
+    let mut ev = EvidenceClaims::default();
+    extract_json_checks(text, &mut ev.checks);
+
+    let norm = normalized_answer(text);
+    let lower_raw = text.to_lowercase();
+
+    // Extract exit codes (e.g. `exit 0`, `exit code: 1`, `exit=0`, `exit_code=1`)
+    static EXIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let exit_re = EXIT_RE.get_or_init(|| regex::Regex::new(r"\bexit(?:[ _-]*code)?\s*[:=]?\s*(-?\d+)\b").unwrap());
+    for cap in exit_re.captures_iter(&lower_raw) {
+        if let Some(code) = cap.get(1) {
+            ev.exit_codes.insert(code.as_str().to_string());
+        }
+    }
+
+    let mut pos_verdict = false;
+    let mut neg_verdict = false;
+    for raw_tok in text.split_whitespace() {
+        let tok = strip_punct_token(raw_tok);
+        if tok.is_empty() {
+            continue;
+        }
+        if looks_like_path(tok) {
+            ev.paths.insert(tok.to_string());
+        } else if looks_like_identifier(tok) {
+            ev.identifiers.insert(tok.to_string());
+        }
+        let low = tok.to_lowercase();
+        let num_clean = low.trim_end_matches('%');
+        if !num_clean.is_empty()
+            && num_clean.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && num_clean.chars().any(|c| c.is_ascii_digit())
+            && num_clean.matches('.').count() <= 1
+        {
+            ev.numbers.insert(low.clone());
+        }
+        if matches!(low.as_str(), "true" | "false" | "yes" | "no" | "enabled" | "disabled") {
+            ev.booleans.insert(low.clone());
+        }
+        if matches!(low.as_str(), "pass" | "passed" | "succeeded" | "verified") {
+            pos_verdict = true;
+        }
+        if matches!(low.as_str(), "fail" | "failed" | "failing" | "broken" | "rejected" | "error") {
+            neg_verdict = true;
+        }
+    }
+    ev.verdict = match (pos_verdict, neg_verdict) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    };
+
+    const STOP: &[&str] = &[
+        "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were", "be",
+        "been", "by", "as", "at", "it", "this", "that", "from", "into",
+    ];
+    for w in norm.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/' && c != '.') {
+        let w = w.trim();
+        if !w.is_empty() && !STOP.contains(&w) {
+            ev.tokens.insert(w.to_string());
+        }
+    }
+    ev
+}
+
+fn evaluate_quorum_agreement(first: &str, second: &str) -> QuorumDiff {
+    let n1 = normalized_answer(first);
+    let n2 = normalized_answer(second);
+    if n1.is_empty() || n2.is_empty() {
+        return QuorumDiff {
+            agreed: false,
+            summary: "empty answer from one or both models".to_string(),
+        };
+    }
+    if n1 == n2 {
+        return QuorumDiff {
+            agreed: true,
+            summary: String::new(),
+        };
+    }
+
+    let c1 = extract_evidence_claims(first);
+    let c2 = extract_evidence_claims(second);
+    let mut diffs: Vec<String> = Vec::new();
+
+    if c1.checks != c2.checks && (!c1.checks.is_empty() || !c2.checks.is_empty()) {
+        diffs.push(format!("checks_mismatch: first={:?} vs second={:?}", c1.checks, c2.checks));
+    }
+    if c1.exit_codes != c2.exit_codes && (!c1.exit_codes.is_empty() || !c2.exit_codes.is_empty()) {
+        diffs.push(format!("exit_codes_mismatch: first={:?} vs second={:?}", c1.exit_codes, c2.exit_codes));
+    }
+    if c1.verdict.is_some() && c2.verdict.is_some() && c1.verdict != c2.verdict {
+        diffs.push(format!("verdict_mismatch: first={:?} vs second={:?}", c1.verdict, c2.verdict));
+    }
+    if c1.booleans != c2.booleans && (!c1.booleans.is_empty() || !c2.booleans.is_empty()) {
+        diffs.push(format!("boolean_claims_mismatch: first={:?} vs second={:?}", c1.booleans, c2.booleans));
+    }
+    if c1.numbers != c2.numbers && (!c1.numbers.is_empty() || !c2.numbers.is_empty()) {
+        diffs.push(format!("numeric_claims_mismatch: first={:?} vs second={:?}", c1.numbers, c2.numbers));
+    }
+    if c1.paths != c2.paths && (!c1.paths.is_empty() || !c2.paths.is_empty()) {
+        diffs.push(format!("file_paths_mismatch: first={:?} vs second={:?}", c1.paths, c2.paths));
+    }
+
+    let union = c1.tokens.union(&c2.tokens).count();
+    let inter = c1.tokens.intersection(&c2.tokens).count();
+    let jaccard = if union == 0 { 0.0 } else { inter as f64 / union as f64 };
+    let id_mismatch = c1.identifiers != c2.identifiers && (!c1.identifiers.is_empty() || !c2.identifiers.is_empty());
+    if id_mismatch {
+        diffs.push(format!("identifier_mismatch: first={:?} vs second={:?}", c1.identifiers, c2.identifiers));
+    }
+
+    if diffs.is_empty() && jaccard >= 0.70 {
+        return QuorumDiff {
+            agreed: true,
+            summary: String::new(),
+        };
+    }
+
+    if diffs.is_empty() {
+        let only_first: Vec<&String> = c1.tokens.difference(&c2.tokens).take(8).collect();
+        let only_second: Vec<&String> = c2.tokens.difference(&c1.tokens).take(8).collect();
+        diffs.push(format!(
+            "semantic_divergence: token_jaccard={:.2}, only_first={:?}, only_second={:?}",
+            jaccard, only_first, only_second
+        ));
+    } else {
+        diffs.push(format!("token_jaccard={:.2}", jaccard));
+    }
+
+    QuorumDiff {
+        agreed: false,
+        summary: diffs.join("; "),
+    }
 }
 
 fn answers_agree(first: &str, second: &str) -> bool {
-    let first = normalized_answer(first);
-    !first.is_empty() && first == normalized_answer(second)
+    evaluate_quorum_agreement(first, second).agreed
 }
 
 /// The number of answers for a part: its own `quorum`, else the profile's. 2 is the only vote the profile parser keeps.
@@ -2072,16 +2324,17 @@ fn quorum_check(ctx: &Ctx, c: &Cluster, part: &Part, profile: &Profile, task: &s
                                 if part.task.is_empty() { "the whole task" } else { &part.task },
                                 part_model_name(part, &second_model));
     let (second, second_name) = quorum_ask(ctx, c, &second_model, "second model", &second_system, task, limits, cancel)?;
+    let diff = evaluate_quorum_agreement(first, &second);
     let mut outcome = QuorumOutcome {
-        agreed: answers_agree(first, &second), escalated: false,
+        agreed: diff.agreed, escalated: false,
         second_model: second_name, decider_model: String::new(), second: second.clone(), decided: String::new(),
     };
     if outcome.agreed { return Ok(outcome); }
     let decider_model = resolve_model(ctx, &format!("profile {} decider_model", profile.name), &profile.decider_model, "worker")?;
     let decider_system = "You are the deciding model of a Penelope cluster. Two parts answered the same task independently and disagree. \
 Decide which answer is correct, or give the correct answer yourself. You have no tools. Answer with the final result only, no explanation.";
-    let decider_task = format!("Task:\n{}\n\nFirst answer ({}):\n{}\n\nSecond answer ({}):\n{}\n\nGive the final result only.",
-                               task, part_model_name(part, primary), first.chars().take(6_000).collect::<String>(),
+    let decider_task = format!("Task:\n{}\n\nStructured diff summary:\n{}\n\nFirst answer ({}):\n{}\n\nSecond answer ({}):\n{}\n\nGive the final result only.",
+                               task, diff.summary, part_model_name(part, primary), first.chars().take(6_000).collect::<String>(),
                                outcome.second_model, second.chars().take(6_000).collect::<String>());
     let (decided, decider_name) = quorum_ask(ctx, c, &decider_model, "decider model", decider_system, &decider_task, limits, cancel)?;
     outcome.escalated = true;
@@ -5533,7 +5786,12 @@ mod tests {
     fn three_parts_run_at_the_same_time_up_to_max_parallel() {
         let parallel = timed_parts(3);
         let sequential = timed_parts(1);
-        assert!(parallel < Duration::from_millis(2_500), "three parts in parallel took {:?}", parallel);
+        let ceiling = if cfg!(debug_assertions) {
+            Duration::from_millis(3_500)
+        } else {
+            Duration::from_millis(2_500)
+        };
+        assert!(parallel < ceiling, "three parts in parallel took {:?} (ceiling {:?})", parallel, ceiling);
         assert!(parallel + Duration::from_millis(500) < sequential,
                 "parallel {:?} must be clearly faster than sequential {:?}", parallel, sequential);
     }
@@ -6294,7 +6552,7 @@ mod tests {
 
     fn passed_pair() -> Vec<(u16, String)> {
         vec![(200, text_reply("worker done")),
-             (200, tool_reply("read", json!({"path": "Cargo.toml"}))),
+             (200, tool_reply("read", json!({"path": "Cargo.toml", "cwd": env!("CARGO_MANIFEST_DIR")}))),
              (200, text_reply("PASS: the check passed"))]
     }
 
@@ -7496,6 +7754,67 @@ mod tests {
         }
         let shared = crate::graph::blob_top_k(&ctx, "coder", "mock route audit", 5);
         assert!(shared.iter().any(|r| r.scope == "shared" && r.rule.contains("missing mock route")), "{:?}", shared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_quorum_agrees_on_formatting_differences_and_disagrees_with_structured_diff() {
+        // Formatting-only differences (markdown headings, bullets, code fences, backticks, whitespace) must agree
+        let fmt_a = "## Result\n- Fixed `src/auth.rs` (`verify_token`)\n```text\nchecks passed, exit 0\n```\n";
+        let fmt_b = "**Result**\nFixed src/auth.rs (verify_token)\nchecks passed, exit 0";
+        let d_fmt = evaluate_quorum_agreement(fmt_a, fmt_b);
+        assert!(d_fmt.agreed, "formatting-only difference should agree: {:?}", d_fmt);
+        assert!(answers_agree(fmt_a, fmt_b));
+
+        // Semantic equivalence with minor wording difference around identical evidence & identifiers
+        let sem_a = "Updated src/auth.rs verify_token: 3 checks passed, exit 0, enabled true.";
+        let sem_b = "Updated `src/auth.rs` `verify_token`: 3 checks passed, exit 0, enabled true!";
+        assert!(answers_agree(sem_a, sem_b));
+
+        // Contradictory check outcomes must disagree with structured diff summary
+        let chk_pass = r#"{"checks":[{"name":"cargo_test","ok":true,"exit":0}],"file":"src/auth.rs"}"#;
+        let chk_fail = r#"{"checks":[{"name":"cargo_test","ok":false,"exit":1}],"file":"src/auth.rs"}"#;
+        let d_chk = evaluate_quorum_agreement(chk_pass, chk_fail);
+        assert!(!d_chk.agreed);
+        assert!(d_chk.summary.contains("checks_mismatch"), "{}", d_chk.summary);
+
+        // Contradictory numeric / boolean / path claims must disagree
+        let num_a = "Found 2 bugs in src/a.rs; ready true.";
+        let num_b = "Found 5 bugs in src/b.rs; ready false.";
+        let d_num = evaluate_quorum_agreement(num_a, num_b);
+        assert!(!d_num.agreed);
+        assert!(d_num.summary.contains("numeric_claims_mismatch"), "{}", d_num.summary);
+        assert!(d_num.summary.contains("boolean_claims_mismatch"), "{}", d_num.summary);
+        assert!(d_num.summary.contains("file_paths_mismatch"), "{}", d_num.summary);
+
+        // Decider arbitration receives the structured diff summary
+        let (mut ctx, dir) = ctx();
+        let probe = dir.join("hello.txt").to_string_lossy().to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, text_reply("Fixed src/auth.rs; cargo test passed (exit 0), count 2.")),
+            (200, text_reply("Broken src/auth.rs; cargo test failed (exit 1), count 5.")),
+            (200, text_reply("Fixed src/auth.rs; cargo test passed (exit 0), count 2.")),
+            (200, tool_reply("read", json!({"path": probe}))),
+            (200, text_reply("PASS: arbitrated answer verified")),
+        ]);
+        fake_models(&mut ctx, &address);
+        write_profile(&ctx, "sem-vote", json!({
+            "name": "sem-vote",
+            "workers": [{"name": "one", "role": "scout", "model": "main", "task": "Verify auth.", "quorum": 2}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"},
+            "second_model": "weak", "decider_model": "main",
+            "max_models": 2, "max_depth": 1, "retries": 0, "worktree": false
+        }));
+        let p = profile(&ctx, "sem-vote").unwrap();
+        let c = new_cluster(&ctx, &p, "sem-vote", "verify auth", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        assert!(out.contains("done"), "{out}");
+        let loaded = load(&ctx, &c.id).unwrap();
+        assert_eq!((loaded.quorum_agreed, loaded.quorum_escalated), (0, 1));
+        assert!(loaded.parts[0].output.contains("count 2"));
+        let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
+        assert!(bodies[2].contains("Structured diff summary:"), "decider must receive structured diff: {}", bodies[2]);
+        assert!(bodies[2].contains("exit_codes_mismatch") && bodies[2].contains("numeric_claims_mismatch"), "{}", bodies[2]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

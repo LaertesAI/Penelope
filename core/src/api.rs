@@ -609,7 +609,7 @@ fn screen_command(ctx: &Ctx) -> Option<std::path::PathBuf> {
 pub fn screen_state(ctx: &Ctx) -> Value {
     let command = screen_command(ctx);
     let desktop = match ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off") { v @ ("ask" | "on") => v, _ => "off" };
-    let desktop_input = if ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") == "off" { "off" } else { "on" };
+    let desktop_input = match ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") { v @ ("ask" | "on") => v, _ => "off" };
     let wayland = std::env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
     // Wayland takes ydotool; X11 takes xdotool (the order `cursor` uses).
     let input_tool = if cfg!(target_os = "linux") {
@@ -650,12 +650,13 @@ pub fn screen_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
         paths.push(&["screencodec", "desktop"]);
     }
     if let Some(v) = patch.get("desktop_input").filter(|v| !v.is_null()) {
-        let on = match (v.as_str(), v.as_bool()) {
-            (Some("on"), _) | (_, Some(true)) => true,
-            (Some("off"), _) | (_, Some(false)) => false,
-            _ => return Err("desktop_input must be off or on".to_string()),
+        let mode = match (v.as_str(), v.as_bool()) {
+            (Some(x @ ("off" | "ask" | "on")), _) => x,
+            (_, Some(true)) => "on",
+            (_, Some(false)) => "off",
+            _ => return Err("desktop_input must be off, ask or on".to_string()),
         };
-        cfg["screencodec"]["desktop_input"] = json!(if on { "on" } else { "off" });
+        cfg["screencodec"]["desktop_input"] = json!(mode);
         paths.push(&["screencodec", "desktop_input"]);
     }
     if paths.is_empty() {
@@ -816,9 +817,11 @@ mod tests {
         assert!(saved["screencodec"]["command"].is_null(), "the command is not a key this screen writes: {}", saved);
         assert_eq!((screen_state(&ctx)["desktop"].as_str(), screen_state(&ctx)["desktop_input"].as_str()), (Some("ask"), Some("on")));
         assert!(screen_save(&mut ctx, &json!({"desktop": "view"})).unwrap_err().contains("off, ask or on"));
-        assert!(screen_save(&mut ctx, &json!({"desktop_input": "maybe"})).unwrap_err().contains("off or on"));
-        screen_save(&mut ctx, &json!({"desktop": "off"})).unwrap();
-        assert_eq!(screen_state(&ctx)["desktop"], "off");
+        assert!(screen_save(&mut ctx, &json!({"desktop_input": "maybe"})).unwrap_err().contains("off, ask or on"));
+        screen_save(&mut ctx, &json!({"desktop": "off", "desktop_input": "ask"})).unwrap();
+        assert_eq!((screen_state(&ctx)["desktop"].as_str(), screen_state(&ctx)["desktop_input"].as_str()), (Some("off"), Some("ask")));
+        screen_save(&mut ctx, &json!({"desktop_input": "off"})).unwrap();
+        assert_eq!(screen_state(&ctx)["desktop_input"], "off");
         screen_save(&mut ctx, &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

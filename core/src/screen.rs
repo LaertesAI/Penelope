@@ -20,11 +20,13 @@ use std::time::Duration;
 
 struct Bridge {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     rx: Receiver<(u64, Value)>,
     next: u64,
-    /// Command, arguments, hosts, image folders, desktop mode, display and actor. A change starts a new process.
+    /// Command, arguments, hosts, image folders, desktop mode, display. A change starts a new process.
     signature: String,
+    /// The `SDL_MCP_CONFIRM_DIR` passed when this bridge was spawned; shared by all actors using this bridge.
+    confirm_dir: PathBuf,
     tools: Vec<Value>,
 }
 
@@ -33,6 +35,7 @@ struct Bridge {
 /// supporting arbitrarily many concurrent cursors without multiplying processes.
 type Slot = Arc<Mutex<Option<Bridge>>>;
 static BRIDGES: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+static BRIDGE_CONFIRM_DIRS: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
 static SHARED_READ_CACHE: Mutex<Option<HashMap<String, (std::time::Instant, String)>>> = Mutex::new(None);
 
 const SHARED_READ_TTL: Duration = Duration::from_millis(750);
@@ -42,22 +45,53 @@ fn slot_for(signature: &str) -> Slot {
     map.get_or_insert_with(HashMap::new).entry(signature.to_string()).or_insert_with(|| Arc::new(Mutex::new(None))).clone()
 }
 
+/// Active `confirm_dir` for `(ctx, actor)`: uses the running bridge's `SDL_MCP_CONFIRM_DIR` when a bridge
+/// for its signature is active (so multiple actors sharing one display share the same confirm directory),
+/// falling back to `confirm_dir_of(actor)` when no bridge is running.
+pub fn active_confirm_dir(ctx: &Ctx, actor: &Actor) -> PathBuf {
+    let sig = signature_of(ctx, actor);
+    if let Ok(guard) = BRIDGE_CONFIRM_DIRS.lock() {
+        if let Some(dir) = guard.as_ref().and_then(|m| m.get(&sig)) {
+            return dir.clone();
+        }
+    }
+    confirm_dir_of(actor)
+}
+
 /// Drops every running ScreenCodec process. The next call starts a new one.
 #[cfg(test)]
 pub fn reset() {
-    let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
-    *map = None;
+    let old = {
+        let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
+        map.take()
+    };
+    drop(old);
+    let mut dirs = BRIDGE_CONFIRM_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    *dirs = None;
+    let mut cache = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = None;
 }
 
 /// Drops the ScreenCodec processes of one display, when its Xvfb stops.
 fn close_display(display: &str) {
-    let tag = format!("|display={}|", display);
+    let suffix = format!("|display={}", display);
     let slots: Vec<Slot> = {
         let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_mut() else { return };
-        let keys: Vec<String> = m.keys().filter(|k| k.contains(&tag)).cloned().collect();
+        let keys: Vec<String> = m.keys().filter(|k| k.ends_with(&suffix)).cloned().collect();
         keys.iter().filter_map(|k| m.remove(k)).collect()
     };
+    if let Ok(mut dirs) = BRIDGE_CONFIRM_DIRS.lock() {
+        if let Some(d) = dirs.as_mut() {
+            d.retain(|k, _| !k.ends_with(&suffix));
+        }
+    }
+    let cache_prefix = format!("{}|", display);
+    if let Ok(mut cache) = SHARED_READ_CACHE.lock() {
+        if let Some(c) = cache.as_mut() {
+            c.retain(|k, _| !k.starts_with(&cache_prefix));
+        }
+    }
     for slot in slots {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -130,12 +164,24 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         cmd.env("SDL_MCP_SHOW", "1");
     }
     let cache_dir = shared_cache_dir();
+    let state_dir = crate::autoroute::state_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
+    let _ = std::fs::create_dir_all(&state_dir);
+    let actor_json = json!({
+        "kind": actor.kind,
+        "name": actor.name,
+        "label": actor.label,
+        "display": actor.display,
+        "slug": actor.slug(),
+    })
+    .to_string();
     cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
         .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
         .env("SDL_MCP_INPUT_CMD", input_cmd)
         .env("SDL_MCP_CACHE_DIR", &cache_dir)
         .env("SDL_MCP_CONFIRM_DIR", &confirm)
+        .env("PENELOPE_STATE_DIR", &state_dir)
+        .env("PENELOPE_ACTOR", &actor_json)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}", command, e))?;
     let input = child.stdin.take().ok_or("ScreenCodec has no stdin")?;
@@ -151,7 +197,15 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
             }
         }
     });
-    let mut bridge = Bridge { child, input, rx, next: 0, signature: signature_of(ctx, actor), tools: Vec::new() };
+    let mut bridge = Bridge {
+        child,
+        input: Some(input),
+        rx,
+        next: 0,
+        signature: signature_of(ctx, actor),
+        confirm_dir: confirm.clone(),
+        tools: Vec::new(),
+    };
     let hello = bridge.request("initialize", json!({
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "penelope", "version": env!("CARGO_PKG_VERSION")}
@@ -160,13 +214,17 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     bridge.notify("notifications/initialized", json!({}));
     let list = bridge.request("tools/list", json!({}), 30)?;
     bridge.tools = list["tools"].as_array().cloned().unwrap_or_default();
+    if let Ok(mut dirs) = BRIDGE_CONFIRM_DIRS.lock() {
+        dirs.get_or_insert_with(HashMap::new).insert(bridge.signature.clone(), bridge.confirm_dir.clone());
+    }
     Ok(bridge)
 }
 
 impl Bridge {
     fn write(&mut self, value: &Value) -> Result<(), String> {
-        writeln!(self.input, "{}", value).map_err(|e| format!("ScreenCodec stopped reading: {}", e))?;
-        self.input.flush().map_err(|e| e.to_string())
+        let stdin = self.input.as_mut().ok_or_else(|| "ScreenCodec stopped reading".to_string())?;
+        writeln!(stdin, "{}", value).map_err(|e| format!("ScreenCodec stopped reading: {}", e))?;
+        stdin.flush().map_err(|e| e.to_string())
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -208,6 +266,39 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        if let Ok(mut dirs) = BRIDGE_CONFIRM_DIRS.lock() {
+            if let Some(d) = dirs.as_mut() {
+                if d.get(&self.signature) == Some(&self.confirm_dir) {
+                    d.remove(&self.signature);
+                }
+            }
+        }
+        // Close stdin first so the child sees EOF and can shut down cleanly, waiting up to ~1s.
+        drop(self.input.take());
+        let wait_exited = |child: &mut Child, max: Duration| -> bool {
+            let deadline = std::time::Instant::now() + max;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return true,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        if wait_exited(&mut self.child, Duration::from_secs(1)) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .output();
+            if wait_exited(&mut self.child, Duration::from_millis(300)) {
+                return;
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -247,7 +338,8 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
         return Err("NOT done. Give the ScreenCodec tool name.".to_string());
     }
     let actor = crate::cursor::current();
-    let cache_key = format!("{}|{}|{}", actor.display.as_deref().unwrap_or("default"), name, args);
+    let sig = signature_of(ctx, &actor);
+    let cache_key = format!("{}|{}|{}|{}", actor.display.as_deref().unwrap_or("default"), sig, name, args);
     let is_read = matches!(name, "screen" | "desktop")
         && !args["full"].as_bool().unwrap_or(false)
         && args["code"].as_str().unwrap_or("").is_empty();
@@ -261,12 +353,6 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
             }
         }
     }
-    if is_mutating {
-        let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = map.as_mut() {
-            m.clear();
-        }
-    }
 
     let out = with_bridge(ctx, &mut |b| {
         if !b.tools.iter().any(|t| t["name"].as_str() == Some(name)) {
@@ -276,11 +362,24 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
         b.call(name, args.clone())
     });
 
-    if is_read {
+    if is_mutating {
+        let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut() {
+            m.clear();
+        }
+    } else if is_read {
         if let Ok(ref txt) = out {
-            let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            map.get_or_insert_with(HashMap::new)
-                .insert(cache_key, (std::time::Instant::now(), txt.clone()));
+            let trimmed = txt.trim_start();
+            let uncacheable = trimmed.starts_with("NOT ")
+                || trimmed.starts_with("Blocked")
+                || txt.contains("NOT captured")
+                || txt.contains("NOT clicked")
+                || txt.contains("Blocked");
+            if !uncacheable {
+                let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_or_insert_with(HashMap::new)
+                    .insert(cache_key, (std::time::Instant::now(), txt.clone()));
+            }
         }
     }
     out
@@ -505,12 +604,20 @@ pub fn waiting_from_answer(answer: &str) -> Option<Waiting> {
         Some((key.to_string(), rest.trim().to_string()))
     };
     let lines: Vec<(String, String)> = answer.lines().filter_map(server).collect();
-    let i = lines.iter().position(|(_, t)| t.starts_with("NOT clicked. This click needs the user's confirmation (")
-        || t.starts_with("NOT clicked. A click on the real screen needs the user's approval"))?;
+    let i = lines.iter().position(|(_, t)| {
+        t.starts_with("NOT clicked. This click needs the user's confirmation (")
+            || t.starts_with("NOT clicked. A click on the real screen needs the user's approval")
+            || t.starts_with("NOT captured.")
+            || t.starts_with("NOT started.")
+    })?;
     let (key, head) = &lines[i];
     let inner = head.find('(').and_then(|a| head.rfind(')').filter(|b| *b > a).map(|b| head[a + 1..b].to_string()));
     let (risk, reason) = if head.starts_with("NOT clicked. A click on the real screen") {
         ("desktop click".to_string(), inner.unwrap_or_else(|| "mode ask".to_string()))
+    } else if head.starts_with("NOT captured.") {
+        ("desktop capture".to_string(), inner.unwrap_or_else(|| "mode ask".to_string()))
+    } else if head.starts_with("NOT started.") {
+        ("desktop watch".to_string(), inner.unwrap_or_else(|| "mode ask".to_string()))
     } else {
         let inner = inner.unwrap_or_default();
         match (inner.strip_prefix("risk class: "), inner.strip_prefix("reason: ")) {
@@ -645,7 +752,7 @@ fn person_answer(actor: &Actor, p: &Pending) -> Option<bool> {
 }
 
 fn confirm_gate(ctx: &Ctx, actor: &Actor, code: &str) -> Result<(), String> {
-    let dir = confirm_dir_of(actor);
+    let dir = active_confirm_dir(ctx, actor);
     let actor_for_ask = actor.clone();
     confirm_gate_in(ctx, &dir, actor, code, &mut |p| person_answer(&actor_for_ask, p))
 }
@@ -758,13 +865,76 @@ pub struct Elem {
     pub text: String,
 }
 
+/// Inverse of `sdl_nonce.escape`: decodes `\\`, `\"`, `\u{hex}`, and strips trailing `\+N` truncation markers.
+fn unescape_sdl_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            '\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 2;
+            }
+            'u' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+                if let Some(close_rel) = chars[i + 3..].iter().position(|&c| c == '}') {
+                    let hex: String = chars[i + 3..i + 3 + close_rel].iter().collect();
+                    if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            out.push(ch);
+                            i += 4 + close_rel;
+                            continue;
+                        }
+                    }
+                }
+                out.push('\\');
+                i += 1;
+            }
+            '+' if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() => {
+                let mut j = i + 2;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                // Truncation suffix `\+N` indicates trimmed characters, not literal text.
+                i = j;
+            }
+            _ => {
+                out.push('\\');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The elements of a desktop capture. The id is the word before the `@x,y` place; a capture without places (level
 /// lean) puts the id as the last word with letters and digits before the text.
 pub fn parse_elements(capture: &str) -> Vec<Elem> {
     let mut out = Vec::new();
     for line in capture.lines() {
+        if line
+            .split_whitespace()
+            .next()
+            .map(|tok| tok.ends_with(".mcp"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let (left, text) = match line.split_once(": ") {
-            Some((l, t)) => (l, t.trim().trim_matches('"').to_string()),
+            Some((l, t)) => {
+                let t = t.trim();
+                let inner = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(t);
+                (l, unescape_sdl_text(inner))
+            }
             None => (line, String::new()),
         };
         let words: Vec<&str> = left.split_whitespace().collect();
@@ -813,18 +983,39 @@ fn remember_places(actor: &Actor, text: &str) {
     all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
 }
 
+/// Parses `@x,y` coordinates emitted in ScreenCodec's confirmation reply (e.g. `clicked button1 @420,315 ...`).
+fn parse_clicked_coords(said: &str) -> Option<(i64, i64)> {
+    for tok in said.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('@') {
+            if let Some((xs, ys)) = rest.split_once(',') {
+                let yc = ys.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-');
+                if let (Ok(x), Ok(y)) = (xs.parse::<i64>(), yc.parse::<i64>()) {
+                    return Some((x, y));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn click_succeeded(said: &str) -> bool {
+    !said.contains("NOT clicked.") && !said.contains("Blocked.")
+}
+
 /// The pixel of an element on the agent's display (the place is 0 to 999 of the display size).
 fn place_of(actor: &Actor, id: &str) -> Option<(i64, i64)> {
-    let display = actor.display.as_ref()?;
     let (x, y) = PLACES.lock().ok()?.as_ref()?.get(&actor.slug())?.get(id).copied()?;
-    let mut cmd = Command::new("xdotool");
-    cmd.arg("getdisplaygeometry");
-    crate::cursor::on_x_display(&mut cmd, display);
-    let out = cmd.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
-    let (w, h) = (it.next()?, it.next()?);
-    Some((x * w / 1000, y * h / 1000))
+    if let Some(display) = actor.display.as_ref() {
+        let mut cmd = Command::new("xdotool");
+        cmd.arg("getdisplaygeometry");
+        crate::cursor::on_x_display(&mut cmd, display);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
+        let (w, h) = (it.next()?, it.next()?);
+        return Some((x * w / 1000, y * h / 1000));
+    }
+    None
 }
 
 fn token_limit(len: usize) -> usize {
@@ -887,17 +1078,17 @@ pub fn desktop_click_text(ctx: &Ctx, find: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// The extra arguments of an input action. `look` says whether ScreenCodec sends a new screen at all; `level`
-/// defaults to compact, which is much shorter than the full screen that ScreenCodec sends by default.
+/// defaults to full so page element IDs and labels stay complete after input actions.
 fn input_extra(args: &Value, mut body: Value) -> Value {
     if let Some(look) = args["look"].as_bool() {
         body["look"] = json!(look);
     }
-    body["level"] = json!(args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("compact"));
+    body["level"] = json!(args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("full"));
     body
 }
 
 /// The ScreenCodec tools that a raw `call` may use: they look and change nothing.
-const READ_ONLY_TOOLS: [&str; 3] = ["screen", "zoom", "image"];
+const READ_ONLY_TOOLS: [&str; 6] = ["screen", "zoom", "zoom_dirty", "image", "desktop_watch", "video"];
 
 /// The tool `screen`. The actions map onto the real tools of ScreenCodec 0.8.1. `click`, `type` and `select` take the
 /// element id from the last snapshot, which is what the click check compares; x and y only move Penelope's cursor and
@@ -908,7 +1099,7 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
     let out = tool_inner(ctx, args, &actor);
     if let Ok(text) = &out {
         if let Some(w) = waiting_from_answer(text) {
-            remember_waiting(&confirm_dir_of(&actor), w);
+            remember_waiting(&active_confirm_dir(ctx, &actor), w);
         }
     }
     if actor.display.is_some() && args["action"].as_str() != Some("tools") {
@@ -930,8 +1121,8 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         }
         "open" => {
             let url = args["url"].as_str().unwrap_or("");
-            if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("about:")) {
-                return Err("NOT done. open needs an http or https address.".to_string());
+            if !(url.starts_with("http://") || url.starts_with("https://") || url == "about:blank") {
+                return Err("NOT done. open needs an http, https, or about:blank address.".to_string());
             }
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
@@ -939,7 +1130,11 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             Ok(if said.trim().is_empty() { format!("opened {}", url) } else { said })
         }
         "snapshot" => {
-            let said = call(ctx, "screen", with_level(json!({})))?;
+            let mut body = with_level(json!({}));
+            if let Some(legend) = args["legend"].as_bool() {
+                body["legend"] = json!(legend);
+            }
+            let said = call(ctx, "screen", body)?;
             remember_places(actor, &said);
             let mut out = if said.trim().is_empty() { "the snapshot is empty".to_string() } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
@@ -957,7 +1152,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let spot = given.or_else(|| place_of(actor, &id));
             let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
             remember_places(actor, &said);
-            crate::cursor::note_click(spot);
+            if click_succeeded(&said) {
+                crate::cursor::note_click(spot.or_else(|| parse_clicked_coords(&said)));
+            }
             Ok(format!("{}{}", moved.map(|m| format!("{} · ", m)).unwrap_or_default(), said))
         }
         "type" => {
@@ -995,6 +1192,39 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             call(ctx, "image", with_level(json!({"path": path})))
         }
+        "video" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if path.is_empty() {
+                return Err("NOT done. video needs the path of a video or frame folder inside SDL_MCP_IMAGE_DIRS.".to_string());
+            }
+            let mut body = json!({ "path": path });
+            if let Some(fps) = args["fps"].as_f64() { body["fps"] = json!(fps); }
+            if let Some(mf) = args["max_frames"].as_i64() { body["max_frames"] = json!(mf); }
+            if let Some(budget) = args["budget"].as_i64() { body["budget"] = json!(budget); }
+            if let Some(mode) = args["mode"].as_str().filter(|m| !m.is_empty()) { body["mode"] = json!(mode); }
+            if let Some(vlm) = args["use_vision_model"].as_bool() { body["use_vision_model"] = json!(vlm); }
+            if let Some(ocr) = args["ocr"].as_bool() { body["ocr"] = json!(ocr); }
+            call(ctx, "video", body)
+        }
+        "zoom_dirty" => {
+            let mut body = json!({});
+            if let Some(mc) = args["max_crops"].as_i64() { body["max_crops"] = json!(mc); }
+            call(ctx, "zoom_dirty", body)
+        }
+        "watch" => {
+            crate::cursor::input_allowed(ctx, "Watching the desktop")?;
+            let mut body = json!({});
+            if let Some(sec) = args["seconds"].as_f64() { body["seconds"] = json!(sec); }
+            if let Some(fps) = args["fps"].as_f64() { body["fps"] = json!(fps); }
+            if let Some(scope) = args["scope"].as_str().filter(|s| !s.is_empty()) { body["scope"] = json!(scope); }
+            if let Some(monitor) = args["monitor"].as_str().filter(|m| !m.is_empty()) { body["monitor"] = json!(monitor); }
+            if let Some(budget) = args["budget"].as_i64() { body["budget"] = json!(budget); }
+            if let Some(code) = args["code"].as_str().filter(|c| !c.is_empty()) {
+                confirm_gate(ctx, actor, code)?;
+                body["code"] = json!(code);
+            }
+            call(ctx, "desktop_watch", body)
+        }
         "desktop" => {
             // A capture of the real screen with input switched on is the first step of a click: it needs the release.
             let input_on = actor.display.is_none() && ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") != "off";
@@ -1002,8 +1232,11 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 crate::cursor::input_allowed(ctx, "A desktop capture with input")?;
             }
             let mut body = with_level(json!({}));
-            for key in ["scope", "find", "code", "ids"] {
+            for key in ["scope", "monitor", "find", "code", "ids"] {
                 if let Some(v) = args[key].as_str().filter(|v| !v.is_empty()) { body[key] = json!(v); }
+            }
+            if let Some(code) = args["code"].as_str().filter(|c| !c.is_empty()) {
+                confirm_gate(ctx, actor, code)?;
             }
             if args["full"].as_bool() == Some(true) { body["full"] = json!(true); }
             call(ctx, "desktop", body)
@@ -1017,7 +1250,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 body["code"] = json!(code);
             }
             let said = call(ctx, "desktop_click", body)?;
-            crate::cursor::note_click(None);
+            if click_succeeded(&said) {
+                crate::cursor::note_click(parse_clicked_coords(&said));
+            }
             Ok(said)
         }
         "confirm" => {
@@ -1028,7 +1263,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             confirm_gate(ctx, actor, code)?;
             let said = call(ctx, "confirm", input_extra(args, json!({"code": code, "summary": summary})))?;
-            crate::cursor::note_click(None);
+            if click_succeeded(&said) {
+                crate::cursor::note_click(parse_clicked_coords(&said));
+            }
             Ok(said)
         }
         "launch" => launch(ctx, actor, args),
@@ -1041,9 +1278,15 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                                     the release of the cursor and the confirm gate apply there.", READ_ONLY_TOOLS.join(", "), tool));
             }
             let arguments = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
+            if tool == "desktop_watch" {
+                crate::cursor::input_allowed(ctx, "Watching the desktop")?;
+                if let Some(code) = arguments["code"].as_str().filter(|c| !c.is_empty()) {
+                    confirm_gate(ctx, actor, code)?;
+                }
+            }
             call(ctx, tool, arguments)
         }
-        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, select, key, scroll, zoom, image, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
+        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, select, key, scroll, zoom, zoom_dirty, image, video, watch, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
     }
 }
 
@@ -1096,8 +1339,8 @@ for line in sys.stdin:
         let seen = tool(&ctx, &json!({"action": "snapshot", "question": "what is on the page?", "level": "lean"})).unwrap();
         assert!(seen.starts_with("screen:{\"level\": \"lean\"}") && seen.contains("question to answer"));
         let clicked = tool(&ctx, &json!({"action": "click", "id": "button1", "x": 12, "y": 34})).unwrap();
-        // after an input the screen is compact by default
-        assert_eq!(clicked, "click:{\"id\": \"button1\", \"level\": \"compact\"}");
+        // after an input the screen is full by default
+        assert_eq!(clicked, "click:{\"id\": \"button1\", \"level\": \"full\"}");
         let quick = tool(&ctx, &json!({"action": "type", "id": "f1", "text": "hi", "look": false, "level": "lean"})).unwrap();
         assert_eq!(quick, "type:{\"id\": \"f1\", \"level\": \"lean\", \"look\": false, \"text\": \"hi\"}");
         assert!(tool(&ctx, &json!({"action": "click", "x": 12, "y": 34})).unwrap_err().contains("needs the element id"));
@@ -1191,8 +1434,80 @@ for line in sys.stdin:
         close_display(":201");
         let two_again = { let _a = crate::cursor::enter(Actor::agent("two", Some(":202".into()))); ask(&ctx) };
         assert_eq!(two["pid"], two_again["pid"]);
+        let one_restarted = { let _a = crate::cursor::enter(Actor::agent("one", Some(":201".into()))); ask(&ctx) };
+        assert_ne!(one["pid"], one_restarted["pid"], "closed display :201 must restart with a new PID");
         std::env::remove_var("WAYLAND_DISPLAY");
         reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_actors_on_same_display_route_confirm_dir_to_shared_bridge() {
+        let state = crate::cursor::test_state("sharedconfirm");
+        reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-shared-confirm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-shared-confirm");
+        fs::write(&script, r#"#!/usr/bin/env python3
+import sys, json, os
+confirm_dir = os.environ["SDL_MCP_CONFIRM_DIR"]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    meth = m.get("method")
+    if meth == "initialize":
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}}
+    elif meth == "tools/list":
+        r = {"tools": [{"name": n, "description": n} for n in ["screen", "click", "confirm"]]}
+    elif meth == "tools/call":
+        name = m["params"]["name"]
+        if name == "click":
+            os.makedirs(confirm_dir, exist_ok=True)
+            with open(os.path.join(confirm_dir, "pending.json"), "w") as f:
+                json.dump({"code": "482913", "summary": "Send email", "risk": "sending messages", "reason": ""}, f)
+            text = "k1.mcp NOT clicked. This click needs the user's confirmation (risk class: sending messages).\nk1.mcp call confirm with code 482913."
+            r = {"content": [{"type": "text", "text": text}], "isError": False}
+        elif name == "confirm":
+            approved = open(os.path.join(confirm_dir, "approved")).read().strip()
+            r = {"content": [{"type": "text", "text": f"confirmed:{approved}:{confirm_dir}"}], "isError": False}
+        else:
+            r = {"content": [{"type": "text", "text": "ok"}], "isError": False}
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        ctx.cfg["screencodec"] = json!({"command": python, "args": script.display().to_string(), "hosts": "", "images": ""});
+        ctx.cfg["cursor"] = json!({"enabled": false});
+        crate::agents::save(&ctx, &crate::agents::parse("$blob-beta(role=worker,goal=\"mail\")").unwrap()).unwrap();
+        crate::agents::set_policy(&ctx, "blob-beta", "", "allow", "local", &[]).unwrap();
+
+        let alpha = Actor::agent("blob-alpha", Some(":215".into()));
+        let beta = Actor::agent("blob-beta", Some(":215".into()));
+        assert_eq!(signature_of(&ctx, &alpha), signature_of(&ctx, &beta));
+
+        // blob-alpha spawns the shared bridge on :215 -> SDL_MCP_CONFIRM_DIR is alpha's confirm dir.
+        let alpha_dir = confirm_dir_of(&alpha);
+        {
+            let _a = crate::cursor::enter(alpha.clone());
+            let _ = tool(&ctx, &json!({"action": "snapshot"})).unwrap();
+        }
+        assert_eq!(active_confirm_dir(&ctx, &beta), alpha_dir);
+        assert_eq!(active_confirm_dir(&ctx, &beta), state.dir.join("screen-confirm").join("agent-blob-alpha"));
+
+        // blob-beta triggers a waiting click and confirms it through the shared bridge's confirm_dir.
+        {
+            let _b = crate::cursor::enter(beta.clone());
+            let wait_msg = tool(&ctx, &json!({"action": "click", "id": "b1"})).unwrap();
+            assert!(wait_msg.contains("482913"), "{}", wait_msg);
+            let done_msg = tool(&ctx, &json!({"action": "confirm", "code": "482913", "summary": "Send email"})).unwrap();
+            assert!(done_msg.contains(&format!("confirmed:482913:{}", alpha_dir.display())), "{}", done_msg);
+        }
+        assert!(!confirm_dir_of(&beta).join("approved").exists(), "must not write to beta's unattached confirm dir");
+        reset();
+        assert_eq!(active_confirm_dir(&ctx, &beta), confirm_dir_of(&beta));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1500,6 +1815,172 @@ for line in sys.stdin:
         assert_eq!(signature_of(&ctx, &blob_a), signature_of(&ctx, &blob_b));
         assert_ne!(signature_of(&ctx, &virt_a), signature_of(&ctx, &virt_b));
         assert_ne!(signature_of(&ctx, &blob_a), signature_of(&ctx, &virt_a));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_call_allows_video_and_desktop_watch() {
+        assert!(READ_ONLY_TOOLS.contains(&"video"));
+        assert!(READ_ONLY_TOOLS.contains(&"desktop_watch"));
+        assert!(READ_ONLY_TOOLS.contains(&"zoom_dirty"));
+    }
+
+    #[test]
+    fn spec_exposes_video_watch_and_zoom_dirty_and_video_tool_forwards_options() {
+        let tools = crate::spec::TOOLS;
+        let screen_tool = tools.iter().find(|t| t.name == "screen").expect("screen tool in spec");
+        let schema: serde_json::Value = serde_json::from_str(screen_tool.schema).unwrap();
+        let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(actions.contains(&"video"));
+        assert!(actions.contains(&"watch"));
+        assert!(actions.contains(&"zoom_dirty"));
+        assert!(schema["properties"]["use_vision_model"].is_object());
+        assert!(schema["properties"]["ocr"].is_object());
+        assert!(schema["properties"]["max_crops"].is_object());
+        assert!(crate::tools::retryable("screen", &json!({"action": "video"})));
+        assert!(crate::tools::retryable("screen", &json!({"action": "watch"})));
+        assert!(crate::tools::retryable("screen", &json!({"action": "zoom_dirty"})));
+
+        let _state = crate::cursor::test_state("screenvideo");
+        reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-video-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rpc.log");
+        let script = dir.join("fake-screencodec-video");
+        fs::write(&script, format!(r#"#!/usr/bin/env python3
+import sys, json
+log = open({:?}, "a")
+for line in sys.stdin:
+    m = json.loads(line)
+    log.write(json.dumps(m) + "\n"); log.flush()
+    mid, meth, p = m.get("id"), m.get("method"), m.get("params") or {{}}
+    if mid is None: continue
+    if meth == "initialize":
+        res = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "fake"}}, "instructions": "123456789012"}}
+    elif meth == "tools/list":
+        res = {{"tools": [{{"name": "video"}}, {{"name": "zoom_dirty"}}]}}
+    elif meth == "tools/call":
+        res = {{"content": [{{"type": "text", "text": "ok " + p["name"]}}], "isError": False}}
+    else:
+        res = {{}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": res}}) + "\n"); sys.stdout.flush()
+"#, log)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["screencodec"]["command"] = json!(script);
+        let out = tool(&ctx, &json!({
+            "action": "video",
+            "path": "/tmp/demo.mp4",
+            "fps": 2.0,
+            "max_frames": 12,
+            "budget": 900,
+            "mode": "compact",
+            "use_vision_model": true,
+            "ocr": false
+        }))
+        .unwrap();
+        assert!(out.contains("ok video"));
+        let logged = fs::read_to_string(&log).unwrap();
+        let last: serde_json::Value = logged
+            .lines()
+            .last()
+            .and_then(|ln| serde_json::from_str(ln).ok())
+            .expect("valid last JSON-RPC call");
+        assert_eq!(last["params"]["arguments"]["use_vision_model"], json!(true));
+        assert_eq!(last["params"]["arguments"]["ocr"], json!(false));
+        assert_eq!(last["params"]["arguments"]["mode"], json!("compact"));
+        assert_eq!(last["params"]["arguments"]["path"], json!("/tmp/demo.mp4"));
+        reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track3_hardening_covers_waiting_parse_cache_legend_watch_and_about_blank() {
+        // 1. waiting_from_answer handles NOT captured. and NOT started.
+        let cap_wait = "k1.mcp NOT captured. A desktop capture needs the user's approval (mode ask)\nk1.mcp Repeat desktop with code 123456.";
+        let w1 = waiting_from_answer(cap_wait).expect("capture waiting");
+        assert_eq!((w1.code.as_str(), w1.risk.as_str(), w1.reason.as_str()), ("123456", "desktop capture", "mode ask"));
+
+        let watch_wait = "k2.mcp NOT started. Watching the desktop needs the user's approval (mode ask)\nk2.mcp Repeat desktop_watch with code 654321.";
+        let w2 = waiting_from_answer(watch_wait).expect("watch waiting");
+        assert_eq!((w2.code.as_str(), w2.risk.as_str(), w2.reason.as_str()), ("654321", "desktop watch", "mode ask"));
+
+        // 2. parse_elements skips .mcp lines and unescapes sdl_nonce sequences
+        let raw = "k9.mcp | real screen 1920x1080 cursor @500,500: \"ignored\"\n\
+                   k9.dom | b1 @10,20: \"Save \\\"Draft\\\" \\\\ \\u{f6}k\\+4\"";
+        let elems = parse_elements(raw);
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].id, "b1");
+        assert_eq!(elems[0].text, "Save \"Draft\" \\ \u{00f6}k");
+
+        // 3. about: restriction, snapshot legend, watch/desktop_watch input_allowed, monitor/code forwarding, and read cache filtering
+        let _state = crate::cursor::test_state("track3");
+        reset();
+        let dir = std::env::temp_dir().join(format!("penelope-screen-track3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-screencodec-track3");
+        fs::write(&script, r#"#!/usr/bin/env python3
+import sys, json
+n = 0
+for line in sys.stdin:
+    m = json.loads(line)
+    mid, meth, p = m.get("id"), m.get("method"), m.get("params") or {}
+    if mid is None: continue
+    if meth == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}, "instructions": "123456789012"}
+    elif meth == "tools/list":
+        res = {"tools": [{"name": "open"}, {"name": "screen"}, {"name": "desktop"}, {"name": "desktop_watch"}]}
+    elif meth == "tools/call":
+        name = p["name"]
+        args = p.get("arguments") or {}
+        if name == "desktop" and not args.get("code"):
+            n += 1
+            res = {"content": [{"type": "text", "text": f"k1.mcp NOT captured. #{n}"}], "isError": False}
+        else:
+            res = {"content": [{"type": "text", "text": f"{name}:" + json.dumps(args, sort_keys=True)}], "isError": False}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n"); sys.stdout.flush()
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["screencodec"]["command"] = json!(script);
+
+        assert!(tool(&ctx, &json!({"action": "open", "url": "about:config"})).is_err());
+        assert!(tool(&ctx, &json!({"action": "open", "url": "about:blank"})).unwrap().contains("about:blank"));
+
+        let snap = tool(&ctx, &json!({"action": "snapshot", "legend": true, "level": "lean"})).unwrap();
+        assert!(snap.contains("\"legend\": true"), "{snap}");
+
+        // NOT captured must not be cached in SHARED_READ_CACHE
+        let c1 = tool(&ctx, &json!({"action": "desktop"})).unwrap();
+        let c2 = tool(&ctx, &json!({"action": "desktop"})).unwrap();
+        assert_ne!(c1, c2, "NOT captured responses must not be cached");
+
+        // watch and call desktop_watch both require cursor::input_allowed
+        assert!(tool(&ctx, &json!({"action": "watch", "seconds": 2})).unwrap_err().contains("has not released it"));
+        assert!(tool(&ctx, &json!({"action": "call", "tool": "desktop_watch", "arguments": {"seconds": 2}})).unwrap_err().contains("has not released it"));
+
+        crate::cursor::grant(5, "Penelope");
+        let w_ok = tool(&ctx, &json!({"action": "watch", "seconds": 2, "monitor": "DP-1"})).unwrap();
+        assert!(w_ok.contains("\"monitor\": \"DP-1\""), "{w_ok}");
+
+        reset();
         let _ = fs::remove_dir_all(&dir);
     }
 }
