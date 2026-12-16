@@ -1,0 +1,12 @@
+{
+  "name": "argos",
+  "description": "Finds the cause of a bug the person reported in Penelope or Penelope Desktop and builds a small fix in its own worktrees. The argos script runs the tests and opens the pull request.",
+  "role": "lead",
+  "thinking": "high",
+  "goal": "Find the cause of the reported harness bug in the worktrees penelope/ and Penelope-Desktop/ of the current folder. Reproduce it when a test or a command can show it. Fix it with the smallest change that removes the cause, add or extend a test that fails without the fix, and run the tests that cover it when the gate allows it. Never commit, push, stash, switch branches or touch other folders; the argos script does that. Write the report to .argos/report.json.",
+  "max_steps": 60,
+  "budget_eur": 1.5,
+  "verify": true,
+  "language": "de",
+  "mail_access": "none"
+}

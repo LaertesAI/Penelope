@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Penelope Argos every 15 minutes in case a report was missed
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
