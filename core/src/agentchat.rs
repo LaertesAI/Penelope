@@ -734,7 +734,21 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
         let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
         let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
-        let out = crate::agents::claude_task_live(&c, &system_spec, &step, &active_model, &digest, cancel, &mut |ev| (*events.borrow_mut())(ev));
+        // Every tool call of the claude command goes into the conversation log, so the steps stay visible after the turn.
+        let mut open_calls: Vec<(String, String, String)> = Vec::new();
+        let out = crate::agents::claude_task_live(&c, &system_spec, &step, &active_model, &digest, cancel, &mut |ev| {
+            match &ev {
+                Event::ToolStart { id, name: tool, detail } => open_calls.push((id.clone(), tool.clone(), detail.chars().take(200).collect())),
+                Event::ToolEnd { id, ok, .. } => {
+                    if let Some(i) = open_calls.iter().position(|(cid, _, _)| cid == id) {
+                        let (_, tool, detail) = open_calls.remove(i);
+                        log_item(ctx, name, json!({"role": "tool", "name": tool, "detail": detail, "ok": ok}));
+                    }
+                }
+                _ => {}
+            }
+            (*events.borrow_mut())(ev)
+        });
         let mapped = match out {
             Ok(d) => {
                 report.tokens_in = d.tokens_in;
