@@ -1,6 +1,9 @@
 //! penelope: the Laertes harness on the command line.
 
+mod design_cmd;
 mod input;
+mod login_anim;
+mod thalamos_cmd;
 mod triangle_cmd;
 mod tui;
 mod update;
@@ -113,8 +116,10 @@ penelope cloud agent [--once]
                               on a hosted server: poll the backend and run its factories (needs LAERTES_AGENT_TOKEN)
 penelope coop status|opt-in|opt-out|wash-preview TEXT|pool|vote CAUSE
                               opt-in Data Co-op (P-Points), local Utis 27B wash preview & 15% community voting
-penelope triangle [status|bench|run TEXT|simulate TEXT|journal] [--json]
-                              inspect, benchmark & run the LTP v1 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
+penelope triangle [status|bench|run TEXT|build TEXT|simulate TEXT|journal] [--json]
+                              inspect, benchmark & run the LTP v2 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
+penelope thalamos [init|snapshot|checkout|lease|unlock|gc|status] [--store DIR] [--json]
+                              central content-addressed object store & workspace versioning (dedup, delta, leases, GC)
 
 Permissions, Git, Apps & Sessions
 penelope permissions [GROUP allow|ask|deny | tools.NAME LEVEL | reset | json]
@@ -181,6 +186,14 @@ penelope runs [--json]        the clusters, workflows and factories that run now
 penelope crew                 the eight model families and what does each job today
 penelope check [TEST [--run CMD] [--module CMD]] | check best TEST [N] [--files a,b] -- ISSUE | check gate|report|off
                               run a reproduction test on the original code and on the change; best-of-N tries your change first, then the smallest passing model fix
+penelope design spec \"GOAL\" [--mode auto|app-ui|scroll-editorial|3d-web-stage|remotion-motion] [--project ID] [--json]
+                              compile a compact < 220-token WDS/2 design specification
+penelope design check PATH [--strict] [--min-score 85] [--allow-cdn] [--json]
+                              run the 6-axis deterministic design gate (APCA, typography, layout, motion, anti-slop, CSP/a11y)
+penelope design taste show|like|avoid|compare|rank|reset [--project ID] [--json]
+                              manage project taste-memory & Bradley-Terry archetype rankings
+penelope design critique PATH [--url URL] [--allow-cdn] [--json]
+                              build a 1440x900 + 390x844 ScreenCodec visual critique & patch plan
 
 Memory, Whiteboard & Search
 penelope memory map           show the memory map
@@ -271,6 +284,8 @@ penelope run-agent NAME --goal TEXT
 penelope orchestrate TEXT      run an agent from a $name(...) call or from a plain goal
 penelope brain [--write]       the memory map as a graph; --write makes an Obsidian vault
 penelope consolidate          take the lasting rules of the last session into the shared memory
+penelope sleep [run|status] [--panto-task NAME] [--dry-run]
+                              run verification-gated nightly sleep consolidation or inspect sleep status
 penelope plugin install LINK|NAME  clone a plugin from git, or take NAME / NAME@MARKETPLACE / owner/repo from the marketplaces of Claude Code; check it and register it
 penelope plugin import [--list] [--from claude-code,claude-desktop,opencode,codex,cursor,skills]
                               take over the plugins, skills and MCP servers of Claude Code and other harnesses on this PC
@@ -583,6 +598,15 @@ fn main() {
                     Ok(text) => println!("\n--- the same process, snapshot ---\n{}", text),
                     Err(e) => loom::warn(&e),
                 }
+            } else if action == "video" {
+                let payload = match parse_screen_video_args(args.get(2..).unwrap_or(&[])) {
+                    Ok(p) => p,
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                };
+                match screen::tool(&ctx, &payload) {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
             } else {
                 let mut payload: serde_json::Value = args.get(2).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_else(|| serde_json::json!({}));
                 payload["action"] = serde_json::json!(action);
@@ -828,6 +852,20 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "thalamos" => match thalamos_cmd::run(&ctx, &args[1..]) {
+            Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "design" => match design_cmd::run(&ctx, &args[1..]) {
+            Ok(design_cmd::DesignExit::Ok(text)) => {
+                print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) });
+            }
+            Ok(design_cmd::DesignExit::GateFailed(text)) => {
+                print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) });
+                std::process::exit(1);
+            }
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "mod" => match mod_cli(&ctx, &args[1..]) {
             Ok(text) => print!("{}", if text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -952,6 +990,10 @@ fn main() {
         }
         "agents" => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !args.iter().any(|a| a == "--list") {
+                if let Err(e) = login_anim::ensure_interactive_login(&mut ctx) {
+                    loom::warn(&e);
+                    std::process::exit(1);
+                }
                 ctx.cfg["_start_mode"] = serde_json::json!("agents");
                 if let Err(e) = tui::run(ctx, None) {
                     loom::warn(&e);
@@ -1032,19 +1074,72 @@ fn main() {
             if ids.is_empty() { println!("no lasting rule found in the last session"); }
             for id in ids { println!("kept for every project: {}", id); }
         }
+        "sleep" => {
+            let verb = args.get(1).map(String::as_str).unwrap_or("run");
+            if verb == "status" {
+                match penelope_core::sleep::status(&ctx) {
+                    Ok(st) => println!("{}", st.summary()),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            } else if verb == "run" || verb.starts_with('-') || args.len() == 1 {
+                let start = if verb == "run" { 2 } else { 1 };
+                let rest = &args[start..];
+                let dry_run = rest.iter().any(|a| a == "--dry-run");
+                let mut panto_task: Option<String> = None;
+                let mut i = 0;
+                while i < rest.len() {
+                    if rest[i] == "--panto-task" {
+                        let Some(val) = rest.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                            loom::warn("usage: penelope sleep [run|status] [--panto-task <name>] [--dry-run]");
+                            std::process::exit(2);
+                        };
+                        panto_task = Some(val.to_string());
+                        i += 2;
+                    } else if rest[i] == "--dry-run" {
+                        i += 1;
+                    } else {
+                        loom::warn(&format!("sleep: unknown flag '{}'. usage: penelope sleep [run|status] [--panto-task <name>] [--dry-run]", rest[i]));
+                        std::process::exit(2);
+                    }
+                }
+                let opts = penelope_core::sleep::SleepOptions { dry_run, panto_task, tag: None };
+                match penelope_core::sleep::run_consolidation(&ctx, opts) {
+                    Ok(rep) => println!("{}", rep.summary()),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            } else {
+                loom::warn(&format!("sleep: unknown command '{}'. usage: penelope sleep [run|status] [--panto-task <name>] [--dry-run]", verb));
+                std::process::exit(2);
+            }
+        }
         "providers" => print!("{}", providers::list(&ctx)),
-        "login" => match auth::login(args.get(1).map(String::as_str).unwrap_or("")) {
-            Ok(text) => println!("{}", text),
-            Err(e) => { loom::warn(&e); std::process::exit(2); }
-        },
+        "login" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("");
+            let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let res = if login_wants_laertes(&ctx, &args, tty) {
+                login_anim::login_laertes_cli(&mut ctx, &args[1..])
+            } else {
+                auth::login(target)
+            };
+            match res {
+                Ok(text) => println!("{}", text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "logout" => {
             let name = args.get(1).cloned().unwrap_or_default();
             if name.is_empty() {
                 loom::warn("usage: penelope logout NAME");
                 std::process::exit(2);
             }
-            if name == "claude" || name == "claude-cli" {
+            if name == "laertes" {
+                match cloud::logout_account(&mut ctx) {
+                    Ok(text) => print!("{}", text),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
+            } else if name == "claude" || name == "claude-cli" {
                 let status = std::process::Command::new("claude").arg("auth").arg("logout").status();
+                auth::invalidate_claude_status();
                 println!("claude logout: {}", status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
             } else {
                 println!("{}", auth::remove(&name));
@@ -1230,22 +1325,13 @@ fn main() {
             }
         },
         "mcp" if args.get(1).map(String::as_str) == Some("add") && args.len() >= 4 => {
-            // mcp add NAME [COMMAND ARGS...] [--url URL] [--env K=V]... [--header K=V]... [--cwd DIR] [--allow].
-            // A remote server needs no COMMAND: `penelope mcp add web --url https://host/mcp --allow`.
-            let (cmd_args, allow, opts) = plugins::mcp_add_parse(&args[4..].iter().cloned().collect::<Vec<_>>());
-            if opts.url.is_none() && cmd_args.is_empty() {
-                println!("usage: penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow] | penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]");
-                std::process::exit(2);
+            match run_mcp_add(&ctx, &args) {
+                Ok(out) => println!("{}", out),
+                Err(msg) => {
+                    println!("{}", msg);
+                    std::process::exit(2);
+                }
             }
-            // A remote server needs no COMMAND: `penelope mcp add web --url https://host/mcp --allow`.
-            let said = if opts.url.is_some() {
-                plugins::mcp_add_full(&ctx, &args[2], "", &cmd_args, &opts, allow)
-            } else {
-                let command = cmd_args.first().cloned().unwrap_or_default();
-                let extra: Vec<String> = cmd_args.iter().skip(1).cloned().collect();
-                plugins::mcp_add_full(&ctx, &args[2], &command, &extra, &opts, allow)
-            };
-            println!("{}", if allow { toolscan::after_allow(&ctx, &args[2], &said) } else { said });
         }
         "mcp" if args.get(1).map(String::as_str) == Some("remove") && args.len() >= 3 => {
             let said = plugins::mcp_remove(&ctx, &args[2]);
@@ -1646,6 +1732,12 @@ fn main() {
                 ctx.cfg["tui"]["reduced_motion"] = serde_json::json!(true);
             }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                if let Err(e) = login_anim::ensure_interactive_login(&mut ctx) {
+                    loom::warn(&e);
+                    std::process::exit(1);
+                }
+            }
             if plain {
                 ask::mark_terminal();
                 let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
@@ -1825,7 +1917,11 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         println!("{}", serde_json::to_string(&value).unwrap());
     };
     emit(serde_json::json!({"event": "start", "model": ctx.cfg["main"]["model"], "kind": ctx.cfg["main"]["kind"], "memory": trail}));
-    let mut masked = 0usize;
+    if expanded.masked > 0 {
+        emit(serde_json::json!({"event": "masked_context", "items": expanded.masked, "summary": expanded.masked_summary}));
+    }
+    let mut masked_request = expanded.masked;
+    let mut masked_answer = 0usize;
     let result = chat.turn_with(ctx, &expanded.text, &notes, &mut |e| match e {
         backend::Event::Delta(s) => emit(serde_json::json!({"event": "delta", "text": s})),
         backend::Event::Thinking(s) => emit(serde_json::json!({"event": "thinking", "text": s})),
@@ -1840,8 +1936,8 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
             emit(serde_json::json!({"event": "run", "id": id, "kind": kind, "title": title, "phase": phase, "done": done, "total": total, "eur": eur, "state": state, "targets": targets})),
         backend::Event::ToolOutput { id, text } => emit(serde_json::json!({"event": "tool_output", "id": id, "text": text})),
         backend::Event::Tools { state, failed } => emit(serde_json::json!({"event": "tools", "state": state, "failed": failed})),
-        backend::Event::Masked(n) => emit(serde_json::json!({"event": "masked_request", "items": n})),
-        backend::Event::MaskedAnswer(n) => { masked += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
+        backend::Event::Masked(n) => { masked_request += n; emit(serde_json::json!({"event": "masked_request", "items": n})); }
+        backend::Event::MaskedAnswer(n) => { masked_answer += n; emit(serde_json::json!({"event": "masked_answer", "items": n})); }
         backend::Event::Compact { note, path, before, after } =>
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
@@ -1852,7 +1948,9 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     match result {
         Ok(answer) => {
             emit(serde_json::json!({"event": "result", "text": answer, "tokens_in": chat.input_tokens, "tokens_out": chat.output_tokens,
-                                    "tool_calls": chat.trace.len(), "masked": masked, "session": chat.session,
+                                    "tool_calls": chat.trace.len(), "masked": masked_request + masked_answer,
+                                    "masked_request": masked_request, "masked_answer": masked_answer,
+                                    "masked_summary": expanded.masked_summary, "session": chat.session,
                                     "cost_eur": (cost::total_eur(ctx) - spent_before).max(0.0),
                                     "priced": cost::euro_for(ctx, ctx.cfg["main"]["model"].as_str().unwrap_or(""), 1, 1).is_some()}));
             if let Some(hint) = chat.take_hint() {
@@ -1931,6 +2029,11 @@ impl PlainStream {
             backend::Event::Compact { .. } => {
                 if !self.quiet {
                     eprintln!("penelope: compacting conversation history...");
+                }
+            }
+            backend::Event::Masked(n) => {
+                if !self.quiet && n > 0 {
+                    eprintln!("penelope: privacy: {} items masked in the request", n);
                 }
             }
             backend::Event::Notice(text) => {
@@ -2168,8 +2271,16 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
                             ctx.cfg["main"]["model"].as_str().unwrap_or("?"), ctx.cfg["main"]["kind"].as_str().unwrap_or("?"),
                             ctx.cfg["weak"]["model"].as_str().unwrap_or("?"), ctx.cfg["weak"]["kind"].as_str().unwrap_or("?")),
         "login" => {
-            let target = if rest.is_empty() { "claude" } else { rest };
-            match auth::login(target) {
+            let mut login_args = vec!["login".to_string()];
+            login_args.extend(rest.split_whitespace().map(str::to_string));
+            let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let res = if login_wants_laertes(ctx, &login_args, tty) {
+                login_anim::login_laertes_cli(ctx, &login_args[1..])
+            } else {
+                let target = if rest.is_empty() { "claude" } else { rest };
+                auth::login(target)
+            };
+            match res {
                 Ok(msg) => loom::say(&msg),
                 Err(e) => loom::warn(&e),
             }
@@ -2569,10 +2680,10 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "search", "research", "scout", "run", "undo", "allow", "jobs",
+    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
-    "doctor", "status", "help", "version",
+    "triangle", "thalamos", "design", "doctor", "status", "help", "version",
 ];
 
 fn print_subcommand_help(topic: &str) {
@@ -2897,5 +3008,219 @@ mod reports_tests {
         assert!(mem.contains("Standing goal: Review codebase cleanly"), "{}", mem);
         assert!(agents_new_cli(&ctx, &["lumi".into()]).unwrap_err().contains("exists"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_add_cli_preserves_command_at_index_three_and_url_flag() {
+        let dir = home("mcp-add-cli");
+        let ctx = ctx_in(&dir);
+        std::fs::create_dir_all(&ctx.root).unwrap();
+        let argv = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let out = super::run_mcp_add(&ctx, &argv(&["mcp", "add", "srv1", "python3", "/tmp/demo.py", "--mode", "mitos"])).unwrap();
+        assert!(out.contains("srv1"), "{}", out);
+        let entry = plugins::server_entry(&ctx, "srv1").expect("stored stdio server").0;
+        assert_eq!(entry["command"], "python3");
+        assert_eq!(entry["args"], serde_json::json!(["/tmp/demo.py", "--mode", "mitos"]));
+
+        let out_remote = super::run_mcp_add(&ctx, &argv(&["mcp", "add", "web1", "--url", "https://example.org/mcp"])).unwrap();
+        assert!(out_remote.contains("web1"), "{}", out_remote);
+        let remote = plugins::server_entry(&ctx, "web1").expect("stored remote server").0;
+        assert_eq!(remote["url"], "https://example.org/mcp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Parses `penelope mcp add NAME ...` starting from index 3 (`&args[3..]`) so COMMAND or `--url` is preserved.
+fn run_mcp_add(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
+    if args.len() < 4 {
+        return Err("usage: penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow] | penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]".to_string());
+    }
+    let tail: Vec<String> = args[3..].to_vec();
+    let (cmd_args, allow, opts) = plugins::mcp_add_parse(&tail);
+    if opts.url.is_none() && cmd_args.is_empty() {
+        return Err("usage: penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow] | penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]".to_string());
+    }
+    let said = if opts.url.is_some() {
+        plugins::mcp_add_full(ctx, &args[2], "", &cmd_args, &opts, allow)
+    } else {
+        let command = cmd_args.first().cloned().unwrap_or_default();
+        let extra: Vec<String> = cmd_args.iter().skip(1).cloned().collect();
+        plugins::mcp_add_full(ctx, &args[2], &command, &extra, &opts, allow)
+    };
+    Ok(if allow { toolscan::after_allow(ctx, &args[2], &said) } else { said })
+}
+
+fn login_wants_laertes(ctx: &config::Ctx, args: &[String], interactive_tty: bool) -> bool {
+    let target = args.get(1).map(String::as_str).unwrap_or("");
+    target.eq_ignore_ascii_case("laertes")
+        || (target.starts_with('-')
+            && args
+                .iter()
+                .skip(1)
+                .any(|a| a == "--device" || a == "--site" || a.starts_with("--site=")))
+        || (target.is_empty()
+            && interactive_tty
+            && providers::of(&ctx.cfg["main"])
+                .map(|p| p.kind == "laertes")
+                .unwrap_or(false))
+}
+
+fn parse_screen_video_args(args: &[String]) -> Result<serde_json::Value, String> {
+    let mut payload = serde_json::json!({"action": "video"});
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "--fps" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "screen video: --fps requires a positive number".to_string())?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("screen video: invalid --fps value '{}'", raw))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("screen video: --fps must be finite and > 0, got '{}'", raw));
+                }
+                payload["fps"] = serde_json::json!(v);
+                idx += 1;
+            }
+            "--max-frames" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "screen video: --max-frames requires a positive integer".to_string())?;
+                let v: i64 = raw
+                    .parse()
+                    .map_err(|_| format!("screen video: invalid --max-frames value '{}'", raw))?;
+                if v <= 0 {
+                    return Err(format!("screen video: --max-frames must be > 0, got '{}'", raw));
+                }
+                payload["max_frames"] = serde_json::json!(v);
+                idx += 1;
+            }
+            "--budget" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "screen video: --budget requires a positive integer".to_string())?;
+                let v: i64 = raw
+                    .parse()
+                    .map_err(|_| format!("screen video: invalid --budget value '{}'", raw))?;
+                if v <= 0 {
+                    return Err(format!("screen video: --budget must be > 0, got '{}'", raw));
+                }
+                payload["budget"] = serde_json::json!(v);
+                idx += 1;
+            }
+            "--mode" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "screen video: --mode requires one of: vsdl, compact".to_string())?;
+                if !matches!(raw.as_str(), "vsdl" | "compact") {
+                    return Err(format!("screen video: unknown --mode '{}' (expected vsdl or compact)", raw));
+                }
+                payload["mode"] = serde_json::json!(raw);
+                idx += 1;
+            }
+            "--no-vision" => {
+                payload["use_vision_model"] = serde_json::json!(false);
+            }
+            "--vision" => {
+                payload["use_vision_model"] = serde_json::json!(true);
+            }
+            "--no-ocr" => {
+                payload["ocr"] = serde_json::json!(false);
+            }
+            s if s.starts_with('{') => {
+                let obj: serde_json::Value = serde_json::from_str(s)
+                    .map_err(|e| format!("screen video: invalid JSON object: {}", e))?;
+                let map = obj
+                    .as_object()
+                    .ok_or_else(|| "screen video: JSON payload must be an object".to_string())?;
+                for (k, v) in map {
+                    payload[k] = v.clone();
+                }
+                payload["action"] = serde_json::json!("video");
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("screen video: unknown flag '{}'", flag));
+            }
+            path if payload.get("path").is_none() => {
+                payload["path"] = serde_json::json!(path);
+            }
+            extra => {
+                return Err(format!("screen video: unexpected extra argument '{}'", extra));
+            }
+        }
+        idx += 1;
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod cli_flag_tests {
+    use super::*;
+
+    fn vecs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn login_wants_laertes_handles_device_and_site_flags() {
+        let dir = std::env::temp_dir().join(format!("penelope-cli-login-flags-{}", std::process::id()));
+        let mut ctx = config::Ctx { root: dir, cfg: serde_json::json!({}) };
+
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--device"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site", "https://eu.laertes.ai"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site=https://eu.laertes.ai"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "laertes"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "laertes", "--device"]), false));
+        assert!(!login_wants_laertes(&ctx, &vecs(&["login", "claude"]), true));
+        assert!(!login_wants_laertes(&ctx, &vecs(&["login", "--unknown"]), true));
+        assert!(!login_wants_laertes(&ctx, &vecs(&["login"]), true));
+
+        ctx.cfg["main"] = serde_json::json!({"kind": "laertes"});
+        assert!(login_wants_laertes(&ctx, &vecs(&["login"]), true));
+        assert!(!login_wants_laertes(&ctx, &vecs(&["login"]), false));
+    }
+
+    #[test]
+    fn parse_screen_video_args_validates_flags_and_pins_action() {
+        let ok = parse_screen_video_args(&vecs(&[
+            "/tmp/demo.mp4", "--fps", "2.5", "--max-frames", "12", "--budget", "900",
+            "--mode", "compact", "--vision", "--no-ocr",
+        ])).unwrap();
+        assert_eq!(ok["action"], "video");
+        assert_eq!(ok["path"], "/tmp/demo.mp4");
+        assert_eq!(ok["fps"], 2.5);
+        assert_eq!(ok["max_frames"], 12);
+        assert_eq!(ok["budget"], 900);
+        assert_eq!(ok["mode"], "compact");
+        assert_eq!(ok["use_vision_model"], true);
+        assert_eq!(ok["ocr"], false);
+
+        let merged = parse_screen_video_args(&vecs(&[r#"{"action":"click","path":"/tmp/a.mp4","fps":1.5}"#])).unwrap();
+        assert_eq!(merged["action"], "video");
+        assert_eq!(merged["path"], "/tmp/a.mp4");
+        assert_eq!(merged["fps"], 1.5);
+
+        for bad in [
+            vec!["--fps"],
+            vec!["--fps", "0"],
+            vec!["--fps", "-1"],
+            vec!["--fps", "NaN"],
+            vec!["--fps", "inf"],
+            vec!["--fps", "abc"],
+            vec!["--max-frames"],
+            vec!["--max-frames", "0"],
+            vec!["--max-frames", "-5"],
+            vec!["--budget"],
+            vec!["--budget", "0"],
+            vec!["--budget", "nope"],
+            vec!["--mode"],
+            vec!["--mode", "invalid"],
+            vec!["--unknown-flag"],
+            vec!["{bad json"],
+        ] {
+            assert!(parse_screen_video_args(&vecs(&bad)).is_err(), "expected err for {:?}", bad);
+        }
     }
 }

@@ -233,7 +233,10 @@ fn plain_spans(text: &str) -> Vec<Span> {
     let mut taken = Taken::default();
     emails(text, &mut taken);
     ibans(text, &mut taken);
+    credit_cards(text, &mut taken);
     tax_ids(text, &mut taken);
+    svnrs(text, &mut taken);
+    id_docs(text, &mut taken);
     phones(text, &mut taken);
     birth_dates(text, &mut taken);
     tables(text, &mut taken);
@@ -314,8 +317,26 @@ fn is_email(w: &str) -> bool {
 
 fn emails(text: &str, taken: &mut Taken) {
     for (s, e) in cores(text) {
-        if is_email(&text[s..e]) {
+        let core = &text[s..e];
+        if is_email(core) {
             taken.add(s, e, "email");
+            continue;
+        }
+        // Catch `mailto:` inside markdown links or HTML (`[Mail](mailto:a@b.de?subject=x)`),
+        // without splitting git SSH specs like `git@github.com:owner/repo.git`.
+        let low = core.to_ascii_lowercase();
+        if let Some(mpos) = low.find("mailto:") {
+            let tail_start = mpos + 7;
+            if tail_start < core.len() && core.is_char_boundary(tail_start) {
+                let tail = &core[tail_start..];
+                let end_rel = tail
+                    .find(|c: char| is_delim(c) || matches!(c, '?' | '#' | '&'))
+                    .unwrap_or(tail.len());
+                let cand = &tail[..end_rel];
+                if is_email(cand) {
+                    taken.add(s + tail_start, s + tail_start + end_rel, "email");
+                }
+            }
         }
     }
 }
@@ -380,18 +401,18 @@ fn ibans(text: &str, taken: &mut Taken) {
     static ONE: OnceLock<Regex> = OnceLock::new();
     static GROUPS: OnceLock<Regex> = OnceLock::new();
     for (s, e) in cores(text) {
-        let w = &text[s..e];
-        if re(&ONE, r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$").is_match(w) && (iban_ok(w) || iban_context(text, s)) {
+        let upper = text[s..e].to_ascii_uppercase();
+        if re(&ONE, r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$").is_match(&upper) && (iban_ok(&upper) || iban_context(text, s)) {
             taken.add(s, e, "iban");
         }
     }
-    // in groups of four: DE89 3704 0044 0532 0130 00
-    for m in re(&GROUPS, r"\b[A-Z]{2}\d{2}(?: [A-Z0-9]{1,4}){2,8}").find_iter(text) {
-        let parts: Vec<(usize, &str)> = {
+    // in groups of four (uppercase or lowercase): DE89 3704 0044 0532 0130 00
+    for m in re(&GROUPS, r"(?i)\b[A-Z]{2}\d{2}(?: [A-Z0-9]{1,4}){2,8}").find_iter(text) {
+        let parts: Vec<(usize, String)> = {
             let mut v = Vec::new();
             let mut at = m.start();
             for p in m.as_str().split(' ') {
-                v.push((at, p));
+                v.push((at, p.to_ascii_uppercase()));
                 at += p.len() + 1;
             }
             v
@@ -399,7 +420,7 @@ fn ibans(text: &str, taken: &mut Taken) {
         let mut compact = String::new();
         let mut best: Option<usize> = None;
         let mut loose: Option<usize> = None;
-        let want = iban_length(&m.as_str()[..2]);
+        let want = iban_length(&m.as_str()[..2].to_ascii_uppercase());
         for (k, (at, p)) in parts.iter().enumerate() {
             compact.push_str(p);
             let end = at + p.len();
@@ -418,6 +439,72 @@ fn ibans(text: &str, taken: &mut Taken) {
         let end = best.or_else(|| if iban_context(text, m.start()) { loose } else { None });
         if let Some(end) = end {
             taken.add(m.start(), end, "iban");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- credit cards
+
+fn luhn_ok(digits: &str) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for b in digits.bytes().rev() {
+        let Some(mut d) = (b as char).to_digit(10) else { return false };
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    !digits.is_empty() && sum % 10 == 0
+}
+
+fn known_card_iin(digits: &str) -> bool {
+    let len = digits.len();
+    if digits.starts_with('4') {
+        return matches!(len, 13 | 16 | 19);
+    }
+    if len == 15 && (digits.starts_with("34") || digits.starts_with("37")) {
+        return true;
+    }
+    if len == 16 {
+        if let Ok(p2) = digits[..2].parse::<u32>() {
+            if (51..=55).contains(&p2) || p2 == 65 {
+                return true;
+            }
+        }
+        if let Ok(p4) = digits[..4].parse::<u32>() {
+            if (2221..=2720).contains(&p4) || p4 == 6011 || (3528..=3589).contains(&p4) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn credit_cards(text: &str, taken: &mut Taken) {
+    static CC: OnceLock<Regex> = OnceLock::new();
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let cc = re(&CC, r"\b(?:\d[ -]?){12,18}\d\b");
+    let context = re(&CONTEXT, r"(?i)(?:visa|mastercard|amex|american express|kreditkarte|credit ?card|kartennummer|kartennr|\bcc\b)");
+    for m in cc.find_iter(text) {
+        if text[..m.start()].chars().next_back().map(|c| c.is_ascii_alphanumeric() || c == '+' || c == '.').unwrap_or(false) {
+            continue;
+        }
+        if text[m.end()..].chars().next().map(|c| c.is_ascii_alphanumeric() || c == '.').unwrap_or(false) {
+            continue;
+        }
+        let compact: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+        if !(13..=19).contains(&compact.len()) || !known_card_iin(&compact) || !luhn_ok(&compact) {
+            continue;
+        }
+        let sep_count = m.as_str().chars().filter(|c| *c == ' ' || *c == '-').count();
+        let before = line_before(text, m.start(), 48);
+        if sep_count >= 2 || context.is_match(before) {
+            taken.add(m.start(), m.end(), "card");
         }
     }
 }
@@ -494,8 +581,11 @@ pub fn tax_id_ok(digits: &str) -> bool {
 
 fn tax_ids(text: &str, taken: &mut Taken) {
     static TAX: OnceLock<Regex> = OnceLock::new();
+    static STNR: OnceLock<Regex> = OnceLock::new();
     static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    static STNR_CTX: OnceLock<Regex> = OnceLock::new();
     let context = re(&CONTEXT, r"(?i)(?:steuer|idnr|id-nr|identifikations|tin\b)");
+    let stnr_ctx = re(&STNR_CTX, r"(?i)(?:steuernummer|st\.?-?\s*nr|steuer-?nr|finanzamt)");
     for m in re(&TAX, r"\b[1-9]\d(?: ?\d{3}){3}\b").find_iter(text) {
         let compact: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
         if !tax_id_ok(&compact) {
@@ -510,6 +600,38 @@ fn tax_ids(text: &str, taken: &mut Taken) {
         let grouped = m.as_str().contains(' ');
         if grouped || context.is_match(line_before(text, m.start(), 60)) {
             taken.add(m.start(), m.end(), "tax_id");
+        }
+    }
+    // Traditional German Steuernummer with slashes (e.g. `123/456/78901` or NRW `112/5742/0198`) near Steuernummer context.
+    for m in re(&STNR, r"\b\d{2,3}/\d{3,4}/\d{4,5}\b").find_iter(text) {
+        if stnr_ctx.is_match(line_before(text, m.start(), 60)) {
+            taken.add(m.start(), m.end(), "tax_id");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- German SVNR / ID documents
+
+fn svnrs(text: &str, taken: &mut Taken) {
+    static SVNR: OnceLock<Regex> = OnceLock::new();
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let svnr = re(&SVNR, r"\b\d{2} ?(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])\d{2} ?[A-Z] ?\d{3}\b");
+    let context = re(&CONTEXT, r"(?i)(?:svnr|rvnr|vsnr|sozialversicherung|rentenversicherung|versicherungsnummer)");
+    for m in svnr.find_iter(text) {
+        if context.is_match(line_before(text, m.start(), 64)) {
+            taken.add(m.start(), m.end(), "svnr");
+        }
+    }
+}
+
+fn id_docs(text: &str, taken: &mut Taken) {
+    static DOC: OnceLock<Regex> = OnceLock::new();
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let doc = re(&DOC, r"\b[CFGHJKLMNPRTVWXYZ][0-9A-Z]{8,9}\b");
+    let context = re(&CONTEXT, r"(?i)(?:personalausweis|ausweisnummer|ausweis-?nr|reisepass|passnummer|pass-?nr)");
+    for m in doc.find_iter(text) {
+        if m.as_str().chars().any(|c| c.is_ascii_digit()) && context.is_match(line_before(text, m.start(), 64)) {
+            taken.add(m.start(), m.end(), "id_doc");
         }
     }
 }
@@ -1541,5 +1663,33 @@ gez. Jan F. Rehberg\nName des Empfängers: T. Fleischer-Zorn.\n";
         assert!(found.iter().any(|(v, k)| *k == "tax_id" && *v == "86095742719"), "{:?}", found);
         let clean = "let customer_name = \"foo\";\nlet url = \"https://example.org\";\n#[test]\nfn ok() {}\n";
         assert!(spans_code_comments(clean).is_empty(), "{:?}", spans_code_comments(clean));
+    }
+
+    #[test]
+    fn masks_cards_old_steuernummer_svnr_id_docs_and_lowercase_iban() {
+        let doc = "IBAN: de89 3704 0044 0532 0130 00\n\
+                   Kreditkarte: 4532 0151 1283 0366 (ungueltig: 4111 1111 1111 1112)\n\
+                   Steuernummer: 123/456/78901 · St.-Nr.: 112/5742/0198\n\
+                   SVNR: 12 150885 M 012\n\
+                   Personalausweis: T22000129\n";
+        let (masked, hits) = mask(doc);
+        assert_eq!(hits, 6, "masked={}", masked);
+        assert!(masked.contains("[masked:iban]"), "{}", masked);
+        assert!(masked.contains("[masked:card]"), "{}", masked);
+        assert!(masked.contains("4111 1111 1111 1112"), "invalid Luhn stays unmasked: {}", masked);
+        assert!(masked.contains("[masked:tax_id]"), "{}", masked);
+        assert!(!masked.contains("112/5742/0198"), "{}", masked);
+        assert!(masked.contains("[masked:svnr]"), "{}", masked);
+        assert!(masked.contains("[masked:id_doc]"), "{}", masked);
+        assert!(!masked.contains("T22000129"), "{}", masked);
+    }
+
+    #[test]
+    fn masks_mailto_prefixed_emails() {
+        let doc = "Kontakt: [Mail](mailto:max.mustermann@example.de) oder MAILTO:anna.berg@firma.example";
+        let (masked, hits) = mask(doc);
+        assert_eq!(hits, 2, "masked={}", masked);
+        assert!(!masked.contains("max.mustermann@example.de"), "{}", masked);
+        assert!(!masked.contains("anna.berg@firma.example"), "{}", masked);
     }
 }

@@ -113,7 +113,8 @@ pub fn parse_query(query: &str) -> Vec<(String, String)> {
     }).collect()
 }
 
-fn form_body(pairs: &[(&str, &str)]) -> String {
+/// Encodes query or form key-value pairs using percent-encoding.
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
     pairs.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect::<Vec<_>>().join("&")
 }
 
@@ -908,7 +909,7 @@ fn authorization_url(found: &Found, client_id: &str, redirect_uri: &str, state: 
 
 /// Waits for the one request of the browser on `/callback`. Other paths and wrong `Host` headers get an error page and
 /// the wait goes on. The answer page claims nothing about the sign-in; the caller checks `state` first.
-fn wait_for_callback(listener: &TcpListener, port: u16, state: &str, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Vec<(String, String)>, String> {
+pub fn wait_for_callback(listener: &TcpListener, port: u16, state: &str, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Vec<(String, String)>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -977,7 +978,8 @@ fn respond(stream: &mut TcpStream, status: &str, text: &str) {
     let _ = stream.flush();
 }
 
-fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+/// Returns the first value for `key` from parsed callback query pairs.
+pub fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 

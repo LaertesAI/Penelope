@@ -154,14 +154,27 @@ pub fn sweep(dir: &Path) {
     }
 }
 
+fn open_atomic_tmp(tmp: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).create_new(true).open(tmp)
+}
+
 /// Writes `data` to `path` through a temporary file in the same folder and a rename. An existing file keeps its permissions.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{}.tmp-{}-{}", name, std::process::id(), n));
+    let (mut f, tmp) = loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rand_tag = crate::mcpauth::random_bytes(8)
+            .map(|b| b.iter().map(|x| format!("{:02x}", x)).collect::<String>())
+            .unwrap_or_else(|_| format!("{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let candidate = path.with_file_name(format!(".{}.tmp-{}-{}-{}", name, std::process::id(), n, rand_tag));
+        match open_atomic_tmp(&candidate) {
+            Ok(file) => break (file, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?; // the bytes are on disk before the rename makes them the file
         if let Ok(meta) = fs::metadata(path) {
@@ -280,6 +293,20 @@ mod tests {
         fs::File::options().write(true).open(&tmp).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
         sweep(&dir);
         assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_atomic_tmp_refuses_existing_symlink_without_overwriting_target() {
+        let dir = temp("create-new-symlink");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let planted = dir.join(".target.tmp-planted");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let err = open_atomic_tmp(&planted).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -105,6 +105,43 @@ fn has_operator(word: &str) -> bool {
     false
 }
 
+/// Allowlisted read/filter/formatting flags for `pytest` under `is_safe`.
+fn safe_pytest_args(args: &[&str]) -> bool {
+    const LONG: &[&str] = &[
+        "--quiet", "--verbose", "--exitfirst", "--capture", "--tb", "--showlocals",
+        "--no-header", "--no-summary", "--color", "--durations", "--durations-min",
+        "--maxfail", "--last-failed", "--lf", "--failed-first", "--ff", "--new-first",
+        "--nf", "--collect-only", "--co", "--filterwarnings", "--strict-markers",
+        "--strict-config", "--noconftest", "--version", "--help", "--markers",
+        "--fixtures", "--reuse-db",
+    ];
+    for raw in args {
+        let w = unquote(raw);
+        if w == "--" {
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            continue;
+        }
+        if w.starts_with("--") {
+            let flag = w.split('=').next().unwrap_or("");
+            if !LONG.contains(&flag) {
+                return false;
+            }
+        } else {
+            let rest = &w[1..];
+            let first = rest.chars().next().unwrap_or('\0');
+            if matches!(first, 'k' | 'm' | 'r' | 'W') {
+                continue;
+            }
+            if !rest.chars().all(|c| matches!(c, 'q' | 'v' | 's' | 'x' | 'l' | 'V' | 'h')) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// True if a command may run under the policy "safe": a read-only or build command without shell operators. The
 /// command is split into words, so `grep -r skill src`, `rg "->"` and `cargo test 2>&1` are safe; a second line, `;`,
 /// `|`, `&`, `<`, a redirect into a file and command substitution outside quotes are not.
@@ -131,23 +168,49 @@ pub fn is_safe(command: &str) -> bool {
     if !SAFE.contains(&first) && !(cfg!(windows) && WINDOWS_SAFE.contains(&first)) {
         return false;
     }
+    if first == "pytest" {
+        let rest: Vec<&str> = parts.collect();
+        return safe_pytest_args(&rest);
+    }
     match SAFE_SUB.iter().find(|(c, _)| *c == first) {
         Some((_, subs)) => parts.next().map(|s| subs.contains(&s)).unwrap_or(false),
         None => true,
     }
 }
 
+static STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn update_stats(ctx: &Ctx, create_dir: bool, f: impl FnOnce(&mut serde_json::Value)) {
+    if create_dir {
+        let _ = fs::create_dir_all(&ctx.root);
+    } else if !ctx.root.is_dir() {
+        return;
+    }
+    let _guard = STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_lock) = crate::fslock::Lock::take(&ctx.root, "stats.lock") else {
+        return;
+    };
+    let path = ctx.root.join("stats.json");
+    let mut v: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    f(&mut v);
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = crate::fslock::write_atomic(&path, text.as_bytes());
+    }
+}
+
 /// Adds one condensed call to .penelope/stats.json: how many characters the tool produced and how many went to the main model.
 pub(crate) fn count(ctx: &Ctx, tool: &str, raw: usize, sent: usize) {
-    let path = ctx.root.join("stats.json");
-    let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
-    let e = &mut v[tool];
-    *e = serde_json::json!({
-        "calls": e["calls"].as_u64().unwrap_or(0) + 1,
-        "raw_chars": e["raw_chars"].as_u64().unwrap_or(0) + raw as u64,
-        "sent_chars": e["sent_chars"].as_u64().unwrap_or(0) + sent as u64
+    update_stats(ctx, false, |v| {
+        let e = &mut v[tool];
+        *e = serde_json::json!({
+            "calls": e["calls"].as_u64().unwrap_or(0) + 1,
+            "raw_chars": e["raw_chars"].as_u64().unwrap_or(0) + raw as u64,
+            "sent_chars": e["sent_chars"].as_u64().unwrap_or(0) + sent as u64
+        });
     });
-    let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// Text on its way to a model: the privacy policy first (a blocking rule replaces the text with its refusal, see
@@ -162,7 +225,7 @@ fn guard_count_in(ctx: &Ctx, text: &str, policy: bool) -> (String, usize) {
     if policy {
         // Block comes before anything else: a text that a rule blocks is never masked, rewritten or sent.
         if let Err(refusal) = crate::policy::check(ctx, text) {
-            return (refusal, 1);
+            return (refusal, 0);
         }
     }
     let level = ctx.cfg["privacy"].as_str().unwrap_or("rules");
@@ -196,7 +259,7 @@ fn finish_guard(ctx: &Ctx, mut masked: String, mut hits: usize, policy: bool, st
     if policy {
         match crate::policy::rewrite(ctx, &masked) {
             Ok((text, n)) => { masked = text; hits += n; }
-            Err(refusal) => return (refusal, 1),
+            Err(refusal) => return (refusal, 0),
         }
         if stats {
             if let Some(cfg) = crate::policy::assist(ctx) {
@@ -243,10 +306,9 @@ fn finish_guard(ctx: &Ctx, mut masked: String, mut hits: usize, policy: bool, st
         }
     }
     if hits > 0 && stats {
-        let path = ctx.root.join("stats.json");
-        let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
-        v["privacy"] = serde_json::json!({"masked": v["privacy"]["masked"].as_u64().unwrap_or(0) + hits as u64});
-        let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap());
+        update_stats(ctx, false, |v| {
+            v["privacy"] = serde_json::json!({"masked": v["privacy"]["masked"].as_u64().unwrap_or(0) + hits as u64});
+        });
     }
     (masked, hits)
 }
@@ -656,31 +718,52 @@ pub fn transient(text: &str) -> bool {
 /// type is not repeated by the harness: the model sees the error and decides.
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "run_detail" | "fetch" | "web_search" | "session_search" |
-        "json_query" | "memory_go" | "memory_find" | "memory_lookup" | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" => true,
+        "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "nostos_fetch"
+        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "research" | "session_search"
+        | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "git_diff" | "lsp"
+        | "pr_view" | "check" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
+        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" | "telemach_code" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
-        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open"),
+        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
         "cursor" => args["click"].as_bool() != Some(true),
         _ => false,
     }
+}
+
+fn ok_text_is_failure(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("NOT ")
+        || t.starts_with("cannot read ")
+        || t.starts_with("the request failed:")
+        || t.starts_with("the scout failed:")
+        || t.starts_with("unknown tool ")
+        || t.starts_with("MCP server ")
+        || t.starts_with("needs sign-in:")
+        || t.starts_with("needs config:")
 }
 
 /// Runs one tool call under a role and repeats it up to two times while the error looks transient and the tool has no
 /// second effect. The caller waits; a turn never races a retry. A validation refusal is returned at once, so the model
 /// can repair the arguments.
 fn retry_loop(mut call: impl FnMut() -> Result<String, String>, name: &str, args: &serde_json::Value) -> (String, bool) {
+    let is_handle = args["as"].as_str() == Some("handle");
     let mut last = String::new();
     for attempt in 0..3 {
-        match call() {
+        let outcome: Result<String, (String, bool)> = match call() {
+            Ok(text) if !is_handle && ok_text_is_failure(&text) => Err((text, true)),
             Ok(text) => return (text, true),
-            Err(e) => {
-                let again = attempt < 2 && retryable(name, args) && transient(&e);
-                last = e;
-                if !again {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)));
+            Err(e) => Err((e, false)),
+        };
+        if let Err((err_text, was_ok_wrapper)) = outcome {
+            let can_retry = retryable(name, args)
+                && transient(&err_text)
+                && (!was_ok_wrapper || !err_text.starts_with("NOT called."));
+            let again = attempt < 2 && can_retry;
+            last = err_text;
+            if !again {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)));
         }
     }
     (last, false)
@@ -889,16 +972,10 @@ impl Lazy {
 
 /// Adds one to a counter under `lazy` in `stats.json`.
 fn lazy_count(ctx: &Ctx, key: &str) {
-    if !ctx.root.is_dir() {
-        return;
-    }
-    let path = ctx.root.join("stats.json");
-    let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
-    let n = v["lazy"][key].as_u64().unwrap_or(0);
-    v["lazy"][key] = serde_json::json!(n + 1);
-    if let Ok(text) = serde_json::to_string_pretty(&v) {
-        let _ = fs::write(path, text);
-    }
+    update_stats(ctx, false, |v| {
+        let n = v["lazy"][key].as_u64().unwrap_or(0);
+        v["lazy"][key] = serde_json::json!(n + 1);
+    });
 }
 
 /// Runs one tool call under a role and repeats it up to two times while the error looks transient and the tool has no
@@ -1000,21 +1077,183 @@ pub fn split_edit_marker(text: &str) -> (String, Option<(String, usize, usize)>)
     (rest.join("\n"), stat)
 }
 
+fn is_sandbox_safe_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    for secret in ["TOKEN", "SECRET", "KEY", "PASS", "AUTH", "CREDENTIAL", "COOKIE", "SESSION"] {
+        if upper.contains(secret) {
+            return false;
+        }
+    }
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "LANG"
+            | "TERM"
+            | "COLORTERM"
+            | "USER"
+            | "LOGNAME"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "TZ"
+            | "SHELL"
+            | "RUSTC"
+            | "RUSTDOC"
+            | "RUSTFLAGS"
+            | "RUST_BACKTRACE"
+            | "RUST_LOG"
+            | "GOPATH"
+            | "GOMODCACHE"
+            | "GOCACHE"
+            | "GOROOT"
+            | "NODE_PATH"
+            | "NPM_CONFIG_CACHE"
+            | "PYTHONPATH"
+            | "VIRTUAL_ENV"
+            | "CONDA_PREFIX"
+            | "CC"
+            | "CXX"
+            | "AR"
+            | "LD"
+            | "PKG_CONFIG_PATH"
+            | "PKG_CONFIG_LIBDIR"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "LDFLAGS"
+            | "MAKEFLAGS"
+            | "CMAKE_PREFIX_PATH"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "XDG_CACHE_HOME"
+    ) || upper.starts_with("LC_")
+        || upper.starts_with("CARGO_")
+        || upper.starts_with("RUSTUP_")
+}
+
 /// Runs a shell command. Short output comes back as it is. Long output is stored and condensed by the weaker model.
 /// The argv of the bubblewrap sandbox: read-only root, one writable working folder, a private /tmp and no network.
 pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
     let dir = cwd.to_string_lossy().to_string();
-    [
-        "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--unsetenv", "PENELOPE_APPROVE_DIR",
-        "--unsetenv", "PENELOPE_ASK_DIR",
-        "--unsetenv", "PENELOPE_DESKTOP",
-        "--bind", &dir, &dir, "--chdir", &dir, "--", "/bin/sh", "-c", command,
+    let mut args: Vec<String> = [
+        "--die-with-parent",
+        "--unshare-net",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
     ]
     .iter()
     .map(|s| s.to_string())
-    .collect()
+    .collect();
+
+    let home = crate::platform::home_str();
+    let home_path = std::path::Path::new(&home);
+    if !home.is_empty()
+        && home_path.is_absolute()
+        && home_path != std::path::Path::new("/")
+        && cwd != home_path
+        && !home_path.starts_with(cwd)
+    {
+        args.push("--tmpfs".to_string());
+        args.push(home);
+    }
+
+    args.push("--clearenv".to_string());
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| is_sandbox_safe_env(k))
+        .collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in env_pairs {
+        args.push("--setenv".to_string());
+        args.push(k);
+        args.push(v);
+    }
+
+    args.extend(["--bind".to_string(), dir.clone(), dir.clone()]);
+
+    let penelope_dir = cwd.join(".penelope");
+    if penelope_dir.is_dir() {
+        let p_str = penelope_dir.to_string_lossy().to_string();
+        args.extend(["--ro-bind".to_string(), p_str.clone(), p_str]);
+    }
+
+    args.extend([
+        "--chdir".to_string(),
+        dir,
+        "--".to_string(),
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        command.to_string(),
+    ]);
+    args
+}
+
+const WATCHED_HEAD_BYTES: usize = 8 * 1024 * 1024;
+const WATCHED_TAIL_BYTES: usize = 8 * 1024 * 1024;
+
+struct BoundedStream {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+impl BoundedStream {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, mut slice: &[u8]) {
+        if self.head.len() < WATCHED_HEAD_BYTES {
+            let take = (WATCHED_HEAD_BYTES - self.head.len()).min(slice.len());
+            self.head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if slice.is_empty() {
+            return;
+        }
+        if slice.len() >= WATCHED_TAIL_BYTES {
+            self.dropped = self
+                .dropped
+                .saturating_add(self.tail.len())
+                .saturating_add(slice.len() - WATCHED_TAIL_BYTES);
+            self.tail.clear();
+            self.tail
+                .extend(&slice[slice.len() - WATCHED_TAIL_BYTES..]);
+            return;
+        }
+        for &b in slice {
+            if self.tail.len() >= WATCHED_TAIL_BYTES {
+                self.tail.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.tail.push_back(b);
+        }
+    }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        if self.tail.is_empty() {
+            return self.head;
+        }
+        if self.dropped > 0 {
+            let marker = format!("\n... [{} bytes truncated] ...\n", self.dropped);
+            self.head.extend_from_slice(marker.as_bytes());
+        }
+        self.head.reserve(self.tail.len());
+        let (a, b) = self.tail.as_slices();
+        self.head.extend_from_slice(a);
+        self.head.extend_from_slice(b);
+        self.head
+    }
 }
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
@@ -1042,14 +1281,14 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pump = |pipe: Option<Box<dyn Read + Send>>| {
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Arc::new(Mutex::new(BoundedStream::new()));
         let sink = buf.clone();
         let handle = std::thread::spawn(move || {
             let Some(mut pipe) = pipe else { return };
             let mut chunk = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 { break; }
-                sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
             }
         });
         (buf, handle)
@@ -1085,7 +1324,10 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
     while !(out_thread.is_finished() && err_thread.is_finished()) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let take = |b: &Arc<Mutex<Vec<u8>>>| b.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let take = |b: &Arc<Mutex<BoundedStream>>| {
+        let mut guard = b.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, BoundedStream::new()).into_bytes()
+    };
     Ok(Ran { code, stdout: take(&out_buf), stderr: take(&err_buf), stopped })
 }
 
@@ -1093,9 +1335,19 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     let session = ctx.cfg["_session"].as_str().map(String::from);
     let cwd_owned;
     let cwd = if crate::isolated::active(ctx) {
-        cwd_owned = crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd);
-        cwd_owned.as_str()
+        match crate::isolated::redirect_cwd(ctx, session.as_deref(), cwd) {
+            Ok(c) => { cwd_owned = c; cwd_owned.as_str() }
+            Err(e) => return e,
+        }
     } else { cwd };
+    let blob_cwd_owned;
+    let cwd = match crate::files::check_blob_command(command, cwd) {
+        Ok(c) => {
+            blob_cwd_owned = c;
+            blob_cwd_owned.as_str()
+        }
+        Err(refusal) => return refusal,
+    };
     if let Some(refusal) = permit_command(ctx, command, cwd) {
         return refusal;
     }
@@ -1578,15 +1830,22 @@ pub fn http_request(ctx: &Ctx, args: &serde_json::Value) -> String {
     }
     let body = args["body"].as_str().unwrap_or("");
     let result = if body.is_empty() { req.call() } else { req.send_string(body) };
+    const HTTP_MAX_BYTES: u64 = 5 * 1024 * 1024;
+    fn read_bounded(r: ureq::Response, cap: u64) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = r.into_reader().take(cap).read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).to_string()
+    }
     let (status, text) = match result {
         Ok(r) => {
             let status = r.status();
             let content_type = r.header("content-type").unwrap_or("").to_string();
-            let raw = r.into_string().unwrap_or_default();
+            let raw = read_bounded(r, HTTP_MAX_BYTES);
             let text = if content_type.contains("html") { strip_html(&raw) } else { raw };
             (status, text)
         }
-        Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+        Err(ureq::Error::Status(code, r)) => (code, read_bounded(r, HTTP_MAX_BYTES)),
         Err(e) => return format!("the request failed: {}", e),
     };
     let text = guard(ctx, &text);
@@ -1599,9 +1858,12 @@ pub fn http_request(ctx: &Ctx, args: &serde_json::Value) -> String {
 /// One value of a JSON file by a dot path.
 pub fn json_query(ctx: &Ctx, path: &str, pointer: &str) -> String {
     let p = crate::files::resolve(path, "");
+    if let Err(refusal) = crate::files::check_blob_path("read", &p) {
+        return refusal;
+    }
     let text = match fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(e) => return format!("cannot read {}: {}", crate::files::show(&p), e),
+        Err(e) => return format!("cannot read {}: {}{}", crate::files::show(&p), e, crate::files::blob_missing_file_hint()),
     };
     let root: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -1928,12 +2190,18 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
         handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run_confirmed(&ctx, &asked, &cwd) })));
     }
     let mut out = format!("{} lookups side by side, each on the weaker model.\n", tasks.len());
+    let mut failed_count = 0usize;
     for (i, task, h) in handles {
         let report = h.join().unwrap_or_else(|_| "the scout thread stopped".to_string());
-        let state = if report.starts_with("the scout failed") || report.starts_with("the scout model is") { "failed" } else { "done" };
+        let failed = report.starts_with("the scout failed") || report.starts_with("the scout model is") || report.starts_with("the scout thread");
+        let state = if failed { failed_count += 1; "failed" } else { "done" };
         crate::crew::set(ctx, &format!("scout-{}", i + 1), "scout", crate::scout::model(ctx), state);
         let body: Vec<&str> = report.lines().take(20).collect();
-        out.push_str(&format!("\n[{}/{}] {}\n{}\n", i + 1, tasks.len(), task.chars().take(120).collect::<String>(), body.join("\n")));
+        let prefix = if failed { " [FAILED]" } else { "" };
+        out.push_str(&format!("\n[{}/{}]{} {}\n{}\n", i + 1, tasks.len(), prefix, task.chars().take(120).collect::<String>(), body.join("\n")));
+    }
+    if failed_count > 0 {
+        out.push_str(&format!("\n({}/{} scouts failed — inspect the diagnostics above and escalate or retry with fixed arguments.)\n", failed_count, tasks.len()));
     }
     out
 }
@@ -2205,11 +2473,40 @@ mod tests {
 
     #[test]
     fn the_sandbox_has_no_network_and_only_the_project_is_writable() {
-        let args = sandbox_args("cargo test", std::path::Path::new("/tmp/project"));
+        let dir = std::env::temp_dir().join(format!("penelope-sandbox-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let args = sandbox_args("cargo test", &dir);
         assert!(args.contains(&"--unshare-net".to_string()));
+        assert!(args.contains(&"--clearenv".to_string()));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"));
-        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == "/tmp/project" && w[2] == "/tmp/project"));
+        let dir_s = dir.to_string_lossy().to_string();
+        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == dir_s && w[2] == dir_s));
+        let pen_s = dir.join(".penelope").to_string_lossy().to_string();
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == pen_s && w[2] == pen_s));
         assert!(args.ends_with(&["/bin/sh".to_string(), "-c".to_string(), "cargo test".to_string()]));
+        assert!(!is_sandbox_safe_env("OPENAI_API_KEY"));
+        assert!(!is_sandbox_safe_env("CARGO_REGISTRY_TOKEN"));
+        assert!(is_sandbox_safe_env("PATH"));
+        assert!(is_sandbox_safe_env("CARGO_HOME"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_stream_caps_output_at_head_plus_tail() {
+        let mut s = BoundedStream::new();
+        let total = WATCHED_HEAD_BYTES + WATCHED_TAIL_BYTES + 1024;
+        let chunk = vec![b'A'; 1024 * 1024];
+        let mut left = total;
+        while left > 0 {
+            let take = left.min(chunk.len());
+            s.push(&chunk[..take]);
+            left -= take;
+        }
+        let out = s.into_bytes();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("1024 bytes truncated"), "missing truncation marker");
+        assert!(out.len() <= WATCHED_HEAD_BYTES + WATCHED_TAIL_BYTES + 128);
     }
 
 
@@ -2574,5 +2871,42 @@ mod tests {
         assert_eq!(norm[3], serde_json::json!({"text": "Schritt 4", "state": "failed"}));
         assert_eq!(norm[4], serde_json::json!({"text": "Schritt 5", "state": "done"}));
         assert_eq!(norm[5], serde_json::json!({"text": "Schritt 6", "state": "pending"}));
+    }
+
+    #[test]
+    fn http_request_caps_oversized_response_bodies() {
+        let dir = std::env::temp_dir().join(format!("penelope-http-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let big = "x".repeat(6 * 1024 * 1024);
+        let (address, _) = crate::llm::fake::serve(vec![(200, big), (500, "e".repeat(6 * 1024 * 1024))]);
+        let ok = http_request(&ctx, &serde_json::json!({"url": format!("{}/big", address)}));
+        assert!(ok.contains(&format!("{} characters", 5 * 1024 * 1024)), "{ok}");
+        let err = http_request(&ctx, &serde_json::json!({"url": format!("{}/err", address)}));
+        assert!(err.starts_with("status 500.") && err.contains(&format!("{} characters", 5 * 1024 * 1024)), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pytest_safe_flags_are_constrained() {
+        for good in ["pytest", "pytest tests/test_a.py", "pytest -q -v -x --tb=short -k 'foo'", "pytest -vv --maxfail=2 --reuse-db"] {
+            assert!(is_safe(good), "{good} must be safe");
+        }
+        for bad in [
+            "pytest -o addopts=--version",
+            "pytest -qo addopts=--version",
+            "pytest --basetemp tmpdir",
+            "pytest --junitxml report.xml",
+            "pytest --cov=pkg",
+            "pytest -p evil",
+            "pytest -qp evil",
+            "pytest --rootdir sub",
+            "pytest -c custom.ini",
+            "pytest --html=out.html",
+            "pytest --log-file=out.log",
+            "pytest --unknown-plugin-flag",
+        ] {
+            assert!(!is_safe(bad), "{bad} must not be safe");
+        }
     }
 }

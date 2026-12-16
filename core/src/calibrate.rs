@@ -273,6 +273,21 @@ pub fn typed_call(full: &[Value], call: &crate::llm::ToolCall) -> crate::llm::To
     crate::llm::ToolCall { id: call.id.clone(), name: call.name.clone(), args }
 }
 
+/// Returns `model` with `"tool_list": "index-hybrid"` defaulted when `tool_list` is unset and `tool_count > 20`.
+pub fn with_default_tool_list(model: &Value, tool_count: usize) -> Value {
+    if model["tool_list"].as_str().is_some()
+        || model["tool_format"].as_str() == Some("text")
+        || tool_count <= 20
+    {
+        return model.clone();
+    }
+    let mut out = model.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("tool_list".to_string(), json!("index-hybrid"));
+    }
+    out
+}
+
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
     let list = model["tool_list"].as_str().unwrap_or("full");

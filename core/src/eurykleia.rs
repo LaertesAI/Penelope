@@ -97,6 +97,20 @@ pub fn begin_turn() {
     PROTOCOL.with(|p| *p.borrow_mut() = ProtocolState::default());
 }
 
+/// Runs `f` with an isolated Eurykleia strike table so scout retries never poison the caller's tool strikes (or vice versa).
+pub fn with_scoped_strikes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(HashMap<String, usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            STRIKES.with(|s| *s.borrow_mut() = prev);
+        }
+    }
+    let saved = STRIKES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let _guard = Restore(saved);
+    f()
+}
+
 /// Records a successful tool call in the current turn's Typestate-Eurykleia protocol state.
 pub fn note_success(name: &str, args: &Value) {
     PROTOCOL.with(|p| p.borrow_mut().record_success(name, args));
@@ -432,13 +446,21 @@ fn levenshtein(a: &str, b: &str) -> usize {
 
 fn known_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "file_path" | "filepath" | "filePath" | "file" => &["path"],
+        "file_path" | "filepath" | "filePath" | "file" => &["path", "file_path"],
+        "path" => &["dir"],
+        "root" => &["dir", "cwd"],
+        "glob" | "include" | "ext" => &["files"],
+        "pattern" => &["text"],
+        "query" => &["pattern", "text"],
         "command" => &["cmd"],
         "cmd" | "shell" | "bash" => &["command"],
         "content" | "body" => &["text"],
+        "step" | "title" | "label" | "description" | "task" => &["text"],
+        "status" | "phase" => &["state"],
+        "job" | "job_id" | "jobId" => &["id"],
+        "prompt" | "question" | "instruction" | "objective" => &["task"],
         "old_string" | "old_text" => &["old"],
         "new_string" | "new_text" => &["new"],
-        "query" => &["pattern"],
         "max_lines" => &["limit"],
         _ => &[],
     }
@@ -520,6 +542,32 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                 }
             }
         }
+        "string" => {
+            if let Some(map) = value.as_object() {
+                let primary_keys = ["task", "prompt", "question", "query", "text", "description"];
+                let meta_keys = ["id", "name", "title", "label"];
+                let mut found: Vec<(String, String)> = Vec::new();
+                let mut only_primary_and_meta = true;
+                for (k, v) in map {
+                    if primary_keys.contains(&k.as_str()) {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            found.push((k.clone(), s.to_string()));
+                        } else {
+                            only_primary_and_meta = false;
+                            break;
+                        }
+                    } else if !meta_keys.contains(&k.as_str()) {
+                        only_primary_and_meta = false;
+                        break;
+                    }
+                }
+                if only_primary_and_meta && found.len() == 1 {
+                    let (src_key, s) = found.remove(0);
+                    *value = Value::String(s);
+                    log.push(format!("{}: object({})->string", path, src_key));
+                }
+            }
+        }
         _ => {}
     }
 
@@ -534,6 +582,21 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                 let fixed = matches[0].to_string();
                 log.push(format!("{}: enum '{}'->'{}'", path, s, fixed));
                 *value = json!(fixed);
+            } else if list.iter().any(|v| v.as_str() == Some("pending"))
+                && list.iter().any(|v| v.as_str() == Some("doing"))
+                && list.iter().any(|v| v.as_str() == Some("done"))
+            {
+                let norm = s.trim().to_ascii_lowercase();
+                let mapped = match norm.as_str() {
+                    "in_progress" | "in-progress" | "active" | "running" | "wip" | "started" => Some("doing"),
+                    "completed" | "complete" | "finished" | "closed" => Some("done"),
+                    "todo" | "open" | "queued" | "waiting" | "not_started" => Some("pending"),
+                    _ => None,
+                };
+                if let Some(fixed) = mapped {
+                    log.push(format!("{}: enum-synonym '{}'->'{}'", path, s, fixed));
+                    *value = json!(fixed);
+                }
             }
         }
     }
@@ -567,6 +630,21 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                             }
                         }
                     }
+                }
+                let requires_state = schema["required"]
+                    .as_array()
+                    .map(|arr| arr.iter().any(|v| v.as_str() == Some("state")))
+                    .unwrap_or(false);
+                if requires_state
+                    && !obj.contains_key("state")
+                    && props
+                        .get("state")
+                        .and_then(|s| s["enum"].as_array())
+                        .is_some_and(|e| e.iter().any(|v| v.as_str() == Some("pending")))
+                    && obj.get("text").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+                {
+                    obj.insert("state".to_string(), json!("pending"));
+                    log.push(format!("{}: default state='pending'", join(path, "state")));
                 }
                 for (key, sub) in props {
                     if let Some(v) = obj.get_mut(key) {
@@ -982,5 +1060,53 @@ mod tests {
         assert_eq!(repaired_run["command"], json!("ls -la"));
         assert_eq!(repaired_run["meta"]["cwd"], json!("/tmp"));
         assert!(check_schema("run", &run_schema, &repaired_run).is_ok());
+    }
+
+    #[test]
+    fn repairs_plan_job_read_scouts_and_scout_common_aliases() {
+        let c = ctx("repair-common");
+        begin_turn();
+
+        // 1. plan with step/title, missing state, and status: "in_progress"
+        let (rep_plan, _) = guard_and_repair(
+            &c,
+            "plan",
+            &json!({"items": [
+                {"step": "Baseline check", "status": "in_progress"},
+                {"title": "Security audit"}
+            ]}),
+        )
+        .unwrap();
+        let fixed_plan = rep_plan.expect("plan should be repaired");
+        assert_eq!(
+            fixed_plan,
+            json!({"items": [
+                {"text": "Baseline check", "state": "doing"},
+                {"text": "Security audit", "state": "pending"}
+            ]})
+        );
+
+        // 2. job_read with {"job": "7"} -> {"id": 7}
+        let (rep_job, _) = guard_and_repair(&c, "job_read", &json!({"job": "7"})).unwrap();
+        assert_eq!(rep_job.expect("job_read should be repaired"), json!({"id": 7}));
+
+        // 3. scouts with object items [{"prompt": "..."}, {"task": "...", "name": "s2"}]
+        let (rep_scouts, _) = guard_and_repair(
+            &c,
+            "scouts",
+            &json!({"tasks": [
+                {"prompt": "Read README"},
+                {"task": "Check Cargo", "name": "s2"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            rep_scouts.expect("scouts should unwrap task objects"),
+            json!({"tasks": ["Read README", "Check Cargo"]})
+        );
+
+        // 4. scout with {"prompt": "Find auth.rs"} -> {"task": "Find auth.rs"}
+        let (rep_scout, _) = guard_and_repair(&c, "scout", &json!({"prompt": "Find auth.rs"})).unwrap();
+        assert_eq!(rep_scout.expect("scout prompt->task should be repaired"), json!({"task": "Find auth.rs"}));
     }
 }

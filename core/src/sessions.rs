@@ -67,6 +67,8 @@ pub fn record(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64)
 
 /// `record` with the euro this turn cost (added to the total of the session) and the work mode of the chat.
 pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64), eur: f64, mode: &str) -> Result<(), String> {
+    // Resolve branch before acquiring sessions.lock so git subprocess never stalls parallel callers.
+    let branch = crate::git::current_branch(&crate::git::project_dir(ctx));
     update(ctx, |all| {
         let mut entry = match all.iter().position(|s| s["id"].as_str() == Some(id)) {
             Some(i) => all.remove(i),
@@ -87,9 +89,8 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         if !mode.is_empty() {
             entry["mode"] = json!(mode);
         }
-        // The branch of the project folder after the turn: the list shows whether it is pushed and its pull request.
-        if let Some(branch) = crate::git::current_branch(&crate::git::project_dir(ctx)) {
-            entry["branch"] = json!(branch);
+        if let Some(ref b) = branch {
+            entry["branch"] = json!(b);
         }
         all.push(entry);                 // the list is ordered by the last turn, newest at the end
         while all.len() > 200 {          // the oldest entry goes; a pinned one stays while any other can go
@@ -147,8 +148,11 @@ fn transcript_path(ctx: &Ctx, id: &str) -> std::path::PathBuf {
 
 /// What the interface showed in a conversation, so that a tab can show it again.
 pub fn save_transcript(ctx: &Ctx, id: &str, items: &[Value]) {
-    let _ = fs::create_dir_all(ctx.root.join("sessions"));
-    let _ = fs::write(transcript_path(ctx, id), serde_json::to_string(items).unwrap());
+    let sessions_dir = ctx.root.join("sessions");
+    let _ = fs::create_dir_all(&sessions_dir);
+    if let Ok(text) = serde_json::to_string(items) {
+        let _ = crate::fslock::write_atomic(&transcript_path(ctx, id), text.as_bytes());
+    }
     // The search index follows the transcript: the words of this session are replaced after each recorded turn.
     crate::sessindex::update(ctx, id, items);
 }
@@ -172,7 +176,8 @@ fn history_path(ctx: &Ctx, id: &str) -> std::path::PathBuf {
 /// requests after the privacy filter, tool results after the privacy filter, and the blocks of the model as they came.
 pub fn save_history(ctx: &Ctx, id: &str, kind: &str, model: &str, messages: &[Value]) {
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
-    let _ = fs::write(history_path(ctx, id), json!({"kind": kind, "model": model, "messages": messages}).to_string());
+    let text = json!({"kind": kind, "model": model, "messages": messages}).to_string();
+    let _ = crate::fslock::write_atomic(&history_path(ctx, id), text.as_bytes());
 }
 
 /// The stored messages of a conversation and their wire format. None for a session of the claude command.

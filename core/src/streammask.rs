@@ -31,7 +31,24 @@ impl StreamMask {
     /// Takes a piece. Returns the masked text that may be shown now, if any.
     pub fn push(&mut self, ctx: &Ctx, piece: &str) -> Option<String> {
         if Self::off(ctx) {
-            return Some(crate::policy::restore(piece)).filter(|p| !p.is_empty());          // a placeholder of the policy comes back for the person
+            self.held.push_str(piece);
+            // Hold back an incomplete `[[...` token across chunks so `policy::restore` never misses split placeholders.
+            let safe_end = if let Some(open) = self.held.rfind("[[") {
+                if self.held[open..].contains("]]") {
+                    self.held.len()
+                } else {
+                    open
+                }
+            } else if self.held.ends_with('[') {
+                self.held.len() - 1
+            } else {
+                self.held.len()
+            };
+            if safe_end == 0 {
+                return None;
+            }
+            let ready: String = self.held.drain(..safe_end).collect();
+            return Some(crate::policy::restore(&ready)).filter(|p| !p.is_empty()); // a placeholder of the policy comes back for the person
         }
         self.held.push_str(piece);
         let cut = self.cut()?;
@@ -45,6 +62,9 @@ impl StreamMask {
             return None;
         }
         let rest = std::mem::take(&mut self.held);
+        if Self::off(ctx) {
+            return Some(crate::policy::restore(&rest)).filter(|p| !p.is_empty());
+        }
         Some(crate::tools::guard_answer(ctx, &rest).0).filter(|t| !t.is_empty())
     }
 
@@ -120,5 +140,20 @@ mod tests {
         let mut off = ctx.clone();
         off.cfg["privacy_answers"] = serde_json::json!(false);
         assert_eq!(StreamMask::default().push(&off, "gh").as_deref(), Some("gh"));
+
+        // Split [[POLICY_...]] placeholder across chunks must still be held until ']]'.
+        std::fs::create_dir_all(&off.root).unwrap();
+        std::fs::write(
+            off.root.join("privacy-policy.json"),
+            r#"{"defaults":false,"rules":[{"id":"cust","type":"term","values":["AcmeSecret"],"action":"redact"}]}"#,
+        ).unwrap();
+        let ph = crate::policy::check_result(&off, "read", "AcmeSecret").unwrap();
+        assert!(ph.starts_with("[[POLICY_RULE_"), "{}", ph);
+        let split_at = 9.min(ph.len());
+        let mut pmask = StreamMask::default();
+        assert!(pmask.push(&off, &format!("Hello {}", &ph[..split_at])).is_some()); // "Hello " goes out immediately, "[[POLICY_" stays held
+        let rest_out = pmask.push(&off, &format!("{}!", &ph[split_at..])).unwrap();
+        assert!(rest_out.contains("AcmeSecret") && !rest_out.contains("[[POLICY_"), "{}", rest_out);
+        let _ = std::fs::remove_dir_all(off.root.parent().unwrap());
     }
 }

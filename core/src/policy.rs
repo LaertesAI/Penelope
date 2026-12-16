@@ -800,6 +800,19 @@ pub fn check_result(ctx: &Ctx, name: &str, text: &str) -> Result<String, String>
     Ok(rewrite_with(&policy, text).0)
 }
 
+/// True if `path` is a policy/vault file or blocked by an active privacy-policy path rule.
+/// Fails closed (returns `true`) if the policy cannot be loaded.
+pub fn is_path_blocked(ctx: &Ctx, path: &std::path::Path) -> bool {
+    let p = path.to_string_lossy();
+    if secret_path(&p) {
+        return true;
+    }
+    match load(ctx) {
+        Ok(policy) => policy.block_paths(&[p.as_ref()]).is_some(),
+        Err(_) => true,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The placeholder table
 // ---------------------------------------------------------------------------------------------------------------

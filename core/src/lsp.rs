@@ -49,7 +49,7 @@ pub fn tool(ctx: &Ctx, a: &Value) -> Result<String, String> {
 
 /// All errors and warnings of one file, with file:line:column and message.
 fn diagnostics(ctx: &Ctx, path: &str, cwd: &str) -> Result<String, String> {
-    let file = source_file(path, cwd)?;
+    let file = source_file(ctx, path, cwd)?;
     let text = source_text(&file)?;
     let shown = crate::files::show(&file);
     let wait = timeout_of(ctx);
@@ -96,7 +96,7 @@ fn diagnostics(ctx: &Ctx, path: &str, cwd: &str) -> Result<String, String> {
 
 /// The type at one position, read from `textDocument/hover`.
 fn type_at(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) -> Result<String, String> {
-    let file = source_file(path, cwd)?;
+    let file = source_file(ctx, path, cwd)?;
     let text = source_text(&file)?;
     let (line, column) = point(line, column)?;
     let (lsp_line, lsp_column) = position(&text, line, column)?;
@@ -120,7 +120,7 @@ fn type_at(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) -> Re
 
 /// Where the symbol at one position is defined, read from `textDocument/definition`.
 fn definition(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) -> Result<String, String> {
-    let file = source_file(path, cwd)?;
+    let file = source_file(ctx, path, cwd)?;
     let text = source_text(&file)?;
     let (line, column) = point(line, column)?;
     let (lsp_line, lsp_column) = position(&text, line, column)?;
@@ -141,16 +141,23 @@ fn definition(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) ->
 }
 
 /// The path and text of the file, or a clear refusal for a path that is not a readable source file.
-fn source_file(path: &str, cwd: &str) -> Result<PathBuf, String> {
+fn source_file(ctx: &Ctx, path: &str, cwd: &str) -> Result<PathBuf, String> {
     let raw = crate::files::resolve(path, cwd);
     let shown = crate::files::show(&raw);
-    if language_of(&raw).is_none() {
-        return Err(format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; {} is none of those.", shown));
-    }
     let file = std::fs::canonicalize(&raw)
         .map_err(|e| format!("NOT done. cannot read {}: {}", shown, e))?;
+    crate::files::check_blob_path("read", &file)?;
+    if crate::mcpauth::is_secret_path(&file) {
+        return Err(format!("NOT read. {} holds the MCP sign-in tokens. Penelope keeps it from every model.", shown));
+    }
+    if crate::policy::is_path_blocked(ctx, &file) {
+        return Err(format!("NOT read. Privacy policy blocks {}. The file was not read. (penelope privacy policy show)", shown));
+    }
     if !file.is_file() {
         return Err(format!("NOT done. {} is not a file.", shown));
+    }
+    if language_of(&file).is_none() {
+        return Err(format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; {} is none of those.", crate::files::show(&file)));
     }
     Ok(file)
 }
@@ -870,4 +877,48 @@ for msg in iter(read, None):
     elif msg.get("method") == "textDocument/didOpen":
         sys.exit(3)
 "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn source_file_blocks_symlinks_to_env_secrets_policy_and_outside_blob_scope() {
+        let dir = temp("symlink-guard");
+        let proj = dir.join("proj");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join(".env"), "API_KEY=secret\n").unwrap();
+        fs::write(proj.join("mcp-oauth.json"), "{\"tok\":\"x\"}\n").unwrap();
+        fs::write(proj.join("blocked.rs"), "fn secret() {}\n").unwrap();
+        fs::write(outside.join("ext.rs"), "fn external() {}\n").unwrap();
+        fs::create_dir_all(proj.join(".penelope")).unwrap();
+        fs::write(
+            proj.join(".penelope/privacy-policy.json"),
+            r#"{"rules":[{"id":"block-rs","type":"path","globs":["blocked.rs"]}]}"#,
+        ).unwrap();
+        let ctx = crate::config::load(&proj.join(".penelope"));
+
+        let leak_env = proj.join("leak_env.rs");
+        std::os::unix::fs::symlink(proj.join(".env"), &leak_env).unwrap();
+        let err_env = source_file(&ctx, &leak_env.to_string_lossy(), "").unwrap_err();
+        assert!(err_env.contains("Privacy policy") || err_env.contains("none of those"), "{err_env}");
+
+        let leak_oauth = proj.join("leak_oauth.rs");
+        std::os::unix::fs::symlink(proj.join("mcp-oauth.json"), &leak_oauth).unwrap();
+        let err_oauth = source_file(&ctx, &leak_oauth.to_string_lossy(), "").unwrap_err();
+        assert!(err_oauth.contains("MCP sign-in tokens"), "{err_oauth}");
+
+        let leak_policy = proj.join("leak_policy.rs");
+        std::os::unix::fs::symlink(proj.join("blocked.rs"), &leak_policy).unwrap();
+        let err_policy = source_file(&ctx, &leak_policy.to_string_lossy(), "").unwrap_err();
+        assert!(err_policy.contains("Privacy policy"), "{err_policy}");
+
+        let leak_ext = proj.join("leak_ext.rs");
+        std::os::unix::fs::symlink(outside.join("ext.rs"), &leak_ext).unwrap();
+        {
+            let _guard = crate::files::enter_blob_scope("bobby", &proj, &[]);
+            let err_blob = source_file(&ctx, &leak_ext.to_string_lossy(), "").unwrap_err();
+            assert!(err_blob.contains("NOT read."), "{err_blob}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

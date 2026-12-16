@@ -19,7 +19,13 @@ static SCOUT_SESSION_GRANTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(||
 static SCOUT_CONFIRM_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// The tools a scout may call: everything that looks, nothing that changes a file.
-pub const TOOLS: &[&str] = &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "run", "run_detail", "memory_go", "memory_find", "memory_lookup"];
+pub const TOOLS: &[&str] = &[
+    "web_search", "research", "fetch", "read", "find", "grep", "tree", "outline",
+    "repo_map", "graph_locate", "nostos_fetch", "attachment_read",
+    "json_query", "regex_extract", "diff_handles", "handle_show",
+    "board_read", "session_search", "run", "run_detail",
+    "memory_go", "memory_find", "memory_lookup",
+];
 
 const SYSTEM: &str = "You are the scout of a coding agent. You get one lookup task. Find the answer with the tools: web_search and fetch \
 for the web, tree, find, grep, outline and read for files, run for read-only commands of the safe list (a command that changes something is refused: say in the report that it is needed). Batch independent lookups in parallel so you finish in few steps. \
@@ -28,7 +34,13 @@ Never output a standalone progress note like 'I will read X next' without callin
 
 /// The model a scout runs on: the setting "scout" if it names a model, else the weaker model.
 pub fn model(ctx: &Ctx) -> &Value {
-    if ctx.cfg["scout"]["model"].is_string() { &ctx.cfg["scout"] } else { &ctx.cfg["weak"] }
+    if ctx.cfg["roles"]["scout"]["model"].is_string() {
+        &ctx.cfg["roles"]["scout"]
+    } else if ctx.cfg["scout"]["model"].is_string() {
+        &ctx.cfg["scout"]
+    } else {
+        &ctx.cfg["weak"]
+    }
 }
 
 /// True inside the MCP server of a scout and inside the tool loop of a scout in this process. There the tool list is
@@ -97,20 +109,16 @@ pub fn resolve_scout_cwd(ctx: &Ctx, cwd: &str) -> String {
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if ctx.root.file_name().and_then(|s| s.to_str()) == Some(".penelope") {
-        if let Some(parent) = ctx.root.parent() {
-            if !parent.as_os_str().is_empty() {
-                return parent.to_string_lossy().to_string();
-            }
-        }
+    let ws = crate::config::workspace_root(ctx);
+    if !ws.as_os_str().is_empty() {
+        return ws.to_string_lossy().to_string();
     }
-    std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
+    String::new()
 }
 
-/// Ensures every filesystem / search / run call inside a scout receives a concrete `cwd` and resolves
-/// relative `path`/`dir`/`root` arguments cleanly against `eff_cwd`.
+/// Ensures every filesystem / search / run call inside a scout receives a concrete `cwd` ONLY when the tool's
+/// schema declares `cwd`, maps common LLM alias args (`path`/`root` -> `dir` without leaving E_EXTRA keys), and
+/// resolves relative path/dir arguments cleanly against `eff_cwd`.
 pub fn bind_tool_args_to_cwd(tool_name: &str, args: &mut Value, eff_cwd: &str) {
     if eff_cwd.is_empty() {
         return;
@@ -122,14 +130,23 @@ pub fn bind_tool_args_to_cwd(tool_name: &str, args: &mut Value, eff_cwd: &str) {
         Some(o) => o,
         None => return,
     };
-    let cwd_missing = obj
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true);
-    if cwd_missing {
-        obj.insert("cwd".to_string(), json!(eff_cwd));
+    let schema = crate::spec::schema(tool_name);
+    let schema_props = schema.as_ref().and_then(|s| s["properties"].as_object());
+    let has_prop = |k: &str| schema_props.is_some_and(|p| p.contains_key(k));
+
+    if has_prop("cwd") {
+        let cwd_missing = obj
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if cwd_missing {
+            let from_root = obj.get("root").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            obj.insert("cwd".to_string(), json!(from_root.unwrap_or_else(|| eff_cwd.to_string())));
+        }
     }
+    obj.remove("root");
+
     if matches!(tool_name, "tree" | "find" | "grep") {
         let dir_missing = obj
             .get("dir")
@@ -137,15 +154,22 @@ pub fn bind_tool_args_to_cwd(tool_name: &str, args: &mut Value, eff_cwd: &str) {
             .map(|s| s.trim().is_empty())
             .unwrap_or(true);
         if dir_missing {
-            if let Some(p) = obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            if let Some(p) = obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string) {
                 obj.insert("dir".to_string(), json!(p));
             } else {
                 obj.insert("dir".to_string(), json!(eff_cwd));
             }
         }
+        obj.remove("path");
     }
-    if matches!(tool_name, "tree" | "find" | "grep" | "read" | "outline" | "repo_map" | "graph_locate") {
-        for key in ["path", "dir", "root"] {
+
+    if tool_name == "repo_map" || tool_name == "graph_locate" {
+        obj.remove("path");
+        obj.remove("dir");
+    }
+
+    if matches!(tool_name, "tree" | "find" | "grep" | "read" | "outline" | "repo_map" | "graph_locate" | "nostos_fetch") {
+        for key in ["path", "dir"] {
             if let Some(raw) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string) {
                 let t = raw.trim();
                 if !t.is_empty() && !Path::new(t).is_absolute() {
@@ -155,6 +179,21 @@ pub fn bind_tool_args_to_cwd(tool_name: &str, args: &mut Value, eff_cwd: &str) {
                         Path::new(eff_cwd).join(t)
                     };
                     obj.insert(key.to_string(), json!(joined.to_string_lossy().to_string()));
+                }
+            }
+        }
+        if tool_name == "nostos_fetch" {
+            if let Some(slices) = obj.get_mut("slices").and_then(|v| v.as_array_mut()) {
+                for item in slices.iter_mut() {
+                    if let Some(raw) = item.get("path").and_then(|v| v.as_str()).map(str::to_string) {
+                        let t = raw.trim();
+                        if !t.is_empty() && !Path::new(t).is_absolute() {
+                            let joined = Path::new(eff_cwd).join(t);
+                            if let Some(io) = item.as_object_mut() {
+                                io.insert("path".to_string(), json!(joined.to_string_lossy().to_string()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -294,8 +333,33 @@ fn fallback_digest_from_outputs(outputs: &[(String, String)], note: &str) -> Str
     lines.join("\n")
 }
 
+fn format_scout_failure_diag(reason: &str, failed: &[(String, String)], ok_count: usize) -> String {
+    let tried: Vec<String> = failed
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(|(n, e)| {
+            let first = e.lines().next().unwrap_or(e).chars().take(160).collect::<String>();
+            format!("{} -> {}", n, first)
+        })
+        .collect();
+    let next = if failed.iter().any(|(_, e)| e.contains("E:TaintedSink")) {
+        "Suggestion: session is tainted; use read-only tools (read/grep/find/tree/nostos_fetch) instead of shell `run`."
+    } else if failed.iter().any(|(n, _)| matches!(n.as_str(), "grep" | "find" | "tree")) {
+        "Suggestion: verify cwd/path via tree(dir=\".\", depth=2) or use nostos_fetch / repo_map / graph_locate."
+    } else {
+        "Suggestion: escalate to Main Model (Orchestrator) to diagnose the error and direct the next tool step."
+    };
+    if tried.is_empty() {
+        format!("{} ({} ok calls). {}", reason, ok_count, next)
+    } else {
+        format!("{} ({} ok, {} failed). Last errors: [{}]. {}", reason, ok_count, failed.len(), tried.join("; "), next)
+    }
+}
+
 /// Runs one scout task against a concrete HTTP API model configuration with CWD binding,
-/// a hard step/char budget, and premature-stub recovery.
+/// a hard step/char budget, scoped strike state, and premature-stub recovery.
 fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize) -> Result<Report, String> {
     let eff_cwd = resolve_scout_cwd(ctx, cwd);
     let prompt_task = if eff_cwd.is_empty() {
@@ -303,12 +367,12 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
     } else {
         format!("Working directory: {}\n{}", eff_cwd, task)
     };
-    let tools: Vec<Value> = mcp::tool_specs()
+    let tools: Vec<Value> = mcp::tool_specs_for(ctx, "scout")
         .as_array()
-        .unwrap()
-        .iter()
-        .filter(|t| TOOLS.contains(&t["name"].as_str().unwrap_or("")))
         .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| TOOLS.contains(&t["name"].as_str().unwrap_or("")))
         .collect();
     let mut history = vec![crate::llm::user_message(&prompt_task)];
     let mut usage = crate::llm::Usage::default();
@@ -321,98 +385,144 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
     let cancel = crate::modes::current_cancel();
     let total_tool_chars = Cell::new(0usize);
     let collected_outputs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+    let failed_calls: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+    let last_call_sig = std::cell::RefCell::new(String::new());
+    let repeat_calls = Cell::new(0usize);
 
-    let mut run_step_loop = |hist: &mut Vec<Value>, limit: usize| {
-        crate::route::with_role("scout", || {
-            crate::llm::run_loop(
-                &scout_model,
-                SYSTEM,
-                hist,
-                &tools,
-                limit,
-                cancel.as_deref(),
-                &mut usage,
-                &mut |call| {
-                    if total_tool_chars.get() >= SCOUT_MAX_TOOL_CHARS {
-                        return (
-                            "Scout budget limit reached (32k chars read). Stop calling tools and write your concise 15-line factual report now based only on what you already observed."
-                                .to_string(),
-                            false,
-                        );
-                    }
-                    let mut args = call.args.clone();
-                    bind_tool_args_to_cwd(&call.name, &mut args, &eff_cwd);
-                    let res = crate::tools::dispatch_retry(ctx, "scout", &call.name, &args);
-                    total_tool_chars.set(total_tool_chars.get().saturating_add(res.0.len()));
-                    if !res.0.trim().is_empty() {
-                        collected_outputs.borrow_mut().push((call.name.clone(), res.0.clone()));
-                    }
-                    res
-                },
-                &mut |_| {},
-            )
-        })
-    };
-
-    let out = run_step_loop(&mut history, max_steps.clamp(2, SCOUT_MAX_STEPS));
-    let cancelled = cancel.as_deref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
-
-    // 1. Recover if the model emitted a premature "I'll read X now" stub instead of finishing.
-    let out = match out {
-        Ok(ref text) if is_incomplete_scout_reply(task, text) && !cancelled => {
-            crate::llm::append_user_or_merge(
-                &mut history,
-                crate::llm::kind_of(&scout_model),
-                "Du hast nur angekündigt weiterzuarbeiten, aber keinen faktischen Abschlussbericht geliefert. Rufe die fehlenden Lese-Tools sofort auf oder schreibe jetzt deinen vollständigen Bericht mit konkreten Pfaden und Inhalten (max. 15 Zeilen).",
-            );
-            match run_step_loop(&mut history, 4) {
-                Ok(next_text) if !is_incomplete_scout_reply(task, &next_text) => Ok(next_text),
-                _ => {
-                    crate::llm::append_user_or_merge(
-                        &mut history,
-                        crate::llm::kind_of(&scout_model),
-                        "Rufe KEINE Werkzeuge mehr auf. Fasse jetzt ausschließlich aus den obigen Ergebnissen deinen 15-zeiligen Bericht zusammen.",
-                    );
-                    match crate::llm::chat_cancel(&scout_model, SYSTEM, &history, &[], cancel.as_deref()) {
-                        Ok(reply) if !is_incomplete_scout_reply(task, &reply.text) => {
-                            usage.tokens_in += reply.tokens_in;
-                            usage.tokens_out += reply.tokens_out;
-                            Ok(reply.text)
+    let out = crate::eurykleia::with_scoped_strikes(|| {
+        let mut run_step_loop = |hist: &mut Vec<Value>, limit: usize| {
+            crate::route::with_role("scout", || {
+                crate::llm::run_loop(
+                    &scout_model,
+                    SYSTEM,
+                    hist,
+                    &tools,
+                    limit,
+                    cancel.as_deref(),
+                    &mut usage,
+                    &mut |call| {
+                        if total_tool_chars.get() >= SCOUT_MAX_TOOL_CHARS {
+                            return (
+                                "Scout budget limit reached (32k chars read). Stop calling tools and write your concise 15-line factual report now based only on what you already observed."
+                                    .to_string(),
+                                false,
+                            );
                         }
-                        _ => {
-                            let outputs = collected_outputs.borrow();
-                            let fb = fallback_digest_from_outputs(&outputs, "unvollständige Modellantwort");
-                            if !fb.is_empty() {
-                                Ok(fb)
-                            } else {
-                                Err("scout stopped with incomplete stub and no readable tool output".to_string())
+                        let mut args = call.args.clone();
+                        bind_tool_args_to_cwd(&call.name, &mut args, &eff_cwd);
+                        let sig = format!("{}\0{}", call.name, args);
+                        let repeats = if *last_call_sig.borrow() == sig {
+                            let n = repeat_calls.get() + 1;
+                            repeat_calls.set(n);
+                            n
+                        } else {
+                            *last_call_sig.borrow_mut() = sig;
+                            repeat_calls.set(1);
+                            1
+                        };
+                        if repeats >= 3 {
+                            let msg = format!(
+                                "NOT called. Identical scout call '{}' repeated {} times in a row — change arguments or conclude now.",
+                                call.name, repeats
+                            );
+                            failed_calls.borrow_mut().push((call.name.clone(), msg.clone()));
+                            return (msg, false);
+                        }
+                        let res = crate::tools::dispatch_retry(ctx, "scout", &call.name, &args);
+                        total_tool_chars.set(total_tool_chars.get().saturating_add(res.0.len()));
+                        if res.1 {
+                            if !res.0.trim().is_empty() {
+                                collected_outputs.borrow_mut().push((call.name.clone(), res.0.clone()));
+                            }
+                        } else {
+                            failed_calls.borrow_mut().push((call.name.clone(), res.0.clone()));
+                        }
+                        res
+                    },
+                    &mut |_| {},
+                )
+            })
+        };
+
+        let out = run_step_loop(&mut history, max_steps.clamp(2, SCOUT_MAX_STEPS));
+        let cancelled = cancel.as_deref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+
+        // 1. Recover if the model emitted a premature "I'll read X now" stub instead of finishing.
+        match out {
+            Ok(ref text) if is_incomplete_scout_reply(task, text) && !cancelled => {
+                crate::llm::append_user_or_merge(
+                    &mut history,
+                    crate::llm::kind_of(&scout_model),
+                    "Du hast nur angekündigt weiterzuarbeiten, aber keinen faktischen Abschlussbericht geliefert. Rufe die fehlenden Lese-Tools sofort auf oder schreibe jetzt deinen vollständigen Bericht mit konkreten Pfaden und Inhalten (max. 15 Zeilen).",
+                );
+                match run_step_loop(&mut history, 4) {
+                    Ok(next_text) if !is_incomplete_scout_reply(task, &next_text) => Ok(next_text),
+                    _ => {
+                        crate::llm::append_user_or_merge(
+                            &mut history,
+                            crate::llm::kind_of(&scout_model),
+                            "Rufe KEINE Werkzeuge mehr auf. Fasse jetzt ausschließlich aus den obigen Ergebnissen deinen 15-zeiligen Bericht zusammen.",
+                        );
+                        match crate::llm::chat_cancel(&scout_model, SYSTEM, &history, &[], cancel.as_deref()) {
+                            Ok(reply) if !is_incomplete_scout_reply(task, &reply.text) => {
+                                usage.tokens_in += reply.tokens_in;
+                                usage.tokens_out += reply.tokens_out;
+                                Ok(reply.text)
+                            }
+                            _ => {
+                                let outputs = collected_outputs.borrow();
+                                let fb = fallback_digest_from_outputs(&outputs, "unvollständige Modellantwort");
+                                if !fb.is_empty() {
+                                    Ok(fb)
+                                } else {
+                                    let fails = failed_calls.borrow();
+                                    Err(format_scout_failure_diag(
+                                        "scout stopped with incomplete stub and no successful tool output",
+                                        &fails,
+                                        outputs.len(),
+                                    ))
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        Err(e) if e.starts_with("stopped after ") && !cancelled => {
-            crate::llm::append_user_or_merge(
-                &mut history,
-                crate::llm::kind_of(&scout_model),
-                "Round limit reached. Do not call more tools. Write your concise 15-line report now using only what you already observed; name anything unverified.",
-            );
-            match crate::llm::chat_cancel(&scout_model, SYSTEM, &history, &[], cancel.as_deref()) {
-                Ok(reply) if !is_incomplete_scout_reply(task, &reply.text) => {
-                    usage.tokens_in += reply.tokens_in;
-                    usage.tokens_out += reply.tokens_out;
-                    Ok(reply.text)
-                }
-                _ => {
-                    let outputs = collected_outputs.borrow();
-                    let fb = fallback_digest_from_outputs(&outputs, "Schrittlimit erreicht");
-                    if !fb.is_empty() { Ok(fb) } else { Err(e) }
+            Err(e) if e.starts_with("stopped after ") && !cancelled => {
+                crate::llm::append_user_or_merge(
+                    &mut history,
+                    crate::llm::kind_of(&scout_model),
+                    "Round limit reached. Do not call more tools. Write your concise 15-line report now using only what you already observed; name anything unverified.",
+                );
+                match crate::llm::chat_cancel(&scout_model, SYSTEM, &history, &[], cancel.as_deref()) {
+                    Ok(reply) if !is_incomplete_scout_reply(task, &reply.text) => {
+                        usage.tokens_in += reply.tokens_in;
+                        usage.tokens_out += reply.tokens_out;
+                        Ok(reply.text)
+                    }
+                    _ => {
+                        let outputs = collected_outputs.borrow();
+                        let fb = fallback_digest_from_outputs(&outputs, "Schrittlimit erreicht");
+                        if !fb.is_empty() {
+                            Ok(fb)
+                        } else {
+                            let fails = failed_calls.borrow();
+                            Err(format_scout_failure_diag(&e, &fails, outputs.len()))
+                        }
+                    }
                 }
             }
+            Err(e) => {
+                let outputs = collected_outputs.borrow();
+                let fails = failed_calls.borrow();
+                if fails.is_empty() {
+                    Err(e)
+                } else {
+                    Err(format_scout_failure_diag(&e, &fails, outputs.len()))
+                }
+            }
+            Ok(text) => Ok(text),
         }
-        other => other,
-    };
+    });
 
     Ok(Report { text: out?, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
 }

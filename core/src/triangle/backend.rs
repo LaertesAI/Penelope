@@ -6,9 +6,14 @@
 //! and `finish_reason == "length"` auto-continuation.
 
 use crate::config::Ctx;
+use crate::triangle::protocol::{
+    decode_latent_plug, encode_latent_plug, select_handoff_mode, DualModeHandoff,
+    LatentPlugPayload,
+};
 use crate::triangle::roles::TriangleRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Read as _;
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -43,6 +48,7 @@ pub struct CompletionRequest {
     pub stop: Vec<String>,
     pub max_tokens: u32,
     pub temperature: f32,
+    pub latent_plug_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +66,140 @@ pub trait LtpInferenceBackend: Send + Sync {
 
     fn role_is_local(&self, role: TriangleRole) -> bool {
         !matches!(role, TriangleRole::Orchestrator | TriangleRole::CloudWorker)
+    }
+
+    fn role_base_url(&self, _role: TriangleRole) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatentPlugHandoff {
+    pub mode: DualModeHandoff,
+    pub plug_id: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
+fn normalize_plug_endpoint(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    Some(format!("{root}/v1/triangle/plug"))
+}
+
+/// Attempts a live white-box `LPLG` latent plug handoff (`POST {base}/v1/triangle/plug`) when both
+/// `from_role` and `to_role` are local, falling back gracefully to `HybridLtpV2PreWarm` on remote
+/// hops, HTTP 404, or unavailable local plug endpoints.
+pub fn perform_latent_plug_handoff(
+    backend: &dyn LtpInferenceBackend,
+    from_role: TriangleRole,
+    to_role: TriangleRole,
+    payload: &LatentPlugPayload,
+    urgent: bool,
+) -> LatentPlugHandoff {
+    let from_local = backend.role_is_local(from_role);
+    let to_local = backend.role_is_local(to_role);
+    let mode = select_handoff_mode(from_local, to_local);
+    if mode != DualModeHandoff::WhiteBoxLatentPlug {
+        return LatentPlugHandoff {
+            mode,
+            plug_id: None,
+            fallback_reason: Some("remote_hop".to_string()),
+        };
+    }
+
+    let frame = match encode_latent_plug(payload, urgent) {
+        Ok(f) => f,
+        Err(e) => {
+            return LatentPlugHandoff {
+                mode: DualModeHandoff::HybridLtpV2PreWarm,
+                plug_id: None,
+                fallback_reason: Some(format!("lplg_encode_error: {e}")),
+            };
+        }
+    };
+    if let Err(e) = decode_latent_plug(&frame) {
+        return LatentPlugHandoff {
+            mode: DualModeHandoff::HybridLtpV2PreWarm,
+            plug_id: None,
+            fallback_reason: Some(format!("lplg_verify_error: {e}")),
+        };
+    }
+
+    let Some(endpoint) = backend
+        .role_base_url(to_role)
+        .as_deref()
+        .and_then(normalize_plug_endpoint)
+    else {
+        return LatentPlugHandoff {
+            mode: DualModeHandoff::HybridLtpV2PreWarm,
+            plug_id: None,
+            fallback_reason: Some("missing_local_base_url".to_string()),
+        };
+    };
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build();
+    let mut req = agent
+        .post(&endpoint)
+        .set("Content-Type", "application/octet-stream");
+    if let Ok(tok) = std::env::var("LAERTES_LOCAL_TOKEN") {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+
+    match req.send_bytes(&frame) {
+        Ok(resp) => {
+            let mut body = Vec::new();
+            let _ = resp.into_reader().take(256 * 1024).read_to_end(&mut body);
+            let plug_id = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v["plug_id"]
+                        .as_str()
+                        .or_else(|| v["latent_handle"].as_str())
+                        .or_else(|| v["handle"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    decode_latent_plug(&body)
+                        .ok()
+                        .map(|_| format!("lplg:{}", &crate::brief::sha256_hex(&body)[..16]))
+                });
+            match plug_id {
+                Some(id) => LatentPlugHandoff {
+                    mode: DualModeHandoff::WhiteBoxLatentPlug,
+                    plug_id: Some(id),
+                    fallback_reason: None,
+                },
+                None => LatentPlugHandoff {
+                    mode: DualModeHandoff::HybridLtpV2PreWarm,
+                    plug_id: None,
+                    fallback_reason: Some("missing_plug_id_in_response".to_string()),
+                },
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => LatentPlugHandoff {
+            mode: DualModeHandoff::HybridLtpV2PreWarm,
+            plug_id: None,
+            fallback_reason: Some(format!("http_{code}")),
+        },
+        Err(ureq::Error::Transport(e)) => LatentPlugHandoff {
+            mode: DualModeHandoff::HybridLtpV2PreWarm,
+            plug_id: None,
+            fallback_reason: Some(format!("transport_unavailable: {e}")),
+        },
     }
 }
 
@@ -79,14 +219,28 @@ pub fn is_local_model_cfg(cfg: &Value) -> bool {
         || url.contains("[::1]")
 }
 
-fn local_spec_cfg(port: u16, role: TriangleRole) -> Value {
+pub fn local_spec_cfg(port: u16, role: TriangleRole) -> Value {
     json!({
         "slot": role.default_slot(),
         "kind": "openai",
         "base_url": format!("http://127.0.0.1:{}/v1", port),
         "model": role.as_str(),
-        "api_key": "local",
+        "api_key_env": "LAERTES_LOCAL_TOKEN",
     })
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    [
+        "http://127.0.0.1:",
+        "http://127.0.0.1/",
+        "http://localhost:",
+        "http://localhost/",
+        "http://[::1]:",
+        "http://[::1]/",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
 }
 
 fn has_usable_http_model(cfg: &Value) -> bool {
@@ -100,7 +254,162 @@ fn has_usable_http_model(cfg: &Value) -> bool {
             .unwrap_or(true)
 }
 
+fn has_usable_model(cfg: &Value) -> bool {
+    cfg["model"]
+        .as_str()
+        .map(|m| !m.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn same_provider(a: &Value, b: &Value) -> bool {
+    match (crate::providers::of(a), crate::providers::of(b)) {
+        (Some(pa), Some(pb)) => pa.name == pb.name,
+        _ => {
+            let ka = crate::llm::kind_of(a);
+            let kb = crate::llm::kind_of(b);
+            let ba = a["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/');
+            let bb = b["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/');
+            !ka.is_empty() && ka == kb && ba == bb
+        }
+    }
+}
+
+pub fn active_provider_label(ctx: &Ctx) -> String {
+    if let Some(p) = crate::providers::of(&ctx.cfg["main"]) {
+        return p.label.to_string();
+    }
+    let url = ctx.cfg["main"]["base_url"].as_str().unwrap_or("").trim();
+    if !url.is_empty() {
+        return url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(url)
+            .to_string();
+    }
+    crate::llm::kind_of(&ctx.cfg["main"]).to_string()
+}
+
+fn apply_low_effort(cfg: &mut Value, prov_name: &str) {
+    let model = cfg["model"].as_str().unwrap_or("").to_string();
+    if prov_name.is_empty() || crate::providers::supports_effort(prov_name, &model) {
+        cfg["effort"] = json!("low");
+    } else if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("effort");
+    }
+}
+
+pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
+    let key = role.as_str();
+    let slot_val = &ctx.cfg["triangle"]["slots"][key];
+    if slot_val.is_object() && !is_local_model_cfg(slot_val) && has_usable_model(slot_val) {
+        let mut out = slot_val.clone();
+        out["slot"] = json!(role.default_slot());
+        return out;
+    }
+
+    let main = &ctx.cfg["main"];
+    let weak = &ctx.cfg["weak"];
+    let prov_name = crate::providers::of(main).map(|p| p.name).unwrap_or("");
+    let mut cfg = if main.is_object() {
+        main.clone()
+    } else {
+        json!({})
+    };
+
+    if let Some(spec) = slot_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if spec != "auto"
+            && spec != "fast"
+            && spec != "cloud:fast"
+            && !spec.starts_with("local:")
+            && !spec.starts_with("http://")
+            && !spec.starts_with("https://")
+        {
+            cfg["model"] = json!(spec);
+            apply_low_effort(&mut cfg, prov_name);
+            cfg["slot"] = json!(role.default_slot());
+            return cfg;
+        }
+    }
+
+    let weak_same = same_provider(main, weak) && has_usable_model(weak);
+    match prov_name {
+        "opencode" => {
+            if role == TriangleRole::Telemach {
+                let model = if main["model"].as_str() == Some("qwen3.8-flash") {
+                    "mimo-v2.6-flash"
+                } else {
+                    "qwen3.8-flash"
+                };
+                cfg["model"] = json!(model);
+            } else if weak_same {
+                cfg = weak.clone();
+            } else {
+                cfg["model"] = json!("mimo-v2.6-flash");
+            }
+        }
+        "anthropic" => {
+            cfg["model"] = json!("claude-haiku-5-5");
+        }
+        "claude-cli" => {
+            cfg["model"] = json!("haiku");
+        }
+        "openai" => {
+            if weak_same {
+                cfg = weak.clone();
+            } else {
+                cfg["model"] = json!("gpt-4o-mini");
+            }
+        }
+        "deepseek" => {
+            if weak_same {
+                cfg = weak.clone();
+            } else {
+                cfg["model"] = json!("deepseek-chat");
+            }
+        }
+        "gemini" => {
+            if weak_same {
+                cfg = weak.clone();
+            } else {
+                cfg["model"] = json!("gemini-4-argon");
+            }
+        }
+        "mistral" => {
+            cfg["model"] = json!(if role == TriangleRole::Telemach {
+                "codestral-latest"
+            } else {
+                "mistral-small-latest"
+            });
+        }
+        _ => {
+            if weak_same {
+                cfg = weak.clone();
+            }
+        }
+    }
+
+    apply_low_effort(&mut cfg, prov_name);
+    cfg["slot"] = json!(role.default_slot());
+    cfg
+}
+
 pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
+    let worker_mode = ctx.cfg["triangle"]["worker_mode"]
+        .as_str()
+        .unwrap_or("ask")
+        .trim()
+        .to_ascii_lowercase();
+    if worker_mode == "cloud_provider"
+        && matches!(role, TriangleRole::Telemach | TriangleRole::Nostos)
+    {
+        return provider_fallback_model(ctx, role);
+    }
+    if worker_mode == "nostos_only" && role == TriangleRole::Telemach {
+        return provider_fallback_model(ctx, TriangleRole::Telemach);
+    }
+
     let key = role.as_str();
     let slot_val = if !ctx.cfg["triangle"]["slots"][key].is_null() {
         &ctx.cfg["triangle"]["slots"][key]
@@ -170,7 +479,7 @@ pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
         return cfg;
     }
 
-    // Worker roles (`Utis`, `Telemach`, `Nostos`): local port probe -> Ollama -> fallback
+    // Worker roles (`Utis`, `Telemach`, `Nostos`): dedicated local port probe -> selected provider's fallback
     if spec == "auto" || spec.starts_with("local:") {
         let port = match role {
             TriangleRole::Telemach => 11436,
@@ -181,29 +490,7 @@ pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
         if probe_tcp_ready(&format!("127.0.0.1:{port}")) {
             return local_spec_cfg(port, role);
         }
-        if probe_tcp_ready("127.0.0.1:11434") {
-            return local_spec_cfg(11434, role);
-        }
-        let mut fallback = {
-            let cand = &ctx.cfg[if role == TriangleRole::Telemach {
-                "weak"
-            } else {
-                "scout"
-            }];
-            if has_usable_http_model(cand) {
-                cand.clone()
-            } else if has_usable_http_model(&ctx.cfg["weak"]) {
-                ctx.cfg["weak"].clone()
-            } else if has_usable_http_model(&ctx.cfg["main"]) {
-                ctx.cfg["main"].clone()
-            } else {
-                json!({ "model": spec })
-            }
-        };
-        if spec.starts_with("local:") {
-            fallback["slot"] = json!(role.default_slot());
-        }
-        return fallback;
+        return provider_fallback_model(ctx, role);
     }
 
     if spec.starts_with("http://") || spec.starts_with("https://") {
@@ -212,13 +499,7 @@ pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
         return cfg;
     }
 
-    let mut base = if ctx.cfg["weak"]["base_url"].is_string() {
-        ctx.cfg["weak"].clone()
-    } else {
-        ctx.cfg["main"].clone()
-    };
-    base["model"] = json!(spec);
-    base
+    provider_fallback_model(ctx, role)
 }
 
 /// Real HTTP OpenAI/Anthropic inference backend for LTP v2 role execution.
@@ -258,6 +539,13 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
         is_local_model_cfg(self.model_for(role))
     }
 
+    fn role_base_url(&self, role: TriangleRole) -> Option<String> {
+        self.model_for(role)["base_url"]
+            .as_str()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
         let mut cfg = self.model_for(req.role).clone();
         let is_local = is_local_model_cfg(&cfg);
@@ -266,8 +554,28 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
             if is_local {
                 obj.remove("effort");
             } else {
-                // Prevent hidden reasoning tokens from starving single-slot code completions
+                // Prevent hidden reasoning tokens from starving DAG/slot JSON completions (`finish=length, len=0`)
                 obj.insert("effort".to_string(), json!("low"));
+            }
+        }
+        if is_local {
+            let base = cfg["base_url"].as_str().unwrap_or("");
+            let env_missing = cfg["api_key_env"].as_str().unwrap_or("").trim().is_empty();
+            if env_missing
+                && is_loopback_http_url(base)
+                && std::env::var("LAERTES_LOCAL_TOKEN")
+                    .ok()
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                cfg["api_key_env"] = json!("LAERTES_LOCAL_TOKEN");
+            }
+            if let Some(plug_id) = req.latent_plug_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg["latent_plug_id"] = json!(plug_id);
+                if !cfg["headers"].is_object() {
+                    cfg["headers"] = json!({});
+                }
+                cfg["headers"]["X-Laertes-Latent-Plug"] = json!(plug_id);
             }
         }
         let is_anthropic = crate::llm::kind_of(&cfg) == "anthropic";
@@ -367,6 +675,7 @@ mod tests {
                 stop: vec!["\n```".into()],
                 max_tokens: 360,
                 temperature: 0.15,
+                latent_plug_id: None,
             })
             .unwrap();
 
@@ -382,6 +691,158 @@ mod tests {
         assert_eq!(body["stop"], json!(["\n```"]));
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.last().unwrap()["role"], "assistant");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lplg_bridge_posts_canonical_frame_with_token_and_falls_back_on_404_or_remote() {
+        use crate::triangle::protocol::{decode_latent_plug, LPLG_FLAG_SUBQ4};
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut seen_auth = None;
+            let mut seen_plug_header = None;
+            let mut seen_plug_body = None;
+            let mut decoded_frame = None;
+            for (idx, stream) in listener.incoming().take(3).enumerate() {
+                let stream = stream.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut headers = Vec::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let low = line.trim().to_ascii_lowercase();
+                    if let Some(n) = low.strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap_or(0);
+                    }
+                    headers.push(line.trim().to_string());
+                }
+                let mut body_bytes = vec![0u8; len];
+                let _ = reader.read_exact(&mut body_bytes);
+                let mut stream = reader.into_inner();
+
+                if idx == 0 && first.starts_with("POST /v1/triangle/plug") {
+                    for line in &headers {
+                        if let Some(v) = line.strip_prefix("Authorization: ").or_else(|| line.strip_prefix("authorization: ")) {
+                            seen_auth = Some(v.trim().to_string());
+                        }
+                    }
+                    decoded_frame = decode_latent_plug(&body_bytes).ok();
+                    let resp_body = json!({"plug_id": "plug-live-42", "ok": true}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if idx == 1 && first.starts_with("POST /v1/chat/completions") {
+                    for line in &headers {
+                        if let Some(v) = line.strip_prefix("X-Laertes-Latent-Plug: ").or_else(|| line.strip_prefix("x-laertes-latent-plug: ")) {
+                            seen_plug_header = Some(v.trim().to_string());
+                        }
+                    }
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body_bytes) {
+                        seen_plug_body = v["latent_plug_id"].as_str().map(str::to_string);
+                    }
+                    let resp_body = json!({
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // 404 fallback probe on third request
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+            (seen_auth, decoded_frame, seen_plug_header, seen_plug_body)
+        });
+
+        let prev_tok = std::env::var("LAERTES_LOCAL_TOKEN").ok();
+        std::env::set_var("LAERTES_LOCAL_TOKEN", "secret-local-tok");
+
+        let dir = std::env::temp_dir().join(format!(
+            "penelope-lplg-bridge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let local_cfg = json!({
+            "kind": "openai",
+            "base_url": format!("http://{addr}/v1"),
+            "model": "local-test",
+            "api_key": "local",
+        });
+        ctx.cfg["triangle"]["slots"]["utis"] = local_cfg.clone();
+        ctx.cfg["triangle"]["slots"]["telemach"] = local_cfg;
+        ctx.cfg["main"] = json!({
+            "kind": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o",
+            "api_key_env": "",
+        });
+        let backend = HttpOpenAiBackend::from_ctx(&ctx);
+
+        let payload = LatentPlugPayload::new(LPLG_FLAG_SUBQ4, 4, 16, vec![1, 2, 3, 4]);
+        let handoff = perform_latent_plug_handoff(&backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(handoff.mode, DualModeHandoff::WhiteBoxLatentPlug);
+        assert_eq!(handoff.plug_id.as_deref(), Some("plug-live-42"));
+
+        // Propagate returned plug_id to the receiving local call
+        let resp = backend
+            .complete(&CompletionRequest {
+                role: TriangleRole::Telemach,
+                system: "sys".into(),
+                messages: vec![ChatMessage::user("run")],
+                assistant_prefill: None,
+                stop: Vec::new(),
+                max_tokens: 64,
+                temperature: 0.1,
+                latent_plug_id: handoff.plug_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(resp.text, "ok");
+
+        // 404 falls back gracefully to HybridLtpV2PreWarm
+        let fallback_404 = perform_latent_plug_handoff(&backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(fallback_404.mode, DualModeHandoff::HybridLtpV2PreWarm);
+        assert!(fallback_404.plug_id.is_none());
+        assert_eq!(fallback_404.fallback_reason.as_deref(), Some("http_404"));
+
+        // Remote hop falls back immediately without hitting network
+        let remote_fb = perform_latent_plug_handoff(&backend, TriangleRole::Orchestrator, TriangleRole::Telemach, &payload, false);
+        assert_eq!(remote_fb.mode, DualModeHandoff::HybridLtpV2PreWarm);
+        assert!(remote_fb.plug_id.is_none());
+
+        let (seen_auth, decoded_frame, seen_plug_header, seen_plug_body) = server.join().unwrap();
+        match prev_tok {
+            Some(v) => std::env::set_var("LAERTES_LOCAL_TOKEN", v),
+            None => std::env::remove_var("LAERTES_LOCAL_TOKEN"),
+        }
+        assert_eq!(seen_auth.as_deref(), Some("Bearer secret-local-tok"));
+        assert_eq!(decoded_frame, Some(payload));
+        assert_eq!(seen_plug_header.as_deref(), Some("plug-live-42"));
+        assert_eq!(seen_plug_body.as_deref(), Some("plug-live-42"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

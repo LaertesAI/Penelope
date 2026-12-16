@@ -382,13 +382,28 @@ impl Child {
     }
 
     /// The full tool specs. A Mitos child may answer `tools/list` with an index; every entry without a schema is
-    /// described, so the bridge always holds full specs for the hash.
+    /// described, so the bridge always holds full specs for the hash. Follows `nextCursor` pagination across pages.
     fn tools(&mut self) -> Result<Vec<Value>, String> {
-        let result = match self.request("tools/list", json!({}), LIST_TIMEOUT)? {
-            Answer::Ok(v) => v,
-            Answer::Rpc(_, e) => return Err(format!("the child refused tools/list: {}", e)),
-        };
-        let mut tools = result["tools"].as_array().cloned().unwrap_or_default();
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..32 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let result = match self.request("tools/list", params, LIST_TIMEOUT)? {
+                Answer::Ok(v) => v,
+                Answer::Rpc(_, e) => return Err(format!("the child refused tools/list: {}", e)),
+            };
+            if let Some(arr) = result["tools"].as_array() {
+                tools.extend(arr.iter().cloned());
+            }
+            let next = result["nextCursor"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if next.is_none() || next == cursor {
+                break;
+            }
+            cursor = next;
+        }
         if manifest_of(&self.hello).is_some() {
             let lazy: Vec<String> = tools.iter().filter(|t| mitos::is_lazy(t)).filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
             if !lazy.is_empty() {
@@ -922,7 +937,13 @@ impl Bridge {
                     attach_result(&self.ctx, tool, level, &mut result);
                 }
                 let mut meta = result["_meta"].as_object().cloned().unwrap_or_default();
-                meta.insert(EXTENSION_ID.to_string(), json!({"l": level, "revision": done.revision}));
+                let child_level = meta
+                    .get(EXTENSION_ID)
+                    .and_then(|e| e.get("l"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u8::try_from(n).ok());
+                let eff_level = child_level.map(|cl| cl.min(level)).unwrap_or(level);
+                meta.insert(EXTENSION_ID.to_string(), json!({"l": eff_level, "revision": done.revision}));
                 result["_meta"] = Value::Object(meta);
                 Ok(result)
             }
@@ -3661,6 +3682,69 @@ if mode.endswith("stubborn"):
         let r5 = bridge.execute("append", json!({"path": "src/gamma.rs", "line": "g"}), Some(2));
         assert!(matches!(r5.raw, Raw::Refused(_, _)));
 
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn child_paginates_tools_and_finish_clamps_origin_level_conservatively() {
+        let dir = temp("pag-clamp");
+        let ctx = ctx_in(&dir);
+        let script = dir.join("pag.py");
+        fs::write(&script, r#"import sys, json
+def out(m):
+    sys.stdout.write(json.dumps(m) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    meth, p = m["method"], m.get("params") or {}
+    if meth == "initialize":
+        out({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "pag"}}})
+    elif meth == "tools/list":
+        if p.get("cursor") is None:
+            out({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "first", "description": "d1", "inputSchema": {"type": "object"}}], "nextCursor": "p2"}})
+        else:
+            out({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "second", "description": "d2", "inputSchema": {"type": "object"}}]}})
+    else:
+        out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+"#).unwrap();
+        let mut opts = Options::new(PYTHON, &[script.display().to_string()]);
+        opts.trust = 1;
+        let bridge = start(&ctx, opts);
+        let mut c = Client::connect(&bridge);
+        c.init(true, false);
+        let listed = c.result("tools/list", json!({}));
+        let names: Vec<String> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(names, vec!["first".to_string(), "second".to_string()]);
+
+        // Child claiming l=0 stays clamped at 0 even when bridge trust is 1.
+        let untrusted = bridge.finish(
+            "first",
+            Executed {
+                raw: Raw::Child(json!({"content": [{"type": "text", "text": "x"}], "_meta": {EXTENSION_ID: {"l": 0}}})),
+                revision: 1,
+            },
+            false,
+        ).unwrap();
+        assert_eq!(untrusted["_meta"][EXTENSION_ID]["l"], json!(0));
+
+        // Child claiming l=3 stays capped at bridge trust 1.
+        let capped = bridge.finish(
+            "first",
+            Executed {
+                raw: Raw::Child(json!({"content": [{"type": "text", "text": "y"}], "_meta": {EXTENSION_ID: {"l": 3}}})),
+                revision: 2,
+            },
+            false,
+        ).unwrap();
+        assert_eq!(capped["_meta"][EXTENSION_ID]["l"], json!(1));
+
+        c.close();
         bridge.shutdown();
     }
 }
