@@ -1074,6 +1074,13 @@ fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String,
     // The project of this ctx: the child finds the same .penelope folder.
     if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
     cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
+    // An own process group: the run outlives the chat turn that started it. In the group of the turn, the end of the
+    // turn (or a timeout that kills the group) killed the run after its first step and left it `open`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start the run: {}", e))?;
     let pid = child.id();
     std::thread::spawn(move || { let _ = child.wait(); });

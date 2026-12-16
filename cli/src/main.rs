@@ -526,7 +526,11 @@ fn main() {
                 Ok(t) => println!("{}", t),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             },
-            _ => println!("penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EUR] | list | runs | status ID | stop ID"),
+            // An unknown verb (new, delete, validate) or a missing ID is an error: exit 2, so a script sees that nothing ran.
+            Some(other) => {
+                loom::warn(&format!("workflow {}: unknown command or missing name or ID. usage: penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EUR] | list | runs | status ID | stop ID. A new workflow comes from the chat tool workflow_new.", other));
+                std::process::exit(2);
+            }
         },
         "route" => print!("{}", route_text(&ctx)),
         "mode" => {
