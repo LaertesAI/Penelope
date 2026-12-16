@@ -294,3 +294,41 @@ Tasks: `tests/data/eval/holdout50.jsonl`. Models: cluster = haiku.
 
 Passed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`
 during the task; euro uses the prices in `config.json` and marks an unpriced model as 0.0000 rather than guessing.
+
+# Penelope: real runs
+
+Every number below comes from a command on this machine. Runs with a fake endpoint in the test suite never write here.
+
+## Eval run 2026-12-16 23:27 · large
+
+`penelope eval tests/data/eval/holdout50.jsonl --setup large`
+
+Tasks: `tests/data/eval/holdout50.jsonl`. Models: large = sonnet.
+
+| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | subagents | clusters | run id |
+|---|---|---|---|---|---|---|---|---|---|---|
+| large | 50 | 50 | 205338 | 16466 | 1.2735 | 405.6s | - | - | - | `large-1797463272651` |
+
+Check command in the task text (large): shown in 50 of 50 tasks, hidden in 0. A task without `hide_check` shows it, which leaks the check to the model.
+
+Passed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`
+during the task, so every subagent, scout and cluster part the model started is inside them; euro uses one list price table for every setup (the defaults of `config.rs`, not the owner's overrides), counts cache-read tokens at 0.1 of the input price, and marks an unpriced model as 0.0000 rather than guessing.
+`subagents` counts `agent` runs and scout tasks (failed ones too), `clusters` the clusters started and the parts that ran; both are counted in agent-subagents and orchestrator, `-` is a setup that does not count them.
+The chat-path setups (large, agent-subagents, orchestrator) stop after the task's `max_steps` rounds of the model (default 12). Before this change they all stopped after 12 whatever the task said, so `large` runs with a smaller or larger `max_steps` are not comparable with older ones.
+
+## Eval run 2026-12-16 23:37 · cluster
+
+`penelope eval tests/data/eval/holdout50.jsonl --setup cluster`
+
+Tasks: `tests/data/eval/holdout50.jsonl`. Models: cluster = haiku.
+
+| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | subagents | clusters | run id |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cluster | 50 | 50 | 596004 | 34137 | 0.1005 | 544.8s | - | - | - | `cluster-1797463678404` |
+
+Check command in the task text (cluster): shown in 50 of 50 tasks, hidden in 0. A task without `hide_check` shows it, which leaks the check to the model.
+
+Passed means the task's own check command exited 0 in the task folder. Tokens and euro are the delta of `.penelope/usage.json`
+during the task, so every subagent, scout and cluster part the model started is inside them; euro uses one list price table for every setup (the defaults of `config.rs`, not the owner's overrides), counts cache-read tokens at 0.1 of the input price, and marks an unpriced model as 0.0000 rather than guessing.
+`subagents` counts `agent` runs and scout tasks (failed ones too), `clusters` the clusters started and the parts that ran; both are counted in agent-subagents and orchestrator, `-` is a setup that does not count them.
+The chat-path setups (large, agent-subagents, orchestrator) stop after the task's `max_steps` rounds of the model (default 12). Before this change they all stopped after 12 whatever the task said, so `large` runs with a smaller or larger `max_steps` are not comparable with older ones.
