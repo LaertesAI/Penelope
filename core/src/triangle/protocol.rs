@@ -15,9 +15,11 @@ pub const LTP_VERSION: u8 = 1;
 pub const LTP_V2_PROTOCOL: &str = "LTP v2";
 pub const HEADER_LEN: usize = 4 + 1 + 1 + 1 + 4 + 32; // 43 bytes
 pub const LPLG_SUB_VERSION: u8 = 1;
+pub const LPLG_SUB_VERSION_V2: u8 = 2;
 pub const LPLG_INNER_HEADER_LEN: usize = 6; // >BBHH: sub_ver(u8), quant_flags(u8), k_tokens(u16), dim(u16)
 pub const LPLG_FLAG_SUBQ4: u8 = 0x01;
 pub const LPLG_FLAG_FP16: u8 = 0x02;
+pub const LPLG_FLAG_ROTATED_SUBQ4_E8M0: u8 = 0x04;
 pub const FLAG_COMPRESSED: u8 = 0x01;
 pub const FLAG_URGENT: u8 = 0x02;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -275,16 +277,37 @@ impl LatentPlugPayload {
             data,
         }
     }
+
+    pub fn new_v2(quant_flags: u8, k_tokens: u16, dim: u16, data: Vec<u8>) -> Self {
+        Self {
+            sub_ver: LPLG_SUB_VERSION_V2,
+            quant_flags,
+            k_tokens,
+            dim,
+            data,
+        }
+    }
+}
+
+fn validate_lplg_header(sub_ver: u8, quant_flags: u8) -> Result<(), String> {
+    if sub_ver != LPLG_SUB_VERSION && sub_ver != LPLG_SUB_VERSION_V2 {
+        return Err(format!("unsupported LPLG sub_ver: {sub_ver}"));
+    }
+    let allowed = LPLG_FLAG_SUBQ4 | LPLG_FLAG_FP16 | LPLG_FLAG_ROTATED_SUBQ4_E8M0;
+    if quant_flags == 0 || (quant_flags & !allowed) != 0 {
+        return Err(format!("invalid LPLG quant_flags: {quant_flags:#x}"));
+    }
+    if (quant_flags & LPLG_FLAG_ROTATED_SUBQ4_E8M0) != 0 && sub_ver < LPLG_SUB_VERSION_V2 {
+        return Err(format!(
+            "rotated_subq4_e8m0 requires sub_ver >= {LPLG_SUB_VERSION_V2}, got {sub_ver}"
+        ));
+    }
+    Ok(())
 }
 
 /// Encodes a `LatentPlugPayload` into a canonical 43-byte `LPLG` v1 outer frame + 6-byte `>BBHH` inner header.
 pub fn encode_latent_plug(payload: &LatentPlugPayload, urgent: bool) -> Result<Vec<u8>, String> {
-    if payload.sub_ver != LPLG_SUB_VERSION {
-        return Err(format!("unsupported LPLG sub_ver: {}", payload.sub_ver));
-    }
-    if payload.quant_flags == 0 || (payload.quant_flags & !(LPLG_FLAG_SUBQ4 | LPLG_FLAG_FP16)) != 0 {
-        return Err(format!("invalid LPLG quant_flags: {:#x}", payload.quant_flags));
-    }
+    validate_lplg_header(payload.sub_ver, payload.quant_flags)?;
     let mut inner = Vec::with_capacity(LPLG_INNER_HEADER_LEN + payload.data.len());
     inner.push(payload.sub_ver);
     inner.push(payload.quant_flags);
@@ -294,7 +317,7 @@ pub fn encode_latent_plug(payload: &LatentPlugPayload, urgent: bool) -> Result<V
     encode_bytes_with_magic(LPLG_MAGIC, MsgKind::LatentPlug, &inner, urgent)
 }
 
-/// Decodes and SHA-256-verifies a canonical `LPLG` v1 frame into a typed `LatentPlugPayload`.
+/// Decodes and SHA-256-verifies a canonical `LPLG` v1/v2 frame into a typed `LatentPlugPayload`.
 pub fn decode_latent_plug(frame: &[u8]) -> Result<LatentPlugPayload, String> {
     if frame.len() < HEADER_LEN {
         return Err(format!("truncated LPLG header: {} bytes", frame.len()));
@@ -310,13 +333,8 @@ pub fn decode_latent_plug(frame: &[u8]) -> Result<LatentPlugPayload, String> {
         return Err(format!("truncated LPLG inner header: {} bytes", dec.payload.len()));
     }
     let sub_ver = dec.payload[0];
-    if sub_ver != LPLG_SUB_VERSION {
-        return Err(format!("unsupported LPLG sub_ver: {sub_ver}"));
-    }
     let quant_flags = dec.payload[1];
-    if quant_flags == 0 || (quant_flags & !(LPLG_FLAG_SUBQ4 | LPLG_FLAG_FP16)) != 0 {
-        return Err(format!("invalid LPLG quant_flags: {quant_flags:#x}"));
-    }
+    validate_lplg_header(sub_ver, quant_flags)?;
     let k_tokens = u16::from_be_bytes([dec.payload[2], dec.payload[3]]);
     let dim = u16::from_be_bytes([dec.payload[4], dec.payload[5]]);
     let data = dec.payload[LPLG_INNER_HEADER_LEN..].to_vec();
@@ -327,6 +345,454 @@ pub fn decode_latent_plug(frame: &[u8]) -> Result<LatentPlugPayload, String> {
         dim,
         data,
     })
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn fwht_signs(dim: usize, seed: u16) -> (Vec<f32>, Vec<f32>) {
+    let mut st = (seed as u64) ^ 0xa5a5_5a5a_1234_5678;
+    let mut mk = || {
+        (0..dim)
+            .map(|_| if (splitmix64_next(&mut st) & 1) == 0 { -1.0f32 } else { 1.0f32 })
+            .collect()
+    };
+    (mk(), mk())
+}
+
+fn fwht_pow2_inplace(buf: &mut [f32]) {
+    let d = buf.len();
+    if d <= 1 {
+        return;
+    }
+    let mut step = 1usize;
+    while step < d {
+        for chunk in buf.chunks_exact_mut(step * 2) {
+            let (left, right) = chunk.split_at_mut(step);
+            for i in 0..step {
+                let a = left[i];
+                let b = right[i];
+                left[i] = a + b;
+                right[i] = a - b;
+            }
+        }
+        step <<= 1;
+    }
+    let scale = 1.0f32 / (d as f32).sqrt();
+    for v in buf.iter_mut() {
+        *v *= scale;
+    }
+}
+
+fn fwht_block_inplace(buf: &mut [f32], block_size: usize) {
+    if block_size <= 1 {
+        return;
+    }
+    for block in buf.chunks_exact_mut(block_size) {
+        fwht_pow2_inplace(block);
+    }
+}
+
+fn fwht_rotate_row(row: &[f32], s1: &[f32], s2: &[f32]) -> Vec<f32> {
+    let d = row.len();
+    if d <= 1 {
+        return row.to_vec();
+    }
+    let b = d & d.wrapping_neg();
+    let mut y: Vec<f32> = row.iter().zip(s1.iter()).map(|(x, s)| x * s).collect();
+    if b == d {
+        fwht_pow2_inplace(&mut y);
+        return y;
+    }
+    if b >= 2 {
+        let k = d / b;
+        fwht_block_inplace(&mut y, b);
+        let mut trans = vec![0.0f32; d];
+        for r in 0..k {
+            for c in 0..b {
+                trans[c * k + r] = y[r * b + c];
+            }
+        }
+        for i in 0..d {
+            trans[i] *= s2[i];
+        }
+        fwht_block_inplace(&mut trans, b);
+        return trans;
+    }
+    let m = d - 1;
+    let bm = m & m.wrapping_neg();
+    fwht_block_inplace(&mut y[..m], bm);
+    let mut rolled = vec![0.0f32; d];
+    let shift = d / 2;
+    for i in 0..d {
+        rolled[(i + shift) % d] = y[i];
+    }
+    for i in 0..d {
+        rolled[i] *= s2[i];
+    }
+    fwht_block_inplace(&mut rolled[..m], bm);
+    rolled
+}
+
+fn fwht_unrotate_row(row: &[f32], s1: &[f32], s2: &[f32]) -> Vec<f32> {
+    let d = row.len();
+    if d <= 1 {
+        return row.to_vec();
+    }
+    let b = d & d.wrapping_neg();
+    if b == d {
+        let mut y = row.to_vec();
+        fwht_pow2_inplace(&mut y);
+        for i in 0..d {
+            y[i] *= s1[i];
+        }
+        return y;
+    }
+    if b >= 2 {
+        let k = d / b;
+        let mut y = row.to_vec();
+        fwht_block_inplace(&mut y, b);
+        for i in 0..d {
+            y[i] *= s2[i];
+        }
+        let mut trans = vec![0.0f32; d];
+        for c in 0..b {
+            for r in 0..k {
+                trans[r * b + c] = y[c * k + r];
+            }
+        }
+        fwht_block_inplace(&mut trans, b);
+        for i in 0..d {
+            trans[i] *= s1[i];
+        }
+        return trans;
+    }
+    let m = d - 1;
+    let bm = m & m.wrapping_neg();
+    let mut y = row.to_vec();
+    fwht_block_inplace(&mut y[..m], bm);
+    for i in 0..d {
+        y[i] *= s2[i];
+    }
+    let mut unrolled = vec![0.0f32; d];
+    let shift = d / 2;
+    for i in 0..d {
+        unrolled[i] = y[(i + shift) % d];
+    }
+    fwht_block_inplace(&mut unrolled[..m], bm);
+    for i in 0..d {
+        unrolled[i] *= s1[i];
+    }
+    unrolled
+}
+
+/// Minimal IEEE-754 binary16 encoder for canonical `sub_ver = 1` SubQ4 scales/mins.
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (14 - new_exp);
+        return sign | (mant as u16);
+    }
+    sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Quantizes a `[k_tokens, dim]` float matrix into canonical `sub_ver = 1` SubQ4 nibbles + FP16 scale/min.
+pub fn quantize_subq4_payload(
+    tensor: &[f32],
+    k_tokens: u16,
+    dim: u16,
+    group_size: u16,
+) -> Result<LatentPlugPayload, String> {
+    let k = k_tokens as usize;
+    let d = dim as usize;
+    if k == 0 || d == 0 || !d.is_multiple_of(2) {
+        return Err(format!("invalid subq4 dimensions k={k_tokens}, dim={dim}"));
+    }
+    if tensor.len() != k * d {
+        return Err(format!("expected {} floats, got {}", k * d, tensor.len()));
+    }
+    let eff_g = (group_size as usize).min(d).max(2);
+    if !d.is_multiple_of(eff_g) {
+        return Err(format!("dim {d} must be divisible by group_size {eff_g}"));
+    }
+    let n_groups = d / eff_g;
+    let mut scales_le = Vec::with_capacity(k * n_groups * 2);
+    let mut mins_le = Vec::with_capacity(k * n_groups * 2);
+    let mut nibbles = Vec::with_capacity(k * (d / 2));
+
+    for row in tensor.chunks_exact(d) {
+        let mut q_row = vec![0u8; d];
+        for (g_idx, grp) in row.chunks_exact(eff_g).enumerate() {
+            let mut g_min = f32::INFINITY;
+            let mut g_max = f32::NEG_INFINITY;
+            for &v in grp {
+                if !v.is_finite() {
+                    return Err("non-finite float in subq4 tensor".into());
+                }
+                g_min = g_min.min(v);
+                g_max = g_max.max(v);
+            }
+            let scale_bits = f32_to_f16_bits(((g_max - g_min) / 15.0).max(1e-6));
+            let min_bits = f32_to_f16_bits(g_min);
+            scales_le.extend_from_slice(&scale_bits.to_le_bytes());
+            mins_le.extend_from_slice(&min_bits.to_le_bytes());
+            let s_rec = f16_bits_to_f32(scale_bits).max(1e-6);
+            let m_rec = f16_bits_to_f32(min_bits);
+            for (j, &v) in grp.iter().enumerate() {
+                q_row[g_idx * eff_g + j] = ((v - m_rec) / s_rec).round().clamp(0.0, 15.0) as u8;
+            }
+        }
+        for pair in q_row.chunks_exact(2) {
+            nibbles.push((pair[0] & 0x0f) | ((pair[1] & 0x0f) << 4));
+        }
+    }
+
+    let mut data = Vec::with_capacity(4 + scales_le.len() + mins_le.len() + nibbles.len());
+    data.extend_from_slice(&(eff_g as u16).to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&scales_le);
+    data.extend_from_slice(&mins_le);
+    data.extend_from_slice(&nibbles);
+    Ok(LatentPlugPayload::new(LPLG_FLAG_SUBQ4, k_tokens, dim, data))
+}
+
+/// Quantizes `[k_tokens, dim]` floats with FWHT sign-flip rotation + symmetric INT4 + 1-byte E8M0 scales (`sub_ver = 2`).
+pub fn quantize_rotated_subq4_e8m0_payload(
+    tensor: &[f32],
+    k_tokens: u16,
+    dim: u16,
+    group_size: u16,
+    rotation_seed: u16,
+) -> Result<LatentPlugPayload, String> {
+    let k = k_tokens as usize;
+    let d = dim as usize;
+    if k == 0 || d == 0 || !d.is_multiple_of(2) {
+        return Err(format!("invalid rotated_subq4_e8m0 dimensions k={k_tokens}, dim={dim}"));
+    }
+    if tensor.len() != k * d {
+        return Err(format!("expected {} floats, got {}", k * d, tensor.len()));
+    }
+    let eff_g = (group_size as usize).min(d).max(2);
+    if !d.is_multiple_of(eff_g) {
+        return Err(format!("dim {d} must be divisible by group_size {eff_g}"));
+    }
+    let n_groups = d / eff_g;
+    let (s1, s2) = fwht_signs(d, rotation_seed);
+
+    let mut scales_e8m0 = Vec::with_capacity(k * n_groups);
+    let mut nibbles = Vec::with_capacity(k * (d / 2));
+
+    for row in tensor.chunks_exact(d) {
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite float in rotated_subq4_e8m0 tensor".into());
+        }
+        let rot = fwht_rotate_row(row, &s1, &s2);
+        let mut q_u = vec![0u8; d];
+        for (g_idx, grp) in rot.chunks_exact(eff_g).enumerate() {
+            let max_abs = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            if max_abs <= 0.0 {
+                scales_e8m0.push(127u8);
+                for j in 0..eff_g {
+                    q_u[g_idx * eff_g + j] = 8;
+                }
+                continue;
+            }
+            let e_hi = (max_abs / 7.0).max(2.0f32.powi(-126)).log2().ceil();
+            let e_lo = e_hi - 1.0;
+            let s_hi = e_hi.exp2();
+            let s_lo = e_lo.exp2();
+            let mse_hi: f32 = grp
+                .iter()
+                .map(|&v| {
+                    let q = (v / s_hi).round().clamp(-8.0, 7.0);
+                    let diff = q * s_hi - v;
+                    diff * diff
+                })
+                .sum();
+            let mse_lo: f32 = grp
+                .iter()
+                .map(|&v| {
+                    let q = (v / s_lo).round().clamp(-8.0, 7.0);
+                    let diff = q * s_lo - v;
+                    diff * diff
+                })
+                .sum();
+            let (e_best, s_best) = if mse_lo < mse_hi { (e_lo, s_lo) } else { (e_hi, s_hi) };
+            scales_e8m0.push((e_best + 127.0).clamp(0.0, 254.0) as u8);
+            for (j, &v) in grp.iter().enumerate() {
+                let q = (v / s_best).round().clamp(-8.0, 7.0);
+                q_u[g_idx * eff_g + j] = (q + 8.0).clamp(0.0, 15.0) as u8;
+            }
+        }
+        for pair in q_u.chunks_exact(2) {
+            nibbles.push((pair[0] & 0x0f) | ((pair[1] & 0x0f) << 4));
+        }
+    }
+
+    let mut data = Vec::with_capacity(4 + scales_e8m0.len() + nibbles.len());
+    data.extend_from_slice(&(eff_g as u16).to_be_bytes());
+    data.extend_from_slice(&rotation_seed.to_be_bytes());
+    data.extend_from_slice(&scales_e8m0);
+    data.extend_from_slice(&nibbles);
+    Ok(LatentPlugPayload::new_v2(
+        LPLG_FLAG_ROTATED_SUBQ4_E8M0,
+        k_tokens,
+        dim,
+        data,
+    ))
+}
+
+/// Dequantizes a `sub_ver = 2` FWHT-rotated E8M0 SubQ4 payload back into `[k_tokens * dim]` floats.
+pub fn dequantize_rotated_subq4_e8m0_payload(payload: &LatentPlugPayload) -> Result<Vec<f32>, String> {
+    if payload.sub_ver < LPLG_SUB_VERSION_V2 || (payload.quant_flags & LPLG_FLAG_ROTATED_SUBQ4_E8M0) == 0 {
+        return Err("payload is not rotated_subq4_e8m0 v2".into());
+    }
+    if payload.data.len() < 4 {
+        return Err("truncated rotated_subq4_e8m0 metadata".into());
+    }
+    let group_size = u16::from_be_bytes([payload.data[0], payload.data[1]]) as usize;
+    let rot_seed = u16::from_be_bytes([payload.data[2], payload.data[3]]);
+    let k = payload.k_tokens as usize;
+    let d = payload.dim as usize;
+    if k == 0 || d == 0 || group_size == 0 || !d.is_multiple_of(group_size) || !d.is_multiple_of(2) {
+        return Err(format!("invalid rotated_subq4_e8m0 dims k={k} d={d} g={group_size}"));
+    }
+    let n_groups = d / group_size;
+    let scales_len = k * n_groups;
+    let nib_len = k * (d / 2);
+    let expected = 4 + scales_len + nib_len;
+    if payload.data.len() != expected {
+        return Err(format!(
+            "corrupt rotated_subq4_e8m0 payload size: {} != {}",
+            payload.data.len(),
+            expected
+        ));
+    }
+    let scales = &payload.data[4..4 + scales_len];
+    let nibs = &payload.data[4 + scales_len..];
+    let (s1, s2) = fwht_signs(d, rot_seed);
+    let mut out = Vec::with_capacity(k * d);
+
+    for r in 0..k {
+        let mut rot_row = vec![0.0f32; d];
+        let row_nibs = &nibs[r * (d / 2)..(r + 1) * (d / 2)];
+        let row_scales = &scales[r * n_groups..(r + 1) * n_groups];
+        for (p_idx, &b) in row_nibs.iter().enumerate() {
+            let q0 = ((b & 0x0f) as f32) - 8.0;
+            let q1 = (((b >> 4) & 0x0f) as f32) - 8.0;
+            let c0 = p_idx * 2;
+            let c1 = c0 + 1;
+            let s0 = (row_scales[c0 / group_size] as f32 - 127.0).exp2();
+            let s1_sc = (row_scales[c1 / group_size] as f32 - 127.0).exp2();
+            rot_row[c0] = q0 * s0;
+            rot_row[c1] = q1 * s1_sc;
+        }
+        let unrot = fwht_unrotate_row(&rot_row, &s1, &s2);
+        if unrot.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite dequantized values in rotated_subq4_e8m0".into());
+        }
+        out.extend_from_slice(&unrot);
+    }
+    Ok(out)
+}
+
+/// Projects bounded context text into a deterministic `[k_tokens, dim]` normalized tensor and encodes
+/// a valid canonical `LPLG` payload (`sub_ver = 2` FWHT/E8M0 by default, or `sub_ver = 1` SubQ4).
+pub fn encode_context_projection_plug(
+    text: &str,
+    k_tokens: u16,
+    dim: u16,
+    group_size: u16,
+    use_v2: bool,
+) -> Result<LatentPlugPayload, String> {
+    let k = k_tokens as usize;
+    let d = dim as usize;
+    if k == 0 || d == 0 {
+        return Err("projection plug requires positive k_tokens and dim".into());
+    }
+    let mut tensor = vec![0.0f32; k * d];
+    let bytes = text.as_bytes();
+    let stride = (bytes.len() / k).max(1);
+    for r in 0..k {
+        let start = (r * stride).min(bytes.len());
+        let end = if r + 1 == k {
+            bytes.len()
+        } else {
+            ((r + 1) * stride).min(bytes.len())
+        };
+        let slice = &bytes[start..end];
+        if slice.is_empty() {
+            tensor[r * d] = 1.0;
+            continue;
+        }
+        for (pos, w) in slice.windows(3.min(slice.len())).enumerate() {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (pos as u64);
+            for &b in w {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            let col = (h as usize) % d;
+            let sign = if ((h >> 63) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            tensor[r * d + col] += sign;
+        }
+        let row = &mut tensor[r * d..(r + 1) * d];
+        let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-6 {
+            for v in row.iter_mut() {
+                *v /= norm;
+            }
+        } else {
+            row[0] = 1.0;
+        }
+    }
+    if use_v2 {
+        quantize_rotated_subq4_e8m0_payload(&tensor, k_tokens, dim, group_size, 42)
+    } else {
+        quantize_subq4_payload(&tensor, k_tokens, dim, group_size)
+    }
 }
 
 /// Decodes and verifies a single LTP v1 binary frame, enforcing allocation & zip-bomb caps.
@@ -677,5 +1143,57 @@ mod tests {
         let mut bad_magic = fp16_frame.clone();
         bad_magic[0..4].copy_from_slice(&TWP_MAGIC);
         assert!(decode_latent_plug(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn sub_ver_2_fwht_e8m0_roundtrips_and_sub_ver_1_remains_compatible() {
+        // Test power-of-2 dim=64 and non-power-of-2 dim=48 (group_size=16) with channel outliers.
+        for &(k, dim, group_size) in &[(4u16, 64u16, 32u16), (2u16, 48u16, 16u16)] {
+            let mut input = vec![0.0f32; (k * dim) as usize];
+            for r in 0..k as usize {
+                for c in 0..dim as usize {
+                    input[r * dim as usize + c] = if c == 3 {
+                        12.0 * (r as f32 + 1.0)
+                    } else {
+                        ((r * 7 + c * 3) as f32).sin() * 0.6
+                    };
+                }
+            }
+            let payload = quantize_rotated_subq4_e8m0_payload(&input, k, dim, group_size, 42).unwrap();
+            assert_eq!(payload.sub_ver, LPLG_SUB_VERSION_V2);
+            assert_eq!(payload.quant_flags, LPLG_FLAG_ROTATED_SUBQ4_E8M0);
+            let frame = encode_latent_plug(&payload, false).unwrap();
+            let decoded_payload = decode_latent_plug(&frame).unwrap();
+            assert_eq!(decoded_payload, payload);
+
+            let restored = dequantize_rotated_subq4_e8m0_payload(&decoded_payload).unwrap();
+            assert_eq!(restored.len(), input.len());
+            let mut dot = 0.0f64;
+            let mut n1 = 0.0f64;
+            let mut n2 = 0.0f64;
+            for (&a, &b) in input.iter().zip(restored.iter()) {
+                dot += (a as f64) * (b as f64);
+                n1 += (a as f64) * (a as f64);
+                n2 += (b as f64) * (b as f64);
+            }
+            let cos = dot / (n1.sqrt() * n2.sqrt());
+            assert!(cos > 0.96, "cosine similarity too low for ({k},{dim}): {cos}");
+        }
+
+        // Flag LPLG_FLAG_ROTATED_SUBQ4_E8M0 must require sub_ver >= 2.
+        let invalid = LatentPlugPayload::new(LPLG_FLAG_ROTATED_SUBQ4_E8M0, 2, 32, vec![0; 4]);
+        assert!(encode_latent_plug(&invalid, false).is_err());
+
+        // Projection helper generates valid canonical v1 SubQ4 & v2 Rotated E8M0 frames.
+        let v1_proj = encode_context_projection_plug("fn verify_token() { pass }", 4, 64, 32, false).unwrap();
+        assert_eq!(v1_proj.sub_ver, LPLG_SUB_VERSION);
+        assert_eq!(v1_proj.quant_flags, LPLG_FLAG_SUBQ4);
+        assert_eq!(v1_proj.data.len(), 4 + 4 * 2 * 2 + 4 * 2 * 2 + 4 * 32);
+
+        let v2_proj = encode_context_projection_plug("fn verify_token() { pass }", 4, 64, 32, true).unwrap();
+        assert_eq!(v2_proj.sub_ver, LPLG_SUB_VERSION_V2);
+        let v2_frame = encode_latent_plug(&v2_proj, false).unwrap();
+        let v2_dec = decode_latent_plug(&v2_frame).unwrap();
+        assert_eq!(dequantize_rotated_subq4_e8m0_payload(&v2_dec).unwrap().len(), 256);
     }
 }

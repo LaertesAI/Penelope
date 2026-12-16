@@ -18,8 +18,8 @@ use crate::triangle::escalation::{escalate_single_slot_with_check, escalate_sing
 use crate::triangle::gate::{git_checkpoint_batch, run_module_gate_with_check, trace_attribute_mutator_slots};
 use crate::triangle::metrics::TriangleMetrics;
 use crate::triangle::protocol::{
-    decode_packet, encode_packet, DualModeHandoff, FrameTelemetry, KnowledgePacket,
-    LatentPlugPayload, MsgKind, LPLG_FLAG_SUBQ4, LTP_V2_PROTOCOL,
+    decode_packet, encode_context_projection_plug, encode_packet, DualModeHandoff,
+    FrameTelemetry, KnowledgePacket, MsgKind, LTP_V2_PROTOCOL,
 };
 use crate::triangle::repair::{execute_slot_with_micro_repair_checked_with_mode, ExecutionMode};
 use crate::triangle::roles::{TriangleRole, UtisShield};
@@ -2431,17 +2431,20 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
 
                             let mut frames: Vec<PendingFrame> = Vec::new();
                             let mut node_slot_cfg = slot_cfg_ref.clone();
-                            let ctx_bytes = one_hop_ctx.as_bytes();
-                            let plug_bytes = ctx_bytes[..ctx_bytes.len().min(4096)].to_vec();
-                            let k_tokens = ((one_hop_ctx.len() / 4).clamp(1, u16::MAX as usize)) as u16;
-                            let plug_payload = LatentPlugPayload::new(LPLG_FLAG_SUBQ4, k_tokens, 64, plug_bytes);
-                            let handoff = perform_latent_plug_handoff(
-                                backend,
-                                TriangleRole::Utis,
-                                TriangleRole::Telemach,
-                                &plug_payload,
-                                false,
-                            );
+                            let handoff = match encode_context_projection_plug(&one_hop_ctx, 4, 64, 32, true) {
+                                Ok(plug_payload) => perform_latent_plug_handoff(
+                                    backend,
+                                    TriangleRole::Utis,
+                                    TriangleRole::Telemach,
+                                    &plug_payload,
+                                    false,
+                                ),
+                                Err(e) => crate::triangle::backend::LatentPlugHandoff {
+                                    mode: DualModeHandoff::HybridLtpV2PreWarm,
+                                    plug_id: None,
+                                    fallback_reason: Some(format!("lplg_proj_error: {e}")),
+                                },
+                            };
                             match handoff.mode {
                                 DualModeHandoff::WhiteBoxLatentPlug if handoff.plug_id.is_some() => {
                                     node_slot_cfg.latent_plug_id = handoff.plug_id.clone();
@@ -4245,6 +4248,14 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                 }
                 let mut req_body = vec![0u8; len];
                 let _ = reader.read_exact(&mut req_body);
+                if idx < 2 {
+                    let dec = crate::triangle::protocol::decode_latent_plug(&req_body)
+                        .expect("pipeline must emit canonical LPLG frame");
+                    assert_eq!(dec.sub_ver, crate::triangle::protocol::LPLG_SUB_VERSION_V2);
+                    let deq = crate::triangle::protocol::dequantize_rotated_subq4_e8m0_payload(&dec)
+                        .expect("pipeline must emit valid rotated_subq4_e8m0 body");
+                    assert!(!deq.is_empty());
+                }
                 let mut stream = reader.into_inner();
                 if idx < 2 {
                     let body = json!({"plug_id": format!("live-plug-{idx}")}).to_string();

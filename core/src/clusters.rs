@@ -2314,28 +2314,228 @@ fn quorum_ask(ctx: &Ctx, c: &Cluster, model: &Value, what: &str, system: &str, t
     Ok((text, name))
 }
 
-/// The second answer and, only on a disagreement, the one decider call. The second model never sees the first answer,
-/// so the two answers are independent. The decider sees both answers and returns the result the part keeps.
+/// Optimal Nitzan-Paroush log-odds expert weight `w_i^* = ln(p_i / (1 - p_i))` for competence `p_i in (0.5, 1.0)`.
+pub fn nitzan_paroush_weight(competence_p: f64) -> f64 {
+    let p = competence_p.clamp(0.51, 0.99);
+    (p / (1.0 - p)).ln()
+}
+
+fn model_family_name(model: &Value) -> String {
+    let raw = model["model"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let kind = model["kind"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let combined = format!("{kind}:{raw}");
+    if combined.contains("claude") || kind.contains("anthropic") {
+        "anthropic".to_string()
+    } else if raw.starts_with("gpt")
+        || raw.starts_with("o1")
+        || raw.starts_with("o3")
+        || raw.starts_with("o4")
+        || combined.contains("codex")
+        || kind == "openai"
+    {
+        if raw.contains("qwen") {
+            "qwen".to_string()
+        } else if raw.contains("llama") {
+            "llama".to_string()
+        } else if raw.contains("deepseek") {
+            "deepseek".to_string()
+        } else if raw.contains("mistral") || raw.contains("mixtral") {
+            "mistral".to_string()
+        } else if raw.contains("gemini") || raw.contains("gemma") {
+            "google".to_string()
+        } else if raw.contains("claude") {
+            "anthropic".to_string()
+        } else {
+            "openai".to_string()
+        }
+    } else if combined.contains("gemini") || combined.contains("gemma") || kind.contains("google") {
+        "google".to_string()
+    } else if combined.contains("qwen") {
+        "qwen".to_string()
+    } else if combined.contains("llama") {
+        "llama".to_string()
+    } else if combined.contains("deepseek") {
+        "deepseek".to_string()
+    } else if combined.contains("mistral") || combined.contains("mixtral") {
+        "mistral".to_string()
+    } else if !raw.is_empty() {
+        raw.split([':', '/', '-']).next().unwrap_or(&raw).to_string()
+    } else if !kind.is_empty() {
+        kind
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn select_quorum_second_model(ctx: &Ctx, profile: &Profile, primary: &Value) -> Result<Value, String> {
+    let default_second = resolve_model(
+        ctx,
+        &format!("profile {} second_model", profile.name),
+        &profile.second_model,
+        "worker",
+    )?;
+    let primary_fam = model_family_name(primary);
+    let default_fam = model_family_name(&default_second);
+    let allow_hetero_override = profile.second_model.as_str() == Some("weak")
+        || profile.second_model.as_str() == Some("auto")
+        || default_fam == primary_fam;
+
+    if !allow_hetero_override {
+        return Ok(default_second);
+    }
+
+    let candidate_specs = [
+        ctx.cfg["roles"]["quorum_second"].clone(),
+        ctx.cfg["roles"]["second"].clone(),
+        ctx.cfg["roles"]["judge"].clone(),
+        ctx.cfg["roles"]["router"].clone(),
+        ctx.cfg["weak"].clone(),
+        ctx.cfg["main"].clone(),
+    ];
+    for spec in candidate_specs {
+        if spec.is_null() {
+            continue;
+        }
+        let Ok(resolved) = resolve_model(ctx, "quorum heterogeneous second", &spec, "worker") else {
+            continue;
+        };
+        let has_name = resolved["model"]
+            .as_str()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_name && model_family_name(&resolved) != primary_fam {
+            return Ok(resolved);
+        }
+    }
+    Ok(default_second)
+}
+
+fn model_competence_p(model: &Value, is_primary: bool, same_family: bool) -> f64 {
+    if let Some(p) = model["competence"].as_f64().or_else(|| model["p"].as_f64()) {
+        return p.clamp(0.51, 0.99);
+    }
+    let name = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
+    let base: f64 = if name.contains("opus") || name.contains("pro") || name.contains("o1") || name.contains("o3") {
+        0.88
+    } else if name.contains("mini") || name.contains("haiku") || name.contains("flash") || name.contains("small") {
+        0.78
+    } else if is_primary {
+        0.85
+    } else {
+        0.82
+    };
+    if !is_primary && same_family {
+        // Correlated same-family error penalty reduces independent log-odds weight.
+        (base - 0.14).clamp(0.55, 0.95)
+    } else {
+        base
+    }
+}
+
+fn format_tool_evidence_packet(checks: &[Check]) -> (String, Vec<String>) {
+    if checks.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut lines = Vec::new();
+    let mut vetoes = Vec::new();
+    for c in checks.iter().take(8) {
+        let status = if c.ok { "PASS" } else { "FAIL" };
+        let target = c.target.chars().take(120).collect::<String>();
+        let mut line = if target.is_empty() {
+            format!("- [{status}] {}", c.name)
+        } else {
+            format!("- [{status}] {} `{target}`", c.name)
+        };
+        if let Some(refusal) = &c.refused {
+            line.push_str(&format!(" (refused: {})", refusal.chars().take(80).collect::<String>()));
+        }
+        lines.push(line);
+    }
+    for c in checks {
+        if !c.ok && (c.name == "run" || c.refused.is_some()) {
+            let desc = if c.target.is_empty() {
+                c.name.clone()
+            } else {
+                format!("{} {}", c.name, c.target.chars().take(80).collect::<String>())
+            };
+            vetoes.push(desc);
+        }
+    }
+    (lines.join("\n"), vetoes)
+}
+
+/// The second answer and, only on a disagreement or deterministic verifier veto, the one decider call.
+/// The second model never sees the first answer, so the two answers remain independent while receiving the
+/// compact tool-evidence packet. On disagreement, the decider receives Nitzan-Paroush log-odds weights,
+/// deterministic verifier veto status, and the structured diff summary.
+#[allow(clippy::too_many_arguments)]
 fn quorum_check(ctx: &Ctx, c: &Cluster, part: &Part, profile: &Profile, task: &str, first: &str,
-                primary: &Value, limits: Limits, cancel: &AtomicBool) -> Result<QuorumOutcome, String> {
-    let second_model = resolve_model(ctx, &format!("profile {} second_model", profile.name), &profile.second_model, "worker")?;
-    let second_system = format!("You are the second model of the Penelope cluster {} for part {} (slot {}). The cluster task: {}.\nYour focus: {}.\nYou have no tools: answer from the task and its context only. The first answer is not shown to you; give your own answer in the form the part would report.\nModel: {}.",
+                primary: &Value, first_checks: &[Check], limits: Limits, cancel: &AtomicBool) -> Result<QuorumOutcome, String> {
+    let second_model = select_quorum_second_model(ctx, profile, primary)?;
+    let same_family = model_family_name(primary) == model_family_name(&second_model);
+    let p_first = model_competence_p(primary, true, false);
+    let p_second = model_competence_p(&second_model, false, same_family);
+    let w_first = nitzan_paroush_weight(p_first);
+    let w_second = nitzan_paroush_weight(p_second);
+
+    let (evidence_packet, verifier_vetoes) = format_tool_evidence_packet(first_checks);
+    let second_task = if evidence_packet.is_empty() {
+        task.to_string()
+    } else {
+        format!(
+            "{}\n\nTool evidence packet (deterministic observations):\n{}",
+            task, evidence_packet
+        )
+    };
+
+    let second_system = format!("You are the second model of the Penelope cluster {} for part {} (slot {}). The cluster task: {}.\nYour focus: {}.\nYou have no tools: answer from the task and any tool evidence packet only. The first answer is not shown to you; give your own answer in the form the part would report.\nModel: {}.",
                                 c.name, part.name, part.slot, c.task,
                                 if part.task.is_empty() { "the whole task" } else { &part.task },
                                 part_model_name(part, &second_model));
-    let (second, second_name) = quorum_ask(ctx, c, &second_model, "second model", &second_system, task, limits, cancel)?;
-    let diff = evaluate_quorum_agreement(first, &second);
+    let (second, second_name) = quorum_ask(ctx, c, &second_model, "second model", &second_system, &second_task, limits, cancel)?;
+    let mut diff = evaluate_quorum_agreement(first, &second);
+    if !verifier_vetoes.is_empty() {
+        diff.agreed = false;
+        let veto_note = format!("deterministic_verifier_veto: failed checks {:?}", verifier_vetoes);
+        diff.summary = if diff.summary.is_empty() {
+            veto_note
+        } else {
+            format!("{veto_note}; {}", diff.summary)
+        };
+    }
+
     let mut outcome = QuorumOutcome {
         agreed: diff.agreed, escalated: false,
         second_model: second_name, decider_model: String::new(), second: second.clone(), decided: String::new(),
     };
     if outcome.agreed { return Ok(outcome); }
     let decider_model = resolve_model(ctx, &format!("profile {} decider_model", profile.name), &profile.decider_model, "worker")?;
-    let decider_system = "You are the deciding model of a Penelope cluster. Two parts answered the same task independently and disagree. \
-Decide which answer is correct, or give the correct answer yourself. You have no tools. Answer with the final result only, no explanation.";
-    let decider_task = format!("Task:\n{}\n\nStructured diff summary:\n{}\n\nFirst answer ({}):\n{}\n\nSecond answer ({}):\n{}\n\nGive the final result only.",
-                               task, diff.summary, part_model_name(part, primary), first.chars().take(6_000).collect::<String>(),
-                               outcome.second_model, second.chars().take(6_000).collect::<String>());
+    let decider_system = "You are the deciding model of a Penelope cluster. Two parts answered the same task independently and disagree (or a deterministic verifier veto triggered). \
+Decide which answer is correct using the tool evidence packet and Nitzan-Paroush reliability weights, or give the correct answer yourself. You have no tools. Answer with the final result only, no explanation.";
+    let evidence_section = if evidence_packet.is_empty() {
+        "none".to_string()
+    } else {
+        evidence_packet
+    };
+    let decider_task = format!(
+        "Task:\n{}\n\nTool evidence packet:\n{}\n\nNitzan-Paroush log-odds weights (heterogeneous_second={}):\n- first ({}, family={}): p={:.2}, w*={:.3}\n- second ({}, family={}): p={:.2}, w*={:.3}\n\nStructured diff summary:\n{}\n\nFirst answer ({}):\n{}\n\nSecond answer ({}):\n{}\n\nGive the final result only.",
+        task,
+        evidence_section,
+        !same_family,
+        part_model_name(part, primary),
+        model_family_name(primary),
+        p_first,
+        w_first,
+        outcome.second_model,
+        model_family_name(&second_model),
+        p_second,
+        w_second,
+        diff.summary,
+        part_model_name(part, primary),
+        first.chars().take(6_000).collect::<String>(),
+        outcome.second_model,
+        second.chars().take(6_000).collect::<String>()
+    );
     let (decided, decider_name) = quorum_ask(ctx, c, &decider_model, "decider model", decider_system, &decider_task, limits, cancel)?;
     outcome.escalated = true;
     outcome.decider_model = decider_name;
@@ -2743,7 +2943,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     let (out, vote) = match out {
                         Ok(done) if quorum >= 2 => {
                             match quorum_check(&w_ctx, &snapshot, &part, &profile_snapshot, &task, &done.text,
-                                               &model, limits, &w_cancel) {
+                                               &model, &done.checks, limits, &w_cancel) {
                                 Ok(vote) => (Ok(done), Some(vote)),
                                 Err(e) => (Err(e), None),
                             }
@@ -8017,6 +8217,53 @@ mod tests {
         let out = run_cluster(&ctx, &c.id).unwrap();
         server.join().unwrap();
         assert!(out.contains("3/3"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quorum_check_delivers_tool_evidence_applies_nitzan_paroush_and_hard_veto() {
+        // 1. Nitzan-Paroush log-odds weights w* = ln(p / (1 - p))
+        assert!((nitzan_paroush_weight(0.8) - (0.8f64 / 0.2).ln()).abs() < 1e-6);
+        assert!(nitzan_paroush_weight(0.9) > nitzan_paroush_weight(0.75));
+
+        // 2. Heterogeneous family preference selects non-primary family when configured
+        let (mut ctx, dir) = ctx();
+        let probe = dir.join("hello.txt").to_string_lossy().to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, tool_reply("run", json!({"command": "false"}))),
+            (200, text_reply("everything looks fine")),
+            (200, text_reply("everything looks fine")),
+            (200, text_reply("decider observed failed check")),
+            (200, tool_reply("read", json!({"path": probe}))),
+            (200, text_reply("PASS: arbitrated with deterministic evidence")),
+        ]);
+        fake_models(&mut ctx, &address);
+        ctx.cfg["main"]["model"] = json!("gpt-5");
+        ctx.cfg["weak"]["model"] = json!("claude-3-5-haiku");
+        ctx.cfg["roles"]["judge"]["model"] = json!("gpt-5");
+        write_profile(&ctx, "veto-vote", json!({
+            "name": "veto-vote",
+            "workers": [{"name": "one", "role": "worker", "model": "main", "task": "Check status.", "quorum": 2}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"},
+            "second_model": "main", "decider_model": "main",
+            "max_models": 2, "max_depth": 1, "retries": 0, "worktree": false
+        }));
+        let p = profile(&ctx, "veto-vote").unwrap();
+        let c = new_cluster(&ctx, &p, "veto-vote", "check status", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        let loaded = load(&ctx, &c.id).unwrap();
+        assert!(out.contains("done"), "{out} | err={} | part_err={}", loaded.error, loaded.parts[0].error);
+        // Deterministic verifier veto prevented false agreement despite identical prose!
+        assert_eq!((loaded.quorum_agreed, loaded.quorum_escalated), (0, 1));
+        assert!(loaded.parts[0].output.contains("decider observed failed check"));
+
+        let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
+        // Second call (index 2 after worker tool+text calls 0,1) receives heterogeneous claude model + tool evidence packet
+        assert!(bodies[2].contains("claude-3-5-haiku"), "heterogeneous family should be preferred: {}", bodies[2]);
+        assert!(bodies[2].contains("Tool evidence packet") && bodies[2].contains("[FAIL] run"), "{}", bodies[2]);
+        // Decider call (index 3) receives Nitzan-Paroush weights, heterogeneous flag, tool evidence, and veto summary
+        assert!(bodies[3].contains("Nitzan-Paroush log-odds weights (heterogeneous_second=true)"), "{}", bodies[3]);
+        assert!(bodies[3].contains("deterministic_verifier_veto"), "{}", bodies[3]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
