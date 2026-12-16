@@ -771,9 +771,16 @@ impl Chat {
     }
 
     fn turn_with_inner(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
-        // The third identical request of a person gets one line that offers a factory (`repeats.rs`). A turn of a
-        // scout, a cluster part or a subagent is no request of the person.
-        self.hint = if crate::ask::main_turn_here() { crate::repeats::note(ctx, user) } else { None };
+        // "build it" or "no thanks" answers the build offer of the turn before (`learnoffer.rs`): the offer is built or
+        // declined and the model is not asked. A turn of a scout, a cluster part or a subagent is no request of the person.
+        self.hint = None;
+        if crate::ask::main_turn_here() {
+            if let Some(said) = crate::learnoffer::answer(ctx, self.session.as_deref().unwrap_or("session"), user) {
+                return Ok(said);
+            }
+            // The count of repeated requests (`repeats.rs`); the end of the turn weighs an offer from it.
+            crate::repeats::note(ctx, user);
+        }
         // The first request of a session looks for a fitting skill and runs the daily skill care (`skilluse.rs`).
         let cur_words = crate::skilluse::turn_words(user);
         if self.turns == 0 && !self.skill_checked && crate::ask::main_turn_here() {

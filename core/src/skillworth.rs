@@ -1,21 +1,29 @@
-//! The worth-it rule: when a skill is written, and when an existing one is patched.
+//! The worth-it rule: when a skill, a workflow or a factory is offered, and when an existing skill is patched.
 //!
-//! A skill costs index space in every turn, so only three signals create one. The signal is written into the front
-//! matter (`signal`, `signal_detail`, `sessions`, `created`, `project`, `topic`) and shown by `penelope skills why`:
+//! A skill costs index space in every turn, so only four signals lead to an offer. `learnoffer::decide` picks the kind
+//! (skill, workflow, factory or nothing), and `learnoffer::propose` asks the person: nothing new is built before the
+//! person's yes. A skill keeps its signal in the front matter (`signal`, `signal_detail`, `sessions`, `created`,
+//! `project`, `topic`), and `penelope skills why` shows it:
 //!
 //! 1. `language`: a language or framework that the project had not used before (by file extension or a framework word
 //!    in the tool calls), in a turn with at least 3 working calls. "Before" is the state at the start of the session:
 //!    `seen` holds what the project folder held then.
 //! 2. `accepted`: at least 4 turns of one session on the same files or the same topic, then a short positive reply
 //!    ("passt", "perfekt", "gefällt mir", "that's it"). The skill holds the requests in order and the steps.
-//! 3. `repeat`: the same request for the third time (`repeats.rs`), in a turn with at least 3 working calls.
+//! 3. `repeat`: the same request for the third time (`repeats.rs`), in a turn with at least 3 working calls. A request
+//!    for a result becomes a factory offer, one that only runs commands a workflow offer, one that edits a skill offer.
+//! 4. `struggle`: an episode (a request and the corrections after it) with at least 3 failed calls and 2 corrections
+//!    of the person, ending in a turn with working calls. The skill holds the steps that worked, what failed and what
+//!    the person corrected.
 //!
-//! Nothing else creates a skill. The name is `<topic>-<project>`, for example `ui-creation-laertes`.
+//! The name is `<topic>-<project>`, for example `ui-creation-laertes`.
 //!
-//! When a turn matches an existing skill again (score at the load threshold of `skilluse.rs`), the skill is patched:
-//! the working calls that its body does not hold yet are added under a dated heading and the change log says why. A
-//! locked skill is never patched. State lives in `.penelope/skills/.work.json`: the seen set and the turns of the
-//! current session, as words and call lines, 160 characters of each request at most.
+//! When a repeated request matches an existing skill (score at the load threshold of `skilluse.rs`), the skill is
+//! patched without a question: the working calls that its body does not hold yet are added under a dated heading and
+//! the change log says why. A locked skill is never patched. Failed commands that a later call fixed become lessons in
+//! the shared memory when they hold for every project (`learnoffer::write_lessons`). State lives in
+//! `.penelope/skills/.work.json`: the seen set and, per session, the turns (words and call lines, 160 characters of
+//! each request at most), the struggle episode and the key of the last observed turn.
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
@@ -246,44 +254,138 @@ pub fn patch(ctx: &Ctx, name: &str, steps: &[String], why: &str) -> usize {
     fresh.len()
 }
 
-struct Draft {
-    name: String,
-    description: String,
-    body: String,
-    signal: &'static str,
-    detail: String,
-    topic: String,
-    steps: Vec<String>,
-}
-
-fn create(ctx: &Ctx, d: Draft, session: &str) -> Option<String> {
-    let project = project_name(ctx);
-    let meta = [("project", project.clone()), ("topic", d.topic.clone()), ("signal", d.signal.to_string()), ("signal_detail", d.detail.clone()),
-                ("sessions", session.to_string()), ("created", crate::sessions::stamp(crate::skillcare::now()).chars().take(10).collect::<String>())];
-    if crate::skills::exists(ctx, &d.name) {
-        let n = patch(ctx, &d.name, &d.steps, &format!("the signal {} came again", d.signal));
-        return (n > 0).then(|| format!("{} (patched: {} new step{})", d.name, n, if n == 1 { "" } else { "s" }));
+/// Writes a skill the person agreed to: the path of `skill_new` (`skills::write_meta`) with the front matter of its
+/// signal. The graph learns the skill, so the lookup at the next session start finds it, and the inbox gets one line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_skill(ctx: &Ctx, name: &str, description: &str, body: &str, signal: &str, detail: &str, topic: &str, session: &str) -> Result<String, String> {
+    if crate::skills::exists(ctx, name) {
+        return Err(format!("a skill named {} exists", name));
     }
-    crate::skills::write_meta(ctx, &d.name, &d.description, &d.body, &meta).ok()?;
-    crate::skillcare::log_change(ctx, &d.name, "created", &format!("{}: {}", d.signal, d.detail));
-    // the knowledge graph learns the skill, so the lookup at the next session start finds it with `memory_find`
-    crate::memory::Memory::open(&ctx.root).note(&format!("skills/{}", d.name), &format!("Skill {} ({}, {}): {}", d.name, project, d.topic, d.description));
-    let _ = crate::inbox::push(ctx, "skill_learned", &format!("Skill {} learned", d.name), &format!("signal: {}, {}", d.signal, d.detail), "", "auto skill", &d.name);
-    Some(format!("{} (new: {})", d.name, d.detail))
+    let project = project_name(ctx);
+    let meta = [("project", project.clone()), ("topic", topic.to_string()), ("signal", signal.to_string()), ("signal_detail", detail.to_string()),
+                ("sessions", session.to_string()), ("created", crate::sessions::stamp(crate::skillcare::now()).chars().take(10).collect::<String>())];
+    crate::skills::write_meta(ctx, name, description, body, &meta)?;
+    crate::skillcare::log_change(ctx, name, "created", &format!("{}: {}; the person said yes", signal, detail));
+    crate::memory::Memory::open(&ctx.root).note(&format!("skills/{}", name), &format!("Skill {} ({}, {}): {}", name, project, topic, description));
+    let _ = crate::inbox::push(ctx, "skill_learned", &format!("Skill {} learned", name), &format!("signal: {}, {}", signal, detail), "", "auto skill", name);
+    Ok(format!("Skill {} built ({}). It loads when a request fits it.", name, detail))
 }
 
-/// After a successful turn: write a skill when a signal says it pays off, or patch the skill that the signal names
-/// again. Returns a line for the person, or `None` when nothing changed. `session` is the id of the chat session.
-/// `taint` is the source that tainted the session (fetched pages, web text), if any: a tainted session writes and
-/// patches nothing and records no turn, because the playbook would carry outside text into a later system prompt.
-/// The work file is locked for the whole call and holds the turns per session, so two sessions do not reset each other.
+/// The key of one observed turn. The backend and the CLI or TUI around it observe the same turn; the second call finds
+/// the key of the first and changes nothing, so a struggle is not counted twice.
+fn turn_key(request: &str, trace: &[crate::tools::Call]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut eat = |s: &str| for b in s.as_bytes().iter().chain(b"\x1f") { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); };
+    eat(request);
+    for (tool, detail, ok, _) in trace {
+        eat(tool);
+        eat(detail);
+        eat(if *ok { "1" } else { "0" });
+    }
+    format!("{:016x}", hash)
+}
+
+/// The struggle episode of a session: a request and the corrections that follow it. A correction continues the
+/// episode before it; any other request opens a new one.
+fn episode(prev: &Value, request: &str, correction: bool) -> Value {
+    if correction && prev.is_object() {
+        return prev.clone();
+    }
+    json!({"req": request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>(),
+           "fails": 0, "corr": 0, "failed": [], "calls": [], "said": [], "offered": false})
+}
+
+fn push_capped(v: &mut Value, key: &str, item: Value, cap: usize) {
+    if !v[key].is_array() {
+        v[key] = json!([]);
+    }
+    if let Some(a) = v[key].as_array_mut() {
+        if a.len() < cap {
+            a.push(item);
+        }
+    }
+}
+
+/// The skill text after a struggle: the steps that worked, what failed first and what the person corrected.
+fn struggle_body(ep: &Value, steps: &[String], project: &str) -> String {
+    let list = |k: &str| ep[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|s| format!("- {}\n", s)).collect::<String>();
+    let mut body = format!("# {} ({})\n\nThis needed {} failed calls and {} corrections of the person before it worked. Read what failed before you start.\n\n## Steps that worked\n\n",
+                           ep["req"].as_str().unwrap_or(""), project, ep["fails"].as_u64().unwrap_or(0), ep["corr"].as_u64().unwrap_or(0));
+    for (i, s) in steps.iter().take(12).enumerate() {
+        body.push_str(&format!("{}. {}\n", i + 1, s));
+    }
+    body.push_str(&format!("\n## What failed first\n\n{}\n## What the person corrected\n\n{}", list("failed"), list("said")));
+    body.chars().take(3000).collect()
+}
+
+/// The offer for the kind that `learnoffer::decide` chose, or `None` when there is nothing to write.
+#[allow(clippy::too_many_arguments)]
+fn draft(ctx: &Ctx, kind: crate::learnoffer::Kind, signal: &'static str, request: &str, trace: &[crate::tools::Call], ep: &Value, new_langs: &[String],
+         repeats: u64, project: &str, steps: &[String]) -> Option<crate::learnoffer::Offer> {
+    use crate::learnoffer::{Kind, Offer};
+    let short: String = request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    match (kind, signal) {
+        (Kind::Skill, "struggle") => {
+            let req = ep["req"].as_str().unwrap_or(request).to_string();
+            let topic = crate::skills::slug(&req).replace('-', " ");
+            let (fails, corr) = (ep["fails"].as_u64().unwrap_or(0), ep["corr"].as_u64().unwrap_or(0));
+            Some(Offer { kind, name: name_of(&topic, project), signal, detail: format!("{} failed calls and {} corrections before it worked", fails, corr),
+                         description: format!("{}: the way that worked in the {} project after {} failed calls and {} corrections.", req.chars().take(100).collect::<String>(), project, fails, corr),
+                         body: struggle_body(ep, steps, project), topic })
+        }
+        (Kind::Skill, "language") => {
+            let lang = new_langs.first()?.clone();
+            let body = crate::skills::playbook(ctx, request, trace, MIN_CALLS)?;
+            Some(Offer { kind, name: name_of(&lang, project), signal, detail: format!("{} was new in this project", lang),
+                         description: format!("How {} work is done in the {} project: the steps that worked when {} came up for the first time.", lang, project, lang),
+                         body, topic: lang })
+        }
+        (Kind::Skill, _) => {
+            let body = crate::skills::playbook(ctx, request, trace, MIN_CALLS)?;
+            let topic = crate::skills::slug(request).replace('-', " ");
+            Some(Offer { kind, name: name_of(&topic, project), signal, detail: format!("asked {} times", repeats),
+                         description: format!("{}: the procedure that worked, written after the third time for the {} project.", short, project), body, topic })
+        }
+        (Kind::Workflow, _) => {
+            let topic = crate::skills::slug(request).replace('-', " ");
+            Some(Offer { kind, name: name_of(&topic, project), signal, detail: format!("asked {} times, the same commands each time", repeats),
+                         description: format!("{}: the steps of a request asked {} times.", short, repeats),
+                         body: crate::learnoffer::workflow_script(&short, steps), topic })
+        }
+        (Kind::Factory, _) => {
+            let mut name = crate::repeats::proposed_name(request);
+            name.truncate(32);
+            let name = name.trim_end_matches('-').to_string();
+            Some(Offer { kind, name, signal, detail: format!("asked {} times for a result", repeats),
+                         description: format!("Runs \"{}\" on a timer: the request was asked {} times.", short.chars().take(80).collect::<String>().replace('"', "'"), repeats),
+                         body: request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect(), topic: crate::skills::slug(request).replace('-', " ") })
+        }
+    }
+}
+
+/// After a turn: weigh whether a skill, a workflow or a factory pays off and offer it (`learnoffer.rs`), patch the
+/// skill that a repeat names again, and file the lessons of failed commands. Returns the question for the person, or
+/// `None` when nothing is offered. Nothing new is built here: the person's yes builds it. `session` is the id of the
+/// chat session. `taint` is the source that tainted the session (fetched pages, web text), if any: a tainted session
+/// writes nothing and records no turn, because the playbook would carry outside text into a later system prompt. The
+/// work file is locked for the whole call and holds the turns per session, so two sessions do not reset each other.
 pub fn observe(ctx: &Ctx, session: &str, request: &str, trace: &[crate::tools::Call], taint: Option<&str>) -> Option<String> {
-    if !ctx.cfg["auto_skills"].as_bool().unwrap_or(true) || taint.is_some() {
+    let skills_on = ctx.cfg["auto_skills"].as_bool().unwrap_or(true);
+    let learn_on = ctx.cfg["auto_learn"].as_bool().unwrap_or(true);
+    if taint.is_some() || (!skills_on && !learn_on) {
+        return None;
+    }
+    if !skills_on {
+        crate::learnoffer::write_lessons(ctx, trace);
         return None;
     }
     let request = crate::tools::guard(ctx, request);
     let _lock = lock(ctx);
     let mut state = load(ctx);
+    let key = turn_key(&request, trace);
+    if state["sessions"][session]["key"].as_str() == Some(key.as_str()) {
+        return None;
+    }
     let mut turns: Vec<Value> = state["sessions"][session]["turns"].as_array().cloned().unwrap_or_default();
     let mut seen: BTreeSet<String> = state["seen"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let had_seen = state["seen"].is_array();
@@ -296,8 +398,41 @@ pub fn observe(ctx: &Ctx, session: &str, request: &str, trace: &[crate::tools::C
     let mut out: Option<String> = None;
     let mut clear = false;
 
+    // the struggle episode: failed calls and corrections since the request that opened it
+    let correction = crate::learnoffer::is_correction(&request);
+    let mut ep = episode(&state["sessions"][session]["ep"], &request, correction);
+    let failed_now: Vec<&crate::tools::Call> = trace.iter().filter(|c| crate::tools::in_trouble(c)).collect();
+    let fails = ep["fails"].as_u64().unwrap_or(0) + failed_now.len() as u64;
+    ep["fails"] = json!(fails);
+    if correction {
+        ep["corr"] = json!(ep["corr"].as_u64().unwrap_or(0) + 1);
+        push_capped(&mut ep, "said", json!(request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>()), 4);
+    }
+    for (tool, detail, _, summary) in &failed_now {
+        push_capped(&mut ep, "failed", json!(crate::tools::guard(ctx, &format!("`{}` — {} -> {}", tool, detail.chars().take(120).collect::<String>(),
+                                                                                summary.lines().next().unwrap_or("").chars().take(100).collect::<String>()))), 6);
+        push_capped(&mut ep, "calls", json!([tool, detail.chars().take(200).collect::<String>(), summary.lines().next().unwrap_or("").chars().take(200).collect::<String>()]), 8);
+    }
+    let worked_now = trace.len() - failed_now.len();
+    let ended_well = worked_now >= crate::learnoffer::STRUGGLE_MIN_WORKED && trace.last().map(|c| !crate::tools::in_trouble(c)).unwrap_or(false);
+    let struggle = ended_well && !ep["offered"].as_bool().unwrap_or(false)
+        && crate::learnoffer::is_struggle(fails as usize, ep["corr"].as_u64().unwrap_or(0) as usize);
+
+    // lessons: the failed commands of the episode before the calls of this turn, so a fix in a later turn counts
+    if learn_on {
+        let mut all: Vec<crate::tools::Call> = Vec::new();
+        if correction {
+            all.extend(ep["calls"].as_array().into_iter().flatten().filter_map(|c| {
+                let a = c.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string(), false, a.get(2)?.as_str()?.to_string()))
+            }).filter(|c| !trace.contains(c)));
+        }
+        all.extend(trace.iter().cloned());
+        crate::learnoffer::write_lessons(ctx, &all);
+    }
+
     if is_acceptance(&request) {
-        // signal 2: a long iteration that the person accepted
+        // signal: a long iteration that the person accepted
         let group = best_group(&turns);
         if group.len() >= MIN_ITERATION {
             let members: Vec<&Value> = group.iter().map(|&i| &turns[i]).collect();
@@ -323,36 +458,46 @@ pub fn observe(ctx: &Ctx, session: &str, request: &str, trace: &[crate::tools::C
                 for (i, s) in all_steps.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev().enumerate() { body.push_str(&format!("{}. {}\n", i + 1, s)); }
             }
             let detail = format!("{} turns on {}, then \"{}\"", members.len(), if files.is_empty() { "the same topic".to_string() } else { "the same files".to_string() }, request.chars().take(40).collect::<String>());
-            out = create(ctx, Draft { description: format!("{} for {}: the version the person accepted after {} turns. Use it when this work is revised.", topic, project, members.len()),
-                                       name, body, signal: "accepted", detail, topic, steps: all_steps }, session);
+            let signals = crate::learnoffer::Signals { accepted: true, skill_exists: crate::skills::exists(ctx, &name), ..Default::default() };
+            if let Some((kind, signal)) = crate::learnoffer::decide(&signals) {
+                out = crate::learnoffer::propose(ctx, session, crate::learnoffer::Offer {
+                    kind, signal, detail, topic: topic.clone(), body, name,
+                    description: format!("{} for {}: the version the person accepted after {} turns. Use it when this work is revised.", topic, project, members.len()) });
+            }
             clear = true;
         }
-    } else if worked {
-        // A skill is written or patched only on a signal. A turn that merely matches a skill changes nothing.
+    } else if worked || struggle {
         let (high, _) = crate::skilluse::thresholds(ctx);
         let hit = crate::skilluse::score_skills(ctx, &request, &[], high).into_iter().next();
         let repeats = crate::repeats::count_of(ctx, &request);
-        if hit.is_none() && !new_langs.is_empty() {
-            // signal 1: a language or framework the project had not used before
-            let lang = &new_langs[0];
-            if let Some(body) = crate::skills::playbook(ctx, &request, trace, MIN_CALLS) {
-                let name = name_of(lang, &project);
-                out = create(ctx, Draft { description: format!("How {} work is done in the {} project: the steps that worked when {} came up for the first time.", lang, project, lang),
-                                           name, body, signal: "language", detail: format!("{} was new in this project", lang), topic: lang.clone(), steps: steps.clone() }, session);
-            }
-        } else if repeats >= crate::repeats::THRESHOLD {
-            // signal 3: the same procedure for the third time. A skill that matches this request gets the new steps.
-            if let Some(hit) = hit {
+        if repeats >= crate::repeats::THRESHOLD {
+            // the same procedure for the third time: a skill that matches this request gets the new steps
+            if let Some(hit) = &hit {
                 let n = patch(ctx, &hit.name, &steps, "the same procedure came a third time or more, and the skill matches it");
                 if n > 0 {
                     out = Some(format!("{} (patched: {} new step{})", hit.name, n, if n == 1 { "" } else { "s" }));
                 }
-            } else if let Some(body) = crate::skills::playbook(ctx, &request, trace, MIN_CALLS) {
-                let topic = crate::skills::slug(&request).replace('-', " ");
-                let name = name_of(&topic, &project);
-                let short: String = request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
-                out = create(ctx, Draft { description: format!("{}: the procedure that worked, written after the third time for the {} project.", short, project),
-                                           name, body, signal: "repeat", detail: format!("asked {} times", repeats), topic, steps: steps.clone() }, session);
+            }
+        }
+        let signals = crate::learnoffer::Signals {
+            struggle, repeats, accepted: false,
+            language: hit.is_none() && !new_langs.is_empty(),
+            worked_calls: worked_now,
+            edits: trace.iter().filter(|c| !crate::tools::in_trouble(c) && ["write", "edit"].contains(&c.0.as_str())).count(),
+            wants_result: crate::learnoffer::wants_result(&request),
+            timed: crate::learnoffer::timed(&request),
+            skill_exists: hit.is_some(),
+            factory_exists: crate::repeats::covered_request(ctx, &request),
+            no_factory: !ctx.cfg["suggest_factories"].as_bool().unwrap_or(true),
+        };
+        if let Some((kind, signal)) = crate::learnoffer::decide(&signals) {
+            if let Some(offer) = draft(ctx, kind, signal, &request, trace, &ep, &new_langs, repeats, &project, &steps) {
+                if let Some(q) = crate::learnoffer::propose(ctx, session, offer) {
+                    out = Some(out.map(|p| format!("{}\n{}", p, q)).unwrap_or(q));
+                }
+            }
+            if signal == "struggle" {
+                ep["offered"] = json!(true);
             }
         }
     }
@@ -369,7 +514,7 @@ pub fn observe(ctx: &Ctx, session: &str, request: &str, trace: &[crate::tools::C
     if !state["sessions"].is_object() {
         state["sessions"] = json!({});
     }
-    state["sessions"][session] = json!({"turns": turns, "at": crate::skillcare::now()});
+    state["sessions"][session] = json!({"turns": turns, "at": crate::skillcare::now(), "ep": ep, "key": key});
     // keep the 8 newest sessions
     let mut all: Vec<(String, u64)> = state["sessions"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect()).unwrap_or_default();
     if all.len() > 8 {
@@ -390,7 +535,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penelope-skillworth-{}-{}", tag, std::process::id())).join("laertes");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
         fs::create_dir_all(dir.join(".penelope")).unwrap();
-        (crate::config::load(&dir.join(".penelope")), dir)
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["global_memory"] = json!(dir.parent().unwrap().join("global").to_string_lossy());
+        (ctx, dir)
+    }
+
+    /// The person's yes to the offer of this session.
+    fn build(ctx: &Ctx, session: &str) -> String {
+        crate::learnoffer::answer(ctx, session, "build it").expect("an offer waits")
     }
 
     fn call(tool: &str, detail: &str) -> crate::tools::Call {
@@ -425,7 +577,9 @@ mod tests {
         assert!(crate::skills::list(&ctx).is_empty());
         let rs = vec![call("write", "src/lib.rs pub fn parse"), call("edit", "src/lib.rs pub fn parse2"), call("run", "cargo test")];
         let line = observe(&ctx, "s1", "Add a Rust parser for the log lines", &rs, None).expect("rust is new");
-        assert!(line.starts_with("rust-laertes (new: rust was new in this project)"), "{}", line);
+        assert!(line.contains("skill rust-laertes (rust was new in this project)") && line.contains("Build it?"), "{}", line);
+        assert!(crate::skills::list(&ctx).is_empty(), "nothing is built before the yes");
+        assert!(build(&ctx, "s1").starts_with("Skill rust-laertes built"));
         let text = crate::skills::body(&ctx, "rust-laertes").unwrap();
         assert!(text.contains("signal: language") && text.contains("signal_detail: rust was new in this project") && text.contains("sessions: s1") && text.contains("project: laertes"), "{}", text);
         assert!(crate::skillcare::why_text(&ctx, "rust-laertes").unwrap().contains("a language or framework that the project had not used before"));
@@ -448,8 +602,12 @@ mod tests {
         assert_eq!(observe(&ctx, "t1", "Add a Rust parser for the log lines", &rs, Some("fetch https://e.example")), None);
         assert!(crate::skills::list(&ctx).is_empty(), "a tainted turn writes no skill");
         assert!(!load(&ctx)["sessions"]["t1"].is_object(), "and keeps no turn for a later skill");
-        // the same turn without taint writes
+        // the same turn without taint offers
         assert!(observe(&ctx, "t1", "Add a Rust parser for the log lines", &rs, None).is_some());
+        // the same turn observed a second time (the backend and the CLI around it) changes nothing
+        let before = load(&ctx)["sessions"]["t1"].clone();
+        assert_eq!(observe(&ctx, "t1", "Add a Rust parser for the log lines", &rs, None), None);
+        assert_eq!(load(&ctx)["sessions"]["t1"]["turns"], before["turns"]);
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -493,8 +651,10 @@ mod tests {
             assert_eq!(observe(&ctx, "s9", a, &edits(&["ui/settings.html", "ui/style.css"]), None), None, "the iteration alone writes nothing");
         }
         assert!(crate::skills::list(&ctx).is_empty());
-        let line = observe(&ctx, "s9", "passt", &[], None).expect("the acceptance writes the skill");
-        assert!(line.starts_with("ui-laertes") || line.contains("-laertes (new: 5 turns on the same files"), "{}", line);
+        let line = observe(&ctx, "s9", "passt", &[], None).expect("the acceptance offers the skill");
+        assert!(line.contains("-laertes (5 turns on the same files"), "{}", line);
+        assert!(crate::skills::list(&ctx).is_empty());
+        build(&ctx, "s9");
         let list = crate::skills::list(&ctx);
         assert_eq!(list.len(), 1);
         let name = &list[0].0;
@@ -512,35 +672,119 @@ mod tests {
         let _ = fs::remove_dir_all(dir2.parent().unwrap());
     }
 
-    #[test]
-    fn the_third_identical_request_writes_a_skill_and_a_matching_turn_patches_it() {
-        let (ctx, dir) = setup("repeat");
-        fs::write(dir.join("x.sh"), "echo").unwrap();
-        seed_seen(&ctx);
-        let ask = "Run cargo clippy and the tests of this repo and report the result";
-        let trace = |extra: &str| vec![call("run", "cargo clippy --all"), call("run", &format!("cargo test {}", extra)), call("read", "target/out.txt")];
-        for _ in 0..2 {
-            crate::repeats::note(&ctx, ask);
-            let mut items: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("requests.json")).unwrap()).unwrap();
-            for i in items["items"].as_array_mut().unwrap() { i["last"] = json!(i["last"].as_u64().unwrap() - 3600); }
-            fs::write(ctx.root.join("requests.json"), items.to_string()).unwrap();
-            assert_eq!(observe(&ctx, "r1", ask, &trace("a"), None), None, "fewer than 3 asks write nothing");
+    /// Counts a request as asked three times, each an hour apart.
+    fn ask_three_times(ctx: &Ctx, ask: &str) {
+        for _ in 0..3 {
+            if fs::metadata(ctx.root.join("requests.json")).is_ok() {
+                let mut items: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("requests.json")).unwrap()).unwrap();
+                for i in items["items"].as_array_mut().unwrap() { i["last"] = json!(i["last"].as_u64().unwrap() - 3600); }
+                fs::write(ctx.root.join("requests.json"), items.to_string()).unwrap();
+            }
+            crate::repeats::note(ctx, ask);
         }
-        crate::repeats::note(&ctx, ask);
-        let line = observe(&ctx, "r1", ask, &trace("b"), None).expect("the third time writes a skill");
-        assert!(line.contains("new: asked 3 times"), "{}", line);
+    }
+
+    #[test]
+    fn the_third_identical_request_offers_a_skill_and_a_matching_turn_patches_it() {
+        let (ctx, dir) = setup("repeat");
+        fs::write(dir.join("x.json"), "{}").unwrap();
+        seed_seen(&ctx);
+        let ask = "Add the new strings to the translation files of the app";
+        let trace = |extra: &str| vec![call("read", "i18n/de.json"), call("edit", &format!("i18n/de.json add {}", extra)), call("edit", &format!("i18n/en.json add {}", extra))];
+        assert_eq!(observe(&ctx, "r1", ask, &trace("a"), None), None, "a request that was not repeated offers nothing");
+        ask_three_times(&ctx, ask);
+        let line = observe(&ctx, "r1", ask, &trace("b"), None).expect("the third time offers a skill");
+        assert!(line.contains("Penelope suggests a skill") && line.contains("asked 3 times"), "{}", line);
+        build(&ctx, "r1");
         let name = crate::skills::list(&ctx)[0].0.clone();
         assert!(crate::skills::body(&ctx, &name).unwrap().contains("signal: repeat"));
-        // the fourth time the skill matches: the new call is merged, the known ones are not repeated
+        // the fourth time the skill matches: the new call is merged without a question, the known ones are not repeated
         let patched = observe(&ctx, "r1", ask, &trace("--release"), None).expect("patch");
-        assert!(patched.contains("patched: 1 new step"), "{}", patched);
+        assert!(patched.contains("patched: 1 new step") || patched.contains("patched: 2 new steps"), "{}", patched);
         let body = crate::skills::body(&ctx, &name).unwrap();
-        assert!(body.contains("## Added") && body.contains("cargo test --release"), "{}", body);
-        assert!(crate::skillcare::changes(&ctx, &name).iter().any(|e| e["what"].as_str().unwrap().starts_with("merged 1 new step")));
+        assert!(body.contains("## Added") && body.contains("add --release"), "{}", body);
+        assert!(crate::skillcare::changes(&ctx, &name).iter().any(|e| e["what"].as_str().unwrap().starts_with("merged")));
         // a locked skill is not patched
         crate::skillcare::set_flag(&ctx, &name, "locked", true).unwrap();
         assert_eq!(observe(&ctx, "r1", ask, &trace("--locked"), None), None);
         assert!(!crate::skills::body(&ctx, &name).unwrap().contains("--locked"));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_repeated_row_of_commands_is_a_workflow_and_a_repeated_report_a_factory() {
+        let (ctx, dir) = setup("kinds");
+        fs::write(dir.join("x.sh"), "echo").unwrap();
+        seed_seen(&ctx);
+        let deploy = "Deploy the website to the server and reload the web server";
+        ask_three_times(&ctx, deploy);
+        let runs = vec![call("run", "npm run build"), call("run", "rsync -a dist/ web:/srv/site"), call("run", "ssh web sudo systemctl reload nginx")];
+        let line = observe(&ctx, "k", deploy, &runs, None).expect("a workflow offer");
+        assert!(line.contains("Penelope suggests a workflow") && line.contains("the same commands each time"), "{}", line);
+        let report = "Run cargo clippy and the tests of this repo and report the result";
+        ask_three_times(&ctx, report);
+        let checks = vec![call("run", "cargo clippy --all"), call("run", "cargo test"), call("read", "target/out.txt")];
+        let line = observe(&ctx, "k", report, &checks, None).expect("a factory offer");
+        assert!(line.contains("Penelope suggests a factory run-cargo (asked 3 times for a result)"), "{}", line);
+        assert_eq!(crate::learnoffer::pending(&ctx).len(), 2);
+        assert!(crate::workflows::list(&ctx).is_empty() && crate::factories::goals(&ctx).is_empty(), "nothing is built before a yes");
+        // the person says no to the newest one: it is declined, the other one still waits
+        assert!(crate::learnoffer::answer(&ctx, "k", "no thanks").unwrap().contains("run-cargo"));
+        assert_eq!(crate::learnoffer::pending(&ctx).len(), 1);
+        // the factory switch drops the factory kind
+        let (mut off, dir2) = setup("kinds-off");
+        off.cfg["suggest_factories"] = json!(false);
+        ask_three_times(&off, report);
+        assert_eq!(observe(&off, "k", report, &checks, None), None);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        let _ = fs::remove_dir_all(dir2.parent().unwrap());
+    }
+
+    fn fail(tool: &str, detail: &str, out: &str) -> crate::tools::Call {
+        (tool.to_string(), detail.to_string(), false, out.to_string())
+    }
+
+    #[test]
+    fn a_struggle_with_failed_calls_and_corrections_offers_a_skill_and_files_a_lesson() {
+        let (ctx, dir) = setup("struggle");
+        seed_seen(&ctx);
+        let ask = "Log in to the web server and restart nginx there";
+        assert_eq!(observe(&ctx, "st", ask, &[fail("run", "ssh deploy@web.example", "Permission denied (publickey)."),
+                                                fail("run", "ssh -p 22 deploy@web.example", "Permission denied (publickey).")], None), None);
+        assert_eq!(observe(&ctx, "st", "nein, nimm den Schlüssel id_ed25519", &[fail("run", "ssh -i ~/.ssh/id_ed25519 deploy@web.example", "Connection refused")], None), None,
+                   "3 failed calls and 1 correction are no struggle yet");
+        let ok = vec![call("run", "ssh -i ~/.ssh/id_ed25519 -p 2222 deploy@web.example uptime"), call("run", "ssh -i ~/.ssh/id_ed25519 -p 2222 deploy@web.example sudo systemctl restart nginx")];
+        let line = observe(&ctx, "st", "versuch nochmal mit Port 2222", &ok, None).expect("the second correction and a working turn offer a skill");
+        assert!(line.contains("Penelope suggests a skill") && line.contains("3 failed calls and 2 corrections before it worked"), "{}", line);
+        assert!(crate::skills::list(&ctx).is_empty(), "nothing is built before the yes");
+        // the lesson: ssh failed with one form and worked with another, and it names nothing of this project
+        let lessons = crate::memory::shared(&ctx).branch("lessons", 4000);
+        assert!(lessons.contains("ssh") && lessons.contains("Permission denied") && lessons.contains("-p 2222"), "{}", lessons);
+        // the yes builds the skill with what failed and what the person said
+        build(&ctx, "st");
+        let name = crate::skills::list(&ctx)[0].0.clone();
+        let body = crate::skills::body(&ctx, &name).unwrap();
+        assert!(body.contains("signal: struggle") && body.contains("Permission denied") && body.contains("versuch nochmal mit Port 2222") && body.contains("-p 2222"), "{}", body);
+        assert!(crate::skillcare::why_text(&ctx, &name).unwrap().contains("a run that needed help"));
+        // one offer per episode: another working correction offers nothing more
+        assert_eq!(observe(&ctx, "st", "nein, auch den Cache leeren", &ok[..1].iter().cloned().chain([call("run", "ssh web rm -rf /var/cache/nginx/x")]).collect::<Vec<_>>(), None), None);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn failures_without_corrections_or_a_new_request_in_between_are_no_struggle() {
+        let (ctx, dir) = setup("nostruggle");
+        seed_seen(&ctx);
+        let bad = vec![fail("run", "make deploy", "no rule"), fail("run", "make ship", "no rule"), fail("run", "just deploy", "not found")];
+        let good = vec![call("run", "make release"), call("run", "make publish")];
+        // the agent found the way alone: 3 failures, no correction
+        assert_eq!(observe(&ctx, "a", "Ship the release of the tool to the store", &[bad.clone(), good.clone()].concat(), None), None);
+        // corrections that follow a new request start a new episode: the failures before do not count
+        observe(&ctx, "b", "Ship the release of the tool to the store", &bad, None);
+        observe(&ctx, "b", "Now write the changelog for the release", &[call("edit", "CHANGELOG.md add"), call("read", "CHANGELOG.md")], None);
+        assert_eq!(observe(&ctx, "b", "nein, so nicht", &good, None), None);
+        assert_eq!(observe(&ctx, "b", "versuch nochmal", &[call("run", "make publish --force"), call("run", "make check")], None), None);
+        assert!(crate::learnoffer::pending(&ctx).is_empty());
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 

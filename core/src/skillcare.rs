@@ -375,6 +375,7 @@ fn signal_words(kind: &str) -> &'static str {
         "language" => "a language or framework that the project had not used before",
         "accepted" => "a long iteration that the person accepted",
         "repeat" => "the same procedure three times",
+        "struggle" => "a run that needed help: failed calls and corrections of the person",
         _ => "unknown (the skill has no signal in its front matter)",
     }
 }
@@ -483,7 +484,8 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             let (Some(a), Some(b)) = (a, b) else { return Err("usage: penelope skills prove NAME --with EVAL_RUN_ID --without EVAL_RUN_ID".to_string()) };
             prove(ctx, &name, measure_of_run(ctx, &a)?, measure_of_run(ctx, &b)?).map(|l| format!("{}\n", l))
         }
-        _ => Err(format!("unknown skills command {}. Use list, show, why, pin, unpin, lock, unlock, archive, restore, care [--dry-run] or prove.", verb)),
+        "offers" | "yes" | "no" => crate::learnoffer::cli(ctx, args),
+        _ => Err(format!("unknown skills command {}. Use list, show, why, pin, unpin, lock, unlock, archive, restore, care [--dry-run], prove, offers, yes ID or no ID.", verb)),
     }
 }
 
