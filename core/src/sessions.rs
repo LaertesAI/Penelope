@@ -776,7 +776,7 @@ mod tests {
         assert_eq!((load_transcript(&ctx, &copy).len(), load_transcript(&ctx, "c0ffee-11").len()), (3, 5));
         let (kind, h) = load_history(&ctx, &copy).unwrap();
         assert_eq!((kind.as_str(), h.len(), h[0]["content"].as_str()), ("openai", 2, Some("read the plan")));
-        assert!(h[1]["content"].as_str().unwrap().contains("read(plan.md)") && h[1]["content"].as_str().unwrap().ends_with("the plan has 3 steps"));
+        assert!(h[1]["content"].as_str().unwrap().contains("(tools used: read)") && h[1]["content"].as_str().unwrap().ends_with("the plan has 3 steps"));
         let entry = pick(&ctx, &copy).unwrap();
         assert_eq!((entry["from_transcript"].as_bool(), entry["turns"].as_u64()), (Some(true), Some(1)));
         // the next turn carries the history: the resumed chat holds it
