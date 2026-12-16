@@ -171,8 +171,41 @@ fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<Stri
     }
 }
 
-/// `laertes.ai`, a subdomain of it, `localhost` or `127.0.0.1`, with or without a port.
+pub const SELF_HOSTED_SITE_ENV: &str = "LAERTES_SELF_HOSTED_SITE";
+
+/// True when `url` is https and has the same host and port as the https origin `site`. `site` must be a bare origin:
+/// no user name, password, query, fragment or path.
+pub fn is_self_hosted_with(url: &str, site: Option<&str>) -> bool {
+    let Some(site) = site.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (Ok(want), Ok(got)) = (url::Url::parse(site), url::Url::parse(url.trim())) else {
+        return false;
+    };
+    let bare = |u: &url::Url| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some()
+    };
+    if !bare(&want) || !bare(&got) || want.query().is_some() || want.fragment().is_some() || want.path() != "/" {
+        return false;
+    }
+    want.host_str().map(str::to_ascii_lowercase) == got.host_str().map(str::to_ascii_lowercase)
+        && want.port_or_known_default() == got.port_or_known_default()
+}
+
+/// `is_self_hosted_with` against `LAERTES_SELF_HOSTED_SITE`.
+pub fn is_self_hosted(url: &str) -> bool {
+    is_self_hosted_with(url, std::env::var(SELF_HOSTED_SITE_ENV).ok().as_deref())
+}
+
+/// `laertes.ai`, a subdomain of it, `localhost` or `127.0.0.1`, with or without a port, or the one https server of
+/// `LAERTES_SELF_HOSTED_SITE`. The address comes only from the environment, because a model can edit settings files.
 fn trusted_host(url: &str) -> bool {
+    if is_self_hosted(url) {
+        return true;
+    }
     let rest = url.split("://").nth(1).unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = match authority.rsplit_once(':') {
@@ -1543,6 +1576,24 @@ pub(crate) mod switch_test {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_hosted_site_matches_exact_https_origin_only() {
+        let site = Some("https://62-83-75-122.sslip.io");
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io", site));
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io/api/v1/cloud/pc/heartbeat", site));
+        assert!(is_self_hosted_with("https://62-83-75-122.sslip.io:443", site));
+        assert!(!is_self_hosted_with("http://62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io:8443", site));
+        assert!(!is_self_hosted_with("https://evil.62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io.evil.example", site));
+        assert!(!is_self_hosted_with("https://a@62-83-75-122.sslip.io", site));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", None));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("http://62-83-75-122.sslip.io")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("https://62-83-75-122.sslip.io/sub")));
+        assert!(!is_self_hosted_with("https://62-83-75-122.sslip.io", Some("https://62-83-75-122.sslip.io/?x=1")));
+    }
+
     use super::*;
     use std::io::Cursor;
 

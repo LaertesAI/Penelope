@@ -5179,7 +5179,11 @@ mod tests {
         a.ctx.cfg["main"] = serde_json::json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "deepseek-v4.1-flash"});
         let providers = a.connected_providers("main");
         assert_eq!(providers.first().map(String::as_str), Some("opencode"));
-        assert!(!providers.iter().any(|p| p == "laertes" || p == "ollama"), "{:?}", providers);
+        assert!(!providers.iter().any(|p| p == "ollama"), "{:?}", providers);
+        // The saved Laertes key of the person running the tests (~/.config/penelope/cloud.json) connects laertes.
+        if penelope_core::cloud::gateway_key().is_none() {
+            assert!(!providers.iter().any(|p| p == "laertes"), "{:?}", providers);
+        }
     }
 
     #[test]
