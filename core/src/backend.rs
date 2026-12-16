@@ -861,8 +861,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // Isolated turn (Ablauf 1): the first write of the turn makes the worktree.
         // From here every write/edit/run/verify_fix redirects into it.
         let isolated = crate::isolated::active(ctx);
+        // The worktree is named by the session id at turn start. A new session gets its id during the turn, so the
+        // judge at the end must use this name, or it reads `turn-<new id>`, which does not exist.
+        let turn_session = self.session.clone();
         if isolated {
-            match crate::isolated::ensure(ctx, self.session.as_deref()) {
+            match crate::isolated::ensure(ctx, turn_session.as_deref()) {
                 Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
                 Err(e) => return Err(e),
             }
@@ -1077,7 +1080,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             // evidence. Its verdict rides on the answer; the person applies the
             // worktree with one question (`penelope work apply turn-<id>`).
             if isolated {
-                let diff = crate::isolated::turn_diff(ctx, self.session.as_deref());
+                let diff = crate::isolated::turn_diff(ctx, turn_session.as_deref());
                 if !diff.starts_with("the worktree has no change") && !diff.starts_with("the turn is not") && !diff.starts_with("NOT isolated") {
                     let evidence: String = self.trace.iter()
                         .filter(|(n, ..)| matches!(n.as_str(), "run" | "verify_fix" | "check"))
@@ -1092,7 +1095,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                             on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
                             if let Ok(answer) = &out {
                                 out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
-                                    answer, crate::isolated::turn_name(self.session.as_deref()),
+                                    answer, crate::isolated::turn_name(turn_session.as_deref()),
                                     verdict.lines().next().unwrap_or("").trim(),
                                     diff.chars().take(4000).collect::<String>()));
                             }

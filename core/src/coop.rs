@@ -304,11 +304,19 @@ pub fn utis_passes(ctx: &Ctx) -> u8 {
         .unwrap_or(DEFAULT_UTIS_PASSES)
 }
 
+/// The site of the co-op: the override, `coop.api_base`, `onboarding.site`, then the self-hosted server of
+/// `LAERTES_SELF_HOSTED_SITE`, then `DEFAULT_SITE`.
 pub fn api_base(ctx: &Ctx, site_override: Option<&str>) -> String {
+    let self_hosted = std::env::var(crate::cloud::SELF_HOSTED_SITE_ENV).ok();
+    api_base_with(ctx, site_override, self_hosted.as_deref())
+}
+
+fn api_base_with(ctx: &Ctx, site_override: Option<&str>, self_hosted: Option<&str>) -> String {
     let raw = site_override
         .or_else(|| ctx.cfg["coop"]["api_base"].as_str())
         .or_else(|| ctx.cfg["onboarding"]["site"].as_str())
         .filter(|s| !s.trim().is_empty())
+        .or(self_hosted.filter(|s| crate::cloud::is_self_hosted_with(s, Some(s))))
         .unwrap_or(DEFAULT_SITE);
     raw.trim_end_matches('/').to_string()
 }
@@ -449,6 +457,18 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn api_base_falls_back_to_the_self_hosted_site_only_when_nothing_else_is_set() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-coop-base-{}", std::process::id())).join(".penelope"));
+        ctx.cfg["coop"]["api_base"] = serde_json::Value::Null;
+        ctx.cfg["onboarding"]["site"] = serde_json::Value::Null;
+        assert_eq!(super::api_base_with(&ctx, None, Some("https://own.example")), "https://own.example");
+        assert_eq!(super::api_base_with(&ctx, None, Some("http://own.example")), super::DEFAULT_SITE);
+        assert_eq!(super::api_base_with(&ctx, None, None), super::DEFAULT_SITE);
+        ctx.cfg["onboarding"]["site"] = serde_json::json!("https://site.example/");
+        assert_eq!(super::api_base_with(&ctx, None, Some("https://own.example")), "https://site.example");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
