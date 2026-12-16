@@ -39,14 +39,14 @@ pub fn valid(name: &str) -> bool {
 
 pub fn what(name: &str) -> &'static str {
     match name {
-        "chat" => "plain conversation; memory_find, ask_user and the tools that talk to agents and teams; the cheapest model",
+        "chat" => "plain conversation; memory_find, ask_user, the tools that talk to agents and teams, and workflow_run; the cheapest model",
         "work" => "documents, files, web search, deep research and attachments; commands pass the gates",
         "agents" => "clusters, factories and workflows; Penelope asks about the limits before it creates anything",
         _ => "a repository: edits, tests, the checker and the cost mode",
     }
 }
 
-const CHAT_TOOLS: &[&str] = &["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create"];
+const CHAT_TOOLS: &[&str] = &["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "workflow_run"];
 
 const WORK_TOOLS: &[&str] = &[
     "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read",
@@ -55,7 +55,7 @@ const WORK_TOOLS: &[&str] = &[
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done", "screen", "cursor",
-    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "team_create", "mesh_request",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "team_create", "mesh_request", "workflow_run",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
@@ -790,9 +790,9 @@ mod tests {
         let c = ctx("defaults");
         assert_eq!(default_mode(&c), "code");
         let chat_tools = tool_list(&c, "chat");
-        assert_eq!(chat_tools.len(), 7);
+        assert_eq!(chat_tools.len(), 8);
         assert!(chat_tools.contains(&"memory_find") && chat_tools.contains(&"ask_user"));
-        for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create"] {
+        for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create", "workflow_run"] {
             assert!(chat_tools.contains(&t), "chat talks to agents and teams: {}", t);
         }
         let work = tool_list(&c, "work");
@@ -836,9 +836,9 @@ mod tests {
         assert!(allows(&chat, "memory_find") && !allows(&chat, "run") && !allows(&chat, "some_forged_tool"));
         let said = crate::route::dispatch_as(&chat, "lead", "run", &json!({"command": "ls"})).unwrap_err();
         assert!(said.starts_with("NOT called. Mode chat has no tool run") && said.contains("ask_user") && said.contains("memory_find"), "{}", said);
-        const CHAT: [&str; 7] = ["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create"];
+        const CHAT: [&str; 8] = ["memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "workflow_run"];
         assert!(crate::mcp::main_tools(&chat).iter().all(|t| CHAT.contains(t)));
-        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 7);
+        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 8);
         assert!(crate::mcp::main_tools(&effective(&c, "code", 0)).contains(&"hand_off"));
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
         let c = ctx("rights");
         assert_eq!(extra_rights(&c, "work", "code"), vec!["git_commit", "pr_create", "pr_merge", "computer", "cluster_start", "cluster_spawn",
                                                            "cluster_respawn", "cluster_kill", "cluster_profile", "tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new",
-                                                           "workflow_new", "workflow_run"]);
+                                                           "workflow_new"]);
         assert!(extra_rights(&c, "code", "work").is_empty());
         assert!(extra_rights(&c, "work", "agents").contains(&"cluster_start"));
         let from = caller(&c, "work");
