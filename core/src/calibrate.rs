@@ -288,11 +288,23 @@ pub fn with_default_tool_list(model: &Value, tool_count: usize) -> Value {
     out
 }
 
+/// Inserts static tool prompt fragments before `DYNAMIC_SPLIT` when present so the cached prefix stays stable.
+fn append_static_system(system: String, suffix: &str) -> String {
+    if suffix.is_empty() {
+        return system;
+    }
+    if let Some((stable, dynamic)) = system.split_once(crate::llm::DYNAMIC_SPLIT) {
+        format!("{}{}{}{}", stable, suffix, crate::llm::DYNAMIC_SPLIT, dynamic)
+    } else {
+        format!("{}{}", system, suffix)
+    }
+}
+
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
     let list = model["tool_list"].as_str().unwrap_or("full");
-    let system = if lazy_repair(list) { format!("{}{}", system, INDEX_HINT) } else { system };
-    let tools = match list {
+    let system = if lazy_repair(list) { append_static_system(system, INDEX_HINT) } else { system };
+    let mut tools = match list {
         "index-hybrid" | "hybrid" => {
             let core = core_names(model);
             let mut shaped: Vec<Value> = tools.iter().map(|t| {
@@ -308,6 +320,7 @@ pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Val
         }
         _ => tools,
     };
+    tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     if model["tool_format"].as_str() != Some("text") {
         return (tools, system);
     }
@@ -319,7 +332,7 @@ When the task is done, answer without a block.\n\nTools, one JSON object per lin
         block.push_str(&serde_json::to_string(&json!({"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]})).unwrap_or_default());
         block.push('\n');
     }
-    (Vec::new(), format!("{}{}", system, block))
+    (Vec::new(), append_static_system(system, &block))
 }
 
 /// The task check as the harness runs it inside a turn (`stop-green`): the command, its limit and where it runs.
@@ -1907,5 +1920,17 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 84);
+    }
+
+    #[test]
+    fn shape_tools_places_static_hints_and_text_schemas_before_dynamic_split() {
+        let specs = crate::spec::list();
+        let sys = format!("STABLE_RULES{}DYNAMIC_NOTE", crate::llm::DYNAMIC_SPLIT);
+        let (_, hybrid_sys) = shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), sys.clone());
+        let (stable_h, dyn_h) = hybrid_sys.split_once(crate::llm::DYNAMIC_SPLIT).unwrap();
+        assert!(stable_h.contains("tool_describe") && !dyn_h.contains("tool_describe"));
+        let (_, text_sys) = shape_tools(&json!({"tool_format": "text", "tool_list": "full"}), specs, sys);
+        let (stable_t, dyn_t) = text_sys.split_once(crate::llm::DYNAMIC_SPLIT).unwrap();
+        assert!(stable_t.contains("<tool_call>") && stable_t.contains("\"name\":\"read\"") && dyn_t == "DYNAMIC_NOTE");
     }
 }

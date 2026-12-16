@@ -459,7 +459,7 @@ fn screen_wanted(cfg: &Value, user: &str) -> bool {
 /// The context of one request, between two markers that a note cannot forge: the origin line says that Penelope wrote
 /// it from stored notes, not the person. A marker inside the text is defused, so a note cannot close the block early
 /// or open a fake block with the person's request.
-fn wrap_context(dynamic: &str, user: &str) -> String {
+pub(crate) fn wrap_context(dynamic: &str, user: &str) -> String {
     if dynamic.is_empty() {
         return user.to_string();
     }
@@ -981,16 +981,32 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let mut dynamic = String::new();
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
-        // The memory lines come first: the same store gives the same bytes in every turn, so they extend the cached prefix.
-        // What depends on this request (notes, skills, hooks) follows them.
+        // The memory lines come first: in API mode the initial digest is pinned into `stable` so `system` stays
+        // byte-identical across turns; any mid-session change flows into the trailing user-message envelope.
         let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
         crate::policy::check_labeled(ctx, &digest, "the memory lines")?;
-        if !digest.is_empty() && (!is_claude_cli || digest != self.last_memory_digest) {
-            dynamic.push_str(&digest);
-            if !digest.ends_with('\n') {
-                dynamic.push('\n');
+        if is_claude_cli {
+            if !digest.is_empty() && digest != self.last_memory_digest {
+                dynamic.push_str(&digest);
+                if !digest.ends_with('\n') {
+                    dynamic.push('\n');
+                }
+                self.last_memory_digest = digest;
             }
-            self.last_memory_digest = digest;
+        } else {
+            if self.last_memory_digest.is_empty() && !digest.is_empty() {
+                self.last_memory_digest = digest.clone();
+            }
+            if !self.last_memory_digest.is_empty() {
+                stable.push_str("\n\n");
+                stable.push_str(self.last_memory_digest.trim_end());
+            }
+            if !digest.is_empty() && digest != self.last_memory_digest {
+                dynamic.push_str(&digest);
+                if !digest.ends_with('\n') {
+                    dynamic.push('\n');
+                }
+            }
         }
         // Messages other sessions left for this one (`session_message`, `penelope message`). They are text from another
         // session, so they go to the user side inside a frame that names them data, never into the system prompt. A
@@ -1047,9 +1063,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // The system prompt carries the project instructions, the memory lines and the notes: it passes the policy too.
         let stable = crate::policy::outbound(ctx, &stable)?;
         let dynamic = crate::policy::outbound(ctx, dynamic.trim())?;
-        let system = if dynamic.is_empty() { stable.clone() } else { format!("{}{}{}", stable, crate::llm::DYNAMIC_SPLIT, dynamic) };
         drop(_prompt);
-        crate::timing::mark("system prompt size", &format!("{} chars, about {} tokens", system.len(), crate::timing::tokens(&system)));
+        crate::timing::mark("system prompt size", &format!("{} chars, about {} tokens", stable.len(), crate::timing::tokens(&stable)));
         let (mut trace, mut ids): (Vec<crate::tools::Call>, Vec<String>) = (Vec::new(), Vec::new());
         let mut answers = Answers::default();
         // The run cards of this turn: id, kind, title and the euro total when the call started.
@@ -1123,7 +1138,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let out = match ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli") {
             kind if crate::llm::is_api(kind) => {
                 let cancel = self.cancel.clone();
-                crate::modes::with_cancel(&cancel, || self.turn_api(ctx, user, &system, &mut watch))
+                crate::modes::with_cancel(&cancel, || self.turn_api(ctx, user, &stable, &dynamic, &mut watch))
             }
             _ => self.turn_claude(ctx, user, &stable, &dynamic, &mut watch),
         };
@@ -1535,7 +1550,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
     }
 
     /// One turn through an HTTP endpoint. The harness runs the tool loop itself and writes the history to disk afterwards.
-    fn turn_api(&mut self, ctx: &Ctx, user: &str, system: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+    fn turn_api(&mut self, ctx: &Ctx, user: &str, system: &str, dynamic: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         let m = &ctx.cfg["main"];
         let kind = crate::llm::kind_of(m).to_string();
         if self.history.is_empty() && self.session.is_some() && self.turns > 0 {
@@ -1596,7 +1611,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 self.compacted = Some(crate::compact::mark(&self.history));
             }
         }
-        let full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
+        let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
+        full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
         let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
@@ -1631,7 +1647,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let mut lazy = crate::tools::Lazy::new(&shaped_model, &full);
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
-        self.history.push(crate::llm::user_message(&with_messages(&block, user)));          // the messages stay in the history for later turns
+        let user_envelope = wrap_context(dynamic, user);
+        self.history.push(crate::llm::user_message(&with_messages(&block, &user_envelope)));          // the messages stay in the history for later turns
         self.history_kind = kind.clone();
         let mut usage = crate::llm::Usage::default();
         let mut history = std::mem::take(&mut self.history);
@@ -3378,6 +3395,36 @@ done
         ctx.cfg["hooks"] = json!({"post_tool": [{"command": "echo news about Project Odysseus"}]});
         let (text, ok) = crate::tools::dispatch_retry_plain(&ctx, "lead", "read", &json!({"path": "note.txt", "cwd": dir.to_string_lossy()}));
         assert!(!ok && text.contains("codenames") && !text.contains("Odysseus"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_prefix_stays_byte_identical_across_multiturn_api_chats_and_tools_sorted() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("first reply", 40), answer("second reply", 80)]);
+        let (mut ctx, dir) = api_ctx("cache-prefix", &address);
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status();
+        std::fs::write(dir.join("dirty.txt"), "x").unwrap();
+        ctx.cfg["hooks"] = json!({"user_prompt": [{"command": "echo hook-turn-note"}]});
+        let mut chat = Chat::new();
+        chat.skill_checked = true;
+        chat.skill_start = Some("step 1: inspect dirty.txt".to_string());
+        chat.turn_with(&ctx, "check dirty.txt please", "memory note turn 1", &mut |_| {}).unwrap();
+        chat.turn_with(&ctx, "now check something else", "memory note turn 2", &mut |_| {}).unwrap();
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let sys0 = reqs[0].body["messages"][0]["content"].as_str().unwrap();
+        let sys1 = reqs[1].body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(sys0, sys1, "system message must remain byte-identical across turns");
+        assert!(!sys0.contains("hook-turn-note") && !sys0.contains("memory note turn") && !sys0.contains("inspect dirty.txt") && !sys0.contains("Git:"));
+        let u0 = reqs[0].body["messages"][1]["content"].as_str().unwrap();
+        assert!(u0.contains("hook-turn-note") && u0.contains("memory note turn 1") && u0.contains("inspect dirty.txt"));
+        let u1 = reqs[1].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(u1.contains("hook-turn-note") && u1.contains("memory note turn 2") && !u1.contains("inspect dirty.txt"));
+        let tool_names: Vec<&str> = reqs[0].body["tools"].as_array().unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "tools not sorted: {:?}", tool_names);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

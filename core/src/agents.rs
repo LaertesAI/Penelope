@@ -1507,7 +1507,8 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. \
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
                          step.role, thinking_line(&spec.thinking), spec.goal, if previous.is_empty() { "(nothing yet)" } else { previous });
-    let tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
+    let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
+    tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
     let rounds = if crate::eval::in_eval_task() {

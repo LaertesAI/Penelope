@@ -245,32 +245,73 @@ fn clipped(text: &str) -> Option<String> {
 /// right before a new request goes out. Without it the turn of the last request stays whole, which is right while that
 /// turn runs. Returns the number of results cut.
 pub fn clip_old_results(history: &mut [Value], all: bool) -> usize {
+    clip_old_results_inner(history, all, None)
+}
+
+/// Shortens tool results only when `current_tokens > budget_tokens`, stopping once enough tokens have been freed
+/// to stay under `budget_tokens` without prematurely mutating newer cached prefix turns.
+pub fn clip_old_results_to_budget(history: &mut [Value], all: bool, current_tokens: u64, budget_tokens: u64) -> usize {
+    if current_tokens <= budget_tokens {
+        return 0;
+    }
+    let need_save_chars = (current_tokens - budget_tokens).saturating_mul(4);
+    clip_old_results_inner(history, all, Some(need_save_chars))
+}
+
+fn clip_old_results_inner(history: &mut [Value], all: bool, save_goal_chars: Option<u64>) -> usize {
     let end = if all { history.len() } else { history.iter().rposition(starts_turn).unwrap_or(0) };
     let mut n = 0;
+    let mut saved_chars = 0u64;
+    let goal_met = |saved: u64| save_goal_chars.map(|g| saved >= g).unwrap_or(false);
     for m in history[..end].iter_mut() {
+        if goal_met(saved_chars) {
+            break;
+        }
         if m["role"] == "tool" {
+            let before = m["content"].as_str().map(|s| s.chars().count() as u64).unwrap_or(0);
             if let Some(c) = m["content"].as_str().and_then(clipped) {
+                let after = c.chars().count() as u64;
+                saved_chars = saved_chars.saturating_add(before.saturating_sub(after));
                 m["content"] = json!(c);
                 n += 1;
             }
         } else if m["role"] == "user" {
             if let Some(blocks) = m["content"].as_array_mut() {
                 for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
-                    if let Some(c) = b["content"].as_str().and_then(clipped) {
-                        b["content"] = json!(c);
-                        n += 1;
+                    if goal_met(saved_chars) {
+                        break;
+                    }
+                    if let Some(s) = b["content"].as_str() {
+                        let before = s.chars().count() as u64;
+                        if let Some(c) = clipped(s) {
+                            let after = c.chars().count() as u64;
+                            saved_chars = saved_chars.saturating_add(before.saturating_sub(after));
+                            b["content"] = json!(c);
+                            n += 1;
+                        }
                     } else if let Some(parts) = b["content"].as_array_mut() {
                         for p in parts.iter_mut().filter(|p| p["type"] == "text") {
+                            if goal_met(saved_chars) {
+                                break;
+                            }
+                            let before = p["text"].as_str().map(|s| s.chars().count() as u64).unwrap_or(0);
                             if let Some(c) = p["text"].as_str().and_then(clipped) {
+                                let after = c.chars().count() as u64;
+                                saved_chars = saved_chars.saturating_add(before.saturating_sub(after));
                                 p["text"] = json!(c);
                                 n += 1;
                             }
                         }
                     }
                 }
-            } else if let Some(c) = m["content"].as_str().filter(|s| s.trim_start().starts_with("<tool_response")).and_then(clipped) {
-                m["content"] = json!(c);
-                n += 1;
+            } else if let Some(s) = m["content"].as_str().filter(|s| s.trim_start().starts_with("<tool_response")) {
+                let before = s.chars().count() as u64;
+                if let Some(c) = clipped(s) {
+                    let after = c.chars().count() as u64;
+                    saved_chars = saved_chars.saturating_add(before.saturating_sub(after));
+                    m["content"] = json!(c);
+                    n += 1;
+                }
             }
         }
     }
@@ -552,5 +593,24 @@ mod tests {
 
     fn user_summary() -> Value {
         json!({"role": "user", "content": format!("{} (4 turns, compacted by Penelope):\nDecisions: x", SUMMARY_START)})
+    }
+
+    #[test]
+    fn clip_old_results_to_budget_skips_when_under_budget_and_clips_minimally_when_over() {
+        let big = "y".repeat(5000);
+        let mut history = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "tool", "tool_call_id": "a", "content": big}),
+            json!({"role": "user", "content": "second"}),
+            json!({"role": "tool", "tool_call_id": "b", "content": big}),
+            json!({"role": "user", "content": "third"}),
+            json!({"role": "tool", "tool_call_id": "c", "content": big}),
+        ];
+        assert_eq!(clip_old_results_to_budget(&mut history, false, 10_000, 20_000), 0);
+        assert_eq!(history[1]["content"].as_str().unwrap().len(), 5000);
+        // Slightly over budget: clipping just the oldest result frees ~3900 chars (~975 tokens), leaving the second intact.
+        assert_eq!(clip_old_results_to_budget(&mut history, false, 10_500, 10_000), 1);
+        assert!(history[1]["content"].as_str().unwrap().contains("left out"));
+        assert_eq!(history[3]["content"].as_str().unwrap().len(), 5000);
     }
 }

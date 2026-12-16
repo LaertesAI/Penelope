@@ -1021,9 +1021,25 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
         }
         history.extend(result_messages(&kind, &results));
-        // Only clip mid-loop when approaching the real context limit so the sliding history cache stays hot.
-        if round >= 2 && usage.max_in >= 120_000 {
-            crate::compact::clip_old_results(history, false);
+        // Only clip mid-loop when truly over the model's context budget so cached prefix turns stay hot.
+        if round >= 2 {
+            let ctx_limit = model["context_limit"].as_u64().filter(|n| *n > 0).unwrap_or_else(|| {
+                let mname = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
+                if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| mname.contains(m)) {
+                    200_000
+                } else {
+                    150_000
+                }
+            });
+            let pct = model["compact_at"]
+                .as_u64()
+                .filter(|p| (1..=99).contains(p))
+                .unwrap_or(crate::compact::DEFAULT_COMPACT_AT);
+            let clip_budget = ctx_limit.saturating_mul(pct) / 100;
+            let current_tokens = usage.max_in.max(crate::compact::estimate_tokens(history));
+            if current_tokens > clip_budget {
+                crate::compact::clip_old_results_to_budget(history, false, current_tokens, clip_budget);
+            }
         }
         if let Some(stop) = stop_text {
             let final_reply = match chat_stream(model, system, history, &[], cancel, if has_pieces { Some(&mut wrapped as &mut dyn FnMut(Piece)) } else { None }) {
