@@ -1704,6 +1704,8 @@ struct Check {
     name: String,
     target: String,
     ok: bool,
+    /// A permission, a mode or a gate refused the call (`agents::refusal`); the text is the first line of the result.
+    refused: Option<String>,
 }
 
 #[derive(Default)]
@@ -1789,7 +1791,8 @@ fn checks_from_log_since(path: &Path, offset: u64) -> Vec<Check> {
         let args = v["args"].clone();
         let result = v["result"].as_str().unwrap_or("");
         Some(Check { name: name.to_string(), target: check_target(name, &args),
-                     ok: check_ok(name, result, v["ok"].as_bool().unwrap_or(false)) })
+                     ok: check_ok(name, result, v["ok"].as_bool().unwrap_or(false)),
+                     refused: crate::agents::refusal(result).then(|| result.lines().next().unwrap_or("").chars().take(240).collect()) })
     }).collect()
 }
 
@@ -1854,7 +1857,8 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                         cancel.store(true, Ordering::SeqCst);
                     }
                     append_tool_log(&log, &call.name, &args, &text, ok);
-                    checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok) });
+                    checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
+                                        refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
                     (text, ok)
                 }, &mut |_| {})
         }))));
@@ -2785,6 +2789,11 @@ pub(crate) fn run_once_cancel(
     let watch = Arc::new(Mutex::new(Watch::new(usize::MAX)));
     let done = run_model(ctx, &c, &part, system, prompt, 20, cancel, limits, &watch)
         .map_err(|e| e.replacen("BUDGET: the cluster", "BUDGET: the workflow", 1))?;
+    // A step that a permission stopped did not do its task: it fails with the reason instead of a report around it.
+    let refused: Vec<String> = done.checks.iter().filter_map(|c| c.refused.as_ref().map(|r| format!("{}: {}", c.name, r))).collect();
+    if !refused.is_empty() {
+        return Err(format!("Ohne Freigabe nicht ausgeführt: {}. Freigabe in /permissions oder beim Blob ändern.", refused.join(" · ")));
+    }
     Ok(done.text)
 }
 
