@@ -195,6 +195,28 @@ pub fn carry_text(history: &[Value]) -> String {
 /// Chat-completions messages from the transcript of a session that ran through the claude command, which keeps no
 /// message history of its own that Penelope can read. The person's requests and the agent's answers alternate; tool
 /// cards become one line in the answer. An unanswered last request is dropped: the next turn adds its own.
+/// The one line that stands for the tool calls of a turn: the names in the order of first use, at most 8, and the
+/// number of calls when names repeat or were cut. Paths and commands stay out: the project graph holds that knowledge,
+/// and the line costs about 15 tokens instead of one entry of up to 60 characters per call.
+fn tools_line(tools: &[String]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for t in tools {
+        if !names.contains(&t.as_str()) {
+            names.push(t);
+        }
+    }
+    let shown: Vec<&str> = names.iter().take(8).copied().collect();
+    let mut line = format!("(tools used: {}", shown.join(", "));
+    if names.len() > shown.len() {
+        line.push_str(&format!(" +{}", names.len() - shown.len()));
+    }
+    if tools.len() > names.len() || names.len() > shown.len() {
+        line.push_str(&format!("; {} calls", tools.len()));
+    }
+    line.push(')');
+    line
+}
+
 pub fn from_transcript(items: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
@@ -211,19 +233,19 @@ pub fn from_transcript(items: &[Value]) -> Vec<Value> {
         match i["k"].as_str().unwrap_or("") {
             "user" => {
                 if !tools.is_empty() {
-                    push(&mut out, "assistant", &format!("(tools used: {})", tools.join(", ")));
+                    push(&mut out, "assistant", &tools_line(&tools));
                     tools.clear();
                 }
                 push(&mut out, "user", i["t"].as_str().unwrap_or(""));
             }
             "reply" => {
                 if !tools.is_empty() {
-                    push(&mut out, "assistant", &format!("(tools used: {})", tools.join(", ")));
+                    push(&mut out, "assistant", &tools_line(&tools));
                     tools.clear();
                 }
                 push(&mut out, "assistant", i["t"].as_str().unwrap_or(""));
             }
-            "tool" => tools.push(format!("{}({})", i["name"].as_str().unwrap_or("?"), i["detail"].as_str().unwrap_or("").chars().take(60).collect::<String>())),
+            "tool" => tools.push(i["name"].as_str().unwrap_or("?").to_string()),
             _ => {}
         }
     }
@@ -288,7 +310,10 @@ mod tests {
         let m = from_transcript(&items);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0]["content"], "fix the parser");
-        assert_eq!(m[1]["content"], "(tools used: read(src/parser.rs))\n\nI read it.\n\nThe bug is in line 40.");
+        assert_eq!(m[1]["content"], "(tools used: read)\n\nI read it.\n\nThe bug is in line 40.");
+        let many: Vec<String> = ["read", "read", "run", "a", "b", "c", "d", "e", "f", "g"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(tools_line(&many), "(tools used: read, run, a, b, c, d, e, f +1; 10 calls)");
+        assert_eq!(tools_line(&["run".to_string(), "edit".to_string()]), "(tools used: run, edit)");
         let text = carry_text(&openai());
         assert!(text.contains("PERSON: read a.rs and b.rs") && text.contains("AGENT CALLED: read(a.rs)") && !text.contains("fn a()"), "{}", text);
     }
