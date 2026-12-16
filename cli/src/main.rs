@@ -12,6 +12,12 @@ use penelope_core::*;
 
 use std::io::{BufRead, IsTerminal, Write};
 
+/// `penelope tool call` must observe the same gates as a tool call made by an agent. Calling `route::dispatch`
+/// directly skipped `gates::observe`, so a level-0 board read left the session untainted.
+fn cli_tool_call(ctx: &config::Ctx, name: &str, args: &serde_json::Value) -> (String, bool) {
+    tools::dispatch_retry_plain(ctx, &route::current_role(), name, args)
+}
+
 const CLI_MODES: &[&str] = &["code", "agents"];
 
 fn cli_mode_allowed(name: &str) -> bool {
@@ -79,7 +85,7 @@ penelope cluster advise [NAME] [--apply]
                               --apply writes the suggested model into the profile for the next run and refuses a running cluster
 penelope cluster profile NAME [JSON]
                               create or change a profile under .penelope/clusters/profiles
-penelope cluster steer ID TEXT | resume ID [NOTE] | tail ID [N] | handoffs ID | handoff ID FILE | events ID [N]
+penelope cluster steer ID PART TEXT | resume ID PART [TEXT] | tail ID PART [LINES] | handoffs ID | handoff ID FILE | events ID [N]
                               steer, resume, inspect logs/events/handoffs of a cluster
 penelope cluster cards | send TO TEXT | veto ID | switch [N]
                               inspect cluster board cards, message a part, veto a card or switch cluster focus
@@ -167,6 +173,8 @@ penelope teams send NAME [--to AGENT] [--kind ask|ans|info|done|block] [--no-wak
                               write one line to the team chat as this terminal and wake the members (settings: agents.wake false stops every wake)
 penelope teams run NAME TEXT [--rounds N]
                               give the team a task, wake its members round by round until one posts done; prints tokens and cost
+penelope teams pump NAME [--rounds N]
+                              wake the members for N rounds (default 6) on the open chat lines, without a new task
 penelope teams translate NAME [--yes]
                               opt-in: the weaker model reads the chat lines the local decoder could not (without --yes it only says the cost)
 penelope teams measure [--real]
@@ -194,6 +202,11 @@ penelope memory note [--path a/b] TEXT
                               store a rule or fact at a waypoint (without --path: filed by language or topic)
 penelope memory unravel [N]   take back the last note, or the last N notes
 penelope memory find QUERY    pointers to the nodes that hold an answer: id, title, one line, path (the memory_find tool)
+penelope memory lookup [--budget N] QUERY
+                              a ranked hit list within N tokens (the memory_lookup tool); open HANDLE... prints the whole text
+penelope memory reindex       rebuild the index of the memory map
+penelope memory block [--old] QUERY
+                              the memory text one prompt gets, for measuring
 penelope memory export --format json|obsidian [--include-person] PATH
                               the knowledge graph as JSON or as an Obsidian vault; level 3 (person) nodes only with the flag
 penelope board               the whiteboard index: entries of this project that every part reads, pinned first, then the newest
@@ -205,7 +218,7 @@ penelope search [--engine E] [--fresh] WORDS
                               search several engines, cache, rank, print up to 8 results
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]
-                              the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs)
+                              the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs, `search instances add URL` adds one)
 penelope research QUESTION    search, read the best pages and print a cited report
 penelope research --deep [--max-rounds N] [--budget EUR] QUESTION
                               deep research: plan, parallel researchers, gap loop, cited report, re-check, assumptions
@@ -462,9 +475,12 @@ fn main() {
             Some("list") | None => print!("{}", forge::list(&ctx)),
             Some("call") if args.len() >= 3 => {
                 let payload: serde_json::Value = args.get(3).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_else(|| serde_json::json!({}));
-                match route::dispatch(&ctx, &args[2], &payload) {
-                    Ok(text) => println!("{}", text),
-                    Err(e) => { loom::warn(&e); std::process::exit(1); }
+                let (text, ok) = cli_tool_call(&ctx, &args[2], &payload);
+                if ok {
+                    println!("{}", text);
+                } else {
+                    loom::warn(&text);
+                    std::process::exit(1);
                 }
             }
             _ => print!("{}", forge::list(&ctx)),
@@ -2762,6 +2778,22 @@ fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cli_tool_call_taints_the_session_after_a_level0_board_read() {
+        let dir = std::env::temp_dir().join(format!("penelope-cli-taint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = config::load(&dir.join(".penelope"));
+        ctx.cfg["board"]["enabled"] = serde_json::json!(true);
+        board::write_as(&ctx, "fact", "outside data", &[], "probe", 0, 1).unwrap();
+        gates::set_session(None);
+        assert!(gates::snapshot().is_none(), "a fresh session starts untainted");
+        let (text, ok) = cli_tool_call(&ctx, "board_read", &serde_json::json!({"query": "outside data"}));
+        assert!(ok, "the board read succeeded: {}", text);
+        assert!(text.contains("outside data"), "the level-0 entry was returned: {}", text);
+        assert!(gates::snapshot().is_some(), "level-0 board data must taint the session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_refusal_text_is_told_from_an_answer() {
         for t in ["NOT called. x", "no plugin named a", "no MCP server named a", "no standalone MCP server named a", "no worktree named a", "no folder /x", "no job 3. none"] {

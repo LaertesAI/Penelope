@@ -1,0 +1,12 @@
+[Unit]
+Description=Laertes Company Ops: weekday morning report to Telegram
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/penelope/company-ops/company-ops.sh
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+CPUQuota=150%
+MemoryMax=2G
+TimeoutStartSec=30min

@@ -281,6 +281,14 @@ mod tests {
         assert!(is_in_turn_worktree(&ctx, Path::new(&rw_path)), "{}", rw_path);
         assert!(is_in_turn_worktree(&ctx, Path::new(&rw_cwd)), "{}", rw_cwd);
         assert!(!is_in_turn_worktree(&ctx, &dir));
+        // A turn with a change keeps its worktree; a turn without one loses it and its branch.
+        assert!(!drop_if_clean(&ctx, Some("sess-1")));
+        assert!(tree.is_dir());
+        let empty = ensure(&ctx, Some("sess-2")).unwrap();
+        assert!(drop_if_clean(&ctx, Some("sess-2")));
+        assert!(!empty.exists());
+        let branches = std::process::Command::new("git").arg("-C").arg(&dir).args(["branch", "--list", "agent/turn-sess-2"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

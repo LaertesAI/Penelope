@@ -129,20 +129,31 @@ impl LtpJournal {
         &self.path
     }
 
+    /// The lock file `journal.ltp.lock` next to the journal, shared by `append` and `replay_and_recover`.
+    fn lock(&self) -> Result<crate::fslock::Lock, String> {
+        let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = format!("{}.lock", self.path.file_name().and_then(|n| n.to_str()).unwrap_or("journal.ltp"));
+        crate::fslock::Lock::take(dir, &name)
+    }
+
     pub fn append(&self, kind: MsgKind, packet: &KnowledgePacket, urgent: bool) -> Result<(), String> {
         ensure_not_symlink(&self.path)?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("journal dir: {e}"))?;
         }
         let frame = encode_packet(kind, packet, urgent)?;
-        let len_prefix = (frame.len() as u32).to_be_bytes();
+        // Length prefix and frame go out in one write under the journal lock: two writers (or a writer and
+        // `replay_and_recover`) can no longer interleave records or truncate a record that is still being written.
+        let mut record = Vec::with_capacity(4 + frame.len());
+        record.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        record.extend_from_slice(&frame);
+        let _lock = self.lock()?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("open journal {}: {e}", self.path.display()))?;
-        f.write_all(&len_prefix)
-            .and_then(|_| f.write_all(&frame))
+        f.write_all(&record)
             .and_then(|_| f.sync_data())
             .map_err(|e| format!("write journal {}: {e}", self.path.display()))?;
         Ok(())
@@ -155,6 +166,7 @@ impl LtpJournal {
             return Ok(Vec::new());
         }
         ensure_not_symlink(&self.path)?;
+        let _lock = self.lock()?;
         let raw = fs::read(&self.path).map_err(|e| format!("read journal: {e}"))?;
         let mut pos = 0usize;
         let mut out = Vec::new();
@@ -372,6 +384,37 @@ mod tests {
         assert!(store.get(&r1.hash).unwrap_err().contains("integrity mismatch"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_appends_never_interleave_records() {
+        let (dir, store) = temp_store("concurrent");
+        let j = store.journal();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let j = j.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let p = KnowledgePacket::new(format!("t{t}"), 0, 6, "utis", "orchestrator", None, json!({"t": t, "i": i, "pad": "x".repeat(300)}));
+                        j.append(MsgKind::TaskDispatch, &p, false).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in threads {
+            h.join().unwrap();
+        }
+        assert_eq!(j.replay_and_recover().unwrap().len(), 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_payload_with_old_content_hash_is_rejected() {
+        let mut p = KnowledgePacket::new("t1", 0, 6, "utis", "orchestrator", None, json!({"step": 0}));
+        p.validate().unwrap();
+        p.payload = json!({"step": 0, "injected": true});
+        assert!(p.validate().unwrap_err().contains("does not match payload"));
+        assert!(LtpJournal::verify_lineage(&[(MsgKind::TaskDispatch, p)]).is_err());
     }
 
     #[test]

@@ -304,7 +304,14 @@ pub fn utis_passes(ctx: &Ctx) -> u8 {
         .unwrap_or(DEFAULT_UTIS_PASSES)
 }
 
+/// The site of the co-op: the override, `coop.api_base` and `onboarding.site` of the user config, then the
+/// self-hosted server of `LAERTES_SELF_HOSTED_SITE`, then `DEFAULT_SITE`. Project config is never read.
 pub fn api_base(_ctx: &Ctx, site_override: Option<&str>) -> String {
+    let self_hosted = std::env::var(crate::cloud::SELF_HOSTED_SITE_ENV).ok();
+    api_base_from(site_override, self_hosted.as_deref())
+}
+
+fn api_base_from(site_override: Option<&str>, self_hosted: Option<&str>) -> String {
     let user_cfg = crate::cloud::user_config();
     let candidate = site_override
         .map(str::trim)
@@ -323,6 +330,7 @@ pub fn api_base(_ctx: &Ctx, site_override: Option<&str>) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
+        .or(self_hosted.map(str::trim).filter(|s| crate::cloud::is_self_hosted_with(s, Some(s))))
         .unwrap_or(DEFAULT_SITE)
         .trim_end_matches('/');
     if crate::cloud::trusted_host(candidate) {

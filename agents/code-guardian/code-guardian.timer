@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Penelope Code Guardian every 20 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

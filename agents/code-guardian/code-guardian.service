@@ -1,0 +1,13 @@
+[Unit]
+Description=Penelope Code Guardian: review new commits, fix small bugs, report to Telegram
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/penelope/code-guardian/guardian.sh
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=200%
+MemoryMax=4G
+TimeoutStartSec=3h
