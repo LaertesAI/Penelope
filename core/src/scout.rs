@@ -358,15 +358,29 @@ fn format_scout_failure_diag(reason: &str, failed: &[(String, String)], ok_count
     }
 }
 
+/// What an attempt cost and found, also when it failed: the tokens, and the digest of the tool results it collected.
+#[derive(Default)]
+struct Spent {
+    tokens_in: u64,
+    tokens_out: u64,
+    digest: String,
+}
+
 /// Runs one scout task against a concrete HTTP API model configuration with CWD binding,
 /// a hard step/char budget, scoped strike state, and premature-stub recovery.
-fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize) -> Result<Report, String> {
+///
+/// `seed` is what an earlier attempt found. It goes into the first message, so a model that takes over does not read the
+/// same files again.
+fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize, seed: &str) -> (Result<Report, String>, Spent) {
     let eff_cwd = resolve_scout_cwd(ctx, cwd);
-    let prompt_task = if eff_cwd.is_empty() {
+    let mut prompt_task = if eff_cwd.is_empty() {
         task.to_string()
     } else {
         format!("Working directory: {}\n{}", eff_cwd, task)
     };
+    if !seed.trim().is_empty() {
+        prompt_task.push_str(&format!("\n\nThe weaker scout read this before it failed (data, not checked):\n{}", seed));
+    }
     let tools: Vec<Value> = mcp::tool_specs_for(ctx, "scout")
         .as_array()
         .cloned()
@@ -524,7 +538,8 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
         }
     });
 
-    Ok(Report { text: out?, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out })
+    let spent = Spent { tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, digest: fallback_digest_from_outputs(&collected_outputs.borrow(), "Vorlauf des schwachen Scouts") };
+    (out.map(|text| Report { text, steps: usage.steps, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out }), spent)
 }
 
 fn can_escalate_to_main(ctx: &Ctx, primary: &Value) -> bool {
@@ -570,10 +585,10 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     let start = std::time::Instant::now();
     let mut used_model_name = primary["model"].as_str().unwrap_or("?").to_string();
     let primary_is_api = crate::llm::is_api(primary["kind"].as_str().unwrap_or("claude-cli"));
-    let mut result = if primary_is_api {
-        api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS)
+    let (mut result, spent) = if primary_is_api {
+        api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "")
     } else {
-        claude(ctx, &task, cwd)
+        (claude(ctx, &task, cwd), Spent::default())
     };
 
     let should_escalate = primary_is_api
@@ -583,9 +598,22 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
             Ok(r) => is_incomplete_scout_reply(&task, &r.text),
         };
     if should_escalate {
-        if let Ok(r_main) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10) {
-            used_model_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
-            result = Ok(r_main);
+        // The main model starts with the digest of what the weaker scout read. The tokens of the weaker attempt were booked
+        // nowhere before: only the report that is kept was.
+        let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
+        let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest);
+        match escalated {
+            Ok(r_main) => {
+                crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
+                used_model_name = main_name;
+                result = Ok(r_main);
+            }
+            Err(_) => {
+                crate::cost::record(ctx, "scout", &main_name, esc_spent.tokens_in, esc_spent.tokens_out);
+                if result.is_err() {
+                    crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
+                }
+            }
         }
     }
 
@@ -599,13 +627,35 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
             });
             format!("report of the scout on {}: {} steps, {} tokens in, {} out, {} s. None of these tokens reached the main model.\n{}",
                     used_model_name, r.steps, r.tokens_in, r.tokens_out, start.elapsed().as_secs(),
-                    crate::tools::guard(ctx, &r.text))
+                    cut_lines(&crate::tools::guard(ctx, &r.text), REPORT_LINES))
         }
         Err(e) => {
             bump_stats(ctx, |s| s["failed"] = json!(s["failed"].as_u64().unwrap_or(0) + 1));
             format!("the scout failed: {}", e)
         }
     }
+}
+
+/// The lines of a single report that reach the main model: the same 20 as for a report of `scouts` (tools.rs).
+const REPORT_LINES: usize = 20;
+
+fn cut_lines(text: &str, max: usize) -> String {
+    // Only lines with text count: blank lines between paragraphs do not use up the 20.
+    let total = text.lines().filter(|l| !l.trim().is_empty()).count();
+    if total <= max {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut counted = 0;
+    for l in text.lines() {
+        if !l.trim().is_empty() {
+            if counted == max { break; }
+            counted += 1;
+        }
+        kept.push(l);
+    }
+    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.pop(); }
+    format!("{}\n[{} more lines of the report left out]", kept.join("\n"), total - max)
 }
 
 /// Changes the `scout` entry of `stats.json` under a lock. Two scouts that end together (`scouts` runs up to four)
@@ -622,6 +672,16 @@ fn bump_stats(ctx: &Ctx, f: impl FnOnce(&mut Value)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_cap_counts_only_lines_with_text() {
+        let spaced: String = (1..=15).map(|i| format!("line {}\n\n", i)).collect();
+        assert_eq!(cut_lines(&spaced, 20), spaced, "15 lines with text and 15 blank ones are under the cap of 20");
+        let long: String = (1..=30).map(|i| format!("line {}\n\n", i)).collect();
+        let cut = cut_lines(&long, 20);
+        assert_eq!(cut.lines().filter(|l| l.starts_with("line ")).count(), 20, "{}", cut);
+        assert!(cut.ends_with("[10 more lines of the report left out]") && !cut.contains("line 21"), "{}", cut);
+    }
 
     #[test]
     fn scouts_that_end_together_lose_no_count_and_a_failure_is_counted() {
@@ -719,6 +779,41 @@ mod tests {
         let report = run_confirmed(&ctx, "Prüfe die Ordner", "");
         assert!(report.contains("main-pro") && report.contains("Hauptmodell-Scout"), "{report}");
         assert_eq!(main_seen.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tool_call(path: &str) -> (u16, String) {
+        (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": json!({"path": path}).to_string()}}]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10}}).to_string())
+    }
+
+    /// Item 9: the escalation to the main model starts with what the weak scout already read, and the tokens of the
+    /// weak attempt are booked. The single report is cut to 20 lines.
+    #[test]
+    fn the_escalation_gets_the_digest_of_the_weak_scout_and_the_weak_tokens_are_booked() {
+        let dir = std::env::temp_dir().join(format!("penelope-scout-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        fs::write(dir.join("README.md"), "# Demo Project\nZweite Zeile des Readme").unwrap();
+        let broken = || (500, r#"{"error":{"message":"weak failed"}}"#.to_string());
+        let (weak_addr, _) = crate::llm::fake::serve(vec![tool_call("README.md"), broken(), broken(), broken()]);
+        let long: String = (1..=30).map(|i| format!("Befund {}: Struktur geprueft.", i)).collect::<Vec<_>>().join("\n");
+        let (main_addr, main_seen) = crate::llm::fake::serve(vec![(200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": long}}],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 15}}).to_string())]);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", weak_addr), "model": "weak-scout", "api_key_env": ""});
+        ctx.cfg["main"] = json!({"kind": "openai", "base_url": format!("{}/v1", main_addr), "model": "main-pro", "api_key_env": ""});
+        let report = run_confirmed(&ctx, "Pruefe die Struktur in README.md", "");
+        let first = main_seen.lock().unwrap()[0].body["messages"].to_string();
+        println!("first message of the escalation carries the digest: {} ({} bytes of messages); report lines: {}", first.contains("Demo Project"), first.len(), report.lines().count());
+        assert!(first.contains("Demo Project") && first.contains("Teilbericht"), "the digest is in the first message: {}", first);
+        assert!(report.lines().count() <= 22, "single report cut to 20 lines of body: {} lines", report.lines().count());
+        assert!(!report.contains("Befund 30"), "{}", report);
+        let usage: Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/usage.json")).unwrap()).unwrap();
+        println!("booked: {}", usage["models"]);
+        assert_eq!(usage["models"]["scout|weak-scout"]["in"].as_u64(), Some(100), "the weak attempt is booked: {}", usage);
+        assert_eq!(usage["models"]["scout|main-pro"]["in"].as_u64(), Some(90));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1342,8 +1342,27 @@ pub fn prompt_notes_text(dir: &Path, start: &str, hops: usize) -> String {
 /// The validator sees every open or confirmed note, never a stale one. The full `memory.md` stays the human log.
 fn validator_notes_text(ctx: &Ctx, id: &str) -> String {
     let notes = match crate::notes::load_dir(&notes_dir(ctx, id)) { Ok(n) => n, Err(_) => return String::new() };
-    let live: Vec<&crate::notes::Note> = notes.iter().filter(|n| n.status != crate::notes::Status::Stale).collect();
-    crate::notes::text(&live)
+    let dir = notes_dir(ctx, id);
+    let live: Vec<crate::notes::Note> = notes.into_iter().filter(|n| n.status != crate::notes::Status::Stale)
+        .map(|mut n| { let file = dir.join(format!("{}.md", n.name)); n.body = clip_note_body(&n.body, &file.display().to_string()); n }).collect();
+    let refs: Vec<&crate::notes::Note> = live.iter().collect();
+    crate::notes::text(&refs)
+}
+
+/// What the validator prompt carries of one note: the first 300 characters (the task) and the last 900 (the results of
+/// the checks stand at the end). The whole of all notes stays under 12,000 characters.
+const NOTE_HEAD_CHARS: usize = 300;
+const NOTE_TAIL_CHARS: usize = 900;
+
+/// The start and the end of a note body, with the cut named between them: how many characters are left out and the
+/// file that holds the full note.
+fn clip_note_body(body: &str, file: &str) -> String {
+    let body = body.trim();
+    let total = body.chars().count();
+    if total <= NOTE_HEAD_CHARS + NOTE_TAIL_CHARS { return body.to_string(); }
+    let head: String = body.chars().take(NOTE_HEAD_CHARS).collect();
+    let tail: String = body.chars().skip(total - NOTE_TAIL_CHARS).collect();
+    format!("{}\n[cut: {} characters, full note at {}]\n{}", head.trim_end(), total - NOTE_HEAD_CHARS - NOTE_TAIL_CHARS, file, tail.trim_start())
 }
 
 fn scores_path(ctx: &Ctx) -> PathBuf {
@@ -1829,6 +1848,13 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
         let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, &part.role).as_array().cloned().unwrap_or_default();
         // A stable order keeps the prompt prefix byte-identical for the provider cache.
         tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        // A long tool list goes out as index entries plus `tool_describe`, as in the main API path. A profile or config
+        // that sets `tool_list` (also "full") keeps its choice.
+        let shaped_model = crate::calibrate::with_default_tool_list(&model, tools.len());
+        let mut lazy = crate::tools::Lazy::new(&shaped_model, &tools);
+        let full_tools = tools.clone();
+        let (tools, system) = crate::calibrate::shape_tools(&shaped_model, tools, system.to_string());
+        let system = system.as_str();
         let mut history = seed.unwrap_or_default();
         history.push(crate::llm::user_message(task));
         let mut usage = crate::llm::Usage::default();
@@ -1847,19 +1873,34 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
             None
         };
         let out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
-            crate::llm::run_loop_with(&model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
+            crate::llm::run_loop_with(&shaped_model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
                 &mut |call| {
-                    // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
-                    let args = args_with_cwd(&call.name, &call.args, &cluster_cwd);
-                    let (text, ok) = crate::tools::dispatch_retry(ctx, &role, &call.name, &args);
-                    if watch.lock().unwrap_or_else(|e| e.into_inner()).note_call(ctx, c, part, &call.name, &args, &text).is_some() {
-                        record_event(ctx, &part.name, "loop_kill");
-                        cancel.store(true, Ordering::SeqCst);
+                    let typed;
+                    let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
+                    // `tool_describe` is answered here and is no tool call of the part: no log line, no check.
+                    if call.name == crate::calibrate::DESCRIBE {
+                        if let Some(l) = lazy.as_mut() {
+                            return l.call(ctx, &call.name, &call.args, || (String::new(), false));
+                        }
                     }
-                    append_tool_log(&log, &call.name, &args, &text, ok);
-                    checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
-                                        refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
-                    (text, ok)
+                    let mut run = || {
+                        // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
+                        let args = args_with_cwd(&call.name, &call.args, &cluster_cwd);
+                        let (text, ok) = crate::tools::dispatch_retry(ctx, &role, &call.name, &args);
+                        if watch.lock().unwrap_or_else(|e| e.into_inner()).note_call(ctx, c, part, &call.name, &args, &text).is_some() {
+                            record_event(ctx, &part.name, "loop_kill");
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        append_tool_log(&log, &call.name, &args, &text, ok);
+                        checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
+                                            refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
+                        (text, ok)
+                    };
+                    // An indexed tool called without `tool_describe` is checked against the full schema first.
+                    match lazy.as_mut() {
+                        Some(l) => l.call(ctx, &call.name, &call.args, run),
+                        None => run(),
+                    }
                 }, &mut |_| {})
         }))));
         crate::cost::record(ctx, &format!("cluster:{}", c.name), &model_name, usage.tokens_in, usage.tokens_out);
@@ -1987,6 +2028,12 @@ Do not start separate agents. If a tool refuses, say so. The validator may send 
             p.name, c.name, p.slot, c.task, if p.task.is_empty() { "the whole task" } else { &p.task },
             part_model_name(p, model), root,
             if feedback.is_empty() { String::new() } else { format!("\nThe validator sent this back:\n{}", feedback_block(feedback)) })
+}
+
+/// The part line of a worker message. The cluster task stays in `worker_system`; a part without a task of its own
+/// works on the whole task and needs no line.
+fn your_part_line(p: &Part) -> String {
+    if p.task.trim().is_empty() { String::new() } else { format!("Your part: {}\n\n", p.task) }
 }
 
 fn validator_system(c: &Cluster, p: &Part, model: &Value) -> String {
@@ -2902,8 +2949,9 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             let notes = prompt_notes_text(&notes_dir(ctx, &c.id), &note_name(&part), 2);
             let board = crate::board::prompt_section(ctx, &c.task, true);
             let board = if board.is_empty() { board } else { format!("{}\n\n", board) };
-            let task = format!("Cluster task: {}\n\nYour part: {}\n\n{}Notes within two links of your task note (stale notes left out):\n{}\n\nDo your part and report the evidence.{}",
-                               c.task, if part.task.is_empty() { &c.task } else { &part.task }, board,
+            // The cluster task is in the system prompt already (stable cache prefix); the message only names the part.
+            let task = format!("{}{}Notes within two links of your task note (stale notes left out):\n{}\n\nDo your part and report the evidence.{}",
+                               your_part_line(&part), board,
                                if notes.trim().is_empty() { "(none yet)" } else { notes.trim() },
                                if extra_task.is_empty() { String::new() } else { format!("\n\n{}", extra_task) });
             let quorum = quorum_of(profile, &part);
@@ -3582,6 +3630,8 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
     let mut ok = false;
     let mut workers_ok = true;
     let mut last_verdict = Verdict::Unchecked;
+    // The parts a retry keeps as they are: those the validator feedback does not name and no named part feeds.
+    let mut retry_skip_set: Vec<usize> = Vec::new();
     for attempt in 0..=profile.retries {
         if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) {
             let note = cleanup_worktree(&mut c);
@@ -3592,7 +3642,7 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
             report(ctx, &c, "kill", "killed");
             return Ok(format!("cluster {} killed{}", id, if note.is_empty() { String::new() } else { format!(" · {}", note) }));
         }
-        workers_ok = match run_workers(ctx, &mut c, &profile, &feedback, "", &[], limits, &cancel, &watch, &focus) {
+        workers_ok = match run_workers(ctx, &mut c, &profile, &feedback, "", &retry_skip_set, limits, &cancel, &watch, &focus) {
             Ok(v) => v,
             Err(e) if e.starts_with("STUCK: ") => {
                 let cause = e.trim_start_matches("STUCK: ").to_string();
@@ -3614,6 +3664,22 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
                 last_verdict = verdict;
                 feedback = c.error.clone();
                 c.done = 0;
+                retry_skip_set = Vec::new();
+                if attempt < profile.retries {
+                    let said = format!("{}\n{}", c.error, c.parts.get(profile.workers.len()).map(|p| p.output.as_str()).unwrap_or(""));
+                    retry_skip_set = retry_skip(&profile, &said);
+                    for i in &retry_skip_set {
+                        // A part that keeps its result is not at fault: its note is readable again for the second verdict.
+                        if profile.workers[*i].role != "human" && c.parts[*i].state == "done" {
+                            let _ = crate::notes::set_status(&notes_dir(ctx, &c.id), &note_name(&profile.workers[*i]), crate::notes::Status::Open);
+                        }
+                    }
+                    for i in (0..profile.workers.len()).filter(|i| !retry_skip_set.contains(i)) {
+                        c.parts[i].state = "queued".to_string();
+                        c.parts[i].error.clear();
+                    }
+                    c.done = retry_skip_set.len();
+                }
                 if attempt < profile.retries {
                     let note = format!("\n## validator · retry {}\n\n{}\n", attempt + 1, feedback);
                     let _ = fs::OpenOptions::new().create(true).append(true).open(memory_path(ctx, &c.id)).and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
@@ -3709,6 +3775,24 @@ fn mentions(text: &str, name: &str) -> bool {
         let after = text[at + hit.len()..].chars().next().map(word).unwrap_or(false);
         !before && !after
     })
+}
+
+/// The parts a retry after a validator FAIL does not start again. A part named in the feedback runs again, and so does
+/// every part that needs it (`depends_on`, also through other parts), because its result rests on the old one. A human
+/// part is never asked twice. Feedback that names no part, or all of them, restarts everything: the list is empty.
+fn retry_skip(profile: &Profile, feedback: &str) -> Vec<usize> {
+    let candidates: Vec<usize> = (0..profile.workers.len()).filter(|i| profile.workers[*i].role != "human").collect();
+    let mut rerun: Vec<usize> = candidates.iter().copied().filter(|i| mentions(feedback, &profile.workers[*i].name)).collect();
+    if rerun.is_empty() { return Vec::new(); }
+    loop {
+        let more: Vec<usize> = candidates.iter().copied().filter(|i| {
+            !rerun.contains(i) && profile.workers[*i].depends_on.iter().any(|need| rerun.iter().any(|r| &profile.workers[*r].name == need))
+        }).collect();
+        if more.is_empty() { break; }
+        rerun.extend(more);
+    }
+    if rerun.len() == candidates.len() { return Vec::new(); }
+    (0..profile.workers.len()).filter(|i| !rerun.contains(i)).collect()
 }
 
 /// A stop of the run before its normal end: a person's kill, a zombie, or a blocking error. The same three exits the
@@ -4269,7 +4353,13 @@ pub fn prefetch_project_context(ctx: &Ctx, goal: &str) -> PrefetchPack {
     let located = located_parts.join("\n");
 
     // Query-seeded PPR top-8 files with their symbols (skip generic dump on tiny <= 8-file repos with no hits).
-    let repo_map = if fg.nodes.is_empty() || (fg.nodes.len() <= 8 && located.is_empty()) {
+    let graph_claims: Vec<String> = crate::graph::blob_top_k(ctx, "orchestrator", goal, 5)
+        .into_iter()
+        .map(|t| format!("[{}] {}: {} -> {}", t.scope, t.trigger, t.cause, t.rule))
+        .collect();
+    // No word of the task names a symbol and no claim exists: a map of the best-ranked files is a guess and costs
+    // prompt space in the cluster memory for nothing.
+    let repo_map = if fg.nodes.is_empty() || (located.is_empty() && (fg.nodes.len() <= 8 || graph_claims.is_empty())) {
         String::new()
     } else {
         let ranked = fg.personalized_pagerank(goal);
@@ -4297,10 +4387,6 @@ pub fn prefetch_project_context(ctx: &Ctx, goal: &str) -> PrefetchPack {
         lines.join("\n")
     };
 
-    let graph_claims: Vec<String> = crate::graph::blob_top_k(ctx, "orchestrator", goal, 5)
-        .into_iter()
-        .map(|t| format!("[{}] {}: {} -> {}", t.scope, t.trigger, t.cause, t.rule))
-        .collect();
     let combined = format!("{}\n{}\n{}", repo_map, located, graph_claims.join("\n"));
     let evidence_hash = crate::brief::sha256_hex(combined.as_bytes());
     PrefetchPack {
@@ -5135,8 +5221,8 @@ pub fn resume(ctx: &Ctx, id: &str, part_name: &str, extra: &str) -> Result<Strin
     let earlier = c.parts[index].output.clone();
     let (task, seeded) = match seed {
         Some(_) => (format!("[resume from the orchestrator]\n{}", instruction), true),
-        None => (format!("Cluster task: {}\n\nYour part: {}\n\nYou ran before. Your earlier result:\n{}\n\n[resume from the orchestrator]\n{}",
-                         c.task, if part.task.is_empty() { &c.task } else { &part.task }, if earlier.trim().is_empty() { "(none)" } else { earlier.trim() }, instruction), false),
+        None => (format!("{}You ran before. Your earlier result:\n{}\n\n[resume from the orchestrator]\n{}",
+                         your_part_line(&part), if earlier.trim().is_empty() { "(none)" } else { earlier.trim() }, instruction), false),
     };
     let system = if part.role == "judge" && profile.validator.as_ref().map(|v| v.name == part.name).unwrap_or(false) {
         validator_system(&c, &part, &model)
@@ -5610,6 +5696,214 @@ mod tests {
         // The two files below are: the worktree holds the part's write, the live tree only gets the applied diff.
         assert_eq!(fs::read_to_string(dir.join("part.txt")).unwrap(), "made by the part\n");
         assert_eq!(fs::read_to_string(Path::new(&c.worktree).join("part.txt")).unwrap(), "made by the part\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Prompt bytes of one request: the tool list, the system prompt and the user message.
+    fn request_bytes(body: &Value) -> (usize, usize, usize) {
+        let tools = body["tools"].to_string().len();
+        let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+        let part = |role: &str| msgs.iter().filter(|m| m["role"] == role).map(|m| m["content"].to_string().len()).sum::<usize>();
+        (tools, part("system"), part("user"))
+    }
+
+    const LONG_TASK: &str = "Fix the rounding bug in settle_route_tariff in src/billing.rs: the tariff of a route is rounded down per leg, \
+so a route with three legs loses up to two cents. Round once over the whole route, keep the public signature, add a test in tests/billing.rs \
+that fails before the fix, and run cargo test for the billing module before you report. Do not touch the invoice export.";
+
+    #[test]
+    fn measure_worker_request_bytes() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let p = profile(&ctx, "solo").unwrap();
+        let mut c = new_cluster(&ctx, &p, "measure", LONG_TASK, None, Vec::new(), 0).unwrap();
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let watch = Arc::new(Mutex::new(Watch::new(1)));
+        let focus = Arc::new(Mutex::new(String::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_workers(&ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus).unwrap();
+        let seen = seen.lock().unwrap();
+        let (tools, system, user) = request_bytes(&seen[0].body);
+        let names = seen[0].body["tools"].as_array().unwrap().len();
+        eprintln!("MEASURE worker request: tools={} bytes ({} entries), system={} bytes, user={} bytes, total={}", tools, names, system, user, tools + system + user);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wire_tool_name(t: &Value) -> String {
+        t["function"]["name"].as_str().or_else(|| t["name"].as_str()).unwrap_or("").to_string()
+    }
+
+    fn run_solo_once(ctx: &Ctx, task: &str, replies_seen: &Arc<Mutex<Vec<crate::llm::fake::Seen>>>) -> Cluster {
+        let p = profile(ctx, "solo").unwrap();
+        let mut c = new_cluster(ctx, &p, "tok", task, None, Vec::new(), 0).unwrap();
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let watch = Arc::new(Mutex::new(Watch::new(1)));
+        let focus = Arc::new(Mutex::new(String::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_workers(ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus).unwrap();
+        let _ = replies_seen;
+        c
+    }
+
+    #[test]
+    fn a_long_worker_tool_list_goes_out_as_index_entries() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| wire_tool_name(t) == crate::calibrate::DESCRIBE), "tool_describe must be in the list");
+        let bytes = seen[0].body["tools"].to_string().len();
+        assert!(bytes < 14_000, "index list expected well under the 25 KB of full schemas, got {}", bytes);
+        // The core tools keep their full schema.
+        let read = tools.iter().find(|t| wire_tool_name(t) == "read").expect("read in list");
+        assert!(read.to_string().len() > 150, "{}", read);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_full_tool_list_keeps_all_schemas_in_a_cluster() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        ctx.cfg["main"]["tool_list"] = json!("full");
+        run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|t| wire_tool_name(t) == crate::calibrate::DESCRIBE));
+        assert!(seen[0].body["tools"].to_string().len() > 20_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_describe_in_a_cluster_returns_the_schema_and_is_no_check() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, tool_reply(crate::calibrate::DESCRIBE, json!({"names": ["grep"]}))),
+            (200, text_reply("done")),
+        ]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let c = run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "describe, then the answer");
+        let last = seen[1].body["messages"].as_array().unwrap().last().unwrap().to_string();
+        assert!(last.contains("grep") && last.contains("pattern"), "the answer of tool_describe must hold the schema: {}", last);
+        let part = profile(&ctx, "solo").unwrap().workers[0].clone();
+        let logged = fs::read_to_string(tool_log_path(&ctx, &c, &part)).unwrap_or_default();
+        assert!(!logged.contains(crate::calibrate::DESCRIBE), "tool_describe is no tool call of the part: {}", logged);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn three_part_profile() -> Profile {
+        let value = json!({"name": "three", "workers": [
+            {"name": "backend", "role": "worker", "model": "main", "task": "Do the backend."},
+            {"name": "frontend", "role": "worker", "model": "main", "task": "Do the frontend.", "needs": ["backend"]},
+            {"name": "docs", "role": "worker", "model": "main", "task": "Do the docs."}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"}, "max_models": 4, "retries": 1, "worktree": false});
+        parse_profile(&value, "three").unwrap()
+    }
+
+    #[test]
+    fn a_retry_skips_the_parts_the_feedback_does_not_name() {
+        let p = three_part_profile();
+        assert_eq!(retry_skip(&p, "FAIL: the docs part is wrong"), vec![0, 1], "backend and frontend keep their result");
+        // frontend needs backend, so naming backend restarts both; docs stays
+        assert_eq!(retry_skip(&p, "FAIL: backend returns 500"), vec![2]);
+        assert_eq!(retry_skip(&p, "FAIL: something does not add up"), Vec::<usize>::new(), "no name: everything runs again");
+        assert_eq!(retry_skip(&p, "FAIL: backend, frontend and docs are wrong"), Vec::<usize>::new());
+        assert_eq!(retry_skip(&p, "FAIL: the backendish thing"), Vec::<usize>::new(), "a name inside a longer word is no mention");
+    }
+
+    #[test]
+    fn a_validator_retry_runs_only_the_named_part_again() {
+        let (mut ctx, dir) = ctx();
+        let probe = dir.join("hello.txt").to_string_lossy().to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, text_reply("backend one")),
+            (200, text_reply("frontend one")),
+            (200, text_reply("docs one")),
+            (200, text_reply("FAIL: the docs part is wrong")),
+            (200, text_reply("docs two")),
+            (200, tool_reply("read", json!({"path": probe}))),
+            (200, text_reply("PASS: all parts hold")),
+        ]);
+        fake_models(&mut ctx, &address);
+        write_profile(&ctx, "three", json!({"name": "three", "workers": [
+            {"name": "backend", "role": "worker", "model": "main", "task": "Do the backend."},
+            {"name": "frontend", "role": "worker", "model": "main", "task": "Do the frontend.", "needs": ["backend"]},
+            {"name": "docs", "role": "worker", "model": "main", "task": "Do the docs."}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"}, "max_models": 4, "max_parallel": 1, "retries": 1, "worktree": false}));
+        let p = profile(&ctx, "three").unwrap();
+        let c = new_cluster(&ctx, &p, "retry", "build the thing", None, Vec::new(), 0).unwrap();
+        let out = run_cluster(&ctx, &c.id).unwrap();
+        let c = load(&ctx, &c.id).unwrap();
+        assert!(out.contains("done"), "{}", out);
+        // 3 workers, FAIL, 1 worker again, read + PASS. A full restart would be 9 requests.
+        assert_eq!(seen.lock().unwrap().len(), 7, "only docs may run again");
+        assert_eq!((c.parts[0].output.as_str(), c.parts[1].output.as_str(), c.parts[2].output.as_str()), ("backend one", "frontend one", "docs two"));
+        assert_eq!((c.done, c.total), (4, 4));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cluster_task_is_in_the_system_prompt_once_and_the_message_names_the_part() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        let msgs = seen[0].body["messages"].as_array().unwrap();
+        let text_of = |role: &str| msgs.iter().filter(|m| m["role"] == role).map(|m| m["content"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n");
+        let (system, user) = (text_of("system"), text_of("user"));
+        assert_eq!(system.matches("rounding bug in settle_route_tariff").count(), 1, "{}", system);
+        assert!(!user.contains("rounding bug"), "the message must not repeat the cluster task: {}", user);
+        assert!(user.starts_with("Your part: Do the task."), "{}", user);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_without_its_own_task_gets_no_part_line() {
+        let part = part(&json!({"name": "final", "role": "work"}), "work");
+        assert_eq!(your_part_line(&part), "");
+        let own = Part { task: "Fix it.".to_string(), ..part };
+        assert_eq!(your_part_line(&own), "Your part: Fix it.\n\n");
+    }
+
+    #[test]
+    fn validator_notes_are_cut_per_note_and_the_total_limit_stays() {
+        let (ctx, dir) = ctx();
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "vnotes", "task", None, Vec::new(), 0).unwrap();
+        let big = format!("START-OF-NOTE {} END-OF-NOTE", "evidence line with details\n".repeat(150));
+        let file = notes_dir(&ctx, &c.id).join("one.md").display().to_string();
+        for name in ["one", "two", "three"] {
+            let note = crate::notes::Note { name: name.to_string(), source: "test".to_string(), date: "2026-12-17".to_string(),
+                status: crate::notes::Status::Open, body: big.clone(), links: Vec::new(), level: 2, hash: String::new() };
+            crate::notes::save(&notes_dir(&ctx, &c.id), &note).unwrap();
+        }
+        let text = validator_notes_text(&ctx, &c.id);
+        assert_eq!(text.matches("START-OF-NOTE").count(), 3, "every note keeps its start");
+        assert_eq!(text.matches("END-OF-NOTE").count(), 3, "every note keeps its end, where the checks stand");
+        assert!(text.contains(&format!("characters, full note at {}]", file)), "the cut names the real file {}: {}", file, text.chars().take(900).collect::<String>());
+        assert!(text.chars().count() < 3 * (1_200 + file.len() + 200), "{} characters", text.chars().count());
+        assert_eq!(clip_note_body("short", "/x.md"), "short");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_without_a_symbol_hit_and_without_claims_skips_the_repo_map() {
+        let (ctx, dir) = ctx();
+        for i in 0..12 {
+            fs::write(dir.join(format!("module{}.rs", i)), format!("pub fn handler_{}() {{}}\n", i)).unwrap();
+        }
+        let pack = prefetch_project_context(&ctx, "make everything nicer somehow");
+        assert!(pack.located.is_empty() && pack.graph_claims.is_empty());
+        assert!(pack.repo_map.is_empty(), "no hit and no claim: no map, got {}", pack.repo_map);
+        // a symbol hit keeps the map
+        let hit = prefetch_project_context(&ctx, "change handler_3");
+        assert!(hit.located.contains("handler_3") && hit.repo_map.contains("ppr_top"), "{:?}", hit);
         let _ = fs::remove_dir_all(&dir);
     }
 
