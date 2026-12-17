@@ -153,11 +153,18 @@ fn with_read_hint(text: String, more: Option<usize>) -> String {
     }
 }
 
+/// Set by the MCP server when the client takes Mitos attachments: a long result then leaves as a link, which the
+/// client reads in ranges, so `read` returns every line it was asked for and no cap cuts it.
+pub static READ_UNCAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The most characters of numbered lines one `read` returns.
 const READ_OUTPUT_MAX: usize = 12_000;
 
 /// Cuts numbered lines at `READ_OUTPUT_MAX` characters (at least one line stays). Returns the next line to read when it cut.
 fn cap_read_output(body: &mut Vec<String>, first: usize) -> Option<usize> {
+    if READ_UNCAPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let mut used = 0usize;
     let mut keep = body.len();
     for (n, line) in body.iter().enumerate() {

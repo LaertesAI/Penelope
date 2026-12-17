@@ -1050,6 +1050,7 @@ pub fn serve(ctx: &Ctx) {
             "initialize" => {
                 mitos = crate::mitos::announced(&msg["params"]);
                 attach = crate::mitos::attachments_announced(&msg["params"]);
+                crate::files::READ_UNCAPPED.store(attach, std::sync::atomic::Ordering::Relaxed);
                 json!({
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": server_capabilities(),
