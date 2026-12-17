@@ -106,6 +106,14 @@ def django_directives(patch):
 
 
 PASSED = ("ok", "skipped", "expected")
+F2P_PASSED = ("ok", "expected")
+
+
+def keep_worst(status, name, word):
+    """Two tests can share a docstring line. A passing word never hides a failing one under the same name."""
+    if status.get(name) in ("FAIL", "ERROR") and word not in ("FAIL", "ERROR"):
+        return
+    status[name] = word
 
 
 def unittest_statuses(log):
@@ -121,9 +129,9 @@ def unittest_statuses(log):
             name = name.strip()
             word = rest.strip().split(" ")[0] if rest.strip() else ""
             if word:
-                status[name] = word
+                keep_worst(status, name, word)
                 if prev.endswith(")") and " (" in prev and " ... " not in prev:
-                    status.setdefault(prev.strip(), word)
+                    keep_worst(status, prev.strip(), word)
         prev = line
     return status
 
@@ -198,9 +206,10 @@ def django_failures(cmd, patch, spec, repo, envp):
     log = r.stdout + r.stderr
     status = unittest_statuses(log)
     failed = []
-    for test in spec.get("fail_to_pass", []) + spec.get("pass_to_pass", []):
+    for test, ok in [(t, F2P_PASSED) for t in spec.get("fail_to_pass", [])] + \
+                    [(t, PASSED) for t in spec.get("pass_to_pass", [])]:
         word = status.get(test.strip())
-        if word not in PASSED:
+        if word not in ok:
             failed.append((test, "status: {}".format(word or "not in the log")))
     if failed:
         failed[0] = (failed[0][0], failed[0][1] + "\n" + log[-800:])

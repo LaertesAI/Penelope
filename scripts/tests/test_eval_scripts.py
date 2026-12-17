@@ -108,6 +108,16 @@ class CheckHelperTest(unittest.TestCase):
         self.assertIn(st["test_skip (cache.tests.T)"], check.PASSED)
 
 
+class DjangoLogTest(unittest.TestCase):
+    def test_a_later_ok_never_hides_an_earlier_fail_under_the_same_docstring(self):
+        st = check.unittest_statuses("Same doc. ... FAIL\nSame doc. ... ok\n")
+        self.assertEqual(st["Same doc."], "FAIL")
+
+    def test_a_skipped_fail_to_pass_test_is_no_resolve(self):
+        self.assertNotIn("skipped", check.F2P_PASSED)
+        self.assertIn("skipped", check.PASSED)
+
+
 class PytestLogTest(unittest.TestCase):
     def test_summary_names_end_at_the_first_space_like_swebench(self):
         log = ("PASSED lib/t.py::test_ok\n"
