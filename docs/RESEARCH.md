@@ -200,3 +200,25 @@ Quelle: [`BENCHMARK-2026-12-11.md`](BENCHMARK-2026-12-11.md). Cloud-Provider in 
 - **3× ABBA (`A1→B1→B2→A2→A3→B3`, 5 vage Multi-File-Aufgaben, 30/30 bestanden):**
   - Monolith `Sonnet` (ohne Graph): `964.628 ± 25.780` Gesamt-Input, `0,3262 ± 0,0366 €`, `63,7 ± 2,4 s`.
   - Graph-Cluster `Haiku` (PPR + Call-Sites): `838.060 ± 25.545` Gesamt-Input (`−13,1 %`), **`0,0208 ± 0,0005 €` (−93,6 % real)**, `113,9 ± 8,0 s`. *(Auf Sonnet-Preis normiert wäre Haiku wegen 3,18× mehr Output +27,4 % teurer — die −93,6 % stammen aus der Kombination günstiges Modell + Graph.)*
+
+### 4. Claude Code gegen Penelope `main` gegen Penelope mit Token-Fixes, gleiches Modell `Sonnet` (2026-12-17)
+10 Aufgaben aus `hard_holdout.jsonl` (eine je Familie, Liste in `cli/tests/data/eval/ab10.jsonl`), Prüfbefehl verborgen, 3 Runden. Die Reihenfolge der Arme wechselt je Runde (C M N, N M C, M C N). Skript: `cli/tests/data/eval/ab_claude_vs_penelope.py`. Rohdaten, 90 Zeilen: `docs/bench/2026-12-17-claude-vs-penelope.jsonl`.
+
+- Claude Code: `claude -p --model sonnet --effort high --strict-mcp-config` ohne MCP-Server, derselbe Aufgabentext wie `penelope eval --hide-check`.
+- Penelope: `penelope eval --setup large --hide-check`, `main` = a381860, neu = Branch `core/token-sparen` (vor den Review-Fixes gebaut; die Fixes betreffen den API-Pfad, gemessen wurde der claude-cli-Pfad).
+- Kosten: eine Formel für alle Arme, Eingabe und Cache-Schreiben 2 €, Cache-Lesen 0,2 €, Ausgabe 10 € je Million Tokens.
+
+| Mittel ± Abweichung über 3 Runden | Claude Code | Penelope `main` | Penelope neu |
+|---|---:|---:|---:|
+| gelöst | 28 / 30 | 29 / 30 | **30 / 30** |
+| Eingabe + Cache-Schreiben | 240.516 ± 592 | 37.480 ± 2.496 | 37.853 ± 1.912 |
+| Cache-Lesen | 999.985 ± 89.317 | 1.146.279 ± 56.425 | **527.601 ± 19.627** |
+| Ausgabe | 8.940 ± 651 | 11.613 ± 709 | 11.665 ± 510 |
+| Kosten | 0,770 € ± 0,026 | 0,420 € ± 0,014 | **0,298 € ± 0,009** |
+| Zeit | 105,1 s ± 1,9 | 122,1 s ± 6,4 | 124,3 s ± 17,7 |
+
+- Penelope neu kostet 61,3 % weniger als Claude Code, `main` 45,4 % weniger. Der neue Stand ist in allen 3 Runden und bei allen 10 Aufgaben günstiger.
+- Gegen `main` spart der neue Stand 29,1 %. Die Werkzeugliste geht als Index mit `tool_describe` an Claude Code (64.187 auf 17.743 Bytes), das halbiert das Cache-Lesen.
+- Penelope braucht 18 % länger und schreibt 30 % mehr Ausgabe als Claude Code.
+- Claude Code hat kein Rundenlimit (die Version 2.1.323 kennt `--max-turns` nicht), Penelope stoppt nach 12 Runden.
+- Claude Codes eigene Rechnung (`total_cost_usd`) ergab 1,151 USD ± 0,018 je Runde. Sie nutzt andere Preise und ist hier nicht verglichen.
