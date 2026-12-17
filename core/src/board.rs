@@ -708,9 +708,9 @@ pub const SHORT_TASK_CHARS: usize = 200;
 /// The index lines of a short task when `board.prompt_lines` is not set.
 pub const SHORT_TASK_LINES: usize = 3;
 
-/// The index lines of one prompt. The config file carries `prompt_lines: 12` as its default, so only that value counts as
-/// "not chosen": a short task then gets `SHORT_TASK_LINES`, any other task the 12. A person who sets another number gets
-/// exactly that number for every task.
+/// The index lines of one prompt. The config file carries `prompt_lines: 12` as its default, so the value 12 counts as the
+/// default whether the file or a person set it: a short task then gets `SHORT_TASK_LINES`, any other task the 12. Any
+/// other number is a choice and applies to every task.
 fn prompt_lines_for(task: &str, configured: usize) -> usize {
     if configured as u64 != DEFAULT_PROMPT_LINES { return configured; }
     if task.trim().chars().count() < SHORT_TASK_CHARS { configured.min(SHORT_TASK_LINES) } else { configured }

@@ -358,8 +358,6 @@ fn format_scout_failure_diag(reason: &str, failed: &[(String, String)], ok_count
     }
 }
 
-/// Runs one scout task against a concrete HTTP API model configuration with CWD binding,
-/// a hard step/char budget, scoped strike state, and premature-stub recovery.
 /// What an attempt cost and found, also when it failed: the tokens, and the digest of the tool results it collected.
 #[derive(Default)]
 struct Spent {
@@ -368,6 +366,9 @@ struct Spent {
     digest: String,
 }
 
+/// Runs one scout task against a concrete HTTP API model configuration with CWD binding,
+/// a hard step/char budget, scoped strike state, and premature-stub recovery.
+///
 /// `seed` is what an earlier attempt found. It goes into the first message, so a model that takes over does not read the
 /// same files again.
 fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize, seed: &str) -> (Result<Report, String>, Spent) {
@@ -639,11 +640,22 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
 const REPORT_LINES: usize = 20;
 
 fn cut_lines(text: &str, max: usize) -> String {
-    let total = text.lines().count();
+    // Only lines with text count: blank lines between paragraphs do not use up the 20.
+    let total = text.lines().filter(|l| !l.trim().is_empty()).count();
     if total <= max {
         return text.to_string();
     }
-    format!("{}\n[{} more lines of the report left out]", text.lines().take(max).collect::<Vec<_>>().join("\n"), total - max)
+    let mut kept: Vec<&str> = Vec::new();
+    let mut counted = 0;
+    for l in text.lines() {
+        if !l.trim().is_empty() {
+            if counted == max { break; }
+            counted += 1;
+        }
+        kept.push(l);
+    }
+    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.pop(); }
+    format!("{}\n[{} more lines of the report left out]", kept.join("\n"), total - max)
 }
 
 /// Changes the `scout` entry of `stats.json` under a lock. Two scouts that end together (`scouts` runs up to four)
@@ -660,6 +672,16 @@ fn bump_stats(ctx: &Ctx, f: impl FnOnce(&mut Value)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_cap_counts_only_lines_with_text() {
+        let spaced: String = (1..=15).map(|i| format!("line {}\n\n", i)).collect();
+        assert_eq!(cut_lines(&spaced, 20), spaced, "15 lines with text and 15 blank ones are under the cap of 20");
+        let long: String = (1..=30).map(|i| format!("line {}\n\n", i)).collect();
+        let cut = cut_lines(&long, 20);
+        assert_eq!(cut.lines().filter(|l| l.starts_with("line ")).count(), 20, "{}", cut);
+        assert!(cut.ends_with("[10 more lines of the report left out]") && !cut.contains("line 21"), "{}", cut);
+    }
 
     #[test]
     fn scouts_that_end_together_lose_no_count_and_a_failure_is_counted() {
