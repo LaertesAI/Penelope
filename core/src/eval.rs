@@ -837,7 +837,11 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                 let id = format!("eval-{}-{}", task.id, now_ms());
                 let run = pipe.plan_and_run_v2(&backend, workdir, &id,
                                                json!({"prompt": prompt, "workspace": workdir.display().to_string()}), &ltp);
-                crate::triangle::backend::book_claude_cli_usage(ctx, "triangle");
+                let model = ctx.cfg["main"]["model"].as_str().unwrap_or("").to_string();
+                match &run {
+                    Ok(res) => { crate::triangle::backend::book_triangle_metrics(ctx, "triangle", &model, &res.metrics); }
+                    Err(_) => { crate::triangle::backend::book_claude_cli_usage(ctx, "triangle"); }
+                }
                 if let Ok(res) = run {
                     if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
                         return Ok(res.summary);

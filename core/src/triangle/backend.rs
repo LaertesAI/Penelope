@@ -645,18 +645,35 @@ pub fn take_claude_cli_usage() -> Vec<(String, [u64; 3])> {
 }
 
 /// Books the claude command usage collected since the last take, each model at its own price, under `role`.
-/// Returns input (with cache writes) and output summed over the models.
-pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64) {
+/// Returns input (with cache writes) and output summed over the models, and the euro they cost.
+pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64, f64) {
+    let before = crate::cost::total_eur(ctx);
     let (mut cin, mut cout) = (0u64, 0u64);
     for (model, [i, o, r]) in take_claude_cli_usage() {
         crate::cost::record_cached(ctx, role, &model, i, o, 0, r);
         cin += i;
         cout += o;
     }
-    (cin, cout)
+    (cin, cout, (crate::cost::total_eur(ctx) - before).max(0.0))
 }
 
-fn note_claude_cli_usage(model: &str, input: u64, output: u64, cache_read: u64) {
+/// Books one Triangle run: the claude command calls per model, and the rest of the run's cloud tokens (slots on an
+/// HTTP provider) under `model`. Returns the cloud input and output of the run and the euro booked for it.
+pub fn book_triangle_metrics(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64, f64) {
+    let (cli_in, cli_out, cli_eur) = book_claude_cli_usage(ctx, role);
+    let (m_in, m_out) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
+    let (rest_in, rest_out) = (m_in.saturating_sub(cli_in), m_out.saturating_sub(cli_out));
+    let before = crate::cost::total_eur(ctx);
+    crate::cost::record(ctx, role, model, rest_in, rest_out);
+    let rest_eur = (crate::cost::total_eur(ctx) - before).max(0.0);
+    (m_in.max(cli_in), m_out.max(cli_out), cli_eur + rest_eur)
+}
+
+/// Tests that touch the shared collector hold this lock, so parallel test threads do not take each other's usage.
+#[cfg(test)]
+pub(crate) static CLI_USAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn note_claude_cli_usage(model: &str, input: u64, output: u64, cache_read: u64) {
     let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(model.to_string()).or_insert([0; 3]);
     e[0] += input;
@@ -759,6 +776,7 @@ mod tests {
 
     #[test]
     fn claude_cli_usage_is_kept_per_model_with_cache_reads_apart() {
+        let _lock = CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take_claude_cli_usage();
         note_claude_cli_usage("haiku", 100, 10, 1000);
         note_claude_cli_usage("haiku", 50, 5, 0);

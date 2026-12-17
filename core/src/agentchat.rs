@@ -353,15 +353,8 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
 
 /// Books the cloud tokens of a Triangle run with input and output apart (the output was booked as 0 before) and returns
 /// them. A run of an older shape that counted only the total books it as input.
-fn book_triangle_run(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64) {
-    // Calls through the claude command are booked per model with their cache reads: a Haiku slot at the Haiku price.
-    let (cli_in, cli_out) = crate::triangle::backend::book_claude_cli_usage(ctx, role);
-    if cli_in + cli_out > 0 {
-        return (cli_in, cli_out);
-    }
-    let (cin, cout) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
-    crate::cost::record(ctx, role, model, cin, cout);
-    (cin, cout)
+fn book_triangle_run(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64, f64) {
+    crate::triangle::backend::book_triangle_metrics(ctx, role, model, m)
 }
 
 /// The closing line of a Triangle answer. A Nostos count appears only when the run had Nostos calls. A savings figure
@@ -632,10 +625,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                         ) {
                             Ok(res) => {
                                 // The run spent cloud tokens whether or not its gate passed: they are booked before the check.
-                                let (cin, cout) = book_triangle_run(ctx, role, &model_name, &res.metrics);
+                                let (cin, cout, eur) = book_triangle_run(ctx, role, &model_name, &res.metrics);
                                 tri_in += cin;
                                 tri_out += cout;
-                                prior_eur += crate::cost::euro_for(ctx, &model_name, cin, cout).unwrap_or(0.0);
+                                prior_eur += eur;
                                 if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
                                 report.tokens_in = cin;
                                 report.tokens_out = cout;
@@ -679,6 +672,11 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                 }
                             }
                             Err(e) => {
+                                // Calls through the claude command before the error spent tokens too.
+                                let (cin, cout, eur) = crate::triangle::backend::book_claude_cli_usage(ctx, role);
+                                tri_in += cin;
+                                tri_out += cout;
+                                prior_eur += eur;
                                 (*events.borrow_mut())(Event::Notice(format!("LTP-v2 Fallback auf Orchestrator: {}", e)));
                             }
                         }
@@ -2914,20 +2912,42 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// A run with the orchestrator on the claude command and a slot on an HTTP provider books both parts: the claude
+    /// calls per model with their cache reads, the rest of the cloud tokens under the run's model.
+    #[test]
+    fn a_mixed_triangle_run_books_the_claude_calls_and_the_rest() {
+        let _lock = crate::triangle::backend::CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::triangle::backend::take_claude_cli_usage();
+        let (ctx, _) = project("trimixed", vec![]);
+        crate::triangle::backend::note_claude_cli_usage("haiku", 100, 10, 1000);
+        let m = metrics_of(json!({"cloud_in_tokens": 700, "cloud_out_tokens": 300}));
+        let (i, o, _) = book_triangle_run(&ctx, "lead", "fake-1", &m);
+        assert_eq!((i, o), (700, 300));
+        let usage: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+        let h = &usage["models"]["lead|haiku"];
+        assert_eq!((h["in"].as_u64(), h["out"].as_u64(), h["cache_read"].as_u64()), (Some(100), Some(10), Some(1000)));
+        let f = &usage["models"]["lead|fake-1"];
+        assert_eq!((f["in"].as_u64(), f["out"].as_u64()), (Some(600), Some(290)));
+    }
+
     /// Item 1 and 2: a Triangle run books input and output apart (the output was always 0), and the footer shows no
     /// Nostos count when the run had no Nostos call, and marks a savings figure that rests on the fixed baseline.
     #[test]
     fn a_triangle_run_books_input_and_output_apart_and_the_footer_names_the_baseline() {
+        let _lock = crate::triangle::backend::CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::triangle::backend::take_claude_cli_usage();
         let (ctx, _) = project("tribook", vec![]);
         let m = metrics_of(json!({"cloud_in_tokens": 700, "cloud_out_tokens": 300, "orchestrator_tokens": 400, "telemach_tokens": 5000, "baseline_source": "fixed"}));
-        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &m), (700, 300));
+        let (bi, bo, _) = book_triangle_run(&ctx, "lead", "fake-1", &m);
+        assert_eq!((bi, bo), (700, 300));
         let usage: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
         let e = &usage["models"]["lead|fake-1"];
         println!("booked in/out: before the fix 1000/0, after {}/{}", e["in"], e["out"]);
         assert_eq!((e["in"].as_u64(), e["out"].as_u64()), (Some(700), Some(300)));
         // metrics of an older run without the split: all cloud tokens count as input, as before
         let old = metrics_of(json!({}));
-        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &old), (1000, 0));
+        let (oi, oo, _) = book_triangle_run(&ctx, "lead", "fake-1", &old);
+        assert_eq!((oi, oo), (1000, 0));
         let footer = triangle_footer("eins", "/ws", &m);
         assert!(!footer.contains("Nostos"), "no Nostos 0 Tok: {footer}");
         assert!(footer.contains("Orchestrator 400 Tok") && footer.contains("Telemach 5000 Tok"), "{footer}");
