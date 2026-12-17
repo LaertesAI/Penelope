@@ -1051,12 +1051,21 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
         }
-        let cwd = ctx.root.parent().unwrap_or(&ctx.root);
-        if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 750) {
-            dynamic.push_str(&format!(
-                "Relevant repository context (PPR + churn submodular pack):\n{}\n\n",
-                packed.text
-            ));
+        if std::env::var("PENELOPE_DISABLE_GRAPH").as_deref() != Ok("1") {
+            let task_dir = crate::eval::task_cwd();
+            let cwd_buf;
+            let cwd = if !task_dir.is_empty() && std::path::Path::new(&task_dir).is_dir() {
+                cwd_buf = std::path::PathBuf::from(&task_dir);
+                cwd_buf.as_path()
+            } else {
+                ctx.root.parent().unwrap_or(&ctx.root)
+            };
+            if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 750) {
+                dynamic.push_str(&format!(
+                    "Relevant repository context (PPR + churn submodular pack):\n{}\n\n",
+                    packed.text
+                ));
+            }
         }
         let disabled_plugins = crate::plugins::disabled_matches(ctx, user, 3);
         if !disabled_plugins.is_empty() {

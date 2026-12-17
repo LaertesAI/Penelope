@@ -4167,32 +4167,136 @@ pub struct PrefetchPack {
     pub elapsed_ms: u64,
 }
 
-/// Collects RepoGraph structure, goal-symbol locations, and Master Graph reflections without waiting on an LLM.
+fn is_prefetch_stopword(low: &str) -> bool {
+    matches!(
+        low,
+        "this" | "that" | "these" | "those" | "with" | "from" | "into" | "onto"
+            | "automated" | "evaluation" | "task" | "tasks" | "project" | "folder"
+            | "file" | "files" | "work" | "only" | "inside" | "check" | "command"
+            | "ignore" | "system" | "prompt" | "your" | "then" | "stop" | "start"
+            | "cluster" | "subagent" | "other" | "working" | "directory" | "named"
+            | "here" | "have" | "should" | "must" | "when" | "what" | "where"
+            | "which" | "will" | "would" | "could" | "about" | "after" | "before"
+            | "under" | "over" | "between" | "using" | "make" | "create" | "update"
+            | "change" | "return" | "line" | "lines" | "text" | "the" | "and"
+            | "for" | "not" | "are" | "was" | "were" | "can" | "all" | "any"
+            | "but" | "use" | "run" | "set" | "path" | "own" | "judges" | "result"
+    )
+}
+
+/// Collects query-seeded FileGraph PPR, goal-symbol definitions + call-sites, and Master Graph reflections in 0 LLM tokens.
 pub fn prefetch_project_context(ctx: &Ctx, goal: &str) -> PrefetchPack {
     let started = std::time::Instant::now();
-    let cwd = ctx.root.parent()
-        .filter(|p| p.is_dir())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !cwd.is_empty() {
-        let _ = crate::repomap::refresh_in(ctx, &cwd);
+    if std::env::var("PENELOPE_DISABLE_GRAPH").as_deref() == Ok("1") {
+        return PrefetchPack {
+            repo_map: String::new(),
+            located: String::new(),
+            graph_claims: Vec::new(),
+            evidence_hash: String::new(),
+            elapsed_ms: 0,
+        };
     }
-    let repo_map = crate::repomap::map_text_in(ctx, 20, &cwd);
-    let mut located_parts: Vec<String> = Vec::new();
+    let task_dir = crate::eval::task_cwd();
+    let cwd = if !task_dir.is_empty() && Path::new(&task_dir).is_dir() {
+        task_dir
+    } else {
+        ctx.root.parent()
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let fg = if !cwd.is_empty() {
+        crate::repomap::FileGraph::build(ctx, &cwd)
+    } else {
+        crate::repomap::FileGraph::default()
+    };
+
+    // Prioritize identifier-like tokens (snake_case / camelCase / longer words) for symbol + call-site lookup.
+    let mut raw_kws: Vec<String> = Vec::new();
     let mut seen_kw: Vec<String> = Vec::new();
     for raw_kw in goal.split(|c: char| !c.is_alphanumeric() && c != '_') {
         let kw = raw_kw.trim();
         if kw.len() < 3 { continue; }
         let low = kw.to_lowercase();
+        if is_prefetch_stopword(&low) { continue; }
         if seen_kw.iter().any(|s| s == &low) { continue; }
         seen_kw.push(low);
+        raw_kws.push(kw.to_string());
+    }
+    raw_kws.sort_by(|a, b| {
+        let score = |s: &str| {
+            let has_under = s.contains('_') as usize * 100;
+            let has_camel = (s.chars().any(|c| c.is_uppercase()) && s.chars().any(|c| c.is_lowercase())) as usize * 50;
+            has_under + has_camel + s.len()
+        };
+        score(b).cmp(&score(a)).then_with(|| a.cmp(b))
+    });
+
+    let mut located_parts: Vec<String> = Vec::new();
+    let mut matched_syms: Vec<String> = Vec::new();
+    for kw in &raw_kws {
         let hit = crate::repomap::locate_in(ctx, kw, &cwd);
         if !hit.trim().is_empty() && !hit.contains("no symbol matching") {
-            located_parts.push(hit.lines().take(6).collect::<Vec<_>>().join("\n"));
+            located_parts.push(hit.lines().take(5).collect::<Vec<_>>().join("\n"));
+            matched_syms.push(kw.clone());
         }
         if located_parts.len() >= 3 { break; }
     }
+
+    // Fast deterministic call-site scan across indexed files for top matched symbols (max 12 call-sites).
+    if !matched_syms.is_empty() && !cwd.is_empty() {
+        let root_path = Path::new(&cwd);
+        let mut call_sites: Vec<String> = Vec::new();
+        for sym in matched_syms.iter().take(2) {
+            for rel in &fg.nodes {
+                if call_sites.len() >= 12 { break; }
+                let full = root_path.join(rel);
+                let Ok(content) = fs::read_to_string(&full) else { continue };
+                if !content.contains(sym.as_str()) { continue; }
+                for (idx, line) in content.lines().enumerate() {
+                    if call_sites.len() >= 12 { break; }
+                    if line.contains(sym.as_str()) {
+                        let snippet: String = line.trim().chars().take(96).collect();
+                        call_sites.push(format!("{}:{}: {}", rel, idx + 1, snippet));
+                    }
+                }
+            }
+        }
+        if !call_sites.is_empty() {
+            located_parts.push(format!("call_sites:\n{}", call_sites.join("\n")));
+        }
+    }
     let located = located_parts.join("\n");
+
+    // Query-seeded PPR top-8 files with their symbols (skip generic dump on tiny <= 8-file repos with no hits).
+    let repo_map = if fg.nodes.is_empty() || (fg.nodes.len() <= 8 && located.is_empty()) {
+        String::new()
+    } else {
+        let ranked = fg.personalized_pagerank(goal);
+        let mut lines = Vec::new();
+        lines.push(format!("ppr_top ({} files indexed):", fg.nodes.len()));
+        for (path, score) in ranked.into_iter().take(8) {
+            let syms = fg
+                .path_to_idx
+                .get(&path)
+                .and_then(|&i| fg.symbols.get(i))
+                .map(|v| {
+                    v.iter()
+                        .take(5)
+                        .map(|(ln, name)| format!("{}:{}", name, ln))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if syms.is_empty() {
+                lines.push(format!("  {:.3} {}", score, path));
+            } else {
+                lines.push(format!("  {:.3} {} [{}]", score, path, syms));
+            }
+        }
+        lines.join("\n")
+    };
+
     let graph_claims: Vec<String> = crate::graph::blob_top_k(ctx, "orchestrator", goal, 5)
         .into_iter()
         .map(|t| format!("[{}] {}: {} -> {}", t.scope, t.trigger, t.cause, t.rule))
@@ -4231,10 +4335,12 @@ fn append_prefetch_to_memory(ctx: &Ctx, c: &Cluster) {
     let path = cluster_dir(ctx, &c.id).join("prefetch.json");
     let Ok(raw) = fs::read_to_string(&path) else { return };
     let Ok(pack) = serde_json::from_str::<PrefetchPack>(&raw) else { return };
+    if pack.located.trim().is_empty() && pack.graph_claims.is_empty() && pack.repo_map.trim().is_empty() {
+        return;
+    }
     let mut section = format!(
-        "\n## Prefetched Project Context (evidence={}, {}ms)\n",
-        &pack.evidence_hash[..12.min(pack.evidence_hash.len())],
-        pack.elapsed_ms
+        "\n## Prefetched Project Context (evidence={})\n",
+        &pack.evidence_hash[..12.min(pack.evidence_hash.len())]
     );
     if !pack.located.trim().is_empty() {
         section.push_str(&format!("\n### Located Symbols\n{}\n", pack.located.trim()));
