@@ -440,6 +440,13 @@ fn mcp_server_gone(pidfile: &std::path::Path) -> bool {
 const TOOLS_DOWN: &str = "Penelope's tools did not start: the claude command reports the MCP server penelope as failed, also in a new process. \
 The turn was stopped before the model answered without them. Restart Penelope; if it happens again, run `penelope doctor`.";
 
+/// The tool list of a claude command turn. Set in `main.tool_list` it stays as set (also "full"). Unset, a long list of
+/// tools goes out as index entries like in the API path (`calibrate::with_default_tool_list`), so the command does not
+/// read about 100 full schemas in every new process.
+fn claude_tool_list(main: &Value, tool_count: usize) -> String {
+    crate::calibrate::with_default_tool_list(main, tool_count)["tool_list"].as_str().unwrap_or("full").to_string()
+}
+
 /// True when the request needs the screen tools. Without it the ScreenCodec server is not started: a process per
 /// turn that costs about a second. A turn that used the screen keeps it for the rest of the session. Config
 /// `screencodec.always: true` starts it every time.
@@ -1355,7 +1362,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()));
         let system = if stream || dynamic.is_empty() { stable.to_string() } else { format!("{}\n\n{}", stable, dynamic) };
         // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
-        let list = ctx.cfg["main"]["tool_list"].as_str().unwrap_or("full").to_string();
+        let list = claude_tool_list(&ctx.cfg["main"], allowed.len());
         let system = if crate::calibrate::indexed_list(&list) {
             servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
             if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
@@ -1675,7 +1682,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         let user_envelope = wrap_context(dynamic, user);
-        self.history.push(crate::llm::user_message(&with_messages(&block, &user_envelope)));          // the messages stay in the history for later turns
+        let sent_text = with_messages(&block, &user_envelope);
+        self.history.push(crate::llm::user_message(&sent_text));          // the messages of other sessions stay in the history; the envelope is cut after the turn
         self.history_kind = kind.clone();
         let mut usage = crate::llm::Usage::default();
         let mut history = std::mem::take(&mut self.history);
@@ -1816,6 +1824,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
         self.history = history;
+        // The envelope (repo pack, skill hits, git line, notes) belongs to this request only: the stored history keeps the
+        // request itself and the messages of other sessions, so the next turns do not pay for the envelope again.
+        if self.history.get(before).map(|m| m["role"] == "user" && m["content"].as_str() == Some(sent_text.as_str())).unwrap_or(false) {
+            self.history[before] = crate::llm::user_message(&with_messages(&block, user));
+        }
         self.read_cache = read_cache.into_inner();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
         self.input_tokens += usage.tokens_in;
@@ -2284,6 +2297,35 @@ done
         assert!(text.starts_with(CONTEXT_START) && text.contains("origin: stored notes") && text.ends_with("[The person's request]\nList the files"), "{}", text);
         assert!(text.contains("[end marker removed]") && text.contains("[request marker removed]"));
         assert_eq!(wrap_context("", "Plain"), "Plain");
+    }
+
+    #[test]
+    fn the_context_envelope_goes_out_with_its_request_and_is_not_stored_in_the_history() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("first", 50), answer("second", 60)]);
+        let (ctx, dir) = api_ctx("envelope-history", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "first request", "NOTE-ENVELOPE-MARK", &mut |_| {}).unwrap();
+        chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "the turn itself carries the envelope");
+        assert!(!seen[1].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "{}", seen[1].body["messages"]);
+        assert!(seen[1].body["messages"].to_string().contains("first request"));
+        assert!(!chat.history.iter().any(|m| m["content"].to_string().contains("[Penelope context")), "{:?}", chat.history);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_claude_command_gets_the_index_list_by_default_and_full_only_when_set() {
+        assert_eq!(claude_tool_list(&json!({"kind": "claude-cli"}), 100), "index-hybrid");
+        assert_eq!(claude_tool_list(&json!({"tool_list": "full"}), 100), "full", "an explicit full stays full");
+        assert_eq!(claude_tool_list(&json!({"tool_list": "index"}), 100), "index");
+        assert_eq!(claude_tool_list(&json!({}), 12), "full", "a short list needs no index");
+        // size of what the command reads at the start of a process
+        let specs = crate::spec::list();
+        let full: usize = crate::calibrate::shape_tools(&json!({"tool_list": "full"}), specs.clone(), String::new()).0.iter().map(|t| t.to_string().len()).sum();
+        let shaped: usize = crate::calibrate::shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), String::new()).0.iter().map(|t| t.to_string().len()).sum();
+        println!("MEASURE tool list claude-cli: {} specs, full {} bytes, index-hybrid {} bytes", specs.len(), full, shaped);
+        assert!(shaped * 2 < full, "{} against {}", shaped, full);
     }
 
     #[test]
