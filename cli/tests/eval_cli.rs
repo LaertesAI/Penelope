@@ -123,9 +123,9 @@ fn eval_prints_a_table_writes_runs_and_replay_refuses_a_write() {
     let (ok, out, err) = run_bin(&["--root", root.to_str().unwrap(), "eval", tasks.to_str().unwrap(),
                                    "--setup", "large", "--runs", runs.to_str().unwrap()]);
     assert!(ok, "{} {}", out, err);
-    assert!(out.contains("large") && out.contains("write-answer: pass") && out.contains("220 in / 15 out"), "{}", out);
+    assert!(out.contains("large") && out.contains("write-answer: pass") && out.contains("220 in / 0 cache_read / 15 out"), "{}", out);
     let doc = std::fs::read_to_string(&runs).unwrap();
-    assert!(doc.contains("| large | 1 | 1 | 220 | 15 |"), "{}", doc);
+    assert!(doc.contains("| large | 1 | 1 | 220 | 0 | 15 |"), "{}", doc);
     assert_eq!(seen.lock().unwrap().len(), 2);
     let id = out.lines().find(|l| l.contains("large-")).unwrap().split_whitespace().last().unwrap().to_string();
     assert!(root.join("eval/runs").join(format!("{}.json", id)).is_file());

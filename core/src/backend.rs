@@ -1355,7 +1355,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()));
         let system = if stream || dynamic.is_empty() { stable.to_string() } else { format!("{}\n\n{}", stable, dynamic) };
         // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
-        let list = ctx.cfg["main"]["tool_list"].as_str().unwrap_or("full").to_string();
+        let shaped_model = crate::calibrate::with_default_tool_list(&ctx.cfg["main"], allowed.len());
+        let list = shaped_model["tool_list"].as_str().unwrap_or("full").to_string();
         let system = if crate::calibrate::indexed_list(&list) {
             servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
             if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
