@@ -610,6 +610,9 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
         }
 
         let started = Instant::now();
+        if crate::llm::kind_of(&cfg) == "claude-cli" {
+            return complete_via_claude_cli(&cfg, &req.system, &history, started);
+        }
         let reply = crate::llm::chat(&cfg, &req.system, &history, &[])?;
         let latency_ms = started.elapsed().as_millis() as u64;
         let finish_reason = if reply.stop.trim().is_empty() {
@@ -627,6 +630,72 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
             is_local,
         })
     }
+}
+
+fn complete_via_claude_cli(
+    cfg: &Value,
+    system: &str,
+    history: &[Value],
+    started: Instant,
+) -> Result<CompletionResponse, String> {
+    let model = cfg["model"].as_str().unwrap_or("sonnet").trim();
+    let mut prompt = String::new();
+    for m in history {
+        let role = m["role"].as_str().unwrap_or("user");
+        let content = m["content"].as_str().unwrap_or("");
+        if history.len() == 1 && role == "user" {
+            prompt.push_str(content);
+        } else {
+            prompt.push_str(&format!("[{role}]\n{content}\n\n"));
+        }
+    }
+    let claude_bin = std::env::var("PENELOPE_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
+    let mut cmd = std::process::Command::new(&claude_bin);
+    cmd.args([
+        "-p",
+        "--model",
+        if model.is_empty() { "sonnet" } else { model },
+        "--output-format",
+        "json",
+        "--tools",
+        "",
+        "--no-session-persistence",
+    ]);
+    if !system.trim().is_empty() {
+        cmd.args(["--system-prompt", system]);
+    }
+    cmd.arg(&prompt);
+    for key in ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "CLAUDECODE"] {
+        cmd.env_remove(key);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("claude-cli failed to start for triangle role: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "claude-cli exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("claude-cli JSON parse error: {e}"))?;
+    let text = parsed["result"].as_str().unwrap_or("").to_string();
+    let usage = &parsed["usage"];
+    let in_tokens = usage["input_tokens"].as_u64().unwrap_or(0)
+        + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+        + usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let out_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+    Ok(CompletionResponse {
+        text,
+        finish_reason: "stop".to_string(),
+        in_tokens,
+        out_tokens,
+        latency_ms: started.elapsed().as_millis() as u64,
+        is_local: false,
+    })
 }
 
 #[cfg(test)]
