@@ -167,3 +167,36 @@ The tool-calling model Nostos is in training. Its first rounds stay below the un
 - No run compares the cost mode on the 20-task hold-out.
 - A task set with tasks that one model cannot do in one context, the case clusters are built for, has not been run.
 - Windows and macOS were compiled and tested in CI only, never run by hand.
+
+---
+
+## Updates 2026-12-11 bis 2026-12-17 (LTP v2 Triangle, Project-Graph & Claude-CLI-Vergleich)
+
+### 1. Monolith vs. Triangle-Cluster mit lokalen 1.5B / 0.6B Modellen (2026-12-11)
+Quelle: [`BENCHMARK-2026-12-11.md`](BENCHMARK-2026-12-11.md). Cloud-Provider in beiden Armen identisch (`opencode` / `deepseek-v4.1-flash`), lokale Modelle: `Telemach 1.5B` (CUDA, 4-bit) und `Nostos 0.6B` (CPU, 4-bit).
+
+| Aufgabe / Aufbau | Bestanden | Cloud-Tokens | Lokal-Tokens | Wandzeit | Cloud-Ersparnis vs. Monolith |
+|---|---:|---:|---:|---:|---:|
+| `ledger.py` — Monolith (`penelope ask`, Solo-Cloud) | **8 / 8** | 261.529 | 0 | 71,88 s | Baseline |
+| `ledger.py` — Triangle Cloud (`var1_all_cloud`, gleiches Modell) | **8 / 8** | **6.047** | 180 | **23,52 s** | **−97,7 %** |
+| 3-Modul-DAG (`models -> storage -> service`) — Monolith-Baseline | 3 / 3 | 56.977 | 0 | — | Baseline |
+| 3-Modul-DAG — LTP v2 Hybrid (**8/8 Slots lokal durch Telemach 1.5B**) | **3 / 3** | **4.890** | 2.544 | 50,15 s | **−91,4 %** |
+| `ledger.py` — `triangle build --overwrite --check` (Cloud-Fallback) | **8 / 8** | **9.322** | 0 | — | **−83,6 %** |
+
+*(Hinweis: Im ersten v1-Lauf ohne deterministisches `--check`-Gate blieben die rein lokalen Hybrid-Arme bei 2/8 stehen; erst nach den AST-Patcher-/Gate-Fixes bestanden `live_multifile_ltp_v2_integration` 3/3 und `triangle build --check` 8/8.)*
+
+### 2. Reines Claude-Ökosystem vs. Penelope-Ökosystem — gleiches Modell `Sonnet` (2026-12-17)
+5 vage Multi-File-Refactor-Aufgaben auf dem 81-Dateien-`hard_repo` (Dateinamen aus allen Prompts entfernt, `--hide-check`, beide Arme müssen suchen).
+
+| Aufbau (exakt dasselbe Modell `Sonnet`) | Gelöst | `in + cache_write` | `cache_read` | `out` | EUR (`2/10` Listenpreis) | EUR (Claude `total_cost_usd`) | Zeit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Reines Claude CLI** (`claude -p --model sonnet`, kein Penelope) | 5 / 5 | 200.054 | 572.123 | 2.571 | 0,5062 € | 0,8124 € | 59,9 s |
+| **Penelope-Ökosystem** (`large-1797501743959`, Prefix-Cache + Graph + Harness) | 5 / 5 | **54.646 (−72,7 %)** | 872.160 | 4.380 | **0,3013 € (−40,5 %)** | — *(−62,9 % vs. Claude-Bill)* | 65,4 s |
+
+### 3. Project-Graph-Ablation & 3×-ABBA-Benchmark (2026-12-17)
+- **Same-Model Graph-Ablation (`Haiku` vs. `Haiku`, `hard_calib` Tasks 2–10, 100 % warmer Cache, `cluster-1797498572242` vs. `cluster-1797498697876`):**
+  - Gelöst: `10/10` vs. `10/10` | Gesamt-Input: `−17,7 %` | Output: `−23,9 %` | Kosten: **`−13,9 %`** | Zeit: `−13,8 %`.
+  - Auf `hard-rename-load-rows` (Multi-File-Suche): **`−63,6 %`** Gesamt-Input, **`−48,2 %`** Kosten, **2,21× schneller**.
+- **3× ABBA (`A1→B1→B2→A2→A3→B3`, 5 vage Multi-File-Aufgaben, 30/30 bestanden):**
+  - Monolith `Sonnet` (ohne Graph): `964.628 ± 25.780` Gesamt-Input, `0,3262 ± 0,0366 €`, `63,7 ± 2,4 s`.
+  - Graph-Cluster `Haiku` (PPR + Call-Sites): `838.060 ± 25.545` Gesamt-Input (`−13,1 %`), **`0,0208 ± 0,0005 €` (−93,6 % real)**, `113,9 ± 8,0 s`. *(Auf Sonnet-Preis normiert wäre Haiku wegen 3,18× mehr Output +27,4 % teurer — die −93,6 % stammen aus der Kombination günstiges Modell + Graph.)*
