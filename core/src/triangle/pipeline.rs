@@ -1052,6 +1052,9 @@ impl TrianglePipeline {
             telemach_tokens,
             nostos_tokens,
             cloud_worker_tokens: 0,
+            cloud_in_tokens: cloud_tokens_used,
+            cloud_out_tokens: 0,
+            baseline_source: "fixed".to_string(),
             protocol: "LTP v1".to_string(),
             escalation_scope: "single-slot".to_string(),
             local_slots_passed: if succeeded && !escalated { 1 } else { 0 },
@@ -2201,9 +2204,12 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
         };
 
         let mut cloud_tokens_used = plan_cloud_tokens;
+        // The plan call is the one cloud call whose output is known apart: `plan_frame_stats` is (in, out, latency).
+        let mut cloud_out_tokens = plan_frame_stats.map(|(_, pout, _)| pout.min(plan_cloud_tokens)).unwrap_or(0);
         let mut orchestrator_tokens = plan_cloud_tokens;
         let mut local_tokens_used = 0u64;
         let mut telemach_tokens = 0u64;
+        // A v2 run makes no Nostos call: the frames to "nostos" are labels of the protocol. The count stays 0 on purpose.
         let nostos_tokens = 0u64;
         let mut cloud_worker_tokens = 0u64;
 
@@ -2285,6 +2291,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
             orchestrator_tokens: u64,
             local_tokens_used: u64,
             cloud_tokens_used: u64,
+            cloud_out_tokens: u64,
             local_slots_passed: usize,
             micro_repaired_slots: usize,
             escalated_slots: usize,
@@ -2496,6 +2503,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                             let mut w_orchestrator_tokens = 0u64;
                             let mut w_local_tokens_used = 0u64;
                             let mut w_cloud_tokens_used = 0u64;
+                            let mut w_cloud_out_tokens = 0u64;
                             let mut w_local_slots_passed = 0usize;
                             let mut w_micro_repaired_slots = 0usize;
                             let mut w_escalated_slots = 0usize;
@@ -2562,6 +2570,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                         w_local_tokens_used += tot;
                                     } else {
                                         w_cloud_tokens_used += tot;
+                                        w_cloud_out_tokens += att.out_tokens;
                                     }
                                     w_continuations_used += usize::from(att.continuations_used);
                                     let mut frame_payload = json!({ "slot": slot.slot_id, "file": node.path });
@@ -2652,6 +2661,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                     }
                                     if !backend.role_is_local(esc.role_used) {
                                         w_cloud_tokens_used += esc_tok;
+                                        w_cloud_out_tokens += esc.out_tokens;
                                     } else {
                                         w_local_tokens_used += esc_tok;
                                     }
@@ -2792,6 +2802,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 }
                                 if !backend.role_is_local(esc.role_used) {
                                     w_cloud_tokens_used += esc_tok;
+                                    w_cloud_out_tokens += esc.out_tokens;
                                 } else {
                                     w_local_tokens_used += esc_tok;
                                 }
@@ -2854,6 +2865,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 orchestrator_tokens: w_orchestrator_tokens,
                                 local_tokens_used: w_local_tokens_used,
                                 cloud_tokens_used: w_cloud_tokens_used,
+                                cloud_out_tokens: w_cloud_out_tokens,
                                 local_slots_passed: w_local_slots_passed,
                                 micro_repaired_slots: w_micro_repaired_slots,
                                 escalated_slots: w_escalated_slots,
@@ -2895,6 +2907,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                     orchestrator_tokens += outcome.orchestrator_tokens;
                     local_tokens_used += outcome.local_tokens_used;
                     cloud_tokens_used += outcome.cloud_tokens_used;
+                    cloud_out_tokens += outcome.cloud_out_tokens;
                     local_slots_passed += outcome.local_slots_passed;
                     micro_repaired_slots += outcome.micro_repaired_slots;
                     escalated_slots += outcome.escalated_slots;
@@ -2955,6 +2968,7 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                         orchestrator_tokens: 0,
                         local_tokens_used: 0,
                         cloud_tokens_used: 0,
+                        cloud_out_tokens: 0,
                         local_slots_passed: 0,
                         micro_repaired_slots: 0,
                         escalated_slots: 0,
@@ -3054,6 +3068,9 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
         let replayed_delta = entries.len().saturating_sub(baseline_count);
         let packet_loss_count = emitted_frames.saturating_sub(replayed_delta) as u64;
 
+        // `saved_pct` is measured against a baseline that the plan names. Without one, the constant of the pipeline
+        // stands in, and `baseline_source` says so: that percentage is not a measurement for this task.
+        let baseline_source = if plan.monolith_baseline_tokens.is_some() { "plan" } else { "fixed" };
         let baseline = plan
             .monolith_baseline_tokens
             .unwrap_or(cfg.monolith_baseline_tokens)
@@ -3085,6 +3102,9 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
             telemach_tokens,
             nostos_tokens,
             cloud_worker_tokens,
+            cloud_in_tokens: cloud_tokens_used.saturating_sub(cloud_out_tokens),
+            cloud_out_tokens: cloud_out_tokens.min(cloud_tokens_used),
+            baseline_source: baseline_source.to_string(),
             protocol: LTP_V2_PROTOCOL.to_string(),
             escalation_scope: "single-slot".to_string(),
             local_slots_passed,
@@ -4629,5 +4649,69 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         assert!(res.metrics.sisyphus_interventions >= 1, "expected SisyphusMonitor intervention in metrics: {:?}", res.metrics);
         assert!(res.metrics.cascade_escalations >= 1, "expected ConformalGate escalation in metrics: {:?}", res.metrics);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 1 and 2: the metrics split the cloud tokens in input and output, name where the baseline comes from, and
+    /// count no Nostos tokens in a v2 run (it has no Nostos calls).
+    #[test]
+    fn v2_metrics_split_cloud_tokens_and_name_the_baseline_source() {
+        use crate::triangle::backend::{CompletionResponse, LtpInferenceBackend};
+        use crate::triangle::slots::SlotSpec;
+
+        struct Hard;
+        impl LtpInferenceBackend for Hard {
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                let (text, is_local, in_t, out_t) = match req.role {
+                    TriangleRole::Telemach => ("    return 0\n```".to_string(), true, 140, 18),
+                    _ => ("    return x * x + 1\n```".to_string(), false, 160, 20),
+                };
+                Ok(CompletionResponse { text, finish_reason: "stop".into(), in_tokens: in_t, out_tokens: out_t, latency_ms: 10, is_local })
+            }
+        }
+        let plan = |baseline: Option<u64>| LtpV2TaskPlan {
+            task: "one hard slot".into(),
+            monolith_baseline_tokens: baseline,
+            modules: vec![LtpV2ModulePlan {
+                node: DagNode { id: "math_mod".into(), path: "math_mod.py".into(), depends_on: vec![], summary: "helpers".into(), language: "python".into() },
+                skeleton: ModuleSkeleton {
+                    file_path: "math_mod.py".into(),
+                    header_imports: "".into(),
+                    skeleton_code: "def compute_hard(x: int) -> int:\n    pass\n".into(),
+                    slots: vec![SlotSpec {
+                        slot_id: "math_mod.py::compute_hard".into(),
+                        file_path: "math_mod.py".into(),
+                        class_name: None,
+                        func_name: "compute_hard".into(),
+                        signature: "def compute_hard(x: int) -> int:".into(),
+                        indent: "".into(),
+                        description: "return x * x + 1".into(),
+                        unit_test_code: "assert compute_hard(3) == 10".into(),
+                        ..Default::default()
+                    }],
+                    module_integration_test: "assert compute_hard(4) == 17".into(),
+                },
+            }],
+        };
+        let cfg = LtpV2Config { git_checkpoints: false, ..LtpV2Config::default() };
+        let (dir, pipe) = temp_pipe("metrics-split");
+        let work = dir.join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let fixed = pipe.run_v2(&Hard, &work, "t-split", &plan(None), &cfg).unwrap();
+        let m = &fixed.metrics;
+        println!("cloud_tokens_used={} cloud_in={} cloud_out={} nostos={} baseline_source={} saved_pct={}", m.cloud_tokens_used, m.cloud_in_tokens, m.cloud_out_tokens, m.nostos_tokens, m.baseline_source, m.saved_pct);
+        assert_eq!((m.cloud_in_tokens, m.cloud_out_tokens), (160, 20), "the escalation call: 160 in, 20 out");
+        assert_eq!(m.cloud_in_tokens + m.cloud_out_tokens, m.cloud_tokens_used);
+        assert_eq!(m.nostos_tokens, 0, "a v2 run makes no Nostos call");
+        assert_eq!(m.baseline_source, "fixed", "no baseline in the plan: the constant");
+        let (dir2, pipe2) = temp_pipe("metrics-split2");
+        let work2 = dir2.join("ws");
+        std::fs::create_dir_all(&work2).unwrap();
+        let planned = pipe2.run_v2(&Hard, &work2, "t-split2", &plan(Some(1000)), &cfg).unwrap();
+        assert_eq!(planned.metrics.baseline_source, "plan");
+        assert_eq!(planned.metrics.monolith_baseline_tokens, 1000);
+        let json = serde_json::to_value(&planned.metrics).unwrap();
+        assert_eq!(json["baseline_source"], "plan");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

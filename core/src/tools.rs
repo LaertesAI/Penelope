@@ -558,7 +558,9 @@ pub fn learn_tools(ctx: &Ctx, request: &str, trace: &[Call]) -> Vec<String> {
         return Vec::new();
     }
     let (system, user) = tool_lesson_prompt(request, trace);
-    let asked = weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &user));
+    // `lessons_in` (learnoffer.rs) does not replace this call: it finds only a failed command that a later one of the same
+    // program fixed, and no fact about the project or the other tools. So the call stays, and its tokens are booked.
+    let asked = weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &user));
     let mut out = Vec::new();
     let mut m = Memory::open(&ctx.root);
     let known = m.branch("tools", 4000);
@@ -1690,6 +1692,18 @@ pub fn worth_learning(user: &str) -> bool {
     !text.ends_with('?') && text.split_whitespace().count() >= 6
 }
 
+/// True when the request holds a word for a lasting rule (whole words, English, German, Spanish).
+pub fn has_rule_word(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| matches!(*w, "immer" | "nie" | "niemals" | "stets" | "künftig" | "kuenftig" | "always" | "never" | "remember" | "prefer"
+        | "siempre" | "nunca" | "jamás" | "jamas" | "recuerda"))
+        || words.windows(2).any(|p| (matches!(p[0], "merk" | "merke") && p[1] == "dir")
+            || (p[0] == "ab" && p[1] == "jetzt") || (p[0] == "nicht" && p[1] == "mehr")
+            || (p[0] == "do" && p[1] == "not") || (p[0] == "don" && p[1] == "t") || (p[0] == "nunca" && p[1] == "más"))
+        || words.windows(3).any(|p| p == ["from", "now", "on"])
+}
+
 /// The prompt of `learn` for the weaker model: the fixed system text and the exchange, the answer cut to 1,500 bytes.
 pub(crate) fn learn_prompt(user: &str, answer: &str) -> (&'static str, String) {
     let system = "You keep the long-term notes of a coding assistant. Read the exchange. If the USER states a lasting rule, preference or \
@@ -1706,11 +1720,13 @@ assistant said are not kept. If nothing is to keep, write NONE.";
 
 /// Auto-learning: the weaker model reads one exchange and files what the user wants kept. Returns the waypoints written.
 pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
-    if !worth_learning(user) {
+    // The weaker model is asked only when the request holds a word for a lasting rule: before, nearly every request of 6
+    // words went to it, and its tokens were not counted.
+    if !worth_learning(user) || !has_rule_word(user) {
         return Vec::new();
     }
     let (system, exchange) = learn_prompt(user, answer);
-    let text = match weak::ask(&ctx.cfg["weak"], system, &guard(ctx, &exchange)) {
+    let text = match weak::ask_booked(ctx, "learn", &ctx.cfg["weak"], system, &guard(ctx, &exchange)) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
@@ -2924,5 +2940,41 @@ mod tests {
         ] {
             assert!(!is_safe(bad), "{bad} must not be safe");
         }
+    }
+
+    /// Item 8: `learn` asks the weaker model only when the request holds a word for a lasting rule, and the tokens of
+    /// `learn` and `learn_tools` are booked (the weaker model's tokens were dropped before).
+    #[test]
+    fn learning_asks_only_for_rule_words_and_books_the_tokens_of_both_calls() {
+        let none = || (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "NONE"}}],
+                                                "usage": {"prompt_tokens": 400, "completion_tokens": 3}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![none(), none(), none()]);
+        let dir = std::env::temp_dir().join(format!("penelope-learn-book-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "weak-learn", "api_key_env": ""});
+        // seven requests of 6 words or more, one rule word among them: the old code asked the weaker model 7 times
+        let requests = ["Please add a retry to the upload function", "Rename the helper in the parser module please", "Why does the build fail on the second step now",
+                        "Kannst du die Datei src/main.rs bitte aufraeumen", "Fuege einen Test fuer die Konfiguration hinzu bitte", "Use the staging database for this run today",
+                        "Merk dir bitte: Commits immer im Imperativ schreiben"];
+        let asked = requests.iter().filter(|r| worth_learning(r) && has_rule_word(r)).count();
+        for r in requests { learn(&ctx, r, "ok, done"); }
+        println!("weaker-model calls of learn for 7 requests: before the fix {} (worth_learning), after {}", requests.iter().filter(|r| worth_learning(r)).count(), seen.lock().unwrap().len());
+        assert_eq!(asked, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the request with the rule word reaches the model");
+        assert!(has_rule_word("Always run clippy first, never push to main") && has_rule_word("recuerda: siempre usa tabs") && has_rule_word("nunca borres el log"));
+        for t in ["Niemals force-push", "Nimm stets Tabs", "Ab jetzt bitte kurz", "Künftig ohne Emojis", "Das gibt es nicht mehr", "From now on use tabs", "Don't use unwrap", "Do not push", "I prefer tabs", "Jamás borres el log", "nunca más"] {
+            assert!(has_rule_word(t), "{}", t);
+        }
+        assert!(!has_rule_word("Fix the build, do it now") && !has_rule_word("Das ist nicht gut"));
+        assert!(!has_rule_word("Der niedrige Wert ist immerhin ein Anfang") && !has_rule_word("The nieces and alwaysfoo remembered"), "whole words only");
+        // learn_tools books too
+        let failed: Vec<Call> = vec![("run".into(), "cargo test".into(), false, "error: could not compile".into())];
+        learn_tools(&ctx, "build it", &failed);
+        let usage: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/usage.json")).unwrap()).unwrap();
+        println!("booked: {}", usage["models"]);
+        let e = &usage["models"]["learn|weak-learn"];
+        assert_eq!((e["calls"].as_u64(), e["in"].as_u64(), e["out"].as_u64()), (Some(2), Some(800), Some(6)), "learn and learn_tools are booked: {}", usage);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

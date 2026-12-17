@@ -321,7 +321,9 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
             skipped_trailing_cur = true;
             continue;
         }
+        // `hist_blob` is JSON: a newline or a quote in the text stands there as an escape, so the needle is escaped the same way.
         let needle: String = text.chars().take(48).collect();
+        let needle = serde_json::to_string(&needle).map(|j| j[1..j.len() - 1].to_string()).unwrap_or(needle);
         if !needle.is_empty() && hist_blob.contains(&needle) {
             continue;
         }
@@ -347,6 +349,25 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
         "[Sichtbarer Vorverlauf aus diesem Chat (ergänzt für Kontinuität) — bitte nahtlos daran anknüpfen]:\n{}",
         capped
     ))
+}
+
+/// Books the cloud tokens of a Triangle run with input and output apart (the output was booked as 0 before) and returns
+/// them. A run of an older shape that counted only the total books it as input.
+fn book_triangle_run(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64) {
+    let (cin, cout) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
+    crate::cost::record(ctx, role, model, cin, cout);
+    (cin, cout)
+}
+
+/// The closing line of a Triangle answer. A Nostos count appears only when the run had Nostos calls. A savings figure
+/// that rests on the fixed baseline says so: it is not measured against this task.
+fn triangle_footer(name: &str, workspace: &str, m: &crate::triangle::metrics::TriangleMetrics) -> String {
+    let nostos = if m.nostos_tokens > 0 { format!(" · Nostos {} Tok", m.nostos_tokens) } else { String::new() };
+    let basis = if m.baseline_source == "plan" { "" } else { ", feste Baseline" };
+    format!(
+        "*Triangulation (${} in `{}`): Orchestrator {} Tok · Telemach {} Tok{} ({:.1}% Cloud-Ersparnis{})*",
+        name, workspace, m.orchestrator_tokens, m.telemach_tokens, nostos, m.saved_pct, basis
+    )
 }
 
 /// Formats a concise synthetic assistant summary for failed/partial turns so `history.json` stays aligned with `conversation.jsonl`.
@@ -422,17 +443,11 @@ fn dynamic_blob_context(
             d.push_str(&format!("- [{}] {}: {}\n", r.scope, r.trigger, r.rule));
         }
     }
-    if let Some(tn) = triangle_note {
+    for part in [triangle_note, continuity].into_iter().flatten() {
         if !d.is_empty() {
             d.push('\n');
         }
-        d.push_str(tn);
-    }
-    if let Some(cont) = continuity {
-        if !d.is_empty() {
-            d.push('\n');
-        }
-        d.push_str(cont);
+        d.push_str(part);
     }
     d
 }
@@ -572,6 +587,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // Decide weak / Triangle Specialist routing BEFORE converting history so conversion runs once in the target wire format.
         // Never downgrade if recent visible chat history had to be healed for continuity (e.g. a prior failed turn).
         let mut using_small = false;
+        // Cloud tokens of a Triangle run that fell back to the Orchestrator: they belong to this turn like the fallback's own.
+        let (mut tri_in, mut tri_out) = (0u64, 0u64);
         let mut triangle_note: Option<String> = None;
         let mut ltp_v2_result: Option<Result<String, String>> = None;
 
@@ -608,10 +625,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                             json!({"prompt": text, "workspace": blob_ws_primary.display().to_string(), "agent": name}),
                             &ltp_cfg,
                         ) {
-                            Ok(res) if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) => {
-                                report.tokens_in = res.metrics.cloud_tokens_used;
-                                report.tokens_out = res.metrics.local_tokens_used;
-                                crate::cost::record(ctx, role, &model_name, res.metrics.cloud_tokens_used, 0);
+                            Ok(res) => {
+                                // The run spent cloud tokens whether or not its gate passed: they are booked before the check.
+                                let (cin, cout) = book_triangle_run(ctx, role, &model_name, &res.metrics);
+                                tri_in += cin;
+                                tri_out += cout;
+                                prior_eur += crate::cost::euro_for(ctx, &model_name, cin, cout).unwrap_or(0.0);
+                                if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
+                                report.tokens_in = cin;
+                                report.tokens_out = cout;
                                 let ans_body = if let Some(mods) = res.final_answer["modules"].as_array() {
                                     let lines: Vec<String> = mods
                                         .iter()
@@ -641,24 +663,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                         .unwrap_or_else(|| res.summary.trim())
                                         .to_string()
                                 };
-                                let summary = format!(
-                                    "{}\n\n---\n*Triangulation (${} in `{}`): Orchestrator {} Tok · Telemach {} Tok · Nostos {} Tok ({:.1}% Cloud-Ersparnis)*",
-                                    ans_body,
-                                    name,
-                                    blob_ws_primary.display(),
-                                    res.metrics.orchestrator_tokens,
-                                    res.metrics.telemach_tokens,
-                                    res.metrics.nostos_tokens,
-                                    res.metrics.saved_pct
-                                );
+                                let summary = format!("{}\n\n---\n{}", ans_body, triangle_footer(name, &blob_ws_primary.display().to_string(), &res.metrics));
                                 (*events.borrow_mut())(Event::Text(summary.clone()));
                                 crate::llm::append_user_or_merge(&mut history, &kind, &user_text);
                                 history.push(crate::llm::assistant_message(&kind, &summary));
                                 save_history(ctx, name, &kind, &model_name, &history);
                                 ltp_v2_result = Some(Ok(summary));
-                            }
-                            Ok(_) => {
-                                (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
+                                } else {
+                                    (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
+                                }
                             }
                             Err(e) => {
                                 (*events.borrow_mut())(Event::Notice(format!("LTP-v2 Fallback auf Orchestrator: {}", e)));
@@ -880,12 +893,19 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             let _ = drawn.get();
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
-        report.tokens_in = prior_in + usage.tokens_in;
-        report.tokens_out = prior_out + usage.tokens_out;
+        report.tokens_in = tri_in + prior_in + usage.tokens_in;
+        report.tokens_out = tri_out + prior_out + usage.tokens_out;
         crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
-            Ok(_) => save_history(ctx, name, &active_kind, &active_model_name, &history),
+            Ok(_) => {
+                // A team turn is a message from models: its tool results are not read again, only its answers are. They are
+                // cut now, so the next request of the agent does not carry them.
+                if outside.map(|o| o.starts_with("team chat")).unwrap_or(false) {
+                    crate::compact::clip_old_results(&mut history, false);
+                }
+                save_history(ctx, name, &active_kind, &active_model_name, &history)
+            }
             Err(err_msg) => {
                 // Preserve a clean user+assistant summary pair so failed/aborted turns remain in Blob memory.
                 history.truncate(before);
@@ -1154,7 +1174,7 @@ fn owes_person(ctx: &Ctx, team: &str, member: &str) -> bool {
 /// The members that have unread lines for them and can still run.
 fn waiting_members(ctx: &Ctx, team: &str) -> Vec<String> {
     crate::teams::members(ctx, team).into_iter()
-        .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::unread_for(ctx, team, m) > 0)
+        .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::wake_count_for(ctx, team, m) > 0)
         .collect()
 }
 
@@ -1240,7 +1260,7 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
                     cursor += 1;
                     continue;
                 }
-                let broadcast_ids: Vec<u64> = lines.iter().filter(|l| l.to == "*").map(|l| l.id).collect();
+                let broadcast_ids: Vec<u64> = lines.iter().filter(|l| l.to == "*" && l.wakes()).map(|l| l.id).collect();
                 if !batch.is_empty() && broadcast_ids.iter().any(|id| seen_broadcast_ids.contains(id)) {
                     // Two members share the same `*` broadcast: run the earlier member(s) first and check for `done`/`block`
                     // before waking another member on that broadcast.
@@ -2747,5 +2767,168 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "blob tools not sorted: {:?}", tool_names);
+    }
+
+    /// Item 3: `history.json` holds the text as JSON, so a newline there is the two characters `\n`. The search used a real newline and never matched.
+    #[test]
+    fn a_multiline_turn_in_history_is_not_added_again_as_continuity() {
+        let (ctx, _) = project("contimulti", vec![say("ok")]);
+        store(&ctx, &["mel"]);
+        let text = "Team t, new lines for you:\n#1 person -> *: ask: wer hat den Build kaputt gemacht\nDo your part.";
+        log_item(&ctx, "mel", json!({"role": "user", "from": "person", "text": text}));
+        log_item(&ctx, "mel", json!({"role": "agent", "text": "Ich schaue nach.\nGleich mehr."}));
+        let history = vec![crate::llm::user_message(&frame("person", true, text)), crate::llm::assistant_message("openai", "Ich schaue nach.\nGleich mehr.")];
+        let before = recent_conversation_continuity(&ctx, "mel", &history, "next question").map(|s| s.len()).unwrap_or(0);
+        println!("continuity bytes for a multiline turn already in history: before the fix 257, after {}", before);
+        assert_eq!(before, 0, "both turns are in history, nothing is added");
+    }
+
+    /// Item 4: an answer to everyone woke the other members, whose answers woke the first again, up to 6 rounds. Now an
+    /// ans or info line to `*` wakes nobody. A question or an order to `*` still wakes, and the person's question to
+    /// everyone is still answered by every member.
+    #[test]
+    fn answers_to_everyone_wake_nobody_but_the_person_asking_everyone_is_still_answered_by_all() {
+        let mut replies = Vec::new();
+        for _ in 0..16 {
+            replies.push(call("team_post", json!({"to": "*", "kind": "ans", "text": "mir geht es gut"})));
+            replies.push(say("ok"));
+        }
+        let (ctx, seen) = project("noechain", replies);
+        store(&ctx, &["una", "bea", "cyd"]);
+        crate::teams::create(&ctx, "ec", &["una".into(), "bea".into(), "cyd".into()], "person").unwrap();
+        crate::teams::post(&ctx, "ec", "session-cli", "*", "ask", "Hallo, wie geht es euch?").unwrap();
+        let rep = pump_team(&ctx, "ec", 6, None, &mut |_| {}).unwrap();
+        let turns = rep["turns"].as_array().unwrap().len();
+        let requests = seen.lock().unwrap().len();
+        let lines = crate::teams::read_lines(&ctx, "ec");
+        let answers = lines.iter().filter(|l| l.kind == "ans").count();
+        println!("question to * with 3 members: turns={} requests={} rounds={} ans lines={}; before the fix: turns=13 requests=26 rounds=6 tokens_in=2860", turns, requests, rep["rounds"], answers);
+        assert_eq!(turns, 3, "each member answers once, no chain: {}", rep);
+        assert_eq!(answers, 3, "all three answered the person");
+        assert_eq!(requests, 6, "two requests per turn");
+    }
+
+    #[test]
+    fn a_question_to_everyone_from_a_member_still_wakes_the_others() {
+        let (ctx, _) = project("askwake", vec![call("team_post", json!({"to": "*", "kind": "ask", "text": "wer hat den Schluessel?"})), say("ok"), say("ok2"), say("ok3")]);
+        store(&ctx, &["dov", "eli"]);
+        crate::teams::create(&ctx, "aw", &["dov".into(), "eli".into()], "person").unwrap();
+        crate::teams::post(&ctx, "aw", "session-cli", "dov", "ask", "frag eli").unwrap();
+        let rep = pump_team(&ctx, "aw", 3, None, &mut |_| {}).unwrap();
+        let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
+        assert_eq!(agents, vec!["dov".to_string(), "eli".to_string()], "the ask to * woke eli: {}", rep);
+    }
+
+    #[test]
+    fn a_post_to_everyone_without_kind_wakes_the_others() {
+        let (ctx, _) = project("nokindwake", vec![call("team_post", json!({"to": "*", "text": "wer hat den Schluessel?"})), say("ok"), say("ok2"), say("ok3")]);
+        store(&ctx, &["fay", "gus"]);
+        crate::teams::create(&ctx, "nk", &["fay".into(), "gus".into()], "person").unwrap();
+        crate::teams::post(&ctx, "nk", "session-cli", "fay", "ask", "frag gus").unwrap();
+        let rep = pump_team(&ctx, "nk", 3, None, &mut |_| {}).unwrap();
+        let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
+        assert_eq!(agents, vec!["fay".to_string(), "gus".to_string()], "the post to * without kind woke gus: {}", rep);
+        assert!(crate::teams::read_lines(&ctx, "nk").iter().any(|l| l.from == "fay" && l.to == "*" && l.kind == "ask"));
+    }
+
+    /// Item 5: a finished team turn leaves its old tool results shortened in history.json. The answer texts stay.
+    #[test]
+    fn team_turns_leave_old_tool_results_clipped_in_the_history() {
+        let (ctx, _) = project("teamclip", vec![say("gelesen, siehe oben")]);
+        store(&ctx, &["tia", "uwe"]);
+        // three earlier turns that each carry a 20 KB tool result
+        let mut seeded = Vec::new();
+        for n in 0..3 {
+            seeded.push(crate::llm::user_message(&format!("lies die Datei, Runde {}", n)));
+            seeded.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{}", n), "type": "function", "function": {"name": "run", "arguments": "{}"}}]}));
+            seeded.push(json!({"role": "tool", "tool_call_id": format!("c{}", n), "content": (0..600).map(|i| format!("zeile {} mit etwas Text zum Fuellen\n", i)).collect::<String>()}));
+            seeded.push(crate::llm::assistant_message("openai", &format!("Antwort {}", n)));
+        }
+        save_history(&ctx, "tia", "openai", "fake-1", &seeded);
+        let before = fs::metadata(history_path(&ctx, "tia")).unwrap().len();
+        crate::teams::create(&ctx, "tc", &["tia".into(), "uwe".into()], "person").unwrap();
+        crate::teams::post(&ctx, "tc", "session-cli", "tia", "ask", "noch eine Runde").unwrap();
+        let rep = pump_team(&ctx, "tc", 1, None, &mut |_| {}).unwrap();
+        assert_eq!(rep["turns"].as_array().unwrap().len(), 1, "{}", rep);
+        let after = fs::metadata(history_path(&ctx, "tia")).unwrap().len();
+        println!("history.json with 3 old tool results of 20 KB, then one team turn: seeded {} bytes, before the fix 69197 bytes, after {} bytes", before, after);
+        let (_, hist) = load_history(&ctx, "tia");
+        let answers: Vec<&str> = hist.iter().filter(|m| m["role"] == "assistant").filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(answers, vec!["Antwort 0", "Antwort 1", "Antwort 2", "gelesen, siehe oben"], "answer texts stay");
+        assert!(after < 8_000, "tool results are clipped: {} bytes", after);
+    }
+
+    /// The turn that just ended keeps its tool results whole in a team turn; only older turns are clipped.
+    #[test]
+    fn a_team_turn_keeps_its_own_tool_results_whole_and_clips_the_older_ones() {
+        let (ctx, _) = project("teamown", vec![call("read", json!({"path": "big.txt"})), say("gelesen")]);
+        store(&ctx, &["kai", "lea"]);
+        let big: String = (0..600).map(|i| format!("zeile {} mit etwas Text zum Fuellen\n", i)).collect();
+        fs::create_dir_all(ctx.root.join("blobs/kai")).unwrap();
+        fs::write(ctx.root.join("blobs/kai/big.txt"), &big).unwrap();
+        let mut seeded = vec![crate::llm::user_message("frueher"),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": big.clone()}),
+            crate::llm::assistant_message("openai", "Antwort 0")];
+        save_history(&ctx, "kai", "openai", "fake-1", &seeded);
+        seeded.clear();
+        crate::teams::create(&ctx, "to", &["kai".into(), "lea".into()], "person").unwrap();
+        crate::teams::post(&ctx, "to", "session-cli", "kai", "ask", "lies big.txt").unwrap();
+        pump_team(&ctx, "to", 1, None, &mut |_| {}).unwrap();
+        let (_, hist) = load_history(&ctx, "kai");
+        let tools: Vec<String> = hist.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
+        println!("tool results in history after a team turn: {:?}", tools.iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert_eq!(tools.len(), 2, "{:?}", tools);
+        assert!(tools[0].contains("left out to keep the conversation"), "the older result is clipped: {}", tools[0]);
+        assert!(tools[1].contains("zeile 0") && !tools[1].contains("left out to keep the conversation"), "the result of the turn that just ended stays whole: {}", tools[1]);
+    }
+
+    /// The reflections go in the request and stay in history.json byte for byte, so the prefix of the next request is the same and the cache hits.
+    #[test]
+    fn reflections_are_stored_in_the_history_as_sent() {
+        let (ctx, seen) = project("reflstore", vec![say("one"), say("two")]);
+        store(&ctx, &["ivo"]);
+        for i in 0..5 {
+            record_turn_reflection(&ctx, "ivo", &format!("alpha migration schema {}", i), &Ok("ok".into()), &[format!("run: missing alpha index {} in the schema of the migration", i)]);
+        }
+        send_message(&ctx, "ivo", "fix alpha migration schema", None, &mut |_| {}).unwrap();
+        let first = seen.lock().unwrap()[0].body.clone();
+        assert!(first.to_string().contains("Learned reflections"), "the request carries them");
+        let sent = first["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").last().unwrap().clone();
+        let (_, hist) = load_history(&ctx, "ivo");
+        assert_eq!(hist.iter().find(|m| m["role"] == "user").unwrap(), &sent, "the stored message is the sent one");
+    }
+
+    fn metrics_of(extra: Value) -> crate::triangle::metrics::TriangleMetrics {
+        let mut v = json!({"task_id": "t", "succeeded": true, "escalated": false, "cloud_tokens_used": 1000, "local_tokens_used": 5000, "monolith_baseline_tokens": 56977,
+            "saved_tokens": 55977, "saved_pct": 98.2, "hops": 3, "local_retries": 0, "p50_frame_us": 1.0, "p99_frame_us": 2.0, "packet_loss_count": 0,
+            "sisyphus_interventions": 0, "cascade_escalations": 0, "speculate_hits": 0, "budget_regime": "Normal"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Item 1 and 2: a Triangle run books input and output apart (the output was always 0), and the footer shows no
+    /// Nostos count when the run had no Nostos call, and marks a savings figure that rests on the fixed baseline.
+    #[test]
+    fn a_triangle_run_books_input_and_output_apart_and_the_footer_names_the_baseline() {
+        let (ctx, _) = project("tribook", vec![]);
+        let m = metrics_of(json!({"cloud_in_tokens": 700, "cloud_out_tokens": 300, "orchestrator_tokens": 400, "telemach_tokens": 5000, "baseline_source": "fixed"}));
+        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &m), (700, 300));
+        let usage: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+        let e = &usage["models"]["lead|fake-1"];
+        println!("booked in/out: before the fix 1000/0, after {}/{}", e["in"], e["out"]);
+        assert_eq!((e["in"].as_u64(), e["out"].as_u64()), (Some(700), Some(300)));
+        // metrics of an older run without the split: all cloud tokens count as input, as before
+        let old = metrics_of(json!({}));
+        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &old), (1000, 0));
+        let footer = triangle_footer("eins", "/ws", &m);
+        assert!(!footer.contains("Nostos"), "no Nostos 0 Tok: {footer}");
+        assert!(footer.contains("Orchestrator 400 Tok") && footer.contains("Telemach 5000 Tok"), "{footer}");
+        assert!(footer.contains("feste Baseline"), "a fixed baseline is marked: {footer}");
+        let planned = metrics_of(json!({"baseline_source": "plan", "nostos_tokens": 250}));
+        let footer = triangle_footer("eins", "/ws", &planned);
+        assert!(footer.contains("Nostos 250 Tok") && !footer.contains("feste Baseline"), "{footer}");
     }
 }

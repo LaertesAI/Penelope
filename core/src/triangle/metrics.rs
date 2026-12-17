@@ -35,6 +35,16 @@ pub struct TriangleMetrics {
     pub nostos_tokens: u64,
     #[serde(default)]
     pub cloud_worker_tokens: u64,
+    /// The part of `cloud_tokens_used` that was input and the part that was output. A v1 run counts the total only and
+    /// reports it all as input.
+    #[serde(default)]
+    pub cloud_in_tokens: u64,
+    #[serde(default)]
+    pub cloud_out_tokens: u64,
+    /// Where `monolith_baseline_tokens` (and so `saved_pct`) comes from: "plan" when the plan carries a baseline, "fixed"
+    /// for the constant of the pipeline. Only "plan" is a figure for this task; "fixed" is not a measurement.
+    #[serde(default = "default_baseline_source")]
+    pub baseline_source: String,
     #[serde(default = "default_protocol")]
     pub protocol: String,
     #[serde(default = "default_escalation_scope")]
@@ -59,6 +69,10 @@ pub struct TriangleMetrics {
     pub module_gates_passed: usize,
     #[serde(default)]
     pub module_gates_total: usize,
+}
+
+fn default_baseline_source() -> String {
+    "fixed".to_string()
 }
 
 fn default_protocol() -> String {

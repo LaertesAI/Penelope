@@ -96,7 +96,8 @@ fn one_turn_runs_over_the_core_api_and_reports_serde_events() {
     let asked = server.join().unwrap();
     assert_eq!(asked["model"], "test-model");
     assert_eq!(asked["messages"][1]["role"], "user");
-    assert_eq!(asked["messages"][1]["content"], "Say hello");
+    // the first request of a session carries the date in the context envelope
+    assert!(asked["messages"][1]["content"].as_str().unwrap_or("").ends_with("[The person's request]\nSay hello"), "{}", asked["messages"][1]);
     assert!(asked["messages"][0]["content"]
         .as_str()
         .unwrap_or("")
