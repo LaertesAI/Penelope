@@ -1243,9 +1243,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let (Some(id), Some(p)) = (&self.session, &inbox) {
                 crate::inbox::mark_delivered(ctx, id, &p.ids);
             }
-            if let Some(id) = &self.session {
-                let eur = (crate::cost::total_eur(ctx) - eur_turn_start).max(0.0);
-                let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+            if !crate::eval::in_eval_task() {
+                if let Some(id) = &self.session {
+                    let eur = (crate::cost::total_eur(ctx) - eur_turn_start).max(0.0);
+                    let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                }
             }
         }
         out
