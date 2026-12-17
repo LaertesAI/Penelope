@@ -351,6 +351,25 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
     ))
 }
 
+/// Books the cloud tokens of a Triangle run with input and output apart (the output was booked as 0 before) and returns
+/// them. A run of an older shape that counted only the total books it as input.
+fn book_triangle_run(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64) {
+    let (cin, cout) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
+    crate::cost::record(ctx, role, model, cin, cout);
+    (cin, cout)
+}
+
+/// The closing line of a Triangle answer. A Nostos count appears only when the run had Nostos calls. A savings figure
+/// that rests on the fixed baseline says so: it is not measured against this task.
+fn triangle_footer(name: &str, workspace: &str, m: &crate::triangle::metrics::TriangleMetrics) -> String {
+    let nostos = if m.nostos_tokens > 0 { format!(" · Nostos {} Tok", m.nostos_tokens) } else { String::new() };
+    let basis = if m.baseline_source == "plan" { "" } else { ", feste Baseline" };
+    format!(
+        "*Triangulation (${} in `{}`): Orchestrator {} Tok · Telemach {} Tok{} ({:.1}% Cloud-Ersparnis{})*",
+        name, workspace, m.orchestrator_tokens, m.telemach_tokens, nostos, m.saved_pct, basis
+    )
+}
+
 /// Formats a concise synthetic assistant summary for failed/partial turns so `history.json` stays aligned with `conversation.jsonl`.
 fn failed_turn_history_summary(err: &str, executed_tools: &[String]) -> String {
     let mut s = format!("[Unvollständiger vorheriger Schritt — Fehler: {}.", err.trim());
@@ -590,6 +609,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // Decide weak / Triangle Specialist routing BEFORE converting history so conversion runs once in the target wire format.
         // Never downgrade if recent visible chat history had to be healed for continuity (e.g. a prior failed turn).
         let mut using_small = false;
+        // Cloud tokens of a Triangle run that fell back to the Orchestrator: they belong to this turn like the fallback's own.
+        let (mut tri_in, mut tri_out) = (0u64, 0u64);
         let mut triangle_note: Option<String> = None;
         let mut ltp_v2_result: Option<Result<String, String>> = None;
 
@@ -626,10 +647,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                             json!({"prompt": text, "workspace": blob_ws_primary.display().to_string(), "agent": name}),
                             &ltp_cfg,
                         ) {
-                            Ok(res) if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) => {
-                                report.tokens_in = res.metrics.cloud_tokens_used;
-                                report.tokens_out = res.metrics.local_tokens_used;
-                                crate::cost::record(ctx, role, &model_name, res.metrics.cloud_tokens_used, 0);
+                            Ok(res) => {
+                                // The run spent cloud tokens whether or not its gate passed: they are booked before the check.
+                                let (cin, cout) = book_triangle_run(ctx, role, &model_name, &res.metrics);
+                                tri_in += cin;
+                                tri_out += cout;
+                                prior_eur += crate::cost::euro_for(ctx, &model_name, cin, cout).unwrap_or(0.0);
+                                if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
+                                report.tokens_in = cin;
+                                report.tokens_out = cout;
                                 let ans_body = if let Some(mods) = res.final_answer["modules"].as_array() {
                                     let lines: Vec<String> = mods
                                         .iter()
@@ -659,24 +685,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                         .unwrap_or_else(|| res.summary.trim())
                                         .to_string()
                                 };
-                                let summary = format!(
-                                    "{}\n\n---\n*Triangulation (${} in `{}`): Orchestrator {} Tok · Telemach {} Tok · Nostos {} Tok ({:.1}% Cloud-Ersparnis)*",
-                                    ans_body,
-                                    name,
-                                    blob_ws_primary.display(),
-                                    res.metrics.orchestrator_tokens,
-                                    res.metrics.telemach_tokens,
-                                    res.metrics.nostos_tokens,
-                                    res.metrics.saved_pct
-                                );
+                                let summary = format!("{}\n\n---\n{}", ans_body, triangle_footer(name, &blob_ws_primary.display().to_string(), &res.metrics));
                                 (*events.borrow_mut())(Event::Text(summary.clone()));
                                 crate::llm::append_user_or_merge(&mut history, &kind, &user_text);
                                 history.push(crate::llm::assistant_message(&kind, &summary));
                                 save_history(ctx, name, &kind, &model_name, &history);
                                 ltp_v2_result = Some(Ok(summary));
-                            }
-                            Ok(_) => {
-                                (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
+                                } else {
+                                    (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
+                                }
                             }
                             Err(e) => {
                                 (*events.borrow_mut())(Event::Notice(format!("LTP-v2 Fallback auf Orchestrator: {}", e)));
@@ -899,8 +916,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             let _ = drawn.get();
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
-        report.tokens_in = prior_in + usage.tokens_in;
-        report.tokens_out = prior_out + usage.tokens_out;
+        report.tokens_in = tri_in + prior_in + usage.tokens_in;
+        report.tokens_out = tri_out + prior_out + usage.tokens_out;
         crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
@@ -2868,5 +2885,38 @@ mod tests {
         println!("history.json after one turn with 5 reflections: before the fix 1062 bytes, after {} bytes (request carries them: {} bytes)", stored.len(), first.len());
         assert!(!stored.contains("Learned reflections"), "not stored: {}", stored);
         assert!(stored.contains("fix alpha migration schema"), "the request text stays");
+    }
+
+    fn metrics_of(extra: Value) -> crate::triangle::metrics::TriangleMetrics {
+        let mut v = json!({"task_id": "t", "succeeded": true, "escalated": false, "cloud_tokens_used": 1000, "local_tokens_used": 5000, "monolith_baseline_tokens": 56977,
+            "saved_tokens": 55977, "saved_pct": 98.2, "hops": 3, "local_retries": 0, "p50_frame_us": 1.0, "p99_frame_us": 2.0, "packet_loss_count": 0,
+            "sisyphus_interventions": 0, "cascade_escalations": 0, "speculate_hits": 0, "budget_regime": "Normal"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Item 1 and 2: a Triangle run books input and output apart (the output was always 0), and the footer shows no
+    /// Nostos count when the run had no Nostos call, and marks a savings figure that rests on the fixed baseline.
+    #[test]
+    fn a_triangle_run_books_input_and_output_apart_and_the_footer_names_the_baseline() {
+        let (ctx, _) = project("tribook", vec![]);
+        let m = metrics_of(json!({"cloud_in_tokens": 700, "cloud_out_tokens": 300, "orchestrator_tokens": 400, "telemach_tokens": 5000, "baseline_source": "fixed"}));
+        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &m), (700, 300));
+        let usage: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+        let e = &usage["models"]["lead|fake-1"];
+        println!("booked in/out: before the fix 1000/0, after {}/{}", e["in"], e["out"]);
+        assert_eq!((e["in"].as_u64(), e["out"].as_u64()), (Some(700), Some(300)));
+        // metrics of an older run without the split: all cloud tokens count as input, as before
+        let old = metrics_of(json!({}));
+        assert_eq!(book_triangle_run(&ctx, "lead", "fake-1", &old), (1000, 0));
+        let footer = triangle_footer("eins", "/ws", &m);
+        assert!(!footer.contains("Nostos"), "no Nostos 0 Tok: {footer}");
+        assert!(footer.contains("Orchestrator 400 Tok") && footer.contains("Telemach 5000 Tok"), "{footer}");
+        assert!(footer.contains("feste Baseline"), "a fixed baseline is marked: {footer}");
+        let planned = metrics_of(json!({"baseline_source": "plan", "nostos_tokens": 250}));
+        let footer = triangle_footer("eins", "/ws", &planned);
+        assert!(footer.contains("Nostos 250 Tok") && !footer.contains("feste Baseline"), "{footer}");
     }
 }
