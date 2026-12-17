@@ -632,13 +632,77 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
     }
 }
 
+/// Usage of Triangle calls that went through the claude command, per model: input with cache writes, output, cache
+/// reads. The claude command reports cache reads apart from `input_tokens`; they cost a tenth of an input token, so the
+/// caller books them with `cost::record_cached` under the model that spent them. Triangle metrics see input and output.
+static CLAUDE_CLI_USAGE: std::sync::Mutex<std::collections::BTreeMap<String, [u64; 3]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Takes the claude command usage collected since the last call. Parallel Triangle runs in one process share it.
+pub fn take_claude_cli_usage() -> Vec<(String, [u64; 3])> {
+    let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *map).into_iter().collect()
+}
+
+/// Books the claude command usage collected since the last take, each model at its own price, under `role`.
+/// Returns input (with cache writes) and output summed over the models, and the euro they cost.
+pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64, f64) {
+    let before = crate::cost::total_eur(ctx);
+    let (mut cin, mut cout) = (0u64, 0u64);
+    for (model, [i, o, r]) in take_claude_cli_usage() {
+        crate::cost::record_cached(ctx, role, &model, i, o, 0, r);
+        cin += i;
+        cout += o;
+    }
+    (cin, cout, (crate::cost::total_eur(ctx) - before).max(0.0))
+}
+
+/// Books one Triangle run: the claude command calls per model, and the rest of the run's cloud tokens (slots on an
+/// HTTP provider) under `model`. Returns the cloud input and output of the run and the euro booked for it.
+pub fn book_triangle_metrics(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64, f64) {
+    let (cli_in, cli_out, cli_eur) = book_claude_cli_usage(ctx, role);
+    let (m_in, m_out) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
+    let (rest_in, rest_out) = (m_in.saturating_sub(cli_in), m_out.saturating_sub(cli_out));
+    let before = crate::cost::total_eur(ctx);
+    crate::cost::record(ctx, role, model, rest_in, rest_out);
+    let rest_eur = (crate::cost::total_eur(ctx) - before).max(0.0);
+    (m_in.max(cli_in), m_out.max(cli_out), cli_eur + rest_eur)
+}
+
+/// Tests that touch the shared collector hold this lock, so parallel test threads do not take each other's usage.
+#[cfg(test)]
+pub(crate) static CLI_USAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn note_claude_cli_usage(model: &str, input: u64, output: u64, cache_read: u64) {
+    let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.entry(model.to_string()).or_insert([0; 3]);
+    e[0] += input;
+    e[1] += output;
+    e[2] += cache_read;
+}
+
+/// The arguments of one Triangle call through `claude -p`: no tools, no MCP server of the person, the effort of the
+/// role, and the role's system prompt in place of the Claude Code one.
+fn claude_cli_args(model: &str, effort: Option<&str>, system: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", "--model", model, "--output-format", "json", "--tools", "", "--strict-mcp-config",
+                                 "--mcp-config", r#"{"mcpServers":{}}"#, "--no-session-persistence"]
+        .iter().map(|s| s.to_string()).collect();
+    if let Some(level) = effort.map(str::trim).filter(|l| matches!(*l, "low" | "medium" | "high" | "xhigh" | "max")) {
+        args.extend(["--effort".to_string(), level.to_string()]);
+    }
+    if !system.trim().is_empty() {
+        args.extend(["--system-prompt".to_string(), system.to_string()]);
+    }
+    args
+}
+
 fn complete_via_claude_cli(
     cfg: &Value,
     system: &str,
     history: &[Value],
     started: Instant,
 ) -> Result<CompletionResponse, String> {
-    let model = cfg["model"].as_str().unwrap_or("sonnet").trim();
+    let model = cfg["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("sonnet");
     let mut prompt = String::new();
     for m in history {
         let role = m["role"].as_str().unwrap_or("user");
@@ -649,25 +713,20 @@ fn complete_via_claude_cli(
             prompt.push_str(&format!("[{role}]\n{content}\n\n"));
         }
     }
-    let claude_bin = std::env::var("PENELOPE_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
-    let mut cmd = std::process::Command::new(&claude_bin);
-    cmd.args([
-        "-p",
-        "--model",
-        if model.is_empty() { "sonnet" } else { model },
-        "--output-format",
-        "json",
-        "--tools",
-        "",
-        "--no-session-persistence",
-    ]);
-    if !system.trim().is_empty() {
-        cmd.args(["--system-prompt", system]);
-    }
+    // The shared command keeps the key variables out and the user settings, hooks and plugins of the person away.
+    let mut cmd = match std::env::var("PENELOPE_CLAUDE_BIN").ok().filter(|b| !b.trim().is_empty()) {
+        Some(bin) => {
+            let mut c = std::process::Command::new(bin);
+            for key in ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "CLAUDECODE"] {
+                c.env_remove(key);
+            }
+            c.args(crate::claudecli::isolation_flags(&Value::Null));
+            c
+        }
+        None => crate::claudecli::print_command(&Value::Null),
+    };
+    cmd.args(claude_cli_args(model, cfg["effort"].as_str(), system));
     cmd.arg(&prompt);
-    for key in ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "CLAUDECODE"] {
-        cmd.env_remove(key);
-    }
     let output = cmd
         .output()
         .map_err(|e| format!("claude-cli failed to start for triangle role: {e}"))?;
@@ -685,9 +744,10 @@ fn complete_via_claude_cli(
     let text = parsed["result"].as_str().unwrap_or("").to_string();
     let usage = &parsed["usage"];
     let in_tokens = usage["input_tokens"].as_u64().unwrap_or(0)
-        + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-        + usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
     let out_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+    note_claude_cli_usage(model, in_tokens, out_tokens, cache_read);
     Ok(CompletionResponse {
         text,
         finish_reason: "stop".to_string(),
@@ -701,6 +761,30 @@ fn complete_via_claude_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_cli_role_runs_without_mcp_and_with_its_effort() {
+        let args = claude_cli_args("haiku", Some("low"), "sys");
+        let joined = args.join(" ");
+        assert!(joined.contains("--strict-mcp-config --mcp-config {\"mcpServers\":{}}"), "{joined}");
+        assert!(joined.contains("--effort low"), "{joined}");
+        assert!(joined.contains("--model haiku"), "{joined}");
+        assert!(joined.contains("--system-prompt sys"), "{joined}");
+        assert!(!claude_cli_args("haiku", Some("bogus"), "").join(" ").contains("--effort"));
+        assert!(!claude_cli_args("haiku", None, "").join(" ").contains("--system-prompt"));
+    }
+
+    #[test]
+    fn claude_cli_usage_is_kept_per_model_with_cache_reads_apart() {
+        let _lock = CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_claude_cli_usage();
+        note_claude_cli_usage("haiku", 100, 10, 1000);
+        note_claude_cli_usage("haiku", 50, 5, 0);
+        note_claude_cli_usage("sonnet", 7, 3, 70);
+        let got = take_claude_cli_usage();
+        assert_eq!(got, vec![("haiku".to_string(), [150, 15, 1000]), ("sonnet".to_string(), [7, 3, 70])]);
+        assert!(take_claude_cli_usage().is_empty());
+    }
     use crate::llm::fake;
 
     #[test]

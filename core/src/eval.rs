@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The setups the runner knows.
-pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "cluster-split", "agent-subagents", "orchestrator"];
+pub const SETUPS: &[&str] = &["large", "large-subagents", "cluster", "cluster-cascade", "cluster-split", "agent-subagents", "orchestrator", "triangle"];
 
 /// The setups `--setup all` runs. The cascade and the two setups where the model decides about delegation are not part
 /// of it, so `all` keeps its cost and its three comparable arms; name them to measure them.
@@ -543,6 +543,10 @@ impl EvalConfig {
         if may_delegate(setup) {
             delegation_config(&mut cfg, &self.fallback, setup);
         }
+        // The MCP child runs telemach_code and triangle_build; it reads the slots from disk.
+        if setup == "triangle" {
+            triangle_config(&mut cfg);
+        }
         fs::write(&self.path, serde_json::to_string_pretty(&cfg).map_err(|e| format!("cannot encode the eval config: {}", e))?)
             .map_err(|e| format!("cannot write {}: {}", self.path.display(), e))
     }
@@ -605,6 +609,31 @@ fn list_prices(owner: &Value) -> Value {
     Value::Object(table)
 }
 
+/// The Triangle setup: the main model orchestrates, the weak model fills the Telemach, Nostos and Utis slots at low
+/// effort, all through the provider of the config (no local specialist). Slots the config sets itself stay.
+fn triangle_config(cfg: &mut Value) {
+    if !cfg["triangle"].is_object() {
+        cfg["triangle"] = json!({});
+    }
+    if cfg["triangle"]["worker_mode"].as_str().map(str::trim).unwrap_or("").is_empty() {
+        cfg["triangle"]["worker_mode"] = json!("cloud_provider");
+    }
+    if !cfg["triangle"]["slots"].is_object() {
+        cfg["triangle"]["slots"] = json!({});
+    }
+    let main = cfg["main"].clone();
+    let mut weak = if cfg["weak"].is_object() { cfg["weak"].clone() } else { main.clone() };
+    weak["effort"] = json!("low");
+    if !cfg["triangle"]["slots"]["orchestrator"].is_object() {
+        cfg["triangle"]["slots"]["orchestrator"] = main;
+    }
+    for role in ["telemach", "nostos", "utis", "cloud-worker"] {
+        if !cfg["triangle"]["slots"][role].is_object() {
+            cfg["triangle"]["slots"][role] = weak.clone();
+        }
+    }
+}
+
 fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     let mut run = ctx.clone();
     // An eval is unattended: a change must happen without a person at the interface. The eval folder is a scratch copy.
@@ -627,6 +656,9 @@ fn eval_context(ctx: &Ctx, setup: &str) -> Ctx {
     if may_delegate(setup) {
         let fallback = ctx.cfg.clone();
         delegation_config(&mut run.cfg, &fallback, setup);
+    }
+    if setup == "triangle" {
+        triangle_config(&mut run.cfg);
     }
     if is_cluster_setup(setup) || setup == "orchestrator" {
         // The small model gets a low thinking budget. The baseline spent 94.8 % of its output on text that was not
@@ -767,6 +799,7 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
         "cluster" => {
             crate::clusters::orchestrate(ctx, &prompt, Some(CLUSTER_PROFILE), false)
         }
+        "triangle" => run_triangle(ctx, task, workdir, &prompt),
         "cluster-cascade" => {
             crate::clusters::orchestrate(ctx, &prompt, Some(CASCADE_PROFILE), false)
         }
@@ -776,6 +809,62 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
             crate::clusters::orchestrate(ctx, &prompt, None, true)
         }
         other => Err(format!("unknown setup {} (use {})", other, SETUPS.join(", "))),
+    }
+}
+
+/// The Triangle route of a Blob, without the Blob: the router picks the target from the task text. A new multi-file
+/// build runs the LTP v2 pipeline and falls back to the orchestrator when no gate passed; a change to existing code
+/// runs the orchestrator with the note that it may hand function bodies to Telemach (`telemach_code`); a tool task
+/// runs on the Nostos model; everything else runs on the main model.
+fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<String, String> {
+    use crate::triangle::router::{route_prompt, TriangleDispatchTarget};
+    let chat = |ctx: &Ctx, text: &str| {
+        let mut ctx = ctx.clone();
+        ctx.cfg["_max_rounds"] = json!(task.max_steps);
+        crate::backend::Chat::new().turn_with(&ctx, text, "", &mut |_| {})
+    };
+    let decision = route_prompt(ctx, prompt);
+    match decision.target {
+        TriangleDispatchTarget::TelemachLtpV2 => {
+            if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
+                let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
+                let mut ltp = crate::triangle::pipeline::LtpV2Config::default();
+                ltp.slot_budget_tokens = 360;
+                ltp.initial_temperature = 0.0;
+                ltp.micro_repair_temperature = 0.25;
+                ltp.max_local_retries = 2;
+                ltp.execution_mode = crate::triangle::repair::ExecutionMode::Interactive;
+                let id = format!("eval-{}-{}", task.id, now_ms());
+                let run = pipe.plan_and_run_v2(&backend, workdir, &id,
+                                               json!({"prompt": prompt, "workspace": workdir.display().to_string()}), &ltp);
+                let model = ctx.cfg["main"]["model"].as_str().unwrap_or("").to_string();
+                match &run {
+                    Ok(res) => { crate::triangle::backend::book_triangle_metrics(ctx, "triangle", &model, &res.metrics); }
+                    Err(_) => { crate::triangle::backend::book_claude_cli_usage(ctx, "triangle"); }
+                }
+                if let Ok(res) = run {
+                    if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
+                        return Ok(res.summary);
+                    }
+                }
+            }
+            chat(ctx, prompt)
+        }
+        TriangleDispatchTarget::NostosToolCalling => {
+            let mut c = ctx.clone();
+            if let Some(mut n) = decision.active_nostos_cfg.clone() {
+                if n["effort"].is_null() {
+                    n["effort"] = json!("low");
+                }
+                c.cfg["main"] = n;
+            }
+            chat(&c, prompt)
+        }
+        TriangleDispatchTarget::OrchestratorWithTelemachTool => {
+            let note = format!("Triangle Orchestrator mode (folder `{}`). {}", workdir.display(), decision.reason);
+            chat(ctx, &format!("{prompt}\n\n{note}"))
+        }
+        _ => chat(ctx, prompt),
     }
 }
 
@@ -825,7 +914,10 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
                 continue;
             }
         };
+        let model_start = Instant::now();
         let answer = with_eval_task(&workspace.dir, || run_one(&run_ctx, route, task, &workspace.dir));
+        // The model's own time, without the worktree and the hidden check: the number to set against another harness.
+        let model_ms = model_start.elapsed().as_millis() as u64;
         let check = run_check(&run_ctx, &run_id, task, &workspace.dir);
         if let Some((repo, dir)) = &workspace.worktree {
             let _ = std::process::Command::new("git").arg("-C").arg(repo)
@@ -871,6 +963,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             "tokens_out": result.tokens_out,
             "eur": result.eur,
             "wall_ms": result.wall_ms as u64,
+            "model_ms": model_ms,
             "check_output": if check_hidden(task) { String::new() } else { result.check_output.clone() },
             "answer": result.answer,
             "error": result.error,
@@ -1367,6 +1460,19 @@ mod tests {
         let large = eval_context(&ctx, "large");
         assert_ne!(large.cfg["weak"]["effort"].as_str(), Some("low"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_triangle_setup_puts_the_weak_model_on_the_worker_slots_and_keeps_given_ones() {
+        let mut cfg = json!({"main": {"kind": "claude-cli", "model": "sonnet"}, "weak": {"kind": "claude-cli", "model": "haiku"},
+                             "triangle": {"slots": {"nostos": {"kind": "openai", "model": "x"}}}});
+        triangle_config(&mut cfg);
+        assert_eq!(cfg["triangle"]["worker_mode"], "cloud_provider");
+        assert_eq!(cfg["triangle"]["slots"]["orchestrator"]["model"], "sonnet");
+        assert_eq!(cfg["triangle"]["slots"]["telemach"]["model"], "haiku");
+        assert_eq!(cfg["triangle"]["slots"]["telemach"]["effort"], "low");
+        assert_eq!(cfg["triangle"]["slots"]["nostos"]["model"], "x");
+        assert!(SETUPS.contains(&"triangle"));
     }
 
     #[test]

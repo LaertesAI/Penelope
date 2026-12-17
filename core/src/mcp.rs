@@ -795,7 +795,10 @@ fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
         &class_context,
         None,
         &crate::triangle::slots::SlotFillConfig::default(),
-    )?;
+    );
+    // A Telemach slot through the claude command runs in this MCP child; its usage is booked here or nowhere.
+    crate::triangle::backend::book_claude_cli_usage(ctx, "telemach");
+    let res = res?;
     let out_fence = explicit_lang.unwrap_or(fence);
     Ok(format!(
         "{coder_label} für `{file_path}::{func_name}` ({} in / {} out Tokens, {} ms, wende per `edit` an):\n```{out_fence}\n{}\n```",
@@ -861,7 +864,9 @@ fn call_triangle_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let pipe = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle"))?;
     let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
     let tid = format!("mcp-{}", crate::cost::now());
-    let res = pipe.plan_and_run_v2(&backend, &work_root, &tid, json!({ "task": task }), &cfg)?;
+    let res = pipe.plan_and_run_v2(&backend, &work_root, &tid, json!({ "task": task }), &cfg);
+    crate::triangle::backend::book_claude_cli_usage(ctx, "triangle");
+    let res = res?;
     let files: Vec<String> = res.final_answer["modules"]
         .as_array()
         .map(|arr| {
