@@ -415,7 +415,9 @@ fn dynamic_blob_context(
     query: &str,
     triangle_note: Option<&str>,
     continuity: Option<&str>,
-) -> String {
+) -> (String, String) {
+    // The reflections are for the request of this turn only: the second string is the same context without them, and
+    // that one goes into history.json. Stored, five reflections would ride along in every later request of the agent.
     let mut d = String::new();
     let reflections = crate::graph::blob_top_k(ctx, &spec.name, query, 5);
     if !reflections.is_empty() {
@@ -424,19 +426,33 @@ fn dynamic_blob_context(
             d.push_str(&format!("- [{}] {}: {}\n", r.scope, r.trigger, r.rule));
         }
     }
-    if let Some(tn) = triangle_note {
+    let mut stored = String::new();
+    for part in [triangle_note, continuity].into_iter().flatten() {
         if !d.is_empty() {
             d.push('\n');
         }
-        d.push_str(tn);
-    }
-    if let Some(cont) = continuity {
-        if !d.is_empty() {
-            d.push('\n');
+        d.push_str(part);
+        if !stored.is_empty() {
+            stored.push('\n');
         }
-        d.push_str(cont);
+        stored.push_str(part);
     }
-    d
+    (d, stored)
+}
+
+/// Replaces the envelope of this turn in the history by the stored one, in any message shape of the three wire formats.
+fn swap_envelope(history: &mut [Value], from: &str, to: &str) {
+    fn walk(v: &mut Value, from: &str, to: &str) {
+        match v {
+            Value::String(s) if s.contains(from) => *s = s.replace(from, to),
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, from, to)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, from, to)),
+            _ => {}
+        }
+    }
+    if from != to {
+        history.iter_mut().for_each(|m| walk(m, from, to));
+    }
 }
 
 fn frame(from: &str, person: bool, text: &str) -> String {
@@ -738,8 +754,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
         let base_sys = system_prompt(ctx, &spec, role);
-        let dynamic_ctx = dynamic_blob_context(ctx, &spec, &user_text, triangle_note.as_deref(), continuity.as_deref());
+        let (dynamic_ctx, stored_ctx) = dynamic_blob_context(ctx, &spec, &user_text, triangle_note.as_deref(), continuity.as_deref());
         let user_envelope = crate::backend::wrap_context(&dynamic_ctx, &user_text);
+        let stored_envelope = crate::backend::wrap_context(&stored_ctx, &user_text);
         let shaped_model = crate::calibrate::with_default_tool_list(&active_model, full.len());
         let (tools, mut active_system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), base_sys.clone());
         let mut before = history.len();
@@ -887,7 +904,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
-            Ok(_) => save_history(ctx, name, &active_kind, &active_model_name, &history),
+            Ok(_) => {
+                swap_envelope(&mut history, &user_envelope, &stored_envelope);
+                // A team turn is a message from models: its tool results are not read again, only its answers are. They are
+                // cut now, so the next request of the agent does not carry them.
+                if outside.map(|o| o.starts_with("team chat")).unwrap_or(false) {
+                    crate::compact::clip_old_results(&mut history, true);
+                }
+                save_history(ctx, name, &active_kind, &active_model_name, &history)
+            }
             Err(err_msg) => {
                 // Preserve a clean user+assistant summary pair so failed/aborted turns remain in Blob memory.
                 history.truncate(before);
@@ -2799,5 +2824,49 @@ mod tests {
         let rep = pump_team(&ctx, "aw", 3, None, &mut |_| {}).unwrap();
         let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
         assert_eq!(agents, vec!["dov".to_string(), "eli".to_string()], "the ask to * woke eli: {}", rep);
+    }
+
+    /// Item 5: a finished team turn leaves its old tool results shortened in history.json. The answer texts stay.
+    #[test]
+    fn team_turns_leave_old_tool_results_clipped_in_the_history() {
+        let (ctx, _) = project("teamclip", vec![say("gelesen, siehe oben")]);
+        store(&ctx, &["tia", "uwe"]);
+        // three earlier turns that each carry a 20 KB tool result
+        let mut seeded = Vec::new();
+        for n in 0..3 {
+            seeded.push(crate::llm::user_message(&format!("lies die Datei, Runde {}", n)));
+            seeded.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{}", n), "type": "function", "function": {"name": "run", "arguments": "{}"}}]}));
+            seeded.push(json!({"role": "tool", "tool_call_id": format!("c{}", n), "content": (0..600).map(|i| format!("zeile {} mit etwas Text zum Fuellen\n", i)).collect::<String>()}));
+            seeded.push(crate::llm::assistant_message("openai", &format!("Antwort {}", n)));
+        }
+        save_history(&ctx, "tia", "openai", "fake-1", &seeded);
+        let before = fs::metadata(history_path(&ctx, "tia")).unwrap().len();
+        crate::teams::create(&ctx, "tc", &["tia".into(), "uwe".into()], "person").unwrap();
+        crate::teams::post(&ctx, "tc", "session-cli", "tia", "ask", "noch eine Runde").unwrap();
+        let rep = pump_team(&ctx, "tc", 1, None, &mut |_| {}).unwrap();
+        assert_eq!(rep["turns"].as_array().unwrap().len(), 1, "{}", rep);
+        let after = fs::metadata(history_path(&ctx, "tia")).unwrap().len();
+        println!("history.json with 3 old tool results of 20 KB, then one team turn: seeded {} bytes, before the fix 69197 bytes, after {} bytes", before, after);
+        let (_, hist) = load_history(&ctx, "tia");
+        let answers: Vec<&str> = hist.iter().filter(|m| m["role"] == "assistant").filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(answers, vec!["Antwort 0", "Antwort 1", "Antwort 2", "gelesen, siehe oben"], "answer texts stay");
+        assert!(after < 8_000, "tool results are clipped: {} bytes", after);
+    }
+
+    /// Item 7: the 5 reflections go in the request of the turn, not into history.json.
+    #[test]
+    fn reflections_are_in_the_request_but_not_in_the_stored_history() {
+        let (ctx, seen) = project("reflstore", vec![say("one"), say("two")]);
+        store(&ctx, &["ivo"]);
+        for i in 0..5 {
+            record_turn_reflection(&ctx, "ivo", &format!("alpha migration schema {}", i), &Ok("ok".into()), &[format!("run: missing alpha index {} in the schema of the migration", i)]);
+        }
+        send_message(&ctx, "ivo", "fix alpha migration schema", None, &mut |_| {}).unwrap();
+        let first = seen.lock().unwrap()[0].body.to_string();
+        assert!(first.contains("Learned reflections"), "the request carries them");
+        let stored = fs::read_to_string(history_path(&ctx, "ivo")).unwrap();
+        println!("history.json after one turn with 5 reflections: before the fix 1062 bytes, after {} bytes (request carries them: {} bytes)", stored.len(), first.len());
+        assert!(!stored.contains("Learned reflections"), "not stored: {}", stored);
+        assert!(stored.contains("fix alpha migration schema"), "the request text stays");
     }
 }
