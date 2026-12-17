@@ -588,7 +588,6 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // Cloud tokens of a Triangle run that fell back to the Orchestrator: they belong to this turn like the fallback's own.
         let (mut tri_in, mut tri_out) = (0u64, 0u64);
         let mut triangle_note: Option<String> = None;
-        let mut ltp_v2_result: Option<Result<String, String>> = None;
 
         if person && blob_route_mode == "triangle" && crate::route::current_role() != "scout" {
             use crate::triangle::router::{route_prompt, TriangleDispatchTarget};
@@ -629,47 +628,11 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                 tri_in += cin;
                                 tri_out += cout;
                                 prior_eur += eur;
-                                if res.metrics.succeeded && (res.metrics.module_gates_passed > 0 || res.metrics.dag_nodes_completed > 0) {
-                                report.tokens_in = cin;
-                                report.tokens_out = cout;
-                                let ans_body = if let Some(mods) = res.final_answer["modules"].as_array() {
-                                    let lines: Vec<String> = mods
-                                        .iter()
-                                        .map(|m| {
-                                            let path = m["path"].as_str().unwrap_or("?");
-                                            let ok = m["gate_passed"].as_bool().unwrap_or(false);
-                                            let cp = m["checkpoint"].as_str().unwrap_or("");
-                                            let status_txt = if ok { "Gate OK" } else { "Gate fehlgeschlagen" };
-                                            if cp.is_empty() {
-                                                format!("- `{path}` — {status_txt}")
-                                            } else {
-                                                let short_cp: String = cp.chars().take(7).collect();
-                                                format!("- `{path}` — {status_txt} (Commit `{short_cp}`)")
-                                            }
-                                        })
-                                        .collect();
-                                    if lines.is_empty() {
-                                        res.summary.trim().to_string()
-                                    } else {
-                                        lines.join("\n")
-                                    }
-                                } else {
-                                    res.final_answer
-                                        .as_str()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| res.summary.trim())
-                                        .to_string()
-                                };
-                                let summary = format!("{}\n\n---\n{}", ans_body, triangle_footer(name, &blob_ws_primary.display().to_string(), &res.metrics));
-                                (*events.borrow_mut())(Event::Text(summary.clone()));
-                                crate::llm::append_user_or_merge(&mut history, &kind, &user_text);
-                                history.push(crate::llm::assistant_message(&kind, &summary));
-                                save_history(ctx, name, &kind, &model_name, &history);
-                                ltp_v2_result = Some(Ok(summary));
-                                } else {
-                                    (*events.borrow_mut())(Event::Notice("LTP-v2 ohne modulares Gate — Fallback auf Orchestrator".into()));
-                                }
+                                // Passed gates alone do not end the turn: a module gate runs only the planner's own module
+                                // test. The orchestrator gets the files with the gate report and checks them against the task.
+                                let ws = blob_ws_primary.display().to_string();
+                                (*events.borrow_mut())(Event::Notice(triangle_footer(name, &ws, &res.metrics)));
+                                triangle_note = Some(crate::triangle::handoff::handoff_note(&res, &ws));
                             }
                             Err(e) => {
                                 // Calls through the claude command before the error spent tokens too.
@@ -702,9 +665,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             }
         }
 
-        if let Some(done_res) = ltp_v2_result {
-            done_res
-        } else {
+        {
         let weak_candidate = if !using_small
             && blob_route_mode != "main"
             && blob_route_mode != "triangle"

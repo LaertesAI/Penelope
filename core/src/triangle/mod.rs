@@ -10,6 +10,7 @@ pub mod backend;
 pub mod dag;
 pub mod escalation;
 pub mod gate;
+pub mod handoff;
 pub mod metrics;
 pub mod pipeline;
 pub mod protocol;
