@@ -258,7 +258,7 @@ impl Line {
     /// True when the line gets a sleeping member woken. An answer or an info to everyone (`*`) from a member does not: it
     /// is read at the member's next turn, but it starts none. Without this rule each answer to a question for all woke
     /// every other member, and their answers woke the first again, up to the round limit of the pump. A line of the
-    /// person (a session or `person`) always wakes, a question or order to everyone wakes, a line to one member wakes.
+    /// person (a session or `person`) always wakes, a question to everyone wakes, a line to one member wakes.
     pub fn wakes(&self) -> bool {
         let person = self.from.starts_with("session-") || self.from == "person";
         person || self.to != "*" || !matches!(self.kind.as_str(), "ans" | "info")
@@ -506,6 +506,12 @@ fn team_for_agent(ctx: &Ctx, agent: &str, named: &str) -> Result<String, String>
     }
 }
 
+/// The kind of a `team_post` line. Without one, a line to a member is info and a line to everyone is ask, which wakes
+/// the members: an answer or info to `*` only waits for the next turn of each member (`Line::wakes`).
+fn default_kind(to: &str, kind: &str) -> String {
+    if !kind.is_empty() { kind.to_string() } else if to == "*" { "ask".to_string() } else { "info".to_string() }
+}
+
 /// `team_post`: an agent writes one compact line to its team.
 pub fn tool_post(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
@@ -513,8 +519,9 @@ pub fn tool_post(ctx: &Ctx, a: &Value) -> Result<String, String> {
         return Err("NOT called. team_post is a tool of agents in a team. A session writes with team_send.".to_string());
     }
     let team = team_for_agent(ctx, &actor.name, &sarg(a, "team"))?;
-    let kind = if sarg(a, "kind").is_empty() { "info".to_string() } else { sarg(a, "kind") };
-    let id = post(ctx, &team, &actor.name, &sarg(a, "to"), &kind, &sarg(a, "text"))?;
+    let to = sarg(a, "to");
+    let kind = default_kind(&to, &sarg(a, "kind"));
+    let id = post(ctx, &team, &actor.name, &to, &kind, &sarg(a, "text"))?;
     crate::agentchat::activity(ctx, &actor.name, "talking", &format!("{} {}", team, kind));
     Ok(format!("M:{}", id))
 }
@@ -1285,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_or_info_to_everyone_wakes_nobody_but_a_question_an_order_and_the_person_do() {
+    fn an_answer_or_info_to_everyone_wakes_nobody_but_a_question_and_the_person_do() {
         let ctx = ctx("wakes");
         create(&ctx, "w3", &["alice".into(), "bob".into(), "carol".into()], "person").unwrap();
         post(&ctx, "w3", "alice", "*", "ans", "antwort").unwrap();
@@ -1297,5 +1304,14 @@ mod tests {
         assert_eq!(wake_count_for(&ctx, "w3", "carol"), 2, "ask to * and ans to carol");
         post(&ctx, "w3", "session-cli", "*", "info", "fyi der Person").unwrap();
         assert_eq!(wake_count_for(&ctx, "w3", "bob"), 2, "a line of the person always wakes");
+    }
+
+    #[test]
+    fn a_post_without_kind_is_info_to_a_member_and_ask_to_everyone() {
+        assert_eq!(default_kind("bob", ""), "info");
+        assert_eq!(default_kind("*", ""), "ask", "a line to everyone without kind wakes");
+        assert_eq!(default_kind("*", "ans"), "ans", "an explicit ans to * stays quiet");
+        assert_eq!(default_kind("*", "info"), "info", "an explicit info to * stays quiet");
+        assert_eq!(default_kind("bob", "block"), "block");
     }
 }
