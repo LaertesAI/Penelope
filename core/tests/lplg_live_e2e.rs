@@ -8,7 +8,9 @@ use penelope_core::triangle::backend::{
     LtpInferenceBackend,
 };
 use penelope_core::triangle::protocol::{
-    decode_latent_plug, encode_latent_plug, DualModeHandoff, LatentPlugPayload, LPLG_FLAG_SUBQ4,
+    decode_latent_plug, dequantize_rotated_subq4_e8m0_payload, encode_latent_plug,
+    quantize_rotated_subq4_e8m0_payload, DualModeHandoff, LatentPlugPayload, LPLG_FLAG_SUBQ4,
+    LPLG_SUB_VERSION_V2,
 };
 use penelope_core::triangle::roles::TriangleRole;
 use serde_json::{json, Value};
@@ -157,4 +159,147 @@ fn live_rust_to_python_lplg_binary_roundtrip_and_chat_hook() {
         .expect("HttpOpenAiBackend::complete");
     assert!(comp.is_local);
     assert!(comp.text.contains(&plug_id), "unexpected completion text: {}", comp.text);
+}
+
+#[test]
+#[ignore = "requires live LAERTES_LIVE_PLUG_URL server"]
+fn live_rust_to_python_lplg_v2_rotated_e8m0_roundtrip_and_chat_hook() {
+    let base_url = std::env::var("LAERTES_LIVE_PLUG_URL")
+        .expect("LAERTES_LIVE_PLUG_URL must be set")
+        .trim_end_matches('/')
+        .to_string();
+    let token = std::env::var("LAERTES_LOCAL_TOKEN").expect("LAERTES_LOCAL_TOKEN must be set");
+    let port: u16 = base_url
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .expect("port in LAERTES_LIVE_PLUG_URL");
+
+    let backend = HttpOpenAiBackend {
+        utis_model: local_spec_cfg(port, TriangleRole::Utis),
+        orchestrator_model: local_spec_cfg(port, TriangleRole::Orchestrator),
+        telemach_model: local_spec_cfg(port, TriangleRole::Telemach),
+        nostos_model: local_spec_cfg(port, TriangleRole::Nostos),
+        cloud_worker_model: local_spec_cfg(port, TriangleRole::CloudWorker),
+    };
+
+    // Deterministic [4, 32] tensor with a 30x outlier spike in channel 3.
+    let mut tensor = vec![0.0f32; 4 * 32];
+    for r in 0..4usize {
+        for c in 0..32usize {
+            let base = (((r * 37 + c * 13) % 29) as f32 - 14.0) * 0.05;
+            tensor[r * 32 + c] = if c == 3 { 30.0 * (0.8 + 0.1 * r as f32) } else { base };
+        }
+    }
+
+    let payload = quantize_rotated_subq4_e8m0_payload(&tensor, 4, 32, 32, 42)
+        .expect("quantize_rotated_subq4_e8m0_payload");
+    assert_eq!(payload.sub_ver, LPLG_SUB_VERSION_V2);
+    let expected_frame = encode_latent_plug(&payload, false).expect("encode_latent_plug v2");
+    assert_eq!(&expected_frame[0..4], b"LPLG");
+
+    let rust_dequant =
+        dequantize_rotated_subq4_e8m0_payload(&payload).expect("dequantize_rotated_subq4_e8m0");
+    let rust_norm: f64 = rust_dequant.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+
+    let handoff = perform_latent_plug_handoff(
+        &backend,
+        TriangleRole::Nostos,
+        TriangleRole::Telemach,
+        &payload,
+        false,
+    );
+    assert_eq!(
+        handoff.mode,
+        DualModeHandoff::WhiteBoxLatentPlug,
+        "expected WhiteBoxLatentPlug handoff, fallback={:?}",
+        handoff.fallback_reason
+    );
+    let plug_id = handoff
+        .plug_id
+        .expect("expected non-empty plug_id from live server");
+
+    let agent = ureq::AgentBuilder::new().build();
+    let raw_resp = agent
+        .get(&format!("{base_url}/v1/triangle/plug/{plug_id}"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/octet-stream")
+        .call()
+        .expect("raw GET /v1/triangle/plug/<id> v2");
+    assert_eq!(raw_resp.status(), 200);
+    let mut fetched = Vec::new();
+    raw_resp
+        .into_reader()
+        .take(1024 * 1024)
+        .read_to_end(&mut fetched)
+        .unwrap();
+    assert_eq!(fetched, expected_frame);
+    let decoded = decode_latent_plug(&fetched).expect("decode_latent_plug v2");
+    assert_eq!(decoded, payload);
+
+    let meta_resp = agent
+        .get(&format!("{base_url}/v1/triangle/plug/{plug_id}"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .expect("json GET /v1/triangle/plug/<id> v2");
+    let meta_json: Value = meta_resp.into_json().expect("valid JSON v2");
+    assert_eq!(meta_json["ok"], true);
+    assert_eq!(meta_json["plug_id"], plug_id);
+    assert_eq!(meta_json["mode"], "rotated_subq4_e8m0");
+    assert_eq!(meta_json["sub_ver"], 2);
+    assert_eq!(meta_json["k_tokens"], 4);
+    assert_eq!(meta_json["dim"], 32);
+    assert_eq!(meta_json["tensor_shape"], json!([4, 32]));
+    let py_norm = meta_json["tensor_norm"].as_f64().expect("tensor_norm float");
+    assert!(
+        (py_norm - rust_norm).abs() < 1e-3,
+        "Rust vs Python FWHT+E8M0 norm mismatch: rust={rust_norm}, py={py_norm}"
+    );
+
+    let chat_resp = agent
+        .post(&format!("{base_url}/v1/chat/completions"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .set("X-Laertes-Latent-Plug", &plug_id)
+        .send_json(json!({
+            "model": "nostos-local",
+            "messages": [{"role": "user", "content": "ping v2"}]
+        }))
+        .expect("POST /v1/chat/completions v2");
+    assert_eq!(chat_resp.status(), 200);
+    let chat_json: Value = chat_resp.into_json().expect("chat JSON v2");
+    assert_eq!(chat_json["laertes_plug"]["plug_id"], plug_id);
+    assert_eq!(chat_json["laertes_plug"]["mode"], "rotated_subq4_e8m0");
+    assert_eq!(chat_json["laertes_plug"]["prewarmed"], true);
+
+    // Optional Python -> Rust cross-decode parity check when harness pre-seeds LAERTES_PY_PLUG_ID.
+    if let Ok(py_plug_id) = std::env::var("LAERTES_PY_PLUG_ID") {
+        let py_raw_resp = agent
+            .get(&format!("{base_url}/v1/triangle/plug/{py_plug_id}"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Accept", "application/octet-stream")
+            .call()
+            .expect("raw GET python-encoded v2 plug");
+        let mut py_bytes = Vec::new();
+        py_raw_resp
+            .into_reader()
+            .take(1024 * 1024)
+            .read_to_end(&mut py_bytes)
+            .unwrap();
+        let py_payload = decode_latent_plug(&py_bytes).expect("Rust decode of Python v2 LPLG frame");
+        assert_eq!(py_payload.sub_ver, LPLG_SUB_VERSION_V2);
+        let rust_from_py = dequantize_rotated_subq4_e8m0_payload(&py_payload)
+            .expect("Rust dequant of Python v2 LPLG payload");
+        assert_eq!(rust_from_py.len(), 4 * 32);
+        let max_diff = rust_from_py
+            .iter()
+            .zip(rust_dequant.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "Python->Rust LPLG sub_ver=2 max_abs_diff too large: {max_diff}"
+        );
+        eprintln!("BIDIRECTIONAL_PARITY_OK norm_diff={:.2e} max_abs_diff={:.2e}", (py_norm - rust_norm).abs(), max_diff);
+    }
 }

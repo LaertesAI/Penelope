@@ -209,6 +209,63 @@ pub fn escalate_single_slot_with_context(
                 slot,
                 external_check_cmd,
             );
+            if !test_res.passed && effective_role != TriangleRole::Orchestrator {
+                let mut orch_cfg = cfg.clone();
+                orch_cfg.slot_budget_tokens = orch_cfg.slot_budget_tokens.max(2048);
+                let compact_sem = crate::triangle::slots::compact_traceback(&test_res.output, 700);
+                let orch_fill = fill_slot_with_attempt(
+                    backend,
+                    TriangleRole::Orchestrator,
+                    SYSTEM_SINGLE_SLOT_CLOUD,
+                    skeleton,
+                    slot,
+                    one_hop_context,
+                    Some(&format!(
+                        "{compact_tb}\n\nPrevious {} patch failed slot tests:\n{compact_sem}",
+                        effective_role.as_str()
+                    )),
+                    Some(&fill.code),
+                    &orch_cfg,
+                )?;
+                let total_in = fill.total_in_tokens + orch_fill.total_in_tokens;
+                let total_out = fill.total_out_tokens + orch_fill.total_out_tokens;
+                let total_lat = fill.total_latency_ms + orch_fill.total_latency_ms;
+                let total_cont = fill
+                    .continuations_used
+                    .saturating_add(orch_fill.continuations_used);
+                return match patcher.patch_slot(work_root, &skeleton.file_path, slot, &orch_fill.code)? {
+                    PatchOutcome::SyntaxError { error: e2, .. } => Ok(EscalationOutcome {
+                        test_passed: false,
+                        output: e2,
+                        role_used: TriangleRole::Orchestrator,
+                        in_tokens: total_in,
+                        out_tokens: total_out,
+                        latency_ms: total_lat,
+                        continuations_used: total_cont,
+                        fixed_code: None,
+                        prompt: orch_fill.prompt,
+                    }),
+                    PatchOutcome::Applied { .. } => {
+                        let orch_test = run_slot_test_with_check(
+                            work_root,
+                            &skeleton.file_path,
+                            slot,
+                            external_check_cmd,
+                        );
+                        Ok(EscalationOutcome {
+                            test_passed: orch_test.passed,
+                            output: orch_test.output,
+                            role_used: TriangleRole::Orchestrator,
+                            in_tokens: total_in,
+                            out_tokens: total_out,
+                            latency_ms: total_lat,
+                            continuations_used: total_cont,
+                            fixed_code: Some(orch_fill.code),
+                            prompt: orch_fill.prompt,
+                        })
+                    }
+                };
+            }
             Ok(EscalationOutcome {
                 test_passed: test_res.passed,
                 output: test_res.output,
@@ -303,6 +360,84 @@ mod tests {
         assert_eq!(res.role_used, TriangleRole::CloudWorker);
         assert_eq!(res.in_tokens, 42);
         assert!(backend.seen_budgets.lock().unwrap()[0] >= 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_worker_semantic_test_failure_falls_back_to_orchestrator() {
+        struct SemanticFallbackBackend {
+            seen_roles: Mutex<Vec<TriangleRole>>,
+            seen_prompts: Mutex<Vec<String>>,
+        }
+        impl LtpInferenceBackend for SemanticFallbackBackend {
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                self.seen_roles.lock().unwrap().push(req.role);
+                let prompt = req.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+                self.seen_prompts.lock().unwrap().push(prompt);
+                let text = match req.role {
+                    TriangleRole::CloudWorker => "return a - b;\n}\n```".to_string(),
+                    TriangleRole::Orchestrator => "return a + b;\n}\n```".to_string(),
+                    _ => unreachable!(),
+                };
+                Ok(CompletionResponse {
+                    text,
+                    finish_reason: "stop".into(),
+                    in_tokens: 30,
+                    out_tokens: 12,
+                    latency_ms: 4,
+                    is_local: false,
+                })
+            }
+            fn role_is_local(&self, _role: TriangleRole) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("penelope-tri-sem-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let skeleton_code = "function add(a, b) {\n    // TODO\n}\nmodule.exports = { add };\n";
+        std::fs::write(dir.join("calc.js"), skeleton_code).unwrap();
+        let slot = SlotSpec {
+            slot_id: "s1".into(),
+            file_path: "calc.js".into(),
+            class_name: None,
+            func_name: "add".into(),
+            signature: "function add(a, b) {".into(),
+            indent: String::new(),
+            description: "add two numbers".into(),
+            unit_test_code: "const { add } = require('./calc'); if (add(2, 3) !== 5) process.exit(1);".into(),
+            ..Default::default()
+        };
+        let skel = ModuleSkeleton {
+            file_path: "calc.js".into(),
+            header_imports: String::new(),
+            skeleton_code: skeleton_code.into(),
+            slots: vec![slot.clone()],
+            module_integration_test: String::new(),
+        };
+        let backend = SemanticFallbackBackend {
+            seen_roles: Mutex::new(Vec::new()),
+            seen_prompts: Mutex::new(Vec::new()),
+        };
+        let mut patcher = TransactionalAstPatcher::default();
+        let res = escalate_single_slot(
+            &backend,
+            &mut patcher,
+            &dir,
+            &skel,
+            &slot,
+            "",
+            "initial failure",
+            TriangleRole::CloudWorker,
+            &SlotFillConfig::default(),
+        )
+        .unwrap();
+        assert!(res.test_passed, "orchestrator fallback should pass: {}", res.output);
+        assert_eq!(res.role_used, TriangleRole::Orchestrator);
+        assert_eq!(res.in_tokens, 60);
+        assert_eq!(*backend.seen_roles.lock().unwrap(), vec![TriangleRole::CloudWorker, TriangleRole::Orchestrator]);
+        assert!(backend.seen_prompts.lock().unwrap()[1].contains("failed slot tests"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

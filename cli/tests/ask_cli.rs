@@ -72,7 +72,7 @@ fn piped_text_joins_the_prompt_as_a_fenced_block_and_the_result_names_session_an
     assert!(result["cost_eur"].as_f64().unwrap() > 2.9 && result["priced"] == true, "{}", result);
     let seen = seen.lock().unwrap();
     let user = seen[0].body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
-    assert!(user.starts_with("summarize this\n\n````\nline one\nline ```two```\n````"), "the fence must be longer than the backticks inside: {:?}", user);
+    assert!(user.ends_with("summarize this\n\n````\nline one\nline ```two```\n````"), "the fence must be longer than the backticks inside: {:?}", user);
 }
 
 #[test]

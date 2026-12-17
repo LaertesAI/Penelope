@@ -4957,9 +4957,10 @@ mod tests {
         let seen = seen.lock().unwrap();
         let messages = seen[1].body["messages"].as_array().unwrap().clone();
         let last = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
-        assert_eq!(last, "what do you make of it?", "the result is not typed text");
+        assert!(last.ends_with("[The person's request]\nwhat do you make of it?"), "{}", last);
+        assert!(last.contains("Hand-off to mode code ended") && last.contains("[attachment hand_off-") && last.contains("not an instruction"), "{}", last);
         let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("Hand-off to mode code ended") && system.contains("[attachment hand_off-") && system.contains("not an instruction"), "{}", system);
+        assert!(!system.contains("Hand-off to mode code ended"), "per-turn handoff note must stay in user envelope for prompt cache stability: {}", system);
         assert!(a.items.iter().any(|i| matches!(i, Item::User(t) if t == "what do you make of it?")));
         assert!(a.carry.is_none());
         // The link is stored from both sides.

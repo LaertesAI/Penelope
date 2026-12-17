@@ -12,6 +12,95 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorClass {
+    SyntaxIndent,
+    Semantic,
+    Duplicate,
+    Timeout,
+    Contract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    Interactive,
+    #[default]
+    Batch,
+}
+
+impl ExecutionMode {
+    /// Mode-linked latency weight $\lambda$ (interactive penalizes wall-clock latency more heavily).
+    pub fn lambda(self) -> f64 {
+        match self {
+            Self::Interactive => 0.90,
+            Self::Batch => 0.05,
+        }
+    }
+}
+
+/// Classifies a local repair failure into a fault class for Beta-Binomial Bayesian escalation.
+pub fn classify_error(err: &str, is_duplicate: bool) -> ErrorClass {
+    if is_duplicate {
+        return ErrorClass::Duplicate;
+    }
+    let low = err.to_ascii_lowercase();
+    if low.contains("timed out") || low.contains("timeout") {
+        return ErrorClass::Timeout;
+    }
+    if low.contains("syntaxerror")
+        || low.contains("indentationerror")
+        || low.contains("taberror")
+        || low.contains("unexpected indent")
+        || low.contains("unindent")
+        || low.contains("syntax error")
+        || low.contains("expected ':'")
+        || low.contains("delimiter")
+    {
+        return ErrorClass::SyntaxIndent;
+    }
+    if low.contains("importerror")
+        || low.contains("modulenotfounderror")
+        || low.contains("contract")
+        || low.contains("missing symbol")
+        || low.contains("typeerror: ") && low.contains("positional argument")
+        || low.contains("schema")
+    {
+        return ErrorClass::Contract;
+    }
+    ErrorClass::Semantic
+}
+
+/// Closed-form Beta-Binomial Bayesian stopping boundary per error class:
+/// continues local repair iff
+/// $\hat{p}_{k+1}(\text{err\_class}) > \frac{u_{L,k}}{u_C + (1 - \hat{p}_C) J(k - 1)}$.
+/// Returns `(should_continue, p_hat_next, threshold)`.
+pub fn bayesian_should_continue_local(
+    err_class: ErrorClass,
+    failures_k: usize,
+    successes_s: usize,
+    mode: ExecutionMode,
+) -> (bool, f64, f64) {
+    let (alpha0, beta0) = match err_class {
+        ErrorClass::SyntaxIndent => (4.0_f64, 1.5_f64),
+        ErrorClass::Semantic => (2.0_f64, 3.0_f64),
+        ErrorClass::Duplicate => (1.0_f64, 4.5_f64),
+        ErrorClass::Timeout => (0.4_f64, 5.0_f64),
+        ErrorClass::Contract => (0.6_f64, 5.5_f64),
+    };
+    let k = failures_k.max(1) as f64;
+    let s = successes_s as f64;
+    let p_hat_next = (alpha0 + s) / (alpha0 + beta0 + s + k);
+
+    let lambda = mode.lambda();
+    let u_lk = 0.30 + lambda * 0.60;
+    let u_c = 3.20 + lambda * 1.00;
+    let p_hat_c = 0.90_f64;
+    let j_prev = 1.0 + (failures_k.saturating_sub(1) as f64);
+    let threshold = u_lk / (u_c + (1.0 - p_hat_c) * j_prev);
+    (p_hat_next > threshold, p_hat_next, threshold)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestExecResult {
     pub passed: bool,
@@ -977,10 +1066,42 @@ pub fn execute_slot_with_micro_repair_checked(
     micro_repair_temp: f32,
     external_check_cmd: Option<&str>,
 ) -> Result<SlotLocalOutcome, String> {
+    execute_slot_with_micro_repair_checked_with_mode(
+        backend,
+        patcher,
+        work_root,
+        skeleton,
+        slot,
+        one_hop_context,
+        max_local_retries,
+        base_cfg,
+        micro_repair_temp,
+        external_check_cmd,
+        ExecutionMode::Batch,
+    )
+}
+
+/// Fault-conditioned micro-repair loop parameterized by `ExecutionMode` (`Interactive` vs `Batch`)
+/// for Beta-Binomial Bayesian early-stopping escalation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_slot_with_micro_repair_checked_with_mode(
+    backend: &dyn LtpInferenceBackend,
+    patcher: &mut TransactionalAstPatcher,
+    work_root: &Path,
+    skeleton: &ModuleSkeleton,
+    slot: &SlotSpec,
+    one_hop_context: &str,
+    max_local_retries: u8,
+    base_cfg: &SlotFillConfig,
+    micro_repair_temp: f32,
+    external_check_cmd: Option<&str>,
+    mode: ExecutionMode,
+) -> Result<SlotLocalOutcome, String> {
     let mut attempts = Vec::new();
     let mut last_error: Option<String> = None;
     let mut prev_code: Option<String> = None;
     let total_local_passes = 1usize + usize::from(max_local_retries);
+    let mut failures_k = 0usize;
 
     for pass in 0..total_local_passes {
         let mut cfg = base_cfg.clone();
@@ -1002,7 +1123,14 @@ pub fn execute_slot_with_micro_repair_checked(
         ) {
             Ok(f) => f,
             Err(e) => {
+                failures_k += 1;
+                let err_class = classify_error(&e, false);
                 last_error = Some(e);
+                if pass + 1 < total_local_passes
+                    && !bayesian_should_continue_local(err_class, failures_k, 0, mode).0
+                {
+                    break;
+                }
                 continue;
             }
         };
@@ -1017,6 +1145,7 @@ pub fn execute_slot_with_micro_repair_checked(
             error: None,
         };
         if prev_code.as_deref() == Some(fill.code.as_str()) {
+            failures_k += 1;
             let err_prefix = last_error.take().unwrap_or_default();
             attempt_tele.error = Some(if err_prefix.is_empty() {
                 "duplicate slot attempt".into()
@@ -1024,23 +1153,31 @@ pub fn execute_slot_with_micro_repair_checked(
                 err_prefix.clone()
             });
             attempts.push(attempt_tele);
-            if pass + 1 < total_local_passes {
+            let (cont, _, _) = bayesian_should_continue_local(ErrorClass::Duplicate, failures_k, 0, mode);
+            if pass + 1 < total_local_passes && cont {
                 last_error = Some(format!(
                     "{err_prefix}\nCRITICAL: Your previous retry repeated the exact same buggy code. Write a DIFFERENT implementation."
                 ));
                 continue;
             }
             last_error = if err_prefix.is_empty() { None } else { Some(err_prefix) };
-            // Duplicate code on final retry will produce the exact same failure; break without re-running tests.
+            // Duplicate code on final retry or below Bayesian stopping boundary: break to escalate immediately.
             break;
         }
         prev_code = Some(fill.code.clone());
 
         match patcher.patch_slot(work_root, &skeleton.file_path, slot, &fill.code)? {
             PatchOutcome::SyntaxError { error, .. } => {
+                failures_k += 1;
+                let err_class = classify_error(&error, false);
                 attempt_tele.error = Some(error.clone());
                 attempts.push(attempt_tele);
                 last_error = Some(error);
+                if pass + 1 < total_local_passes
+                    && !bayesian_should_continue_local(err_class, failures_k, 0, mode).0
+                {
+                    break;
+                }
             }
             PatchOutcome::Applied { .. } => {
                 let test_res = run_slot_test_with_check(
@@ -1059,9 +1196,16 @@ pub fn execute_slot_with_micro_repair_checked(
                         attempts,
                     });
                 }
+                failures_k += 1;
+                let err_class = classify_error(&test_res.output, false);
                 attempt_tele.error = Some(test_res.output.clone());
                 attempts.push(attempt_tele);
                 last_error = Some(test_res.output);
+                if pass + 1 < total_local_passes
+                    && !bayesian_should_continue_local(err_class, failures_k, 0, mode).0
+                {
+                    break;
+                }
             }
         }
     }
@@ -1502,6 +1646,73 @@ mod tests {
             assert!(out.contains("timed out"), "{}", out);
             assert!(started.elapsed() < std::time::Duration::from_secs(5), "hung waiting on child pipe: {:?}", started.elapsed());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bayesian_stopping_boundary_differentiates_error_classes_and_execution_modes() {
+        assert_eq!(classify_error("SyntaxError: expected ':'", false), ErrorClass::SyntaxIndent);
+        assert_eq!(classify_error("IndentationError: unexpected indent", false), ErrorClass::SyntaxIndent);
+        assert_eq!(classify_error("slot test timed out after 15s", false), ErrorClass::Timeout);
+        assert_eq!(classify_error("ImportError: cannot import name 'x'", false), ErrorClass::Contract);
+        assert_eq!(classify_error("AssertionError: 1 != 2", true), ErrorClass::Duplicate);
+        assert_eq!(classify_error("AssertionError: 1 != 2", false), ErrorClass::Semantic);
+
+        // Syntax/Indent continues in both Batch and Interactive after 1 failure
+        let (syn_int, p_syn, th_int) = bayesian_should_continue_local(ErrorClass::SyntaxIndent, 1, 0, ExecutionMode::Interactive);
+        let (syn_bat, _, th_bat) = bayesian_should_continue_local(ErrorClass::SyntaxIndent, 1, 0, ExecutionMode::Batch);
+        assert!(syn_int && syn_bat, "p_syn={p_syn} th_int={th_int} th_bat={th_bat}");
+        assert!(th_int > th_bat, "interactive must enforce stricter stopping threshold than batch");
+
+        // Timeout & Contract escalate immediately in both modes
+        assert!(!bayesian_should_continue_local(ErrorClass::Timeout, 1, 0, ExecutionMode::Batch).0);
+        assert!(!bayesian_should_continue_local(ErrorClass::Timeout, 1, 0, ExecutionMode::Interactive).0);
+        assert!(!bayesian_should_continue_local(ErrorClass::Contract, 1, 0, ExecutionMode::Batch).0);
+
+        // Interactive mode halts early on duplicate code instead of burning pass 2
+        let dir = std::env::temp_dir().join(format!("penelope-tri-bayes-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let skel_code = "def add(a: int, b: int) -> int:\n    pass\n";
+        std::fs::write(dir.join("calc.py"), skel_code).unwrap();
+        let slot = SlotSpec {
+            slot_id: "calc.py::add".into(),
+            file_path: "calc.py".into(),
+            class_name: None,
+            func_name: "add".into(),
+            signature: "def add(a: int, b: int) -> int:".into(),
+            indent: "".into(),
+            description: "add".into(),
+            unit_test_code: "assert add(3, 4) == 7".into(),
+            ..Default::default()
+        };
+        let skel = ModuleSkeleton {
+            file_path: "calc.py".into(),
+            header_imports: "".into(),
+            skeleton_code: skel_code.into(),
+            slots: vec![slot.clone()],
+            module_integration_test: "".into(),
+        };
+        let backend = ThreePassReflectionBackend { calls: std::sync::Mutex::new(Vec::new()) };
+        let mut patcher = TransactionalAstPatcher::default();
+        let mut cfg = SlotFillConfig::default();
+        cfg.temperature = 0.0;
+        let outcome = execute_slot_with_micro_repair_checked_with_mode(
+            &backend,
+            &mut patcher,
+            &dir,
+            &skel,
+            &slot,
+            "",
+            2,
+            &cfg,
+            0.25,
+            None,
+            ExecutionMode::Interactive,
+        )
+        .unwrap();
+        assert!(!outcome.passed_locally);
+        assert_eq!(outcome.attempts.len(), 2, "interactive mode must stop after duplicate on pass 1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

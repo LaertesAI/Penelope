@@ -145,6 +145,7 @@ pub struct TaskResult {
     pub id: String,
     pub passed: bool,
     pub tokens_in: u64,
+    pub cache_read: u64,
     pub tokens_out: u64,
     pub eur: f64,
     pub wall_ms: u128,
@@ -501,13 +502,14 @@ fn run_check(ctx: &Ctx, run_id: &str, task: &Task, dir: &Path) -> CheckRun {
     CheckRun { passed, output }
 }
 
-fn usage_totals(ctx: &Ctx) -> (u64, u64) {
+fn usage_totals(ctx: &Ctx) -> (u64, u64, u64) {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
-    let mut total = (0u64, 0u64);
+    let mut total = (0u64, 0u64, 0u64);
     if let Some(models) = v["models"].as_object() {
         for e in models.values() {
             total.0 += e["in"].as_u64().unwrap_or(0);
             total.1 += e["out"].as_u64().unwrap_or(0);
+            total.2 += e["cache_read"].as_u64().unwrap_or(0);
         }
     }
     total
@@ -837,6 +839,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             id: task.id.clone(),
             passed: check.passed,
             tokens_in: usage_after.0.saturating_sub(usage_before.0),
+            cache_read: usage_after.2.saturating_sub(usage_before.2),
             tokens_out: usage_after.1.saturating_sub(usage_before.1),
             eur: (eur_after - eur_before).max(0.0),
             wall_ms: start.elapsed().as_millis(),
@@ -864,6 +867,7 @@ fn run_setup(ctx: &Ctx, tasks_path: &str, setup: &str, tasks: &[Task]) -> Result
             "id": task.id,
             "passed": result.passed,
             "tokens_in": result.tokens_in,
+            "cache_read": result.cache_read,
             "tokens_out": result.tokens_out,
             "eur": result.eur,
             "wall_ms": result.wall_ms as u64,
@@ -912,19 +916,20 @@ pub fn load_run(ctx: &Ctx, id: &str) -> Result<Value, String> {
 }
 
 fn table(results: &[SetupResult]) -> String {
-    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9} {:>8} {:>10} {:>9} {:>16}\n", "setup", "tasks", "passed", "tokens in", "tokens out", "euro", "wall", "escalated", "subagents", "clusters");
+    let mut out = format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>11} {:>9} {:>8} {:>10} {:>9} {:>16}\n", "setup", "tasks", "passed", "tokens in", "cache read", "tokens out", "euro", "wall", "escalated", "subagents", "clusters");
     for r in results {
         let (tin, tout) = r.tokens();
-        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10} {:>9} {:>16}\n",
-                              r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
+        let tcr: u64 = r.tasks.iter().map(|t| t.cache_read).sum();
+        out.push_str(&format!("{:<16} {:>5} {:>6} {:>11} {:>11} {:>11} {:>9.4} {:>7.1}s {:>10} {:>9} {:>16}\n",
+                              r.setup, r.tasks.len(), r.passed(), tin, tcr, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
                               r.subagents_text(), r.clusters_text()));
     }
     out.push('\n');
     for r in results {
         for t in &r.tasks {
             let state = if t.passed { "pass" } else { "FAIL" };
-            out.push_str(&format!("  {} · {}: {} · {} in / {} out · {:.4} EUR · {:.1}s · escalated {} · subagents {} · clusters {} · parts {}\n",
-                                  r.setup, t.id, state, t.tokens_in, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0,
+            out.push_str(&format!("  {} · {}: {} · {} in / {} cache_read / {} out · {:.4} EUR · {:.1}s · escalated {} · subagents {} · clusters {} · parts {}\n",
+                                  r.setup, t.id, state, t.tokens_in, t.cache_read, t.tokens_out, t.eur, t.wall_ms as f64 / 1000.0,
                                   if t.escalated { "yes" } else { "no" }, count_text(t.subagents), count_text(t.clusters), count_text(t.parts)));
             if !t.error.is_empty() {
                 out.push_str(&format!("    error: {}\n", t.error.chars().take(240).collect::<String>()));
@@ -955,11 +960,12 @@ fn append_runs_doc(path: &Path, tasks_path: &str, results: &[SetupResult]) -> Re
     text.push_str(&format!("`penelope eval {} --setup {}`\n\n", tasks_path, if setups == ALL_SETUPS { "all".to_string() } else { setups.join(",") }));
     text.push_str(&format!("Tasks: `{}`. Models: {}.\n\n", tasks_path,
                            results.iter().map(|r| format!("{} = {}", r.setup, r.model)).collect::<Vec<_>>().join(", ")));
-    text.push_str("| setup | tasks | passed | tokens in | tokens out | euro | wall | escalated | subagents | clusters | run id |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
+    text.push_str("| setup | tasks | passed | tokens in | cache read | tokens out | euro | wall | escalated | subagents | clusters | run id |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let (tin, tout) = r.tokens();
-        text.push_str(&format!("| {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | {} | {} | `{}` |\n",
-                               r.setup, r.tasks.len(), r.passed(), tin, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
+        let tcr: u64 = r.tasks.iter().map(|t| t.cache_read).sum();
+        text.push_str(&format!("| {} | {} | {} | {} | {} | {} | {:.4} | {:.1}s | {} | {} | {} | `{}` |\n",
+                               r.setup, r.tasks.len(), r.passed(), tin, tcr, tout, r.eur(), r.wall_ms() as f64 / 1000.0, r.escalated_text(),
                                r.subagents_text(), r.clusters_text(), r.run_id));
     }
     for r in results {
@@ -1285,10 +1291,10 @@ mod tests {
         ctx.cfg["eur_per_usd"] = json!(0.92);
         let runs = d.join("RUNS.md");
         let text = eval(&ctx, file.to_str().unwrap(), "large", Some(&runs)).unwrap();
-        assert!(text.contains("large") && text.contains("one: pass") && text.contains("220 in / 15 out"), "{}", text);
+        assert!(text.contains("large") && text.contains("one: pass") && text.contains("220 in / 0 cache_read / 15 out"), "{}", text);
         assert!(text.contains("large-") && text.contains("written:"), "{}", text);
         let doc = fs::read_to_string(&runs).unwrap();
-        assert!(doc.contains("| large | 1 | 1 | 220 | 15 |") && doc.contains("`large-"), "{}", doc);
+        assert!(doc.contains("| large | 1 | 1 | 220 | 0 | 15 |") && doc.contains("`large-"), "{}", doc);
         // The default cwd in mcp.rs puts the write into the scratch copy, so the task check passed there.
         assert!(!d.join("answer.txt").exists());
         let run = load_run(&ctx, text.lines().find(|l| l.contains("large-")).unwrap().split_whitespace().last().unwrap()).unwrap();
@@ -1683,18 +1689,18 @@ mod tests {
         assert!(header.contains("subagents") && header.contains("clusters"), "{}", header);
         let row = |name: &str| text.lines().find(|l| l.starts_with(name)).unwrap().to_string();
         let cells = |name: &str| row(name).split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(cells("large ")[8..], ["-", "-"], "{}", text);
-        assert_eq!(cells("agent-subagents")[8..], ["2", "-"], "{}", text);
-        assert_eq!(cells("orchestrator")[8..], ["-", "4", "(7", "parts)"], "{}", text);
+        assert_eq!(cells("large ")[9..], ["-", "-"], "{}", text);
+        assert_eq!(cells("agent-subagents")[9..], ["2", "-"], "{}", text);
+        assert_eq!(cells("orchestrator")[9..], ["-", "4", "(7", "parts)"], "{}", text);
         assert!(text.contains("a: pass") && text.contains("· subagents 2 · clusters - · parts -") && text.contains("· subagents - · clusters 3 · parts 5"), "{}", text);
         let d = dir("columns");
         let runs = d.join("RUNS.md");
         append_runs_doc(&runs, "tasks.jsonl", &all).unwrap();
         let doc = fs::read_to_string(&runs).unwrap();
         assert!(doc.contains("| escalated | subagents | clusters | run id |"), "{}", doc);
-        assert!(doc.contains("| agent-subagents | 2 | 2 | 20 | 4 | 0.0200 | 2.0s | - | 2 | - | `agent-subagents-1` |"), "{}", doc);
-        assert!(doc.contains("| orchestrator | 2 | 2 | 20 | 4 | 0.0200 | 2.0s | - | - | 4 (7 parts) | `orchestrator-1` |"), "{}", doc);
-        assert!(doc.contains("| large | 1 | 1 | 10 | 2 | 0.0100 | 1.0s | - | - | - | `large-1` |"), "{}", doc);
+        assert!(doc.contains("| agent-subagents | 2 | 2 | 20 | 0 | 4 | 0.0200 | 2.0s | - | 2 | - | `agent-subagents-1` |"), "{}", doc);
+        assert!(doc.contains("| orchestrator | 2 | 2 | 20 | 0 | 4 | 0.0200 | 2.0s | - | - | 4 (7 parts) | `orchestrator-1` |"), "{}", doc);
+        assert!(doc.contains("| large | 1 | 1 | 10 | 0 | 2 | 0.0100 | 1.0s | - | - | - | `large-1` |"), "{}", doc);
         assert!(doc.contains("(orchestrator): shown in 0 of 2 tasks, hidden in 2"), "{}", doc);
         let _ = fs::remove_dir_all(&d);
     }

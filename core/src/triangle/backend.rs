@@ -15,7 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read as _;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn plug_http_agent() -> &'static ureq::Agent {
+    static PLUG_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    PLUG_HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -123,13 +134,6 @@ pub fn perform_latent_plug_handoff(
             };
         }
     };
-    if let Err(e) = decode_latent_plug(&frame) {
-        return LatentPlugHandoff {
-            mode: DualModeHandoff::HybridLtpV2PreWarm,
-            plug_id: None,
-            fallback_reason: Some(format!("lplg_verify_error: {e}")),
-        };
-    }
 
     let Some(endpoint) = backend
         .role_base_url(to_role)
@@ -143,11 +147,7 @@ pub fn perform_latent_plug_handoff(
         };
     };
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(2))
-        .timeout(Duration::from_secs(3))
-        .build();
-    let mut req = agent
+    let mut req = plug_http_agent()
         .post(&endpoint)
         .set("Content-Type", "application/octet-stream");
     if let Ok(tok) = std::env::var("LAERTES_LOCAL_TOKEN") {

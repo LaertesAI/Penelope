@@ -1084,6 +1084,101 @@ pub fn status(store_root: &Path) -> Value {
     })
 }
 
+/// Computes normalized Merkle-churn recency weights in `[0.0, 1.0]` per workspace file path by walking recent
+/// snapshots newest-first (following `parent` links when present) and short-circuiting identical `tree_hash` commits.
+pub fn merkle_churn_weights(
+    store_root: &Path,
+    workspace: Option<&str>,
+    max_snapshots: usize,
+) -> BTreeMap<String, f64> {
+    let base = thalamos_dir(store_root);
+    let snap_dir = base.join("snapshots");
+    if !snap_dir.is_dir() || max_snapshots == 0 {
+        return BTreeMap::new();
+    }
+
+    let snaps = all_snapshots_unlocked(&base);
+    if snaps.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
+    let by_id: BTreeMap<&str, &Snapshot> = snaps.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    // Order head/relevant chains newest-first (either via workspace head ref or chronological tail).
+    let mut chains: Vec<Vec<&Snapshot>> = Vec::new();
+    if let Some(ws) = ws_filter {
+        let mut chain = Vec::new();
+        if let Ok(Some(wref)) = load_ref(store_root, ws) {
+            let mut cur = by_id.get(wref.head_snapshot.as_str()).copied();
+            let mut seen = HashSet::new();
+            while let Some(snap) = cur {
+                if chain.len() >= max_snapshots || !seen.insert(snap.id.as_str()) {
+                    break;
+                }
+                chain.push(snap);
+                cur = snap
+                    .parent
+                    .as_deref()
+                    .and_then(|pid| by_id.get(pid).copied());
+            }
+        }
+        if chain.is_empty() {
+            chain = snaps
+                .iter()
+                .rev()
+                .filter(|s| s.workspace == ws)
+                .take(max_snapshots)
+                .collect();
+        }
+        if !chain.is_empty() {
+            chains.push(chain);
+        }
+    } else {
+        let mut by_ws: BTreeMap<&str, Vec<&Snapshot>> = BTreeMap::new();
+        for s in snaps.iter().rev() {
+            let list = by_ws.entry(s.workspace.as_str()).or_default();
+            if list.len() < max_snapshots {
+                list.push(s);
+            }
+        }
+        for (_, list) in by_ws {
+            chains.push(list);
+        }
+    }
+
+    let mut raw: BTreeMap<String, f64> = BTreeMap::new();
+    const DECAY: f64 = 0.7;
+    for chain in chains {
+        for (step, pair) in chain.windows(2).enumerate() {
+            let (newer, older) = (pair[0], pair[1]);
+            if newer.tree_hash == older.tree_hash {
+                continue;
+            }
+            let decay = DECAY.powi(step as i32);
+            for (path, entry) in &newer.files {
+                let changed = older
+                    .files
+                    .get(path)
+                    .map(|prev| prev.sha256 != entry.sha256)
+                    .unwrap_or(true);
+                if changed {
+                    *raw.entry(path.replace('\\', "/")).or_insert(0.0) += decay;
+                }
+            }
+        }
+    }
+
+    let max_score = raw.values().copied().fold(0.0f64, f64::max);
+    if max_score <= 0.0 {
+        return BTreeMap::new();
+    }
+    for v in raw.values_mut() {
+        *v = (*v / max_score).clamp(0.0, 1.0);
+    }
+    raw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,6 +1344,41 @@ mod tests {
             assert!(!outside.join("nested").exists(), "must not create outside dir before rejection");
         }
         let _ = snap;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merkle_churn_weights_prioritize_recent_edits_and_skip_unchanged_trees() {
+        let root = tmp_dir("churn");
+        let store = root.join("store");
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        init(&store, None).unwrap();
+
+        fs::write(ws.join("src/cold.rs"), "pub fn cold() {}\n").unwrap();
+        fs::write(ws.join("src/old_edit.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(ws.join("src/hot.rs"), "pub fn hot_v1() {}\n").unwrap();
+        let _ = snapshot_dir(&store, "repo", &ws, "u1", None).unwrap();
+
+        // Snapshot 2 edits old_edit.rs and hot.rs
+        fs::write(ws.join("src/old_edit.rs"), "pub fn v2() {}\n").unwrap();
+        fs::write(ws.join("src/hot.rs"), "pub fn hot_v2() {}\n").unwrap();
+        let _ = snapshot_dir(&store, "repo", &ws, "u1", None).unwrap();
+
+        // Snapshot 3 is an identical tree (should short-circuit cleanly)
+        let _ = snapshot_dir(&store, "repo", &ws, "u1", None).unwrap();
+
+        // Snapshot 4 edits hot.rs most recently
+        fs::write(ws.join("src/hot.rs"), "pub fn hot_v3() {}\n").unwrap();
+        let _ = snapshot_dir(&store, "repo", &ws, "u1", None).unwrap();
+
+        let weights = merkle_churn_weights(&store, Some("repo"), 16);
+        assert!(weights.get("src/cold.rs").is_none(), "unchanged file must have 0 churn: {weights:?}");
+        let hot = *weights.get("src/hot.rs").expect("hot.rs should have churn weight");
+        let old = *weights.get("src/old_edit.rs").expect("old_edit.rs should have churn weight");
+        assert!((hot - 1.0).abs() < 1e-6, "most churned file normalizes to 1.0: {weights:?}");
+        assert!(hot > old && old > 0.0, "recent hot={hot} must exceed older old={old}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
