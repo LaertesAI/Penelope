@@ -84,6 +84,43 @@ class CheckTest(unittest.TestCase):
         self.assertEqual((self.repo / "tests/test_x.py").read_text(), BASE)
 
 
+class CheckHelperTest(unittest.TestCase):
+    def test_pytest_runs_with_the_venv_python(self):
+        self.assertEqual(check.venv_pytest("pytest -rA"), "python -m pytest -rA")
+        self.assertEqual(check.venv_pytest("./tests/runtests.py --verbosity 2"), "./tests/runtests.py --verbosity 2")
+
+    def test_django_modules_come_from_the_test_patch(self):
+        patch = "--- a/tests/forms_tests/tests/tests.py\n+++ b/tests/forms_tests/tests/tests.py\n" \
+                "--- a/tests/cache/tests.py\n+++ b/tests/cache/tests.py\n"
+        self.assertEqual(check.django_directives(patch), ["forms_tests.tests.tests", "cache.tests"])
+
+    def test_a_docstring_test_gets_its_status_under_both_names(self):
+        log = ("test_plain (cache.tests.T) ... ok\n"
+               "test_doc (cache.tests.T)\n"
+               "Nonexistent cache keys return as None/default. ... ok\n"
+               "test_broken (cache.tests.T) ... FAIL\n"
+               "test_skip (cache.tests.T) ... skipped 'no db'\n")
+        st = check.unittest_statuses(log)
+        self.assertEqual(st["test_plain (cache.tests.T)"], "ok")
+        self.assertEqual(st["Nonexistent cache keys return as None/default."], "ok")
+        self.assertEqual(st["test_doc (cache.tests.T)"], "ok")
+        self.assertEqual(st["test_broken (cache.tests.T)"], "FAIL")
+        self.assertIn(st["test_skip (cache.tests.T)"], check.PASSED)
+
+
+class PytestLogTest(unittest.TestCase):
+    def test_summary_names_end_at_the_first_space_like_swebench(self):
+        log = ("PASSED lib/t.py::test_ok\n"
+               "PASSED lib/t.py::test_vals[*args and kwargs]\n"
+               "FAILED lib/t.py::test_bad - AssertionError: x\n"
+               "XFAIL lib/t.py::test_x - reason\n")
+        st = check.pytest_statuses(log)
+        self.assertEqual(st["lib/t.py::test_ok"], "PASSED")
+        self.assertEqual(st["lib/t.py::test_vals[*args"], "PASSED")
+        self.assertEqual(st["lib/t.py::test_bad"], "FAILED")
+        self.assertEqual(st["lib/t.py::test_x"], "XFAIL")
+
+
 class A3RunTest(unittest.TestCase):
     def test_a_timeout_returns_text_and_kills_the_group(self):
         tmp = Path(tempfile.mkdtemp(prefix="penelope-a3-"))

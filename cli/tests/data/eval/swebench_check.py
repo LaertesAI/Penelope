@@ -87,6 +87,47 @@ def directive(test, repo):
     return test
 
 
+def venv_pytest(cmd):
+    """`pytest` on PATH may be the console script of another Python or of a newer build; `python -m pytest` stays in the venv."""
+    if cmd == "pytest" or cmd.startswith("pytest "):
+        return "python -m " + cmd
+    return cmd
+
+
+def django_directives(patch):
+    """Like SWE-bench: Django runs the test modules the test patch touches, tests/a/b.py becomes a.b."""
+    out = []
+    for path in patch_paths(patch):
+        if path.startswith("tests/") and path.endswith(".py"):
+            mod = path[len("tests/"):-len(".py")].replace("/", ".")
+            if mod not in out:
+                out.append(mod)
+    return out
+
+
+PASSED = ("ok", "skipped", "expected")
+
+
+def unittest_statuses(log):
+    """Status word per test from a unittest log with verbosity 2.
+
+    A test with a docstring prints `test_x (mod.Class)` and then `first docstring line ... ok`. SWE-bench names such
+    a test by its docstring line, so both names get the status."""
+    status = {}
+    prev = ""
+    for line in log.splitlines():
+        if " ... " in line:
+            name, _, rest = line.rpartition(" ... ")
+            name = name.strip()
+            word = rest.strip().split(" ")[0] if rest.strip() else ""
+            if word:
+                status[name] = word
+                if prev.endswith(")") and " (" in prev and " ... " not in prev:
+                    status.setdefault(prev.strip(), word)
+        prev = line
+    return status
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: swebench_check.py INSTANCE_ID")
@@ -117,6 +158,7 @@ def main():
     cmd = env.get("test_cmd") or "python -m pytest -q"
     if spec["repo"] == "sphinx-doc/sphinx":
         cmd = "pytest -rA"
+    cmd = venv_pytest(cmd)
     patch = spec["test_patch"]
     saved = reset_test_files(repo, patch_paths(patch))
     applied = run(["git", "apply", "--whitespace=nowarn", "-"], repo, text=patch)
@@ -130,23 +172,91 @@ def main():
     # Some repos keep the package under src/ or lib/; the task worktree must win over the build install.
     roots = [str(repo / "src"), str(repo / "lib"), str(repo)]
     envp["PYTHONPATH"] = os.pathsep.join(roots) + os.pathsep + envp.get("PYTHONPATH", "")
+    if "-m pytest" in cmd and run([str(venv / "bin" / "python"), "-c", "import pytest"], repo, env=envp).returncode != 0:
+        run(["git", "apply", "-R", "--whitespace=nowarn", "-"], repo, text=patch)
+        restore_test_files(repo, saved)
+        print("infra: pytest is missing in {}".format(venv))
+        return 2
     failed = []
     try:
-        for raw in spec.get("fail_to_pass", []):
-            test = directive(raw, spec["repo"])
-            r = run(["bash", "-c", cmd + " " + shlex.quote(test)], repo, env=envp)
-            if r.returncode != 0:
-                failed.append((test, (r.stdout + r.stderr)[-800:]))
-        if not failed and spec.get("pass_to_pass"):
-            joined = " ".join(shlex.quote(directive(t, spec["repo"])) for t in spec["pass_to_pass"])
-            r = run(["bash", "-c", cmd + " " + joined], repo, env=envp)
-            if r.returncode != 0:
-                failed.append(("pass_to_pass", (r.stdout + r.stderr)[-800:]))
+        if spec["repo"] == "django/django":
+            failed = django_failures(cmd, patch, spec, repo, envp)
+        elif "-m pytest" in cmd:
+            failed = pytest_failures(cmd, patch, spec, repo, envp)
+        else:
+            failed = per_test_failures(cmd, spec, repo, envp)
     finally:
         run(["git", "apply", "-R", "--whitespace=nowarn", "-"], repo, text=patch)
         restore_test_files(repo, saved)
+    return report(failed, spec)
+
+
+def django_failures(cmd, patch, spec, repo, envp):
+    """One run over the touched test modules; every FAIL_TO_PASS and PASS_TO_PASS name must show a passing status."""
+    mods = django_directives(patch)
+    r = run(["bash", "-c", cmd + " " + " ".join(shlex.quote(m) for m in mods)], repo, env=envp)
+    log = r.stdout + r.stderr
+    status = unittest_statuses(log)
+    failed = []
+    for test in spec.get("fail_to_pass", []) + spec.get("pass_to_pass", []):
+        word = status.get(test.strip())
+        if word not in PASSED:
+            failed.append((test, "status: {}".format(word or "not in the log")))
     if failed:
-        print("FAIL: {} of {} test groups failed".format(len(failed), len(spec.get("fail_to_pass", [])) + 1))
+        failed[0] = (failed[0][0], failed[0][1] + "\n" + log[-800:])
+    return failed
+
+
+def pytest_statuses(log):
+    """Like the SWE-bench log parser: a `-rA` summary line is `STATUS name ...` and the name ends at the first space.
+
+    SWE-bench cuts parametrized ids with spaces the same way, so the names match its FAIL_TO_PASS lists."""
+    status = {}
+    for line in log.splitlines():
+        parts = line.replace(" - ", " ").split()
+        if len(parts) >= 2 and parts[0] in ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS"):
+            status[parts[1]] = parts[0]
+    return status
+
+
+def pytest_failures(cmd, patch, spec, repo, envp):
+    """One run over the test files of the test patch. FAIL_TO_PASS must pass; PASS_TO_PASS may also be skipped."""
+    files = [p for p in patch_paths(patch) if p.endswith(".py") and (repo / p).is_file()]
+    if "-rA" not in cmd.split():
+        cmd += " -rA"
+    r = run(["bash", "-c", cmd + " " + " ".join(shlex.quote(f) for f in files)], repo, env=envp)
+    log = r.stdout + r.stderr
+    status = pytest_statuses(log)
+    failed = []
+    for test in spec.get("fail_to_pass", []):
+        if status.get(test) not in ("PASSED", "XFAIL"):
+            failed.append((test, "status: {}".format(status.get(test) or "not in the log")))
+    for test in spec.get("pass_to_pass", []):
+        if status.get(test) not in ("PASSED", "XFAIL", "SKIPPED"):
+            failed.append((test, "status: {}".format(status.get(test) or "not in the log")))
+    if failed:
+        failed[0] = (failed[0][0], failed[0][1] + "\n" + log[-800:])
+    return failed
+
+
+def per_test_failures(cmd, spec, repo, envp):
+    failed = []
+    for raw in spec.get("fail_to_pass", []):
+        test = directive(raw, spec["repo"])
+        r = run(["bash", "-c", cmd + " " + shlex.quote(test)], repo, env=envp)
+        if r.returncode != 0:
+            failed.append((test, (r.stdout + r.stderr)[-800:]))
+    if not failed and spec.get("pass_to_pass"):
+        joined = " ".join(shlex.quote(directive(t, spec["repo"])) for t in spec["pass_to_pass"])
+        r = run(["bash", "-c", cmd + " " + joined], repo, env=envp)
+        if r.returncode != 0:
+            failed.append(("pass_to_pass", (r.stdout + r.stderr)[-800:]))
+    return failed
+
+
+def report(failed, spec):
+    if failed:
+        print("FAIL: {} of {} tests or test groups failed".format(len(failed), len(spec.get("fail_to_pass", [])) + 1))
         for test, out in failed[:3]:
             print(test)
             print(out)
