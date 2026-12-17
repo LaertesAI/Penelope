@@ -1941,11 +1941,25 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     for (k, v) in crate::cursor::child_env() {
         env[k] = json!(v);
     }
+    let tool_list = model["tool_list"]
+        .as_str()
+        .or_else(|| ctx.cfg["main"]["tool_list"].as_str())
+        .unwrap_or("index-hybrid");
+    let system_prompt = if crate::calibrate::indexed_list(tool_list) {
+        env["PENELOPE_TOOL_LIST"] = json!(tool_list);
+        if crate::calibrate::lazy_repair(tool_list) {
+            format!("{}{}", system, crate::calibrate::INDEX_HINT)
+        } else {
+            system.to_string()
+        }
+    } else {
+        system.to_string()
+    };
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
     let allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
     cmd.args(["-p", task, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
-              "--append-system-prompt", system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
+              "--append-system-prompt", &system_prompt, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(&model) { cmd.args(["--effort", level]); }
     // Every tool of the part runs inside the worktree of its cluster. The Claude command itself also starts there,
     // so a tool that writes without a cwd cannot reach the live tree.
@@ -2023,7 +2037,7 @@ fn feedback_block(text: &str) -> String {
 
 fn worker_system(c: &Cluster, p: &Part, model: &Value, feedback: &str, root: &str) -> String {
     format!("You are the {} part of the Penelope cluster {} (slot {}). This is not a subagent: you are one part of a cluster, \
-and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nProject root: {}. A file the task names without a folder belongs in the project root, never under .penelope/.\nWork only on your part. Keep your report concise (at most 20 short lines): changed paths, check results and open items only; never paste raw command logs or long prose. \
+and the cluster has one memory file. The cluster task: {}.\nYour focus: {}.\nModel: {}.\nProject root: {}. A file the task names without a folder belongs in the project root, never under .penelope/.\nWork only on your part. Be concise: no narration before tool calls, use edit instead of full-file write for small changes, keep final answer under 4 lines. Keep your report concise (at most 20 short lines): changed paths, check results and open items only; never paste raw command logs or long prose. \
 Do not start separate agents. If a tool refuses, say so. The validator may send the result back.{}",
             p.name, c.name, p.slot, c.task, if p.task.is_empty() { "the whole task" } else { &p.task },
             part_model_name(p, model), root,

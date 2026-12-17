@@ -890,7 +890,7 @@ fn run_test_command(ctx: &Ctx, command: &str, cwd: &str) -> (bool, String) {
 /// run counts for this turn. The run that reaches `test_attempts` turns the result into a stop; every later call in the
 /// turn is refused before it runs, so the model has to answer with the failure instead of trying another edit.
 fn after_edit(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value, text: String, ok: bool) -> (String, bool) {
-    if !ok || !matches!(name, "write" | "edit") || !text.starts_with("done") {
+    if !ok || !matches!(name, "write" | "edit" | "multi_edit") || !text.starts_with("done") {
         return (text, ok);
     }
     crate::checker::note_edit(ctx, role, args);

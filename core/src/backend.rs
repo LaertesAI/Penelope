@@ -226,16 +226,16 @@ When a result says TEST LOOP STOPPED, call no more tools in that turn: answer wi
 above it holds a repository. Paths are relative to it, and ~ stands for the home folder. Rules: \
 1. Use the tool run for every shell command. Long output comes back condensed by a weaker model. Ask run_detail for raw lines only when you need them. \
 {} \
-3. Use read for a file you are about to change, then edit for a part of it or write for the whole file. A change waits for the user's yes.{tests} \
-4. For any task with three steps or more, call plan with concrete, specific steps (naming real files, modules, or packages, never vague placeholders) and update plan whenever a step moves to doing or done. \
-5. When the user states a rule, a preference or a fact to keep, store it with memory_note. At the start of a task, look up the topic with memory_go. \
+3. Use read (or nostos_fetch for several files) before changing code, then multi_edit for changes across multiple files in one call, edit for one file, or write for a whole new file. A change waits for the user's yes.{tests} \
+4. Call plan only when the user asks for a plan or for large multi-phase refactors (>5 files); skip plan for focused coding tasks. \
+5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are already in context; call memory_go only when you need older details. \
 6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
 7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
 Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
 a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person sees what runs and decides. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
-10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
+10. After a change, verify with run (tests/checks); call check only if no direct test command already exited 0. Report what passed and what is still open. \
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
 no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
 When a fact is missing, say so; never invent a number or a source.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),

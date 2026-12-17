@@ -153,11 +153,18 @@ fn with_read_hint(text: String, more: Option<usize>) -> String {
     }
 }
 
+/// Set by the MCP server when the client takes Mitos attachments: a long result then leaves as a link, which the
+/// client reads in ranges, so `read` returns every line it was asked for and no cap cuts it.
+pub static READ_UNCAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The most characters of numbered lines one `read` returns.
 const READ_OUTPUT_MAX: usize = 12_000;
 
 /// Cuts numbered lines at `READ_OUTPUT_MAX` characters (at least one line stays). Returns the next line to read when it cut.
 fn cap_read_output(body: &mut Vec<String>, first: usize) -> Option<usize> {
+    if READ_UNCAPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let mut used = 0usize;
     let mut keep = body.len();
     for (n, line) in body.iter().enumerate() {
@@ -1368,6 +1375,136 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
 }
 
+/// One file entry for `multi_edit`.
+pub struct FileEdits {
+    pub path: String,
+    pub edits: Vec<Replacement>,
+}
+
+/// Apply replacements across multiple files atomically: validates every file and replacement in memory first,
+/// checks permissions once for the batch, and writes all files only if every edit succeeds.
+pub fn multi_edit(ctx: &Ctx, files: &[FileEdits], cwd: &str) -> String {
+    if files.is_empty() {
+        return "nothing to do: give a non-empty files list with path and edits per entry".to_string();
+    }
+    let session = ctx.cfg["_session"].as_str().map(String::from);
+
+    struct Prepared {
+        path: PathBuf,
+        text: String,
+        after: String,
+        crlf: bool,
+        summary: String,
+        diff: String,
+    }
+
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(files.len());
+    for (file_idx, fe) in files.iter().enumerate() {
+        let (path_owned, cwd_owned);
+        let (path, eff_cwd) = if crate::isolated::active(ctx) {
+            match crate::isolated::redirect_path(ctx, session.as_deref(), &fe.path, cwd) {
+                Ok((p, c)) => { path_owned = p; cwd_owned = c; (path_owned.as_str(), cwd_owned.as_str()) }
+                Err(e) => return format!("file {} ({}): {}", file_idx + 1, fe.path, e),
+            }
+        } else { (fe.path.as_str(), cwd) };
+        let p = resolve(path, eff_cwd);
+        if let Err(refusal) = check_blob_path("written", &p) {
+            return format!("file {} ({}): {}", file_idx + 1, show(&p), refusal);
+        }
+        let real = real_target(&p);
+        if let Some(refusal) = target_policy_refusal(ctx, "written:", &p, &real) {
+            return format!("file {} ({}): {}", file_idx + 1, show(&p), refusal);
+        }
+        if crate::autoroute::is_state_path(&p) || crate::toolscan::is_state_path(&p) {
+            return format!("file {} ({}): NOT written: {} is in the state folder of Penelope.", file_idx + 1, show(&p), show(&p));
+        }
+        if let Some(refusal) = crate::protect::path_refusal(ctx, &p) {
+            return format!("file {} ({}): {}", file_idx + 1, show(&p), refusal);
+        }
+        let raw = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) => return format!("file {} ({}): cannot read {}: {}{}", file_idx + 1, show(&p), show(&p), e, blob_missing_file_hint()),
+        };
+        if fe.edits.is_empty() {
+            return format!("file {} ({}): nothing to do: edits list is empty. NOT changed, no file in this batch was modified.", file_idx + 1, show(&p));
+        }
+        let crlf = raw.contains("\r\n") && raw.matches('\n').count() == raw.matches("\r\n").count();
+        let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        let normalized: Vec<Replacement>;
+        let replacements = if crlf {
+            normalized = fe.edits.iter().map(|(o, n, a)| (o.replace("\r\n", "\n"), n.replace("\r\n", "\n"), *a)).collect();
+            &normalized[..]
+        } else {
+            &fe.edits[..]
+        };
+        let (mut after, mut places) = (text.clone(), 0usize);
+        for (i, (old, new, all)) in replacements.iter().enumerate() {
+            let loc = format!("file {} ({}), edit {} of {}: ", file_idx + 1, show(&p), i + 1, replacements.len());
+            let unchanged = " NOT changed, no file in this batch was modified.";
+            if old.is_empty() || old == new {
+                return format!("{}nothing to do: the old text is empty or equal to the new text.{}", loc, unchanged);
+            }
+            let count = after.matches(old.as_str()).count();
+            if count == 0 {
+                match near_match(&after, old, new) {
+                    Near::One(t) => {
+                        places += 1;
+                        after = format!("{}{}{}", &after[..t.start], t.new, &after[t.end..]);
+                        continue;
+                    }
+                    Near::Many(at) => {
+                        let total = at.len();
+                        let at: Vec<String> = at.iter().take(5).map(|n| n.to_string()).collect();
+                        return format!("{}the old text does not occur in {} exactly, and ignoring leading whitespace it matches {} places (lines {}). Add surrounding lines until it matches one place.{}",
+                                       loc, show(&p), total, at.join(", "), unchanged);
+                    }
+                    Near::None => {}
+                }
+                return format!("{}the old text does not occur in {}. Read the file and copy the lines exactly.{}", loc, show(&p), unchanged);
+            }
+            if count > 1 && !all {
+                return format!("{}the old text occurs {} times in {}. Add surrounding lines until it occurs once, or set all to true.{}", loc, count, show(&p), unchanged);
+            }
+            places += count;
+            after = after.replace(old.as_str(), new);
+        }
+        if let Some(refusal) = masks_added(ctx, &text, &after, &p) {
+            return format!("file {} ({}): {}", file_idx + 1, show(&p), refusal);
+        }
+        let summary = format!("{} ({} {})", show(&p), places, if places == 1 { "place" } else { "places" });
+        let diff = format!("--- {}\n{}", show(&p), diff_text(&text, &after));
+        prepared.push(Prepared { path: p, text, after, crlf, summary, diff });
+    }
+
+    let batch_what = format!(
+        "multi_edit {} files ({})",
+        prepared.len(),
+        prepared.iter().map(|p| p.summary.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    let combined_diff = prepared.iter().map(|p| p.diff.as_str()).collect::<Vec<_>>().join("\n");
+    let all_in_worktree = ctx.cfg["edit_policy"].as_str() == Some("worktree")
+        && prepared.iter().all(|p| crate::isolated::is_in_turn_worktree(ctx, &p.path));
+    if !all_in_worktree {
+        if let Some(refusal) = permit(ctx, &batch_what, cwd, &prepared[0].path, &combined_diff) {
+            return refusal;
+        }
+    }
+
+    for item in &prepared {
+        keep_for_undo(ctx, &item.path, &batch_what);
+        let level = crate::gates::edit_level(ctx, &item.path);
+        let out = if item.crlf { item.after.replace('\n', "\r\n") } else { item.after.clone() };
+        if let Err(e) = fs::write(&item.path, out) {
+            return format!("cannot write {}: {}", show(&item.path), e);
+        }
+        crate::gates::note(ctx, &item.path, level);
+        record_edit(&item.path, &item.text, &item.after);
+        let _ = crate::repomap::refresh_file(ctx, &item.path, cwd);
+    }
+
+    format!("done: {}", batch_what)
+}
+
 /// True if `text` matches a pattern with `*` (any characters but `/`), `**` (any characters) and `?` (one character).
 pub fn glob(pattern: &str, text: &str) -> bool {
     fn go(p: &[char], t: &[char]) -> bool {
@@ -1651,7 +1788,7 @@ pub fn grep(ctx: &Ctx, text: &str, dir: &str, files: &str, regex: bool, cwd: &st
     }
     let fold = !text.chars().any(char::is_uppercase);
     let needle = if fold { text.to_lowercase() } else { text.to_string() };
-    let (mut hits, mut total, mut in_files) = (Vec::new(), 0usize, 0usize);
+    let (mut hits, mut shown_hits, mut total, mut in_files) = (Vec::new(), 0usize, 0usize, 0usize);
     let (mut skipped_large, mut skipped_blocked) = (0usize, 0usize);
     let (list, capped_walk): (Vec<(String, PathBuf)>, bool) = if root.is_file() {
         let fname = root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1689,6 +1826,7 @@ pub fn grep(ctx: &Ctx, text: &str, dir: &str, files: &str, regex: bool, cwd: &st
         }
         let body = String::from_utf8_lossy(&bytes);
         let mut found = false;
+        let mut file_hits: Vec<String> = Vec::new();
         for (i, line) in body.lines().enumerate() {
             let hit = match &pattern {
                 Some(r) => r.is_match(line),
@@ -1697,15 +1835,19 @@ pub fn grep(ctx: &Ctx, text: &str, dir: &str, files: &str, regex: bool, cwd: &st
             if hit {
                 total += 1;
                 found = true;
-                if hits.len() < 80 {
-                    hits.push(format!(
-                        "{}:{}: {}",
-                        if rel.is_empty() { show(&path) } else { rel.clone() },
+                if shown_hits < 80 {
+                    shown_hits += 1;
+                    file_hits.push(format!(
+                        "  {}: {}",
                         i + 1,
                         grep_line_snippet(line, &needle, fold, pattern.as_ref())
                     ));
                 }
             }
+        }
+        if !file_hits.is_empty() {
+            hits.push(if rel.is_empty() { show(&path) } else { rel.clone() });
+            hits.extend(file_hits);
         }
         in_files += found as usize;
     }
@@ -2093,9 +2235,9 @@ mod tests {
         let cwd = dir.to_string_lossy().to_string();
         assert!(write(&ctx, "src/a.rs", "fn alpha() {}\npub fn beta(x: u32) {}\nlet fn_like = 3;\nFN SHOUT\n", &cwd).starts_with("done"));
         let hits = grep(&ctx, r"^(pub )?fn \w+\(", "", "*.rs", true, &cwd);
-        assert!(hits.starts_with("2 lines in 1 files match") && hits.contains("src/a.rs:1: fn alpha() {}") && hits.contains("src/a.rs:2: pub fn beta"), "{}", hits);
+        assert!(hits.starts_with("2 lines in 1 files match") && hits.contains("src/a.rs\n  1: fn alpha() {}\n  2: pub fn beta"), "{}", hits);
         assert!(grep(&ctx, r"^(pub )?fn \w+\(", "", "*.rs", false, &cwd).starts_with("no line holds"));          // plain text stays the default
-        assert!(grep(&ctx, r"(?i)^fn shout$", "", "", true, &cwd).contains("src/a.rs:4: FN SHOUT"));
+        assert!(grep(&ctx, r"(?i)^fn shout$", "", "", true, &cwd).contains("src/a.rs\n  4: FN SHOUT"));
         assert!(grep(&ctx, r"^fn shout$", "", "", true, &cwd).starts_with("no line matches"));
         let bad = grep(&ctx, "fn (", "", "", true, &cwd);
         assert!(bad.starts_with("NOT searched") && bad.contains("no valid regular expression"), "{}", bad);
@@ -2122,7 +2264,7 @@ mod tests {
         assert!(fs::read_to_string(dir.join("src/a.txt")).unwrap().starts_with("one\nzwei\n"));
         assert!(find("*.txt", "", &cwd).contains("src/a.txt") && find("*.rs", "", &cwd).starts_with("no file"));
         let hits = grep(&ctx, "zwei", "", "*.txt", false, &cwd);
-        assert!(hits.contains("src/a.txt:2: zwei") && hits.starts_with("1 lines in 1 files"), "{}", hits);
+        assert!(hits.contains("src/a.txt\n  2: zwei") && hits.starts_with("1 lines in 1 files"), "{}", hits);
         assert!(grep(&ctx, "token", "", "", false, &cwd).contains("[masked:secret]"));
         assert!(write(&ctx, "src/deep/b.rs", "use x;\n\npub fn one() {\n    let fn_like = 1;\n}\n\nstruct Two;\n", &cwd).starts_with("done"));
         let listing = tree("", 2, &cwd);
@@ -2313,7 +2455,7 @@ mod tests {
         let files: Vec<&str> = found.lines().skip(1).collect();
         assert_eq!(files, vec![".gitignore", "a.rs", "docs/a/final.md", "keep.log", "sub/.gitignore", "sub/secret.txt", "sub/shown.txt"], "{}", found);
         let hits = grep(&ctx, "needle", "", "", false, &cwd);
-        assert!(hits.contains("a.rs:1") && hits.contains("keep.log:1") && hits.contains("sub/shown.txt:1"), "{}", hits);
+        assert!(hits.contains("a.rs\n  1:") && hits.contains("keep.log\n  1:") && hits.contains("sub/shown.txt\n  1:"), "{}", hits);
         for ignored in ["run.log", "build/", "src/build", "docs/a/draft.md", "out/", "local.txt"] {
             assert!(!hits.contains(ignored), "{} was searched: {}", ignored, hits);
         }
@@ -2641,6 +2783,42 @@ mod tests {
         assert!(check_blob_command("wc -c notes.txt", "").is_ok());
         assert!(check_blob_command("grep -e foo notes.txt > /dev/null", "").is_ok());
         assert!(check_blob_command("cat < notes.txt > out.txt", "").is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_edit_applies_atomically_and_reports_exact_failure() {
+        let (ctx, dir) = ctx("multi-edit", "all");
+        let cwd = dir.to_string_lossy().to_string();
+        assert!(write(&ctx, "a.rs", "fn foo() -> i32 { 1 }\n", &cwd).starts_with("done"));
+        assert!(write(&ctx, "b.rs", "fn bar() -> i32 { 2 }\n", &cwd).starts_with("done"));
+
+        // Failing second file must leave first file untouched.
+        let bad = multi_edit(
+            &ctx,
+            &[
+                FileEdits { path: "a.rs".into(), edits: one("1", "10") },
+                FileEdits { path: "b.rs".into(), edits: one("NONEXISTENT", "20") },
+            ],
+            &cwd,
+        );
+        assert!(bad.contains("file 2") && bad.contains("edit 1 of 1") && bad.contains("no file in this batch was modified"), "{bad}");
+        assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), "fn foo() -> i32 { 1 }\n");
+        assert_eq!(fs::read_to_string(dir.join("b.rs")).unwrap(), "fn bar() -> i32 { 2 }\n");
+
+        // Valid multi-file batch applies cleanly in one call.
+        let ok = multi_edit(
+            &ctx,
+            &[
+                FileEdits { path: "a.rs".into(), edits: one("{ 1 }", "{ 10 }") },
+                FileEdits { path: "b.rs".into(), edits: one("{ 2 }", "{ 20 }") },
+            ],
+            &cwd,
+        );
+        assert!(ok.starts_with("done: multi_edit 2 files"), "{ok}");
+        assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), "fn foo() -> i32 { 10 }\n");
+        assert_eq!(fs::read_to_string(dir.join("b.rs")).unwrap(), "fn bar() -> i32 { 20 }\n");
 
         let _ = fs::remove_dir_all(&dir);
     }
