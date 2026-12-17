@@ -222,3 +222,26 @@ Quelle: [`BENCHMARK-2026-12-11.md`](BENCHMARK-2026-12-11.md). Cloud-Provider in 
 - Penelope braucht 18 % länger und schreibt 30 % mehr Ausgabe als Claude Code.
 - Claude Code hat kein Rundenlimit (die Version 2.1.323 kennt `--max-turns` nicht), Penelope stoppt nach 12 Runden.
 - Claude Codes eigene Rechnung (`total_cost_usd`) ergab 1,151 USD ± 0,018 je Runde. Sie nutzt andere Preise und ist hier nicht verglichen.
+
+### 5. SWE-bench Lite: Claude Code gegen Penelope Monolith gegen Penelope Triangle-Modus, gleiches Modell `Sonnet` (2026-12-17)
+15 Aufgaben aus SWE-bench Lite (Liste: `cli/tests/data/eval/swebench_lite15_ids.txt`), 3 Runden, Prüfung mit `swebench_check.py` nach Penelope#181. Jede Aufgabe ist mit der Referenzlösung aus `princeton-nlp/SWE-bench_Lite` geprüft: an der Basis fällt sie durch, mit der Referenzlösung besteht sie (15 von 15). Skript: `cli/tests/data/eval/swebench_claude_vs_penelope.py`. Rohdaten, 135 Zeilen: `docs/bench/2026-12-17-swebench-lite-claude-vs-penelope.jsonl`.
+
+- Claude Code: `claude -p --model sonnet --effort high --strict-mcp-config` ohne MCP-Server, in einem git worktree am `base_commit`, derselbe Aufgabentext wie `penelope eval`.
+- Penelope Monolith: `penelope eval --setup large`, Stand 20c0822 (#179 und #180). Reihenfolge der Arme wechselt je Runde (C P, P C, C P).
+- Penelope Triangle-Modus: `penelope eval --setup triangle`, Stand #182 vor den Review-Fixes zur Buchung (die Fixes betreffen den Chat-Pfad und HTTP-Slots, gemessen wurde nur claude-cli). Sonnet orchestriert, Haiku steht für `telemach_code` bereit. Eigener Lauf nach den beiden anderen Armen.
+- Kosten: eine Formel für alle Arme, Eingabe und Cache-Schreiben 2 €, Cache-Lesen 0,2 €, Ausgabe 10 € je Million Tokens.
+
+| Mittel ± Abweichung über 3 Runden | Claude Code | Penelope Monolith | Penelope Triangle-Modus |
+|---|---:|---:|---:|
+| gelöst | 41 / 45 | 41 / 45 | **42 / 45** |
+| Eingabe + Cache-Schreiben | 406.502 ± 8.308 | 153.408 ± 7.392 | **144.817 ± 6.010** |
+| Cache-Lesen | 3.614.218 ± 225.305 | 2.179.480 ± 164.934 | **2.010.879 ± 306.986** |
+| Ausgabe | **34.217 ± 1.154** | 52.751 ± 4.144 | 47.151 ± 1.567 |
+| Kosten | 1,878 € ± 0,067 | 1,270 € ± 0,089 | **1,163 € ± 0,085** |
+| Zeit | 513 s ± 184 (Modell) | 803 s ± 102 (mit Prüfung) | 520 s ± 21 (Modell) |
+
+- Der Triangle-Modus kostet 38,1 % weniger als Claude Code, der Monolith 32,4 % weniger. Beide lösen mindestens so viele Aufgaben.
+- Haiku lief im Triangle-Modus kein einziges Mal: Der Router ordnet SWE-Aufgaben als Änderung an bestehendem Code ein, und Sonnet schrieb jeden Fix selbst. Der Abstand zum Monolithen kommt aus weniger Lesen und weniger Ausgabe in diesem Modus, nicht aus Delegation.
+- Die Zeit des Monolithen enthält Worktree und verborgene Prüfung (etwa 157 s je Runde); seit #182 speichert `penelope eval` die Modellzeit getrennt (`model_ms`). Mit Modellzeit liegt der Triangle-Modus gleichauf mit Claude Code.
+- Penelope schreibt 38 bis 54 % mehr Ausgabe als Claude Code, am meisten beim Monolithen bei `django__django-15738` (27.001 gegen 12.249 Tokens je Lauf).
+- `django__django-16229`: Monolith 0 von 3, Triangle-Modus 2 von 3, Claude Code 2 von 3. Der Monolith schrieb dort keinen Reproduktionstest.
