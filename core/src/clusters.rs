@@ -1342,21 +1342,27 @@ pub fn prompt_notes_text(dir: &Path, start: &str, hops: usize) -> String {
 /// The validator sees every open or confirmed note, never a stale one. The full `memory.md` stays the human log.
 fn validator_notes_text(ctx: &Ctx, id: &str) -> String {
     let notes = match crate::notes::load_dir(&notes_dir(ctx, id)) { Ok(n) => n, Err(_) => return String::new() };
+    let dir = notes_dir(ctx, id);
     let live: Vec<crate::notes::Note> = notes.into_iter().filter(|n| n.status != crate::notes::Status::Stale)
-        .map(|mut n| { n.body = clip_note_body(&n.body, VALIDATOR_NOTE_CHARS); n }).collect();
+        .map(|mut n| { let file = dir.join(format!("{}.md", n.name)); n.body = clip_note_body(&n.body, &file.display().to_string()); n }).collect();
     let refs: Vec<&crate::notes::Note> = live.iter().collect();
     crate::notes::text(&refs)
 }
 
-/// The longest part of one note the validator prompt carries. The whole of all notes stays under 12,000 characters.
-const VALIDATOR_NOTE_CHARS: usize = 1_200;
+/// What the validator prompt carries of one note: the first 300 characters (the task) and the last 900 (the results of
+/// the checks stand at the end). The whole of all notes stays under 12,000 characters.
+const NOTE_HEAD_CHARS: usize = 300;
+const NOTE_TAIL_CHARS: usize = 900;
 
-/// The start of a note body, cut at `max` characters with a hint that the rest is in the note file.
-fn clip_note_body(body: &str, max: usize) -> String {
+/// The start and the end of a note body, with the cut named between them: how many characters are left out and the
+/// file that holds the full note.
+fn clip_note_body(body: &str, file: &str) -> String {
     let body = body.trim();
-    if body.chars().count() <= max { return body.to_string(); }
-    let head: String = body.chars().take(max).collect();
-    format!("{}\n[cut: {} more characters in the note file]", head.trim_end(), body.chars().count() - max)
+    let total = body.chars().count();
+    if total <= NOTE_HEAD_CHARS + NOTE_TAIL_CHARS { return body.to_string(); }
+    let head: String = body.chars().take(NOTE_HEAD_CHARS).collect();
+    let tail: String = body.chars().skip(total - NOTE_TAIL_CHARS).collect();
+    format!("{}\n[cut: {} characters, full note at {}]\n{}", head.trim_end(), total - NOTE_HEAD_CHARS - NOTE_TAIL_CHARS, file, tail.trim_start())
 }
 
 fn scores_path(ctx: &Ctx) -> PathBuf {
@@ -5871,6 +5877,7 @@ that fails before the fix, and run cargo test for the billing module before you 
         let p = profile(&ctx, "solo").unwrap();
         let c = new_cluster(&ctx, &p, "vnotes", "task", None, Vec::new(), 0).unwrap();
         let big = format!("START-OF-NOTE {} END-OF-NOTE", "evidence line with details\n".repeat(150));
+        let file = notes_dir(&ctx, &c.id).join("one.md").display().to_string();
         for name in ["one", "two", "three"] {
             let note = crate::notes::Note { name: name.to_string(), source: "test".to_string(), date: "2026-12-17".to_string(),
                 status: crate::notes::Status::Open, body: big.clone(), links: Vec::new(), level: 2, hash: String::new() };
@@ -5878,9 +5885,10 @@ that fails before the fix, and run cargo test for the billing module before you 
         }
         let text = validator_notes_text(&ctx, &c.id);
         assert_eq!(text.matches("START-OF-NOTE").count(), 3, "every note keeps its start");
-        assert!(!text.contains("END-OF-NOTE") && text.contains("[cut: "), "{}", text.chars().take(600).collect::<String>());
-        assert!(text.chars().count() < 3 * 1_400, "{} characters", text.chars().count());
-        assert_eq!(clip_note_body("short", 1_200), "short");
+        assert_eq!(text.matches("END-OF-NOTE").count(), 3, "every note keeps its end, where the checks stand");
+        assert!(text.contains(&format!("characters, full note at {}]", file)), "the cut names the real file {}: {}", file, text.chars().take(900).collect::<String>());
+        assert!(text.chars().count() < 3 * (1_200 + file.len() + 200), "{} characters", text.chars().count());
+        assert_eq!(clip_note_body("short", "/x.md"), "short");
         let _ = fs::remove_dir_all(&dir);
     }
 
