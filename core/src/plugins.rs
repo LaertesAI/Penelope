@@ -2103,7 +2103,7 @@ pub fn skill_index_compact(ctx: &Ctx) -> String {
     let reg = active(ctx);
     let mut out = String::new();
     for (name, description) in crate::skills::list(ctx) {
-        out.push_str(&format!("- {}: {} (learned here)\n", name, description));
+        out.push_str(&format!("- {}: {} (learned here)\n", name, description.chars().take(90).collect::<String>()));
     }
     let names: Vec<&str> = reg["plugins"].as_array().unwrap().iter()
         .flat_map(|p| p["skills"].as_array().unwrap().iter()).filter_map(|s| s["name"].as_str()).collect();
@@ -2638,6 +2638,20 @@ mod tests {
         assert_eq!(allowed(&ctx), vec!["mcp__demo_notes-db__*", "mcp__demo_notes-web-search__*"]);
         assert!(add(&ctx, &plugin.to_string_lossy()).contains("tools allowed") && list(&ctx).contains("· tools allowed"));
         assert!(set_allow(&ctx, "demo.notes", false).contains("denied") && allowed(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_learned_skill_shows_at_most_90_characters_of_its_description_in_the_prompt_index() {
+        let dir = std::env::temp_dir().join(format!("penelope-skillidx-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let long = format!("Fix the flaky build {}END", "step ".repeat(30));
+        crate::skills::write(&ctx, "flaky-build", &long, "Run the build twice and compare the logs.").unwrap();
+        let index = skill_index_compact(&ctx);
+        println!("MEASURE skill index line: {} bytes for a description of {}", index.len(), long.len());
+        assert!(index.contains("flaky-build: Fix the flaky build") && !index.contains("END") && index.contains("(learned here)"), "{}", index);
+        assert!(index.len() < 140, "{}", index.len());
         let _ = fs::remove_dir_all(&dir);
     }
 
