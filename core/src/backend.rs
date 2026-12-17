@@ -236,11 +236,10 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 Build these yourself when they fit: a job that repeats on a schedule becomes a factory (factory_new, least permissions, but shell: allow when the goal needs a command such as a hash, a count or git, and web: allow when it reads pages; never ask, a timer run cannot answer and refuses); a job of several agents in fixed steps becomes a workflow (workflow_new, then workflow_run); \
 a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person sees what runs and decides. Offer it in one sentence or ask with ask_user first when the fit is unsure. \
 10. After a change, hand the claim and the command output to check. Report what passed and what is still open. \
-11. Answer briefly: never write filler narration like 'I am reading the file now' before tool calls — call tools directly without preamble, never echo raw tool output or diffs, and prefer short bullets over long paragraphs. Today is {today} (UTC). \
-12. Write plainly in the language of the user: the first sentence answers, claims carry a number or a name, no em dashes, \
-no filler opening and no closing offer. When a fact is missing, say so; never invent a number or a source.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
-            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" },
-            today = &crate::sessions::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))[..10])
+11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
+no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
+When a fact is missing, say so; never invent a number or a source.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
 }
 
 /// What one turn of the claude command reports, read line by line.
@@ -440,6 +439,13 @@ fn mcp_server_gone(pidfile: &std::path::Path) -> bool {
 const TOOLS_DOWN: &str = "Penelope's tools did not start: the claude command reports the MCP server penelope as failed, also in a new process. \
 The turn was stopped before the model answered without them. Restart Penelope; if it happens again, run `penelope doctor`.";
 
+/// The tool list of a claude command turn. Set in `main.tool_list` it stays as set (also "full"). Unset, a long list of
+/// tools goes out as index entries like in the API path (`calibrate::with_default_tool_list`), so the command does not
+/// read about 100 full schemas in every new process.
+fn claude_tool_list(main: &Value, tool_count: usize) -> String {
+    crate::calibrate::with_default_tool_list(main, tool_count)["tool_list"].as_str().unwrap_or("full").to_string()
+}
+
 /// True when the request needs the screen tools. Without it the ScreenCodec server is not started: a process per
 /// turn that costs about a second. A turn that used the screen keeps it for the rest of the session. Config
 /// `screencodec.always: true` starts it every time.
@@ -454,6 +460,11 @@ fn screen_wanted(cfg: &Value, user: &str) -> bool {
      "click", "klick", "cursor", "mouse", "maus", "desktop", "window", "fenster", "picture", "image", "bild", "foto", "photo", "seite", "tab ", "scroll",
      "look at", "schau", "zeig", "tippe", "drücke", "drücken", "öffne", "oeffne", "open "]
         .iter().any(|k| text.contains(k))
+}
+
+/// The date of today as YYYY-MM-DD, UTC.
+fn today_utc() -> String {
+    crate::sessions::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))[..10].to_string()
 }
 
 /// The context of one request, between two markers that a note cannot forge: the origin line says that Penelope wrote
@@ -595,6 +606,9 @@ pub struct Chat {
     screen_missing: bool,
     /// True once a turn of this session used the screen tools: the ScreenCodec server stays on.
     screen_used: bool,
+    /// The date (UTC) that the last request told the model. The system prompt carries no date, so it stays the same
+    /// from day to day; a request says the date when it is new to the session.
+    last_date: String,
     /// The work mode of this chat (`modes.rs`): chat, work, agents or code. Empty runs without a mode.
     pub mode: String,
     /// True in a front end that shows clarifying questions next to the chat (the desktop, the TUI): a vague first
@@ -688,7 +702,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, last_date: String::new(), inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -758,6 +772,9 @@ impl Chat {
         }
         let started = std::time::Instant::now();
         let out = self.turn_with_inner(ctx, user, memory, on);
+        if out.is_err() {
+            self.last_date.clear();          // a failed turn leaves no exchange: the next one tells the date again
+        }
         crate::reports::slow_turn(started.elapsed().as_secs());
         if let Some(id) = &self.session {
             let state = match &out {
@@ -990,6 +1007,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
         }
         let mut dynamic = String::new();
+        let today = today_utc();
+        if self.last_date != today {
+            dynamic.push_str(&format!("Today is {} (UTC).\n\n", today));
+            self.last_date = today;
+        }
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
         // The memory lines come first: in API mode the initial digest is pinned into `stable` so `system` stays
         // byte-identical across turns; any mid-session change flows into the trailing user-message envelope.
@@ -1355,7 +1377,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()));
         let system = if stream || dynamic.is_empty() { stable.to_string() } else { format!("{}\n\n{}", stable, dynamic) };
         // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
-        let list = ctx.cfg["main"]["tool_list"].as_str().unwrap_or("full").to_string();
+        let list = claude_tool_list(&ctx.cfg["main"], allowed.len());
         let system = if crate::calibrate::indexed_list(&list) {
             servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
             if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
@@ -1606,7 +1628,23 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 Err(e) => return Err(format!("this session is stored in the format {} and the main model now uses {} ({}). Start a new session.", self.history_kind, kind, e)),
             }
         }
-        let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) };
+        let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
+        full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        // A full list leaves out the two big screen schemas for a request that has nothing to do with the screen. A call of
+        // them still goes through (`hidden_screen`), so no tool is out of reach; an index list shows them as one line anyway.
+        let mut hidden_screen: Vec<String> = Vec::new();
+        if !(self.screen_used || screen_wanted(&ctx.cfg, user))
+            && !crate::calibrate::indexed_list(crate::calibrate::with_default_tool_list(m, full.len())["tool_list"].as_str().unwrap_or("full")) {
+            hidden_screen = full.iter().filter_map(|t| t["name"].as_str()).filter(|n| crate::route::SCREEN_TOOLS.contains(n)).map(String::from).collect();
+            full.retain(|t| !hidden_screen.iter().any(|h| Some(h.as_str()) == t["name"].as_str()));
+        }
+        let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
+        let system = system.as_str();
+        // The system prompt and the tool schemas are part of every request, so they count toward the compaction threshold.
+        let overhead = crate::compact::overhead_tokens(system, &tools);
+        let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan_with(ctx, &self.history, self.context_tokens, self.compacted, overhead) };
         if plan == crate::compact::Plan::Compact {
             // Over `compact_at` percent of route_context_limit: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
@@ -1638,12 +1676,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 self.compacted = Some(crate::compact::mark(&self.history));
             }
         }
-        let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
-        full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
-        let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
-        let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
-        let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
-        let system = system.as_str();
         // Context preflight (Ablauf 4): the first request carries system prompt +
         // tool schemas + history. When that total is over the route limit, compact
         // or clip *before* the provider answers with 400 context-length exceeded.
@@ -1654,7 +1686,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if total > limit {
                 on(Event::ToolStart { id: "preflight".to_string(), name: "compact".to_string(), detail: format!("history plus schemas over the limit of {} tokens", limit) });
                 crate::compact::clip_old_results(&mut self.history, true);
-                if crate::compact::plan(ctx, &self.history, self.context_tokens, self.compacted) == crate::compact::Plan::Compact {
+                if crate::compact::plan_with(ctx, &self.history, self.context_tokens, self.compacted, overhead) == crate::compact::Plan::Compact {
                     match crate::compact::compact(ctx, &self.history) {
                         Ok((shorter, summary)) => {
                             let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
@@ -1675,7 +1707,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         let user_envelope = wrap_context(dynamic, user);
-        self.history.push(crate::llm::user_message(&with_messages(&block, &user_envelope)));          // the messages stay in the history for later turns
+        let sent_text = with_messages(&block, &user_envelope);
+        self.history.push(crate::llm::user_message(&sent_text));          // the messages of other sessions stay in the history; the envelope is cut after the turn
         self.history_kind = kind.clone();
         let mut usage = crate::llm::Usage::default();
         let mut history = std::mem::take(&mut self.history);
@@ -1701,6 +1734,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let steer_queue = Arc::clone(&self.steer);
         let last_call_sig = std::cell::RefCell::new(String::new());
         let repeat_calls = std::cell::Cell::new(0usize);
+        let screen_called = std::cell::Cell::new(false);
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
@@ -1730,6 +1764,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     (*events.borrow_mut())(Event::ToolEnd { id: call.id.clone(), ok: false, summary: first_line(&msg), path: None, added: None, removed: None, diff: None });
                     return (msg, false);
                 }
+                if hidden_screen.iter().any(|n| n == &call.name) {
+                    screen_called.set(true);          // the next turns list the screen tools with their schemas
+                }
                 let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
                     .flatten();
@@ -1748,7 +1785,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                             res
                         }
                     }
-                } else if allowed_names.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
+                } else if allowed_names.iter().any(|n| n == &call.name) || hidden_screen.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
                     if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip" | "triangle_build") {
                         read_cache.borrow_mut().clear();
                     }
@@ -1816,7 +1853,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
         self.history = history;
+        // The envelope (repo pack, skill hits, git line, notes) belongs to this request only: the stored history keeps the
+        // request itself and the messages of other sessions, so the next turns do not pay for the envelope again.
+        if self.history.get(before).map(|m| m["role"] == "user" && m["content"].as_str() == Some(sent_text.as_str())).unwrap_or(false) {
+            self.history[before] = crate::llm::user_message(&with_messages(&block, user));
+        }
         self.read_cache = read_cache.into_inner();
+        self.screen_used |= screen_called.get();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
         self.input_tokens += usage.tokens_in;
         self.cached_tokens += usage.cached;
@@ -2287,6 +2330,87 @@ done
     }
 
     #[test]
+    fn the_context_envelope_goes_out_with_its_request_and_is_not_stored_in_the_history() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("first", 50), answer("second", 60)]);
+        let (ctx, dir) = api_ctx("envelope-history", &address);
+        let mut chat = Chat::new();
+        chat.turn_with(&ctx, "first request", "NOTE-ENVELOPE-MARK", &mut |_| {}).unwrap();
+        chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "the turn itself carries the envelope");
+        assert!(!seen[1].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "{}", seen[1].body["messages"]);
+        assert!(seen[1].body["messages"].to_string().contains("first request"));
+        assert!(!chat.history.iter().any(|m| m["content"].to_string().contains("[Penelope context")), "{:?}", chat.history);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_claude_command_gets_the_index_list_by_default_and_full_only_when_set() {
+        assert_eq!(claude_tool_list(&json!({"kind": "claude-cli"}), 100), "index-hybrid");
+        assert_eq!(claude_tool_list(&json!({"tool_list": "full"}), 100), "full", "an explicit full stays full");
+        assert_eq!(claude_tool_list(&json!({"tool_list": "index"}), 100), "index");
+        assert_eq!(claude_tool_list(&json!({}), 12), "full", "a short list needs no index");
+        // size of what the command reads at the start of a process
+        let specs = crate::spec::list();
+        let full: usize = crate::calibrate::shape_tools(&json!({"tool_list": "full"}), specs.clone(), String::new()).0.iter().map(|t| t.to_string().len()).sum();
+        let shaped: usize = crate::calibrate::shape_tools(&json!({"tool_list": "index-hybrid"}), specs.clone(), String::new()).0.iter().map(|t| t.to_string().len()).sum();
+        println!("MEASURE tool list claude-cli: {} specs, full {} bytes, index-hybrid {} bytes", specs.len(), full, shaped);
+        assert!(shaped * 2 < full, "{} against {}", shaped, full);
+    }
+
+    #[test]
+    fn the_stable_system_prompt_holds_no_date_and_the_request_tells_it_once_a_day() {
+        let (address, seen) = crate::llm::fake::serve(vec![answer("one", 50), answer("two", 60)]);
+        let (ctx, dir) = api_ctx("date-dynamic", &address);
+        let today = today_utc();
+        let rules = rules(&ctx);
+        println!("MEASURE rules(): {} bytes", rules.len());
+        assert!(!rules.contains("Today is") && !rules.contains(&today), "{}", rules);
+        assert!(rules.contains("11. Answer briefly and plainly") && !rules.contains("12. Write plainly"), "rules 11 and 12 are one rule");
+        let mut chat = ctx_chat_in_mode(&ctx, "chat");
+        assert!(!chat.contains("Today is"), "{}", chat);
+        chat.clear();
+        let mut c = Chat::new();
+        c.turn_with(&ctx, "first request", "", &mut |_| {}).unwrap();
+        c.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap();
+        let seen = seen.lock().unwrap();
+        let (a, b) = (seen[0].body["messages"].to_string(), seen[1].body["messages"].to_string());
+        let system = seen[0].body["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(!system.contains(&today), "the system prompt carries no date");
+        assert!(a.matches(&format!("Today is {} (UTC)", today)).count() == 1, "first request names the date: {}", a);
+        assert!(b.matches("Today is").count() == 0, "the envelope was not stored, and the second request does not repeat the date: {}", b);
+        assert_eq!(seen[1].body["messages"][0]["content"], seen[0].body["messages"][0]["content"], "system prompt is the same in both turns");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ctx_chat_in_mode(ctx: &Ctx, mode: &str) -> String {
+        let mut c = ctx.clone();
+        c.cfg["_mode"] = json!(mode);
+        crate::modes::compose(&c, "rules".to_string())
+    }
+
+    #[test]
+    fn a_full_tool_list_leaves_out_screen_and_cursor_until_the_request_needs_them_and_a_call_still_works() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "cursor", "arguments": "{}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("done", 20), answer("with screen", 30)]);
+        let (mut ctx, dir) = api_ctx("screen-hidden", &address);
+        ctx.cfg["main"]["tool_list"] = json!("full");
+        let mut c = Chat::new();
+        c.turn_with(&ctx, "Rename the function in parser.rs", "", &mut |_| {}).unwrap();
+        let first = seen.lock().unwrap()[0].body["tools"].to_string();
+        assert!(first.contains("\"name\":\"read\"") && !first.contains("\"name\":\"screen\"") && !first.contains("\"name\":\"cursor\""), "{}", first.len());
+        let result = seen.lock().unwrap()[1].body["messages"].to_string();
+        assert!(!result.contains("unknown tool cursor"), "a hidden screen tool is still called: {}", result);
+        assert!(c.screen_used, "a call of a hidden screen tool lists it from then on");
+        c.turn_with(&ctx, "Open the browser and click the login button", "", &mut |_| {}).unwrap();
+        let later = seen.lock().unwrap()[2].body["tools"].to_string();
+        assert!(later.contains("\"name\":\"screen\"") && later.contains("\"name\":\"cursor\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn only_a_request_about_the_screen_starts_the_screen_server() {
         let cfg = json!({});
         assert!(!screen_wanted(&cfg, "Fix the failing unit test in parser.rs"));
@@ -2513,8 +2637,8 @@ done
             assert_eq!((seen.len(), seen[0].path.as_str()), (2, "/v1/chat/completions"));
             assert!(seen[0].headers.contains(&"authorization: bearer test-key-openai-0123456789".to_string()));
             let first = &seen[0].body;
-            assert_eq!((first["model"].as_str(), first["messages"][0]["role"].as_str(), first["messages"][1]["content"].as_str()),
-                       (Some("gpt-6.2-astra"), Some("system"), Some("What does note.txt say?")));
+            assert_eq!((first["model"].as_str(), first["messages"][0]["role"].as_str()), (Some("gpt-6.2-astra"), Some("system")));
+            assert!(first["messages"][1]["content"].as_str().unwrap_or("").ends_with("[The person's request]\nWhat does note.txt say?"), "date envelope, then the request: {}", first["messages"].to_string().chars().take(3000).collect::<String>());
             assert!(first["temperature"].is_null() && first["tools"][0]["type"] == "function" && first["tools"][0]["function"]["parameters"]["type"] == "object");
             assert_eq!(first["reasoning_effort"], json!("high"));          // an old setting without the field gets the default too
             let second = seen[1].body["messages"].as_array().unwrap();
@@ -2532,7 +2656,9 @@ done
         let mut again = Chat::resume(&ctx, &entry);
         assert_eq!(again.turn_with(&ctx, "And once more?", "", &mut |_| {}).unwrap(), "Second answer.");
         let third = seen.lock().unwrap()[2].body["messages"].as_array().unwrap().clone();
-        assert_eq!((third.len(), third[1]["content"].as_str(), third[5]["content"].as_str()), (6, Some("What does note.txt say?"), Some("And once more?")));
+        // a resumed chat is a new process: its first request tells the date in the envelope again
+        assert_eq!((third.len(), third[1]["content"].as_str()), (6, Some("What does note.txt say?")));
+        assert!(third[5]["content"].as_str().unwrap().ends_with("[The person's request]\nAnd once more?"), "{}", third[5]);
         assert_eq!((again.turns, crate::sessions::load_history(&ctx, id).unwrap().1.len()), (2, 6));
         // Switching to the other wire format or to the claude command has its own tests: the chat moves over.
         let _ = std::fs::remove_dir_all(&dir);
@@ -2678,7 +2804,9 @@ done
                 && first["max_tokens"] == 16000 && first["temperature"].is_null());
             assert_eq!(first["tools"].as_array().unwrap().last().unwrap()["cache_control"], json!({"type": "ephemeral"}));
             assert_eq!((&first["thinking"], &first["output_config"]), (&json!({"type": "adaptive"}), &json!({"effort": "high"})));
-            assert_eq!(first["messages"], json!([{"role": "user", "content": "What does note.txt say?"}]));
+            // the first request of a session carries the date in the context envelope (the system prompt has none)
+            assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+            assert!(first["messages"][0]["content"].as_str().unwrap().ends_with("[The person's request]\nWhat does note.txt say?") && first["messages"][0]["role"] == "user");
             let tool = first["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read").unwrap();
             assert!(tool["input_schema"]["properties"]["path"].is_object() && tool["type"].is_null());
             let second = seen[1].body["messages"].as_array().unwrap();
@@ -2793,6 +2921,16 @@ done
         ctx.cfg["prices"] = json!({"gpt-x": [3.0, 15.0]});
         ctx.cfg["eur_per_usd"] = json!(1.0);
         (ctx, dir)
+    }
+
+    /// The route limit that keeps `percent` of the old fixture sizes: the system prompt and the tool schemas now count
+    /// toward the compaction threshold, so a limit written for the history alone is raised by their share.
+    fn limit_with_overhead(ctx: &Ctx, history_limit: u64, percent: u64) -> u64 {
+        let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
+        full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        let shaped = crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len());
+        let (tools, system) = crate::calibrate::shape_tools(&shaped, full, crate::modes::compose(ctx, crate::calibrate::rules_for(ctx)));
+        history_limit + crate::compact::overhead_tokens(&system, &tools) * 100 / percent + 50
     }
 
     fn answer(text: &str, tokens_in: u64) -> (u16, String) {
@@ -2934,7 +3072,7 @@ done
         let summary = answer("Decisions: keep the old plan.", 50);
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("ok", 60)]);
         let (mut ctx, dir) = api_ctx("compact", &address);
-        ctx.cfg["route_context_limit"] = json!(1000);
+        ctx.cfg["route_context_limit"] = json!(limit_with_overhead(&ctx, 1000, 80));
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
         for n in 1..=6 {
@@ -2981,7 +3119,7 @@ done
         let summary = answer("Decisions: use the sled crate. Open tasks: make test_store pass (the task of the person). Files touched: src/store.rs (new Store type), Cargo.toml.", 50);
         let (address, seen) = crate::llm::fake::serve(vec![summary, answer("continued from the summary", 60), answer("second turn after compaction", 40)]);
         let (mut ctx, dir) = api_ctx("compact-long", &address);
-        ctx.cfg["route_context_limit"] = json!(2000);
+        ctx.cfg["route_context_limit"] = json!(limit_with_overhead(&ctx, 2000, 85));
         ctx.cfg["compact_at"] = json!(85);                             // the 4 kept turns of this fixture plus a summary fit under 85 percent
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();

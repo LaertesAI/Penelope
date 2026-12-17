@@ -143,10 +143,21 @@ fn over(ctx: &Ctx, tokens: u64) -> bool {
 /// `"auto_compact": false`. `last_context` is the context size of the last request; a session of the claude command
 /// has no history here and passes an empty one.
 pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {
+    due_with(ctx, history, last_context, 0)
+}
+
+/// Like `due`, with `overhead` tokens that every request carries besides the history: the system prompt and the tool
+/// schemas (`overhead_tokens`). The threshold is the same; the first request is what it measures.
+pub fn due_with(ctx: &Ctx, history: &[Value], last_context: u64, overhead: u64) -> bool {
     if !ctx.cfg["auto_compact"].as_bool().unwrap_or(true) {
         return false;
     }
-    over(ctx, last_context.max(estimate_tokens(history)))
+    over(ctx, last_context.max(estimate_tokens(history) + overhead))
+}
+
+/// Estimated tokens of the system prompt and the tool schemas of one request, four characters each.
+pub fn overhead_tokens(system: &str, tools: &[Value]) -> u64 {
+    (system.chars().count() as u64 + tools.iter().map(|t| t.to_string().chars().count() as u64).sum::<u64>()) / 4
 }
 
 /// What a summary adds to the history in tokens: about 350 words.
@@ -179,7 +190,12 @@ pub fn mark(history: &[Value]) -> Mark {
 /// frees nothing and would repeat on every turn: the answer is `ClipOnly`. The same holds when the last compaction is
 /// less than one turn of growth behind.
 pub fn plan(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>) -> Plan {
-    if !due(ctx, history, last_context) {
+    plan_with(ctx, history, last_context, last, 0)
+}
+
+/// `plan` with the `overhead` tokens of the system prompt and the tool schemas counted into every size.
+pub fn plan_with(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>, overhead: u64) -> Plan {
+    if !due_with(ctx, history, last_context, overhead) {
         return Plan::Nothing;
     }
     let starts: Vec<usize> = history.iter().enumerate().filter(|(_, m)| starts_turn(m)).map(|(i, _)| i).collect();
@@ -188,7 +204,7 @@ pub fn plan(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<Mark>)
     }
     let mut kept = history[starts[starts.len() - KEEP_TURNS]..].to_vec();
     clip_old_results(&mut kept, true);
-    if over(ctx, estimate_tokens(&kept) + SUMMARY_TOKENS) {
+    if over(ctx, estimate_tokens(&kept) + SUMMARY_TOKENS + overhead) {
         return Plan::ClipOnly;
     }
     if let Some((tokens, turn)) = last {
@@ -589,6 +605,22 @@ mod tests {
         // one more turn of the size of the others: the guard lets the next summary go ahead
         history.extend(heavy_turn(9, 100, 3000));
         assert_eq!(plan(&ctx, &history, 2900, Some(last)), Plan::Compact);
+    }
+
+    #[test]
+    fn the_system_prompt_and_the_tool_schemas_count_toward_the_threshold() {
+        let ctx = ctx_with_limit(3000);                         // 80 percent: 2400 tokens
+        let history: Vec<Value> = (1..=8).flat_map(|n| heavy_turn(n, 100, 700)).collect();
+        let own = estimate_tokens(&history);
+        assert!(own > 1000 && own < 2400, "{}", own);
+        assert!(!due(&ctx, &history, 0) && plan(&ctx, &history, 0, None) == Plan::Nothing);
+        // 6000 characters of system prompt and 4000 of schemas are 2500 tokens in the first request
+        let overhead = overhead_tokens(&"s".repeat(6000), &[json!({"d": "t".repeat(3992)})]);
+        assert_eq!(overhead, 2500);
+        assert!(due_with(&ctx, &history, 0, overhead));
+        assert_eq!(plan_with(&ctx, &history, 0, None, overhead) != Plan::Nothing, true);
+        // the threshold itself is the same: without overhead nothing changes
+        assert_eq!(plan_with(&ctx, &history, 0, None, 0), plan(&ctx, &history, 0, None));
     }
 
     fn user_summary() -> Value {

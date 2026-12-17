@@ -272,10 +272,9 @@ The other mode does not see this conversation, so write the task with its done c
 pub fn compose(ctx: &Ctx, rules: String) -> String {
     let Some(mode) = current(ctx) else { return rules };
     if mode == "chat" {
-        let today = &crate::sessions::stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))[..10];
-        let mut text = format!("You work inside Penelope in mode chat: a plain conversation. Answer from what you know and answer briefly. \
+        let mut text = String::from("You work inside Penelope in mode chat: a plain conversation. Answer from what you know and answer briefly. \
 Your only tools are memory_find, to look up what the person asked Penelope to keep, and ask_user, when two readings of a request lead to different answers. \
-You cannot read files, search the web or run commands. When a request needs them, say so in one sentence and tell the person to type /send work, /send agents or /send code with the task. Today is {} (UTC).", today);
+You cannot read files, search the web or run commands. When a request needs them, say so in one sentence and tell the person to type /send work, /send agents or /send code with the task.");
         if tool_list(ctx, "chat").contains(&"hand_off") {
             text.push_str(HAND_OFF_RULES);
         }
