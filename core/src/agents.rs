@@ -1499,6 +1499,12 @@ pub(crate) struct Done {
     pub(crate) refused: Vec<String>,
 }
 
+/// True when the goal names a check, a verification or a test run, so the report step may still need to look at the project.
+fn goal_asks_for_check(goal: &str) -> bool {
+    let g = goal.to_lowercase();
+    ["check", "verif", "validat", "prüf", "pruef", "kontrollier", "überprüf"].iter().any(|w| g.contains(w))
+}
+
 fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
     let mut model = model.clone();
     if !spec.thinking.is_empty() {
@@ -1509,6 +1515,11 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
                          step.role, thinking_line(&spec.thinking), spec.goal, if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
+    // the tool schemas, about 65,000 bytes of every request. A goal that asks for a check keeps them.
+    if step.name == "report" && step.role == "lead" && !goal_asks_for_check(&spec.goal) {
+        tools.clear();
+    }
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
     let rounds = if crate::eval::in_eval_task() {
@@ -2777,5 +2788,35 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert_eq!(seen, vec!["run".to_string()]);
         assert_eq!(done.refused.len(), 1, "{:?}", done.refused);
         assert!(done.refused[0].starts_with("run: E:TaintedSink"), "{:?}", done.refused);
+    }
+
+    /// Item 6: the step report only summarizes what the steps before it found. It goes out without tool schemas unless
+    /// the goal asks for a check.
+    #[test]
+    fn the_report_step_goes_out_without_tool_schemas_unless_the_goal_asks_for_a_check() {
+        let reply = || (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![reply(), reply(), reply(), reply()]);
+        let dir = std::env::temp_dir().join(format!("penelope-agents-report-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let model = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "fake-1", "api_key_env": ""});
+        let run = |goal: &str, name: &str| {
+            let spec = parse(&format!("$r(goal=\"{}\", max_sub_agents=2)", goal)).unwrap();
+            let step = Step { name: name.to_string(), role: "lead", text: "Report what was done.".to_string(), needs: Vec::new() };
+            api_task(&ctx, &spec, &step, &model, "work: edited a.rs", None).unwrap();
+        };
+        run("add a flag to the cli", "plan");
+        run("add a flag to the cli", "report");
+        run("verify that the build passes", "report");
+        run("pruefe, ob der Build laeuft", "report");
+        let seen = seen.lock().unwrap();
+        let bytes: Vec<usize> = seen.iter().map(|r| r.body.to_string().len()).collect();
+        println!("request bytes: plan step {}, report step {}, report with a check goal {}, German check goal {}", bytes[0], bytes[1], bytes[2], bytes[3]);
+        assert!(seen[0].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "other steps keep the tools");
+        assert!(seen[1].body.get("tools").map(|t| t.as_array().map(|a| a.is_empty()).unwrap_or(true)).unwrap_or(true), "report without tools: {}", seen[1].body["tools"]);
+        assert!(bytes[1] * 5 < bytes[0], "the report request is a fraction of the plan request");
+        assert!(seen[2].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "a goal that asks for a check keeps the tools");
+        assert!(seen[3].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "also in German");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
