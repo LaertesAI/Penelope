@@ -21,6 +21,14 @@ pub fn ask_count(model: &Value, system: &str, user: &str) -> Result<(String, u64
     }
 }
 
+/// The same question, with the tokens the endpoint counted booked in `usage.json` under `role`. A model that reports no
+/// usage (the claude command in text form) books nothing.
+pub fn ask_booked(ctx: &crate::config::Ctx, role: &str, model: &Value, system: &str, user: &str) -> Result<String, String> {
+    let (text, tin, tout) = ask_count(model, system, user)?;
+    crate::cost::record(ctx, role, model["model"].as_str().unwrap_or(""), tin, tout);
+    Ok(text)
+}
+
 fn ask_claude_cli(model: &Value, system: &str, user: &str) -> Result<String, String> {
     let mut cmd = crate::claudecli::print_command(&Value::Null);
     // The system text goes in as the system prompt, not as the first user words: the default prompt of the claude command
