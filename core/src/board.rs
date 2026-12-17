@@ -700,7 +700,20 @@ pub fn prompt_section(ctx: &Ctx, task: &str, lookup: bool) -> String {
     if counts(ctx).0 == 0 {
         return "Whiteboard: empty. Write decisions, facts and open questions of this task with board_write, so the next part reads them.".to_string();
     }
-    index_text(ctx, s.prompt_lines)
+    index_text(ctx, prompt_lines_for(task, s.prompt_lines))
+}
+
+/// A task shorter than this many characters is small, so its prompt carries a short index.
+pub const SHORT_TASK_CHARS: usize = 200;
+/// The index lines of a short task when `board.prompt_lines` is not set.
+pub const SHORT_TASK_LINES: usize = 3;
+
+/// The index lines of one prompt. The config file carries `prompt_lines: 12` as its default, so only that value counts as
+/// "not chosen": a short task then gets `SHORT_TASK_LINES`, any other task the 12. A person who sets another number gets
+/// exactly that number for every task.
+fn prompt_lines_for(task: &str, configured: usize) -> usize {
+    if configured as u64 != DEFAULT_PROMPT_LINES { return configured; }
+    if task.trim().chars().count() < SHORT_TASK_CHARS { configured.min(SHORT_TASK_LINES) } else { configured }
 }
 
 /// The start lookup: asks the long-term memory about the task and writes at most five `ref` entries that point at the
@@ -1424,7 +1437,8 @@ mod tests {
             let text = format!("{} {}", i, "wordy ".repeat(60));
             put(&c, "decision", text.trim(), "cluster-1764412345678-2/a-very-long-part-name", 1, 1_764_412_345 + i);
         }
-        let section = prompt_section(&c, "any task", false);
+        let long_task = "a task of more than two hundred characters ".repeat(6);
+        let section = prompt_section(&c, &long_task, false);
         let lines = section.lines().count();
         assert_eq!(lines, 1 + 12, "a header and 12 index lines: {}", section);
         let tokens = crate::clusters::estimate_tokens(&section);
@@ -1439,6 +1453,27 @@ mod tests {
         c2.cfg["board"] = json!({"enabled": false});
         assert_eq!(prompt_section(&c2, "t", true), "");
         assert!(write_as(&c2, "fact", "x", &[], "w", 1, 99).unwrap_err().contains("board.enabled"));
+    }
+
+    #[test]
+    fn a_short_task_gets_three_index_lines_and_a_set_prompt_lines_wins() {
+        let c = ctx("short-task");
+        for i in 0..20 {
+            put(&c, "fact", &format!("fact number {}", i), "w", 1, 1_764_412_345 + i);
+        }
+        let short = prompt_section(&c, "fix the typo in README", false);
+        assert_eq!(short.lines().count(), 1 + SHORT_TASK_LINES, "{}", short);
+        assert!(short.contains("17 more"), "{}", short);
+        let edge = prompt_section(&c, &"x".repeat(SHORT_TASK_CHARS), false);
+        assert_eq!(edge.lines().count(), 1 + 12, "a task of 200 characters is not short");
+        let mut set = ctx("short-task-set");
+        set.cfg["board"] = json!({"enabled": true, "prompt_lines": 5});
+        for i in 0..8 {
+            put(&set, "fact", &format!("fact number {}", i), "w", 1, 10 + i);
+        }
+        assert_eq!(prompt_section(&set, "short", false).lines().count(), 1 + 5, "a configured value is never lowered");
+        // measured: bytes of the index for a short task, before 12 lines and after 3
+        eprintln!("MEASURE board index short task: {} bytes, long task: {} bytes", short.len(), prompt_section(&c, &"x".repeat(300), false).len());
     }
 
     #[test]
@@ -1774,7 +1809,7 @@ mod tests {
             let text = "日本語のテキストが続きます。".repeat(28); // 14 characters times 28 is under 400
             put(&c, "decision", &text, "クラスタ-一/とても長い部品の名前です", 1, 1_764_412_345 + i);
         }
-        let section = prompt_section(&c, "task", false);
+        let section = prompt_section(&c, &"a long task ".repeat(20), false);
         assert_eq!(section.lines().count(), 13);
         let weighted = weighted_tokens(&section);
         assert!(weighted < 400, "{} weighted tokens\n{}", weighted, section);
@@ -1785,7 +1820,7 @@ mod tests {
         for i in 0..30u64 {
             put(&ascii, "decision", &"wordy ".repeat(60), "cluster-1764412345678-2/a-very-long-part-name", 1, 1_764_412_345 + i);
         }
-        let section = prompt_section(&ascii, "task", false);
+        let section = prompt_section(&ascii, &"a long task ".repeat(20), false);
         eprintln!("MEASURED ascii: {} weighted, {} estimated, {} chars", weighted_tokens(&section), crate::clusters::estimate_tokens(&section), section.len());
         assert!(weighted_tokens(&section) < 400);
         assert_eq!(weighted_tokens("abcd"), 1);
