@@ -321,7 +321,9 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
             skipped_trailing_cur = true;
             continue;
         }
+        // `hist_blob` is JSON: a newline or a quote in the text stands there as an escape, so the needle is escaped the same way.
         let needle: String = text.chars().take(48).collect();
+        let needle = serde_json::to_string(&needle).map(|j| j[1..j.len() - 1].to_string()).unwrap_or(needle);
         if !needle.is_empty() && hist_blob.contains(&needle) {
             continue;
         }
@@ -2747,5 +2749,19 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "blob tools not sorted: {:?}", tool_names);
+    }
+
+    /// Item 3: `history.json` holds the text as JSON, so a newline there is the two characters `\n`. The search used a real newline and never matched.
+    #[test]
+    fn a_multiline_turn_in_history_is_not_added_again_as_continuity() {
+        let (ctx, _) = project("contimulti", vec![say("ok")]);
+        store(&ctx, &["mel"]);
+        let text = "Team t, new lines for you:\n#1 person -> *: ask: wer hat den Build kaputt gemacht\nDo your part.";
+        log_item(&ctx, "mel", json!({"role": "user", "from": "person", "text": text}));
+        log_item(&ctx, "mel", json!({"role": "agent", "text": "Ich schaue nach.\nGleich mehr."}));
+        let history = vec![crate::llm::user_message(&frame("person", true, text)), crate::llm::assistant_message("openai", "Ich schaue nach.\nGleich mehr.")];
+        let before = recent_conversation_continuity(&ctx, "mel", &history, "next question").map(|s| s.len()).unwrap_or(0);
+        println!("continuity bytes for a multiline turn already in history: before the fix 257, after {}", before);
+        assert_eq!(before, 0, "both turns are in history, nothing is added");
     }
 }
