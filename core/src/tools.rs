@@ -1696,8 +1696,12 @@ pub fn worth_learning(user: &str) -> bool {
 pub fn has_rule_word(user: &str) -> bool {
     let lower = user.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    words.iter().any(|w| matches!(*w, "immer" | "nie" | "always" | "never" | "remember" | "siempre" | "nunca" | "recuerda"))
-        || words.windows(2).any(|p| matches!(p[0], "merk" | "merke") && p[1] == "dir")
+    words.iter().any(|w| matches!(*w, "immer" | "nie" | "niemals" | "stets" | "künftig" | "kuenftig" | "always" | "never" | "remember" | "prefer"
+        | "siempre" | "nunca" | "jamás" | "jamas" | "recuerda"))
+        || words.windows(2).any(|p| (matches!(p[0], "merk" | "merke") && p[1] == "dir")
+            || (p[0] == "ab" && p[1] == "jetzt") || (p[0] == "nicht" && p[1] == "mehr")
+            || (p[0] == "do" && p[1] == "not") || (p[0] == "don" && p[1] == "t") || (p[0] == "nunca" && p[1] == "más"))
+        || words.windows(3).any(|p| p == ["from", "now", "on"])
 }
 
 /// The prompt of `learn` for the weaker model: the fixed system text and the exchange, the answer cut to 1,500 bytes.
@@ -2959,6 +2963,10 @@ mod tests {
         assert_eq!(asked, 1);
         assert_eq!(seen.lock().unwrap().len(), 1, "only the request with the rule word reaches the model");
         assert!(has_rule_word("Always run clippy first, never push to main") && has_rule_word("recuerda: siempre usa tabs") && has_rule_word("nunca borres el log"));
+        for t in ["Niemals force-push", "Nimm stets Tabs", "Ab jetzt bitte kurz", "Künftig ohne Emojis", "Das gibt es nicht mehr", "From now on use tabs", "Don't use unwrap", "Do not push", "I prefer tabs", "Jamás borres el log", "nunca más"] {
+            assert!(has_rule_word(t), "{}", t);
+        }
+        assert!(!has_rule_word("Fix the build, do it now") && !has_rule_word("Das ist nicht gut"));
         assert!(!has_rule_word("Der niedrige Wert ist immerhin ein Anfang") && !has_rule_word("The nieces and alwaysfoo remembered"), "whole words only");
         // learn_tools books too
         let failed: Vec<Call> = vec![("run".into(), "cargo test".into(), false, "error: could not compile".into())];
