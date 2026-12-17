@@ -644,6 +644,18 @@ pub fn take_claude_cli_usage() -> Vec<(String, [u64; 3])> {
     std::mem::take(&mut *map).into_iter().collect()
 }
 
+/// Books the claude command usage collected since the last take, each model at its own price, under `role`.
+/// Returns input (with cache writes) and output summed over the models.
+pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64) {
+    let (mut cin, mut cout) = (0u64, 0u64);
+    for (model, [i, o, r]) in take_claude_cli_usage() {
+        crate::cost::record_cached(ctx, role, &model, i, o, 0, r);
+        cin += i;
+        cout += o;
+    }
+    (cin, cout)
+}
+
 fn note_claude_cli_usage(model: &str, input: u64, output: u64, cache_read: u64) {
     let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(model.to_string()).or_insert([0; 3]);

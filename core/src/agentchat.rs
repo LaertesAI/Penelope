@@ -355,15 +355,9 @@ fn recent_conversation_continuity(ctx: &Ctx, name: &str, history: &[Value], curr
 /// them. A run of an older shape that counted only the total books it as input.
 fn book_triangle_run(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64) {
     // Calls through the claude command are booked per model with their cache reads: a Haiku slot at the Haiku price.
-    let cli = crate::triangle::backend::take_claude_cli_usage();
-    if !cli.is_empty() {
-        let (mut cin, mut cout) = (0u64, 0u64);
-        for (cli_model, [i, o, r]) in &cli {
-            crate::cost::record_cached(ctx, role, cli_model, *i, *o, 0, *r);
-            cin += i;
-            cout += o;
-        }
-        return (cin, cout);
+    let (cli_in, cli_out) = crate::triangle::backend::book_claude_cli_usage(ctx, role);
+    if cli_in + cli_out > 0 {
+        return (cli_in, cli_out);
     }
     let (cin, cout) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
     crate::cost::record(ctx, role, model, cin, cout);
