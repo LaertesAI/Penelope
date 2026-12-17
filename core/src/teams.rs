@@ -254,6 +254,17 @@ pub struct Line {
     pub text: String,
 }
 
+impl Line {
+    /// True when the line gets a sleeping member woken. An answer or an info to everyone (`*`) from a member does not: it
+    /// is read at the member's next turn, but it starts none. Without this rule each answer to a question for all woke
+    /// every other member, and their answers woke the first again, up to the round limit of the pump. A line of the
+    /// person (a session or `person`) always wakes, a question or order to everyone wakes, a line to one member wakes.
+    pub fn wakes(&self) -> bool {
+        let person = self.from.starts_with("session-") || self.from == "person";
+        person || self.to != "*" || !matches!(self.kind.as_str(), "ans" | "info")
+    }
+}
+
 /// The stored line, without a line break.
 pub fn format_line(l: &Line) -> String {
     format!("KRK:1|M:{}|T:{}|F:{}|R:{}|K:{}|X:{}", l.id, l.t, escape(&l.from), escape(&l.to), escape(&l.kind), escape(&l.text))
@@ -465,6 +476,12 @@ pub fn read_for(ctx: &Ctx, team: &str, reader: &str, max: usize) -> Result<Vec<L
 pub fn unread_for(ctx: &Ctx, team: &str, reader: &str) -> usize {
     let from = cursor_of(ctx, team, reader);
     read_lines(ctx, team).iter().filter(|l| l.id > from && addressed(l, reader)).count()
+}
+
+/// How many unread lines for `reader` wake it (`Line::wakes`), without moving the cursor.
+pub fn wake_count_for(ctx: &Ctx, team: &str, reader: &str) -> usize {
+    let from = cursor_of(ctx, team, reader);
+    read_lines(ctx, team).iter().filter(|l| l.id > from && addressed(l, reader) && l.wakes()).count()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1265,5 +1282,20 @@ mod tests {
         assert_eq!(m["messages"], 10);
         let (c, p) = (m["compact_tokens_est"].as_u64().unwrap(), m["prose_tokens_est"].as_u64().unwrap());
         assert!(c * 2 < p, "compact {} tokens, prose {}", c, p);
+    }
+
+    #[test]
+    fn an_answer_or_info_to_everyone_wakes_nobody_but_a_question_an_order_and_the_person_do() {
+        let ctx = ctx("wakes");
+        create(&ctx, "w3", &["alice".into(), "bob".into(), "carol".into()], "person").unwrap();
+        post(&ctx, "w3", "alice", "*", "ans", "antwort").unwrap();
+        post(&ctx, "w3", "alice", "*", "info", "info").unwrap();
+        assert_eq!((unread_for(&ctx, "w3", "bob"), wake_count_for(&ctx, "w3", "bob")), (2, 0), "read, but no wake");
+        post(&ctx, "w3", "alice", "*", "ask", "frage").unwrap();
+        post(&ctx, "w3", "alice", "carol", "ans", "direkt").unwrap();
+        assert_eq!(wake_count_for(&ctx, "w3", "bob"), 1, "the ask to * wakes");
+        assert_eq!(wake_count_for(&ctx, "w3", "carol"), 2, "ask to * and ans to carol");
+        post(&ctx, "w3", "session-cli", "*", "info", "fyi der Person").unwrap();
+        assert_eq!(wake_count_for(&ctx, "w3", "bob"), 2, "a line of the person always wakes");
     }
 }

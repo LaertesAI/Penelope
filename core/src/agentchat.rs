@@ -1156,7 +1156,7 @@ fn owes_person(ctx: &Ctx, team: &str, member: &str) -> bool {
 /// The members that have unread lines for them and can still run.
 fn waiting_members(ctx: &Ctx, team: &str) -> Vec<String> {
     crate::teams::members(ctx, team).into_iter()
-        .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::unread_for(ctx, team, m) > 0)
+        .filter(|m| crate::agents::entry(ctx, m).map(|e| !e["archived"].as_bool().unwrap_or(false)).unwrap_or(false) && crate::teams::wake_count_for(ctx, team, m) > 0)
         .collect()
 }
 
@@ -1242,7 +1242,7 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
                     cursor += 1;
                     continue;
                 }
-                let broadcast_ids: Vec<u64> = lines.iter().filter(|l| l.to == "*").map(|l| l.id).collect();
+                let broadcast_ids: Vec<u64> = lines.iter().filter(|l| l.to == "*" && l.wakes()).map(|l| l.id).collect();
                 if !batch.is_empty() && broadcast_ids.iter().any(|id| seen_broadcast_ids.contains(id)) {
                     // Two members share the same `*` broadcast: run the earlier member(s) first and check for `done`/`block`
                     // before waking another member on that broadcast.
@@ -2763,5 +2763,41 @@ mod tests {
         let before = recent_conversation_continuity(&ctx, "mel", &history, "next question").map(|s| s.len()).unwrap_or(0);
         println!("continuity bytes for a multiline turn already in history: before the fix 257, after {}", before);
         assert_eq!(before, 0, "both turns are in history, nothing is added");
+    }
+
+    /// Item 4: an answer to everyone woke the other members, whose answers woke the first again, up to 6 rounds. Now an
+    /// ans or info line to `*` wakes nobody. A question or an order to `*` still wakes, and the person's question to
+    /// everyone is still answered by every member.
+    #[test]
+    fn answers_to_everyone_wake_nobody_but_the_person_asking_everyone_is_still_answered_by_all() {
+        let mut replies = Vec::new();
+        for _ in 0..16 {
+            replies.push(call("team_post", json!({"to": "*", "kind": "ans", "text": "mir geht es gut"})));
+            replies.push(say("ok"));
+        }
+        let (ctx, seen) = project("noechain", replies);
+        store(&ctx, &["una", "bea", "cyd"]);
+        crate::teams::create(&ctx, "ec", &["una".into(), "bea".into(), "cyd".into()], "person").unwrap();
+        crate::teams::post(&ctx, "ec", "session-cli", "*", "ask", "Hallo, wie geht es euch?").unwrap();
+        let rep = pump_team(&ctx, "ec", 6, None, &mut |_| {}).unwrap();
+        let turns = rep["turns"].as_array().unwrap().len();
+        let requests = seen.lock().unwrap().len();
+        let lines = crate::teams::read_lines(&ctx, "ec");
+        let answers = lines.iter().filter(|l| l.kind == "ans").count();
+        println!("question to * with 3 members: turns={} requests={} rounds={} ans lines={}; before the fix: turns=13 requests=26 rounds=6 tokens_in=2860", turns, requests, rep["rounds"], answers);
+        assert_eq!(turns, 3, "each member answers once, no chain: {}", rep);
+        assert_eq!(answers, 3, "all three answered the person");
+        assert_eq!(requests, 6, "two requests per turn");
+    }
+
+    #[test]
+    fn a_question_or_order_to_everyone_from_a_member_still_wakes_the_others() {
+        let (ctx, _) = project("askwake", vec![call("team_post", json!({"to": "*", "kind": "ask", "text": "wer hat den Schluessel?"})), say("ok"), say("ok2"), say("ok3")]);
+        store(&ctx, &["dov", "eli"]);
+        crate::teams::create(&ctx, "aw", &["dov".into(), "eli".into()], "person").unwrap();
+        crate::teams::post(&ctx, "aw", "session-cli", "dov", "ask", "frag eli").unwrap();
+        let rep = pump_team(&ctx, "aw", 3, None, &mut |_| {}).unwrap();
+        let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
+        assert_eq!(agents, vec!["dov".to_string(), "eli".to_string()], "the ask to * woke eli: {}", rep);
     }
 }
