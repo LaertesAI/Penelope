@@ -606,9 +606,6 @@ pub struct Chat {
     screen_missing: bool,
     /// True once a turn of this session used the screen tools: the ScreenCodec server stays on.
     screen_used: bool,
-    /// The date (UTC) that the last request told the model. The system prompt carries no date, so it stays the same
-    /// from day to day; a request says the date when it is new to the session.
-    last_date: String,
     /// The work mode of this chat (`modes.rs`): chat, work, agents or code. Empty runs without a mode.
     pub mode: String,
     /// True in a front end that shows clarifying questions next to the chat (the desktop, the TUI): a vague first
@@ -702,7 +699,7 @@ impl Chat {
     pub fn new() -> Chat {
         Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
-               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, last_date: String::new(), inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
+               eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
 
     /// Queues a user message to be incorporated between rounds of the currently running turn.
@@ -772,9 +769,6 @@ impl Chat {
         }
         let started = std::time::Instant::now();
         let out = self.turn_with_inner(ctx, user, memory, on);
-        if out.is_err() {
-            self.last_date.clear();          // a failed turn leaves no exchange: the next one tells the date again
-        }
         crate::reports::slow_turn(started.elapsed().as_secs());
         if let Some(id) = &self.session {
             let state = match &out {
@@ -1007,11 +1001,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             stable.push_str(&format!("\n\nInstalled skills (read one with the tool skill before you use it):\n{}", skills));
         }
         let mut dynamic = String::new();
-        let today = today_utc();
-        if self.last_date != today {
-            dynamic.push_str(&format!("Today is {} (UTC).\n\n", today));
-            self.last_date = today;
-        }
+        // The date goes into every envelope, never into the stable system prompt: the prefix stays the same from day to day.
+        dynamic.push_str(&format!("Today is {} (UTC).\n\n", today_utc()));
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
         // The memory lines come first: in API mode the initial digest is pinned into `stable` so `system` stays
         // byte-identical across turns; any mid-session change flows into the trailing user-message envelope.
@@ -1633,7 +1624,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // A full list leaves out the two big screen schemas for a request that has nothing to do with the screen. A call of
         // them still goes through (`hidden_screen`), so no tool is out of reach; an index list shows them as one line anyway.
         let mut hidden_screen: Vec<String> = Vec::new();
-        if !(self.screen_used || screen_wanted(&ctx.cfg, user))
+        // Once a request needs the screen, the tools stay listed for the session: a list that changes from turn to turn
+        // throws the whole prompt cache away each time.
+        if screen_wanted(&ctx.cfg, user) {
+            self.screen_used = true;
+        }
+        if !self.screen_used
             && !crate::calibrate::indexed_list(crate::calibrate::with_default_tool_list(m, full.len())["tool_list"].as_str().unwrap_or("full")) {
             hidden_screen = full.iter().filter_map(|t| t["name"].as_str()).filter(|n| crate::route::SCREEN_TOOLS.contains(n)).map(String::from).collect();
             full.retain(|t| !hidden_screen.iter().any(|h| Some(h.as_str()) == t["name"].as_str()));
@@ -1707,8 +1703,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let before = self.history.len();
         let block = std::mem::take(&mut self.inbox_block);
         let user_envelope = wrap_context(dynamic, user);
-        let sent_text = with_messages(&block, &user_envelope);
-        self.history.push(crate::llm::user_message(&sent_text));          // the messages of other sessions stay in the history; the envelope is cut after the turn
+        self.history.push(crate::llm::user_message(&with_messages(&block, &user_envelope)));          // the stored message is the sent one, byte for byte: the prefix of the next request stays the same, so the prompt cache hits
         self.history_kind = kind.clone();
         let mut usage = crate::llm::Usage::default();
         let mut history = std::mem::take(&mut self.history);
@@ -1853,11 +1848,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
         self.history = history;
-        // The envelope (repo pack, skill hits, git line, notes) belongs to this request only: the stored history keeps the
-        // request itself and the messages of other sessions, so the next turns do not pay for the envelope again.
-        if self.history.get(before).map(|m| m["role"] == "user" && m["content"].as_str() == Some(sent_text.as_str())).unwrap_or(false) {
-            self.history[before] = crate::llm::user_message(&with_messages(&block, user));
-        }
         self.read_cache = read_cache.into_inner();
         self.screen_used |= screen_called.get();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
@@ -2330,7 +2320,7 @@ done
     }
 
     #[test]
-    fn the_context_envelope_goes_out_with_its_request_and_is_not_stored_in_the_history() {
+    fn the_stored_user_message_is_byte_equal_to_the_sent_one_so_the_prompt_cache_hits() {
         let (address, seen) = crate::llm::fake::serve(vec![answer("first", 50), answer("second", 60)]);
         let (ctx, dir) = api_ctx("envelope-history", &address);
         let mut chat = Chat::new();
@@ -2338,9 +2328,8 @@ done
         chat.turn_with(&ctx, "second request", "", &mut |_| {}).unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen[0].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "the turn itself carries the envelope");
-        assert!(!seen[1].body["messages"].to_string().contains("NOTE-ENVELOPE-MARK"), "{}", seen[1].body["messages"]);
-        assert!(seen[1].body["messages"].to_string().contains("first request"));
-        assert!(!chat.history.iter().any(|m| m["content"].to_string().contains("[Penelope context")), "{:?}", chat.history);
+        assert_eq!(seen[1].body["messages"][1], seen[0].body["messages"][1], "the first user message is the same bytes in the next request");
+        assert_eq!(chat.history[0], seen[0].body["messages"][1], "the stored message is the sent one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2359,7 +2348,7 @@ done
     }
 
     #[test]
-    fn the_stable_system_prompt_holds_no_date_and_the_request_tells_it_once_a_day() {
+    fn the_stable_system_prompt_holds_no_date_and_every_request_tells_it() {
         let (address, seen) = crate::llm::fake::serve(vec![answer("one", 50), answer("two", 60)]);
         let (ctx, dir) = api_ctx("date-dynamic", &address);
         let today = today_utc();
@@ -2378,7 +2367,7 @@ done
         let system = seen[0].body["messages"][0]["content"].as_str().unwrap().to_string();
         assert!(!system.contains(&today), "the system prompt carries no date");
         assert!(a.matches(&format!("Today is {} (UTC)", today)).count() == 1, "first request names the date: {}", a);
-        assert!(b.matches("Today is").count() == 0, "the envelope was not stored, and the second request does not repeat the date: {}", b);
+        assert!(seen[1].body["messages"][3]["content"].as_str().unwrap().contains(&format!("Today is {} (UTC)", today)), "second request names the date too: {}", b);
         assert_eq!(seen[1].body["messages"][0]["content"], seen[0].body["messages"][0]["content"], "system prompt is the same in both turns");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2394,7 +2383,7 @@ done
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
                 {"id": "c1", "type": "function", "function": {"name": "cursor", "arguments": "{}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
-            answer("done", 20), answer("with screen", 30)]);
+            answer("done", 20), answer("with screen", 30), answer("again", 40)]);
         let (mut ctx, dir) = api_ctx("screen-hidden", &address);
         ctx.cfg["main"]["tool_list"] = json!("full");
         let mut c = Chat::new();
@@ -2407,6 +2396,10 @@ done
         c.turn_with(&ctx, "Open the browser and click the login button", "", &mut |_| {}).unwrap();
         let later = seen.lock().unwrap()[2].body["tools"].to_string();
         assert!(later.contains("\"name\":\"screen\"") && later.contains("\"name\":\"cursor\""));
+        // once on, it stays on: a later request without a screen word keeps the same list
+        c.turn_with(&ctx, "Now rename the function in parser.rs", "", &mut |_| {}).unwrap();
+        let after = seen.lock().unwrap()[3].body["tools"].to_string();
+        assert_eq!(after, later, "the tool list does not change back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2656,8 +2649,9 @@ done
         let mut again = Chat::resume(&ctx, &entry);
         assert_eq!(again.turn_with(&ctx, "And once more?", "", &mut |_| {}).unwrap(), "Second answer.");
         let third = seen.lock().unwrap()[2].body["messages"].as_array().unwrap().clone();
-        // a resumed chat is a new process: its first request tells the date in the envelope again
-        assert_eq!((third.len(), third[1]["content"].as_str()), (6, Some("What does note.txt say?")));
+        // the stored messages are the sent ones: each carries its envelope with the date
+        assert_eq!(third.len(), 6);
+        assert!(third[1]["content"].as_str().unwrap().ends_with("[The person's request]\nWhat does note.txt say?"), "{}", third[1]);
         assert!(third[5]["content"].as_str().unwrap().ends_with("[The person's request]\nAnd once more?"), "{}", third[5]);
         assert_eq!((again.turns, crate::sessions::load_history(&ctx, id).unwrap().1.len()), (2, 6));
         // Switching to the other wire format or to the claude command has its own tests: the chat moves over.
@@ -3136,7 +3130,7 @@ done
         assert_eq!(said, "continued from the summary");
         let after = crate::compact::estimate_tokens(&chat.history);
         eprintln!("compaction: {} tokens before, {} after (limit 2000)", before, after);
-        assert!(after * 2 < before, "{} -> {}", before, after);
+        assert!(after * 100 < before * 55, "{} -> {} (the new request carries its envelope)", before, after);
         {
             let seen = seen.lock().unwrap();
             let sent = seen[1].body["messages"].to_string();
@@ -3361,7 +3355,7 @@ done
         let again = again.as_array().unwrap();
         assert_eq!(again.iter().filter(|m| m["content"].as_str().unwrap_or("").contains("the build is green")).count(), 1,
                    "the message stays in the history as one framed block and is not sent twice");
-        assert!(again.last().unwrap()["content"].as_str().unwrap() == "once more");
+        assert!(again.last().unwrap()["content"].as_str().unwrap().ends_with("[The person's request]\nonce more"));
         assert!(crate::sessions::load_history(&ctx, &id).unwrap().1.iter().any(|m| m["content"].as_str().unwrap_or("").contains("the build is green")));
         // the turn also left its cost and mode in the session list
         let rows = crate::sessions::list_json(&ctx, false);

@@ -434,9 +434,7 @@ fn dynamic_blob_context(
     query: &str,
     triangle_note: Option<&str>,
     continuity: Option<&str>,
-) -> (String, String) {
-    // The reflections are for the request of this turn only: the second string is the same context without them, and
-    // that one goes into history.json. Stored, five reflections would ride along in every later request of the agent.
+) -> String {
     let mut d = String::new();
     let reflections = crate::graph::blob_top_k(ctx, &spec.name, query, 5);
     if !reflections.is_empty() {
@@ -445,33 +443,13 @@ fn dynamic_blob_context(
             d.push_str(&format!("- [{}] {}: {}\n", r.scope, r.trigger, r.rule));
         }
     }
-    let mut stored = String::new();
     for part in [triangle_note, continuity].into_iter().flatten() {
         if !d.is_empty() {
             d.push('\n');
         }
         d.push_str(part);
-        if !stored.is_empty() {
-            stored.push('\n');
-        }
-        stored.push_str(part);
     }
-    (d, stored)
-}
-
-/// Replaces the envelope of this turn in the history by the stored one, in any message shape of the three wire formats.
-fn swap_envelope(history: &mut [Value], from: &str, to: &str) {
-    fn walk(v: &mut Value, from: &str, to: &str) {
-        match v {
-            Value::String(s) if s.contains(from) => *s = s.replace(from, to),
-            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, from, to)),
-            Value::Object(o) => o.values_mut().for_each(|x| walk(x, from, to)),
-            _ => {}
-        }
-    }
-    if from != to {
-        history.iter_mut().for_each(|m| walk(m, from, to));
-    }
+    d
 }
 
 fn frame(from: &str, person: bool, text: &str) -> String {
@@ -771,9 +749,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         // A model profile with `tool_list` "index" or "index-hybrid" sends short tool entries instead of the full schemas.
         let base_sys = system_prompt(ctx, &spec, role);
-        let (dynamic_ctx, stored_ctx) = dynamic_blob_context(ctx, &spec, &user_text, triangle_note.as_deref(), continuity.as_deref());
+        let dynamic_ctx = dynamic_blob_context(ctx, &spec, &user_text, triangle_note.as_deref(), continuity.as_deref());
         let user_envelope = crate::backend::wrap_context(&dynamic_ctx, &user_text);
-        let stored_envelope = crate::backend::wrap_context(&stored_ctx, &user_text);
         let shaped_model = crate::calibrate::with_default_tool_list(&active_model, full.len());
         let (tools, mut active_system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), base_sys.clone());
         let mut before = history.len();
@@ -922,11 +899,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
             Ok(_) => {
-                swap_envelope(&mut history, &user_envelope, &stored_envelope);
                 // A team turn is a message from models: its tool results are not read again, only its answers are. They are
                 // cut now, so the next request of the agent does not carry them.
                 if outside.map(|o| o.starts_with("team chat")).unwrap_or(false) {
-                    crate::compact::clip_old_results(&mut history, true);
+                    crate::compact::clip_old_results(&mut history, false);
                 }
                 save_history(ctx, name, &active_kind, &active_model_name, &history)
             }
@@ -2833,7 +2809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_question_or_order_to_everyone_from_a_member_still_wakes_the_others() {
+    fn a_question_to_everyone_from_a_member_still_wakes_the_others() {
         let (ctx, _) = project("askwake", vec![call("team_post", json!({"to": "*", "kind": "ask", "text": "wer hat den Schluessel?"})), say("ok"), say("ok2"), say("ok3")]);
         store(&ctx, &["dov", "eli"]);
         crate::teams::create(&ctx, "aw", &["dov".into(), "eli".into()], "person").unwrap();
@@ -2841,6 +2817,18 @@ mod tests {
         let rep = pump_team(&ctx, "aw", 3, None, &mut |_| {}).unwrap();
         let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
         assert_eq!(agents, vec!["dov".to_string(), "eli".to_string()], "the ask to * woke eli: {}", rep);
+    }
+
+    #[test]
+    fn a_post_to_everyone_without_kind_wakes_the_others() {
+        let (ctx, _) = project("nokindwake", vec![call("team_post", json!({"to": "*", "text": "wer hat den Schluessel?"})), say("ok"), say("ok2"), say("ok3")]);
+        store(&ctx, &["fay", "gus"]);
+        crate::teams::create(&ctx, "nk", &["fay".into(), "gus".into()], "person").unwrap();
+        crate::teams::post(&ctx, "nk", "session-cli", "fay", "ask", "frag gus").unwrap();
+        let rep = pump_team(&ctx, "nk", 3, None, &mut |_| {}).unwrap();
+        let agents: Vec<String> = rep["turns"].as_array().unwrap().iter().filter_map(|t| t["agent"].as_str().map(String::from)).collect();
+        assert_eq!(agents, vec!["fay".to_string(), "gus".to_string()], "the post to * without kind woke gus: {}", rep);
+        assert!(crate::teams::read_lines(&ctx, "nk").iter().any(|l| l.from == "fay" && l.to == "*" && l.kind == "ask"));
     }
 
     /// Item 5: a finished team turn leaves its old tool results shortened in history.json. The answer texts stay.
@@ -2870,21 +2858,45 @@ mod tests {
         assert!(after < 8_000, "tool results are clipped: {} bytes", after);
     }
 
-    /// Item 7: the 5 reflections go in the request of the turn, not into history.json.
+    /// The turn that just ended keeps its tool results whole in a team turn; only older turns are clipped.
     #[test]
-    fn reflections_are_in_the_request_but_not_in_the_stored_history() {
+    fn a_team_turn_keeps_its_own_tool_results_whole_and_clips_the_older_ones() {
+        let (ctx, _) = project("teamown", vec![call("read", json!({"path": "big.txt"})), say("gelesen")]);
+        store(&ctx, &["kai", "lea"]);
+        let big: String = (0..600).map(|i| format!("zeile {} mit etwas Text zum Fuellen\n", i)).collect();
+        fs::create_dir_all(ctx.root.join("blobs/kai")).unwrap();
+        fs::write(ctx.root.join("blobs/kai/big.txt"), &big).unwrap();
+        let mut seeded = vec![crate::llm::user_message("frueher"),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": big.clone()}),
+            crate::llm::assistant_message("openai", "Antwort 0")];
+        save_history(&ctx, "kai", "openai", "fake-1", &seeded);
+        seeded.clear();
+        crate::teams::create(&ctx, "to", &["kai".into(), "lea".into()], "person").unwrap();
+        crate::teams::post(&ctx, "to", "session-cli", "kai", "ask", "lies big.txt").unwrap();
+        pump_team(&ctx, "to", 1, None, &mut |_| {}).unwrap();
+        let (_, hist) = load_history(&ctx, "kai");
+        let tools: Vec<String> = hist.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
+        println!("tool results in history after a team turn: {:?}", tools.iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert_eq!(tools.len(), 2, "{:?}", tools);
+        assert!(tools[0].contains("left out to keep the conversation"), "the older result is clipped: {}", tools[0]);
+        assert!(tools[1].contains("zeile 0") && !tools[1].contains("left out to keep the conversation"), "the result of the turn that just ended stays whole: {}", tools[1]);
+    }
+
+    /// The reflections go in the request and stay in history.json byte for byte, so the prefix of the next request is the same and the cache hits.
+    #[test]
+    fn reflections_are_stored_in_the_history_as_sent() {
         let (ctx, seen) = project("reflstore", vec![say("one"), say("two")]);
         store(&ctx, &["ivo"]);
         for i in 0..5 {
             record_turn_reflection(&ctx, "ivo", &format!("alpha migration schema {}", i), &Ok("ok".into()), &[format!("run: missing alpha index {} in the schema of the migration", i)]);
         }
         send_message(&ctx, "ivo", "fix alpha migration schema", None, &mut |_| {}).unwrap();
-        let first = seen.lock().unwrap()[0].body.to_string();
-        assert!(first.contains("Learned reflections"), "the request carries them");
-        let stored = fs::read_to_string(history_path(&ctx, "ivo")).unwrap();
-        println!("history.json after one turn with 5 reflections: before the fix 1062 bytes, after {} bytes (request carries them: {} bytes)", stored.len(), first.len());
-        assert!(!stored.contains("Learned reflections"), "not stored: {}", stored);
-        assert!(stored.contains("fix alpha migration schema"), "the request text stays");
+        let first = seen.lock().unwrap()[0].body.clone();
+        assert!(first.to_string().contains("Learned reflections"), "the request carries them");
+        let sent = first["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").last().unwrap().clone();
+        let (_, hist) = load_history(&ctx, "ivo");
+        assert_eq!(hist.iter().find(|m| m["role"] == "user").unwrap(), &sent, "the stored message is the sent one");
     }
 
     fn metrics_of(extra: Value) -> crate::triangle::metrics::TriangleMetrics {
