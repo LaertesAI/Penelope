@@ -216,11 +216,11 @@ impl Drop for Stream {
     fn drop(&mut self) {
         drop(self.stdin.take());
         let pid = self.child.id();
-        for _ in 0..20 {
+        for _ in 0..10 {
             if !matches!(self.child.try_wait(), Ok(None)) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
         }
         kill_group(pid);                            // also what an exited leader left behind
         let _ = self.child.kill();
