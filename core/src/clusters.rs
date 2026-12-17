@@ -1829,6 +1829,13 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
         let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, &part.role).as_array().cloned().unwrap_or_default();
         // A stable order keeps the prompt prefix byte-identical for the provider cache.
         tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        // A long tool list goes out as index entries plus `tool_describe`, as in the main API path. A profile or config
+        // that sets `tool_list` (also "full") keeps its choice.
+        let shaped_model = crate::calibrate::with_default_tool_list(&model, tools.len());
+        let mut lazy = crate::tools::Lazy::new(&shaped_model, &tools);
+        let full_tools = tools.clone();
+        let (tools, system) = crate::calibrate::shape_tools(&shaped_model, tools, system.to_string());
+        let system = system.as_str();
         let mut history = seed.unwrap_or_default();
         history.push(crate::llm::user_message(task));
         let mut usage = crate::llm::Usage::default();
@@ -1847,19 +1854,34 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
             None
         };
         let out = crate::agents::with_mcp_scope(&part.mcp, || crate::route::with_role(&role, || with_cluster(&c.id, || with_part(&part.name, || {
-            crate::llm::run_loop_with(&model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
+            crate::llm::run_loop_with(&shaped_model, system, &mut history, &tools, max_steps, Some(cancel), &mut usage, &mut tick,
                 &mut |call| {
-                    // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
-                    let args = args_with_cwd(&call.name, &call.args, &cluster_cwd);
-                    let (text, ok) = crate::tools::dispatch_retry(ctx, &role, &call.name, &args);
-                    if watch.lock().unwrap_or_else(|e| e.into_inner()).note_call(ctx, c, part, &call.name, &args, &text).is_some() {
-                        record_event(ctx, &part.name, "loop_kill");
-                        cancel.store(true, Ordering::SeqCst);
+                    let typed;
+                    let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
+                    // `tool_describe` is answered here and is no tool call of the part: no log line, no check.
+                    if call.name == crate::calibrate::DESCRIBE {
+                        if let Some(l) = lazy.as_mut() {
+                            return l.call(ctx, &call.name, &call.args, || (String::new(), false));
+                        }
                     }
-                    append_tool_log(&log, &call.name, &args, &text, ok);
-                    checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
-                                        refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
-                    (text, ok)
+                    let mut run = || {
+                        // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
+                        let args = args_with_cwd(&call.name, &call.args, &cluster_cwd);
+                        let (text, ok) = crate::tools::dispatch_retry(ctx, &role, &call.name, &args);
+                        if watch.lock().unwrap_or_else(|e| e.into_inner()).note_call(ctx, c, part, &call.name, &args, &text).is_some() {
+                            record_event(ctx, &part.name, "loop_kill");
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        append_tool_log(&log, &call.name, &args, &text, ok);
+                        checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
+                                            refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
+                        (text, ok)
+                    };
+                    // An indexed tool called without `tool_describe` is checked against the full schema first.
+                    match lazy.as_mut() {
+                        Some(l) => l.call(ctx, &call.name, &call.args, run),
+                        None => run(),
+                    }
                 }, &mut |_| {})
         }))));
         crate::cost::record(ctx, &format!("cluster:{}", c.name), &model_name, usage.tokens_in, usage.tokens_out);
@@ -5610,6 +5632,103 @@ mod tests {
         // The two files below are: the worktree holds the part's write, the live tree only gets the applied diff.
         assert_eq!(fs::read_to_string(dir.join("part.txt")).unwrap(), "made by the part\n");
         assert_eq!(fs::read_to_string(Path::new(&c.worktree).join("part.txt")).unwrap(), "made by the part\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Prompt bytes of one request: the tool list, the system prompt and the user message.
+    fn request_bytes(body: &Value) -> (usize, usize, usize) {
+        let tools = body["tools"].to_string().len();
+        let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+        let part = |role: &str| msgs.iter().filter(|m| m["role"] == role).map(|m| m["content"].to_string().len()).sum::<usize>();
+        (tools, part("system"), part("user"))
+    }
+
+    const LONG_TASK: &str = "Fix the rounding bug in settle_route_tariff in src/billing.rs: the tariff of a route is rounded down per leg, \
+so a route with three legs loses up to two cents. Round once over the whole route, keep the public signature, add a test in tests/billing.rs \
+that fails before the fix, and run cargo test for the billing module before you report. Do not touch the invoice export.";
+
+    #[test]
+    fn measure_worker_request_bytes() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let p = profile(&ctx, "solo").unwrap();
+        let mut c = new_cluster(&ctx, &p, "measure", LONG_TASK, None, Vec::new(), 0).unwrap();
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let watch = Arc::new(Mutex::new(Watch::new(1)));
+        let focus = Arc::new(Mutex::new(String::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_workers(&ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus).unwrap();
+        let seen = seen.lock().unwrap();
+        let (tools, system, user) = request_bytes(&seen[0].body);
+        let names = seen[0].body["tools"].as_array().unwrap().len();
+        eprintln!("MEASURE worker request: tools={} bytes ({} entries), system={} bytes, user={} bytes, total={}", tools, names, system, user, tools + system + user);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wire_tool_name(t: &Value) -> String {
+        t["function"]["name"].as_str().or_else(|| t["name"].as_str()).unwrap_or("").to_string()
+    }
+
+    fn run_solo_once(ctx: &Ctx, task: &str, replies_seen: &Arc<Mutex<Vec<crate::llm::fake::Seen>>>) -> Cluster {
+        let p = profile(ctx, "solo").unwrap();
+        let mut c = new_cluster(ctx, &p, "tok", task, None, Vec::new(), 0).unwrap();
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let watch = Arc::new(Mutex::new(Watch::new(1)));
+        let focus = Arc::new(Mutex::new(String::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_workers(ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus).unwrap();
+        let _ = replies_seen;
+        c
+    }
+
+    #[test]
+    fn a_long_worker_tool_list_goes_out_as_index_entries() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| wire_tool_name(t) == crate::calibrate::DESCRIBE), "tool_describe must be in the list");
+        let bytes = seen[0].body["tools"].to_string().len();
+        assert!(bytes < 14_000, "index list expected well under the 25 KB of full schemas, got {}", bytes);
+        // The core tools keep their full schema.
+        let read = tools.iter().find(|t| wire_tool_name(t) == "read").expect("read in list");
+        assert!(read.to_string().len() > 150, "{}", read);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_full_tool_list_keeps_all_schemas_in_a_cluster() {
+        let (address, seen) = crate::llm::fake::serve(vec![(200, text_reply("done"))]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        ctx.cfg["main"]["tool_list"] = json!("full");
+        run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        let tools = seen[0].body["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|t| wire_tool_name(t) == crate::calibrate::DESCRIBE));
+        assert!(seen[0].body["tools"].to_string().len() > 20_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_describe_in_a_cluster_returns_the_schema_and_is_no_check() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, tool_reply(crate::calibrate::DESCRIBE, json!({"names": ["grep"]}))),
+            (200, text_reply("done")),
+        ]);
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, &address);
+        let c = run_solo_once(&ctx, LONG_TASK, &seen);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "describe, then the answer");
+        let last = seen[1].body["messages"].as_array().unwrap().last().unwrap().to_string();
+        assert!(last.contains("grep") && last.contains("pattern"), "the answer of tool_describe must hold the schema: {}", last);
+        let part = profile(&ctx, "solo").unwrap().workers[0].clone();
+        let logged = fs::read_to_string(tool_log_path(&ctx, &c, &part)).unwrap_or_default();
+        assert!(!logged.contains(crate::calibrate::DESCRIBE), "tool_describe is no tool call of the part: {}", logged);
         let _ = fs::remove_dir_all(&dir);
     }
 
