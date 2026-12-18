@@ -6,6 +6,7 @@
 //! reads the files once and answers with a verdict. The orchestrator works on the files itself only after the worker
 //! failed two reviews.
 
+use super::proof::Proof;
 use serde_json::Value;
 use std::path::Path;
 
@@ -42,6 +43,8 @@ pub struct Steps<'a> {
     pub worker: &'a mut dyn FnMut(&str) -> Result<String, String>,
     pub review: &'a mut dyn FnMut(&str, &str) -> Result<String, String>,
     pub lead: &'a mut dyn FnMut(&str) -> Result<String, String>,
+    /// The worker's tests and mutants in a copy of the task folder, no model call. `None` keeps the full review.
+    pub proof: &'a mut dyn FnMut() -> Option<Proof>,
 }
 
 /// Who wrote the final files, for the run record.
@@ -51,12 +54,16 @@ pub enum Finisher {
     WorkerAfterReview,
     /// The review gave no readable verdict twice: the worker's files stand unchecked.
     Unreviewed,
+    /// The worker's tests passed and failed on every mutant: no review call.
+    Proven,
     Lead,
 }
 
-/// Runs the finish step: worker, review, at most one more worker pass with the review's issues, then the lead on the
-/// issues that are left. `snapshot` reads the task folder anew before each review. A stopped worker ends the step: the
-/// person pressed stop, so no other model starts.
+/// Runs the finish step: worker, evidence, review, at most one more worker pass with the issues, then the lead on the
+/// issues that are left. Failing tests go back to the worker without a review. Tests that pass and catch every mutant
+/// end the step without a review. Otherwise the review reads the tests and an outline of the code, or the whole folder
+/// from `snapshot` when there is no evidence. A stopped worker ends the step: the person pressed stop, so no other
+/// model starts.
 pub fn finish(
     task: &str,
     note: &str,
@@ -72,7 +79,21 @@ pub fn finish(
             // The worker's tool loop failed: the lead takes over with the issues so far, or with the pipeline's note.
             Err(_) => break,
         };
-        let Some(verdict) = review_twice(&mut *steps.review, task, snapshot, &text) else {
+        let proof = (steps.proof)();
+        let (system, prompt) = match &proof {
+            Some(p) if !p.passed => {
+                issues = vec![Issue {
+                    file: "tests".into(),
+                    rule: "The tests fail.".into(),
+                    fix: format!("Make the code follow the task so the tests pass. Test output:\n{}", p.output),
+                }];
+                continue;
+            }
+            Some(p) if p.proven() => return (answer, Finisher::Proven),
+            Some(p) => (REVIEW_TESTS_SYSTEM, review_tests_prompt(task, p, &text)),
+            None => (REVIEW_SYSTEM, review_prompt(task, &snapshot(), &text)),
+        };
+        let Some(verdict) = review_twice(&mut *steps.review, system, &prompt) else {
             return (answer, Finisher::Unreviewed);
         };
         if verdict.ok() {
@@ -85,14 +106,8 @@ pub fn finish(
 }
 
 /// One review, repeated once when the call fails or the answer holds no readable verdict.
-fn review_twice(
-    review: &mut dyn FnMut(&str, &str) -> Result<String, String>,
-    task: &str,
-    snapshot: &dyn Fn() -> String,
-    worker_report: &str,
-) -> Option<Verdict> {
-    let prompt = review_prompt(task, &snapshot(), worker_report);
-    (0..2).find_map(|_| review(REVIEW_SYSTEM, &prompt).ok().and_then(|raw| parse_verdict(&raw)))
+fn review_twice(review: &mut dyn FnMut(&str, &str) -> Result<String, String>, system: &str, prompt: &str) -> Option<Verdict> {
+    (0..2).find_map(|_| review(system, prompt).ok().and_then(|raw| parse_verdict(&raw)))
 }
 
 /// The worker's task: the whole task, the pipeline's note and, on the second pass, the issues of the review.
@@ -132,6 +147,34 @@ one JSON object and nothing else: {\"issues\":[{\"file\":\"path\",\"rule\":\"the
 name, format, error type, message, exit code, order or edge case, or a missing test file the task asks for. Do not name \
 style, naming taste or untested ideas. An empty list means the files follow the task.";
 
+pub const REVIEW_TESTS_SYSTEM: &str = "You check the tests a smaller model wrote against a task. You have no tools. The \
+tests pass. You see the test files in full and only an outline of the code. Answer with one JSON object and nothing \
+else: {\"issues\":[{\"file\":\"path\",\"rule\":\"the rule of the task, quoted\",\"fix\":\"the test to add or correct, one \
+sentence\"}]}. Name an issue for each explicit rule of the task that no test checks or that a test checks with a wrong \
+expected value: names, formats, error types, messages, exit codes, order, edge cases. Name a missing file or name from \
+the outline. A surviving mutant is a change to the code that no test noticed; name it only when a rule of the task \
+decides that line. Do not name style or rules the task does not state. An empty list means the tests check the task.";
+
+/// The review's input when the worker's tests pass: the task, the worker's report, the test files, an outline of the
+/// code and the mutants no test noticed.
+pub fn review_tests_prompt(task: &str, proof: &Proof, worker_report: &str) -> String {
+    let report: String = worker_report.chars().take(2000).collect();
+    let mutants = if proof.survived.is_empty() {
+        format!("none of {} (too few mutants to skip this review)", proof.mutants)
+    } else {
+        proof
+            .survived
+            .iter()
+            .map(|m| format!("- `{}` line {}: `{}` became `{}`", m.file, m.line, m.before, m.after))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "TASK:\n{task}\n\nWORKER REPORT:\n{report}\n\nSURVIVING MUTANTS ({} run):\n{mutants}\n\nFILES:\n{}",
+        proof.mutants, proof.review_files
+    )
+}
+
 /// The review's input: the task, the worker's report and the files of the task folder.
 pub fn review_prompt(task: &str, snapshot: &str, worker_report: &str) -> String {
     let report: String = worker_report.chars().take(4000).collect();
@@ -161,7 +204,7 @@ pub fn parse_verdict(raw: &str) -> Option<Verdict> {
 /// left out; each file and the whole snapshot are cut at a fixed length.
 pub fn snapshot(root: &Path) -> String {
     let mut files = Vec::new();
-    collect(root, root, &mut files);
+    collect_files(root, root, &mut files);
     files.sort();
     let mut out = String::new();
     for rel in files {
@@ -178,7 +221,7 @@ pub fn snapshot(root: &Path) -> String {
     out
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
+pub(crate) fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
@@ -187,7 +230,7 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
         }
         let path = e.path();
         if path.is_dir() {
-            collect(root, &path, out);
+            collect_files(root, &path, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_string_lossy().to_string());
         }
@@ -248,11 +291,13 @@ pub fn run(
     };
     let mut lead = |p: &str| chat(ctx, p);
     let snap = || snapshot(workdir);
-    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+    let mut proof = || super::proof::prove(workdir);
+    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead, proof: &mut proof });
     let by = match by {
         Finisher::Worker => "weak model, first review clean",
         Finisher::WorkerAfterReview => "weak model, second review clean",
         Finisher::Unreviewed => "weak model, review gave no verdict twice",
+        Finisher::Proven => "weak model, its tests passed and caught every mutant, no review",
         Finisher::Lead => "main model after failed reviews or a failed worker",
     };
     res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
@@ -262,6 +307,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::triangle::proof::Mutant;
     use std::cell::RefCell;
 
     #[test]
@@ -282,7 +328,7 @@ mod tests {
         let mut worker = |p: &str| { log.borrow_mut().push(format!("worker:{}", p.contains("A review"))); Ok("w".to_string()) };
         let mut review = |_: &str, _: &str| { log.borrow_mut().push("review".into()); Ok(reviews.borrow_mut().next().unwrap().to_string()) };
         let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("`a.py`"))); Ok("l".to_string()) };
-        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead, proof: &mut || None });
         (res, by, log.into_inner())
     }
 
@@ -335,7 +381,7 @@ mod tests {
         let mut worker = |_: &str| { log.borrow_mut().push("worker".to_string()); answers.borrow_mut().next().unwrap().map(str::to_string).map_err(str::to_string) };
         let mut review = |_: &str, _: &str| { log.borrow_mut().push("review".into()); Ok(reviews.borrow_mut().next().unwrap().to_string()) };
         let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("`a.py`"))); Ok("l".to_string()) };
-        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead, proof: &mut || None });
         (res, by, log.into_inner())
     }
 
@@ -351,6 +397,62 @@ mod tests {
         let (res, by, log) = run_with_worker(vec![Ok("w"), Err("tool loop failed")], vec![BAD]);
         assert_eq!((res.unwrap().as_str(), by), ("l", Finisher::Lead));
         assert_eq!(log, ["worker", "review", "worker", "lead:true"]);
+    }
+
+
+    fn proof(passed: bool, mutants: usize, survived: usize) -> Proof {
+        let m = Mutant { file: "a.py".into(), line: 3, before: "x < 1".into(), after: "x <= 1".into() };
+        Proof { passed, output: "AssertionError: 2 != 3".into(), mutants, survived: vec![m; survived], review_files: "=== a.py (outline) ===".into() }
+    }
+
+    fn run_with_proofs(proofs: Vec<Option<Proof>>, reviews: Vec<&str>) -> (Finisher, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let proofs = RefCell::new(proofs.into_iter());
+        let reviews = RefCell::new(reviews.into_iter());
+        let mut worker = |p: &str| { log.borrow_mut().push(format!("worker:{}", p.contains("AssertionError"))); Ok("w".to_string()) };
+        let mut review = |system: &str, p: &str| {
+            log.borrow_mut().push(format!("review:{}", if system == REVIEW_TESTS_SYSTEM && p.contains("SURVIVING MUTANTS") { "tests" } else { "files" }));
+            Ok(reviews.borrow_mut().next().unwrap().to_string())
+        };
+        let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("The tests fail."))); Ok("l".to_string()) };
+        let mut next = || proofs.borrow_mut().next().unwrap();
+        let (_, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead, proof: &mut next });
+        (by, log.into_inner())
+    }
+
+    #[test]
+    fn tests_that_catch_every_mutant_end_the_step_without_a_review() {
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0))], vec![]);
+        assert_eq!(by, Finisher::Proven);
+        assert_eq!(log, ["worker:false"]);
+    }
+
+    #[test]
+    fn failing_tests_go_back_to_the_worker_without_a_review() {
+        let (by, log) = run_with_proofs(vec![Some(proof(false, 0, 0)), Some(proof(true, 6, 0))], vec![]);
+        assert_eq!(by, Finisher::Proven);
+        assert_eq!(log, ["worker:false", "worker:true"]);
+        let (by, log) = run_with_proofs(vec![Some(proof(false, 0, 0)), Some(proof(false, 0, 0))], vec![]);
+        assert_eq!(by, Finisher::Lead);
+        assert_eq!(log, ["worker:false", "worker:true", "lead:true"]);
+    }
+
+    #[test]
+    fn surviving_mutants_or_too_few_mutants_get_the_test_review() {
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 2))], vec![r#"{"issues":[]}"#]);
+        assert_eq!((by, log), (Finisher::Worker, vec!["worker:false".to_string(), "review:tests".into()]));
+        let (_, log) = run_with_proofs(vec![Some(proof(true, 2, 0))], vec![r#"{"issues":[]}"#]);
+        assert_eq!(log, ["worker:false", "review:tests"]);
+        let (_, log) = run_with_proofs(vec![None], vec![r#"{"issues":[]}"#]);
+        assert_eq!(log, ["worker:false", "review:files"]);
+    }
+
+    #[test]
+    fn the_test_review_lists_the_surviving_mutants() {
+        let p = review_tests_prompt("T", &proof(true, 6, 1), "report");
+        assert!(p.contains("SURVIVING MUTANTS (6 run):\n- `a.py` line 3: `x < 1` became `x <= 1`"));
+        assert!(p.contains("FILES:\n=== a.py (outline) ==="));
+        assert!(review_tests_prompt("T", &proof(true, 2, 0), "r").contains("none of 2 (too few mutants"));
     }
 
     #[test]
