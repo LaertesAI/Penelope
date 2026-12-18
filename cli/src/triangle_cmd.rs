@@ -54,7 +54,7 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 }
 
 fn usage() -> &'static str {
-    "usage: penelope triangle <status|set|bench|run|build|simulate|journal> [--json]\n  status                                show main, weak, worker mode, the four slots & LTP journal health\n  set SLOT VALUE [--effort LEVEL]       set a slot (utis|orchestrator|telemach|nostos) in config.json; VALUE is main, weak,\n                                        a model name (provider of main), local:NAME, an http(s) URL, or auto to clear it\n  bench [--frames N]                    measure raw codec, bounded mpsc transport & fsync journal throughput\n  run TEXT [--check CMD]                execute live LTP v1 pipeline via Orchestrator + Telemach + Nostos\n  build TEXT [--overwrite] [--check CMD] execute live LTP v2 DAG + skeleton + per-slot pipeline with hard gates\n  simulate TEXT [--fail N]              run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]                      replay & verify Merkle lineage on .penelope/triangle/journal.ltp\n  journal export --out FILE.jsonl [--verified-only] [--wash|--no-wash] export verified, PII-scrubbed feedback tuples"
+    "usage: penelope triangle <status|set|bench|run|build|simulate|journal> [--json]\n  status                                show main, weak, worker mode, the four slots & LTP journal health\n  set SLOT VALUE [--effort LEVEL]       set a slot (utis|orchestrator|telemach|nostos) in config.json; VALUE is main, weak,\n                                        a model name (provider of main), local:NAME, an http(s) URL, or auto to clear it;\n                                        the planner takes no local:NAME or URL, utis takes only local values\n  bench [--frames N]                    measure raw codec, bounded mpsc transport & fsync journal throughput\n  run TEXT [--check CMD]                execute live LTP v1 pipeline via Orchestrator + Telemach + Nostos\n  build TEXT [--overwrite] [--check CMD] execute live LTP v2 DAG + skeleton + per-slot pipeline with hard gates\n  simulate TEXT [--fail N]              run bounded LTP v1 Dreieck pipeline (escalates when N > 2)\n  journal [verify]                      replay & verify Merkle lineage on .penelope/triangle/journal.ltp\n  journal export --out FILE.jsonl [--verified-only] [--wash|--no-wash] export verified, PII-scrubbed feedback tuples"
 }
 
 fn flag_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
@@ -130,18 +130,31 @@ fn collect_positional(args: &[String], value_flags: &[&str], bool_flags: &[&str]
 const SLOT_NAMES: [&str; 4] = ["utis", "orchestrator", "telemach", "nostos"];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// The value `penelope triangle set SLOT VALUE` writes, or `None` to clear the slot.
+/// The value `penelope triangle set SLOT VALUE` writes, or `None` to clear the slot (`auto`, and `deep` for the planner).
 /// `main` and `weak` copy that model entry. `local:NAME` and http(s) URLs stay strings, as the router reads them.
 /// Any other value is a model name on the provider of `main`. `--effort` replaces the effort of an object.
-fn slot_value(ctx: &Ctx, value: &str, effort: Option<&str>) -> Result<Option<serde_json::Value>, String> {
+fn slot_value(ctx: &Ctx, slot: &str, value: &str, effort: Option<&str>) -> Result<Option<serde_json::Value>, String> {
     let v = value.trim();
     if v.is_empty() {
         return Err("missing VALUE".to_string());
     }
-    if v.eq_ignore_ascii_case("auto") {
+    let is_url = v.starts_with("http://") || v.starts_with("https://");
+    if v.eq_ignore_ascii_case("auto") || (slot == "orchestrator" && v.eq_ignore_ascii_case("deep")) {
         return Ok(None);
     }
-    if v.starts_with("local:") || v.starts_with("http://") || v.starts_with("https://") {
+    // The core reads any orchestrator string as a model name on the provider of `main`.
+    if slot == "orchestrator" && (v.starts_with("local:") || is_url || v == "fast" || v.starts_with("cloud:")) {
+        return Err(format!("the planner takes main, weak, auto or a model name of the main provider; `{v}` is a worker endpoint"));
+    }
+    // Utis is the local privacy filter in front of every cloud call. It never runs on a cloud model.
+    if slot == "utis" {
+        let loopback = ["http://127.0.0.1", "https://127.0.0.1", "http://localhost", "https://localhost", "http://[::1]", "https://[::1]"];
+        let local = v.starts_with("local:") || loopback.iter().any(|p| v.starts_with(p));
+        if !local {
+            return Err(format!("utis stays local: use auto, local:NAME or a 127.0.0.1/localhost URL, not `{v}`"));
+        }
+    }
+    if v.starts_with("local:") || is_url {
         if effort.is_some() {
             return Err(format!("--effort needs a cloud model; `{v}` is a local slot"));
         }
@@ -173,6 +186,9 @@ fn slot_value(ctx: &Ctx, value: &str, effort: Option<&str>) -> Result<Option<ser
 
 fn cmd_set(ctx: &Ctx, rest: &[String]) -> Result<String, String> {
     let effort = flag_value(rest, "--effort");
+    if effort.is_none() && rest.iter().any(|a| a == "--effort") {
+        return Err(format!("--effort needs a level ({})", EFFORTS.join(", ")));
+    }
     if let Some(e) = effort {
         if !EFFORTS.contains(&e) {
             return Err(format!("unknown effort `{e}` (use {})", EFFORTS.join(", ")));
@@ -187,7 +203,7 @@ fn cmd_set(ctx: &Ctx, rest: &[String]) -> Result<String, String> {
     if !SLOT_NAMES.contains(&slot.as_str()) {
         return Err(format!("unknown slot `{slot}` (use {})", SLOT_NAMES.join(", ")));
     }
-    let new = slot_value(ctx, value, effort)?;
+    let new = slot_value(ctx, &slot, value, effort)?;
     let mut c = ctx.clone();
     if !c.cfg["triangle"].is_object() {
         c.cfg["triangle"] = json!({});
@@ -628,6 +644,17 @@ mod tests {
         assert!(run(&ctx, &["set".into(), "nostos".into(), "weak".into(), "--effort".into(), "huge".into()]).unwrap_err().contains("unknown effort"));
         assert!(run(&ctx, &["set".into(), "telemach".into(), "local:telemach".into(), "--effort".into(), "low".into()]).unwrap_err().contains("cloud model"));
         assert!(run(&ctx, &["set".into(), "nostos".into()]).unwrap_err().contains("usage"));
+        assert!(run(&ctx, &["set".into(), "orchestrator".into(), "local:telemach".into()]).unwrap_err().contains("planner"));
+        assert!(run(&ctx, &["set".into(), "orchestrator".into(), "https://x.test/v1".into()]).unwrap_err().contains("planner"));
+        assert!(run(&ctx, &["set".into(), "utis".into(), "sonnet".into()]).unwrap_err().contains("utis stays local"));
+        assert!(run(&ctx, &["set".into(), "utis".into(), "https://api.example.com/v1".into()]).unwrap_err().contains("utis stays local"));
+        run(&ctx, &["set".into(), "utis".into(), "http://127.0.0.1:11437/v1".into()]).unwrap();
+        run(&ctx, &["set".into(), "orchestrator".into(), "weak".into()]).unwrap();
+        let ctx = penelope_core::config::load(&root);
+        run(&ctx, &["set".into(), "orchestrator".into(), "deep".into()]).unwrap();
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+        assert!(disk["triangle"]["slots"].get("orchestrator").is_none(), "deep clears the planner slot");
+        assert_eq!(disk["triangle"]["slots"]["utis"], "http://127.0.0.1:11437/v1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
