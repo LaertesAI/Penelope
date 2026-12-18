@@ -245,3 +245,23 @@ Quelle: [`BENCHMARK-2026-12-11.md`](BENCHMARK-2026-12-11.md). Cloud-Provider in 
 - Die Zeit des Monolithen enthält Worktree und verborgene Prüfung (etwa 157 s je Runde); seit #182 speichert `penelope eval` die Modellzeit getrennt (`model_ms`). Mit Modellzeit liegt der Triangle-Modus gleichauf mit Claude Code.
 - Penelope schreibt 38 bis 54 % mehr Ausgabe als Claude Code, am meisten beim Monolithen bei `django__django-15738` (27.001 gegen 12.249 Tokens je Lauf).
 - `django__django-16229`: Monolith 0 von 3, Triangle-Modus 2 von 3, Claude Code 2 von 3. Der Monolith schrieb dort keinen Reproduktionstest.
+
+### 6. Neubau-Aufgaben: Haiku arbeitet, Sonnet prüft (2026-12-18)
+8 Neubau-Aufgaben (`nb-calc` bis `nb-ttlcache`), 3 Runden, verborgene Prüfung je Aufgabe. Rohdaten, 96 Zeilen plus Verbrauch: `docs/bench/2026-12-18-newbuild-twp-haiku-sonnet.jsonl`.
+
+- Claude Code und Penelope Monolith: `Sonnet` allein, Lauf vom 17.12.
+- twp4: Sonnet plant, Haiku baut die Module und schließt mit Werkzeugen ab, Sonnet prüft ohne Werkzeuge.
+- twp5: Haiku plant und baut, Sonnet prüft nur. Nach zwei abgelehnten Prüfungen übernimmt Sonnet.
+- Kosten: dieselbe Formel wie oben. Haiku 5.5 kostet laut Preisliste ein Zwanzigstel von Sonnet (0,10/0,50 $ gegen 2/10 $ je Million Tokens bei Prompts bis 100.000 Tokens).
+
+| je Runde | Claude Code | Monolith | twp4 | twp5 |
+|---|---:|---:|---:|---:|
+| gelöst (3 Runden) | **23 / 24** | 21 / 24 | 21 / 24 | 22 / 24 |
+| Kosten | 1,631 € | 0,936 € | 1,013 € | **0,546 €** |
+| Zeit | 1050 s (Wand) | 370 s (Modell) | 1910 s (Modell) | 2075 s (Modell) |
+
+- twp5 kostet 41,7 % weniger als der Monolith und 66,5 % weniger als Claude Code.
+- Kosten twp5 je Runde: Sonnet-Prüfung 0,219 €, Haiku-Abschluss 0,140 €, Haiku-Pipeline 0,139 €, Sonnet als Ersatz 0,048 €.
+- Sonnet übernahm einmal in 24 Läufen (`nb-inventory`, Runde 1): Haikus Plan war ungültig. Seit 046abda geht ein ungültiger Plan an den Haiku-Abschluss.
+- `nb-router` und `nb-ttlcache` fielen je einmal durch, obwohl Sonnets Prüfung bestanden war.
+- twp5 braucht 5,6-mal so viel Modellzeit wie der Monolith. Haiku läuft lange Werkzeugschleifen mit 25 Abschlüssen und 524.823 Ausgabe-Tokens.
