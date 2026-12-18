@@ -54,14 +54,15 @@ pub enum Finisher {
     WorkerAfterReview,
     /// The review gave no readable verdict twice: the worker's files stand unchecked.
     Unreviewed,
-    /// The worker's tests passed and failed on every mutant: no review call.
+    /// The worker's tests passed, failed on every mutant and passed the rule check: no review call.
     Proven,
     Lead,
 }
 
 /// Runs the finish step: worker, evidence, review, at most one more worker pass with the issues, then the lead on the
 /// issues that are left. Failing tests go back to the worker without a review. Tests that pass and catch every mutant
-/// end the step without a review. Otherwise the review reads the tests and an outline of the code, or the whole folder
+/// get one short rule check (task against test names) on the first pass and then end the step without a review; a rule
+/// without a test goes back to the worker once. Otherwise the review reads the tests and an outline of the code, or the whole folder
 /// from `snapshot` when there is no evidence. A stopped worker ends the step: the person pressed stop, so no other
 /// model starts.
 pub fn finish(
@@ -89,7 +90,16 @@ pub fn finish(
                 }];
                 continue;
             }
-            Some(p) if p.proven() => return (answer, Finisher::Proven),
+            // Tests that catch every mutant can still miss a rule of the task (nb-router, 18.12.2026: 2 of 18 proven runs
+            // failed the hidden check). On the first pass one short call compares the rules with the test names.
+            Some(p) if p.proven() && pass > 0 => return (answer, Finisher::Proven),
+            Some(p) if p.proven() => match review_twice(&mut *steps.review, RULES_SYSTEM, &rules_prompt(task, &p.review_files)) {
+                Some(v) if !v.ok() => {
+                    issues = v.issues;
+                    continue;
+                }
+                _ => return (answer, Finisher::Proven),
+            },
             Some(p) => (REVIEW_TESTS_SYSTEM, review_tests_prompt(task, p, &text)),
             None => (REVIEW_SYSTEM, review_prompt(task, &snapshot(), &text)),
         };
@@ -154,6 +164,41 @@ sentence\"}]}. Name an issue for each explicit rule of the task that no test che
 expected value: names, formats, error types, messages, exit codes, order, edge cases. Name a missing file or name from \
 the outline. A surviving mutant is a change to the code that no test noticed; name it only when a rule of the task \
 decides that line. Do not name style or rules the task does not state. An empty list means the tests check the task.";
+
+pub const RULES_SYSTEM: &str = "You compare a task with the tests a smaller model wrote. You have no tools. You see \
+each test as its name and first line. Go through the explicit rules of the task one by one: names, formats, error \
+types, messages, exit codes, order, edge cases. For each rule decide whether one of the tests checks it. Answer with one \
+JSON object and nothing else: {\"issues\":[{\"file\":\"tests\",\"rule\":\"the rule of the task, quoted\",\"fix\":\"the \
+test to add, one sentence\"}]}, one entry per rule that no test checks. Do not name style or rules the task does not \
+state. An empty list means every rule has a test.";
+
+/// The input of the rule check: the task and one line per test, its `def` line and the first line of its body.
+pub fn rules_prompt(task: &str, review_files: &str) -> String {
+    format!("TASK:\n{task}\n\nTESTS:\n{}", test_index(review_files))
+}
+
+/// The tests of the review files as `file: def line | first body line`, one per test function.
+pub fn test_index(review_files: &str) -> String {
+    let mut out = Vec::new();
+    let mut file = "";
+    let mut in_test = false;
+    let lines: Vec<&str> = review_files.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(head) = line.strip_prefix("=== ") {
+            in_test = head.contains("(test) ===");
+            file = head.split(" (").next().unwrap_or(head);
+            continue;
+        }
+        let t = line.trim_start();
+        if !in_test || !(t.starts_with("def test") || t.starts_with("async def test")) {
+            continue;
+        }
+        let body = lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+        let body: String = body.chars().take(140).collect();
+        out.push(format!("{file}: {} | {body}", t.trim_end_matches(':')));
+    }
+    if out.is_empty() { "(no test functions found)".to_string() } else { out.join("\n") }
+}
 
 /// The review's input when the worker's tests pass: the task, the worker's report, the test files, an outline of the
 /// code and the mutants no test noticed.
@@ -297,7 +342,7 @@ pub fn run(
         Finisher::Worker => "weak model, first review clean",
         Finisher::WorkerAfterReview => "weak model, second review clean",
         Finisher::Unreviewed => "weak model, review gave no verdict twice",
-        Finisher::Proven => "weak model, its tests passed and caught every mutant, no review",
+        Finisher::Proven => "weak model, its tests passed, caught every mutant and cover the rules of the task, no review",
         Finisher::Lead => "main model after failed reviews or a failed worker",
     };
     res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
@@ -411,7 +456,8 @@ mod tests {
         let reviews = RefCell::new(reviews.into_iter());
         let mut worker = |p: &str| { log.borrow_mut().push(format!("worker:{}", p.contains("AssertionError"))); Ok("w".to_string()) };
         let mut review = |system: &str, p: &str| {
-            log.borrow_mut().push(format!("review:{}", if system == REVIEW_TESTS_SYSTEM && p.contains("SURVIVING MUTANTS") { "tests" } else { "files" }));
+            let kind = if system == RULES_SYSTEM { "rules" } else if system == REVIEW_TESTS_SYSTEM && p.contains("SURVIVING MUTANTS") { "tests" } else { "files" };
+            log.borrow_mut().push(format!("review:{kind}"));
             Ok(reviews.borrow_mut().next().unwrap().to_string())
         };
         let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("The tests fail."))); Ok("l".to_string()) };
@@ -421,16 +467,34 @@ mod tests {
     }
 
     #[test]
-    fn tests_that_catch_every_mutant_end_the_step_without_a_review() {
-        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0))], vec![]);
+    fn tests_that_catch_every_mutant_get_only_the_rule_check() {
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0))], vec![r#"{"issues":[]}"#]);
         assert_eq!(by, Finisher::Proven);
-        assert_eq!(log, ["worker:false"]);
+        assert_eq!(log, ["worker:false", "review:rules"]);
+    }
+
+    #[test]
+    fn a_rule_without_a_test_goes_back_to_the_worker_once() {
+        let missing = r#"{"issues":[{"file":"tests","rule":"exit code 2 on bad input","fix":"add a test for it"}]}"#;
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0)), Some(proof(true, 6, 0))], vec![missing]);
+        assert_eq!(by, Finisher::Proven);
+        // The second pass is proven without a second rule check.
+        assert_eq!(log, ["worker:false", "review:rules", "worker:false"]);
+    }
+
+    #[test]
+    fn the_test_index_names_each_test_with_its_first_line() {
+        let files = "=== tests/test_r.py (test) ===\nimport r\n\nclass T:\n    def test_bad_input(self):\n        \"\"\"Exit code 2.\"\"\"\n        assert r.main(['x']) == 2\n=== r.py (outline) ===\ndef test_helper():\n";
+        assert_eq!(test_index(files), "tests/test_r.py: def test_bad_input(self) | \"\"\"Exit code 2.\"\"\"");
+        assert!(rules_prompt("T", files).starts_with("TASK:\nT\n\nTESTS:\ntests/test_r.py: def test_bad_input"));
+        assert_eq!(test_index("=== a.py (outline) ===\n"), "(no test functions found)");
     }
 
     #[test]
     fn failing_tests_go_back_to_the_worker_without_a_review() {
         let (by, log) = run_with_proofs(vec![Some(proof(false, 0, 0)), Some(proof(true, 6, 0))], vec![]);
         assert_eq!(by, Finisher::Proven);
+        // Proven on the second pass: no rule check.
         assert_eq!(log, ["worker:false", "worker:true"]);
         let (by, log) = run_with_proofs(vec![Some(proof(false, 0, 0)), Some(proof(false, 0, 0))], vec![]);
         assert_eq!(by, Finisher::Lead);
