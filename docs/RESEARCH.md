@@ -265,3 +265,26 @@ Quelle: [`BENCHMARK-2026-12-11.md`](BENCHMARK-2026-12-11.md). Cloud-Provider in 
 - Sonnet übernahm einmal in 24 Läufen (`nb-inventory`, Runde 1): Haikus Plan war ungültig. Seit 046abda geht ein ungültiger Plan an den Haiku-Abschluss.
 - `nb-router` und `nb-ttlcache` fielen je einmal durch, obwohl Sonnets Prüfung bestanden war.
 - twp5 braucht 5,6-mal so viel Modellzeit wie der Monolith. Haiku läuft lange Werkzeugschleifen mit 25 Abschlüssen und 524.823 Ausgabe-Tokens.
+
+### 7. Neubau-Aufgaben: Tests und Mutanten vor der Prüfung (2026-12-18)
+Gleiche 8 Aufgaben, 3 Runden, gleiche Formel wie in Abschnitt 6. Stand 0323034 (Penelope#187). Rohdaten mit Verbrauch: `docs/bench/2026-12-18-newbuild-twp6.jsonl`.
+
+- twp6: wie twp5, dazu ein Beweis vor der Prüfung. Die Tests des Workers laufen, dann 4 bis 8 Mutanten (Operator-Tausch) in frischen Kopien.
+- Fallen die Tests durch, geht der Fehler ohne Prüfung zurück an Haiku. Fangen die Tests jeden Mutanten, endet der Schritt ohne Prüfung.
+- Sonst liest Sonnet die Tests, eine Gliederung des Codes und die überlebenden Mutanten.
+
+| je Runde | Monolith | twp5 | twp6 |
+|---|---:|---:|---:|
+| gelöst (3 Runden) | 21 / 24 | 22 / 24 | 22 / 24 |
+| Kosten | 0,936 € | **0,546 €** | 0,585 € |
+| Sonnet-Prüfung | | 0,219 € (25 Aufrufe) | 0,159 € (18 Aufrufe) |
+| Haiku-Abschluss | | 0,140 € (25 Aufrufe) | 0,184 € (36 Aufrufe) |
+| Haiku-Pipeline | | 0,139 € | 0,134 € |
+| Sonnet als Ersatz | | 0,048 € (1 Lauf) | 0,107 € (4 Läufe) |
+| Modellzeit | 370 s | 2075 s | 2582 s |
+
+- 18 von 24 Läufen endeten ohne Prüfung, weil die Tests jeden Mutanten fingen. 16 dieser 18 bestanden die verborgene Prüfung.
+- Beide Fehlschläge sind `nb-router` in Runde 1 und 3: Haikus Tests fingen jeden Mutanten, deckten aber eine Regel der Aufgabe nicht ab.
+- Die Prüfung kostet 27 % weniger. Dafür laufen 11 Haiku-Abschlüsse mehr, weil fehlgeschlagene Tests zurück an Haiku gehen, und Sonnet übernimmt 4-mal statt 1-mal.
+- Ergebnis: twp6 kostet 7 % mehr als twp5 bei gleicher Trefferzahl. Mit n = 24 je Arm ist der Unterschied nicht von Streuung zu trennen. twp5 bleibt der günstigste gemessene Stand.
+- Der Beweis ist trotzdem nützlich: Er ersetzt 75 % der Prüfungen ohne Modellaufruf und funktioniert auch mit lokalem `main`.
