@@ -54,8 +54,10 @@ pub enum Finisher {
     WorkerAfterReview,
     /// The review gave no readable verdict twice: the worker's files stand unchecked.
     Unreviewed,
-    /// The worker's tests passed, failed on every mutant and passed the rule check: no review call.
+    /// The worker's tests passed and failed on every mutant, without a rule check: no review call.
     Proven,
+    /// As `Proven`, and the rule check found a test for every rule of the task.
+    RulesChecked,
     Lead,
 }
 
@@ -92,13 +94,14 @@ pub fn finish(
             }
             // Tests that catch every mutant can still miss a rule of the task (nb-router, 18.12.2026: 2 of 18 proven runs
             // failed the hidden check). On the first pass one short call compares the rules with the test names.
-            Some(p) if p.proven() && pass > 0 => return (answer, Finisher::Proven),
+            Some(p) if p.proven() && (pass > 0 || test_lines(&p.review_files).is_empty()) => return (answer, Finisher::Proven),
             Some(p) if p.proven() => match review_twice(&mut *steps.review, RULES_SYSTEM, &rules_prompt(task, &p.review_files)) {
                 Some(v) if !v.ok() => {
                     issues = v.issues;
                     continue;
                 }
-                _ => return (answer, Finisher::Proven),
+                Some(_) => return (answer, Finisher::RulesChecked),
+                None => return (answer, Finisher::Proven),
             },
             Some(p) => (REVIEW_TESTS_SYSTEM, review_tests_prompt(task, p, &text)),
             None => (REVIEW_SYSTEM, review_prompt(task, &snapshot(), &text)),
@@ -177,27 +180,55 @@ pub fn rules_prompt(task: &str, review_files: &str) -> String {
     format!("TASK:\n{task}\n\nTESTS:\n{}", test_index(review_files))
 }
 
-/// The tests of the review files as `file: def line | first body line`, one per test function.
+/// The tests of the review files as `file: def line | first check line`, one per test function.
 pub fn test_index(review_files: &str) -> String {
+    let out = test_lines(review_files);
+    if out.is_empty() { "(no test functions found)".to_string() } else { out.join("\n") }
+}
+
+/// One line per test function in the shown test files: the whole `def` header and the first line of the body that
+/// asserts or expects an error, else the first body line. Test files shown as "not shown" give no lines.
+pub fn test_lines(review_files: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut file = "";
     let mut in_test = false;
     let lines: Vec<&str> = review_files.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         if let Some(head) = line.strip_prefix("=== ") {
-            in_test = head.contains("(test) ===");
-            file = head.split(" (").next().unwrap_or(head);
+            in_test = head.ends_with("(test) ===");
+            file = head.split(" (").next().unwrap_or(head).trim_end_matches(" ===");
             continue;
         }
         let t = line.trim_start();
         if !in_test || !(t.starts_with("def test") || t.starts_with("async def test")) {
             continue;
         }
-        let body = lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
-        let body: String = body.chars().take(140).collect();
-        out.push(format!("{file}: {} | {body}", t.trim_end_matches(':')));
+        let mut header = t.trim_end().to_string();
+        while !header.ends_with(':') && i < lines.len() && !lines[i].starts_with("=== ") && header.len() < 300 {
+            header.push(' ');
+            header.push_str(lines[i].trim());
+            i += 1;
+        }
+        let body: Vec<&str> = lines[i..]
+            .iter()
+            .take_while(|l| !l.starts_with("=== ") && (l.trim().is_empty() || indent(l) > indent(line)))
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let check = body
+            .iter()
+            .find(|l| l.starts_with("assert") || l.starts_with("self.assert") || l.contains("raises") || l.starts_with("self.fail"))
+            .or(body.first())
+            .copied()
+            .unwrap_or("");
+        let check: String = check.chars().take(160).collect();
+        out.push(format!("{file}: {} | {check}", header.trim_end_matches(':')));
     }
-    if out.is_empty() { "(no test functions found)".to_string() } else { out.join("\n") }
+    out
 }
 
 /// The review's input when the worker's tests pass: the task, the worker's report, the test files, an outline of the
@@ -342,7 +373,8 @@ pub fn run(
         Finisher::Worker => "weak model, first review clean",
         Finisher::WorkerAfterReview => "weak model, second review clean",
         Finisher::Unreviewed => "weak model, review gave no verdict twice",
-        Finisher::Proven => "weak model, its tests passed, caught every mutant and cover the rules of the task, no review",
+        Finisher::Proven => "weak model, its tests passed and caught every mutant, no review",
+        Finisher::RulesChecked => "weak model, its tests passed, caught every mutant and cover the rules of the task, no review",
         Finisher::Lead => "main model after failed reviews or a failed worker",
     };
     res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
@@ -447,7 +479,7 @@ mod tests {
 
     fn proof(passed: bool, mutants: usize, survived: usize) -> Proof {
         let m = Mutant { file: "a.py".into(), line: 3, before: "x < 1".into(), after: "x <= 1".into() };
-        Proof { passed, output: "AssertionError: 2 != 3".into(), mutants, survived: vec![m; survived], review_files: "=== a.py (outline) ===".into() }
+        Proof { passed, output: "AssertionError: 2 != 3".into(), mutants, survived: vec![m; survived], review_files: "=== tests/test_a.py (test) ===\ndef test_a():\n    assert a() == 1\n=== a.py (outline) ===".into() }
     }
 
     fn run_with_proofs(proofs: Vec<Option<Proof>>, reviews: Vec<&str>) -> (Finisher, Vec<String>) {
@@ -469,8 +501,15 @@ mod tests {
     #[test]
     fn tests_that_catch_every_mutant_get_only_the_rule_check() {
         let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0))], vec![r#"{"issues":[]}"#]);
-        assert_eq!(by, Finisher::Proven);
+        assert_eq!(by, Finisher::RulesChecked);
         assert_eq!(log, ["worker:false", "review:rules"]);
+        // An unreadable rule check, or no test function in the shown files, ends without the rule claim.
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 0))], vec!["?", "?"]);
+        assert_eq!((by, log.len()), (Finisher::Proven, 3));
+        let mut long = proof(true, 6, 0);
+        long.review_files = "=== tests/test_a.py === (not shown, test files too long)\n=== a.py (outline) ===\n".into();
+        let (by, log) = run_with_proofs(vec![Some(long)], vec![]);
+        assert_eq!((by, log), (Finisher::Proven, vec!["worker:false".to_string()]));
     }
 
     #[test]
@@ -485,7 +524,11 @@ mod tests {
     #[test]
     fn the_test_index_names_each_test_with_its_first_line() {
         let files = "=== tests/test_r.py (test) ===\nimport r\n\nclass T:\n    def test_bad_input(self):\n        \"\"\"Exit code 2.\"\"\"\n        assert r.main(['x']) == 2\n=== r.py (outline) ===\ndef test_helper():\n";
-        assert_eq!(test_index(files), "tests/test_r.py: def test_bad_input(self) | \"\"\"Exit code 2.\"\"\"");
+        assert_eq!(test_index(files), "tests/test_r.py: def test_bad_input(self) | assert r.main(['x']) == 2");
+        let multi = "=== tests/test_s.py (test) ===\nasync def test_split(\n    a, b\n):\n    r = run(a)\n    with pytest.raises(ValueError):\n        r.go(b)\ndef helper():\n    pass\n";
+        assert_eq!(test_lines(multi), ["tests/test_s.py: async def test_split( a, b ) | with pytest.raises(ValueError):"]);
+        let plain = "=== tests/test_t.py (test) ===\ndef test_x():\n    r = main(['x'])\n";
+        assert_eq!(test_lines(plain), ["tests/test_t.py: def test_x() | r = main(['x'])"]);
         assert!(rules_prompt("T", files).starts_with("TASK:\nT\n\nTESTS:\ntests/test_r.py: def test_bad_input"));
         assert_eq!(test_index("=== a.py (outline) ===\n"), "(no test functions found)");
     }
@@ -515,7 +558,7 @@ mod tests {
     fn the_test_review_lists_the_surviving_mutants() {
         let p = review_tests_prompt("T", &proof(true, 6, 1), "report");
         assert!(p.contains("SURVIVING MUTANTS (6 run):\n- `a.py` line 3: `x < 1` became `x <= 1`"));
-        assert!(p.contains("FILES:\n=== a.py (outline) ==="));
+        assert!(p.contains("FILES:\n=== tests/test_a.py (test) ==="));
         assert!(review_tests_prompt("T", &proof(true, 2, 0), "r").contains("none of 2 (too few mutants"));
     }
 
