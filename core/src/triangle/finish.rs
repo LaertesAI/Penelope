@@ -194,6 +194,14 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Whether the weak model gets the tool loop over whole files. A local model (Ollama, 127.0.0.1, localhost) keeps
+/// its place in the pipeline as slot worker. The finish step then goes to the main model as before Penelope#185,
+/// because a small local model in a free tool loop costs two reviews and then the main model anyway.
+pub fn weak_runs_tool_loop(weak: &serde_json::Value) -> bool {
+    weak["model"].as_str().map(|m| !m.trim().is_empty()).unwrap_or(false)
+        && !crate::triangle::backend::is_local_model_cfg(weak)
+}
+
 /// The finish step with real models: the weak model runs the tool loop, the main model
 /// reviews in one call without tools, the main model takes over after two failed reviews. The answer
 /// ends with a line that names who finished the files. `chat` runs one tool-loop turn on the model in `ctx.cfg["main"]`.
@@ -205,6 +213,9 @@ pub fn run(
     chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     use crate::triangle::backend::{ChatMessage, CompletionRequest, HttpOpenAiBackend, LtpInferenceBackend};
+    if !weak_runs_tool_loop(&ctx.cfg["weak"]) {
+        return chat(ctx, &format!("{prompt}\n\n{note}")).map(|a| format!("{a}\n\nTriangle finish: main model, the weak model is local or missing."));
+    }
     let mut weak_ctx = ctx.clone();
     if ctx.cfg["weak"].is_object() {
         weak_ctx.cfg["main"] = ctx.cfg["weak"].clone();
@@ -252,6 +263,18 @@ pub fn run(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_local_or_missing_weak_model_leaves_the_finish_to_the_main_model() {
+        use serde_json::json;
+        assert!(weak_runs_tool_loop(&json!({"kind": "claude-cli", "model": "haiku"})));
+        assert!(weak_runs_tool_loop(&json!({"kind": "anthropic", "model": "claude-haiku-5-5"})));
+        assert!(!weak_runs_tool_loop(&json!({"kind": "ollama", "model": "qwen2.5-coder:1.5b"})));
+        assert!(!weak_runs_tool_loop(&json!({"kind": "openai", "base_url": "http://127.0.0.1:11436/v1", "model": "telemach"})));
+        assert!(!weak_runs_tool_loop(&json!({"kind": "openai", "base_url": "http://localhost:8080/v1", "model": "qwen"})));
+        assert!(!weak_runs_tool_loop(&json!(null)));
+        assert!(!weak_runs_tool_loop(&json!({"model": " "})));
+    }
 
     fn run(reviews: Vec<&str>) -> (Result<String, String>, Finisher, Vec<String>) {
         let log = RefCell::new(Vec::new());
