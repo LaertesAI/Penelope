@@ -898,7 +898,9 @@ impl Chat {
         // the picked setting plus its fallbacks.
         let mut picked = ctx.clone();
         picked.cfg["main"] = crate::autoroute::pick(ctx, &self.route, user);
-        let ran_weak = crate::autoroute::active(ctx) && picked.cfg["main"] != ctx.cfg["main"];
+        // The weak model ran when the task is not escalated. Comparing the settings would count an escalated main turn
+        // as weak, because `choose` sets its effort to high.
+        let ran_weak = crate::autoroute::active(ctx) && !crate::autoroute::escalated(ctx, &self.route);
         let out = crate::autoroute::with_chat(ctx, &route, || self.turn_once_with_failover(&picked, user, memory, on));
         let fired = crate::autoroute::after_turn(ctx, &self.route, self.context_tokens);
         (out, fired, ran_weak)
@@ -911,12 +913,13 @@ impl Chat {
     /// names the model that actually answered.
     fn turn_once_with_failover(&mut self, ctx: &Ctx, user: &str, memory: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
         let picked = ctx.cfg["main"].clone();
-        let mut candidates = vec![picked.clone()];
-        for f in crate::failover::fallbacks_of(&picked) {
-            if !crate::failover::cooling_down(ctx, &crate::failover::model_name(&f)) {
-                candidates.push(f);
-            }
-        }
+        let ready: Vec<Value> = crate::failover::fallbacks_of(&picked).into_iter()
+            .filter(|f| !crate::failover::cooling_down(ctx, &crate::failover::key(f))).collect();
+        // A local primary is never put behind a fallback: one timeout of a cold Ollama must not send 5 minutes of turns
+        // to a hosted model.
+        let picked_cooling = !crate::triangle::backend::is_local_model_cfg(&picked)
+            && crate::failover::cooling_down(ctx, &crate::failover::key(&picked));
+        let candidates = crate::failover::candidates(picked, ready, picked_cooling);
         let mut out = Err("no model setting".to_string());
         for (i, cand) in candidates.iter().enumerate() {
             let mut run = ctx.clone();
@@ -927,7 +930,7 @@ impl Chat {
                 Err(e) if crate::failover::retriable(e) && i + 1 < candidates.len() => {
                     let failed = crate::failover::model_name(cand);
                     let next = crate::failover::model_name(&candidates[i + 1]);
-                    crate::failover::mark_cooldown(ctx, &failed);
+                    crate::failover::mark_cooldown(ctx, &crate::failover::key(cand));
                     on(Event::Notice(format!("{} failed ({}), continuing on fallback {}", failed, e.chars().take(120).collect::<String>(), next)));
                     // The failed turn left no half exchange behind (turn_api restores
                     // the history), so the next setting sees the same request.
@@ -2688,7 +2691,7 @@ done
         let usage = std::fs::read_to_string(dir.join(".penelope/usage.json")).unwrap_or_default();
         assert!(usage.contains("fallback-model"), "{}", usage);
         // The failed main model cools down for 5 minutes.
-        assert!(crate::failover::cooling_down(&ctx, "gpt-6.2-astra"));
+        assert!(crate::failover::cooling_down(&ctx, &crate::failover::key(&ctx.cfg["main"])));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

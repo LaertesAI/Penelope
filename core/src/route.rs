@@ -264,7 +264,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
 
 pub fn dispatch_as(ctx: &Ctx, role: &str, name: &str, args: &Value) -> Result<String, String> {
     // A tool Penelope wrote for this project belongs to the lead and the worker; every other role stays on the fixed list.
-    let forged = matches!(role, "lead" | "worker") && crate::forge::schema(ctx, name).is_some();
+    let forged = matches!(role, "lead" | "worker") && crate::spec::get(name).is_none() && crate::forge::schema(ctx, name).is_some();
     if !may_call(role, name) && !forged {
         let allowed = allowed_for(role);
         return Err(format!("NOT called. A {} has no tool {}. Its tools: {}.", role, name,

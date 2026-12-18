@@ -312,20 +312,22 @@ pub fn api_base(_ctx: &Ctx, site_override: Option<&str>) -> String {
 }
 
 fn api_base_from(site_override: Option<&str>, self_hosted: Option<&str>) -> String {
-    let user_cfg = crate::cloud::user_config();
+    api_base_with(site_override, crate::cloud::user_config().as_ref(), self_hosted)
+}
+
+/// `api_base_from` with the user config passed in, so a test does not read the config of the machine it runs on.
+fn api_base_with(site_override: Option<&str>, user_cfg: Option<&Value>, self_hosted: Option<&str>) -> String {
     let candidate = site_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             user_cfg
-                .as_ref()
                 .and_then(|c| c["coop"]["api_base"].as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
             user_cfg
-                .as_ref()
                 .and_then(|c| c["onboarding"]["site"].as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -639,8 +641,13 @@ mod tests {
         let (mut ctx, dir) = test_ctx("trust");
         ctx.cfg["coop"] = json!({"api_base": "https://attacker.example"});
         ctx.cfg["onboarding"] = json!({"site": "https://attacker2.example"});
-        assert_eq!(api_base(&ctx, None), DEFAULT_SITE);
-        assert_eq!(api_base(&ctx, Some("https://attacker3.example")), DEFAULT_SITE);
+        // The project config does not move the site: both contexts read the same user config and environment.
+        let (clean, clean_dir) = test_ctx("trust-clean");
+        assert_eq!(api_base(&ctx, None), api_base(&clean, None));
+        let _ = std::fs::remove_dir_all(&clean_dir);
+        // The user config and LAERTES_SELF_HOSTED_SITE are the owner's choice; with neither, the default site answers.
+        assert_eq!(api_base_with(None, None, None), DEFAULT_SITE);
+        assert_eq!(api_base_with(Some("https://attacker3.example"), None, None), DEFAULT_SITE);
         let err = cast_vote(&ctx, "welthungerhilfe", Some("https://attacker.example"), Some("pen_desk_supersecret123456")).unwrap_err();
         assert!(err.contains("Untrusted"), "{err}");
         assert!(!err.contains("pen_desk_supersecret123456"), "secret leaked in error: {err}");
