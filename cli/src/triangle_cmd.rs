@@ -434,6 +434,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: String::new(),
             slots: Vec::new(),
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let pass_gate = penelope_core::triangle::gate::run_module_gate_with_check(

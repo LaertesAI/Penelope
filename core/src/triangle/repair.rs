@@ -1279,6 +1279,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: skel_code.into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let mut patcher = TransactionalAstPatcher::default();
@@ -1481,6 +1482,7 @@ mod tests {
             header_imports: "".into(),
             skeleton_code: skel_code.into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: "".into(),
         };
         let backend = ThreePassReflectionBackend {
@@ -1691,6 +1693,7 @@ mod tests {
             header_imports: "".into(),
             skeleton_code: skel_code.into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: "".into(),
         };
         let backend = ThreePassReflectionBackend { calls: std::sync::Mutex::new(Vec::new()) };

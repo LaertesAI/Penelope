@@ -813,7 +813,7 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
 }
 
 /// The Triangle route of a Blob, without the Blob: the router picks the target from the task text. A new multi-file
-/// build runs the LTP v2 pipeline, then the orchestrator checks and repairs its files against the task; a change to existing code
+/// build runs the LTP v2 pipeline, then the weak model finishes its files and the main model reviews them; a change to existing code
 /// runs the orchestrator with the note that it may hand function bodies to Telemach (`telemach_code`); a tool task
 /// runs on the Nostos model; everything else runs on the main model.
 fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<String, String> {
@@ -842,11 +842,15 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                     Ok(res) => { crate::triangle::backend::book_triangle_metrics(ctx, "triangle", &model, &res.metrics); }
                     Err(_) => { crate::triangle::backend::book_claude_cli_usage(ctx, "triangle"); }
                 }
-                // Passed gates alone do not end the task: the main model checks the files against the whole task.
-                if let Ok(res) = run {
-                    let note = crate::triangle::handoff::handoff_note(&res, &workdir.display().to_string());
-                    return chat(ctx, &format!("{prompt}\n\n{note}"));
-                }
+                // Passed gates alone do not end the task. The weak model finishes the files with tools, the main model
+                // reviews them in one call and takes over only after two failed reviews.
+                // A failed plan (for example invalid JSON from a weak planner) leaves no files: the weak model builds them
+                // from the task alone, under the same review.
+                let note = match &run {
+                    Ok(res) => crate::triangle::handoff::handoff_note(res, &workdir.display().to_string()),
+                    Err(e) => format!("The Triangle pipeline wrote no files ({}). Build them from the task.", e.chars().take(200).collect::<String>()),
+                };
+                return crate::triangle::finish::run(ctx, prompt, &note, workdir, &chat);
             }
             chat(ctx, prompt)
         }

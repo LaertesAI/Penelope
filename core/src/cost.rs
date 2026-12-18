@@ -219,6 +219,12 @@ pub fn total_tokens(ctx: &Ctx) -> u64 {
     v["models"].as_object().map(|m| m.values().map(|e| e["in"].as_u64().unwrap_or(0) + e["out"].as_u64().unwrap_or(0)).sum()).unwrap_or(0)
 }
 
+/// The input and output tokens booked so far in this folder, apart.
+pub fn total_in_out(ctx: &Ctx) -> (u64, u64) {
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
+    v["models"].as_object().map(|m| m.values().fold((0, 0), |(i, o), e| (i + e["in"].as_u64().unwrap_or(0), o + e["out"].as_u64().unwrap_or(0)))).unwrap_or((0, 0))
+}
+
 /// The euro spent so far in this folder. A model without a price adds nothing and is counted in `unpriced` by `summary`.
 pub fn total_eur(ctx: &Ctx) -> f64 {
     let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));

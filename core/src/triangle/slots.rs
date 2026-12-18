@@ -36,6 +36,10 @@ pub struct ModuleSkeleton {
     pub slots: Vec<SlotSpec>,
     #[serde(default)]
     pub module_integration_test: String,
+    /// The sentences of the task that bind this module, in the task's words. Every slot prompt of the module carries them,
+    /// so the worker sees the formats, error types and edge cases that a short slot description leaves out.
+    #[serde(default)]
+    pub rules: String,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +383,9 @@ pub fn extract_assertion_diagnosis(traceback: &str) -> Option<String> {
     }
 }
 
+/// The characters of a module's task rules that go into one slot prompt. A small local worker keeps room for the code.
+const RULES_CHARS: usize = 1500;
+
 pub fn build_slot_prompt(
     skeleton: &ModuleSkeleton,
     slot: &SlotSpec,
@@ -428,6 +435,11 @@ pub fn build_slot_prompt_with_attempt(
                 }
             }
         }
+    }
+    let rules = skeleton.rules.trim();
+    if !rules.is_empty() {
+        let clipped: String = rules.chars().take(RULES_CHARS).collect();
+        parts.push(format!("Task Rules for this module (the body must follow every one that applies):\n{clipped}"));
     }
     let scope = match &slot.class_name {
         Some(cls) if !cls.trim().is_empty() => format!("class {cls} in {}", slot.file_path),
@@ -1115,6 +1127,7 @@ mod tests {
                 unit_test_code: "assert clamp_add(-5, 2) == 0".into(),
                 ..Default::default()
             }],
+            rules: String::new(),
             module_integration_test: "".into(),
         };
 
@@ -1255,6 +1268,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: "pub fn add(a: i32, b: i32) -> i32 {\n    todo!()\n}\n".into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let backend = EmptyPrefillThenOkBackend {
@@ -1294,6 +1308,7 @@ mod tests {
             header_imports: "import math".into(),
             skeleton_code: "import math\n\nFACTOR = 10\n\ndef calc(x):\n    pass\n".into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let prompt = build_slot_prompt(&skel, &slot, "", None, &SlotFillConfig::default());
@@ -1384,6 +1399,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: "def grade(x: int) -> str:\n    pass\n".into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let tb = "tests/test_m.py:12:\n>       assert grade(65) == 'B'\nE       AssertionError: assert 'C' == 'B'\n";

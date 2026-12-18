@@ -1,0 +1,348 @@
+//! The end of a Triangle build: the small worker finishes the pipeline's files with tools, the orchestrator reviews.
+//!
+//! On the new-build benchmark of 17./18.12.2026 the orchestrator itself finished every pipeline answer: it read the
+//! files, wrote the tests and rewrote most modules. That cost 1.151 EUR per round on Sonnet against 0.053 EUR for the
+//! Haiku slots. Here the worker model runs the tool loop (read, edit, write tests, run them) and the orchestrator only
+//! reads the files once and answers with a verdict. The orchestrator works on the files itself only after the worker
+//! failed two reviews.
+
+use serde_json::Value;
+use std::path::Path;
+
+/// Characters of one file in the review snapshot.
+const FILE_CHARS: usize = 24_000;
+/// Characters of the whole review snapshot.
+const SNAPSHOT_CHARS: usize = 90_000;
+/// Issues the review may name. More than this means the worker should start over on the module anyway.
+const MAX_ISSUES: usize = 8;
+
+/// One rule of the task that a file breaks, as the review names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    pub file: String,
+    pub rule: String,
+    pub fix: String,
+}
+
+/// What the review said: no issue means the worker's files are accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub issues: Vec<Issue>,
+}
+
+impl Verdict {
+    pub fn ok(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+/// The three model calls of the finish step. `worker` and `lead` run a tool loop in the task folder, `review` is a
+/// single call without tools.
+pub struct Steps<'a> {
+    pub worker: &'a mut dyn FnMut(&str) -> Result<String, String>,
+    pub review: &'a mut dyn FnMut(&str, &str) -> Result<String, String>,
+    pub lead: &'a mut dyn FnMut(&str) -> Result<String, String>,
+}
+
+/// Who wrote the final files, for the run record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finisher {
+    Worker,
+    WorkerAfterReview,
+    /// The review gave no readable verdict twice: the worker's files stand unchecked.
+    Unreviewed,
+    Lead,
+}
+
+/// Runs the finish step: worker, review, at most one more worker pass with the review's issues, then the lead on the
+/// issues that are left. `snapshot` reads the task folder anew before each review. A stopped worker ends the step: the
+/// person pressed stop, so no other model starts.
+pub fn finish(
+    task: &str,
+    note: &str,
+    snapshot: &dyn Fn() -> String,
+    steps: Steps<'_>,
+) -> (Result<String, String>, Finisher) {
+    let mut issues: Vec<Issue> = Vec::new();
+    for pass in 0..2 {
+        let answer = (steps.worker)(&worker_prompt(task, note, &issues));
+        let text = match &answer {
+            Ok(t) => t.clone(),
+            Err(e) if e == "stopped" => return (answer, Finisher::Worker),
+            // The worker's tool loop failed: the lead takes over with the issues so far, or with the pipeline's note.
+            Err(_) => break,
+        };
+        let Some(verdict) = review_twice(&mut *steps.review, task, snapshot, &text) else {
+            return (answer, Finisher::Unreviewed);
+        };
+        if verdict.ok() {
+            return (answer, if pass == 0 { Finisher::Worker } else { Finisher::WorkerAfterReview });
+        }
+        issues = verdict.issues;
+    }
+    let prompt = if issues.is_empty() { format!("{task}\n\n{note}") } else { lead_prompt(task, &issues) };
+    ((steps.lead)(&prompt), Finisher::Lead)
+}
+
+/// One review, repeated once when the call fails or the answer holds no readable verdict.
+fn review_twice(
+    review: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+    task: &str,
+    snapshot: &dyn Fn() -> String,
+    worker_report: &str,
+) -> Option<Verdict> {
+    let prompt = review_prompt(task, &snapshot(), worker_report);
+    (0..2).find_map(|_| review(REVIEW_SYSTEM, &prompt).ok().and_then(|raw| parse_verdict(&raw)))
+}
+
+/// The worker's task: the whole task, the pipeline's note and, on the second pass, the issues of the review.
+pub fn worker_prompt(task: &str, note: &str, issues: &[Issue]) -> String {
+    let mut p = format!(
+        "{task}\n\n{note}\n\nCreate every file the task names that does not exist yet. Change existing files with small \
+         edits; rewrite a file only when most of it breaks the task. Run the tests you wrote until they pass. End with \
+         the files you changed, the test command and its result."
+    );
+    if !issues.is_empty() {
+        p.push_str("\n\nA review of the files against the task found these problems. Fix each one, then run the tests again:\n");
+        p.push_str(&issue_list(issues));
+    }
+    p
+}
+
+/// The lead's task after two failed reviews: only the issues that are left, fixed with small edits.
+pub fn lead_prompt(task: &str, issues: &[Issue]) -> String {
+    format!(
+        "{task}\n\nA smaller model built the files in the task folder. A review found that these problems are left:\n{}\n\
+         Fix exactly these problems with small edits and run the tests. Do not rewrite files that work.",
+        issue_list(issues)
+    )
+}
+
+fn issue_list(issues: &[Issue]) -> String {
+    issues
+        .iter()
+        .map(|i| format!("- `{}`: {} Fix: {}", i.file, i.rule, i.fix))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub const REVIEW_SYSTEM: &str = "You review files a smaller model wrote against a task. You have no tools. Answer with \
+one JSON object and nothing else: {\"issues\":[{\"file\":\"path\",\"rule\":\"the rule of the task that is broken, quoted\",\
+\"fix\":\"what to change, one sentence\"}]}. Name only breaks of explicit rules of the task: a missing file, a wrong \
+name, format, error type, message, exit code, order or edge case, or a missing test file the task asks for. Do not name \
+style, naming taste or untested ideas. An empty list means the files follow the task.";
+
+/// The review's input: the task, the worker's report and the files of the task folder.
+pub fn review_prompt(task: &str, snapshot: &str, worker_report: &str) -> String {
+    let report: String = worker_report.chars().take(4000).collect();
+    format!("TASK:\n{task}\n\nWORKER REPORT:\n{report}\n\nFILES:\n{snapshot}")
+}
+
+/// Reads the verdict from the review's answer. Text around the JSON is ignored. An answer without a JSON object that
+/// holds an `issues` list gives `None`.
+pub fn parse_verdict(raw: &str) -> Option<Verdict> {
+    let (a, b) = (raw.find('{')?, raw.rfind('}')?);
+    let v: Value = serde_json::from_str(raw.get(a..=b)?).ok()?;
+    let issues = v["issues"]
+        .as_array()?
+        .iter()
+        .filter_map(|i| {
+            let file = i["file"].as_str().unwrap_or("").trim().to_string();
+            let rule = i["rule"].as_str().unwrap_or("").trim().to_string();
+            let fix = i["fix"].as_str().unwrap_or("").trim().to_string();
+            (!rule.is_empty() || !fix.is_empty()).then_some(Issue { file, rule, fix })
+        })
+        .take(MAX_ISSUES)
+        .collect();
+    Some(Verdict { issues })
+}
+
+/// The text files of the task folder with their content, for the review. Hidden folders, caches and binary files are
+/// left out; each file and the whole snapshot are cut at a fixed length.
+pub fn snapshot(root: &Path) -> String {
+    let mut files = Vec::new();
+    collect(root, root, &mut files);
+    files.sort();
+    let mut out = String::new();
+    for rel in files {
+        if out.len() >= SNAPSHOT_CHARS {
+            out.push_str("\n(more files not shown)\n");
+            break;
+        }
+        let Ok(bytes) = std::fs::read(root.join(&rel)) else { continue };
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let body: String = text.chars().take(FILE_CHARS).collect();
+        let cut = if body.len() < text.len() { "\n(file cut)" } else { "" };
+        out.push_str(&format!("=== {rel} ===\n{body}{cut}\n"));
+    }
+    out
+}
+
+fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || matches!(name.as_str(), "__pycache__" | "node_modules" | "target" | "venv" | "dist" | "build") {
+            continue;
+        }
+        let path = e.path();
+        if path.is_dir() {
+            collect(root, &path, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().to_string());
+        }
+    }
+}
+
+/// The finish step with real models: the weak model runs the tool loop, the main model
+/// reviews in one call without tools, the main model takes over after two failed reviews. The answer
+/// ends with a line that names who finished the files. `chat` runs one tool-loop turn on the model in `ctx.cfg["main"]`.
+pub fn run(
+    ctx: &crate::config::Ctx,
+    prompt: &str,
+    note: &str,
+    workdir: &Path,
+    chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    use crate::triangle::backend::{ChatMessage, CompletionRequest, HttpOpenAiBackend, LtpInferenceBackend};
+    let mut weak_ctx = ctx.clone();
+    if ctx.cfg["weak"].is_object() {
+        weak_ctx.cfg["main"] = ctx.cfg["weak"].clone();
+    }
+    let mut worker = |p: &str| chat(&weak_ctx, p);
+    // The review runs on the main model even when the pipeline's planner slot is the weak model.
+    let mut review_ctx = ctx.clone();
+    review_ctx.cfg["triangle"]["slots"]["orchestrator"] = ctx.cfg["main"].clone();
+    let backend = HttpOpenAiBackend::from_ctx(&review_ctx);
+    let mut review = |system: &str, p: &str| {
+        let req = CompletionRequest {
+            role: crate::triangle::roles::TriangleRole::Orchestrator,
+            system: system.to_string(),
+            messages: vec![ChatMessage::user(p)],
+            assistant_prefill: None,
+            stop: Vec::new(),
+            max_tokens: 1500,
+            temperature: 0.0,
+            latent_plug_id: None,
+        };
+        let out = backend.complete(&req);
+        let (cli_in, cli_out, _) = crate::triangle::backend::book_claude_cli_usage(ctx, "review");
+        // A main model on an HTTP provider reports its tokens in the response; the claude command books them above.
+        if cli_in + cli_out == 0 {
+            if let Ok(r) = &out {
+                crate::cost::record(ctx, "review", ctx.cfg["main"]["model"].as_str().unwrap_or(""), r.in_tokens, r.out_tokens);
+            }
+        }
+        out.map(|r| r.text)
+    };
+    let mut lead = |p: &str| chat(ctx, p);
+    let snap = || snapshot(workdir);
+    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+    let by = match by {
+        Finisher::Worker => "weak model, first review clean",
+        Finisher::WorkerAfterReview => "weak model, second review clean",
+        Finisher::Unreviewed => "weak model, review gave no verdict twice",
+        Finisher::Lead => "main model after failed reviews or a failed worker",
+    };
+    res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn run(reviews: Vec<&str>) -> (Result<String, String>, Finisher, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let reviews = RefCell::new(reviews.into_iter());
+        let mut worker = |p: &str| { log.borrow_mut().push(format!("worker:{}", p.contains("A review"))); Ok("w".to_string()) };
+        let mut review = |_: &str, _: &str| { log.borrow_mut().push("review".into()); Ok(reviews.borrow_mut().next().unwrap().to_string()) };
+        let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("`a.py`"))); Ok("l".to_string()) };
+        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+        (res, by, log.into_inner())
+    }
+
+    const BAD: &str = r#"{"issues":[{"file":"a.py","rule":"exit code 2","fix":"return 2"}]}"#;
+
+    #[test]
+    fn a_clean_review_accepts_the_worker_without_the_lead() {
+        let (res, by, log) = run(vec![r#"{"issues":[]}"#]);
+        assert_eq!((res.unwrap().as_str(), by), ("w", Finisher::Worker));
+        assert_eq!(log, ["worker:false", "review"]);
+    }
+
+    #[test]
+    fn one_failed_review_sends_the_issues_back_to_the_worker() {
+        let (res, by, log) = run(vec![BAD, "```json\n{\"issues\": []}\n```"]);
+        assert_eq!((res.unwrap().as_str(), by), ("w", Finisher::WorkerAfterReview));
+        assert_eq!(log, ["worker:false", "review", "worker:true", "review"]);
+    }
+
+    #[test]
+    fn two_failed_reviews_escalate_the_issues_to_the_lead() {
+        let (res, by, log) = run(vec![BAD, BAD]);
+        assert_eq!((res.unwrap().as_str(), by), ("l", Finisher::Lead));
+        assert_eq!(log, ["worker:false", "review", "worker:true", "review", "lead:true"]);
+    }
+
+    #[test]
+    fn an_unreadable_review_gives_no_verdict() {
+        assert_eq!(parse_verdict("looks fine to me"), None);
+        assert_eq!(parse_verdict("a } then a {"), None);
+        assert_eq!(parse_verdict(r#"{"issues": [{"file": "a.py""#), None);
+        assert!(parse_verdict(r#"{"issues":[]}"#).unwrap().ok());
+        assert_eq!(parse_verdict(BAD).unwrap().issues[0], Issue { file: "a.py".into(), rule: "exit code 2".into(), fix: "return 2".into() });
+    }
+
+    #[test]
+    fn a_review_without_verdict_is_asked_once_more_then_the_worker_stands_unreviewed() {
+        let (res, by, log) = run(vec!["fine", r#"{"issues":[]}"#]);
+        assert_eq!((res.unwrap().as_str(), by), ("w", Finisher::Worker));
+        assert_eq!(log, ["worker:false", "review", "review"]);
+        let (_, by, log) = run(vec!["fine", "still fine"]);
+        assert_eq!(by, Finisher::Unreviewed);
+        assert_eq!(log, ["worker:false", "review", "review"]);
+    }
+
+    fn run_with_worker(answers: Vec<Result<&str, &str>>, reviews: Vec<&str>) -> (Result<String, String>, Finisher, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let answers = RefCell::new(answers.into_iter());
+        let reviews = RefCell::new(reviews.into_iter());
+        let mut worker = |_: &str| { log.borrow_mut().push("worker".to_string()); answers.borrow_mut().next().unwrap().map(str::to_string).map_err(str::to_string) };
+        let mut review = |_: &str, _: &str| { log.borrow_mut().push("review".into()); Ok(reviews.borrow_mut().next().unwrap().to_string()) };
+        let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("`a.py`"))); Ok("l".to_string()) };
+        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+        (res, by, log.into_inner())
+    }
+
+    #[test]
+    fn a_stopped_worker_starts_no_other_model() {
+        let (res, _, log) = run_with_worker(vec![Err("stopped")], vec![]);
+        assert_eq!(res, Err("stopped".to_string()));
+        assert_eq!(log, ["worker"]);
+    }
+
+    #[test]
+    fn a_failed_second_worker_pass_gives_the_lead_the_review_issues() {
+        let (res, by, log) = run_with_worker(vec![Ok("w"), Err("tool loop failed")], vec![BAD]);
+        assert_eq!((res.unwrap().as_str(), by), ("l", Finisher::Lead));
+        assert_eq!(log, ["worker", "review", "worker", "lead:true"]);
+    }
+
+    #[test]
+    fn the_snapshot_skips_hidden_folders_and_caches() {
+        let dir = std::env::temp_dir().join(format!("tri-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "x").unwrap();
+        std::fs::write(dir.join("__pycache__/a.pyc"), [0u8, 159, 146]).unwrap();
+        std::fs::write(dir.join("a.py"), "print(1)").unwrap();
+        std::fs::write(dir.join("tests/test_a.py"), "assert 1").unwrap();
+        let s = snapshot(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s, "=== a.py ===\nprint(1)\n=== tests/test_a.py ===\nassert 1\n");
+    }
+}

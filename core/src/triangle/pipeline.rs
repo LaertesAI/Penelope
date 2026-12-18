@@ -1980,8 +1980,8 @@ impl TrianglePipeline {
         let prompt_str = serde_json::to_string(&shielded.value).unwrap_or_default();
         let system = "You are the LTP v2 Orchestrator. Pick the real target language from the prompt/existing_files and return ONLY a single valid JSON object (no markdown prose) matching: \
 {\"task\":\"short summary\",\"modules\":[{\"node\":{\"id\":\"...\",\"path\":\"...\",\"depends_on\":[],\"summary\":\"...\",\"language\":\"python|rust|typescript|javascript|java|go\"},\
-\"skeleton\":{\"file_path\":\"...\",\"header_imports\":\"...\",\"skeleton_code\":\"...\",\"slots\":[{\"slot_id\":\"...\",\"file_path\":\"...\",\"class_name\":null,\"func_name\":\"...\",\"signature\":\"...\",\"indent\":\"\",\"description\":\"...\",\"unit_test_code\":\"...\"}],\"module_integration_test\":\"...\"}}]}. \
-Generate every NEW target module requested in the prompt inside \"modules\" with complete skeleton and function slots; NEVER return an empty \"modules\": [] array when the requested target file is not yet in `existing_files`. Do NOT invent new modules for files already listed in `existing_files` unless `overwrite_existing_files` is true. Preserve exact function names, return dict keys, rounding rules, parameter types and function signatures from `existing_sources`, `referenced_files` and `external_test_file`. Every Python slot.signature MUST start with 'def ' or 'async def ' matching skeleton_code. Keep slot descriptions concise (<= 25 words) and unit_test_code to 1-2 short asserts. Do NOT write function implementations inside skeleton_code (use minimal stubs like `pass`, `todo!()`, `throw new Error('todo')`, or `throw new UnsupportedOperationException()`). Keep unit_test_code and module_integration_test short standalone top-level assert statements (NEVER use `self.assert*` and NEVER write shell commands like `python3 -m unittest` in module_integration_test).";
+\"skeleton\":{\"file_path\":\"...\",\"header_imports\":\"...\",\"skeleton_code\":\"...\",\"rules\":\"...\",\"slots\":[{\"slot_id\":\"...\",\"file_path\":\"...\",\"class_name\":null,\"func_name\":\"...\",\"signature\":\"...\",\"indent\":\"\",\"description\":\"...\",\"unit_test_code\":\"...\"}],\"module_integration_test\":\"...\"}}]}. \
+Generate every NEW target module requested in the prompt inside \"modules\" with complete skeleton and function slots; NEVER return an empty \"modules\": [] array when the requested target file is not yet in `existing_files`. Do NOT invent new modules for files already listed in `existing_files` unless `overwrite_existing_files` is true. Preserve exact function names, return dict keys, rounding rules, parameter types and function signatures from `existing_sources`, `referenced_files` and `external_test_file`. Every Python slot.signature MUST start with 'def ' or 'async def ' matching skeleton_code. In skeleton.rules copy, word for word, every sentence of the task that binds this module (formats, error types and messages, exit codes, edge cases, ordering, rounding); the workers see only these rules and the slot description. Keep slot descriptions concise (<= 25 words) and unit_test_code to 1-2 short asserts. Do NOT write function implementations inside skeleton_code (use minimal stubs like `pass`, `todo!()`, `throw new Error('todo')`, or `throw new UnsupportedOperationException()`). Keep unit_test_code and module_integration_test short standalone top-level assert statements (NEVER use `self.assert*` and NEVER write shell commands like `python3 -m unittest` in module_integration_test).";
 
         let mut resp = backend.complete(&CompletionRequest {
             role: TriangleRole::Orchestrator,
@@ -3352,6 +3352,7 @@ mod tests {
                             ..Default::default()
                         },
                     ],
+                    rules: String::new(),
                     module_integration_test: "assert trivial_ok(2) == 3 and compute_hard(4) == 17".into(),
                 },
             }],
@@ -3475,6 +3476,7 @@ mod tests {
                             ..Default::default()
                         },
                     ],
+                    rules: String::new(),
                     module_integration_test: "w = Worker(); assert w.is_stopped() is False; w.cancel(); assert w.is_stopped() is True".into(),
                 },
             }],
@@ -3599,6 +3601,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                     header_imports: "".into(),
                     skeleton_code: "def replaced():\n    pass\n".into(),
                     slots: vec![],
+                    rules: String::new(),
                     module_integration_test: "assert True".into(),
                 },
             }],
@@ -3741,6 +3744,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         header_imports: "".into(),
                         skeleton_code: "".into(),
                         slots: vec![],
+                        rules: String::new(),
                         module_integration_test: "".into(),
                     },
                 },
@@ -3761,6 +3765,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         header_imports: "".into(),
                         skeleton_code: "".into(),
                         slots: vec![],
+                        rules: String::new(),
                         module_integration_test: "".into(),
                     },
                 },
@@ -3838,6 +3843,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         unit_test_code: "assert double(3) == 6".into(),
                         ..Default::default()
                     }],
+                    rules: String::new(),
                     module_integration_test: "".into(),
                 },
             }],
@@ -3947,6 +3953,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         unit_test_code: "assert double_val(5) == 10".into(),
                         ..Default::default()
                     }],
+                    rules: String::new(),
                     module_integration_test: "assert double_val(7) == 14".into(),
                 },
             }],
@@ -4032,6 +4039,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         header_imports: "".into(),
                         skeleton_code: "def helper_fn(x: int) -> int:\n    pass\n".into(),
                         slots: vec![],
+                        rules: String::new(),
                         module_integration_test: "".into(),
                     },
                 },
@@ -4048,6 +4056,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         header_imports: "from core import helper_fn\n".into(),
                         skeleton_code: "def run(x: int) -> int:\n    pass\n".into(),
                         slots: vec![],
+                        rules: String::new(),
                         module_integration_test: "".into(),
                     },
                 },
@@ -4374,6 +4383,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                     unit_test_code: "assert alpha() == 10".into(),
                     external_test_context: String::new(),
                 }],
+                rules: String::new(),
                 module_integration_test: "assert alpha() == 10".into(),
             },
         };
@@ -4400,6 +4410,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                     unit_test_code: "assert beta() == 20".into(),
                     external_test_context: String::new(),
                 }],
+                rules: String::new(),
                 module_integration_test: "assert beta() == 20".into(),
             },
         };
@@ -4426,6 +4437,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                     unit_test_code: String::new(),
                     external_test_context: String::new(),
                 }],
+                rules: String::new(),
                 module_integration_test: "assert gamma() == 30".into(),
             },
         };
@@ -4549,6 +4561,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                     unit_test_code: test.into(),
                     external_test_context: String::new(),
                 }],
+                rules: String::new(),
                 module_integration_test: test.into(),
             },
         };
@@ -4632,6 +4645,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         unit_test_code: "assert add(2, 3) == 5".into(),
                         external_test_context: String::new(),
                     }],
+                    rules: String::new(),
                     module_integration_test: "assert add(2, 3) == 5".into(),
                 },
             }],
@@ -4688,6 +4702,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
                         unit_test_code: "assert compute_hard(3) == 10".into(),
                         ..Default::default()
                     }],
+                    rules: String::new(),
                     module_integration_test: "assert compute_hard(4) == 17".into(),
                 },
             }],
