@@ -782,6 +782,7 @@ fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
         header_imports,
         skeleton_code,
         slots: vec![slot.clone()],
+        rules: String::new(),
         module_integration_test: String::new(),
     };
 

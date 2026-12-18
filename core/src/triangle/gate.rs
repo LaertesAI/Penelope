@@ -487,6 +487,7 @@ AttributeError: 'bool' object has no attribute 'is_set'"#;
             header_imports: String::new(),
             skeleton_code: String::new(),
             slots: Vec::new(),
+            rules: String::new(),
             module_integration_test: "assert add(1, 2) == 3".into(),
         };
         let gate = run_module_gate(&dir, &skel);
@@ -506,6 +507,7 @@ AttributeError: 'bool' object has no attribute 'is_set'"#;
             header_imports: String::new(),
             skeleton_code: String::new(),
             slots: Vec::new(),
+            rules: String::new(),
             module_integration_test: "python3 -m unittest test_ok.py".into(),
         };
         let py_pass = run_module_gate_with_check(&dir, &py_skel, Some("python3 -c 'import ok; assert ok.f() == 1'"));

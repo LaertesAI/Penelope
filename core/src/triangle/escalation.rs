@@ -335,6 +335,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: skeleton_code.into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let backend = EscalationFakeBackend {
@@ -414,6 +415,7 @@ mod tests {
             header_imports: String::new(),
             skeleton_code: skeleton_code.into(),
             slots: vec![slot.clone()],
+            rules: String::new(),
             module_integration_test: String::new(),
         };
         let backend = SemanticFallbackBackend {

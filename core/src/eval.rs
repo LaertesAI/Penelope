@@ -812,8 +812,52 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
     }
 }
 
+/// The finish step of a Triangle build (`triangle::finish`): the weak model runs the tool loop, the orchestrator model
+/// of the pipeline reviews in one call without tools, the main model takes over after two failed reviews. The answer
+/// ends with a line that names who finished the files.
+fn finish_triangle(
+    ctx: &Ctx,
+    prompt: &str,
+    note: &str,
+    workdir: &Path,
+    backend: &crate::triangle::backend::HttpOpenAiBackend,
+    chat: &dyn Fn(&Ctx, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    use crate::triangle::backend::{ChatMessage, CompletionRequest, LtpInferenceBackend};
+    use crate::triangle::finish::{finish, snapshot, Finisher, Steps};
+    let mut weak_ctx = ctx.clone();
+    if ctx.cfg["weak"].is_object() {
+        weak_ctx.cfg["main"] = ctx.cfg["weak"].clone();
+    }
+    let mut worker = |p: &str| chat(&weak_ctx, p);
+    let mut review = |system: &str, p: &str| {
+        let req = CompletionRequest {
+            role: crate::triangle::roles::TriangleRole::Orchestrator,
+            system: system.to_string(),
+            messages: vec![ChatMessage::user(p)],
+            assistant_prefill: None,
+            stop: Vec::new(),
+            max_tokens: 1500,
+            temperature: 0.0,
+            latent_plug_id: None,
+        };
+        let out = backend.complete(&req);
+        crate::triangle::backend::book_claude_cli_usage(ctx, "review");
+        out.map(|r| r.text)
+    };
+    let mut lead = |p: &str| chat(ctx, p);
+    let snap = || snapshot(workdir);
+    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+    let by = match by {
+        Finisher::Worker => "weak model, first review clean",
+        Finisher::WorkerAfterReview => "weak model, second review clean",
+        Finisher::Lead => "main model after two failed reviews",
+    };
+    res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
+}
+
 /// The Triangle route of a Blob, without the Blob: the router picks the target from the task text. A new multi-file
-/// build runs the LTP v2 pipeline, then the orchestrator checks and repairs its files against the task; a change to existing code
+/// build runs the LTP v2 pipeline, then the weak model finishes its files and the main model reviews them; a change to existing code
 /// runs the orchestrator with the note that it may hand function bodies to Telemach (`telemach_code`); a tool task
 /// runs on the Nostos model; everything else runs on the main model.
 fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<String, String> {
@@ -842,10 +886,11 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                     Ok(res) => { crate::triangle::backend::book_triangle_metrics(ctx, "triangle", &model, &res.metrics); }
                     Err(_) => { crate::triangle::backend::book_claude_cli_usage(ctx, "triangle"); }
                 }
-                // Passed gates alone do not end the task: the main model checks the files against the whole task.
+                // Passed gates alone do not end the task. The weak model finishes the files with tools, the main model
+                // reviews them in one call and takes over only after two failed reviews.
                 if let Ok(res) = run {
                     let note = crate::triangle::handoff::handoff_note(&res, &workdir.display().to_string());
-                    return chat(ctx, &format!("{prompt}\n\n{note}"));
+                    return finish_triangle(ctx, prompt, &note, workdir, &backend, &chat);
                 }
             }
             chat(ctx, prompt)
