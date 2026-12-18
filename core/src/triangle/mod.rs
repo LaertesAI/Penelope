@@ -14,6 +14,7 @@ pub mod finish;
 pub mod handoff;
 pub mod metrics;
 pub mod pipeline;
+pub mod proof;
 pub mod protocol;
 pub mod repair;
 pub mod roles;
