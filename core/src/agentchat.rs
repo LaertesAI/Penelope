@@ -642,7 +642,11 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                 tri_in += cin;
                                 tri_out += cout;
                                 prior_eur += eur;
-                                (*events.borrow_mut())(Event::Notice(format!("LTP-v2 Fallback auf Orchestrator: {}", e)));
+                                (*events.borrow_mut())(Event::Notice(format!("LTP-v2 ohne Dateien, das schwache Modell baut sie: {}", e)));
+                                finish_note = Some(format!(
+                                    "The Triangle pipeline wrote no files ({}). Build them from the task.",
+                                    e.chars().take(200).collect::<String>()
+                                ));
                             }
                         }
                     }

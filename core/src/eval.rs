@@ -844,10 +844,13 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                 }
                 // Passed gates alone do not end the task. The weak model finishes the files with tools, the main model
                 // reviews them in one call and takes over only after two failed reviews.
-                if let Ok(res) = run {
-                    let note = crate::triangle::handoff::handoff_note(&res, &workdir.display().to_string());
-                    return crate::triangle::finish::run(ctx, prompt, &note, workdir, &chat);
-                }
+                // A failed plan (for example invalid JSON from a weak planner) leaves no files: the weak model builds them
+                // from the task alone, under the same review.
+                let note = match &run {
+                    Ok(res) => crate::triangle::handoff::handoff_note(res, &workdir.display().to_string()),
+                    Err(e) => format!("The Triangle pipeline wrote no files ({}). Build them from the task.", e.chars().take(200).collect::<String>()),
+                };
+                return crate::triangle::finish::run(ctx, prompt, &note, workdir, &chat);
             }
             chat(ctx, prompt)
         }
