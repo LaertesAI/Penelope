@@ -17,18 +17,29 @@ use std::time::{Duration, Instant};
 const MAX_MUTANTS: usize = 8;
 /// Below this many mutants the run says too little about the tests, and the review still runs.
 pub const MIN_MUTANTS: usize = 4;
-/// Seconds for the first test run and for each mutant run.
+/// Seconds for the first test run. A mutant run gets three times the first run's time, at least `MUTANT_TIMEOUT`.
 const BASE_TIMEOUT: Duration = Duration::from_secs(60);
 const MUTANT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Seconds for all mutant runs together.
 const MUTANT_BUDGET: Duration = Duration::from_secs(120);
 /// A task folder larger than this is not copied.
-const MAX_COPY_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_COPY_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_COPY_FILES: usize = 2000;
 /// Characters of test output that go back to the worker or into the review.
 const OUTPUT_CHARS: usize = 2000;
 /// Characters of test files in the review input.
 const TEST_CHARS: usize = 30_000;
+/// Folders that never go into the copy: version control, caches and environments.
+const SKIP_DIRS: &[&str] = &[".git", ".hg", ".penelope", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules", "venv", ".venv", "target"];
+
+/// How one test run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Run {
+    Pass(String),
+    Fail(String),
+    /// The run did not end in time. For a mutant this says nothing about the tests.
+    Timeout,
+}
 
 /// One changed line of code that the tests did not notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,50 +72,67 @@ impl Proof {
 /// Runs the worker's Python tests and the mutants in a copy of `root`. `None` when the folder has no Python test
 /// file, is too large to copy, or Python does not start: the review then reads the whole folder as before.
 pub fn prove(root: &Path) -> Option<Proof> {
-    let files = list_files(root);
-    let tests: Vec<&String> = files.iter().filter(|f| is_python_test(f)).collect();
+    let files = copy_files(root)?;
+    let tests: Vec<String> = files.iter().filter(|f| is_python_test(f)).cloned().collect();
     if tests.is_empty() {
         return None;
     }
-    let copy = TempCopy::new(root, &files)?;
-    let test_args: Vec<String> = tests.iter().map(|s| s.to_string()).collect();
-    let base = run_tests(&copy.dir, &test_args, BASE_TIMEOUT)?;
-    let review_files = review_files(root, &files);
-    if !base.0 {
-        return Some(Proof { passed: false, output: base.1, mutants: 0, survived: Vec::new(), review_files });
+    // A test that names the task folder by its absolute path would run the mutants against the person's files.
+    let root_text = root.to_string_lossy();
+    if tests.iter().any(|t| std::fs::read_to_string(root.join(t)).map(|x| x.contains(root_text.as_ref())).unwrap_or(false)) {
+        return None;
     }
-    let sources: Vec<&String> = files.iter().filter(|f| f.ends_with(".py") && !is_python_test(f) && !is_test_helper(f)).collect();
+    let review_files = review_files(root, &files);
+    let started = Instant::now();
+    let base = run_in_copy(root, &files, &tests, None, BASE_TIMEOUT)?;
+    let mutant_timeout = MUTANT_TIMEOUT.max(started.elapsed() * 3);
+    let output = match base {
+        Run::Pass(out) => out,
+        Run::Fail(out) => return Some(Proof { passed: false, output: out, mutants: 0, survived: Vec::new(), review_files }),
+        Run::Timeout => {
+            let out = format!("The tests did not finish within {} seconds.", BASE_TIMEOUT.as_secs());
+            return Some(Proof { passed: false, output: out, mutants: 0, survived: Vec::new(), review_files });
+        }
+    };
     let mut candidates = Vec::new();
-    for f in &sources {
+    for f in files.iter().filter(|f| f.ends_with(".py") && !is_python_test(f) && !is_test_helper(f)) {
         let Ok(text) = std::fs::read_to_string(root.join(f)) else { continue };
         for (line, after) in mutate_lines(&text) {
-            candidates.push((f.to_string(), line, after));
+            candidates.push((f.clone(), line, after));
         }
     }
-    let picked = spread(&candidates, MAX_MUTANTS);
     let started = Instant::now();
     let (mut ran, mut survived) = (0, Vec::new());
-    for (file, line, after) in picked {
+    for (file, line, after) in spread(&candidates, MAX_MUTANTS) {
         if started.elapsed() > MUTANT_BUDGET {
             break;
         }
-        let path = copy.dir.join(&file);
-        let Ok(original) = std::fs::read_to_string(&path) else { continue };
+        let Ok(original) = std::fs::read_to_string(root.join(&file)) else { continue };
         let mut lines: Vec<&str> = original.split('\n').collect();
-        let before = lines[line].to_string();
+        let before = lines[line].trim().to_string();
         lines[line] = &after;
-        if std::fs::write(&path, lines.join("\n")).is_err() {
-            continue;
-        }
-        let res = run_tests(&copy.dir, &test_args, MUTANT_TIMEOUT);
-        let _ = std::fs::write(&path, &original);
-        ran += 1;
-        // A timeout or a crash counts as a failing test: the change was noticed.
-        if matches!(res, Some((true, _))) {
-            survived.push(Mutant { file, line: line + 1, before: before.trim().to_string(), after: after.trim().to_string() });
+        let mutated = lines.join("\n");
+        // Each mutant runs in a fresh copy, so files the tests wrote in an earlier run cannot fail it.
+        match run_in_copy(root, &files, &tests, Some((&file, &mutated)), mutant_timeout) {
+            Some(Run::Fail(_)) => ran += 1,
+            Some(Run::Pass(_)) => {
+                ran += 1;
+                survived.push(Mutant { file, line: line + 1, before, after: after.trim().to_string() });
+            }
+            Some(Run::Timeout) | None => {}
         }
     }
-    Some(Proof { passed: true, output: base.1, mutants: ran, survived, review_files })
+    Some(Proof { passed: true, output, mutants: ran, survived, review_files })
+}
+
+/// Copies the task folder to a fresh temporary folder, writes the mutant if there is one, runs the tests there and
+/// removes the folder. `None` when the copy fails or Python does not start.
+fn run_in_copy(root: &Path, files: &[String], tests: &[String], mutant: Option<(&str, &str)>, timeout: Duration) -> Option<Run> {
+    let copy = TempCopy::new(root, files)?;
+    if let Some((file, text)) = mutant {
+        std::fs::write(copy.dir.join(file), text).ok()?;
+    }
+    run_tests(&copy.dir, tests, timeout)
 }
 
 /// `tests/test_x.py`, `test_x.py` and `x_test.py`.
@@ -134,9 +162,17 @@ pub fn mutate_lines(source: &str) -> Vec<(usize, String)> {
         (" or ", " and "),
     ];
     let mut out = Vec::new();
+    let mut in_text = false;
     for (i, line) in source.split('\n').enumerate() {
         let t = line.trim_start();
-        if t.is_empty()
+        // Lines inside a triple-quoted string are text. A line with an odd count of triple quotes opens or closes one.
+        let triples = line.matches("\"\"\"").count() + line.matches("\'\'\'").count();
+        let inside = in_text;
+        if triples % 2 == 1 {
+            in_text = !in_text;
+        }
+        if inside
+            || t.is_empty()
             || t.starts_with('#')
             || t.starts_with("import ")
             || t.starts_with("from ")
@@ -180,43 +216,58 @@ fn spread<T: Clone>(items: &[T], n: usize) -> Vec<T> {
 }
 
 /// Runs `python3 -m unittest` on the test files. `None` when Python does not start. Exit code 5 ("no tests ran")
-/// counts as passed: files with plain asserts run them on import, and a failing assert gives exit code 1.
-fn run_tests(dir: &Path, tests: &[String], timeout: Duration) -> Option<(bool, String)> {
-    let mut child = Command::new("python3")
-        .args(["-B", "-m", "unittest"])
+/// counts as passed: files with plain asserts run them on import, and a failing assert gives exit code 1. The output
+/// goes to a file, so a test that prints a lot cannot block on a full pipe. On Unix the run gets its own process
+/// group, and the whole group is killed at the end, so no process a test started keeps running.
+fn run_tests(dir: &Path, tests: &[String], timeout: Duration) -> Option<Run> {
+    let log_path = dir.with_extension("log");
+    let log = std::fs::File::create(&log_path).ok()?;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-B", "-m", "unittest"])
         .args(tests)
         .current_dir(dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stdout(log.try_clone().ok()?)
+        .stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+            Ok(None) if started.elapsed() > timeout => break None,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return None,
+            Err(_) => break None,
         }
     };
-    let out = child.wait_with_output().ok();
-    let text = out
-        .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
-        .unwrap_or_default();
-    let tail: String = {
-        let chars: Vec<char> = text.trim().chars().collect();
-        chars[chars.len().saturating_sub(OUTPUT_CHARS)..].iter().collect()
-    };
-    match status {
-        None => Some((false, format!("The tests did not finish within {} seconds.", timeout.as_secs()))),
-        Some(s) => Some((s.success() || s.code() == Some(5), tail)),
+    kill_group(&mut child);
+    let text = std::fs::read(&log_path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    let chars: Vec<char> = text.trim().chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(OUTPUT_CHARS)..].iter().collect();
+    Some(match status {
+        None => Run::Timeout,
+        Some(s) if s.success() || s.code() == Some(5) => Run::Pass(tail),
+        Some(_) => Run::Fail(tail),
+    })
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The review input: each test file in full, each other Python file as an outline of its `def`, `class` and
@@ -255,11 +306,33 @@ pub fn outline(source: &str) -> String {
         .join("\n")
 }
 
-fn list_files(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    super::finish::collect_files(root, root, &mut files);
+/// The files that go into the copy: all files with hidden ones such as `.env`, without `SKIP_DIRS`. `None` when the
+/// folder has more than `MAX_COPY_FILES` files or more than `MAX_COPY_BYTES` bytes.
+fn copy_files(root: &Path) -> Option<Vec<String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, bytes: &mut u64) -> Option<()> {
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() || SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let path = e.path();
+            if kind.is_dir() {
+                walk(root, &path, out, bytes)?;
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                *bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(rel.to_string_lossy().to_string());
+                if out.len() > MAX_COPY_FILES || *bytes > MAX_COPY_BYTES {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+    let (mut files, mut bytes) = (Vec::new(), 0u64);
+    walk(root, root, &mut files, &mut bytes)?;
     files.sort();
-    files
+    Some(files)
 }
 
 /// A copy of the task folder that is removed when it goes out of scope.
@@ -269,16 +342,12 @@ struct TempCopy {
 
 impl TempCopy {
     fn new(root: &Path, files: &[String]) -> Option<Self> {
-        if files.len() > MAX_COPY_FILES {
-            return None;
-        }
-        let total: u64 = files.iter().filter_map(|f| std::fs::metadata(root.join(f)).ok()).map(|m| m.len()).sum();
-        if total > MAX_COPY_BYTES {
-            return None;
-        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("penelope-proof-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("penelope-proof-{}-{nanos}-{n}", std::process::id()));
         let copy = TempCopy { dir };
+        std::fs::create_dir_all(&copy.dir).ok()?;
         for f in files {
             let to = copy.dir.join(f);
             std::fs::create_dir_all(to.parent()?).ok()?;
@@ -333,6 +402,45 @@ mod tests {
     fn the_outline_keeps_names_and_raises_and_drops_bodies() {
         let src = "LIMIT = 3\nclass C:\n    def m(self, x):\n        y = x * 2\n        raise ValueError(x)\n";
         assert_eq!(outline(src), "LIMIT = 3\nclass C:\n    def m(self, x):\n        raise ValueError(x)");
+    }
+
+    #[test]
+    fn docstring_lines_are_not_mutated() {
+        let src = "def f(a, b):\n    \"\"\"Returns a and b\n    when x > 1\n    \"\"\"\n    return a and b\n";
+        assert_eq!(mutate_lines(src), vec![(4, "    return a or b".into())]);
+    }
+
+    #[test]
+    fn state_from_earlier_runs_large_output_and_hidden_files_do_not_decide_a_mutant() {
+        // The test writes a file and fails when it already exists, prints 200 KB and reads `.env`.
+        let code = "def adult(age):\n    return age >= 18\n\ndef positive(x):\n    return x > 0\n\ndef add(a, b):\n    return a + b\n\ndef both(a, b):\n    return a and b\n";
+        let tests = "import os\nfrom m import adult, positive, add, both\nassert not os.path.exists(\"state.txt\")\nopen(\"state.txt\", \"w\").write(\"x\")\nprint(\"y\" * 200000)\nassert open(\".env\").read() == \"K=1\"\nassert adult(18)\nassert not positive(0)\nassert add(2, 3) == 5\nassert both(True, False) is False\nassert both(True, True) is True\n";
+        let dir = folder(&[("m.py", code), ("tests/test_m.py", tests), (".env", "K=1")]);
+        let p = prove(&dir).expect("python3 runs");
+        assert!(p.passed, "{}", p.output);
+        assert_eq!((p.mutants, p.survived.len()), (4, 0));
+        assert!(!dir.join("state.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mutant_that_hangs_counts_as_not_run() {
+        let code = "import time\n\ndef wait(n):\n    while n > 0:\n        n = n - 1\n    return n\n";
+        let dir = folder(&[("m.py", code), ("test_m.py", "from m import wait\nassert wait(3) == 0\n")]);
+        let p = prove(&dir).unwrap();
+        assert!(p.passed);
+        // `n > 0` to `n >= 0` ends at -1 and is caught. `n - 1` to `n + 1` never ends and is not counted.
+        assert_eq!((p.mutants, p.survived.len()), (1, 0));
+        assert!(!p.proven());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_test_that_names_the_task_folder_gives_no_proof() {
+        let dir = folder(&[("m.py", "x = 1\n")]);
+        std::fs::write(dir.join("test_m.py"), format!("open(\"{}/out.txt\", \"w\")\n", dir.display())).unwrap();
+        assert_eq!(prove(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
