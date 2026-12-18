@@ -288,3 +288,30 @@ Gleiche 8 Aufgaben, 3 Runden, gleiche Formel wie in Abschnitt 6. Stand 0323034 (
 - Die Prüfung kostet 27 % weniger. Dafür laufen 11 Haiku-Abschlüsse mehr, weil fehlgeschlagene Tests zurück an Haiku gehen, und Sonnet übernimmt 4-mal statt 1-mal.
 - Ergebnis: twp6 kostet 7 % mehr als twp5 bei gleicher Trefferzahl. Mit n = 24 je Arm ist der Unterschied nicht von Streuung zu trennen. twp5 bleibt der günstigste gemessene Stand.
 - Der Beweis ist trotzdem nützlich: Er ersetzt 75 % der Prüfungen ohne Modellaufruf und funktioniert auch mit lokalem `main`.
+
+### 8. Neubau-Aufgaben: weniger Denken, Regel-Abgleich, kein Sonnet nach grünen Tests (2026-12-18)
+Gleiche 8 Aufgaben, 3 Runden, gleiche Formel wie in Abschnitt 6. Rohdaten: `docs/bench/2026-12-18-newbuild-twp7.jsonl`, `-twp8.jsonl`, `-twp9.jsonl`.
+
+- twp7: Stand 05a17ad (mit Penelope#188). Haiku läuft in Pipeline und Abschluss mit `effort: medium` statt `high`. Sonst wie twp6.
+- twp8: twp7 plus Regel-Abgleich (Penelope#190). Fangen die Tests jeden Mutanten, vergleicht ein kurzer Sonnet-Aufruf die Regeln der Aufgabe mit einem Testindex.
+- twp9: twp8 plus Penelope#191. Grüne Tests im zweiten Durchgang beenden den Schritt ohne zweite Prüfung und ohne Sonnet.
+- Grund für #191: In twp6 und twp7 übernahm Sonnet 8-mal. In allen 8 Läufen ergänzte Sonnet nur Tests und änderte keinen Code, je etwa 0,12 €.
+
+| je Runde | Claude Code | twp6 | twp7 | twp8 | twp9 |
+|---|---:|---:|---:|---:|---:|
+| gelöst (3 Runden) | 23 / 24 | 22 / 24 | 22 / 24 | **24 / 24** | 23 / 24 |
+| Kosten | 1,631 € | 0,585 € | 0,514 € | 0,571 € | **0,425 €** |
+| je gelöste Aufgabe | 0,213 € | 0,080 € | 0,070 € | 0,071 € | **0,055 €** |
+| Sonnet-Prüfung | | 0,159 € (18) | 0,142 € (16) | 0,186 € (27) | 0,147 € (24) |
+| Haiku-Abschluss | | 0,184 € (36) | 0,143 € (36) | 0,166 € (47) | 0,153 € (44) |
+| Haiku-Pipeline | | 0,134 € | 0,120 € | 0,133 € | 0,125 € |
+| Sonnet als Ersatz | | 0,107 € (4) | 0,109 € (4) | 0,085 € (3) | 0 € (0) |
+| Modellzeit | | 2582 s | 2123 s | 2529 s | 2302 s |
+
+- `effort: medium` senkt die Haiku-Ausgabe im Abschluss von 681.294 auf 515.332 Tokens. twp7 kostet 12 % weniger als twp6.
+- Der Regel-Abgleich beseitigt die Fehlschläge, bei denen die Tests jeden Mutanten fingen und trotzdem eine Regel fehlte. twp8 löst als erster Arm alle 24 Aufgaben.
+- twp9 kostet 26 % weniger als twp8 und 74 % weniger als Claude Code, bei gleicher Trefferzahl wie Claude Code. Sonnet übernahm kein einziges Mal.
+- Der Fehlschlag in twp9 (`nb-ttlcache`, Runde 1) endete über den Regel-Abgleich, nicht über den neuen Weg aus #191.
+- Nach dem Review wurden #190 und #191 vor dem Merge noch angepasst. Der Testindex zeigt jetzt die erste `assert`-Zeile. `TestsPass` greift nur, wenn schon der erste Durchgang grüne Tests hatte. Diese Fassung ist nicht neu gemessen.
+- Ein lokales `weak` erreicht keinen dieser Wege und schließt wie bisher auf dem Hauptmodell ab.
+- Mit n = 24 je Arm sind 1 bis 2 Treffer Unterschied nicht von Streuung zu trennen.
