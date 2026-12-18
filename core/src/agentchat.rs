@@ -588,6 +588,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // Cloud tokens of a Triangle run that fell back to the Orchestrator: they belong to this turn like the fallback's own.
         let (mut tri_in, mut tri_out) = (0u64, 0u64);
         let mut triangle_note: Option<String> = None;
+        // Set when the LTP v2 pipeline wrote files: the weak model finishes them with tools, the main model reviews.
+        let mut finish_note: Option<String> = None;
 
         if person && blob_route_mode == "triangle" && crate::route::current_role() != "scout" {
             use crate::triangle::router::{route_prompt, TriangleDispatchTarget};
@@ -629,10 +631,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                                 tri_out += cout;
                                 prior_eur += eur;
                                 // Passed gates alone do not end the turn: a module gate runs only the planner's own module
-                                // test. The orchestrator gets the files with the gate report and checks them against the task.
+                                // test. The weak model finishes the files against the task, the main model reviews them.
                                 let ws = blob_ws_primary.display().to_string();
                                 (*events.borrow_mut())(Event::Notice(triangle_footer(name, &ws, &res.metrics)));
-                                triangle_note = Some(crate::triangle::handoff::handoff_note(&res, &ws));
+                                finish_note = Some(crate::triangle::handoff::handoff_note(&res, &ws));
                             }
                             Err(e) => {
                                 // Calls through the claude command before the error spent tokens too.
@@ -665,7 +667,36 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             }
         }
 
-        {
+        if let Some(note) = finish_note {
+            // The finish step of `triangle::finish`, the same as in the eval: worker turn on the weak model, one review
+            // on the main model, the main model only after two failed reviews. Each step is a turn with its own tool loop.
+            let before_finish = crate::cost::total_eur(ctx);
+            let mut fctx = c.clone();
+            fctx.cfg["main"] = base_model.clone();
+            let chat = |turn_ctx: &Ctx, prompt: &str| {
+                crate::backend::Chat::new().turn_with(turn_ctx, prompt, "", &mut |ev| (*events.borrow_mut())(ev))
+            };
+            let out = crate::triangle::finish::run(&fctx, &user_text, &note, &blob_ws_primary, &chat);
+            prior_eur += (crate::cost::total_eur(ctx) - before_finish).max(0.0);
+            report.tokens_in = tri_in;
+            report.tokens_out = tri_out;
+            let kind = crate::llm::kind_of(&base_model).to_string();
+            if !history.is_empty() && old_kind != kind {
+                history = crate::histconv::convert(&history, &old_kind, &kind).unwrap_or_default();
+            }
+            crate::llm::append_user_or_merge(&mut history, &kind, &user_text);
+            let answer = match &out {
+                Ok(a) => {
+                    (*events.borrow_mut())(Event::Text(a.clone()));
+                    a.clone()
+                }
+                Err(e) => failed_turn_history_summary(e, &[]),
+            };
+            history.push(crate::llm::assistant_message(&kind, &answer));
+            save_history(ctx, name, &kind, &model_name, &history);
+            record_turn_reflection(ctx, name, &user_text, &out, &[]);
+            out
+        } else {
         let weak_candidate = if !using_small
             && blob_route_mode != "main"
             && blob_route_mode != "triangle"

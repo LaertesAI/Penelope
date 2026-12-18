@@ -186,6 +186,53 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// The finish step with real models: the weak model runs the tool loop, the main model
+/// reviews in one call without tools, the main model takes over after two failed reviews. The answer
+/// ends with a line that names who finished the files. `chat` runs one tool-loop turn on the model in `ctx.cfg["main"]`.
+pub fn run(
+    ctx: &crate::config::Ctx,
+    prompt: &str,
+    note: &str,
+    workdir: &Path,
+    chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    use crate::triangle::backend::{ChatMessage, CompletionRequest, HttpOpenAiBackend, LtpInferenceBackend};
+    let mut weak_ctx = ctx.clone();
+    if ctx.cfg["weak"].is_object() {
+        weak_ctx.cfg["main"] = ctx.cfg["weak"].clone();
+    }
+    let mut worker = |p: &str| chat(&weak_ctx, p);
+    // The review runs on the main model even when the pipeline's planner slot is the weak model.
+    let mut review_ctx = ctx.clone();
+    review_ctx.cfg["triangle"]["slots"]["orchestrator"] = ctx.cfg["main"].clone();
+    let backend = HttpOpenAiBackend::from_ctx(&review_ctx);
+    let mut review = |system: &str, p: &str| {
+        let req = CompletionRequest {
+            role: crate::triangle::roles::TriangleRole::Orchestrator,
+            system: system.to_string(),
+            messages: vec![ChatMessage::user(p)],
+            assistant_prefill: None,
+            stop: Vec::new(),
+            max_tokens: 1500,
+            temperature: 0.0,
+            latent_plug_id: None,
+        };
+        let out = backend.complete(&req);
+        crate::triangle::backend::book_claude_cli_usage(ctx, "review");
+        out.map(|r| r.text)
+    };
+    let mut lead = |p: &str| chat(ctx, p);
+    let snap = || snapshot(workdir);
+    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+    let by = match by {
+        Finisher::Worker => "weak model, first review clean",
+        Finisher::WorkerAfterReview => "weak model, second review clean",
+        Finisher::Lead => "main model after two failed reviews",
+    };
+    res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
