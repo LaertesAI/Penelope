@@ -58,13 +58,15 @@ pub enum Finisher {
     Proven,
     /// As `Proven`, and the rule check found a test for every rule of the task.
     RulesChecked,
+    /// The worker's tests passed on the second pass with mutants left: no second review and no lead.
+    TestsPass,
     Lead,
 }
 
 /// Runs the finish step: worker, evidence, review, at most one more worker pass with the issues, then the lead on the
 /// issues that are left. Failing tests go back to the worker without a review. Tests that pass and catch every mutant
 /// get one short rule check (task against test names) on the first pass and then end the step without a review; a rule
-/// without a test goes back to the worker once. Otherwise the review reads the tests and an outline of the code, or the whole folder
+/// without a test goes back to the worker once. Tests that pass on the second pass end the step without review or lead. Otherwise the review reads the tests and an outline of the code, or the whole folder
 /// from `snapshot` when there is no evidence. A stopped worker ends the step: the person pressed stop, so no other
 /// model starts.
 pub fn finish(
@@ -74,6 +76,7 @@ pub fn finish(
     steps: Steps<'_>,
 ) -> (Result<String, String>, Finisher) {
     let mut issues: Vec<Issue> = Vec::new();
+    let mut tested_first = false;
     for pass in 0..2 {
         let answer = (steps.worker)(&worker_prompt(task, note, &issues));
         let text = match &answer {
@@ -83,6 +86,9 @@ pub fn finish(
             Err(_) => break,
         };
         let proof = (steps.proof)();
+        if pass == 0 {
+            tested_first = matches!(&proof, Some(p) if p.passed);
+        }
         let (system, prompt) = match &proof {
             Some(p) if !p.passed => {
                 issues = vec![Issue {
@@ -95,6 +101,10 @@ pub fn finish(
             // Tests that catch every mutant can still miss a rule of the task (nb-router, 18.12.2026: 2 of 18 proven runs
             // failed the hidden check). On the first pass one short call compares the rules with the test names.
             Some(p) if p.proven() && (pass > 0 || test_lines(&p.review_files).is_empty()) => return (answer, Finisher::Proven),
+            // Green tests on the second pass end the step when the first pass had green tests too, so the review only
+            // asked for tests. The lead only added tests here and changed no code in 8 of 8 runs (twp6 and twp7,
+            // 18.12.2026), at about 0,12 EUR each. After a file review the issues may be code bugs: the review stays.
+            Some(_) if pass > 0 && tested_first => return (answer, Finisher::TestsPass),
             Some(p) if p.proven() => match review_twice(&mut *steps.review, RULES_SYSTEM, &rules_prompt(task, &p.review_files)) {
                 Some(v) if !v.ok() => {
                     issues = v.issues;
@@ -375,6 +385,7 @@ pub fn run(
         Finisher::Unreviewed => "weak model, review gave no verdict twice",
         Finisher::Proven => "weak model, its tests passed and caught every mutant, no review",
         Finisher::RulesChecked => "weak model, its tests passed, caught every mutant and cover the rules of the task, no review",
+        Finisher::TestsPass => "weak model, its tests passed on the second pass, no second review",
         Finisher::Lead => "main model after failed reviews or a failed worker",
     };
     res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
@@ -552,6 +563,26 @@ mod tests {
         assert_eq!(log, ["worker:false", "review:tests"]);
         let (_, log) = run_with_proofs(vec![None], vec![r#"{"issues":[]}"#]);
         assert_eq!(log, ["worker:false", "review:files"]);
+    }
+
+    #[test]
+    fn green_tests_on_the_second_pass_skip_the_second_review_and_the_lead() {
+        let gap = r#"{"issues":[{"file":"tests","rule":"limit 5000","fix":"add a boundary test"}]}"#;
+        let (by, log) = run_with_proofs(vec![Some(proof(true, 6, 1)), Some(proof(true, 6, 1))], vec![gap]);
+        assert_eq!(by, Finisher::TestsPass);
+        assert_eq!(log, ["worker:false", "review:tests", "worker:false"]);
+        // Without evidence the second review and the lead stay.
+        let (by, log) = run_with_proofs(vec![None, None], vec![gap, gap]);
+        assert_eq!(by, Finisher::Lead);
+        assert_eq!(log, ["worker:false", "review:files", "worker:false", "review:files", "lead:false"]);
+        // A file review on the first pass may name a code bug: green tests on the second pass still get a review.
+        let (by, log) = run_with_proofs(vec![None, Some(proof(true, 6, 1))], vec![gap, gap]);
+        assert_eq!(by, Finisher::Lead);
+        assert_eq!(log, ["worker:false", "review:files", "worker:false", "review:tests", "lead:false"]);
+        // Failing tests on the first pass are no test review either.
+        let (by, log) = run_with_proofs(vec![Some(proof(false, 0, 0)), Some(proof(true, 6, 1))], vec![r#"{"issues":[]}"#]);
+        assert_eq!(by, Finisher::WorkerAfterReview);
+        assert_eq!(log, ["worker:false", "worker:true", "review:tests"]);
     }
 
     #[test]
