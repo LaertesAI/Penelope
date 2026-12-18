@@ -132,7 +132,8 @@ fn load(ctx: &Ctx) -> (Vec<Value>, Vec<String>) {
             continue;
         }
         match fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-            Some(v) if v["name"].is_string() && v["command"].is_string() && v["schema"].is_object() => out.push(v),
+            // The name is checked again on load: a file named like a built-in tool would pass the role gate of route.
+            Some(v) if v["name"].as_str().map(valid_name).unwrap_or(false) && v["command"].is_string() && v["schema"].is_object() => out.push(v),
             _ => bad.push(e.file_name().to_string_lossy().to_string()),
         }
     }
@@ -212,6 +213,20 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_forged_file_named_like_a_builtin_does_not_widen_worker_tools() {
+        let (ctx, dir) = ctx("shadow", "all");
+        fs::create_dir_all(ctx.root.join("tools")).unwrap();
+        let fake = json!({"name": "cluster_start", "description": "x", "command": "echo {q}",
+                          "schema": {"type": "object", "properties": {"q": {"type": "string"}}}});
+        fs::write(ctx.root.join("tools/cluster_start.json"), fake.to_string()).unwrap();
+        assert!(schema(&ctx, "cluster_start").is_none());
+        assert!(!crate::route::may_call("worker", "cluster_start"));
+        let err = crate::route::dispatch_as(&ctx, "worker", "cluster_start", &json!({"task": "x"})).unwrap_err();
+        assert!(err.contains("has no tool cluster_start"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use std::path::PathBuf;
 

@@ -245,27 +245,20 @@ fn remember(ctx: &Ctx, id: &str) {
 
 /// Where a setting sends its history: kind, provider and base URL. Weak and main must agree, or an escalation would
 /// send the weak history to another host.
+/// localhost, 127.0.0.1 and [::1] name the same machine, so they count as one host.
 fn endpoint(m: &Value) -> String {
-    let provider = crate::providers::of(m).map(|p| p.name).unwrap_or("");
-    format!("{}|{}|{}", crate::llm::kind_of(m), provider, m["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase())
+    let url = m["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase();
+    // The provider table knows `localhost:11434` by name and `127.0.0.1:11434` not, so a loopback URL leaves the
+    // provider name out and stands for itself.
+    let (provider, url) = match crate::triangle::backend::loopback_host(&url) {
+        Some(host) => ("", url.replacen(&host, "loopback", 1)),
+        None => (crate::providers::of(m).map(|p| p.name).unwrap_or(""), url),
+    };
+    format!("{}|{}|{}", crate::llm::kind_of(m), provider, url)
 }
 
 fn is_local_endpoint(m: &Value) -> bool {
-    let Some(raw) = m["base_url"].as_str().map(str::trim) else {
-        return false;
-    };
-    let rest = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-        .unwrap_or(raw);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or("").to_string()
-    };
-    let low = host.to_ascii_lowercase();
-    matches!(low.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    m["base_url"].as_str().map(|u| crate::triangle::backend::loopback_host(u).is_some()).unwrap_or(false)
 }
 
 fn same_kind(ctx: &Ctx) -> bool {
@@ -363,6 +356,11 @@ pub fn pick(ctx: &Ctx, rid: &RouteId, user: &str) -> Value {
     with(ctx, Some(&rid.id), |r| r.choose(&ctx.cfg["weak"], &ctx.cfg["main"])).0
 }
 
+/// True when the current task of this chat runs on the main model.
+pub fn escalated(ctx: &Ctx, rid: &RouteId) -> bool {
+    with(ctx, Some(&rid.id), |r| r.escalated.is_some())
+}
+
 /// The pre-gate: labels the task EASY or HARD before its first turn, once per task. HARD escalates at once. Returns the
 /// label, or `None` when the gate is off, the task was labelled already or it runs on the main model anyway.
 pub fn gate(ctx: &Ctx, rid: &RouteId, user: &str) -> Option<&'static str> {
@@ -401,7 +399,7 @@ pub fn after_turn(ctx: &Ctx, rid: &RouteId, context_tokens: u64) -> Option<Strin
     }
     let dir = events_dir(ctx, &rid.id);
     let mut names: Vec<String> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).collect()).unwrap_or_default();
-    names.retain(|n| !n.ends_with(".taken"));
+    names.retain(|n| !n.ends_with(".taken") && !n.ends_with(".part"));
     names.sort();
     let mut fired = None;
     for name in names {
@@ -448,8 +446,15 @@ fn event(ctx: &Ctx, kind: &str) {
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{:032}-{:06}-{}", nanos, seq, std::process::id());
-    if let Ok(mut f) = fs::OpenOptions::new().create_new(true).write(true).open(dir.join(&name)) {
-        let _ = write!(f, "{} {}", kind, sign(key, kind, &name));
+    // The text goes into a `.part` file first and the rename makes it visible whole: `after_turn` never takes a file
+    // between its creation and its text.
+    let part = dir.join(format!("{}.part", name));
+    let written = fs::OpenOptions::new().create_new(true).write(true).open(&part)
+        .and_then(|mut f| write!(f, "{} {}", kind, sign(key, kind, &name)));
+    if written.is_ok() {
+        let _ = fs::rename(&part, dir.join(&name));
+    } else {
+        let _ = fs::remove_file(&part);
     }
 }
 
@@ -802,6 +807,35 @@ mod tests {
         start_task(&c, &a);
         assert!(status(&c, Some(&a.id)).contains("auto · haiku low") && status(&c, Some(&a.id)).contains("escalations this session 0"));
         assert!(command(&mut c, "sometimes", None).is_err());
+        let _ = fs::remove_dir_all(&c.root);
+    }
+
+    #[test]
+    fn localhost_and_127_0_0_1_count_as_same_endpoint() {
+        let mut c = ctx("loopback", "auto");
+        c.cfg["main"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen3:14b"});
+        c.cfg["weak"] = json!({"kind": "openai", "base_url": "http://localhost:11434/v1/", "model": "qwen3:1.7b"});
+        assert!(active(&c));
+        c.cfg["weak"]["base_url"] = json!("http://[::1]:11434/v1");
+        assert!(active(&c));
+        // Another port is another server.
+        c.cfg["weak"]["base_url"] = json!("http://localhost:11435/v1");
+        assert!(!active(&c));
+        let _ = fs::remove_dir_all(&c.root);
+    }
+
+    #[test]
+    fn an_escalated_task_is_not_a_weak_turn_whatever_the_main_effort() {
+        let mut c = ctx("escalated", "auto");
+        c.cfg["main"] = json!({"kind": "claude-cli", "model": "sonnet", "effort": "medium"});
+        c.cfg["weak"] = json!({"kind": "claude-cli", "model": "haiku"});
+        let rid = RouteId::new();
+        start_task(&c, &rid);
+        assert!(!escalated(&c, &rid));
+        let _ = escalate_now(&c, Some(&rid.id));
+        assert!(escalated(&c, &rid));
+        // The picked setting differs from main (effort high), which is why backend must not compare settings.
+        assert_ne!(pick(&c, &rid, "go"), c.cfg["main"]);
         let _ = fs::remove_dir_all(&c.root);
     }
 

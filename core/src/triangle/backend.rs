@@ -210,13 +210,31 @@ pub fn probe_tcp_ready(host_port: &str) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
 }
 
+/// The host of a URL when it is this machine, lowercased as written: localhost and any `*.localhost` (RFC 6761),
+/// 127.0.0.0/8, 0.0.0.0 and [::1]. The host is parsed: `https://nostos.localhost.example.com` or `?next=localhost`
+/// is not local.
+pub fn loopback_host(url: &str) -> Option<String> {
+    let low = url.trim().to_ascii_lowercase();
+    let rest = low.split_once("://").map(|(_, r)| r).unwrap_or(&low);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    let local = host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "[::1]"
+        || host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback() || ip.is_unspecified()).unwrap_or(false);
+    local.then_some(host)
+}
+
 pub fn is_local_model_cfg(cfg: &Value) -> bool {
     let url = cfg["base_url"].as_str().unwrap_or("");
     let kind = cfg["kind"].as_str().unwrap_or("");
-    kind.eq_ignore_ascii_case("ollama")
-        || url.contains("127.0.0.1")
-        || url.contains("localhost")
-        || url.contains("[::1]")
+    // Ollama counts as local on any address: it runs on the person's own hardware, also on another machine in the LAN.
+    kind.eq_ignore_ascii_case("ollama") || loopback_host(url).is_some()
 }
 
 pub fn local_spec_cfg(port: u16, role: TriangleRole) -> Value {
@@ -396,17 +414,14 @@ pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
 }
 
 pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
-    let worker_mode = ctx.cfg["triangle"]["worker_mode"]
-        .as_str()
-        .unwrap_or("ask")
-        .trim()
-        .to_ascii_lowercase();
-    if worker_mode == "cloud_provider"
+    // The same parser as the router, so the aliases (cloud, provider, nostos, local, both) mean the same in both places.
+    let worker_mode = crate::triangle::router::worker_mode_from_ctx(ctx);
+    if worker_mode == crate::triangle::router::TriangleWorkerMode::CloudProvider
         && matches!(role, TriangleRole::Telemach | TriangleRole::Nostos)
     {
         return provider_fallback_model(ctx, role);
     }
-    if worker_mode == "nostos_only" && role == TriangleRole::Telemach {
+    if worker_mode == crate::triangle::router::TriangleWorkerMode::NostosOnly && role == TriangleRole::Telemach {
         return provider_fallback_model(ctx, TriangleRole::Telemach);
     }
 
@@ -760,6 +775,35 @@ fn complete_via_claude_cli(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_url_that_only_contains_localhost_is_not_local() {
+        for url in ["http://localhost:11434/v1", "http://127.0.0.1:11435", "http://[::1]:8080/v1", "HTTP://LOCALHOST/v1",
+                    "http://ollama.localhost:11434/v1", "ws://localhost:9000", "http://127.0.1.1:8000", "http://0.0.0.0:11434"] {
+            assert!(is_local_model_cfg(&json!({"kind": "openai", "base_url": url})), "{}", url);
+        }
+        for url in ["https://nostos.localhost.example.com/v1", "https://api.example.com/v1?next=localhost",
+                    "https://127.0.0.1.example.com/v1", "http://192.168.1.20:11434/v1"] {
+            assert!(!is_local_model_cfg(&json!({"kind": "openai", "base_url": url})), "{}", url);
+        }
+        assert!(is_local_model_cfg(&json!({"kind": "ollama", "base_url": "http://192.168.1.20:11434"})));
+    }
+
+    #[test]
+    fn resolve_triangle_role_model_honours_the_cloud_alias() {
+        let dir = std::env::temp_dir().join(format!("penelope-wm-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["triangle"]["slots"]["telemach"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:11436/v1", "model": "telemach"});
+        let local = resolve_triangle_role_model(&ctx, TriangleRole::Telemach);
+        assert_eq!(local["model"], "telemach");
+        for alias in ["cloud", "provider", "cloud_provider", "nostos"] {
+            ctx.cfg["triangle"]["worker_mode"] = json!(alias);
+            let picked = resolve_triangle_role_model(&ctx, TriangleRole::Telemach);
+            assert_ne!(picked["model"], "telemach", "{}", alias);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

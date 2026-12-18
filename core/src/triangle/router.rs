@@ -411,9 +411,13 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
         "prüfe ob",
         "fasse zusammen",
     ];
+    // English questions count only as the first words: "refactor parse and show me the diff" is still an edit.
+    const ENGLISH_QUESTION_STARTS: &[&str] = &["explain", "what does", "what is", "why does", "why is", "summarize", "show me"];
+    let english_question = ENGLISH_QUESTION_STARTS.iter().any(|q| low.trim_start().starts_with(q));
     if contains_any(&low, EDIT_CUES)
         && contains_any(&low, CODE_CONTEXT_CUES)
         && !contains_any(&low, PURE_READ_OR_QUESTION)
+        && !english_question
     {
         return TaskIntent::CodingEditExisting;
     }
@@ -631,6 +635,14 @@ pub fn route_prompt(ctx: &Ctx, prompt: &str) -> RoutingDecision {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn english_explain_prompt_is_chat_not_edit() {
+        assert_ne!(classify_intent("Explain what the bug in src/main.rs means"), TaskIntent::CodingEditExisting);
+        assert_ne!(classify_intent("What does the function parse in src/lib.rs do?"), TaskIntent::CodingEditExisting);
+        assert_eq!(classify_intent("Fixe den Bug in src/main.rs"), TaskIntent::CodingEditExisting);
+        assert_eq!(classify_intent("refactor parse in src/lib.rs and show me the diff"), TaskIntent::CodingEditExisting);
+    }
+
     use super::*;
 
     fn status(telemach: bool, nostos: bool, utis: bool) -> LocalSpecialistStatus {

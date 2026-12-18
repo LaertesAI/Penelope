@@ -22,6 +22,9 @@ pub fn retriable(err: &str) -> bool {
         || e.contains("status 502")
         || e.contains("status 503")
         || e.contains("status 529")
+        || e.contains("status 504")
+        || e.contains("status 524")
+        || e.contains("gateway timeout")
         || (e.contains("status 500") && e.contains("overloaded"))
         || e.contains("timed out")
         || e.contains("timedout")
@@ -50,12 +53,34 @@ pub fn model_name(setting: &Value) -> String {
     setting["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("").to_string()
 }
 
+/// The cooldown key of a setting: kind, base URL and model. A local `qwen3:8b` that fails does not bench a hosted
+/// `qwen3:8b` fallback of the same name.
+pub fn key(setting: &Value) -> String {
+    format!("{}|{}|{}", crate::llm::kind_of(setting),
+            setting["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase(), model_name(setting))
+}
+
+/// The order of one turn: the picked setting, then the fallbacks that are not cooling down. A picked setting that is
+/// cooling down goes last, so a failed provider is not asked first on every turn for 5 minutes; it stays in the list,
+/// so a turn never runs out of settings. The caller passes `picked_cooling` false for a local primary.
+pub fn candidates(picked: Value, ready_fallbacks: Vec<Value>, picked_cooling: bool) -> Vec<Value> {
+    if picked_cooling && !ready_fallbacks.is_empty() {
+        let mut out = ready_fallbacks;
+        out.push(picked);
+        out
+    } else {
+        let mut out = vec![picked];
+        out.extend(ready_fallbacks);
+        out
+    }
+}
+
 fn cooldown_file(ctx: &Ctx) -> std::path::PathBuf {
     ctx.root.join("failover-cooldown.json")
 }
 
 /// A failed setting stays out for 5 minutes. The file holds
-/// `{ "model name": unix seconds }`; old rows are pruned on read.
+/// `{ "<key>": unix seconds }` with the key from `key`; old rows are pruned on read.
 pub fn cooling_down(ctx: &Ctx, name: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(cooldown_file(ctx)) else { return false };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
@@ -89,7 +114,7 @@ mod tests {
     fn retriable_names_rate_limits_outages_and_timeouts_only() {
         for e in ["x answered with status 429: slow", "x answered with status 503: down",
             "x answered with status 529: overloaded", "request timed out", "connection reset",
-            "openai gave no answer in 3 tries"] {
+            "openai gave no answer in 3 tries", "x answered with status 504: Gateway Timeout"] {
             assert!(retriable(e), "{}", e);
         }
         for e in ["x answered with status 400: bad request", "x answered with status 401: bad key",
@@ -107,6 +132,29 @@ mod tests {
         let names: Vec<String> = fallbacks_of(&one).iter().map(model_name).collect();
         assert_eq!(names, vec!["fb-2".to_string()]);
         assert!(fallbacks_of(&serde_json::json!({"model": "main"})).is_empty());
+    }
+
+    #[test]
+    fn a_cooling_primary_is_tried_after_its_fallback() {
+        let (m1, m2) = (serde_json::json!({"model": "m1"}), serde_json::json!({"model": "m2"}));
+        let names = |c: Vec<Value>| c.iter().map(model_name).collect::<Vec<_>>();
+        assert_eq!(names(candidates(m1.clone(), vec![m2.clone()], false)), vec!["m1", "m2"]);
+        assert_eq!(names(candidates(m1.clone(), vec![m2], true)), vec!["m2", "m1"]);
+        // Without a ready fallback the picked setting still runs.
+        assert_eq!(names(candidates(m1, vec![], true)), vec!["m1"]);
+    }
+
+    #[test]
+    fn cooldown_key_separates_local_and_cloud_same_name() {
+        let local = serde_json::json!({"kind": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen3:8b"});
+        let cloud = serde_json::json!({"kind": "openai", "base_url": "https://api.example.com/v1/", "model": "qwen3:8b"});
+        assert_ne!(key(&local), key(&cloud));
+        let dir = std::env::temp_dir().join(format!("penelope-failover-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        mark_cooldown(&ctx, &key(&local));
+        assert!(cooling_down(&ctx, &key(&local)) && !cooling_down(&ctx, &key(&cloud)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
