@@ -675,6 +675,12 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             // The finish step of `triangle::finish`, the same as in the eval: worker turn on the weak model, one review
             // on the main model, the main model only after two failed reviews. Each step is a turn with its own tool loop.
             let before_finish = crate::cost::total_eur(ctx);
+            let (in_before, out_before) = crate::cost::total_in_out(ctx);
+            // The worker and the review see the last visible turns of this chat, so a follow-up names its files.
+            let note = match recent_conversation_continuity(ctx, name, &[], text) {
+                Some(past) => format!("{past}\n\n{note}"),
+                None => note,
+            };
             let mut fctx = c.clone();
             fctx.cfg["main"] = base_model.clone();
             let chat = |turn_ctx: &Ctx, prompt: &str| {
@@ -682,8 +688,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             };
             let out = crate::triangle::finish::run(&fctx, &user_text, &note, &blob_ws_primary, &chat);
             prior_eur += (crate::cost::total_eur(ctx) - before_finish).max(0.0);
-            report.tokens_in = tri_in;
-            report.tokens_out = tri_out;
+            let (in_after, out_after) = crate::cost::total_in_out(ctx);
+            report.tokens_in = tri_in + in_after.saturating_sub(in_before);
+            report.tokens_out = tri_out + out_after.saturating_sub(out_before);
             let kind = crate::llm::kind_of(&base_model).to_string();
             if !history.is_empty() && old_kind != kind {
                 history = crate::histconv::convert(&history, &old_kind, &kind).unwrap_or_default();

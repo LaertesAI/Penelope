@@ -49,37 +49,50 @@ pub struct Steps<'a> {
 pub enum Finisher {
     Worker,
     WorkerAfterReview,
+    /// The review gave no readable verdict twice: the worker's files stand unchecked.
+    Unreviewed,
     Lead,
 }
 
 /// Runs the finish step: worker, review, at most one more worker pass with the review's issues, then the lead on the
-/// issues that are left. `snapshot` reads the task folder anew before each review.
+/// issues that are left. `snapshot` reads the task folder anew before each review. A stopped worker ends the step: the
+/// person pressed stop, so no other model starts.
 pub fn finish(
     task: &str,
     note: &str,
     snapshot: &dyn Fn() -> String,
     steps: Steps<'_>,
 ) -> (Result<String, String>, Finisher) {
-    let mut answer = (steps.worker)(&worker_prompt(task, note, &[]));
+    let mut issues: Vec<Issue> = Vec::new();
     for pass in 0..2 {
-        let Ok(text) = &answer else { break };
-        let verdict = match (steps.review)(REVIEW_SYSTEM, &review_prompt(task, &snapshot(), text)) {
-            Ok(raw) => parse_verdict(&raw),
-            // Without a review the worker's files stand: a failed call is no evidence of a broken file.
-            Err(_) => Verdict { issues: Vec::new() },
+        let answer = (steps.worker)(&worker_prompt(task, note, &issues));
+        let text = match &answer {
+            Ok(t) => t.clone(),
+            Err(e) if e == "stopped" => return (answer, Finisher::Worker),
+            // The worker's tool loop failed: the lead takes over with the issues so far, or with the pipeline's note.
+            Err(_) => break,
+        };
+        let Some(verdict) = review_twice(&mut *steps.review, task, snapshot, &text) else {
+            return (answer, Finisher::Unreviewed);
         };
         if verdict.ok() {
-            let by = if pass == 0 { Finisher::Worker } else { Finisher::WorkerAfterReview };
-            return (answer, by);
+            return (answer, if pass == 0 { Finisher::Worker } else { Finisher::WorkerAfterReview });
         }
-        if pass == 0 {
-            answer = (steps.worker)(&worker_prompt(task, note, &verdict.issues));
-        } else {
-            return ((steps.lead)(&lead_prompt(task, &verdict.issues)), Finisher::Lead);
-        }
+        issues = verdict.issues;
     }
-    // The worker's tool loop failed: the lead does the work with the pipeline's note.
-    ((steps.lead)(&format!("{task}\n\n{note}")), Finisher::Lead)
+    let prompt = if issues.is_empty() { format!("{task}\n\n{note}") } else { lead_prompt(task, &issues) };
+    ((steps.lead)(&prompt), Finisher::Lead)
+}
+
+/// One review, repeated once when the call fails or the answer holds no readable verdict.
+fn review_twice(
+    review: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+    task: &str,
+    snapshot: &dyn Fn() -> String,
+    worker_report: &str,
+) -> Option<Verdict> {
+    let prompt = review_prompt(task, &snapshot(), worker_report);
+    (0..2).find_map(|_| review(REVIEW_SYSTEM, &prompt).ok().and_then(|raw| parse_verdict(&raw)))
 }
 
 /// The worker's task: the whole task, the pipeline's note and, on the second pass, the issues of the review.
@@ -99,7 +112,7 @@ pub fn worker_prompt(task: &str, note: &str, issues: &[Issue]) -> String {
 /// The lead's task after two failed reviews: only the issues that are left, fixed with small edits.
 pub fn lead_prompt(task: &str, issues: &[Issue]) -> String {
     format!(
-        "{task}\n\nA smaller model built the files in the task folder. Two reviews found that these problems are left:\n{}\n\
+        "{task}\n\nA smaller model built the files in the task folder. A review found that these problems are left:\n{}\n\
          Fix exactly these problems with small edits and run the tests. Do not rewrite files that work.",
         issue_list(issues)
     )
@@ -125,28 +138,23 @@ pub fn review_prompt(task: &str, snapshot: &str, worker_report: &str) -> String 
     format!("TASK:\n{task}\n\nWORKER REPORT:\n{report}\n\nFILES:\n{snapshot}")
 }
 
-/// Reads the verdict from the review's answer. Text around the JSON is ignored. An answer without a readable object
-/// counts as no issue.
-pub fn parse_verdict(raw: &str) -> Verdict {
-    let (Some(a), Some(b)) = (raw.find('{'), raw.rfind('}')) else {
-        return Verdict { issues: Vec::new() };
-    };
-    let v: Value = serde_json::from_str(&raw[a..=b]).unwrap_or(Value::Null);
+/// Reads the verdict from the review's answer. Text around the JSON is ignored. An answer without a JSON object that
+/// holds an `issues` list gives `None`.
+pub fn parse_verdict(raw: &str) -> Option<Verdict> {
+    let (a, b) = (raw.find('{')?, raw.rfind('}')?);
+    let v: Value = serde_json::from_str(raw.get(a..=b)?).ok()?;
     let issues = v["issues"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|i| {
-                    let file = i["file"].as_str().unwrap_or("").trim().to_string();
-                    let rule = i["rule"].as_str().unwrap_or("").trim().to_string();
-                    let fix = i["fix"].as_str().unwrap_or("").trim().to_string();
-                    (!rule.is_empty() || !fix.is_empty()).then_some(Issue { file, rule, fix })
-                })
-                .take(MAX_ISSUES)
-                .collect()
+        .as_array()?
+        .iter()
+        .filter_map(|i| {
+            let file = i["file"].as_str().unwrap_or("").trim().to_string();
+            let rule = i["rule"].as_str().unwrap_or("").trim().to_string();
+            let fix = i["fix"].as_str().unwrap_or("").trim().to_string();
+            (!rule.is_empty() || !fix.is_empty()).then_some(Issue { file, rule, fix })
         })
-        .unwrap_or_default();
-    Verdict { issues }
+        .take(MAX_ISSUES)
+        .collect();
+    Some(Verdict { issues })
 }
 
 /// The text files of the task folder with their content, for the review. Hidden folders, caches and binary files are
@@ -218,7 +226,13 @@ pub fn run(
             latent_plug_id: None,
         };
         let out = backend.complete(&req);
-        crate::triangle::backend::book_claude_cli_usage(ctx, "review");
+        let (cli_in, cli_out, _) = crate::triangle::backend::book_claude_cli_usage(ctx, "review");
+        // A main model on an HTTP provider reports its tokens in the response; the claude command books them above.
+        if cli_in + cli_out == 0 {
+            if let Ok(r) = &out {
+                crate::cost::record(ctx, "review", ctx.cfg["main"]["model"].as_str().unwrap_or(""), r.in_tokens, r.out_tokens);
+            }
+        }
         out.map(|r| r.text)
     };
     let mut lead = |p: &str| chat(ctx, p);
@@ -227,7 +241,8 @@ pub fn run(
     let by = match by {
         Finisher::Worker => "weak model, first review clean",
         Finisher::WorkerAfterReview => "weak model, second review clean",
-        Finisher::Lead => "main model after two failed reviews",
+        Finisher::Unreviewed => "weak model, review gave no verdict twice",
+        Finisher::Lead => "main model after failed reviews or a failed worker",
     };
     res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
 }
@@ -272,9 +287,47 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_review_counts_as_no_issue() {
-        assert!(parse_verdict("looks fine to me").ok());
-        assert_eq!(parse_verdict(BAD).issues[0], Issue { file: "a.py".into(), rule: "exit code 2".into(), fix: "return 2".into() });
+    fn an_unreadable_review_gives_no_verdict() {
+        assert_eq!(parse_verdict("looks fine to me"), None);
+        assert_eq!(parse_verdict("a } then a {"), None);
+        assert_eq!(parse_verdict(r#"{"issues": [{"file": "a.py""#), None);
+        assert!(parse_verdict(r#"{"issues":[]}"#).unwrap().ok());
+        assert_eq!(parse_verdict(BAD).unwrap().issues[0], Issue { file: "a.py".into(), rule: "exit code 2".into(), fix: "return 2".into() });
+    }
+
+    #[test]
+    fn a_review_without_verdict_is_asked_once_more_then_the_worker_stands_unreviewed() {
+        let (res, by, log) = run(vec!["fine", r#"{"issues":[]}"#]);
+        assert_eq!((res.unwrap().as_str(), by), ("w", Finisher::Worker));
+        assert_eq!(log, ["worker:false", "review", "review"]);
+        let (_, by, log) = run(vec!["fine", "still fine"]);
+        assert_eq!(by, Finisher::Unreviewed);
+        assert_eq!(log, ["worker:false", "review", "review"]);
+    }
+
+    fn run_with_worker(answers: Vec<Result<&str, &str>>, reviews: Vec<&str>) -> (Result<String, String>, Finisher, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let answers = RefCell::new(answers.into_iter());
+        let reviews = RefCell::new(reviews.into_iter());
+        let mut worker = |_: &str| { log.borrow_mut().push("worker".to_string()); answers.borrow_mut().next().unwrap().map(str::to_string).map_err(str::to_string) };
+        let mut review = |_: &str, _: &str| { log.borrow_mut().push("review".into()); Ok(reviews.borrow_mut().next().unwrap().to_string()) };
+        let mut lead = |p: &str| { log.borrow_mut().push(format!("lead:{}", p.contains("`a.py`"))); Ok("l".to_string()) };
+        let (res, by) = finish("T", "N", &|| String::new(), Steps { worker: &mut worker, review: &mut review, lead: &mut lead });
+        (res, by, log.into_inner())
+    }
+
+    #[test]
+    fn a_stopped_worker_starts_no_other_model() {
+        let (res, _, log) = run_with_worker(vec![Err("stopped")], vec![]);
+        assert_eq!(res, Err("stopped".to_string()));
+        assert_eq!(log, ["worker"]);
+    }
+
+    #[test]
+    fn a_failed_second_worker_pass_gives_the_lead_the_review_issues() {
+        let (res, by, log) = run_with_worker(vec![Ok("w"), Err("tool loop failed")], vec![BAD]);
+        assert_eq!((res.unwrap().as_str(), by), ("l", Finisher::Lead));
+        assert_eq!(log, ["worker", "review", "worker", "lead:true"]);
     }
 
     #[test]
