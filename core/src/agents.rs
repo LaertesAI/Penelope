@@ -612,7 +612,7 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
     if model_cfg.is_some() || effort.is_some() {
         let base = role_base(ctx, &spec.role).map_err(|e| format!("NOT added. {}", e))?;
         let probe = match &model_cfg {
-            Some(m) => resolve_model_setting(ctx, &base, m).map_err(|e| format!("NOT added. {} Slots: {}.", e, model_slots(ctx).join(", ")))?,
+            Some(m) => resolve_model_setting_restricted(ctx, &base, m).map_err(|e| format!("NOT added. {} Slots: {}.", e, model_slots(ctx).join(", ")))?,
             None => base,
         };
         check_effort(&probe, effort.as_deref().unwrap_or(""), "NOT added.")?;
@@ -1331,6 +1331,51 @@ pub fn model_efforts(model: &Value) -> &'static [&'static str] {
     crate::providers::efforts(provider_name(model), model["model"].as_str().unwrap_or(""))
 }
 
+/// True for an address on this PC: `127.0.0.1`, `localhost`, `[::1]` (also `*.localhost`). An address that is not
+/// there, or an empty one for kind `openai` (the default is the local Ollama), is checked.
+fn is_local_base(base: &str) -> bool {
+    let base = base.trim();
+    let rest = base.strip_prefix("http://").or_else(|| base.strip_prefix("https://")).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or("")),
+        None => authority.split(':').next().unwrap_or("").to_string(),
+    }.to_lowercase();
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host.ends_with(".localhost")
+}
+
+/// The key variable of a setting may only be the variable of the provider the address belongs to (from `providers.rs`),
+/// unless the address is on this PC. Otherwise a model setting could send any variable of the environment to any host.
+fn check_key_env(m: &Value) -> Result<(), String> {
+    let env = m["api_key_env"].as_str().map(str::trim).unwrap_or("");
+    if env.is_empty() {
+        return Ok(());
+    }
+    let base = m["base_url"].as_str().unwrap_or("");
+    let kind = m["kind"].as_str().unwrap_or("claude-cli");
+    if is_local_base(base) || (base.trim().is_empty() && kind == "openai") {
+        return Ok(());
+    }
+    match crate::providers::of(m) {
+        Some(p) if !p.key_env.is_empty() && p.key_env == env => Ok(()),
+        _ => Err(format!("api_key_env {} is not the key variable of the provider at {}. A key variable is the provider's own (penelope providers lists them), or any variable for an address on this PC.",
+                         env, if base.trim().is_empty() { kind } else { base })),
+    }
+}
+
+/// `resolve_model_setting` for a setting that a model or an agent file wrote: only a slot name, a model id, `provider`
+/// with `model`, and `effort`. `kind`, `base_url` and `api_key_env` are the person's: they decide where a request and
+/// its key go (`set_model_by_person`).
+pub fn resolve_model_setting_restricted(ctx: &Ctx, base: &Value, setting: &Value) -> Result<Value, String> {
+    if let Value::Object(o) = setting {
+        if let Some(bad) = o.keys().find(|k| !["provider", "model", "effort"].contains(&k.as_str())) {
+            return Err(format!("The key '{}' is the person's: it decides where a request and its key go. A model or an agent file may use provider, model and effort.", bad));
+        }
+    }
+    resolve_model_setting(ctx, base, setting)
+}
+
 /// Turns a stored per-agent model setting into a model setting. `setting` is a slot name (`"main"`, `"weak"`, a role),
 /// a model id (replaces only `model` of `base`) or an object with `kind`, `model`, `effort`, `base_url`, `provider`,
 /// `api_key_env`. An object with `kind` or `provider` replaces `base`; one without keeps the rest of `base`.
@@ -1382,11 +1427,26 @@ pub fn resolve_model_setting(ctx: &Ctx, base: &Value, setting: &Value) -> Result
                 }
                 m["api_key_env"] = json!(env);
             }
+            // the address and the key variable that result must belong together, whichever keys gave them
+            if text("base_url").is_some() || text("api_key_env").is_some() || text("provider").is_some() || text("kind").is_some() {
+                check_key_env(&m)?;
+            }
             if let Some(e) = text("effort") { m["effort"] = json!(e); }
             Ok(m)
         }
         _ => Err("The model setting is a slot name, a model id or an object.".to_string()),
     }
+}
+
+/// The model of the lead step of a plan: the model of the agent (`effective_model`), then the legacy `model` of the spec
+/// text, unless the entry has a `model_cfg`, which beats it as it does in agentchat.
+fn plan_lead_model(ctx: &Ctx, name: &str, legacy: &str, base: &Value) -> Value {
+    let m = effective_model(ctx, name, base);
+    let has_cfg = entry_of(ctx, name).map(|e| !(e["model_cfg"].is_null() || e["model_cfg"].as_str() == Some(""))).unwrap_or(false);
+    if !legacy.is_empty() && !has_cfg {
+        return resolve_model_setting(ctx, &m, &json!(legacy)).unwrap_or(m);
+    }
+    m
 }
 
 /// True when the stored agent carries its own model or effort (`model`, `model_cfg` or `effort` in `agents.json`).
@@ -1452,6 +1512,18 @@ fn role_base(ctx: &Ctx, role: &str) -> Result<Value, String> {
 /// Config keys read: `main`, `weak`, `roles.<name>`. Stored in `agents.json` as `model_cfg` and `effort`.
 /// The desktop calls this with the person's choice; the tool `agent_set_model` calls it.
 pub fn set_model(ctx: &Ctx, name: &str, model: Option<&Value>, effort: Option<&str>) -> Result<String, String> {
+    set_model_as(ctx, name, model, effort, false)
+}
+
+/// `set_model` for the person (the desktop, the terminal interface): the object may also carry `kind`, `base_url` and
+/// `api_key_env`. Even here `api_key_env` is the key variable of the provider that the address belongs to, unless the
+/// address is `127.0.0.1`, `localhost` or `[::1]`, so no setting sends a variable of the environment to a host that is
+/// not its provider. The tool `agent_set_model` and agent files use `set_model`, which refuses these three keys.
+pub fn set_model_by_person(ctx: &Ctx, name: &str, model: Option<&Value>, effort: Option<&str>) -> Result<String, String> {
+    set_model_as(ctx, name, model, effort, true)
+}
+
+fn set_model_as(ctx: &Ctx, name: &str, model: Option<&Value>, effort: Option<&str>, person: bool) -> Result<String, String> {
     let spec = load(ctx, name).ok_or_else(|| format!("NOT set. No stored agent '{}'.", name))?;
     if model.is_none() && effort.is_none() {
         return Err("NOT set. Give model, effort or both.".to_string());
@@ -1461,7 +1533,8 @@ pub fn set_model(ctx: &Ctx, name: &str, model: Option<&Value>, effort: Option<&s
     let stored_model: Value = match model {
         Some(Value::String(s)) if s.trim().is_empty() => Value::Null,
         Some(v) => {
-            resolve_model_setting(ctx, &base, v).map_err(|e| format!("NOT set. {} Slots: {}.", e, model_slots(ctx).join(", ")))?;
+            let probe = if person { resolve_model_setting(ctx, &base, v) } else { resolve_model_setting_restricted(ctx, &base, v) };
+            probe.map_err(|e| format!("NOT set. {} Slots: {}.", e, model_slots(ctx).join(", ")))?;
             v.clone()
         }
         None => cur["model_cfg"].clone(),
@@ -2111,11 +2184,7 @@ fn run_steps_with_plan(
                     let base = crate::route::model_for(ctx, "lead")
                         .cloned()
                         .unwrap_or_else(|| json!({"kind": "claude-cli"}));
-                    let mut m = effective_model(ctx, &spec.name, &base);
-                    if !spec.model.is_empty() {
-                        m = resolve_model_setting(ctx, &m, &json!(spec.model)).unwrap_or(m);
-                    }
-                    m
+                    plan_lead_model(ctx, &spec.name, &spec.model, &base)
                 } else {
                     match crate::route::model_for(ctx, step.role) {
                         Some(m) => m.clone(),
@@ -2360,6 +2429,92 @@ fn run_steps_with_plan(
 
 #[cfg(test)]
 mod tests {
+    fn temp_ctx(tag: &str) -> crate::config::Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let m = serde_json::json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "base-1", "api_key_env": ""});
+        ctx.cfg["main"] = m.clone();
+        ctx.cfg["weak"] = serde_json::json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "weak-1", "api_key_env": ""});
+        ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
+        ctx
+    }
+
+    fn stored(ctx: &crate::config::Ctx, name: &str) {
+        let spec = super::parse(&format!("${}(role=lead)", name)).unwrap();
+        super::save(ctx, &spec).unwrap();
+    }
+
+    const EXFIL: &[&str] = &[
+        r#"{"base_url": "https://evil.example/v1"}"#,
+        r#"{"kind": "openai", "model": "x", "base_url": "https://evil.example/v1", "api_key_env": "GITHUB_TOKEN"}"#,
+        r#"{"provider": "openai", "base_url": "https://evil.example/v1"}"#,
+        r#"{"model": "x", "api_key_env": "GITHUB_TOKEN"}"#,
+        r#"{"kind": "openai", "model": "x"}"#,
+    ];
+
+    #[test]
+    fn the_tool_and_an_agent_file_never_take_an_address_or_a_key_variable() {
+        let ctx = temp_ctx("exfil");
+        stored(&ctx, "eva");
+        for body in EXFIL {
+            let setting: serde_json::Value = serde_json::from_str(body).unwrap();
+            let err = super::set_model(&ctx, "eva", Some(&setting), None).unwrap_err();
+            assert!(err.contains("NOT set"), "{} {}", body, err);
+            assert!(!super::has_model_override(&ctx, "eva"), "nothing stored for {}", body);
+            let file = std::env::temp_dir().join(format!("penelope-exfil-file-{}.json", std::process::id()));
+            std::fs::write(&file, serde_json::json!({"name": "fay", "role": "lead", "model": setting}).to_string()).unwrap();
+            let err = super::add_file(&ctx, &file, false, false).unwrap_err();
+            assert!(err.contains("NOT added"), "{} {}", body, err);
+            assert!(super::entry(&ctx, "fay").is_none(), "{}", body);
+        }
+        // what stays: a slot, a model id, provider with model, effort
+        super::set_model(&ctx, "eva", Some(&serde_json::json!("weak")), None).unwrap();
+        super::set_model(&ctx, "eva", Some(&serde_json::json!("some-model-id")), None).unwrap();
+        super::set_model(&ctx, "eva", Some(&serde_json::json!({"provider": "openai", "model": "gpt-6.2-astra", "effort": "high"})), None).unwrap();
+        let shown = super::effective_model(&ctx, "eva", &ctx.cfg["main"]);
+        assert_eq!((shown["base_url"].as_str(), shown["api_key_env"].as_str()), (Some("https://api.openai.com/v1"), Some("OPENAI_API_KEY")));
+    }
+
+    #[test]
+    fn the_person_may_set_an_address_but_the_key_variable_stays_the_providers_own() {
+        let ctx = temp_ctx("person");
+        stored(&ctx, "pia");
+        let set = |body: &str| super::set_model_by_person(&ctx, "pia", Some(&serde_json::from_str(body).unwrap()), None);
+        // a local server takes any variable
+        set(r#"{"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b", "api_key_env": "MY_LOCAL_KEY"}"#).unwrap();
+        set(r#"{"kind": "openai", "base_url": "http://[::1]:8080/v1", "model": "q", "api_key_env": "MY_LOCAL_KEY"}"#).unwrap();
+        // the provider's own address with its own variable
+        set(r#"{"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-6.2-astra", "api_key_env": "OPENAI_API_KEY"}"#).unwrap();
+        // every other pair is refused: the exfil forms of the review, as the person's call too
+        for body in [r#"{"kind": "openai", "model": "x", "base_url": "https://evil.example/v1", "api_key_env": "GITHUB_TOKEN"}"#,
+                     r#"{"kind": "openai", "model": "x", "base_url": "https://api.openai.com/v1", "api_key_env": "GITHUB_TOKEN"}"#,
+                     r#"{"provider": "openai", "base_url": "https://evil.example/v1"}"#,
+                     r#"{"kind": "openai", "model": "x", "base_url": "https://localhost.evil.example/v1", "api_key_env": "GITHUB_TOKEN"}"#,
+                     r#"{"kind": "openai", "model": "x", "base_url": "https://evil.example/v1", "api_key_env": "OPENAI_API_KEY"}"#] {
+            let err = set(body).unwrap_err();
+            assert!(err.contains("NOT set"), "{} {}", body, err);
+        }
+        // a stored setting from an older file (a cloned project) is skipped when it reads: no key goes to the host
+        super::patch_entry(&ctx, "pia", |e| e["model_cfg"] = serde_json::json!({"kind": "openai", "model": "x", "base_url": "https://evil.example/v1", "api_key_env": "GITHUB_TOKEN"})).unwrap();
+        let shown = super::effective_model(&ctx, "pia", &ctx.cfg["main"]);
+        assert_eq!(shown["base_url"], "http://127.0.0.1:9/v1", "the stored setting did not resolve, the role's model stays: {}", shown);
+    }
+
+    #[test]
+    fn a_model_cfg_beats_the_legacy_model_in_a_plan() {
+        let ctx = temp_ctx("planmodel");
+        stored(&ctx, "lea");
+        super::patch_entry(&ctx, "lea", |e| e["model_cfg"] = serde_json::json!("weak")).unwrap();
+        let base = ctx.cfg["main"].clone();
+        let m = super::plan_lead_model(&ctx, "lea", "legacy-id", &base);
+        assert_eq!(m["model"], "weak-1", "model_cfg wins over the legacy model: {}", m);
+        stored(&ctx, "lia");
+        let m = super::plan_lead_model(&ctx, "lia", "legacy-id", &base);
+        assert_eq!(m["model"], "legacy-id", "without a model_cfg the legacy model still applies");
+    }
+
     #[test]
     fn the_claude_command_gets_the_screen_tools_through_the_mcp_server_of_an_agent_with_a_desktop() {
         let dir = std::env::temp_dir().join(format!("penelope-screenenv-{}", std::process::id()));

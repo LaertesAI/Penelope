@@ -1016,7 +1016,7 @@ fn stamp(path: &Path) -> (PathBuf, u128, u64) {
 /// The files whose change makes a built graph stale: the map and the use counts of both memories (every note writes the
 /// map) and every cluster log.
 pub(crate) fn shared_dir(ctx: &Ctx) -> PathBuf {
-    crate::memory::shared_dir(ctx)
+    crate::memory::shared_store(ctx)
 }
 
 fn watched(ctx: &Ctx) -> Vec<(PathBuf, u128, u64)> {

@@ -2439,10 +2439,12 @@ mod tests {
         let (ctx, seen) = project("setmodel-effort", vec![say("a")]);
         store(&ctx, &["noa"]);
         let m = json!({"kind": "openai", "base_url": ctx.cfg["main"]["base_url"], "model": "gpt-5.6-luna", "api_key_env": ""});
-        let err = tool_set_model(&ctx, &json!({"name": "noa", "model_setting": m, "effort": "turbo"})).unwrap_err();
+        let err = crate::agents::set_model_by_person(&ctx, "noa", Some(&m), Some("turbo")).unwrap_err();
         assert!(err.contains("turbo") && err.contains("low, medium, high, xhigh, max"), "{err}");
         assert!(!crate::agents::has_model_override(&ctx, "noa"), "a refused call stores nothing");
-        tool_set_model(&ctx, &json!({"name": "noa", "model_setting": m, "effort": "xhigh"})).unwrap();
+        // the tool path has no address of its own: the same setting with kind and base_url is the person's
+        assert!(tool_set_model(&ctx, &json!({"name": "noa", "model_setting": m, "effort": "xhigh"})).unwrap_err().contains("person's"));
+        crate::agents::set_model_by_person(&ctx, "noa", Some(&m), Some("xhigh")).unwrap();
         send_message(&ctx, "noa", "go", None, &mut |_| {}).unwrap();
         let body = seen.lock().unwrap()[0].body.clone();
         assert_eq!(body["model"], "gpt-5.6-luna");
@@ -2466,9 +2468,9 @@ mod tests {
         }
         // a local model: kind openai at localhost has no effort field
         let local = json!({"kind": "openai", "base_url": ctx.cfg["main"]["base_url"], "model": "qwen3:8b"});
-        let err = tool_set_model(&ctx, &json!({"name": "lou", "model_setting": local.clone(), "effort": "high"})).unwrap_err();
+        let err = crate::agents::set_model_by_person(&ctx, "lou", Some(&local), Some("high")).unwrap_err();
         assert!(err.contains("no effort field"), "{err}");
-        tool_set_model(&ctx, &json!({"name": "lou", "model_setting": local})).unwrap();
+        crate::agents::set_model_by_person(&ctx, "lou", Some(&local), None).unwrap();
         send_message(&ctx, "lou", "hi", None, &mut |_| {}).unwrap();
         let body = seen.lock().unwrap()[0].body.clone();
         assert_eq!(body["model"], "qwen3:8b");
@@ -2493,17 +2495,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penelope-agentfile-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let f = dir.join("agent.json");
-        fs::write(&f, r#"{"name": "fia", "role": "lead", "model": {"kind": "openai", "model": "gpt-5.6-luna"}, "effort": "max"}"#).unwrap();
+        fs::write(&f, r#"{"name": "fia", "role": "lead", "model": {"provider": "openai", "model": "gpt-5.6-luna"}, "effort": "max"}"#).unwrap();
         crate::agents::add_file(&ctx, &f, false, false).unwrap();
         let e = crate::agents::entry(&ctx, "fia").unwrap();
         assert_eq!(e["model_cfg"]["model"], "gpt-5.6-luna");
         assert_eq!(e["effort"], "max");
-        // a local Ollama model has no effort field
-        fs::write(&f, r#"{"name": "fic", "role": "lead", "model": {"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}, "effort": "high"}"#).unwrap();
-        assert!(crate::agents::add_file(&ctx, &f, false, false).unwrap_err().contains("no effort field"));
+        // an address in a file is the person's: the file is refused, even for a local server
         fs::write(&f, r#"{"name": "fic", "role": "lead", "model": {"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}}"#).unwrap();
-        crate::agents::add_file(&ctx, &f, false, false).unwrap();
-        assert_eq!(crate::agents::entry(&ctx, "fic").unwrap()["model_cfg"]["base_url"], "http://localhost:11434/v1");
+        assert!(crate::agents::add_file(&ctx, &f, false, false).unwrap_err().contains("person's"));
+        assert!(crate::agents::entry(&ctx, "fic").is_none());
         fs::write(&f, r#"{"name": "fib", "role": "lead", "effort": "turbo", "model": "weak"}"#).unwrap();
         // a slot name works in a file; a level the model does not accept is refused
         let err = crate::agents::add_file(&ctx, &f, false, false).unwrap_err();

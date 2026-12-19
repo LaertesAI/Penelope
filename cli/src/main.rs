@@ -207,7 +207,7 @@ penelope memory unravel [N]   take back the last note, or the last N notes
 penelope memory find QUERY    pointers to the nodes that hold an answer: id, title, one line, path (the memory_find tool)
 penelope memory lookup [--budget N] QUERY
                               a ranked hit list within N tokens (the memory_lookup tool); open HANDLE... prints the whole text
-penelope memory import-obsidian VAULT [--dry-run]
+penelope memory import-obsidian VAULT [--dry-run] [--json]
                               copy the notes of an Obsidian vault into the shared memory folder (obsidian/NAME/), keep [[links]] and
                               front-matter tags, report new, changed, unchanged, skipped; the vault is only read
 penelope memory reindex       rebuild the index of the memory map
@@ -1887,12 +1887,15 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
         Some("open") => println!("{}", tools::memory_lookup(ctx, "", None, &serde_json::json!(args[1..]))),
         Some("import-obsidian") => {
             let dry = args[1..].iter().any(|a| a == "--dry-run");
+            let json = args[1..].iter().any(|a| a == "--json");
             let paths: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with("--")).collect();
-            if paths.len() != 1 || args[1..].iter().any(|a| a.starts_with("--") && a != "--dry-run") {
-                loom::warn("usage: penelope memory import-obsidian VAULT-PATH [--dry-run]");
+            if paths.len() != 1 || args[1..].iter().any(|a| a.starts_with("--") && a != "--dry-run" && a != "--json") {
+                loom::warn("usage: penelope memory import-obsidian VAULT-PATH [--dry-run] [--json]");
                 std::process::exit(2);
             }
             match penelope_core::sharedmem::import_obsidian(ctx, std::path::Path::new(paths[0]), dry) {
+                // --json: one line with the report, for the desktop app to parse
+                Ok(report) if json => println!("{}", report.to_json()),
                 Ok(report) => println!("{}", report.summary()),
                 Err(e) => { loom::warn(&e); std::process::exit(1); }
             }

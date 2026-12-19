@@ -58,10 +58,25 @@ pub fn shared_dir(ctx: &crate::config::Ctx) -> PathBuf {
     }
 }
 
-/// The shared memory of this PC: the folder of `shared_dir`. A test and a session with a separate home both stay inside
+/// Where the store of the shared memory lives: `map.json`, `notes/`, `index.db` and `files-index.json`. A folder that the
+/// person chose (`shared_memory.dir`) holds only the person's own files, so the store goes to
+/// `<home state>/shared-memory/<hash of the folder>`; with no folder chosen it stays in `shared_dir`. The runtime key
+/// `_shared_state` (never read from a file) replaces `~/.penelope` as the home state, for a test.
+pub fn shared_store(ctx: &crate::config::Ctx) -> PathBuf {
+    let chosen = ctx.cfg["shared_memory"]["dir"].as_str().map(|d| !d.trim().is_empty()).unwrap_or(false);
+    let dir = shared_dir(ctx);
+    if !chosen {
+        return dir;
+    }
+    let base = ctx.cfg["_shared_state"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(crate::platform::penelope_home);
+    let key = crate::brief::sha256_hex(crate::files::real_target(&dir).to_string_lossy().as_bytes());
+    base.join("shared-memory").join(&key[..16])
+}
+
+/// The shared memory of this PC: the store of `shared_store`. A test and a session with a separate home both stay inside
 /// their own folder.
 pub fn shared(ctx: &crate::config::Ctx) -> Memory {
-    Memory::open_at(&shared_dir(ctx))
+    Memory::open_at(&shared_store(ctx))
 }
 
 /// Languages and topics that get their own branch when a note is filed without a path.
@@ -399,6 +414,7 @@ impl Memory {
 
     /// Writes map and walks. The map first: a note file without a signpost is found again by a rebuild.
     fn save(&mut self) -> Result<(), String> {
+        crate::sharedmem::note_write();
         self.write("map.json", serde_json::to_string_pretty(&self.map).unwrap().as_bytes())?;
         self.map_stamp = stamp_of(&self.dir.join("map.json"));
         let saved = self.save_paths();
