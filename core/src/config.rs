@@ -203,6 +203,13 @@ fn home_none(home: &Path) -> bool {
 
 /// `load` with the home folder given. `approvals` is read from the file in `home` only: a project config cannot set
 /// it, and a project load cannot clear it.
+/// `shared_memory.dir` of the config file in `home`, when it is set and not empty.
+fn home_shared_dir(home: &Path) -> Option<String> {
+    fs::read_to_string(home_config_path(home)).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["shared_memory"]["dir"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(String::from))
+}
+
 fn load_in(root: &Path, home: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
