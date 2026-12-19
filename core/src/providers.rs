@@ -584,6 +584,20 @@ fn info(value: &Value) -> Option<ModelInfo> {
     Some(ModelInfo { id: id.to_string(), label: label.to_string(), efforts })
 }
 
+/// True when `id` is a model of `provider`: in the static table, the provider's example model, or the cached list in
+/// `models/PROVIDER.json` under any of `roots`.
+pub fn model_known(provider: &str, id: &str, roots: &[std::path::PathBuf]) -> bool {
+    if models(provider).iter().any(|m| m.id == id) || get(provider).map(|p| p.model == id).unwrap_or(false) {
+        return true;
+    }
+    let safe: String = provider.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    roots.iter().any(|root| {
+        let v: Value = fs::read_to_string(root.join("models").join(format!("{}.json", safe))).ok()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        v["models"].as_array().map(|a| a.iter().filter_map(info).any(|m| m.id == id)).unwrap_or(false)
+    })
+}
+
 /// The cached list. It is shown at once when the model screen opens, while the provider is asked in the background.
 pub fn cached_models(ctx: &Ctx, provider: &str) -> Vec<ModelInfo> {
     let v: Value = fs::read_to_string(model_file(ctx, provider)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();

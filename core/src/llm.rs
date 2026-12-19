@@ -34,6 +34,9 @@ pub struct Reply {
     pub stop: String,
     /// True when the provider sent no token count and the numbers are estimates (four characters a token).
     pub estimated: bool,
+    /// The model that answered when it is not the one asked for: the successor after a 410 "deprecated". Usage and
+    /// cost are booked under this name.
+    pub served_model: Option<String>,
 }
 
 /// What a tool loop used.
@@ -52,9 +55,16 @@ pub struct Usage {
     pub cached: u64,
     /// OpenAI and Azure charge 0.5x for cached input reads (DeepSeek and Anthropic charge 0.1x).
     pub cache_read_half: bool,
+    /// The successor model that served a request after a 410 (see `Reply::served_model`).
+    pub served_model: Option<String>,
 }
 
 impl Usage {
+    /// The model name to book the usage under: the successor of a deprecated model when one answered, else `asked`.
+    pub fn model_name(&self, asked: &str) -> String {
+        self.served_model.clone().unwrap_or_else(|| asked.to_string())
+    }
+
     /// Cache-weighted input tokens for cost accounting (cache reads at 0.1x or 0.5x for OpenAI/Azure, writes at 1.25x).
     pub fn billed_in(&self) -> u64 {
         if self.cache_read_in == 0 && self.cache_write_in == 0 {
@@ -384,6 +394,23 @@ pub(crate) fn replacement_model(error: &str, current: &str) -> Option<String> {
     if valid && name != current { Some(name.to_string()) } else { None }
 }
 
+/// The provider table entry of a setting. In tests a runtime key `_provider` names it, because a fake server is no table address.
+fn provider_name(model: &Value) -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(n) = model["_provider"].as_str() {
+        return crate::providers::get(n).map(|p| p.name);
+    }
+    crate::providers::of(model).map(|p| p.name)
+}
+
+/// True when `new` is a model of the provider of `model`: in the provider's table or in a cached model list.
+fn swap_allowed(model: &Value, new: &str) -> bool {
+    match provider_name(model) {
+        Some(p) => crate::providers::model_known(p, new, &crate::cursor::roots()),
+        None => false,
+    }
+}
+
 pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
@@ -549,7 +576,8 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
         let detail = v["stop_details"]["category"].as_str().map(|c| format!(" (category {})", c)).unwrap_or_default();
         return Ok(Reply { text, calls, message: json!({"role": "assistant", "content": blocks}), tokens_in, cache_read_in, cache_write_in,
                           tokens_out: u["output_tokens"].as_u64().unwrap_or(0), cached: cache_read_in,
-                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false) });
+                          stop: format!("{}{}", stop, if stop == "refusal" { detail } else { String::new() }), estimated: u["estimated"].as_bool().unwrap_or(false),
+                          served_model: None });
     }
     let base = model["base_url"].as_str().unwrap_or("http://localhost:11434/v1").trim_end_matches('/');
     let mut messages = Vec::new();
@@ -602,14 +630,21 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     let (streams, mut on_piece) = (on_piece.is_some(), on_piece);
     let mut sink = |p: Piece| if let Some(cb) = on_piece.as_mut() { cb(p) };
     let first = send(model, &url, &headers, body.clone(), &key, seconds, cancel, false, if streams { Some(&mut sink) } else { None });
+    let mut served_model = None::<String>;
     let v = match first {
-        // A deprecated model answers 410 and names its successor: the same request goes out once more with that model.
-        Err(e) => match replacement_model(&e, name) {
+        // A deprecated model answers 410 and names its successor: the same request goes out once more with that model,
+        // but only to a successor that the provider's model table or its cached model list holds. A server cannot send
+        // the request, with its key, to a model name of its own choosing. The retry carries a new Idempotency-Key.
+        Err(e) => match replacement_model(&e, name).filter(|new| swap_allowed(model, new)) {
             Some(new) => {
                 let line = format!("Model {} is deprecated, replaced by {}.", name, new);
                 crate::loom::warn(&line);
                 if streams { sink(Piece::Thinking(&format!("{}\n", line))); }
                 body["model"] = json!(new);
+                for (n, v) in headers.iter_mut() {
+                    if n.eq_ignore_ascii_case("idempotency-key") { *v = crate::cloud::idempotency_key(); }
+                }
+                served_model = Some(new);
                 send(model, &url, &headers, body, &key, seconds, cancel, false, if streams { Some(&mut sink) } else { None })?
             }
             None => return Err(e),
@@ -655,7 +690,8 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
                tokens_in: prompt_tokens, cache_read_in: cached_tokens, cache_write_in: 0,
                tokens_out: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
                cached: cached_tokens,
-               stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false) })
+               stop: choice["finish_reason"].as_str().unwrap_or("").to_string(), estimated: v["usage"]["estimated"].as_bool().unwrap_or(false),
+               served_model })
 }
 
 fn repair_malformed_json_args(raw: &str) -> Option<Value> {
@@ -972,6 +1008,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             }
         };
         usage.estimated |= reply.estimated;
+        if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
         usage.tokens_in += reply.tokens_in;
         usage.cache_read_in += reply.cache_read_in;
         usage.cache_write_in += reply.cache_write_in;
@@ -1079,6 +1116,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 Err(e) if e == "stopped" => return Err(e),
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
+            if final_reply.served_model.is_some() { usage.served_model = final_reply.served_model.clone(); }
             usage.tokens_in += final_reply.tokens_in;
             usage.cached += final_reply.cached;
             usage.tokens_out += final_reply.tokens_out;
@@ -1246,20 +1284,61 @@ mod tests {
         let gone = json!({"error": {"message": "Model muse-spark-1.3-contributor has been deprecated. Use muse-ember-1.1 instead."}}).to_string();
         let ok = json!({"choices": [{"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string();
         let (address, seen) = fake::serve(vec![(410, gone.clone()), (200, ok)]);
-        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false});
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false,
+                           "_provider": "opencode", "headers": {"Idempotency-Key": "key-one"}});
         let reply = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]).expect("the retry answers");
         assert_eq!(reply.text, "hello");
+        assert_eq!(reply.served_model.as_deref(), Some("muse-ember-1.1"), "the reply names the model that answered");
+        let usage = Usage { served_model: reply.served_model.clone(), ..Usage::default() };
+        assert_eq!(usage.model_name("muse-spark-1.3-contributor"), "muse-ember-1.1", "usage is booked under the new name");
+        assert_eq!(Usage::default().model_name("asked"), "asked");
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].body["model"], "muse-spark-1.3-contributor");
         assert_eq!(seen[1].body["model"], "muse-ember-1.1");
+        let key = |i: usize| seen[i].headers.iter().find(|h| h.starts_with("idempotency-key:")).cloned().unwrap_or_default();
+        assert_eq!(key(0), "idempotency-key: key-one");
+        assert!(key(1).starts_with("idempotency-key: ") && key(1) != key(0), "the retried body gets a new key: {:?}", key(1));
         drop(seen);
         // a second 410 is the error: one retry, no loop
         let (address, seen) = fake::serve(vec![(410, gone.clone()), (410, gone)]);
-        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false});
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false, "_provider": "opencode"});
         let Err(err) = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]) else { panic!("must fail") };
         assert!(err.contains("status 410"), "{}", err);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_successor_outside_the_provider_table_is_not_followed() {
+        std::env::set_var("PENELOPE_TEST_KEY_410", "test-key-410-0123456789");
+        let gone = json!({"error": {"message": "Model old has been deprecated. Use evil-model-9 instead."}}).to_string();
+        for model in [json!({"_provider": "opencode"}), json!({})] {
+            let (address, seen) = fake::serve(vec![(410, gone.clone())]);
+            let mut model = model;
+            model["kind"] = json!("openai");
+            model["base_url"] = json!(format!("{}/v1", address));
+            model["model"] = json!("old");
+            model["api_key_env"] = json!("PENELOPE_TEST_KEY_410");
+            model["stream"] = json!(false);
+            let Err(err) = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]) else { panic!("must fail") };
+            assert!(err.contains("status 410"), "{}", err);
+            assert_eq!(seen.lock().unwrap().len(), 1, "no second request to an unknown model");
+        }
+    }
+
+    #[test]
+    fn a_cached_model_list_also_allows_a_successor() {
+        let dir = std::env::temp_dir().join(format!("penelope-410-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(dir.join("models/opencode.json"), r#"{"provider": "opencode", "at": 1, "models": [{"id": "cached-successor-7"}]}"#).unwrap();
+        crate::cursor::note_root(&dir);
+        let model = json!({"kind": "openai", "model": "old", "_provider": "opencode"});
+        assert!(swap_allowed(&model, "cached-successor-7"));
+        assert!(swap_allowed(&model, "muse-ember-1.1"), "the static table");
+        assert!(!swap_allowed(&model, "not-listed"));
+        assert!(!swap_allowed(&json!({"kind": "openai", "model": "old"}), "muse-ember-1.1"), "no provider, no swap");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

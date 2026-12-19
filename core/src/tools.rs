@@ -21,7 +21,7 @@ const SAFE_SUB: &[(&str, &[&str])] = &[
     ("rustc", &["--version"]),
 ];
 /// Programs that never appear in a safe command, matched as a whole word (`skill` is not `kill`).
-const UNSAFE_WORDS: &[&str] = &["rm", "sudo", "mv", "dd", "chmod", "chown", "kill", "shutdown", "reboot"];
+pub(crate) const UNSAFE_WORDS: &[&str] = &["rm", "sudo", "mv", "dd", "chmod", "chown", "kill", "shutdown", "reboot"];
 /// The only redirections a safe command may hold outside quotes: they join streams and write no file.
 const SAFE_REDIRECTS: &[&str] = &["2>&1", "1>&2", ">&2", "2>/dev/null", "1>/dev/null", ">/dev/null"];
 
@@ -41,6 +41,8 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
                     open = false;
                 }
             }
+            // `$'...'` and `$"..."` have their own escape rules (`\'` stays inside); this parser would read them wrong.
+            (None, '$') if matches!(chars.clone().next(), Some('\'' | '"')) => return None,
             (None, '\'' | '"') => { quote = Some(c); cur.push(c); open = true; }
             (Some(q), c) if c == q => { quote = None; cur.push(c); }
             (None | Some('"'), '\\') if !cfg!(windows) => {
@@ -98,6 +100,7 @@ fn has_operator(word: &str) -> bool {
             (Some('\''), _) => {}
             (_, '`') => return true,
             (_, '$') if chars.peek() == Some(&'(') => return true,
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => return true,
             (None, '|' | ';' | '&' | '<' | '>') => return true,
             _ => {}
         }
@@ -196,6 +199,7 @@ fn split_chain(command: &str) -> Option<Vec<String>> {
             (None, '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
             (None, '`') => return None,
             (None, '$') if chars.peek() == Some(&'(') => return None,
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => return None,
             (None, ';' | '\n') => pieces.push(std::mem::take(&mut cur)),
             (None, '|') => {
                 if chars.peek() == Some(&'|') { chars.next(); }
@@ -3089,16 +3093,42 @@ mod tests {
         assert_eq!(log.lines().count(), 3);
         assert!(log.lines().all(|l| l.contains("\"source\":\"auto\"") && l.contains("\"answer\":\"yes\"")), "{}", log);
         let _ = fs::remove_dir_all(&dir);
-        // the config switch is read from the settings
+        // the config switch is read from the settings; the process-wide flag is not touched here
         assert!(crate::config::approvals_none(&serde_json::json!({"approvals": "none"})));
         assert!(!crate::config::approvals_none(&serde_json::json!({"approvals": "ask"})));
         assert!(!crate::config::approvals_none(&serde_json::json!({})));
         let mut cfg = serde_json::json!({"approvals": "none", "run_policy": "ask", "edit_policy": "never"});
-        let before = crate::config::no_questions();
-        crate::config::apply_approvals(&mut cfg);
+        crate::config::force_policies(&mut cfg);
         assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("all"), Some("all")));
-        crate::config::apply_approvals(&mut serde_json::json!({}));
-        let _ = before;
+        let mut cfg = serde_json::json!({"run_policy": "ask", "edit_policy": "never"});
+        crate::config::force_policies(&mut cfg);
+        assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("ask"), Some("never")));
+    }
+
+    #[test]
+    fn ansi_c_and_locale_quotes_break_no_parser() {
+        let any = |_: &str| true;
+        for cmd in ["echo $'\\'' ; echo PWNED #'", "echo $\"\\\"\" ; echo PWNED #\"", "echo $'a'", "echo $\"a\"", "ls $'\\x2f'"] {
+            assert!(shell_words(cmd).is_none(), "shell_words {}", cmd);
+            assert!(!is_safe(cmd), "is_safe {}", cmd);
+            assert!(!is_safe_chain(cmd, &any), "is_safe_chain {}", cmd);
+            assert!(split_chain(cmd).is_none(), "split_chain {}", cmd);
+        }
+        assert!(has_operator("$'x'") && has_operator("$\"x\"") && has_operator("a$'x'"));
+        // inside quotes the pair is plain text
+        assert!(is_safe("echo \"$'\""), "double quotes hold $' as text");
+        assert!(is_safe("echo '$'"));
+        assert!(!has_operator("\"$'\"") && !has_operator("'$\"'"));
+        assert!(is_safe_chain("echo '$\"' ; ls", &any));
+    }
+
+    #[test]
+    fn a_redirect_with_ampersand_is_not_safe() {
+        let any = |_: &str| true;
+        assert!(!is_safe("echo a &> out"));
+        assert!(!is_safe_chain("echo a &> out", &any));
+        assert!(!is_safe_chain("ls; echo a &>> out", &any));
+        assert!(is_safe_chain("ls 2>&1 | head", &any));
     }
 
     #[test]

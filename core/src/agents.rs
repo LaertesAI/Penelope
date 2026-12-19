@@ -1541,6 +1541,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
             );
             match crate::llm::chat_cancel(&model, &system, &history, &[], cancel) {
                 Ok(reply) => {
+                    if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
                     usage.tokens_in += reply.tokens_in;
                     usage.cache_read_in += reply.cache_read_in;
                     usage.cache_write_in += reply.cache_write_in;
@@ -1559,7 +1560,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         }
         other => other,
     };
-    crate::cost::record(ctx, step.role, model["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out);
+    crate::cost::record(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out);
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new() })
 }
 

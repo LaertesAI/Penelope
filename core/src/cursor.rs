@@ -100,6 +100,11 @@ pub fn note_root(root: &std::path::Path) {
     }
 }
 
+/// The state folders this process has loaded.
+pub(crate) fn roots() -> Vec<PathBuf> {
+    ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// True for an Xvfb process that serves exactly this display (Linux: the command line says so).
 fn pid_serves(pid: u64, display: &str) -> bool {
     let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", pid)) else { return false };
