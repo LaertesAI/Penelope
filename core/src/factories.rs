@@ -1609,12 +1609,8 @@ fn last_line_of(report: String, stdout: &str, cluster_ok: bool) -> String {
 /// `factory run` (the environment names it) reports on its own, and a run that a timer started directly through
 /// `cluster run` is counted here (runs, last run, last result) and goes to the inbox as a factory event. Returns true
 /// when the profile is a factory's, so the caller writes no `cluster_done` as well.
-pub(crate) fn cluster_ended(ctx: &Ctx, profile: &str, ok: bool, result: &str) -> bool {
-    cluster_ended_run(ctx, profile, ok, result, 0)
-}
-
-/// `cluster_ended` with the start time of the cluster (0 when unknown). The run record carries the start in `at` and
-/// the time between start and end in `secs`, like the record of `factory run`, so `factory show` tells the duration.
+/// `started` is the start time of the cluster (0 when unknown). The run record carries the start in `at` and the time
+/// between start and end in `secs`, like the record of `factory run`, so `factory show` tells the duration.
 pub(crate) fn cluster_ended_run(ctx: &Ctx, profile: &str, ok: bool, result: &str, started: u64) -> bool {
     let Ok(all) = load(ctx) else { return false };
     let Some(found) = all.iter().find(|f| f.profile == profile) else { return false };
@@ -2623,19 +2619,19 @@ mod tests {
         let (ctx, dir) = ctx();
         new_factory(&ctx, "tick", "base", Some("1h"), None, None, "write one line", false, false).unwrap();
         // The timer starts `cluster run` directly: the end of that cluster counts the run and writes the factory event.
-        assert!(cluster_ended(&ctx, "tick", true, "done · 1/1 parts · 0.0100 EUR"));
-        assert!(!cluster_ended(&ctx, "not-a-factory", true, "done"), "a cluster of another profile is no factory run");
+        assert!(cluster_ended_run(&ctx, "tick", true, "done · 1/1 parts · 0.0100 EUR", 0));
+        assert!(!cluster_ended_run(&ctx, "not-a-factory", true, "done", 0), "a cluster of another profile is no factory run");
         let f = find(&ctx, "tick").unwrap();
         assert_eq!((f.runs, f.last_result.as_str()), (1, "done · 1/1 parts · 0.0100 EUR"));
         assert!(f.last_run > 0);
-        assert!(cluster_ended(&ctx, "tick", false, "failed · 0/1 parts · 0.0000 EUR · the validator did not pass"));
+        assert!(cluster_ended_run(&ctx, "tick", false, "failed · 0/1 parts · 0.0000 EUR · the validator did not pass", 0));
         let events = crate::inbox::list(&ctx, false, None, 10);
         assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["factory_failed", "factory_done"]);
         assert_eq!((events[1]["title"].as_str(), events[1]["ref"].as_str(), events[1]["text"].as_str()), (Some("Factory tick done"), Some("tick"), Some("done · 1/1 parts · 0.0100 EUR")));
         // `factory run` sets the environment: the cluster it starts leaves the report to the factory.
         new_factory(&ctx, "viaenv", "base", Some("1h"), None, None, "x", false, false).unwrap();
         std::env::set_var("PENELOPE_FACTORY_RUN", "viaenv");
-        let skipped = cluster_ended(&ctx, "viaenv", true, "done");
+        let skipped = cluster_ended_run(&ctx, "viaenv", true, "done", 0);
         std::env::remove_var("PENELOPE_FACTORY_RUN");
         assert!(skipped && find(&ctx, "viaenv").unwrap().runs == 0 && crate::inbox::list(&ctx, false, None, 10).len() == 2);
         notify_finished(&ctx, "viaenv", true, "exit 0 · cluster ok");

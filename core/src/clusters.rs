@@ -1066,9 +1066,8 @@ fn save(ctx: &Ctx, c: &Cluster) -> Result<(), String> {
         "escalation": {"escalated": c.escalated, "parts": c.escalated_parts, "model": c.escalated_model}
     });
     let path = cluster_file(ctx, &c.id);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&value).unwrap()).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot move {}: {}", tmp.display(), e))
+    // A temp file with its own name per write: `kill` in one process and the run in another save the same cluster.
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&value).unwrap().as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
 fn load(ctx: &Ctx, id: &str) -> Result<Cluster, String> {
@@ -1254,11 +1253,15 @@ fn content_hash(bytes: &[u8]) -> String {
 pub fn note_file(ctx: &Ctx, path: &Path, level: u8) {
     let Ok(bytes) = fs::read(path) else { return };
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string();
+    // Parts run in threads and clusters in processes: the read, the change and the write happen under one lock, or a
+    // level written at the same moment is lost and its file reads as untainted.
+    let _ = fs::create_dir_all(&ctx.root);
+    let _lock = crate::fslock::Lock::take(&ctx.root, "taint.lock");
     let mut map: serde_json::Map<String, Value> = fs::read_to_string(taint_path(ctx)).ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
     map.insert(key, json!({"L": level.min(3), "hash": content_hash(&bytes)}));
-    let _ = fs::write(taint_path(ctx), Value::Object(map).to_string());
+    let _ = crate::fslock::write_atomic(&taint_path(ctx), Value::Object(map).to_string().as_bytes());
 }
 
 /// The recorded level of a file and whether its bytes still match the recorded hash.
@@ -4141,6 +4144,7 @@ pub struct PlanCluster {
 pub fn parse_plan(text: &str, ctx: &Ctx) -> Result<Vec<PlanCluster>, String> {
     let start = text.find('{').ok_or_else(|| "the orchestrator wrote no JSON".to_string())?;
     let end = text.rfind('}').ok_or_else(|| "the orchestrator wrote no closed JSON".to_string())?;
+    if end < start { return Err("the orchestrator wrote no valid JSON: the closing brace comes before the opening one".to_string()); }
     let v: Value = serde_json::from_str(&text[start..=end]).map_err(|e| format!("the orchestrator wrote no valid JSON: {}", e))?;
     let clusters = v["clusters"].as_array().ok_or_else(|| "the orchestrator wrote no clusters list".to_string())?;
     if clusters.is_empty() || clusters.len() > 4 { return Err("the orchestrator must name 1 to 4 clusters".to_string()); }
@@ -4690,7 +4694,7 @@ fn record_shadow(ctx: &Ctx, run: &ShadowRun) -> Result<(), String> {
         while runs.len() > 100 { runs.remove(0); }
     }
     fs::create_dir_all(base(ctx)).map_err(|e| format!("cannot make {}: {}", base(ctx).display(), e))?;
-    fs::write(&path, serde_json::to_string_pretty(&table).unwrap())
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&table).unwrap().as_bytes())
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
@@ -4884,7 +4888,7 @@ pub fn advise_apply(ctx: &Ctx, name: Option<&str>) -> Result<String, String> {
     }
     let checked = parse_profile(&value, &p.name)?;
     fs::create_dir_all(profile_dir(ctx)).map_err(|e| format!("cannot make {}: {}", profile_dir(ctx).display(), e))?;
-    fs::write(&json_path, serde_json::to_string_pretty(&value).unwrap())
+    crate::fslock::write_atomic(&json_path, serde_json::to_string_pretty(&value).unwrap().as_bytes())
         .map_err(|e| format!("cannot write {}: {}", json_path.display(), e))?;
     let mut out = format!("profile {}: {} change(s) for the next run\n", checked.name, changes.len());
     for change in changes { out.push_str(&format!("  {}\n", change)); }
@@ -4964,7 +4968,7 @@ fn write_dump(ctx: &Ctx, c: &Cluster, cause: &str) {
     let dir = cluster_dir(ctx, &c.id);
     let _ = fs::create_dir_all(&dir);
     let _ = fs::write(dir.join("dump.txt"), dump_text(c, cause));
-    let _ = fs::write(dir.join("dump.json"), serde_json::to_string_pretty(&json!({"cause": cause, "state": c.state, "at": now()})).unwrap());
+    let _ = crate::fslock::write_atomic(&dir.join("dump.json"), serde_json::to_string_pretty(&json!({"cause": cause, "state": c.state, "at": now()})).unwrap().as_bytes());
 }
 
 fn cause_from_dump(ctx: &Ctx, id: &str) -> Option<String> {
@@ -5012,6 +5016,11 @@ fn respawn_inner(ctx: &Ctx, id: &str, extra: &str, session_before: Option<f64>) 
     })?;
     if old.respawns >= 2 {
         return Err(format!("cluster {} was already respawned {} times; the limit is 2", id, old.respawns));
+    }
+    // One respawn per old cluster: a second one from the same id would start a copy that nothing counts, and the
+    // limit of 2 would never be reached. The chain goes on with the newest copy.
+    if let Some(next) = list(ctx).into_iter().find(|c| c.respawned_from == id) {
+        return Err(format!("cluster {} was already respawned as {}; respawn that one", id, next.id));
     }
     // Kill first, then start again. The old worktree goes before the new one is made.
     let _ = kill(ctx, id);
@@ -6385,6 +6394,60 @@ that fails before the fix, and run cargo test for the billing module before you 
         save(&ctx, &c).unwrap();
         let refused = respawn(&ctx, &c.id, "");
         assert!(refused.contains("limit is 2"), "{}", refused);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plan_with_the_closing_brace_before_the_opening_one_is_refused_and_does_not_panic() {
+        let (ctx, dir) = ctx();
+        assert!(parse_plan("} then {", &ctx).is_err());
+        assert!(parse_plan("{", &ctx).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_writers_keep_every_file_level_in_the_taint_file() {
+        let (ctx, dir) = ctx();
+        let files: Vec<PathBuf> = (0..16).flat_map(|t| (0..8).map(move |i| (t, i))).map(|(t, i)| dir.join(format!("f{}-{}.txt", t, i))).collect();
+        for f in &files { fs::write(f, "x").unwrap(); }
+        std::thread::scope(|s| {
+            for chunk in files.chunks(8) {
+                let ctx = &ctx;
+                s.spawn(move || { for f in chunk { note_file(ctx, f, 3); } });
+            }
+        });
+        let missing: Vec<&PathBuf> = files.iter().filter(|f| file_level(&ctx, f).is_none()).collect();
+        assert!(missing.is_empty(), "{} of {} levels were lost", missing.len(), files.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_cluster_does_not_depend_on_one_fixed_temp_name() {
+        let (ctx, dir) = ctx();
+        let p = profile(&ctx, "solo").unwrap();
+        let c = new_cluster(&ctx, &p, "solo", "do it", None, Vec::new(), 0).unwrap();
+        // Two processes that save the same cluster must not write the same temp file.
+        fs::create_dir_all(cluster_file(&ctx, &c.id).with_extension("json.tmp")).unwrap();
+        save(&ctx, &c).unwrap();
+        assert_eq!(load(&ctx, &c.id).unwrap().id, c.id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cluster_is_respawned_once_and_a_second_respawn_of_the_same_old_id_is_refused() {
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, "http://127.0.0.1:9");
+        write_profile(&ctx, "spawn", json!({"name": "spawn", "workers": [{"name": "one", "role": "scout", "model": "main"}],
+                                            "report_every": 0, "stuck_after": 3, "worktree": false}));
+        let p = profile(&ctx, "spawn").unwrap();
+        let c = new_cluster(&ctx, &p, "spawn", "do it", None, Vec::new(), 0).unwrap();
+        fs::create_dir_all(cluster_dir(&ctx, &c.id)).unwrap();
+        fs::write(cluster_dir(&ctx, &c.id).join("dump.json"), json!({"cause": "hung"}).to_string()).unwrap();
+        let _ = respawn(&ctx, &c.id, "");
+        assert_eq!(list(&ctx).iter().filter(|x| x.respawned_from == c.id).count(), 1);
+        let again = respawn(&ctx, &c.id, "");
+        assert!(again.contains("already respawned"), "{}", again);
+        assert_eq!(list(&ctx).iter().filter(|x| x.respawned_from == c.id).count(), 1, "a second copy of the same cluster was made");
         let _ = fs::remove_dir_all(&dir);
     }
 
