@@ -205,9 +205,17 @@ fn load_once(ctx: &Ctx) -> Result<Vec<Factory>, String> {
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {}", path.display(), e))?;
     let list = match value {
         Value::Array(list) => list,
-        Value::Object(mut object) => object.remove("factories").and_then(|v| v.as_array().cloned()).unwrap_or_default(),
+        Value::Object(mut object) => match object.remove("factories") {
+            None => Vec::new(),
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err(format!("{} must hold a list of factories", path.display())),
+        },
         _ => return Err(format!("{} must hold a list of factories", path.display())),
     };
+    // An entry without a name would vanish at the next save, so it is reported and the file stays as it is.
+    if let Some(at) = list.iter().position(|v| from_value(v).is_none()) {
+        return Err(format!("{} must hold a list of factories: entry {} has no name", path.display(), at + 1));
+    }
     let mut out: Vec<Factory> = list.iter().filter_map(from_value).collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -2753,6 +2761,18 @@ mod tests {
         let created = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
         let entries = load(&ctx).unwrap().iter().filter(|f| f.name == "twin").count();
         assert_eq!((created, entries), (1, 1), "{} creations said yes, the registry holds {} entries", created, entries);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_registry_of_the_wrong_shape_is_reported_and_never_overwritten() {
+        let (ctx, dir) = ctx();
+        for body in [r#"[1, 2, "x"]"#, r#"{"factories": "no"}"#, r#"{"factories": [{"name": 5}]}"#] {
+            fs::write(registry_path(&ctx), body).unwrap();
+            assert!(load(&ctx).unwrap_err().contains("must hold a list of factories"), "{}", body);
+            assert!(new_factory(&ctx, "fresh", "base", Some("3h"), None, None, "check mail", false, false).is_err(), "{}", body);
+            assert_eq!(fs::read_to_string(registry_path(&ctx)).unwrap(), body, "the file was replaced");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
