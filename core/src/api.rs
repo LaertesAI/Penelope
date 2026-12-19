@@ -291,6 +291,7 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     }
     crate::config::save_keys(&copy, &keys)?;
     ctx.cfg = cfg;
+    crate::config::apply_approvals(&mut ctx.cfg);
     Ok(())
 }
 

@@ -290,15 +290,16 @@ pub fn approvals_none(cfg: &Value) -> bool {
     cfg["approvals"].as_str().map(str::trim) == Some("none")
 }
 
-/// True when the loaded settings of this process (or the env `PENELOPE_APPROVALS=none`) switch the questions off.
-/// `ask_person` has no ctx, so `load` leaves the answer here.
+/// True when the settings this process loaded or saved last switch the questions off. `ask_person` has no ctx, so
+/// `load` and `save_settings` leave the answer here. No environment variable can switch it on: a command the model
+/// runs could otherwise start a child Penelope that never asks.
 pub fn no_questions() -> bool {
     NO_QUESTIONS.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var("PENELOPE_APPROVALS").map(|v| v.trim() == "none").unwrap_or(false)
 }
 
-/// Under approvals "none" both policies are "all"; the permission levels `deny` stay.
-pub(crate) fn apply_approvals(cfg: &mut Value) {
+/// Under approvals "none" both policies are "all"; the permission levels `deny` stay. The desktop calls this after it
+/// changed the settings in memory.
+pub fn apply_approvals(cfg: &mut Value) {
     let none = approvals_none(cfg);
     NO_QUESTIONS.store(none, std::sync::atomic::Ordering::Relaxed);
     if none {
