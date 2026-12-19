@@ -1153,7 +1153,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
         "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "agent_create"
-            | "agent_configure" | "team_create" | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
+            | "agent_configure" | "agent_set_model" | "team_create" | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
         // The decision for input on a screen: the click, typing, key and scroll actions on the agent's own virtual display,
         // or under the person's release of the cursor, are no TaintedSink. Outside text can steer the model, but not the
         // gate that matters on a screen: ScreenCodec asks for a code on every risky click (payment, transfer, messages),
@@ -1800,6 +1800,14 @@ mod tests {
         c.cfg["gates"] = json!("off");
         assert_eq!(check_with(&c, "run", &call, &mut |_, _| None), None);
         begin_session();
+    }
+
+    #[test]
+    fn switching_an_agent_model_after_outside_text_asks_like_configuring_it() {
+        let (c, _dir) = ctx("setmodel", "auto");
+        let r = risk(&c, "agent_set_model", &json!({"name": "scout", "model": "main"})).expect("a risk");
+        assert_eq!(r.class, "install");
+        assert!(r.what.contains("scout"), "{}", r.what);
     }
 
     #[test]
