@@ -462,8 +462,15 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// Seconds between two heartbeats. At least three beats fit into `stale_secs`, so a live runner is never taken for a
+/// vanished one when the settings put `stale_secs` below `heartbeat_secs`: that card would be recovered, its child
+/// stopped and the card started a second time while the first run still worked.
+fn heartbeat_every(lim: &Limits) -> u64 {
+    lim.heartbeat_secs.min((lim.stale_secs / 3).max(1))
+}
+
 fn run_claimed(ctx: &Ctx, started: Vec<Card>, run: Runner, tick: &mut Tick) {
-    let every = limits(ctx).heartbeat_secs;
+    let every = heartbeat_every(&limits(ctx));
     let results: Vec<(Card, Result<String, String>)> = std::thread::scope(|s| {
         let handles: Vec<_> = started.iter().map(|card| s.spawn(move || {
             let stop = AtomicBool::new(false);
@@ -791,7 +798,7 @@ fn finished_parts(c: &crate::clusters::Cluster) -> String {
 fn write_cluster_dump(ctx: &Ctx, id: &str, state: &str, cause: &str) {
     let d = ctx.root.join("clusters").join(id);
     let _ = fs::create_dir_all(&d);
-    let _ = fs::write(d.join("dump.json"), serde_json::to_string_pretty(&json!({"cause": cause, "state": state, "at": now()})).unwrap());
+    let _ = crate::fslock::write_atomic(&d.join("dump.json"), serde_json::to_string_pretty(&json!({"cause": cause, "state": state, "at": now()})).unwrap().as_bytes());
 }
 
 /// Continues what was running when the process ended: every orphaned card goes back to `ready` and runs again with its
@@ -1359,5 +1366,15 @@ mod tests {
         assert_eq!(limits(&c), Limits { max_in_progress: 1, retries: 2, stale_secs: 120, heartbeat_secs: 10, timeout_secs: 3600, cluster_stale_secs: 900 });
         c.cfg["tasks"] = json!({"max_in_progress": 0, "stale_secs": 0});
         assert_eq!((limits(&c).max_in_progress, limits(&c).stale_secs), (1, 1));
+    }
+
+    #[test]
+    fn the_heartbeat_comes_faster_than_the_stale_limit() {
+        let mut c = ctx("beat");
+        c.cfg["tasks"] = json!({"stale_secs": 6, "heartbeat_secs": 10});
+        let lim = limits(&c);
+        assert!(heartbeat_every(&lim) * 3 <= lim.stale_secs.max(3), "beat {} s, stale {} s", heartbeat_every(&lim), lim.stale_secs);
+        c.cfg["tasks"] = json!({"stale_secs": 120, "heartbeat_secs": 10});
+        assert_eq!(heartbeat_every(&limits(&c)), 10);
     }
 }

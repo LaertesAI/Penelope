@@ -836,9 +836,18 @@ fn scheduler_disable(ctx: &Ctx, f: &Factory) -> Result<String, String> {
     {
         let _ = ctx;
         let said = run_cmd("systemctl", &["--user", "disable", "--now", &format!("penelope-factory-{}.timer", f.name)]);
-        let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
+        let _ = scheduler_reload();
         said
     }
+}
+
+/// Makes systemd read the unit folder again. `stop` calls it after the unit files are deleted, so systemd forgets
+/// them. Other systems have nothing to reload.
+fn scheduler_reload() -> Result<String, String> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    { run_cmd("systemctl", &["--user", "daemon-reload"]) }
+    #[cfg(any(target_os = "macos", windows))]
+    { Ok(String::new()) }
 }
 
 /// Creates the factory profile and registry entry. Nothing is installed and no scheduler is touched unless `yes`.
@@ -1014,7 +1023,7 @@ pub fn set_permissions(ctx: &Ctx, name: &str, perms: &Value) -> Result<String, S
     } else {
         value["permissions"] = clean.clone();
     }
-    fs::write(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     Ok(format!("factory {} · permissions: {}", name, crate::permissions::line(&clean)))
 }
 
@@ -1027,7 +1036,7 @@ pub fn set_approve_each_run(ctx: &Ctx, name: &str) -> Result<(), String> {
     let mut value: Value = serde_json::from_str(&text).map_err(|e| format!("the profile of factory {} is broken: {}", name, e))?;
     if !value["spec"].is_object() { value["spec"] = json!({}); }
     value["spec"]["approve_each_run"] = json!("yes");
-    fs::write(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
 /// Persistent context file (`.penelope/factories/<name>/context.md`) owned by one factory.
@@ -1326,12 +1335,17 @@ pub fn resume(ctx: &Ctx, name: &str) -> Result<String, String> {
 
 /// Stops the timer and removes its files. The registry entry and the profile stay, so `install` can arm it again.
 pub fn stop(ctx: &Ctx, name: &str) -> Result<String, String> {
+    stop_with(ctx, name, &scheduler_disable, &|| { let _ = scheduler_reload(); })
+}
+
+/// `stop` with the scheduler calls as arguments, so a test can see the order: disable, delete the unit files, reload.
+fn stop_with(ctx: &Ctx, name: &str, disable: &dyn Fn(&Ctx, &Factory) -> Result<String, String>, reload: &dyn Fn()) -> Result<String, String> {
     let mut f = find(ctx, name)?;
     let mut notes = Vec::new();
     // Unit files left by a failed install count too: they are removed with the timer.
     let leftover = units(ctx, &f).iter().any(|u| unit_dir(ctx, &f).join(&u.name).exists());
     if f.armed || !f.installed.is_empty() || leftover {
-        match scheduler_disable(ctx, &f) {
+        match disable(ctx, &f) {
             Ok(text) if !text.is_empty() => notes.push(text),
             Ok(_) => {}
             Err(e) => notes.push(format!("the scheduler said: {}", e)),
@@ -1341,6 +1355,7 @@ pub fn stop(ctx: &Ctx, name: &str) -> Result<String, String> {
             let path = dir.join(&unit.name);
             if fs::remove_file(&path).is_ok() { notes.push(format!("removed {}", path.display())); }
         }
+        reload();
     }
     f.armed = false;
     f.paused = false;
@@ -1507,7 +1522,7 @@ fn run_with_approval_timeout(ctx: &Ctx, name: &str, require: bool, timeout: u64)
     let state = cluster.as_ref().map(|c| c.state.clone()).unwrap_or_default();
     let cluster_ok = state.is_empty() || state == "done";
     let report = cluster.as_ref().map(|c| report_line(&c.output)).unwrap_or_default();
-    let last_line = if report.is_empty() { stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { report };
+    let last_line = last_line_of(report, &stdout, cluster_ok);
     let why = if cluster_ok { String::new() } else {
         format!(" · cluster {}{}", state, cluster.as_ref().map(|c| one_line(&c.error)).filter(|e| !e.is_empty()).map(|e| format!(": {}", e.chars().take(200).collect::<String>())).unwrap_or_default())
     };
@@ -1582,11 +1597,21 @@ fn latest_cluster(ctx: &Ctx, profile: &str, since: u64) -> Option<crate::cluster
     crate::clusters::list(ctx).into_iter().filter(|c| c.profile == profile && c.started >= since && c.parent.is_none()).max_by_key(|c| c.started)
 }
 
+/// The line that ends a run result: the report of the cluster, else the last stdout line. A cluster that failed with
+/// no report leaves only the help text of the command on stdout, which says nothing about the run, so no line is used.
+fn last_line_of(report: String, stdout: &str, cluster_ok: bool) -> String {
+    if !report.is_empty() { return report; }
+    if !cluster_ok { return String::new(); }
+    stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
 /// A cluster ended. When its profile belongs to a factory, the factory takes over the report: a run through
 /// `factory run` (the environment names it) reports on its own, and a run that a timer started directly through
 /// `cluster run` is counted here (runs, last run, last result) and goes to the inbox as a factory event. Returns true
 /// when the profile is a factory's, so the caller writes no `cluster_done` as well.
-pub(crate) fn cluster_ended(ctx: &Ctx, profile: &str, ok: bool, result: &str) -> bool {
+/// `started` is the start time of the cluster (0 when unknown). The run record carries the start in `at` and the time
+/// between start and end in `secs`, like the record of `factory run`, so `factory show` tells the duration.
+pub(crate) fn cluster_ended_run(ctx: &Ctx, profile: &str, ok: bool, result: &str, started: u64) -> bool {
     let Ok(all) = load(ctx) else { return false };
     let Some(found) = all.iter().find(|f| f.profile == profile) else { return false };
     if std::env::var("PENELOPE_FACTORY_RUN").map(|n| n == found.name).unwrap_or(false) {
@@ -1599,7 +1624,9 @@ pub(crate) fn cluster_ended(ctx: &Ctx, profile: &str, ok: bool, result: &str) ->
         slot.last_run = now();
         slot.last_result = text.clone();
     });
-    append_locked(&log_dir(ctx, &name), "runs.jsonl", &format!("{}\n", json!({"at": now(), "secs": 0, "exit": if ok { "0" } else { "1" }, "ok": ok,
+    let end = now();
+    let (at, secs) = if started > 0 && started <= end { (started, end - started) } else { (end, 0) };
+    append_locked(&log_dir(ctx, &name), "runs.jsonl", &format!("{}\n", json!({"at": at, "secs": secs, "exit": if ok { "0" } else { "1" }, "ok": ok,
                                                                              "result": one_line(result).chars().take(300).collect::<String>()})));
     notify_finished(ctx, &name, ok, result);
     true
@@ -2592,23 +2619,78 @@ mod tests {
         let (ctx, dir) = ctx();
         new_factory(&ctx, "tick", "base", Some("1h"), None, None, "write one line", false, false).unwrap();
         // The timer starts `cluster run` directly: the end of that cluster counts the run and writes the factory event.
-        assert!(cluster_ended(&ctx, "tick", true, "done · 1/1 parts · 0.0100 EUR"));
-        assert!(!cluster_ended(&ctx, "not-a-factory", true, "done"), "a cluster of another profile is no factory run");
+        assert!(cluster_ended_run(&ctx, "tick", true, "done · 1/1 parts · 0.0100 EUR", 0));
+        assert!(!cluster_ended_run(&ctx, "not-a-factory", true, "done", 0), "a cluster of another profile is no factory run");
         let f = find(&ctx, "tick").unwrap();
         assert_eq!((f.runs, f.last_result.as_str()), (1, "done · 1/1 parts · 0.0100 EUR"));
         assert!(f.last_run > 0);
-        assert!(cluster_ended(&ctx, "tick", false, "failed · 0/1 parts · 0.0000 EUR · the validator did not pass"));
+        assert!(cluster_ended_run(&ctx, "tick", false, "failed · 0/1 parts · 0.0000 EUR · the validator did not pass", 0));
         let events = crate::inbox::list(&ctx, false, None, 10);
         assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["factory_failed", "factory_done"]);
         assert_eq!((events[1]["title"].as_str(), events[1]["ref"].as_str(), events[1]["text"].as_str()), (Some("Factory tick done"), Some("tick"), Some("done · 1/1 parts · 0.0100 EUR")));
         // `factory run` sets the environment: the cluster it starts leaves the report to the factory.
         new_factory(&ctx, "viaenv", "base", Some("1h"), None, None, "x", false, false).unwrap();
         std::env::set_var("PENELOPE_FACTORY_RUN", "viaenv");
-        let skipped = cluster_ended(&ctx, "viaenv", true, "done");
+        let skipped = cluster_ended_run(&ctx, "viaenv", true, "done", 0);
         std::env::remove_var("PENELOPE_FACTORY_RUN");
         assert!(skipped && find(&ctx, "viaenv").unwrap().runs == 0 && crate::inbox::list(&ctx, false, None, 10).len() == 2);
         notify_finished(&ctx, "viaenv", true, "exit 0 · cluster ok");
         assert_eq!(crate::inbox::list(&ctx, false, None, 1)[0]["text"], "exit 0 · cluster ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_timer_run_ended_by_the_hook_keeps_its_start_and_duration() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "tick", "base", Some("1h"), None, None, "write one line", false, false).unwrap();
+        let started = now() - 90;
+        assert!(cluster_ended_run(&ctx, "tick", true, "done", started));
+        let rows = recent_runs(&ctx, &find(&ctx, "tick").unwrap(), 5);
+        assert_eq!(rows[0]["at"].as_u64(), Some(started));
+        assert!(rows[0]["secs"].as_u64().unwrap() >= 90, "{}", rows[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_cluster_without_a_report_adds_no_help_text_to_the_result() {
+        let help = "usage:\n/cluster GOAL starts an orchestration...\n";
+        assert_eq!(last_line_of(String::new(), help, false), "");
+        assert_eq!(last_line_of(String::new(), "line one\nlast line\n", true), "last line");
+        assert_eq!(last_line_of("the report".to_string(), help, false), "the report");
+    }
+
+    #[test]
+    fn stop_deletes_the_unit_files_before_the_scheduler_reloads() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "tick", "base", Some("1h"), None, None, "x", false, false).unwrap();
+        let f = find(&ctx, "tick").unwrap();
+        let udir = unit_dir(&ctx, &f);
+        write_units_to(&udir, &units(&ctx, &f)).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        stop_with(&ctx, "tick", &|_, _| Ok(String::new()), &|| {
+            seen.borrow_mut().push(units(&ctx, &f).iter().filter(|u| udir.join(&u.name).exists()).count());
+        }).unwrap();
+        assert_eq!(*seen.borrow(), vec![0], "the reload ran while unit files were still there (or never ran)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_and_approval_replace_the_profile_file_and_never_edit_it_in_place() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "tick", "base", Some("1h"), None, None, "x", false, false).unwrap();
+        let path = ctx.root.join("clusters").join("profiles").join("tick.json");
+        let keep = dir.join("old-link.json");
+        fs::hard_link(&path, &keep).unwrap();
+        let before = fs::read_to_string(&keep).unwrap();
+        set_approve_each_run(&ctx, "tick").unwrap();
+        assert_eq!(fs::read_to_string(&keep).unwrap(), before, "approve_each_run wrote into the old inode");
+        assert!(fs::read_to_string(&path).unwrap().contains("approve_each_run"));
+        fs::remove_file(&keep).unwrap();
+        fs::hard_link(&path, &keep).unwrap();
+        let before = fs::read_to_string(&keep).unwrap();
+        set_permissions(&ctx, "tick", &json!({"web": "ask"})).unwrap();
+        assert_eq!(fs::read_to_string(&keep).unwrap(), before, "permissions wrote into the old inode");
         let _ = fs::remove_dir_all(&dir);
     }
 
