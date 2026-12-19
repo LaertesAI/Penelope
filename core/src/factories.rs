@@ -954,9 +954,14 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
         }
     }
     crate::runtime_ignore::ensure(&ctx.root);
-    crate::clusters::profile_upsert(ctx, name, &value)?;
-    // The check at the top ran before the lock: two creations of one name both passed it. The lock decides.
-    let added = update(ctx, |all| if all.iter().any(|x| x.name == f.name) { false } else { all.push(f.clone()); true })?;
+    // The check at the top ran before the lock: two creations of one name both passed it. The lock decides, and only
+    // the creation that wins writes the profile, so a losing one cannot replace the winner's goal or schedule.
+    let added = update(ctx, |all| -> Result<bool, String> {
+        if all.iter().any(|x| x.name == f.name) { return Ok(false); }
+        crate::clusters::profile_upsert(ctx, name, &value)?;
+        all.push(f.clone());
+        Ok(true)
+    })??;
     if !added {
         return Err(format!("NOT created. factory {} exists. Stop it first or choose another name.", name));
     }
@@ -1158,15 +1163,22 @@ pub fn build_factory_context_bundle(ctx: &Ctx, f: &Factory) -> String {
     sections.join("\n\n")
 }
 
-/// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
+/// Removes a factory: its timer, its registry entry and its own profile. `stop` also clears unit files a failed
+/// install left behind. When the scheduler refuses to disable the timer, nothing is removed, so no timer fires
+/// against a missing profile.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     let f = find(ctx, name)?;
-    if f.armed || !f.installed.is_empty() {
-        stop(ctx, name)?;
+    let stopped = stop(ctx, name)?;
+    if stopped.contains("the scheduler said") {
+        return Err(format!("NOT removed. {} Disable the timer, then run `penelope factory remove {}` again.", stopped, name));
     }
-    update(ctx, |all| all.retain(|x| x.name != name))?;
+    let shared = update(ctx, |all| {
+        all.retain(|x| x.name != name);
+        all.iter().any(|x| x.profile == f.profile)
+    })?;
     // The task timer has no profile file; a cluster profile that happens to be called `tasks` is not its file.
-    if f.profile != crate::tasks::TICK_PROFILE {
+    // A profile another factory still names stays.
+    if f.profile != crate::tasks::TICK_PROFILE && !shared {
         let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
     }
     Ok(format!("factory {} removed", name))
@@ -2792,6 +2804,33 @@ mod tests {
         assert_eq!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap(), "factory gone removed");
         assert!(!exists(&ctx, "gone") && !dir.join(".penelope/clusters/profiles/gone.json").exists());
         assert!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap_err().contains("no factory gone"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_losing_creation_does_not_replace_the_winners_profile() {
+        let (ctx, dir) = ctx();
+        let ctx = std::sync::Arc::new(ctx);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8).map(|i| {
+            let (ctx, gate) = (ctx.clone(), gate.clone());
+            std::thread::spawn(move || { gate.wait(); new_factory(&ctx, "twin", "base", Some("3h"), None, None, &format!("goal {i}"), false, false).is_ok() })
+        }).collect();
+        assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count(), 1);
+        let goal = find(&ctx, "twin").unwrap().goal;
+        let profile: Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/clusters/profiles/twin.json")).unwrap()).unwrap();
+        assert_eq!(profile["purpose"], json!(goal), "the profile belongs to a creation that lost");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_factory_keeps_a_profile_another_factory_names() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "one", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        new_factory(&ctx, "two", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        update(&ctx, |all| for f in all.iter_mut() { if f.name == "two" { f.profile = "one".into(); } }).unwrap();
+        assert_eq!(remove(&ctx, "one").unwrap(), "factory one removed");
+        assert!(dir.join(".penelope/clusters/profiles/one.json").is_file(), "factory two lost its profile");
         let _ = fs::remove_dir_all(&dir);
     }
 
