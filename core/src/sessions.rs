@@ -27,15 +27,19 @@ pub fn stamp(secs: u64) -> String {
 /// and answered with an error: nothing may write over it until a person looks at it.
 fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
     let path = ctx.root.join("sessions.json");
-    let Ok(text) = fs::read_to_string(&path) else { return Ok(Vec::new()) };
-    if text.trim().is_empty() {
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Vec::new());
     }
-    match serde_json::from_str::<Vec<Value>>(&text) {
+    // A file that is no UTF-8 is no list either; it is kept like any other unreadable list.
+    match serde_json::from_slice::<Vec<Value>>(&bytes) {
         Ok(list) => Ok(list),
         Err(e) => {
             let bak = ctx.root.join("sessions.json.bak");
-            let _ = fs::write(&bak, &text);
+            let _ = fs::write(&bak, &bytes);
             Err(format!("sessions.json cannot be read ({}). A copy is in {}. The file is left as it is: repair it or delete it, then the next turn writes a new list.",
                         e, bak.display()))
         }
@@ -652,6 +656,21 @@ mod tests {
         fs::remove_file(root.join("sessions.json")).unwrap();
         record(&ctx, "new-1", "next request", 1, (1, 1)).unwrap();
         assert_eq!(pick(&ctx, "1").unwrap()["id"], "new-1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_list_that_is_no_utf8_is_kept_and_never_overwritten() {
+        let root = std::env::temp_dir().join(format!("penelope-sessions-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let ctx = crate::config::load(&root);
+        let broken: Vec<u8> = b"[{\"id\": \"old-1\", \"title\": \"\xff\xfe\"}]".to_vec();
+        fs::write(root.join("sessions.json"), &broken).unwrap();
+        let err = record(&ctx, "new-1", "next request", 1, (1, 1)).unwrap_err();
+        assert!(err.contains("sessions.json cannot be read"), "{}", err);
+        assert_eq!(fs::read(root.join("sessions.json")).unwrap(), broken, "the list was replaced");
+        assert_eq!(fs::read(root.join("sessions.json.bak")).unwrap(), broken);
         let _ = fs::remove_dir_all(&root);
     }
 
