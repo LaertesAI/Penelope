@@ -369,6 +369,21 @@ pub(crate) fn quota_used_up(code: u16, text: &str) -> bool {
     code == 429 && text.contains("\"quota_exceeded\"")
 }
 
+/// The successor a deprecated model names. `error` is a `status_error` text: `status 410: Model A has been deprecated. Use
+/// B instead.` gives `B`. Any other status, a text without `Use <model> instead` and a successor equal to the model give
+/// None, so the caller retries once and never loops.
+pub(crate) fn replacement_model(error: &str, current: &str) -> Option<String> {
+    if !error.contains("status 410") {
+        return None;
+    }
+    let after = error.split("Use ").nth(1)?;
+    let (name, _) = after.split_once(" instead")?;
+    let name = name.trim().trim_matches(|c| matches!(c, '`' | '\'' | '"'));
+    let valid = !name.is_empty() && name.len() <= 100 && !name.contains(char::is_whitespace)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/'));
+    if valid && name != current { Some(name.to_string()) } else { None }
+}
+
 pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let said = v["error"]["message"].as_str().or(v["message"].as_str()).or(v["error"].as_str()).map(String::from)
@@ -583,7 +598,24 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {}", key)));
     }
-    let v = send(model, &format!("{}/chat/completions", base), &headers, body, &key, seconds, cancel, false, on_piece)?;
+    let url = format!("{}/chat/completions", base);
+    let (streams, mut on_piece) = (on_piece.is_some(), on_piece);
+    let mut sink = |p: Piece| if let Some(cb) = on_piece.as_mut() { cb(p) };
+    let first = send(model, &url, &headers, body.clone(), &key, seconds, cancel, false, if streams { Some(&mut sink) } else { None });
+    let v = match first {
+        // A deprecated model answers 410 and names its successor: the same request goes out once more with that model.
+        Err(e) => match replacement_model(&e, name) {
+            Some(new) => {
+                let line = format!("Model {} is deprecated, replaced by {}.", name, new);
+                crate::loom::warn(&line);
+                if streams { sink(Piece::Thinking(&format!("{}\n", line))); }
+                body["model"] = json!(new);
+                send(model, &url, &headers, body, &key, seconds, cancel, false, if streams { Some(&mut sink) } else { None })?
+            }
+            None => return Err(e),
+        },
+        Ok(v) => v,
+    };
     let choice = &v["choices"][0];
     if !choice["message"].is_object() {
         return Err(format!("the answer holds no message: {}", v.to_string().chars().take(200).collect::<String>()));
@@ -1206,6 +1238,38 @@ mod tests {
         assert_eq!(effort(&json!({"kind": "openai", "base_url": "https://opencode.ai/zen/go/v1", "model": "mimo-v2.6-flash", "effort": "high"})), None);
         assert!(needs_opencode_session(&json!({"base_url": "https://opencode.ai/zen/go/v1"})));
         assert!(!needs_opencode_session(&json!({"base_url": "https://api.example.test/v1"})));
+    }
+
+    #[test]
+    fn a_deprecated_model_is_replaced_once_and_the_notice_names_both() {
+        std::env::set_var("PENELOPE_TEST_KEY_410", "test-key-410-0123456789");
+        let gone = json!({"error": {"message": "Model muse-spark-1.3-contributor has been deprecated. Use muse-ember-1.1 instead."}}).to_string();
+        let ok = json!({"choices": [{"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).to_string();
+        let (address, seen) = fake::serve(vec![(410, gone.clone()), (200, ok)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false});
+        let reply = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]).expect("the retry answers");
+        assert_eq!(reply.text, "hello");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body["model"], "muse-spark-1.3-contributor");
+        assert_eq!(seen[1].body["model"], "muse-ember-1.1");
+        drop(seen);
+        // a second 410 is the error: one retry, no loop
+        let (address, seen) = fake::serve(vec![(410, gone.clone()), (410, gone)]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "muse-spark-1.3-contributor", "api_key_env": "PENELOPE_TEST_KEY_410", "stream": false});
+        let Err(err) = chat(&model, "", &[json!({"role": "user", "content": "hi"})], &[]) else { panic!("must fail") };
+        assert!(err.contains("status 410"), "{}", err);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replacement_model_reads_the_use_instead_text() {
+        let e = "https://opencode.ai/zen/go/v1/chat/completions answered with status 410: Model muse-spark-1.3-contributor has been deprecated. Use muse-ember-1.1 instead.";
+        assert_eq!(replacement_model(e, "muse-spark-1.3-contributor").as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(replacement_model(&e.replace("410", "404"), "x"), None);
+        assert_eq!(replacement_model("status 410: gone", "x"), None);
+        assert_eq!(replacement_model("status 410: Use a different model instead.", "x"), None);
+        assert_eq!(replacement_model("status 410: Use muse-ember-1.1 instead.", "muse-ember-1.1"), None);
     }
 
     #[test]

@@ -208,6 +208,7 @@ pub fn load(root: &Path) -> Ctx {
         let _ = fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
     }
     apply_policy_env(&mut cfg);
+    apply_approvals(&mut cfg);
     crate::i18n::configure(&cfg);
     let ctx = Ctx { root: root.to_path_buf(), cfg };
     crate::policy::configure(&ctx);
@@ -282,6 +283,30 @@ pub fn save_persistent(ctx: &Ctx) -> Result<(), String> {
 
 /// A child process can be pinned to the policies of its parent. The claude-cli path starts a fresh
 /// `penelope mcp` that would otherwise read `run_policy: all` from disk and ignore the workflow's safe ctx.
+static NO_QUESTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when the settings hold `"approvals": "none"`: Penelope never asks for approval. Any other value or none is today's behavior.
+pub fn approvals_none(cfg: &Value) -> bool {
+    cfg["approvals"].as_str().map(str::trim) == Some("none")
+}
+
+/// True when the loaded settings of this process (or the env `PENELOPE_APPROVALS=none`) switch the questions off.
+/// `ask_person` has no ctx, so `load` leaves the answer here.
+pub fn no_questions() -> bool {
+    NO_QUESTIONS.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("PENELOPE_APPROVALS").map(|v| v.trim() == "none").unwrap_or(false)
+}
+
+/// Under approvals "none" both policies are "all"; the permission levels `deny` stay.
+pub(crate) fn apply_approvals(cfg: &mut Value) {
+    let none = approvals_none(cfg);
+    NO_QUESTIONS.store(none, std::sync::atomic::Ordering::Relaxed);
+    if none {
+        cfg["run_policy"] = serde_json::json!("all");
+        cfg["edit_policy"] = serde_json::json!("all");
+    }
+}
+
 fn apply_policy_env(cfg: &mut Value) {
     let run = std::env::var("PENELOPE_RUN_POLICY").ok();
     let edit = std::env::var("PENELOPE_EDIT_POLICY").ok();

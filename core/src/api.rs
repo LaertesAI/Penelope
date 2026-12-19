@@ -216,6 +216,7 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
         "delegate",
         "route",
         "test_command",
+        "approvals",
     ];
     let numbers = ["monthly_budget_eur", "session_budget_eur", "eur_per_usd"];
     let mut cfg = ctx.cfg.clone();
@@ -279,9 +280,16 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     }
     // Only the keys this screen may change are written, under the lock; every other key on disk stays as it is.
     let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
-    crate::config::save_keys(&copy, &["sandbox", "run_policy", "edit_policy", "eurykleia", "delegate", "route", "test_command",
-                                      "monthly_budget_eur", "session_budget_eur", "eur_per_usd", "prices", "mode", "auto_learn",
-                                      "privacy", "agent_verify"])?;
+    let mut keys = vec!["sandbox", "run_policy", "edit_policy", "eurykleia", "delegate", "route", "test_command", "approvals",
+                        "monthly_budget_eur", "session_budget_eur", "eur_per_usd", "prices", "mode", "auto_learn",
+                        "privacy", "agent_verify"];
+    // Under approvals "none" the policies are "all" in memory only. They are written when the patch sets them itself.
+    if crate::config::approvals_none(&ctx.cfg) {
+        let own = |k: &str| patch.get(k).map(|v| !v.is_null()).unwrap_or(false);
+        if !own("run_policy") && !own("access") && !own("mode") { keys.retain(|k| *k != "run_policy"); }
+        if !own("edit_policy") && !own("access") && !own("mode") { keys.retain(|k| *k != "edit_policy"); }
+    }
+    crate::config::save_keys(&copy, &keys)?;
     ctx.cfg = cfg;
     Ok(())
 }
