@@ -255,7 +255,7 @@ impl Cron {
         let (time, every) = if self.hour.is_star() {
             let t = match (&self.minute.lone_step(), minutes.len()) {
                 _ if self.minute.is_star() => pick(lang, "every minute".to_string(), "jede Minute".into(), "cada minuto".into()),
-                (Some((_, n)), _) => pick(lang, format!("every {} minutes", n), format!("alle {} Minuten", n), format!("cada {} minutos", n)),
+                (Some((_, n)), _) if 60 % n == 0 => pick(lang, format!("every {} minutes", n), format!("alle {} Minuten", n), format!("cada {} minutos", n)),
                 (None, 1) if minutes[0] == 0 => pick(lang, "every hour on the hour".to_string(), "jede volle Stunde".into(), "cada hora en punto".into()),
                 (None, 1) => pick(lang, format!("every hour at minute {:02}", minutes[0]), format!("jede Stunde zur Minute {:02}", minutes[0]), format!("cada hora en el minuto {:02}", minutes[0])),
                 _ => pick(lang, format!("every hour at minutes {}", join(&minutes)), format!("jede Stunde zu den Minuten {}", join(&minutes)), format!("cada hora en los minutos {}", join(&minutes))),
@@ -263,7 +263,7 @@ impl Cron {
             (t, true)
         } else if minutes.len() == 1 {
             match self.hour.lone_step() {
-                Some((_, n)) if self.hour.items[0].star => (pick(lang, format!("every {} hours at minute {:02}", n, minutes[0]), format!("alle {} Stunden zur Minute {:02}", n, minutes[0]),
+                Some((_, n)) if self.hour.items[0].star && 24 % n == 0 => (pick(lang, format!("every {} hours at minute {:02}", n, minutes[0]), format!("alle {} Stunden zur Minute {:02}", n, minutes[0]),
                                                                   format!("cada {} horas en el minuto {:02}", n, minutes[0])), true),
                 _ if hours.len() <= 4 => (at(&hours.iter().map(|h| format!("{:02}:{:02}", h, minutes[0])).collect::<Vec<_>>().join(", ")), false),
                 _ => (pick(lang, format!("{} times a day at minute {:02}", hours.len(), minutes[0]), format!("{} Mal am Tag zur Minute {:02}", hours.len(), minutes[0]),
@@ -297,7 +297,9 @@ impl Cron {
             if f.is_star() {
                 return "*".to_string();
             }
-            if let Some((start, step)) = f.lone_step() {
+            // systemd refuses a step that leaves one value (`00/60`, `01/31`), and `*-01/5-01` loads but never elapses.
+            // Those fields are written out as a list.
+            if let Some((start, step)) = f.lone_step().filter(|_| f.values().len() > 1 && !std::ptr::eq(f, &self.month)) {
                 return format!("{:02}/{}", start, step);
             }
             f.values().iter().map(|v| format!("{:02}", v)).collect::<Vec<_>>().join(",")
@@ -410,6 +412,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_that_systemd_cannot_follow_is_written_as_a_list() {
+        // systemd-analyze: `*:00/60` and `01/31` fail to parse, `*-01/5-01` parses but never elapses.
+        assert_eq!(parse("*/100 * * * *").unwrap().systemd(), "*-*-* *:00:00");
+        assert_eq!(parse("0 */24 * * *").unwrap().systemd(), "*-*-* 00:00:00");
+        assert_eq!(parse("0 0 */31 * *").unwrap().systemd(), "*-*-01 00:00:00");
+        assert_eq!(parse("0 0 1 */5 *").unwrap().systemd(), "*-01,06,11-01 00:00:00");
+        assert_eq!(parse("*/15 * * * *").unwrap().systemd(), "*-*-* *:00/15:00");
+    }
+
+    #[test]
+    fn a_step_that_does_not_divide_the_hour_or_the_day_is_not_called_every_n() {
+        // `*/45` fires at :00 and :45, `*/5` hours at 00, 05, 10, 15, 20: the gap after the last one is shorter.
+        assert_eq!(parse("*/15 * * * *").unwrap().describe(), "every 15 minutes");
+        assert_eq!(parse("0 */6 * * *").unwrap().describe(), "every 6 hours at minute 00");
+        assert!(!parse("*/45 * * * *").unwrap().describe().contains("every 45 minutes"), "{}", parse("*/45 * * * *").unwrap().describe());
+        assert!(!parse("0 */5 * * *").unwrap().describe().contains("every 5 hours"), "{}", parse("0 */5 * * *").unwrap().describe());
+    }
+
+    #[test]
     fn the_next_run_follows_the_calendar_and_skips_the_weekend() {
         let weekdays = parse("0 9 * * 1-5").unwrap();
         assert_eq!(weekdays.next_after(1_796_119_200), Some(1_796_202_000));          // Tue 10:00 -> Wed 09:00
@@ -464,7 +485,7 @@ mod tests {
             ("30 6,18 * * 1,3,5", "Mon,Wed,Fri *-*-* 06,18:30:00"),
             ("0 0 1,15 1,6 *", "*-01,06-01,15 00:00:00"),
             ("0 0 1/2 * *", "*-*-01/2 00:00:00"),
-            ("0 0 * 3/3 *", "*-03/3-* 00:00:00"),
+            ("0 0 * 3/3 *", "*-03,06,09,12-* 00:00:00"),   // month steps are listed: systemd loops forever on `*-01/5-01`
             ("0 8 * * sun", "Sun *-*-* 08:00:00"),
             ("0 8 * * 0,6", "Sat,Sun *-*-* 08:00:00"),
             ("10-50/20 9 * * *", "*-*-* 09:10,30,50:00"),

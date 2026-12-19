@@ -205,9 +205,17 @@ fn load_once(ctx: &Ctx) -> Result<Vec<Factory>, String> {
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {}", path.display(), e))?;
     let list = match value {
         Value::Array(list) => list,
-        Value::Object(mut object) => object.remove("factories").and_then(|v| v.as_array().cloned()).unwrap_or_default(),
+        Value::Object(mut object) => match object.remove("factories") {
+            None => Vec::new(),
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err(format!("{} must hold a list of factories", path.display())),
+        },
         _ => return Err(format!("{} must hold a list of factories", path.display())),
     };
+    // An entry without a name would vanish at the next save, so it is reported and the file stays as it is.
+    if let Some(at) = list.iter().position(|v| from_value(v).is_none()) {
+        return Err(format!("{} must hold a list of factories: entry {} has no name", path.display(), at + 1));
+    }
     let mut out: Vec<Factory> = list.iter().filter_map(from_value).collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -594,7 +602,8 @@ fn sd_quote(text: &str) -> String {
     if text.is_empty() {
         return "\"\"".to_string();
     }
-    if !text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '%' | '$')) {
+    // A bare `;` word ends the command in systemd and starts a second one; in quotes it is an argument.
+    if text != ";" && !text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '%' | '$')) {
         return text.to_string();
     }
     let mut out = String::from("\"");
@@ -945,8 +954,17 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
         }
     }
     crate::runtime_ignore::ensure(&ctx.root);
-    crate::clusters::profile_upsert(ctx, name, &value)?;
-    update(ctx, |all| all.push(f.clone()))?;
+    // The check at the top ran before the lock: two creations of one name both passed it. The lock decides, and only
+    // the creation that wins writes the profile, so a losing one cannot replace the winner's goal or schedule.
+    let added = update(ctx, |all| -> Result<bool, String> {
+        if all.iter().any(|x| x.name == f.name) { return Ok(false); }
+        crate::clusters::profile_upsert(ctx, name, &value)?;
+        all.push(f.clone());
+        Ok(true)
+    })??;
+    if !added {
+        return Err(format!("NOT created. factory {} exists. Stop it first or choose another name.", name));
+    }
     let mut out = format!("factory {} created. Its profile is .penelope/clusters/profiles/{}.json{}.\n", name, name,
                           if chosen { format!(" (copied from {}, chosen from the goal)", base.name) } else { String::new() });
     if yes {
@@ -1145,15 +1163,22 @@ pub fn build_factory_context_bundle(ctx: &Ctx, f: &Factory) -> String {
     sections.join("\n\n")
 }
 
-/// Removes a factory that was never armed: its registry entry and its own profile. An armed factory is stopped first.
+/// Removes a factory: its timer, its registry entry and its own profile. `stop` also clears unit files a failed
+/// install left behind. When the scheduler refuses to disable the timer, nothing is removed, so no timer fires
+/// against a missing profile.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<String, String> {
     let f = find(ctx, name)?;
-    if f.armed || !f.installed.is_empty() {
-        stop(ctx, name)?;
+    let stopped = stop(ctx, name)?;
+    if stopped.contains("the scheduler said") {
+        return Err(format!("NOT removed. {} Disable the timer, then run `penelope factory remove {}` again.", stopped, name));
     }
-    update(ctx, |all| all.retain(|x| x.name != name))?;
+    let shared = update(ctx, |all| {
+        all.retain(|x| x.name != name);
+        all.iter().any(|x| x.profile == f.profile)
+    })?;
     // The task timer has no profile file; a cluster profile that happens to be called `tasks` is not its file.
-    if f.profile != crate::tasks::TICK_PROFILE {
+    // A profile another factory still names stays.
+    if f.profile != crate::tasks::TICK_PROFILE && !shared {
         let _ = fs::remove_file(ctx.root.join("clusters").join("profiles").join(format!("{}.json", f.profile)));
     }
     Ok(format!("factory {} removed", name))
@@ -1626,6 +1651,7 @@ fn help_text() -> String {
      /factory install NAME [--dry] [--yes]           show the timer; --yes writes and enables it\n\
      /factory run NAME                               run one factory now, no timer and no interface\n\
      /factory stop NAME                              stop the timer and remove its unit files\n\
+     /factory remove NAME                            stop it and delete the factory and its profile\n\
      /factory approve [NAME] yes|no                  answer the runs that wait for a yes, without the interface\n\
      /factory permissions NAME web=deny write=allow  what its runs may do (allow, ask, deny); --clear follows the settings\n\n\
      The timer starts `penelope cluster run --profile NAME GOAL` in the scheduler of this machine, so the factory\n\
@@ -1939,6 +1965,11 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory stop NAME".to_string()); }
             stop(ctx, &name)
         }
+        "remove" | "rm" | "delete" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory remove NAME".to_string()); }
+            remove(ctx, &name)
+        }
         "context" => {
             let name = args.get(1).cloned().unwrap_or_default();
             if name.is_empty() {
@@ -1994,7 +2025,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             set_permissions(ctx, &name, &merged)
         }
-        other => Err(format!("unknown factory command {}. The commands are new, templates, list, show, install, run, pause, resume, stop, approve, suggest and permissions.", other)),
+        other => Err(format!("unknown factory command {}. The commands are new, templates, list, show, install, run, pause, resume, stop, remove, approve, suggest, permissions, context and canary.", other)),
     }
 }
 
@@ -2734,6 +2765,83 @@ mod tests {
         let _ = run(&run_ctx, "legacy-fac");
         assert_eq!(crate::workflows::runs(&run_ctx).len(), wf_before);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_processes_creating_the_same_name_leave_one_registry_entry() {
+        let (ctx, dir) = ctx();
+        let ctx = std::sync::Arc::new(ctx);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8).map(|_| {
+            let (ctx, gate) = (ctx.clone(), gate.clone());
+            std::thread::spawn(move || { gate.wait(); new_factory(&ctx, "twin", "base", Some("3h"), None, None, "check mail", false, false).is_ok() })
+        }).collect();
+        let created = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        let entries = load(&ctx).unwrap().iter().filter(|f| f.name == "twin").count();
+        assert_eq!((created, entries), (1, 1), "{} creations said yes, the registry holds {} entries", created, entries);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_registry_of_the_wrong_shape_is_reported_and_never_overwritten() {
+        let (ctx, dir) = ctx();
+        for body in [r#"[1, 2, "x"]"#, r#"{"factories": "no"}"#, r#"{"factories": [{"name": 5}]}"#] {
+            fs::write(registry_path(&ctx), body).unwrap();
+            assert!(load(&ctx).unwrap_err().contains("must hold a list of factories"), "{}", body);
+            assert!(new_factory(&ctx, "fresh", "base", Some("3h"), None, None, "check mail", false, false).is_err(), "{}", body);
+            assert_eq!(fs::read_to_string(registry_path(&ctx)).unwrap(), body, "the file was replaced");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_factory_can_be_removed_from_the_command_line() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "gone", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        assert!(dir.join(".penelope/clusters/profiles/gone.json").is_file());
+        assert!(cli(&ctx, &["remove".into()]).unwrap_err().contains("usage"));
+        assert_eq!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap(), "factory gone removed");
+        assert!(!exists(&ctx, "gone") && !dir.join(".penelope/clusters/profiles/gone.json").exists());
+        assert!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap_err().contains("no factory gone"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_losing_creation_does_not_replace_the_winners_profile() {
+        let (ctx, dir) = ctx();
+        let ctx = std::sync::Arc::new(ctx);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8).map(|i| {
+            let (ctx, gate) = (ctx.clone(), gate.clone());
+            std::thread::spawn(move || { gate.wait(); new_factory(&ctx, "twin", "base", Some("3h"), None, None, &format!("goal {i}"), false, false).is_ok() })
+        }).collect();
+        assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count(), 1);
+        let goal = find(&ctx, "twin").unwrap().goal;
+        let profile: Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/clusters/profiles/twin.json")).unwrap()).unwrap();
+        assert_eq!(profile["purpose"], json!(goal), "the profile belongs to a creation that lost");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_factory_keeps_a_profile_another_factory_names() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "one", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        new_factory(&ctx, "two", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        update(&ctx, |all| for f in all.iter_mut() { if f.name == "two" { f.profile = "one".into(); } }).unwrap();
+        assert_eq!(remove(&ctx, "one").unwrap(), "factory one removed");
+        assert!(dir.join(".penelope/clusters/profiles/one.json").is_file(), "factory two lost its profile");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_goal_of_one_semicolon_stays_one_argument_in_the_unit() {
+        assert_eq!(sd_quote(";"), "\";\"");
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "semi", "base", Some("3h"), None, None, ";", false, false).unwrap();
+        let f = find(&ctx, "semi").unwrap();
+        let service = &systemd_units(&ctx, &f)[0].body;
+        assert!(service.contains("ExecStart=") && service.contains("-- \";\"\n"), "{}", service);
         let _ = fs::remove_dir_all(&dir);
     }
 }

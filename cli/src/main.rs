@@ -102,6 +102,7 @@ penelope factory install NAME [--dry] [--yes]
                               show the unit files; --yes writes them and enables the timer
 penelope factory run NAME    run one factory now, through `cluster run`, without the interface
 penelope factory stop NAME   stop the timer and remove its unit files; the profile stays
+penelope factory remove NAME  stop it and delete the factory and its profile
 penelope factory suggest    the requests you made three times or more; Penelope offers a factory on the third time, never creates one
 penelope factory approve [NAME] yes|no
                               answer the runs that wait for a yes (the spec asks for approval of each run) without the interface
