@@ -122,6 +122,11 @@ pub fn handle_tables_refusal(ctx: &Ctx, name: &str, args: &Value) -> Option<Stri
     hit.then(|| format!("NOT {}. The path is in gates/handles of the state folder: the tables of the handles, with their key and the text that a handle kept out of the context. Pass the token to a tool that may take it, or use handle_show.", name))
 }
 
+/// True when the person chose a folder for the shared memory (`shared_memory.dir`).
+fn chosen_shared(ctx: &Ctx) -> bool {
+    ctx.cfg["shared_memory"]["dir"].as_str().map(|d| !d.trim().is_empty()).unwrap_or(false)
+}
+
 /// True for a path in the state folder, the conversation folders, or one of the deciding files of a project. Both
 /// sides are resolved through every existing folder first, so `x/../state/...` and a symlink in the project give the
 /// same answer as the plain path.
@@ -133,6 +138,12 @@ fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     let real = fold(&crate::files::real_target(p), insensitive);
     let state = fold(&crate::files::real_target(&crate::autoroute::state_dir()), insensitive);
     if real.starts_with(&state) || is_conversation_path(ctx, p) || is_handle_table_path(ctx, p) {
+        return true;
+    }
+    // The folder the person chose for the shared memory (`shared_memory.dir`): its Markdown files become level 3 notes
+    // (`sharedmem::sync`), so a model must not write there. The memory code and the import write it.
+    if chosen_shared(ctx)
+        && [crate::memory::shared_dir(ctx), crate::memory::shared_store(ctx)].iter().any(|d| real.starts_with(&fold(&crate::files::real_target(d), insensitive))) {
         return true;
     }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
@@ -175,6 +186,18 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
               crate::platform::penelope_home().join("config.json"), crate::platform::penelope_home().join("laertes-quota.json")] {
         words.push(p.to_string_lossy().to_lowercase());
+    }
+    // the folder chosen for the shared memory and its store: a command that writes there makes level 3 notes
+    if chosen_shared(ctx) {
+        for d in [crate::memory::shared_dir(ctx), crate::memory::shared_store(ctx)] {
+            let word = d.to_string_lossy().trim_end_matches('/').to_lowercase();
+            if word.len() > 3 {
+                words.push(word);
+            }
+        }
+        if let Some(raw) = ctx.cfg["shared_memory"]["dir"].as_str().map(|d| d.trim().trim_end_matches('/').to_lowercase()).filter(|d| d.starts_with("~/") && d.len() > 3) {
+            words.push(raw);
+        }
     }
     words
 }

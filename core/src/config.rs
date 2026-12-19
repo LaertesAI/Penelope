@@ -88,6 +88,7 @@ pub fn default_config() -> Value {
         "update": {"url": "", "channel": "stable", "public_key": ""},
         "panel": crate::panel::default_json(),
         "global_memory": null,
+        "shared_memory": {"dir": ""},
         "board": {"enabled": false, "ttl_hours": 72, "max_entries": 200, "prompt_lines": 12},
         "clipboard": {"read": "", "write": ""},
         "ask": {"timeout_secs": 900, "clarify": "often", "refine": "auto"},
@@ -202,6 +203,13 @@ fn home_none(home: &Path) -> bool {
 
 /// `load` with the home folder given. `approvals` is read from the file in `home` only: a project config cannot set
 /// it, and a project load cannot clear it.
+/// `shared_memory.dir` of the config file in `home`, when it is set and not empty.
+fn home_shared_dir(home: &Path) -> Option<String> {
+    fs::read_to_string(home_config_path(home)).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["shared_memory"]["dir"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(String::from))
+}
+
 fn load_in(root: &Path, home: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
@@ -220,6 +228,11 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
                 if !is_home {
                     o.remove("onboarding");
                     o.remove("approvals");
+                    // The folder of the shared memory is the person's choice: its files become level 3 notes. A project
+                    // that was cloned cannot point it at a folder of its own.
+                    if let Some(Value::Object(shared)) = o.get_mut("shared_memory") {
+                        shared.remove("dir");
+                    }
                     if let Some(Value::Object(coop_obj)) = o.get_mut("coop") {
                         coop_obj.remove("api_base");
                     }
@@ -235,8 +248,14 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
         if !approvals_none(&cfg) {
             if let Value::Object(o) = &mut cfg { o.remove("approvals"); }
         }
-    } else if home_none(home) {
-        cfg["approvals"] = json!("none");
+    } else {
+        if home_none(home) {
+            cfg["approvals"] = json!("none");
+        }
+        // The folder of the shared memory is the person's choice in the home config; every project uses it.
+        if let Some(dir) = home_shared_dir(home) {
+            cfg["shared_memory"]["dir"] = json!(dir);
+        }
     }
     settle_policies(&mut cfg, std::env::var("PENELOPE_RUN_POLICY").ok().as_deref(), std::env::var("PENELOPE_EDIT_POLICY").ok().as_deref());
     crate::i18n::configure(&cfg);
@@ -677,5 +696,29 @@ mod approvals_tests {
         cfg["approvals"] = json!("none");
         settle_policies(&mut cfg, Some("safe"), None);
         assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("safe"), Some("all")));
+    }
+}
+
+#[cfg(test)]
+mod shared_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_memory_folder_is_honored_only_from_the_home_config() {
+        let base = std::env::temp_dir().join(format!("penelope-shared-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let project = base.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join(".penelope")).unwrap();
+        fs::write(home.join("config.json"), r#"{"shared_memory": {"dir": "/home/me/notes"}}"#).unwrap();
+        fs::write(project.join(".penelope/config.json"), r#"{"shared_memory": {"dir": "/tmp/planted"}, "mode": "chat"}"#).unwrap();
+        let from_project = load_in(&project, &home);
+        assert_eq!(from_project.cfg["shared_memory"]["dir"], "/home/me/notes", "the project uses the home folder, never its own: {}", from_project.cfg["shared_memory"]);
+        assert_eq!(from_project.cfg["mode"], "chat", "other keys of the project still load");
+        let from_home = load_in(&home, &home);
+        assert_eq!(from_home.cfg["shared_memory"]["dir"], "/home/me/notes");
+        let _ = fs::remove_dir_all(&base);
     }
 }

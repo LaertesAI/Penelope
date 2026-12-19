@@ -782,6 +782,15 @@ impl Graph {
                     if keys != named(&fresh.text) {
                         return false;
                     }
+                    // a [[link]] that came or went changes the mention edges: build again
+                    let wiki = |t: &str| {
+                        let mut v: Vec<String> = p.wiki.captures_iter(t).map(|c| c[1].to_lowercase()).collect();
+                        v.sort();
+                        v
+                    };
+                    if wiki(&self.nodes[at].text) != wiki(&fresh.text) {
+                        return false;
+                    }
                     for key in keys {
                         if let Some(&d) = self.index.get(&key) {
                             let d = &mut self.nodes[d];
@@ -1007,10 +1016,7 @@ fn stamp(path: &Path) -> (PathBuf, u128, u64) {
 /// The files whose change makes a built graph stale: the map and the use counts of both memories (every note writes the
 /// map) and every cluster log.
 pub(crate) fn shared_dir(ctx: &Ctx) -> PathBuf {
-    match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => crate::memory::global_dir(),
-    }
+    crate::memory::shared_store(ctx)
 }
 
 fn watched(ctx: &Ctx) -> Vec<(PathBuf, u128, u64)> {
@@ -1053,6 +1059,8 @@ pub fn cached(ctx: &Ctx) -> std::sync::Arc<Graph> {
 fn cached_with(ctx: &Ctx, lean: bool, use_snapshot: bool, write_snapshot: bool) -> std::sync::Arc<Graph> {
     use std::sync::Arc;
     let cache = cache();
+    // files of the shared folder that changed become waypoints first, so the signature below sees them
+    let _ = crate::sharedmem::auto_sync(ctx);
     let signature = watched(ctx);
     let snap_env = std::env::var("PENELOPE_GRAPH_SNAPSHOT").as_deref() == Ok("1");
     let load_snapshot_on = use_snapshot && snap_env;
