@@ -190,6 +190,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "agent_replies" => crate::agentchat::tool_replies(ctx, a).map(|t| tools::guard(ctx, &t)),
         "agent_create" => crate::agentchat::tool_create(ctx, a),
         "agent_configure" => crate::agentchat::tool_configure(ctx, a),
+        "agent_set_model" => crate::agentchat::tool_set_model(ctx, a),
         "agent_note" => crate::agentchat::tool_note(ctx, a),
         "team_create" => crate::teams::tool_create(ctx, a),
         "mesh_request" => crate::agentchat::tool_mesh_request(ctx, a),

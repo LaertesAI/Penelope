@@ -120,7 +120,7 @@ pub fn activity_of(tool: &str, args: &Value) -> &'static str {
         },
         "computer" | "cursor" | "clipboard" => "looking",
         "write" | "edit" | "undo" | "unzip" | "memory_note" | "memory_forget" | "board_write" | "board_pin" | "board_resolve" | "agent_note"
-        | "skill_new" | "tool_new" | "git_commit" | "pr_create" | "task_add" | "task_done" | "plan" | "agent_create" | "agent_configure" | "team_create" => "writing",
+        | "skill_new" | "tool_new" | "git_commit" | "pr_create" | "task_add" | "task_done" | "plan" | "agent_create" | "agent_configure" | "agent_set_model" | "team_create" => "writing",
         "team_post" | "team_send" | "agent_send" | "mesh_request" | "board_send" | "session_message" | "hand_off" | "cluster_ask" => "talking",
         "ask_user" => "waiting",
         _ => "running",
@@ -530,10 +530,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let role = step_role(&spec.role);
     let base_model = crate::route::model_for(ctx, role).cloned().ok_or_else(|| format!("NOT run. No model is set for the role {} (penelope provider use NAME --role {}).", role, role))?;
     let blob_auto_route = crate::agents::auto_route(ctx, name);
-    let mut model = base_model.clone();
-    if !spec.model.is_empty() {
-        model["model"] = json!(spec.model);
-    }
+    let has_override = crate::agents::has_model_override(ctx, name);
+    let model = crate::agents::effective_model(ctx, name, &base_model);
     if let Some(family) = crate::crew::family_of(&model) {
         return Err(format!("{} 1 is in training and cannot answer yet.", family));
     }
@@ -599,7 +597,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 decision.target, decision.reason
             )));
             match decision.target {
-                TriangleDispatchTarget::TelemachLtpV2 if spec.model.is_empty() && decision.active_telemach_cfg.is_some() => {
+                TriangleDispatchTarget::TelemachLtpV2 if !has_override && decision.active_telemach_cfg.is_some() => {
                     if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                         let mut tri_ctx = c.clone();
                         tri_ctx.cfg["triangle"]["slots"]["orchestrator"] = base_model.clone();
@@ -651,7 +649,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                         }
                     }
                 }
-                TriangleDispatchTarget::NostosToolCalling if spec.model.is_empty() && continuity.is_none() => {
+                TriangleDispatchTarget::NostosToolCalling if !has_override && continuity.is_none() => {
                     if let Some(mut ncfg) = decision.active_nostos_cfg {
                         if ncfg["effort"].is_null() {
                             ncfg["effort"] = json!("low");
@@ -711,9 +709,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let weak_candidate = if !using_small
             && blob_route_mode != "main"
             && blob_route_mode != "triangle"
-            && spec.model.is_empty()
+            && !has_override
             && continuity.is_none()
-            && should_use_small_model(text, history.len(), blob_auto_route, &spec.model)
+            && should_use_small_model(text, history.len(), blob_auto_route, "")
         {
             let w = &ctx.cfg["weak"];
             let valid = w["model"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
@@ -1617,6 +1615,30 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
                spec.name, if spec.model.is_empty() { "default" } else { &spec.model }, spec.thinking, spec.role, spec.budget_eur, crate::agents::auto_route(ctx, &name)))
 }
 
+/// `agent_set_model`: sets the model and the effort of one stored agent. `model` is a slot name (main, weak, a role of
+/// `roles`) or a model id, `model_setting` an object `{kind, model, effort, base_url, provider}`; `effort` is a level the model accepts.
+/// A session or an orchestrator sets any agent; an agent sets only itself. Nothing set means today's behavior: the model of
+/// the role. Config keys: `main`, `weak`, `roles.<name>` (slots); `agents.json`: `model_cfg`, `effort`.
+pub fn tool_set_model(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    let name = a["name"].as_str().unwrap_or("").trim().trim_start_matches('$').to_lowercase();
+    if name.is_empty() {
+        return Err("NOT set. name is required.".to_string());
+    }
+    if actor.kind == "agent" && actor.name != name {
+        return Err("NOT called. An agent sets only its own model. Ask the orchestrator for another agent.".to_string());
+    }
+    if !a["model"].is_null() && !a["model_setting"].is_null() {
+        return Err("NOT set. Give model or model_setting, not both.".to_string());
+    }
+    let model = if !a["model_setting"].is_null() { Some(&a["model_setting"]) } else if a["model"].is_null() { None } else { Some(&a["model"]) };
+    let effort = a["effort"].as_str();
+    if !a["effort"].is_null() && effort.is_none() {
+        return Err("NOT set. effort is a string.".to_string());
+    }
+    crate::agents::set_model(ctx, &name, model, effort)
+}
+
 fn mirror_mesh_note(ctx: &Ctx, topic: &str, text: &str) -> Result<(), String> {
     let masked = crate::privacy::mask(text).0;
     let clipped: String = masked.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(650).collect();
@@ -1767,7 +1789,7 @@ pub const AGENT_ONLY: [&str; 2] = ["team_post", "agent_note"];
 /// False for a tool of the agent and team family that the current caller must not see. An agent outside a team has no
 /// team tool and no tool that reaches another agent; a session has no `team_post`. Other tools are not touched.
 pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
-    if !matches!(tool, "agent_send" | "agent_replies" | "team_send" | "team_read" | "team_post" | "agent_note" | "agent_create" | "agent_configure" | "team_create") {
+    if !matches!(tool, "agent_send" | "agent_replies" | "team_send" | "team_read" | "team_post" | "agent_note" | "agent_create" | "agent_configure" | "agent_set_model" | "team_create") {
         return true;
     }
     let actor = crate::cursor::current();
@@ -1776,6 +1798,7 @@ pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
         "team_read" => actor.kind != "agent" || !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "team_post" => actor.kind == "agent" && !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "agent_note" => actor.kind == "agent",
+        "agent_set_model" => actor.kind == "agent" || actor.kind == "factory" || !matches!(role, "worker" | "judge"),
         "agent_create" | "agent_configure" | "team_create" => actor.kind == "factory" || (actor.kind != "agent" && !matches!(role, "worker" | "judge")),
         _ => true,
     }
@@ -2388,6 +2411,104 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].scope, "shared");
         assert!(shared[0].rule.contains("missing DATABASE_URL fixture"), "{:?}", shared[0]);
+    }
+
+    #[test]
+    fn agent_set_model_slot_changes_the_model_of_the_next_turn() {
+        let (mut ctx, seen) = project("setmodel-slot", vec![say("a"), say("b")]);
+        ctx.cfg["weak"]["model"] = json!("fake-weak");
+        store(&ctx, &["mia"]);
+        crate::agents::set_auto_route(&ctx, "mia", false).unwrap();
+        send_message(&ctx, "mia", "one", None, &mut |_| {}).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].body["model"], "fake-1", "no setting: today's model");
+        let out = tool_set_model(&ctx, &json!({"name": "mia", "model": "weak"})).unwrap();
+        assert!(out.contains("fake-weak"), "{out}");
+        send_message(&ctx, "mia", "two", None, &mut |_| {}).unwrap();
+        assert_eq!(seen.lock().unwrap()[1].body["model"], "fake-weak");
+        // save keeps the setting, the row shows it
+        crate::agents::save(&ctx, &crate::agents::parse("$mia(role=lead, max_steps=6)").unwrap()).unwrap();
+        assert_eq!(crate::agents::entry(&ctx, "mia").unwrap()["model_cfg"], "weak");
+        assert_eq!(crate::agents::rows_json(&ctx)["agents"][0]["model_cfg"], "weak");
+        // an empty model clears it
+        tool_set_model(&ctx, &json!({"name": "mia", "model": ""})).unwrap();
+        assert!(!crate::agents::has_model_override(&ctx, "mia"));
+    }
+
+    #[test]
+    fn agent_set_model_effort_is_checked_against_the_model() {
+        let (ctx, seen) = project("setmodel-effort", vec![say("a")]);
+        store(&ctx, &["noa"]);
+        let m = json!({"kind": "openai", "base_url": ctx.cfg["main"]["base_url"], "model": "gpt-5.6-luna", "api_key_env": ""});
+        let err = tool_set_model(&ctx, &json!({"name": "noa", "model_setting": m, "effort": "turbo"})).unwrap_err();
+        assert!(err.contains("turbo") && err.contains("low, medium, high, xhigh, max"), "{err}");
+        assert!(!crate::agents::has_model_override(&ctx, "noa"), "a refused call stores nothing");
+        tool_set_model(&ctx, &json!({"name": "noa", "model_setting": m, "effort": "xhigh"})).unwrap();
+        send_message(&ctx, "noa", "go", None, &mut |_| {}).unwrap();
+        let body = seen.lock().unwrap()[0].body.clone();
+        assert_eq!(body["model"], "gpt-5.6-luna");
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        // effort alone is checked against the stored model
+        let err = tool_set_model(&ctx, &json!({"name": "noa", "effort": "none"})).unwrap_err();
+        assert!(err.contains("accepts the efforts"), "{err}");
+        tool_set_model(&ctx, &json!({"name": "noa", "effort": "low"})).unwrap();
+        assert_eq!(crate::agents::entry(&ctx, "noa").unwrap()["effort"], "low");
+        assert_eq!(crate::agents::entry(&ctx, "noa").unwrap()["model_cfg"]["model"], "gpt-5.6-luna");
+    }
+
+    #[test]
+    fn agent_set_model_rejects_unknown_input_and_keeps_local_models_working() {
+        let (ctx, seen) = project("setmodel-local", vec![say("a")]);
+        store(&ctx, &["lou"]);
+        for bad in [json!({"name": "lou", "model_setting": {"kind": "gopher", "model": "x"}}), json!({"name": "lou", "model_setting": {"kind": "openai"}}),
+                    json!({"name": "lou", "model_setting": {"model": "x", "api_key": "sk-123"}}), json!({"name": "lou", "model_setting": {"provider": "nope"}}), json!({"name": "lou", "model": "weak", "model_setting": {"model": "x"}}),
+                    json!({"name": "lou"}), json!({"name": "ghost", "model": "weak"})] {
+            assert!(tool_set_model(&ctx, &bad).is_err(), "{bad}");
+        }
+        // a local model: kind openai at localhost has no effort field
+        let local = json!({"kind": "openai", "base_url": ctx.cfg["main"]["base_url"], "model": "qwen3:8b"});
+        let err = tool_set_model(&ctx, &json!({"name": "lou", "model_setting": local.clone(), "effort": "high"})).unwrap_err();
+        assert!(err.contains("no effort field"), "{err}");
+        tool_set_model(&ctx, &json!({"name": "lou", "model_setting": local})).unwrap();
+        send_message(&ctx, "lou", "hi", None, &mut |_| {}).unwrap();
+        let body = seen.lock().unwrap()[0].body.clone();
+        assert_eq!(body["model"], "qwen3:8b");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn an_agent_sets_only_its_own_model() {
+        let (ctx, _) = project("setmodel-self", vec![]);
+        store(&ctx, &["ann", "bob"]);
+        let _g = enter(Actor::agent("ann", None));
+        let err = tool_set_model(&ctx, &json!({"name": "bob", "model": "weak"})).unwrap_err();
+        assert!(err.contains("own model"), "{err}");
+        tool_set_model(&ctx, &json!({"name": "ann", "model": "weak"})).unwrap();
+        assert!(crate::agents::has_model_override(&ctx, "ann"));
+        assert!(tool_visible(&ctx, "lead", "agent_set_model"));
+    }
+
+    #[test]
+    fn an_agent_file_may_carry_model_and_effort() {
+        let (ctx, _) = project("setmodel-file", vec![]);
+        let dir = std::env::temp_dir().join(format!("penelope-agentfile-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("agent.json");
+        fs::write(&f, r#"{"name": "fia", "role": "lead", "model": {"kind": "openai", "model": "gpt-5.6-luna"}, "effort": "max"}"#).unwrap();
+        crate::agents::add_file(&ctx, &f, false, false).unwrap();
+        let e = crate::agents::entry(&ctx, "fia").unwrap();
+        assert_eq!(e["model_cfg"]["model"], "gpt-5.6-luna");
+        assert_eq!(e["effort"], "max");
+        // a local Ollama model has no effort field
+        fs::write(&f, r#"{"name": "fic", "role": "lead", "model": {"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}, "effort": "high"}"#).unwrap();
+        assert!(crate::agents::add_file(&ctx, &f, false, false).unwrap_err().contains("no effort field"));
+        fs::write(&f, r#"{"name": "fic", "role": "lead", "model": {"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}}"#).unwrap();
+        crate::agents::add_file(&ctx, &f, false, false).unwrap();
+        assert_eq!(crate::agents::entry(&ctx, "fic").unwrap()["model_cfg"]["base_url"], "http://localhost:11434/v1");
+        fs::write(&f, r#"{"name": "fib", "role": "lead", "effort": "turbo", "model": "weak"}"#).unwrap();
+        // a slot name works in a file; a level the model does not accept is refused
+        let err = crate::agents::add_file(&ctx, &f, false, false).unwrap_err();
+        assert!(err.contains("effort"), "{err}");
+        assert!(crate::agents::entry(&ctx, "fib").is_none());
     }
 
     #[test]

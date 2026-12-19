@@ -207,6 +207,9 @@ penelope memory unravel [N]   take back the last note, or the last N notes
 penelope memory find QUERY    pointers to the nodes that hold an answer: id, title, one line, path (the memory_find tool)
 penelope memory lookup [--budget N] QUERY
                               a ranked hit list within N tokens (the memory_lookup tool); open HANDLE... prints the whole text
+penelope memory import-obsidian VAULT [--dry-run]
+                              copy the notes of an Obsidian vault into the shared memory folder (obsidian/NAME/), keep [[links]] and
+                              front-matter tags, report new, changed, unchanged, skipped; the vault is only read
 penelope memory reindex       rebuild the index of the memory map
 penelope memory block [--old] QUERY
                               the memory text one prompt gets, for measuring
@@ -1882,6 +1885,18 @@ fn memory_cmd(ctx: &config::Ctx, args: &[String]) {
             println!("{}", tools::memory_lookup(ctx, &rest.join(" "), budget, &serde_json::Value::Null));
         }
         Some("open") => println!("{}", tools::memory_lookup(ctx, "", None, &serde_json::json!(args[1..]))),
+        Some("import-obsidian") => {
+            let dry = args[1..].iter().any(|a| a == "--dry-run");
+            let paths: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with("--")).collect();
+            if paths.len() != 1 || args[1..].iter().any(|a| a.starts_with("--") && a != "--dry-run") {
+                loom::warn("usage: penelope memory import-obsidian VAULT-PATH [--dry-run]");
+                std::process::exit(2);
+            }
+            match penelope_core::sharedmem::import_obsidian(ctx, std::path::Path::new(paths[0]), dry) {
+                Ok(report) => println!("{}", report.summary()),
+                Err(e) => { loom::warn(&e); std::process::exit(1); }
+            }
+        }
         Some("reindex") => match penelope_core::mapdb::reindex(ctx) {
             Ok(rows) => println!("map rebuilt: {} rows", rows),
             Err(e) => { loom::warn(&format!("NOT rebuilt. {}", e)); std::process::exit(1); }

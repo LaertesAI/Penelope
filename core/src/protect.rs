@@ -135,6 +135,12 @@ fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     if real.starts_with(&state) || is_conversation_path(ctx, p) || is_handle_table_path(ctx, p) {
         return true;
     }
+    // The folder the person chose for the shared memory (`shared_memory.dir`): its Markdown files become level 3 notes
+    // (`sharedmem::sync`), so a model must not write there. The memory code and the import write it.
+    if ctx.cfg["shared_memory"]["dir"].as_str().map(|d| !d.trim().is_empty()).unwrap_or(false)
+        && real.starts_with(&fold(&crate::files::real_target(&crate::memory::shared_dir(ctx)), insensitive)) {
+        return true;
+    }
     let Some(name) = real.file_name().and_then(|n| n.to_str()) else { return false };
     // The memory map (`index.db` and its journal files) holds a copy of the notes; only the memory code writes it.
     if name.starts_with("index.db") {

@@ -77,7 +77,7 @@ pub const GROUPS: &[Group] = &[
     Group { key: "computer", label: "Computer use", what: "screen, pointer, clicks and the clipboard",
             tools: &["computer", "screen", "cursor", "clipboard"] },
     Group { key: "create", label: "New extensions", what: "new tools, skills, plugins, mods, factories, apps, workflows and cluster profiles",
-            tools: &["tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "cluster_profile", "workflow_new", "agent_create", "agent_configure", "team_create"] },
+            tools: &["tool_new", "skill_new", "plugin_new", "mod_new", "factory_new", "app_new", "cluster_profile", "workflow_new", "agent_create", "agent_configure", "agent_set_model", "team_create"] },
     Group { key: "mcp", label: "External MCP tools", what: "call tools of connected MCP servers and add new servers",
             tools: &["mcp_call", "mcp_install", "plugin_install"] },
     Group { key: "memory", label: "Memory writes", what: "store and forget notes in the memory",

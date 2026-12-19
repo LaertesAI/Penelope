@@ -42,13 +42,26 @@ pub fn open_global() -> Memory {
     Memory::open_at(&global_dir())
 }
 
-/// The shared memory of this PC, or the folder named by `global_memory` in the settings. A test and a session with a
-/// separate home both stay inside their own folder.
-pub fn shared(ctx: &crate::config::Ctx) -> Memory {
-    match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
-        Some(p) => Memory::open_at(Path::new(p)),
-        None => Memory::open_at(&global_dir()),
+/// The folder of the shared memory. Setting `shared_memory.dir` (a folder the person chooses; `~/` is the home folder) wins,
+/// then the older `global_memory`, then `~/.penelope/global-memory`. Nothing set keeps today's folder.
+pub fn shared_dir(ctx: &crate::config::Ctx) -> PathBuf {
+    let own = ctx.cfg["shared_memory"]["dir"].as_str().map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = own {
+        return match p.strip_prefix("~/") {
+            Some(rest) => crate::platform::home().join(rest),
+            None => PathBuf::from(p),
+        };
     }
+    match ctx.cfg["global_memory"].as_str().filter(|p| !p.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => global_dir(),
+    }
+}
+
+/// The shared memory of this PC: the folder of `shared_dir`. A test and a session with a separate home both stay inside
+/// their own folder.
+pub fn shared(ctx: &crate::config::Ctx) -> Memory {
+    Memory::open_at(&shared_dir(ctx))
 }
 
 /// Languages and topics that get their own branch when a note is filed without a path.
@@ -499,6 +512,65 @@ impl Memory {
         self.paths = json!({}); // the map changed: stored walks may end too early now
         self.save()?;
         Ok(id)
+    }
+
+    /// Replaces the lines of waypoints (created with their parents when new) and sets their signposts: `signs` first, then the
+    /// words of the lines. The importer of files uses it: a file is the truth of its waypoint, so the old lines go. One
+    /// lock and one write of the map for the whole batch. Returns the clean ids, in order.
+    pub(crate) fn put_waypoints(&mut self, items: &[(String, Vec<String>, Vec<String>)]) -> Result<Vec<String>, String> {
+        let _lock = self.locked()?;
+        let mut ids = Vec::new();
+        for (path, lines, signs) in items {
+            let id = self.ensure(path);
+            if id.is_empty() {
+                return Err("NOT written. The waypoint has no name.".to_string());
+            }
+            let mut body = format!("# {}\n\n", id);
+            for l in lines {
+                body.push_str(&format!("- {}\n", l.trim().replace('\n', " ")));
+            }
+            self.put_note(&self.note_file(&id), &body)?;
+            let mut all: Vec<String> = Vec::new();
+            for w in signs.iter().cloned().chain(lines.iter().flat_map(|l| words(l))) {
+                if !all.contains(&w) && all.len() < 40 {
+                    all.push(w);
+                }
+            }
+            self.map[&id]["signs"] = json!(all);
+            ids.push(id);
+        }
+        self.paths = json!({});
+        self.save()?;
+        Ok(ids)
+    }
+
+    /// Removes waypoints with their note files. A waypoint with children keeps its place and loses its lines. Returns how
+    /// many existed.
+    pub(crate) fn drop_waypoints(&mut self, ids: &[String]) -> Result<usize, String> {
+        let _lock = self.locked()?;
+        let mut count = 0;
+        for id in ids {
+            let id = clean_id(id);
+            if id.is_empty() || self.map.get(&id).is_none() {
+                continue;
+            }
+            count += 1;
+            if !self.children(&id).is_empty() {
+                self.put_note(&self.note_file(&id), &format!("# {}\n\n", id))?;
+                continue;
+            }
+            if let Some(obj) = self.map.as_object_mut() {
+                obj.remove(&id);
+                let parent = id.rsplit_once('/').map(|(h, _)| h.to_string()).unwrap_or_default();
+                if let Some(kids) = obj.get_mut(&parent).and_then(|n| n["children"].as_array_mut()) {
+                    kids.retain(|k| k.as_str() != Some(id.as_str()));
+                }
+            }
+            let _ = fs::remove_file(self.note_file(&id));
+        }
+        self.paths = json!({});
+        self.save()?;
+        Ok(count)
     }
 
     /// The notes at a waypoint and at every waypoint below it. At most `limit` characters, the newest lines survive a cut.

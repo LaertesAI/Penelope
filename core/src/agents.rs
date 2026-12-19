@@ -286,7 +286,7 @@ pub(crate) fn sync_remote_agents(ctx: &Ctx, remote: &[Value]) -> Result<(usize, 
                 "allowed_apps": json!([]),
                 "last_sync": seen,
             });
-            for k in ["session", "created_by", "created_at", "billing", "auto_route", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit"] {
+            for k in ["session", "created_by", "created_at", "billing", "auto_route", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort"] {
                 if !p(k).is_null() {
                     entry[k] = p(k);
                 }
@@ -363,7 +363,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -532,7 +532,7 @@ pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
 /// The keys an agent file may hold. Everything the person switches on later (`user_desktop`, `allow` for mail, a hosted
 /// machine, apps beyond the browser sandbox) is refused in a file, because a file can come from anywhere.
 const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "language", "max_steps", "max_sub_agents", "max_parallel", "budget_eur",
-                             "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description"];
+                             "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort"];
 
 /// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
 /// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
@@ -551,8 +551,19 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
     if v["role"].as_str().unwrap_or("").is_empty() {
         return Err("NOT added. role is required: orchestrator, lead, worker or judge.".to_string());
     }
+    // `model` is a model id (as before), a slot name or an object; `effort` is a level of that model.
+    let model_cfg: Option<Value> = match &v["model"] {
+        Value::Object(_) => Some(v["model"].clone()),
+        Value::String(s) if !s.trim().is_empty() => Some(v["model"].clone()),
+        Value::Null | Value::String(_) => None,
+        _ => return Err("NOT added. model is a slot name, a model id or an object.".to_string()),
+    };
+    let effort = v["effort"].as_str().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+    if !v["effort"].is_null() && !v["effort"].is_string() {
+        return Err("NOT added. effort is a string.".to_string());
+    }
     let mut parts: Vec<String> = Vec::new();
-    for k in ["role", "thinking", "goal", "model", "language"] {
+    for k in ["role", "thinking", "goal", "language"] {
         if let Some(x) = v[k].as_str().filter(|x| !x.trim().is_empty()) {
             parts.push(format!("{}=\"{}\"", k, x.replace('\\', "\\\\").replace('"', "\\\"")));
         }
@@ -598,7 +609,21 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
     if !email.is_empty() && (!email.contains('@') || email.len() > 120) {
         return Err("NOT added. email is no address.".to_string());
     }
+    if model_cfg.is_some() || effort.is_some() {
+        let base = role_base(ctx, &spec.role).map_err(|e| format!("NOT added. {}", e))?;
+        let probe = match &model_cfg {
+            Some(m) => resolve_model_setting(ctx, &base, m).map_err(|e| format!("NOT added. {} Slots: {}.", e, model_slots(ctx).join(", ")))?,
+            None => base,
+        };
+        check_effort(&probe, effort.as_deref().unwrap_or(""), "NOT added.")?;
+    }
     create_entry(ctx, &spec, "person", &email, &mail, &apps)?;
+    if model_cfg.is_some() || effort.is_some() {
+        patch_entry(ctx, &name, |e| {
+            e["model_cfg"] = model_cfg.clone().unwrap_or(Value::Null);
+            e["effort"] = json!(effort.clone().unwrap_or_default());
+        })?;
+    }
     let goal = v["goal"].as_str().unwrap_or("").trim();
     if !goal.is_empty() {
         let dir = crate::agentchat::agent_dir(ctx, &name);
@@ -1211,6 +1236,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "max_steps": a["max_steps"].as_u64().unwrap_or(12),
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
             "model": a["model"].as_str().unwrap_or(""),
+            "model_cfg": a["model_cfg"].clone(),
+            "effort": a["effort"].as_str().unwrap_or(""),
             "auto_route": a["auto_route"].as_bool().unwrap_or_else(|| ctx.cfg["agents"]["auto_route"].as_bool().unwrap_or(true)),
             "route_mode": rm,
             "access": access(ctx, &name),
@@ -1265,6 +1292,199 @@ pub fn rows_json(ctx: &Ctx) -> Value {
         "archived": archived,
         "file": registry(ctx).to_string_lossy(),
     })
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Model and effort per agent
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The model slots an agent may name: `main`, `weak` and every object under `roles` in the config.
+pub fn model_slots(ctx: &Ctx) -> Vec<String> {
+    let mut out = vec!["main".to_string(), "weak".to_string()];
+    if let Some(r) = ctx.cfg["roles"].as_object() {
+        for (k, v) in r {
+            if v.is_object() && !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+    }
+    out
+}
+
+fn slot_model(ctx: &Ctx, slot: &str) -> Option<Value> {
+    let v = if slot == "main" || slot == "weak" { &ctx.cfg[slot] } else { &ctx.cfg["roles"][slot] };
+    v.is_object().then(|| v.clone())
+}
+
+/// The provider name of a model setting, as `llm::effort` finds it.
+fn provider_name(model: &Value) -> &'static str {
+    match model["kind"].as_str().unwrap_or("claude-cli") {
+        "claude-cli" => "claude-cli",
+        "anthropic" => "anthropic",
+        kind => crate::providers::of(model).map(|p| p.name).unwrap_or(if kind == "openai" { "openai" } else { "" }),
+    }
+}
+
+/// The effort levels the model of a setting accepts. Empty: the model has no effort field (a local Ollama model, for example).
+pub fn model_efforts(model: &Value) -> &'static [&'static str] {
+    crate::providers::efforts(provider_name(model), model["model"].as_str().unwrap_or(""))
+}
+
+/// Turns a stored per-agent model setting into a model setting. `setting` is a slot name (`"main"`, `"weak"`, a role),
+/// a model id (replaces only `model` of `base`) or an object with `kind`, `model`, `effort`, `base_url`, `provider`,
+/// `api_key_env`. An object with `kind` or `provider` replaces `base`; one without keeps the rest of `base`.
+pub fn resolve_model_setting(ctx: &Ctx, base: &Value, setting: &Value) -> Result<Value, String> {
+    match setting {
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return Ok(base.clone());
+            }
+            if let Some(m) = slot_model(ctx, s) {
+                return Ok(m);
+            }
+            let mut m = base.clone();
+            m["model"] = json!(s.chars().take(80).collect::<String>());
+            Ok(m)
+        }
+        Value::Object(o) => {
+            const KEYS: &[&str] = &["kind", "model", "effort", "base_url", "provider", "api_key_env"];
+            if let Some(bad) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+                return Err(format!("Unknown key '{}' in the model setting. The keys are: {}.", bad, KEYS.join(", ")));
+            }
+            let text = |k: &str| o.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
+            let mut m = if let Some(pname) = text("provider") {
+                let p = crate::providers::get(pname).ok_or_else(|| format!("Unknown provider '{}'. penelope providers lists them.", pname))?;
+                crate::providers::setting(p, text("model"), None, text("base_url")).map_err(|e| e.replace("NOT set. ", ""))?
+            } else if let Some(kind) = text("kind") {
+                if !matches!(kind, "claude-cli" | "openai" | "anthropic") {
+                    return Err(format!("kind '{}' is unknown. Use claude-cli, openai (also for Ollama and every OpenAI-compatible address) or anthropic.", kind));
+                }
+                let Some(model) = text("model") else { return Err("A model setting with kind needs model.".to_string()) };
+                let mut m = json!({"kind": kind, "model": model});
+                if let Some(b) = text("base_url") {
+                    if !(b.starts_with("http://") || b.starts_with("https://")) {
+                        return Err("base_url starts with http:// or https://.".to_string());
+                    }
+                    m["base_url"] = json!(b.trim_end_matches('/'));
+                }
+                m
+            } else {
+                let mut m = base.clone();
+                if let Some(model) = text("model") { m["model"] = json!(model); }
+                if let Some(b) = text("base_url") { m["base_url"] = json!(b.trim_end_matches('/')); }
+                m
+            };
+            if let Some(env) = text("api_key_env") {
+                if !crate::providers::is_env_name(env) {
+                    return Err("api_key_env names an environment variable (capitals, digits, _). A key never goes into the setting.".to_string());
+                }
+                m["api_key_env"] = json!(env);
+            }
+            if let Some(e) = text("effort") { m["effort"] = json!(e); }
+            Ok(m)
+        }
+        _ => Err("The model setting is a slot name, a model id or an object.".to_string()),
+    }
+}
+
+/// True when the stored agent carries its own model or effort (`model`, `model_cfg` or `effort` in `agents.json`).
+/// A turn of such an agent skips the automatic routing to the weak model.
+pub fn has_model_override(ctx: &Ctx, name: &str) -> bool {
+    let Some(e) = entry_of(ctx, name) else { return false };
+    !e["model"].as_str().unwrap_or("").trim().is_empty()
+        || !(e["model_cfg"].is_null() || e["model_cfg"].as_str() == Some(""))
+        || !e["effort"].as_str().unwrap_or("").trim().is_empty()
+}
+
+fn apply_entry(ctx: &Ctx, e: &Value, base: &Value) -> Value {
+    let mut m = base.clone();
+    if let Some(s) = e["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(r) = resolve_model_setting(ctx, &m, &json!(s)) { m = r; }
+    }
+    if !e["model_cfg"].is_null() {
+        if let Ok(r) = resolve_model_setting(ctx, &m, &e["model_cfg"]) { m = r; }
+    }
+    if let Some(level) = e["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        m["effort"] = json!(level);
+    }
+    m
+}
+
+/// The model one agent runs on: `base` (the model of its role), then the legacy `model` field of the entry (a slot name or
+/// a model id), then `model_cfg` (slot name, model id or object), then `effort`. Nothing set gives `base` unchanged.
+/// A setting that no longer resolves (a slot that was removed from the config) is skipped, so the agent keeps running.
+///
+/// Config keys: `main`, `weak`, `roles.<name>` (the slots); per agent in `agents.json`: `model`, `model_cfg`, `effort`.
+pub fn effective_model(ctx: &Ctx, name: &str, base: &Value) -> Value {
+    match entry_of(ctx, name) {
+        Some(e) => apply_entry(ctx, &e, base),
+        None => base.clone(),
+    }
+}
+
+/// Refuses an effort that the model does not accept. "" is always fine.
+fn check_effort(model: &Value, effort: &str, prefix: &str) -> Result<(), String> {
+    if effort.is_empty() {
+        return Ok(());
+    }
+    let list = model_efforts(model);
+    let shown = model["model"].as_str().unwrap_or("?");
+    if list.is_empty() {
+        return Err(format!("{} The model {} has no effort field, so effort '{}' has no effect. Leave effort out for this model.", prefix, shown, effort));
+    }
+    if !list.contains(&effort) {
+        return Err(format!("{} The model {} accepts the efforts {}, not '{}'.", prefix, shown, list.join(", "), effort));
+    }
+    Ok(())
+}
+
+/// The model of a role for a stored role name of an agent (`worker`, `judge`, else `lead`).
+fn role_base(ctx: &Ctx, role: &str) -> Result<Value, String> {
+    let r = match role { "worker" => "worker", "judge" => "judge", _ => "lead" };
+    crate::route::model_for(ctx, r).cloned().ok_or_else(|| format!("No model is set for the role {}.", r))
+}
+
+/// Sets the model and the effort of one stored agent. `model` is a slot name, a model id or an object (see
+/// `resolve_model_setting`); `effort` is a level of the resulting model or "" to clear it. `model` "" clears the model.
+/// Refuses an unknown key and an effort the model does not accept, and says which levels it accepts.
+/// Config keys read: `main`, `weak`, `roles.<name>`. Stored in `agents.json` as `model_cfg` and `effort`.
+/// The desktop calls this with the person's choice; the tool `agent_set_model` calls it.
+pub fn set_model(ctx: &Ctx, name: &str, model: Option<&Value>, effort: Option<&str>) -> Result<String, String> {
+    let spec = load(ctx, name).ok_or_else(|| format!("NOT set. No stored agent '{}'.", name))?;
+    if model.is_none() && effort.is_none() {
+        return Err("NOT set. Give model, effort or both.".to_string());
+    }
+    let base = role_base(ctx, &spec.role).map_err(|e| format!("NOT set. {}", e))?;
+    let cur = entry_of(ctx, name).unwrap_or(Value::Null);
+    let stored_model: Value = match model {
+        Some(Value::String(s)) if s.trim().is_empty() => Value::Null,
+        Some(v) => {
+            resolve_model_setting(ctx, &base, v).map_err(|e| format!("NOT set. {} Slots: {}.", e, model_slots(ctx).join(", ")))?;
+            v.clone()
+        }
+        None => cur["model_cfg"].clone(),
+    };
+    let stored_effort: String = match effort {
+        Some(e) => e.trim().to_lowercase(),
+        None => cur["effort"].as_str().unwrap_or("").to_string(),
+    };
+    // The entry as it will be stored; the effort is checked against the model it gives.
+    let mut next = cur.clone();
+    next["model_cfg"] = stored_model.clone();
+    next["effort"] = json!("");
+    if model.is_some() { next["model"] = json!(""); }
+    let probe = apply_entry(ctx, &next, &base);
+    check_effort(&probe, &stored_effort, "NOT set.")?;
+    patch_entry(ctx, name, |e| {
+        e["model_cfg"] = stored_model.clone();
+        e["effort"] = json!(stored_effort);
+        if model.is_some() { e["model"] = json!(""); }
+    })?;
+    let shown = effective_model(ctx, name, &base);
+    Ok(format!("Set ${}: model={} ({}), effort={}.", name, shown["model"].as_str().unwrap_or("?"), shown["kind"].as_str().unwrap_or("claude-cli"),
+               if stored_effort.is_empty() { "default" } else { &stored_effort }))
 }
 
 /// The stored settings of one agent, without a goal. None when no agent of that name was stored.
@@ -1887,11 +2107,14 @@ fn run_steps_with_plan(
                 let step = &steps[i];
                 let member = format!("{}.{}", spec.name, step.name);
                 let role_label = crate::route::model_name(ctx, step.role);
-                let model = if !spec.model.is_empty() && step.role == "lead" {
-                    let mut m = crate::route::model_for(ctx, "lead")
+                let model = if step.role == "lead" && (!spec.model.is_empty() || has_model_override(ctx, &spec.name)) {
+                    let base = crate::route::model_for(ctx, "lead")
                         .cloned()
                         .unwrap_or_else(|| json!({"kind": "claude-cli"}));
-                    m["model"] = json!(spec.model);
+                    let mut m = effective_model(ctx, &spec.name, &base);
+                    if !spec.model.is_empty() {
+                        m = resolve_model_setting(ctx, &m, &json!(spec.model)).unwrap_or(m);
+                    }
                     m
                 } else {
                     match crate::route::model_for(ctx, step.role) {

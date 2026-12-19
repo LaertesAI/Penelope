@@ -353,6 +353,8 @@ pub fn expand(ctx: &Ctx, text: &str) -> Expanded {
 /// The lines about the memory map for a system prompt: waypoint names and counts, no note text. The shared memory
 /// comes first, because a rule of the person outranks a fact of the project.
 pub fn memory_index(ctx: &Ctx, max: usize) -> String {
+    // a file that the person changed in the shared folder is in the map before the index is read
+    let _ = crate::sharedmem::auto_sync(ctx);
     let shared = crate::memory::shared(ctx).index(max / 3);
     let local = Memory::open(&ctx.root).index(max - max / 3);
     let mut out = String::new();

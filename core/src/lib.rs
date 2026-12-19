@@ -95,6 +95,7 @@ pub mod logindex;
 pub mod mcpserv;
 pub mod mcpvet;
 pub mod memory;
+pub mod sharedmem;
 pub mod mitos;
 pub mod mitosbridge;
 pub mod mode;
