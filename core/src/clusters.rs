@@ -1260,7 +1260,10 @@ pub fn note_file(ctx: &Ctx, path: &Path, level: u8) {
     let mut map: serde_json::Map<String, Value> = fs::read_to_string(taint_path(ctx)).ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    map.insert(key, json!({"L": level.min(3), "hash": content_hash(&bytes)}));
+    let hash = content_hash(&bytes);
+    // The same bytes noted again keep the higher level: a later write of an unchanged file does not clean it.
+    let kept = map.get(&key).filter(|e| e["hash"].as_str() == Some(hash.as_str())).and_then(|e| e["L"].as_u64()).unwrap_or(0) as u8;
+    map.insert(key, json!({"L": level.max(kept).min(3), "hash": hash}));
     let _ = crate::fslock::write_atomic(&taint_path(ctx), Value::Object(map).to_string().as_bytes());
 }
 
@@ -6402,6 +6405,23 @@ that fails before the fix, and run cargo test for the billing module before you 
         let (ctx, dir) = ctx();
         assert!(parse_plan("} then {", &ctx).is_err());
         assert!(parse_plan("{", &ctx).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noting_unchanged_bytes_at_a_lower_level_keeps_the_higher_level() {
+        let dir = std::env::temp_dir().join(format!("penelope-taint-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir);
+        let file = dir.join("out.txt");
+        fs::write(&file, "from the web").unwrap();
+        note_file(&ctx, &file, 3);
+        note_file(&ctx, &file, 0);
+        assert_eq!(file_level(&ctx, &file), Some((3, true)));
+        fs::write(&file, "rewritten").unwrap();
+        note_file(&ctx, &file, 0);
+        assert_eq!(file_level(&ctx, &file), Some((0, true)));
         let _ = fs::remove_dir_all(&dir);
     }
 
