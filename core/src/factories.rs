@@ -1638,6 +1638,7 @@ fn help_text() -> String {
      /factory install NAME [--dry] [--yes]           show the timer; --yes writes and enables it\n\
      /factory run NAME                               run one factory now, no timer and no interface\n\
      /factory stop NAME                              stop the timer and remove its unit files\n\
+     /factory remove NAME                            stop it and delete the factory and its profile\n\
      /factory approve [NAME] yes|no                  answer the runs that wait for a yes, without the interface\n\
      /factory permissions NAME web=deny write=allow  what its runs may do (allow, ask, deny); --clear follows the settings\n\n\
      The timer starts `penelope cluster run --profile NAME GOAL` in the scheduler of this machine, so the factory\n\
@@ -1951,6 +1952,11 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if name.is_empty() { return Err("usage: penelope factory stop NAME".to_string()); }
             stop(ctx, &name)
         }
+        "remove" | "rm" | "delete" => {
+            let name = args.get(1).cloned().unwrap_or_default();
+            if name.is_empty() { return Err("usage: penelope factory remove NAME".to_string()); }
+            remove(ctx, &name)
+        }
         "context" => {
             let name = args.get(1).cloned().unwrap_or_default();
             if name.is_empty() {
@@ -2006,7 +2012,7 @@ pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
             set_permissions(ctx, &name, &merged)
         }
-        other => Err(format!("unknown factory command {}. The commands are new, templates, list, show, install, run, pause, resume, stop, approve, suggest and permissions.", other)),
+        other => Err(format!("unknown factory command {}. The commands are new, templates, list, show, install, run, pause, resume, stop, remove, approve, suggest, permissions, context and canary.", other)),
     }
 }
 
@@ -2773,6 +2779,18 @@ mod tests {
             assert!(new_factory(&ctx, "fresh", "base", Some("3h"), None, None, "check mail", false, false).is_err(), "{}", body);
             assert_eq!(fs::read_to_string(registry_path(&ctx)).unwrap(), body, "the file was replaced");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_factory_can_be_removed_from_the_command_line() {
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "gone", "base", Some("3h"), None, None, "check mail", false, false).unwrap();
+        assert!(dir.join(".penelope/clusters/profiles/gone.json").is_file());
+        assert!(cli(&ctx, &["remove".into()]).unwrap_err().contains("usage"));
+        assert_eq!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap(), "factory gone removed");
+        assert!(!exists(&ctx, "gone") && !dir.join(".penelope/clusters/profiles/gone.json").exists());
+        assert!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap_err().contains("no factory gone"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
