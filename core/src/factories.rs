@@ -602,7 +602,8 @@ fn sd_quote(text: &str) -> String {
     if text.is_empty() {
         return "\"\"".to_string();
     }
-    if !text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '%' | '$')) {
+    // A bare `;` word ends the command in systemd and starts a second one; in quotes it is an argument.
+    if text != ";" && !text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '%' | '$')) {
         return text.to_string();
     }
     let mut out = String::from("\"");
@@ -2791,6 +2792,17 @@ mod tests {
         assert_eq!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap(), "factory gone removed");
         assert!(!exists(&ctx, "gone") && !dir.join(".penelope/clusters/profiles/gone.json").exists());
         assert!(cli(&ctx, &["remove".into(), "gone".into()]).unwrap_err().contains("no factory gone"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_goal_of_one_semicolon_stays_one_argument_in_the_unit() {
+        assert_eq!(sd_quote(";"), "\";\"");
+        let (ctx, dir) = ctx();
+        new_factory(&ctx, "semi", "base", Some("3h"), None, None, ";", false, false).unwrap();
+        let f = find(&ctx, "semi").unwrap();
+        let service = &systemd_units(&ctx, &f)[0].body;
+        assert!(service.contains("ExecStart=") && service.contains("-- \";\"\n"), "{}", service);
         let _ = fs::remove_dir_all(&dir);
     }
 }
