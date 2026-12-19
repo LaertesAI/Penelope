@@ -190,7 +190,8 @@ fn env_level(text: Option<&str>, tool: &str) -> Option<Level> {
 
 /// The strictest level of the three layers. A tool without any field is `allow`.
 pub fn level(ctx: &Ctx, tool: &str) -> Level {
-    let env = std::env::var("PENELOPE_PERMISSIONS").ok();
+    // A value that is no UTF-8 is still set: read lossily, it fails to parse and denies.
+    let env = std::env::var_os("PENELOPE_PERMISSIONS").map(|v| v.to_string_lossy().into_owned());
     [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"]]
         .iter()
         .filter_map(|layer| layer_level(layer, tool))
