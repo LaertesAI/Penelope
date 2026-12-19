@@ -946,7 +946,11 @@ pub fn new_factory_spec(ctx: &Ctx, name: &str, base_name: &str, every: Option<&s
     }
     crate::runtime_ignore::ensure(&ctx.root);
     crate::clusters::profile_upsert(ctx, name, &value)?;
-    update(ctx, |all| all.push(f.clone()))?;
+    // The check at the top ran before the lock: two creations of one name both passed it. The lock decides.
+    let added = update(ctx, |all| if all.iter().any(|x| x.name == f.name) { false } else { all.push(f.clone()); true })?;
+    if !added {
+        return Err(format!("NOT created. factory {} exists. Stop it first or choose another name.", name));
+    }
     let mut out = format!("factory {} created. Its profile is .penelope/clusters/profiles/{}.json{}.\n", name, name,
                           if chosen { format!(" (copied from {}, chosen from the goal)", base.name) } else { String::new() });
     if yes {
@@ -2734,6 +2738,21 @@ mod tests {
         let _ = run(&run_ctx, "legacy-fac");
         assert_eq!(crate::workflows::runs(&run_ctx).len(), wf_before);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_processes_creating_the_same_name_leave_one_registry_entry() {
+        let (ctx, dir) = ctx();
+        let ctx = std::sync::Arc::new(ctx);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8).map(|_| {
+            let (ctx, gate) = (ctx.clone(), gate.clone());
+            std::thread::spawn(move || { gate.wait(); new_factory(&ctx, "twin", "base", Some("3h"), None, None, "check mail", false, false).is_ok() })
+        }).collect();
+        let created = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        let entries = load(&ctx).unwrap().iter().filter(|f| f.name == "twin").count();
+        assert_eq!((created, entries), (1, 1), "{} creations said yes, the registry holds {} entries", created, entries);
         let _ = fs::remove_dir_all(&dir);
     }
 }
