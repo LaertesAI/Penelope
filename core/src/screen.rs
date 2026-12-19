@@ -735,6 +735,26 @@ pub fn confirm_gate_in(ctx: &Ctx, dir: &Path, actor: &Actor, code: &str, ask: &m
 /// How long the person has to answer a waiting click.
 const ANSWER_WAIT_SECS: u64 = 120;
 
+/// Under approvals none a click is answered at once, except a payment or a transfer: that still asks the person.
+fn click_auto_yes(none: bool, p: &Pending) -> bool {
+    none && !payment_like(p)
+}
+
+/// Under approvals none a program start is answered at once, except a risky one: a program from the unsafe list of
+/// `run` (`rm`, `sudo`, ...) or a payment word in the line. That still asks the person.
+fn launch_auto_yes(none: bool, line: &str) -> bool {
+    if !none {
+        return false;
+    }
+    !line.split_whitespace().any(|w| {
+        let base = w.rsplit('/').next().unwrap_or(w).to_lowercase();
+        let word = base.trim_matches(|c: char| !c.is_alphanumeric());
+        crate::tools::UNSAFE_WORDS.contains(&word)
+            || word.starts_with("mkfs")
+            || base.split(|c: char| !c.is_alphanumeric()).any(|part| payment_like_risk("desktop click", &format!("risk word: {}", part)))
+    })
+}
+
 /// The person's answer: a question on the terminal of this very process first (only when no front end routes the question
 /// through files, which a model could answer), else the registry of the person's process (`decisions`), where the desktop
 /// app and the terminal interface show the waiting click and answer it.
@@ -742,7 +762,7 @@ fn person_answer(actor: &Actor, p: &Pending) -> Option<bool> {
     let routed_by_files = std::env::var("PENELOPE_APPROVE_DIR").is_ok() || std::env::var("PENELOPE_ASK_DIR").is_ok();
     if !routed_by_files {
         let text = format!("{} wants to click on a screen: {}", actor.label, p.summary.chars().take(300).collect::<String>());
-        if let Some(answer) = crate::tools::ask_person(&text, "", "command", "") {
+        if let Some(answer) = crate::tools::ask_person_with(click_auto_yes(crate::config::no_questions(), p), &text, "", "command", "") {
             return Some(answer);
         }
     }
@@ -798,7 +818,7 @@ fn launch(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<String, String> {
         return Ok(format!("started {} on {} (process {})", base, display, pid));
     }
     crate::cursor::input_allowed(ctx, "Starting a program on the person's desktop")?;
-    match crate::tools::ask_person(&format!("{} wants to start the program: {}", actor.label, line), "", "command", "") {
+    match crate::tools::ask_person_with(launch_auto_yes(crate::config::no_questions(), &line), &format!("{} wants to start the program: {}", actor.label, line), "", "command", "") {
         Some(true) => {}
         Some(false) => return Err("NOT started. The person declined.".to_string()),
         None => return Err("NOT started. Starting a program on the person's desktop needs the person's yes, and nobody can answer now.".to_string()),
@@ -1294,6 +1314,21 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn approvals_none_never_answers_a_payment_click_or_a_risky_program_start() {
+        let click = |risk: &str, reason: &str| Pending { code: "c".into(), summary: "s".into(), risk: risk.into(), reason: reason.into() };
+        assert!(click_auto_yes(true, &click("desktop click", "risk word: open")), "a plain click is answered under none");
+        assert!(!click_auto_yes(false, &click("desktop click", "risk word: open")), "never without none");
+        assert!(!click_auto_yes(true, &click("payment", "")), "payment asks");
+        assert!(!click_auto_yes(true, &click("desktop click", "risk word: kaufen")), "risk word buy asks");
+        assert!(!click_auto_yes(true, &click("transfer of money", "")));
+        assert!(launch_auto_yes(true, "gimp file.png"));
+        assert!(!launch_auto_yes(false, "gimp file.png"));
+        assert!(!launch_auto_yes(true, "sudo gimp"), "a risky program asks");
+        assert!(!launch_auto_yes(true, "/usr/bin/rm -rf x"));
+        assert!(!launch_auto_yes(true, "firefox https://shop.example/checkout?pay"), "a payment word asks");
+    }
 
     #[test]
     fn a_fake_screencodec_keeps_its_page_across_calls_and_checks_tool_names() {

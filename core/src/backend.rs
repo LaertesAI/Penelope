@@ -1860,7 +1860,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.cached_tokens += usage.cached;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
-        crate::cost::record_cached(ctx, "lead", m["model"].as_str().unwrap_or(""), usage.billed_in(), usage.tokens_out, usage.cached, 0);
+        crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             if matches!(&out, Err(e) if e == "stopped") {

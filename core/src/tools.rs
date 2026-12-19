@@ -21,7 +21,7 @@ const SAFE_SUB: &[(&str, &[&str])] = &[
     ("rustc", &["--version"]),
 ];
 /// Programs that never appear in a safe command, matched as a whole word (`skill` is not `kill`).
-const UNSAFE_WORDS: &[&str] = &["rm", "sudo", "mv", "dd", "chmod", "chown", "kill", "shutdown", "reboot"];
+pub(crate) const UNSAFE_WORDS: &[&str] = &["rm", "sudo", "mv", "dd", "chmod", "chown", "kill", "shutdown", "reboot"];
 /// The only redirections a safe command may hold outside quotes: they join streams and write no file.
 const SAFE_REDIRECTS: &[&str] = &["2>&1", "1>&2", ">&2", "2>/dev/null", "1>/dev/null", ">/dev/null"];
 
@@ -41,6 +41,8 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
                     open = false;
                 }
             }
+            // `$'...'` and `$"..."` have their own escape rules (`\'` stays inside); this parser would read them wrong.
+            (None, '$') if matches!(chars.clone().next(), Some('\'' | '"')) => return None,
             (None, '\'' | '"') => { quote = Some(c); cur.push(c); open = true; }
             (Some(q), c) if c == q => { quote = None; cur.push(c); }
             (None | Some('"'), '\\') if !cfg!(windows) => {
@@ -98,6 +100,7 @@ fn has_operator(word: &str) -> bool {
             (Some('\''), _) => {}
             (_, '`') => return true,
             (_, '$') if chars.peek() == Some(&'(') => return true,
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => return true,
             (None, '|' | ';' | '&' | '<' | '>') => return true,
             _ => {}
         }
@@ -176,6 +179,94 @@ pub fn is_safe(command: &str) -> bool {
         Some((_, subs)) => parts.next().map(|s| subs.contains(&s)).unwrap_or(false),
         None => true,
     }
+}
+
+/// Splits a command at top-level `;`, `&&`, `||`, `|` and newlines, outside quotes and backslash escapes. None when a lone
+/// `&` (background) or command substitution (`$(`, backtick outside single quotes) shows up. Empty pieces are dropped.
+fn split_chain(command: &str) -> Option<Vec<String>> {
+    let (mut pieces, mut cur, mut quote) = (Vec::new(), String::new(), None::<char>);
+    let mut chars = command.chars().peekable();
+    let mut prev = '\0';
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => { quote = None; cur.push(c); }
+            (Some('\''), _) => cur.push(c),
+            (Some(_), '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
+            (Some(_), '`') => return None,
+            (Some(_), '$') if chars.peek() == Some(&'(') => return None,
+            (Some(_), _) => cur.push(c),
+            (None, '\'' | '"') => { quote = Some(c); cur.push(c); }
+            (None, '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
+            (None, '`') => return None,
+            (None, '$') if chars.peek() == Some(&'(') => return None,
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => return None,
+            (None, ';' | '\n') => pieces.push(std::mem::take(&mut cur)),
+            (None, '|') => {
+                if chars.peek() == Some(&'|') { chars.next(); }
+                pieces.push(std::mem::take(&mut cur));
+            }
+            (None, '&') => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    pieces.push(std::mem::take(&mut cur));
+                } else if prev == '>' || chars.peek() == Some(&'>') {
+                    cur.push(c); // `2>&1` and `&>`: the piece goes to is_safe, which judges the redirect
+                } else {
+                    return None;
+                }
+            }
+            (None, _) => cur.push(c),
+        }
+        prev = c;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    pieces.push(cur);
+    Some(pieces.into_iter().filter(|p| !p.trim().is_empty()).collect())
+}
+
+/// The folder a `cd` names: a leading `~`, `$HOME` or `${HOME}` is the home folder, any other `$` is unknown.
+fn expand_home(dir: &str) -> Option<String> {
+    let home = crate::platform::home().display().to_string();
+    for prefix in ["$HOME", "${HOME}", "~"] {
+        if let Some(r) = dir.strip_prefix(prefix) {
+            if r.is_empty() || r.starts_with('/') {
+                let out = format!("{}{}", home, r);
+                return if out.contains('$') { None } else { Some(out) };
+            }
+        }
+    }
+    if dir.contains('$') { None } else { Some(dir.to_string()) }
+}
+
+/// Like `is_safe`, for a chain of read-only commands: `ls; echo ---; ls src`, `cd DIR && ls | head`. Each piece (split at
+/// `;`, `&&`, `||`, `|`, newline) must pass `is_safe`, be a `cd DIR` that `cd_ok` accepts (home markers expanded), or be a
+/// pure filter `tr` or `cut`. A lone `&` and command substitution fail the whole command. `is_safe` itself stays as it is:
+/// `run_policy` "safe" still uses it alone.
+pub fn is_safe_chain(command: &str, cd_ok: &dyn Fn(&str) -> bool) -> bool {
+    if command.chars().any(|c| c.is_control() && c != '\t' && c != '\n') {
+        return false;
+    }
+    let Some(pieces) = split_chain(command) else { return false };
+    if pieces.is_empty() {
+        return false;
+    }
+    pieces.iter().all(|piece| {
+        let piece = piece.trim();
+        if is_safe(piece) {
+            return true;
+        }
+        let Some(words) = shell_words(piece) else { return false };
+        if words.iter().any(|w| has_operator(w)) {
+            return false;
+        }
+        match words.first().map(String::as_str) {
+            Some("cd") => words.len() == 2 && expand_home(&unquote(&words[1])).map(|d| cd_ok(&d)).unwrap_or(false),
+            Some("tr") | Some("cut") => true,
+            _ => false,
+        }
+    })
 }
 
 static STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -396,6 +487,17 @@ fn next_run_id(ctx: &Ctx) -> u64 {
 /// folder in PENELOPE_APPROVE_DIR. The question is a file `ID.req` there, the answer a file `ID.ans` with `yes` or `no`.
 /// Without that folder nobody can answer: None. No answer within 120 seconds counts as no.
 pub fn ask_person(command: &str, cwd: &str, kind: &str, diff: &str) -> Option<bool> {
+    ask_person_with(crate::config::no_questions(), command, cwd, kind, diff)
+}
+
+/// `ask_person` with the "no questions" switch given: under config `"approvals": "none"` the answer is yes at once,
+/// logged in the approvals file with the source `auto`.
+pub fn ask_person_with(auto_yes: bool, command: &str, cwd: &str, kind: &str, diff: &str) -> Option<bool> {
+    if auto_yes {
+        let start = if cwd.is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(cwd) };
+        crate::ask::audit_at(&start, command, cwd, "yes", "auto");
+        return Some(true);
+    }
     if let Some(dir) = std::env::var("PENELOPE_APPROVE_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{}-{}", std::process::id(), nanos);
@@ -2976,5 +3078,71 @@ mod tests {
         let e = &usage["models"]["learn|weak-learn"];
         assert_eq!((e["calls"].as_u64(), e["in"].as_u64(), e["out"].as_u64()), (Some(2), Some(800), Some(6)), "learn and learn_tools are booked: {}", usage);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_person_says_yes_under_approvals_none_and_logs_it_as_auto() {
+        let dir = std::env::temp_dir().join(format!("penelope-autoyes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let cwd = dir.display().to_string();
+        for kind in ["command", "file", "human"] {
+            assert_eq!(ask_person_with(true, "rm -rf build", &cwd, kind, ""), Some(true), "{}", kind);
+        }
+        let log = fs::read_to_string(dir.join(".penelope/approvals.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        assert!(log.lines().all(|l| l.contains("\"source\":\"auto\"") && l.contains("\"answer\":\"yes\"")), "{}", log);
+        let _ = fs::remove_dir_all(&dir);
+        // the config switch is read from the settings; the process-wide flag is not touched here
+        assert!(crate::config::approvals_none(&serde_json::json!({"approvals": "none"})));
+        assert!(!crate::config::approvals_none(&serde_json::json!({"approvals": "ask"})));
+        assert!(!crate::config::approvals_none(&serde_json::json!({})));
+        let mut cfg = serde_json::json!({"approvals": "none", "run_policy": "ask", "edit_policy": "never"});
+        crate::config::force_policies(&mut cfg);
+        assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("all"), Some("all")));
+        let mut cfg = serde_json::json!({"run_policy": "ask", "edit_policy": "never"});
+        crate::config::force_policies(&mut cfg);
+        assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("ask"), Some("never")));
+    }
+
+    #[test]
+    fn ansi_c_and_locale_quotes_break_no_parser() {
+        let any = |_: &str| true;
+        for cmd in ["echo $'\\'' ; echo PWNED #'", "echo $\"\\\"\" ; echo PWNED #\"", "echo $'a'", "echo $\"a\"", "ls $'\\x2f'"] {
+            assert!(shell_words(cmd).is_none(), "shell_words {}", cmd);
+            assert!(!is_safe(cmd), "is_safe {}", cmd);
+            assert!(!is_safe_chain(cmd, &any), "is_safe_chain {}", cmd);
+            assert!(split_chain(cmd).is_none(), "split_chain {}", cmd);
+        }
+        assert!(has_operator("$'x'") && has_operator("$\"x\"") && has_operator("a$'x'"));
+        // inside quotes the pair is plain text
+        assert!(is_safe("echo \"$'\""), "double quotes hold $' as text");
+        assert!(is_safe("echo '$'"));
+        assert!(!has_operator("\"$'\"") && !has_operator("'$\"'"));
+        assert!(is_safe_chain("echo '$\"' ; ls", &any));
+    }
+
+    #[test]
+    fn a_redirect_with_ampersand_is_not_safe() {
+        let any = |_: &str| true;
+        assert!(!is_safe("echo a &> out"));
+        assert!(!is_safe_chain("echo a &> out", &any));
+        assert!(!is_safe_chain("ls; echo a &>> out", &any));
+        assert!(is_safe_chain("ls 2>&1 | head", &any));
+    }
+
+    #[test]
+    fn safe_chain_splits_outside_quotes_only() {
+        let any = |_: &str| true;
+        assert!(is_safe_chain("echo 'a;b'; ls", &any));
+        assert!(is_safe_chain("ls 2>&1 | head", &any));
+        assert!(is_safe_chain("ls && ls || ls", &any));
+        assert!(!is_safe_chain("ls &", &any));
+        assert!(!is_safe_chain("ls; echo \"$(id)\"", &any));
+        assert!(!is_safe_chain("", &any));
+        assert!(is_safe_chain("cd $HOME/x && ls", &|d: &str| d.ends_with("/x")));
+        assert!(!is_safe_chain("cd $HOME/x && ls", &|_: &str| false));
+        assert!(!is_safe_chain("cd $OTHER/x && ls", &any));
+        assert!(!is_safe("ls; ls"), "is_safe itself is unchanged");
     }
 }

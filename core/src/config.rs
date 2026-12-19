@@ -181,6 +181,28 @@ fn seed_from(home_config: &Path, root: &Path) -> bool {
 }
 
 pub fn load(root: &Path) -> Ctx {
+    let ctx = load_in(root, &crate::platform::penelope_home());
+    NO_QUESTIONS.store(approvals_none(&ctx.cfg), std::sync::atomic::Ordering::Relaxed);
+    ctx
+}
+
+/// The path of `config.json` in the home folder, the one config that may switch the questions off.
+fn home_config_path(home: &Path) -> PathBuf {
+    home.join("config.json")
+}
+
+/// True when the config file in `home` holds `"approvals": "none"`. A missing or broken file is false.
+fn home_none(home: &Path) -> bool {
+    fs::read_to_string(home_config_path(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| approvals_none(&v))
+        .unwrap_or(false)
+}
+
+/// `load` with the home folder given. `approvals` is read from the file in `home` only: a project config cannot set
+/// it, and a project load cannot clear it.
+fn load_in(root: &Path, home: &Path) -> Ctx {
     let redirected = state_dir(root);
     let root = redirected.as_path();
     crate::cursor::note_root(root);
@@ -192,11 +214,12 @@ pub fn load(root: &Path) -> Ctx {
             // Keys with a leading `_` exist only while a program runs (`_session`, `_policy_home`). A file, and so a
             // cloned project, cannot set them.
             // Untrusted project-level configs must never override global `onboarding` or `coop.api_base`.
-            let is_home = redirected == crate::platform::penelope_home();
+            let is_home = redirected == home;
             if let Value::Object(o) = &mut user {
                 o.retain(|k, _| !k.starts_with('_'));
                 if !is_home {
                     o.remove("onboarding");
+                    o.remove("approvals");
                     if let Some(Value::Object(coop_obj)) = o.get_mut("coop") {
                         coop_obj.remove("api_base");
                     }
@@ -207,7 +230,15 @@ pub fn load(root: &Path) -> Ctx {
     } else {
         let _ = fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
     }
-    apply_policy_env(&mut cfg);
+    // `approvals` comes from the home config only; a project sees it as set in memory.
+    if redirected == home {
+        if !approvals_none(&cfg) {
+            if let Value::Object(o) = &mut cfg { o.remove("approvals"); }
+        }
+    } else if home_none(home) {
+        cfg["approvals"] = json!("none");
+    }
+    settle_policies(&mut cfg, std::env::var("PENELOPE_RUN_POLICY").ok().as_deref(), std::env::var("PENELOPE_EDIT_POLICY").ok().as_deref());
     crate::i18n::configure(&cfg);
     let ctx = Ctx { root: root.to_path_buf(), cfg };
     crate::policy::configure(&ctx);
@@ -275,13 +306,90 @@ pub fn save_keys(ctx: &Ctx, keys: &[&str]) -> Result<(), String> {
 
 /// Writes every key of `ctx.cfg` that does not start with `_`, over the file. For a wizard that may change anything.
 pub fn save_persistent(ctx: &Ctx) -> Result<(), String> {
-    let keys: Vec<String> = ctx.cfg.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    let none = approvals_none(&ctx.cfg);
+    // `approvals` lives in the home config (`set_approvals_home`); under none the policies are "all" in memory only.
+    let keys: Vec<String> = ctx.cfg.as_object()
+        .map(|o| o.keys().filter(|k| k.as_str() != "approvals" && !(none && (*k == "run_policy" || *k == "edit_policy"))).cloned().collect())
+        .unwrap_or_default();
     let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     save_keys(ctx, &refs)
 }
 
 /// A child process can be pinned to the policies of its parent. The claude-cli path starts a fresh
 /// `penelope mcp` that would otherwise read `run_policy: all` from disk and ignore the workflow's safe ctx.
+static NO_QUESTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when the settings hold `"approvals": "none"`: Penelope never asks for approval. Any other value or none is today's behavior.
+pub fn approvals_none(cfg: &Value) -> bool {
+    cfg["approvals"].as_str().map(str::trim) == Some("none")
+}
+
+/// True when the settings this process loaded or saved last switch the questions off. `ask_person` has no ctx, so
+/// `load` and `save_settings` leave the answer here. No environment variable can switch it on: a command the model
+/// runs could otherwise start a child Penelope that never asks.
+pub fn no_questions() -> bool {
+    NO_QUESTIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Under approvals "none" both policies are "all"; the permission levels `deny` stay. The desktop calls this after it
+/// changed the settings in memory.
+pub fn apply_approvals(cfg: &mut Value) {
+    NO_QUESTIONS.store(approvals_none(cfg), std::sync::atomic::Ordering::Relaxed);
+    force_policies(cfg);
+}
+
+pub(crate) fn force_policies(cfg: &mut Value) {
+    if approvals_none(cfg) {
+        cfg["run_policy"] = serde_json::json!("all");
+        cfg["edit_policy"] = serde_json::json!("all");
+    }
+}
+
+/// Switches the questions off or on in the home config (`~/.penelope/config.json`), the only config `approvals` is
+/// read from, and applies the flag to this process. On: `"approvals": "none"` is written. Off: the key is removed.
+/// Written under the config lock, atomically. The policies are not written. The desktop calls this.
+pub fn set_approvals_home(none: bool) -> Result<(), String> {
+    set_approvals_at(&crate::platform::penelope_home(), none)?;
+    NO_QUESTIONS.store(none, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+pub(crate) fn set_approvals_at(home: &Path, none: bool) -> Result<(), String> {
+    let path = home_config_path(home);
+    let _ = fs::create_dir_all(home);
+    let _lock = crate::fslock::Lock::take(home, "config.lock")?;
+    let mut disk = match fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => v,
+            _ => return Err("NOT saved. config.json is not a JSON object; fix or remove it first.".to_string()),
+        },
+        Err(_) => json!({}),
+    };
+    if let Some(obj) = disk.as_object_mut() {
+        if none { obj.insert("approvals".to_string(), json!("none")); } else { obj.remove("approvals"); }
+    }
+    let text = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::fslock::write_atomic(&path, text.as_bytes()).map_err(|e| format!("NOT saved. {}", e))
+}
+
+/// After the questions come back on: `run_policy` and `edit_policy` in memory are read again from `root/config.json`
+/// (the defaults where the file has none), then pinned child policies apply.
+pub fn restore_policies(cfg: &mut Value, root: &Path) {
+    let disk: Value = fs::read_to_string(root.join("config.json")).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let def = default_config();
+    for k in ["run_policy", "edit_policy"] {
+        cfg[k] = disk.get(k).filter(|v| v.is_string()).cloned().unwrap_or_else(|| def[k].clone());
+    }
+    apply_policy_env(cfg);
+}
+
+/// Approvals first, then the pinned child policies: a pinned policy wins over "all" from approvals none.
+fn settle_policies(cfg: &mut Value, run: Option<&str>, edit: Option<&str>) {
+    force_policies(cfg);
+    apply_policy(cfg, run, edit);
+}
+
 fn apply_policy_env(cfg: &mut Value) {
     let run = std::env::var("PENELOPE_RUN_POLICY").ok();
     let edit = std::env::var("PENELOPE_EDIT_POLICY").ok();
@@ -483,5 +591,91 @@ mod save_tests {
             let anc_ctx = Ctx { root: anc.join(".penelope"), cfg: default_config() };
             assert_eq!(workspace_root(&anc_ctx), cur);
         }
+    }
+}
+
+#[cfg(test)]
+mod approvals_tests {
+    use super::*;
+
+    fn base(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("penelope-appr-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn project(base: &Path, cfg: &str) -> PathBuf {
+        let p = base.join("proj");
+        fs::create_dir_all(p.join(".git")).unwrap();
+        fs::create_dir_all(p.join(".penelope")).unwrap();
+        fs::write(p.join(".penelope/config.json"), cfg).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_project_config_cannot_switch_the_questions_off() {
+        let b = base("proj-sets");
+        let home = b.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.json"), r#"{"run_policy": "safe"}"#).unwrap();
+        let p = project(&b, r#"{"approvals": "none", "run_policy": "ask"}"#);
+        let ctx = load_in(&p, &home);
+        assert!(!approvals_none(&ctx.cfg), "{}", ctx.cfg["approvals"]);
+        assert_eq!(ctx.cfg["run_policy"], "ask", "the policies stay as the project set them");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_project_load_without_the_key_keeps_the_home_none_and_a_project_with_it_cannot_clear_it() {
+        let b = base("home-none");
+        let home = b.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.json"), r#"{"approvals": "none", "run_policy": "safe"}"#).unwrap();
+        for text in [r#"{"run_policy": "safe"}"#, r#"{"approvals": "ask", "edit_policy": "never"}"#] {
+            let p = project(&b, text);
+            let ctx = load_in(&p, &home);
+            assert!(approvals_none(&ctx.cfg), "home none holds in memory: {}", text);
+            assert_eq!((ctx.cfg["run_policy"].as_str(), ctx.cfg["edit_policy"].as_str()), (Some("all"), Some("all")));
+        }
+        assert!(home_none(&home));
+        // the project files stay as they were: no policy "all" written
+        let on_disk = fs::read_to_string(b.join("proj/.penelope/config.json")).unwrap();
+        assert!(!on_disk.contains("\"all\""), "{}", on_disk);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn the_home_config_sets_and_clears_none_and_writes_no_policy() {
+        let b = base("home-set");
+        let home = b.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.json"), r#"{"run_policy": "ask", "keep": 1}"#).unwrap();
+        set_approvals_at(&home, true).unwrap();
+        assert!(home_none(&home));
+        let ctx = load_in(&home, &home);
+        assert!(approvals_none(&ctx.cfg) && ctx.cfg["run_policy"] == "all");
+        let disk: Value = serde_json::from_str(&fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+        assert_eq!((disk["run_policy"].as_str(), disk["keep"].as_i64()), (Some("ask"), Some(1)));
+        assert!(disk.get("edit_policy").is_none());
+        // save_persistent under none writes neither policy nor approvals
+        save_persistent(&ctx).unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+        assert_eq!(disk["run_policy"], "ask", "{}", disk);
+        assert_eq!(disk["approvals"], "none");
+        set_approvals_at(&home, false).unwrap();
+        assert!(!home_none(&home));
+        let disk: Value = serde_json::from_str(&fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+        assert!(disk.get("approvals").is_none());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_pinned_child_policy_wins_over_none() {
+        // the order `load_in` uses
+        let mut cfg = default_config();
+        cfg["approvals"] = json!("none");
+        settle_policies(&mut cfg, Some("safe"), None);
+        assert_eq!((cfg["run_policy"].as_str(), cfg["edit_policy"].as_str()), (Some("safe"), Some("all")));
     }
 }

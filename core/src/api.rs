@@ -163,6 +163,7 @@ pub fn settings_json(ctx: &Ctx) -> Value {
         "run_policy": ctx.cfg["run_policy"].as_str().unwrap_or("safe"),
         "edit_policy": ctx.cfg["edit_policy"].as_str().unwrap_or("ask"),
         "access": crate::access::rows(&ctx.cfg),
+        "approvals": if crate::config::approvals_none(&ctx.cfg) { "none" } else { "ask" },
         "eurykleia": ctx.cfg["eurykleia"].as_str().unwrap_or("on"),
         "delegate": ctx.cfg["delegate"].as_str().unwrap_or("auto"),
         "mode": ctx.cfg["mode"].as_str().unwrap_or("auto"),
@@ -208,6 +209,14 @@ fn number_field(key: &str, value: &Value) -> Result<Value, String> {
 /// sets are then not taken from the patch, so a panel that sends every field cannot keep `power` policies under
 /// `safe`. Nothing is written when one field is wrong.
 pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
+    save_settings_in(ctx, patch, &crate::platform::penelope_home())?;
+    crate::config::apply_approvals(&mut ctx.cfg);
+    Ok(())
+}
+
+/// `save_settings` with the home folder given. `approvals` is written to the config of that folder only, never to
+/// the project config: a project cannot switch the questions off.
+fn save_settings_in(ctx: &mut Ctx, patch: &Value, home: &std::path::Path) -> Result<(), String> {
     let allowed = [
         "sandbox",
         "run_policy",
@@ -217,6 +226,13 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
         "route",
         "test_command",
     ];
+    let was_none = crate::config::approvals_none(&ctx.cfg);
+    let new_approvals = match patch.get("approvals") {
+        None => None,
+        Some(Value::Null) => Some(false),
+        Some(Value::String(s)) => Some(s.trim() == "none"),
+        Some(_) => return Err("approvals must be a string".to_string()),
+    };
     let numbers = ["monthly_budget_eur", "session_budget_eur", "eur_per_usd"];
     let mut cfg = ctx.cfg.clone();
     let new_mode = match patch.get("mode") {
@@ -279,10 +295,26 @@ pub fn save_settings(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     }
     // Only the keys this screen may change are written, under the lock; every other key on disk stays as it is.
     let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
-    crate::config::save_keys(&copy, &["sandbox", "run_policy", "edit_policy", "eurykleia", "delegate", "route", "test_command",
-                                      "monthly_budget_eur", "session_budget_eur", "eur_per_usd", "prices", "mode", "auto_learn",
-                                      "privacy", "agent_verify"])?;
+    let mut keys = vec!["sandbox", "run_policy", "edit_policy", "eurykleia", "delegate", "route", "test_command",
+                        "monthly_budget_eur", "session_budget_eur", "eur_per_usd", "prices", "mode", "auto_learn",
+                        "privacy", "agent_verify"];
+    // Under approvals "none" the policies are "all" in memory only. They are written when the patch sets them itself.
+    if crate::config::approvals_none(&ctx.cfg) {
+        let own = |k: &str| patch.get(k).map(|v| !v.is_null()).unwrap_or(false);
+        if !own("run_policy") && !own("access") && !own("mode") { keys.retain(|k| *k != "run_policy"); }
+        if !own("edit_policy") && !own("access") && !own("mode") { keys.retain(|k| *k != "edit_policy"); }
+    }
+    crate::config::save_keys(&copy, &keys)?;
+    if let Some(none) = new_approvals {
+        crate::config::set_approvals_at(home, none)?;
+        if none { cfg["approvals"] = json!("none"); } else if let Some(o) = cfg.as_object_mut() { o.remove("approvals"); }
+    }
     ctx.cfg = cfg;
+    crate::config::force_policies(&mut ctx.cfg);
+    // Out of none: the policies in memory were "all"; they come back from the file.
+    if was_none && !crate::config::approvals_none(&ctx.cfg) {
+        crate::config::restore_policies(&mut ctx.cfg, &ctx.root);
+    }
     Ok(())
 }
 
@@ -672,6 +704,44 @@ pub fn screen_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn approvals_dirs(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("penelope-api-appr-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("home")).unwrap();
+        std::fs::create_dir_all(base.join("proj")).unwrap();
+        (base.join("proj"), base.join("home"))
+    }
+
+    #[test]
+    fn the_settings_show_the_approvals_value() {
+        let mut ctx = Ctx { root: std::env::temp_dir(), cfg: crate::config::default_config() };
+        assert_eq!(settings_json(&ctx)["approvals"], "ask");
+        ctx.cfg["approvals"] = json!("none");
+        assert_eq!(settings_json(&ctx)["approvals"], "none");
+    }
+
+    #[test]
+    fn leaving_approvals_none_brings_the_policies_back_from_the_file() {
+        let (proj, home) = approvals_dirs("leave");
+        std::fs::write(proj.join("config.json"), r#"{"run_policy": "ask", "edit_policy": "never"}"#).unwrap();
+        let mut ctx = Ctx { root: proj.clone(), cfg: crate::config::default_config() };
+        ctx.cfg["run_policy"] = json!("ask");
+        ctx.cfg["edit_policy"] = json!("never");
+        save_settings_in(&mut ctx, &json!({"approvals": "none"}), &home).unwrap();
+        assert_eq!((ctx.cfg["run_policy"].as_str(), ctx.cfg["edit_policy"].as_str()), (Some("all"), Some("all")));
+        let home_cfg = std::fs::read_to_string(home.join("config.json")).unwrap();
+        assert!(home_cfg.contains("\"approvals\": \"none\""), "{}", home_cfg);
+        let proj_cfg = std::fs::read_to_string(proj.join("config.json")).unwrap();
+        assert!(!proj_cfg.contains("approvals") && !proj_cfg.contains("\"all\""), "the project file gets neither: {}", proj_cfg);
+        save_settings_in(&mut ctx, &json!({"sandbox": "bwrap"}), &home).unwrap();
+        let proj_cfg = std::fs::read_to_string(proj.join("config.json")).unwrap();
+        assert!(!proj_cfg.contains("\"all\""), "no policy all on disk under none: {}", proj_cfg);
+        save_settings_in(&mut ctx, &json!({"approvals": "ask"}), &home).unwrap();
+        assert_eq!((ctx.cfg["run_policy"].as_str(), ctx.cfg["edit_policy"].as_str()), (Some("ask"), Some("never")), "{}", ctx.cfg);
+        assert!(!std::fs::read_to_string(home.join("config.json")).unwrap().contains("approvals"));
+        let _ = std::fs::remove_dir_all(proj.parent().unwrap());
+    }
 
     #[test]
     fn the_settings_patch_refuses_a_bad_price_and_keeps_keys_out() {

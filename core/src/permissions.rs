@@ -298,6 +298,8 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
             Ok(())
         }
         Level::Deny => Err(format!("NOT called. {} is switched off ({} is deny). Do the task without it or tell the person; /permissions changes it.", tool, where_set())),
+        // Config `approvals` "none": questions disappear, a configured deny above stays.
+        Level::Ask if crate::config::approvals_none(&ctx.cfg) => Ok(()),
         Level::Ask => {
             let key = grant_key(judged);
             if session_has(ctx, &key) {
@@ -784,5 +786,18 @@ mod tests {
         assert_eq!(v["tools"]["run"], json!("deny"));
         assert!(v.get("write").is_none());
         assert!(env_value(&ctx("none", json!({}))).is_none());
+    }
+
+    #[test]
+    fn approvals_none_turns_ask_into_yes_but_deny_still_denies() {
+        let mut c = ctx("noq", json!({"web": "ask", "tools": {"fetch": "deny"}}));
+        reset_session();
+        let refuse = |_: &[crate::ask::Question]| -> Reply { panic!("no question under approvals none") };
+        assert!(gate_with(&c, "web_search", &json!({}), true, &answer(NO)).is_err(), "ask with a no answer refuses today");
+        c.cfg["approvals"] = json!("none");
+        assert!(gate_with(&c, "web_search", &json!({}), true, &refuse).is_ok());
+        assert!(gate_with(&c, "web_search", &json!({}), false, &refuse).is_ok());
+        assert!(gate_with(&c, "fetch", &json!({}), true, &refuse).is_err(), "an explicit deny stays");
+        reset_session();
     }
 }

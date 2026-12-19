@@ -816,7 +816,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             && !is_cancelled()
             && matches!(&out, Err(e) if !e.starts_with("stopped after ") && e != "stopped");
         let out = if needs_escalate {
-            crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
+            crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
             prior_in += usage.tokens_in;
             prior_out += usage.tokens_out;
             prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
@@ -865,6 +865,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                     crate::llm::Piece::Usage { .. } => {}
                 })) {
                     Ok(reply) => {
+                        if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
                         usage.tokens_in += reply.tokens_in;
                         usage.cache_read_in += reply.cache_read_in;
                         usage.cache_write_in += reply.cache_write_in;
@@ -901,7 +902,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         }
         report.tokens_in = tri_in + prior_in + usage.tokens_in;
         report.tokens_out = tri_out + prior_out + usage.tokens_out;
-        crate::cost::record(ctx, role, &active_model_name, usage.tokens_in, usage.tokens_out);
+        crate::cost::record(ctx, role, &usage.model_name(&active_model_name), usage.tokens_in, usage.tokens_out);
         prior_eur += crate::cost::euro_for(ctx, &active_model_name, usage.tokens_in, usage.tokens_out).unwrap_or(0.0);
         match &out {
             Ok(_) => {

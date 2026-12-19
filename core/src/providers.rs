@@ -441,7 +441,8 @@ const OPENCODE_MODELS: &[Model] = &[
     Model { id: "glm-5.3", label: "GLM-5.3", efforts: &["low", "high", "max"] },
     Model { id: "glm-5.3-flash", label: "GLM-5.3 Flash", efforts: &["low", "high", "max"] },
     Model { id: "grok-4.7", label: "Grok 4.7", efforts: &["low", "medium", "high", "xhigh"] },
-    Model { id: "muse-spark-1.3-contributor", label: "Muse Spark 1.3", efforts: &["minimal", "low", "medium", "high", "xhigh"] },
+    Model { id: "muse-ember-1.1", label: "Muse Ember 1.1", efforts: &["minimal", "low", "medium", "high", "xhigh"] },
+    Model { id: "muse-spark-1.3-contributor", label: "Muse Spark 1.3 (deprecated, use Muse Ember 1.1)", efforts: &["minimal", "low", "medium", "high", "xhigh"] },
     Model { id: "gpt-6-luna", label: "GPT-6 Luna", efforts: &["none", "low", "medium", "high", "xhigh", "max"] },
     Model { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", efforts: &["none", "low", "medium", "high", "xhigh", "max"] },
     Model { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", efforts: &["low", "medium", "high", "xhigh", "max"] },
@@ -581,6 +582,20 @@ fn info(value: &Value) -> Option<ModelInfo> {
         .or_else(|| value["efforts"].as_array()).map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect()).unwrap_or_default();
     if efforts.is_empty() { efforts = efforts_of_static(value["owned_by"].as_str().unwrap_or(""), id).iter().map(|e| e.to_string()).collect(); }
     Some(ModelInfo { id: id.to_string(), label: label.to_string(), efforts })
+}
+
+/// True when `id` is a model of `provider`: in the static table, the provider's example model, or the cached list in
+/// `models/PROVIDER.json` under any of `roots`.
+pub fn model_known(provider: &str, id: &str, roots: &[std::path::PathBuf]) -> bool {
+    if models(provider).iter().any(|m| m.id == id) || get(provider).map(|p| p.model == id).unwrap_or(false) {
+        return true;
+    }
+    let safe: String = provider.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    roots.iter().any(|root| {
+        let v: Value = fs::read_to_string(root.join("models").join(format!("{}.json", safe))).ok()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        v["models"].as_array().map(|a| a.iter().filter_map(info).any(|m| m.id == id)).unwrap_or(false)
+    })
 }
 
 /// The cached list. It is shown at once when the model screen opens, while the provider is asked in the background.
