@@ -297,7 +297,9 @@ impl Cron {
             if f.is_star() {
                 return "*".to_string();
             }
-            if let Some((start, step)) = f.lone_step() {
+            // systemd refuses a step that leaves one value (`00/60`, `01/31`), and `*-01/5-01` loads but never elapses.
+            // Those fields are written out as a list.
+            if let Some((start, step)) = f.lone_step().filter(|_| f.values().len() > 1 && !std::ptr::eq(f, &self.month)) {
                 return format!("{:02}/{}", start, step);
             }
             f.values().iter().map(|v| format!("{:02}", v)).collect::<Vec<_>>().join(",")
@@ -410,6 +412,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_that_systemd_cannot_follow_is_written_as_a_list() {
+        // systemd-analyze: `*:00/60` and `01/31` fail to parse, `*-01/5-01` parses but never elapses.
+        assert_eq!(parse("*/100 * * * *").unwrap().systemd(), "*-*-* *:00:00");
+        assert_eq!(parse("0 */24 * * *").unwrap().systemd(), "*-*-* 00:00:00");
+        assert_eq!(parse("0 0 */31 * *").unwrap().systemd(), "*-*-01 00:00:00");
+        assert_eq!(parse("0 0 1 */5 *").unwrap().systemd(), "*-01,06,11-01 00:00:00");
+        assert_eq!(parse("*/15 * * * *").unwrap().systemd(), "*-*-* *:00/15:00");
+    }
+
+    #[test]
     fn the_next_run_follows_the_calendar_and_skips_the_weekend() {
         let weekdays = parse("0 9 * * 1-5").unwrap();
         assert_eq!(weekdays.next_after(1_796_119_200), Some(1_796_202_000));          // Tue 10:00 -> Wed 09:00
@@ -464,7 +476,7 @@ mod tests {
             ("30 6,18 * * 1,3,5", "Mon,Wed,Fri *-*-* 06,18:30:00"),
             ("0 0 1,15 1,6 *", "*-01,06-01,15 00:00:00"),
             ("0 0 1/2 * *", "*-*-01/2 00:00:00"),
-            ("0 0 * 3/3 *", "*-03/3-* 00:00:00"),
+            ("0 0 * 3/3 *", "*-03,06,09,12-* 00:00:00"),   // month steps are listed: systemd loops forever on `*-01/5-01`
             ("0 8 * * sun", "Sun *-*-* 08:00:00"),
             ("0 8 * * 0,6", "Sat,Sun *-*-* 08:00:00"),
             ("10-50/20 9 * * *", "*-*-* 09:10,30,50:00"),
