@@ -168,11 +168,24 @@ fn spawn(name: &str, server: &Value, signature: String) -> Result<Server, String
     let list_changed = Arc::new(AtomicBool::new(false));
     let changed_flag = list_changed.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
+        let mut reader = BufReader::new(stdout);
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            raw.clear();
+            // A line that is not UTF-8 is lost alone; it does not end the reader and with it the session.
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&raw);
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
             if v["method"].as_str() == Some("notifications/tools/list_changed") {
                 changed_flag.store(true, Ordering::SeqCst);
+                continue;
+            }
+            // A message with a method is a request or notice of the server, even when its id equals ours; only a
+            // message with a result or an error answers one of our requests.
+            if v.get("method").is_some() || (v.get("result").is_none() && v.get("error").is_none()) {
                 continue;
             }
             let Some(id) = v["id"].as_u64() else { continue };
@@ -1393,6 +1406,53 @@ for line in sys.stdin:
         // The dead process is not kept: the second call gets the same clear answer instead of a hang.
         let second = call(&ctx, "dead", "echo", &json!({})).unwrap_err();
         assert!(second.contains("dead"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_from_the_server_with_the_same_id_is_not_taken_as_the_answer() {
+        let dir = temp("srvreq");
+        // Before each answer the server sends a request of its own that carries the id of the pending request.
+        let script = server_script(&dir, r#"#!/usr/bin/env python3
+import sys, json
+def send(o): print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    send({"jsonrpc": "2.0", "id": m["id"], "method": "roots/list", "params": {}})
+    if m["method"] == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}})
+    elif m["method"] == "tools/list":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "t", "description": "d"}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": "real answer"}]}})
+"#);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(crate::plugins::mcp_add(&ctx, "srvreq", PYTHON, &[script.display().to_string()], true).contains("srvreq added"));
+        assert_eq!(call(&ctx, "srvreq", "t", &json!({})).unwrap(), "real answer");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_with_invalid_utf8_from_the_server_does_not_end_the_session() {
+        let dir = temp("badutf");
+        let script = server_script(&dir, r#"#!/usr/bin/env python3
+import sys, json
+def send(o): print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    sys.stdout.buffer.write(b"\xff\xfe not json\n"); sys.stdout.flush()
+    if m["method"] == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}})
+    elif m["method"] == "tools/list":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "t", "description": "d"}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": "still alive"}]}})
+"#);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        assert!(crate::plugins::mcp_add(&ctx, "badutf", PYTHON, &[script.display().to_string()], true).contains("badutf added"));
+        assert_eq!(call(&ctx, "badutf", "t", &json!({})).unwrap(), "still alive");
         let _ = fs::remove_dir_all(&dir);
     }
 

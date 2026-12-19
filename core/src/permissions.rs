@@ -175,15 +175,27 @@ fn layer_level(layer: &Value, tool: &str) -> Option<Level> {
     group_of(tool).and_then(|g| Level::from_value(&layer[g.key]))
 }
 
-fn env_layer() -> Value {
-    std::env::var("PENELOPE_PERMISSIONS").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+/// The level the parent set for this tool in `PENELOPE_PERMISSIONS`. The parent only narrows, so a value this child
+/// cannot read must not widen it: a value that is no JSON object denies every tool, and a level word this child does
+/// not know counts as deny.
+fn env_level(text: Option<&str>, tool: &str) -> Option<Level> {
+    let text = text?;
+    let layer = match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() => v,
+        _ => return Some(Level::Deny),
+    };
+    let pick = |v: &Value| if v.is_null() { None } else { Some(Level::from_value(v).unwrap_or(Level::Deny)) };
+    pick(&layer["tools"][tool]).or_else(|| group_of(tool).and_then(|g| pick(&layer[g.key])))
 }
 
 /// The strictest level of the three layers. A tool without any field is `allow`.
 pub fn level(ctx: &Ctx, tool: &str) -> Level {
-    [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"], &env_layer()]
+    // A value that is no UTF-8 is still set: read lossily, it fails to parse and denies.
+    let env = std::env::var_os("PENELOPE_PERMISSIONS").map(|v| v.to_string_lossy().into_owned());
+    [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"]]
         .iter()
         .filter_map(|layer| layer_level(layer, tool))
+        .chain(env_level(env.as_deref(), tool))
         .max()
         .unwrap_or(Level::Allow)
 }
@@ -514,7 +526,7 @@ pub fn report(ctx: &Ctx) -> String {
             out.push_str(&format!("{:<14} {}\n", tool, v.as_str().unwrap_or("?")));
         }
     }
-    if ctx.cfg["_scope_permissions"].is_object() || !env_layer().is_null() {
+    if ctx.cfg["_scope_permissions"].is_object() || std::env::var_os("PENELOPE_PERMISSIONS").is_some() {
         out.push_str("\nA profile or the parent process narrows these for this run.\n");
     }
     out.push_str("\n/permissions GROUP allow|ask|deny · /permissions tools.NAME allow|ask|deny · /permissions tools.NAME unset · /permissions reset forgets the yes of this session\n");
@@ -614,6 +626,19 @@ pub fn env_value(ctx: &Ctx) -> Option<String> {
 mod tests {
     use super::*;
     use crate::ask::{Answer, Reply};
+
+    #[test]
+    fn a_permissions_value_the_child_cannot_read_denies_instead_of_allowing() {
+        let tool = GROUPS[0].tools[0];
+        let key = GROUPS[0].key;
+        assert_eq!(env_level(None, tool), None);
+        assert_eq!(env_level(Some("{not json"), tool), Some(Level::Deny));
+        assert_eq!(env_level(Some("[1]"), tool), Some(Level::Deny));
+        assert_eq!(env_level(Some(&json!({key: "denny"}).to_string()), tool), Some(Level::Deny));
+        assert_eq!(env_level(Some(&json!({"tools": {tool: 7}}).to_string()), tool), Some(Level::Deny));
+        assert_eq!(env_level(Some(&json!({key: "ask"}).to_string()), tool), Some(Level::Ask));
+        assert_eq!(env_level(Some("{}"), tool), None);
+    }
 
     fn ctx(name: &str, perms: Value) -> Ctx {
         let dir = std::env::temp_dir().join(format!("penelope-perms-{}-{}", name, std::process::id()));

@@ -115,7 +115,7 @@ fn events(ctx: &Ctx) -> Arc<Vec<Value>> {
         }
     }
     let read: HashSet<String> = read_ids(ctx).into_iter().collect();
-    let rows: Vec<Value> = fs::read_to_string(path(ctx)).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    let rows: Vec<Value> = read_text(&path(ctx)).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v["id"].is_string()).map(|mut v| {
             let is_read = v["read"].as_bool().unwrap_or(false) || v["id"].as_str().map(|id| read.contains(id)).unwrap_or(false);
             v["read"] = json!(is_read);
@@ -126,6 +126,21 @@ fn events(ctx: &Ctx) -> Arc<Vec<Value>> {
         cache.get_or_insert_with(HashMap::new).insert(path(ctx), (stamp, rows.clone()));
     }
     rows
+}
+
+/// The text of a file with every byte that is no UTF-8 replaced, so one damaged line cannot hide the others.
+fn read_text(p: &Path) -> String {
+    fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
+/// The last byte of a file, None when it is missing or empty.
+fn last_byte(p: &Path) -> Option<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(p).ok()?;
+    f.seek(SeekFrom::End(-1)).ok()?;
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b).ok()?;
+    Some(b[0])
 }
 
 fn read_ids(ctx: &Ctx) -> Vec<String> {
@@ -194,9 +209,11 @@ fn push_with(ctx: &Ctx, kind: &str, title: &str, text: &str, session: &str, from
     {
         let _lock = crate::fslock::Lock::take(&ctx.root, "inbox.lock")?;
         use std::io::Write;
+        let torn = last_byte(&path(ctx)).map(|c| c != b'\n').unwrap_or(false);
         let mut file = fs::OpenOptions::new().create(true).append(true).open(path(ctx)).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
         // One write of the whole line: with O_APPEND it lands in one piece even beside a writer that holds no lock.
-        file.write_all(format!("{}\n", event).as_bytes()).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
+        // A last line that lost its newline (a writer died in it) gets one first, so the new event stays a line of its own.
+        file.write_all(format!("{}{}\n", if torn { "\n" } else { "" }, event).as_bytes()).map_err(|e| format!("cannot write inbox.jsonl: {}", e))?;
         drop(file);
         invalidate(ctx);
         if fs::metadata(path(ctx)).map(|m| m.len()).unwrap_or(0) > COUNT_ABOVE_BYTES {
@@ -245,7 +262,7 @@ fn eligible_for_broadcast(e: &Value, s: &Value) -> bool {
 /// that its session has not received, and an unread event younger than 7 days. Of the other events the newest stay.
 /// The caller holds the lock.
 fn rotate(ctx: &Ctx) {
-    let Ok(text) = fs::read_to_string(path(ctx)) else { return };
+    let text = read_text(&path(ctx));
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() <= MAX_LINES {
         return;
@@ -350,7 +367,7 @@ pub fn clear(ctx: &Ctx) -> usize {
     let Ok(_lock) = crate::fslock::Lock::take(&ctx.root, "inbox.lock") else { return 0 };
     let all = events(ctx);
     let open = undelivered_ids(ctx, &all);
-    let Ok(text) = fs::read_to_string(path(ctx)) else { return 0 };
+    let text = read_text(&path(ctx));
     let mut kept: Vec<&str> = Vec::new();
     let mut deleted = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -742,6 +759,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penelope-inbox-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn a_torn_last_line_does_not_swallow_the_next_event() {
+        let (ctx, dir) = ctx("torn");
+        fs::create_dir_all(&ctx.root).unwrap();
+        // A writer died in the middle of a line: no closing brace, no newline.
+        fs::write(ctx.root.join("inbox.jsonl"), "{\"id\":\"1-1\",\"kind\":\"cluster_done\",\"tit").unwrap();
+        let e = push(&ctx, "factory_done", "after the tear", "x", "", "", "").unwrap();
+        let rows = list(&ctx, false, None, 10);
+        assert!(rows.iter().any(|r| r["id"] == e["id"]), "the new event was glued to the torn line: {:?}", rows);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_byte_that_is_no_utf8_does_not_hide_the_whole_inbox() {
+        let (ctx, dir) = ctx("utf8");
+        let a = push(&ctx, "factory_done", "before", "x", "", "", "").unwrap();
+        let mut bytes = fs::read(ctx.root.join("inbox.jsonl")).unwrap();
+        bytes.extend_from_slice(b"{\"id\":\"2-2\",\"title\":\"\xff\xfe\"}\n");
+        fs::write(ctx.root.join("inbox.jsonl"), bytes).unwrap();
+        let b = push(&ctx, "factory_done", "after", "x", "", "", "").unwrap();
+        let ids: Vec<String> = list(&ctx, false, None, 10).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&a["id"].as_str().unwrap().to_string()) && ids.contains(&b["id"].as_str().unwrap().to_string()), "{:?}", ids);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
