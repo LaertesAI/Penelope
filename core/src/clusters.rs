@@ -3549,7 +3549,7 @@ fn announce_end(ctx: &Ctx, id: &str, euro_before: f64) {
     // A factory run is judged by what it reports, so the inbox line carries the report and not only the counts.
     let report = crate::factories::report_line(&c.output);
     let result = if report.is_empty() { result } else { format!("{} · {}", result, report) };
-    if crate::factories::cluster_ended(ctx, &c.profile, c.state == "done", &result) {
+    if crate::factories::cluster_ended_run(ctx, &c.profile, c.state == "done", &result, c.started) {
         return;
     }
     let _ = crate::inbox::push(ctx, "cluster_done", &format!("Cluster {} {}", c.name, c.state), &result, "", "cluster", &c.id);
@@ -5082,7 +5082,7 @@ pub fn profile_upsert(ctx: &Ctx, name: &str, fields: &Value) -> Result<String, S
     value["name"] = json!(name);
     let profile = parse_profile(&value, name)?;
     fs::create_dir_all(profile_dir(ctx)).map_err(|e| format!("cannot make {}: {}", profile_dir(ctx).display(), e))?;
-    fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&value).unwrap().as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     Ok(format!("profile {} saved: {} parts, max {} parts, report every {}s, stuck after {}{}", name,
                profile.workers.len() + profile.validator.iter().count(), profile.max_models, profile.report_every, profile.stuck_after,
                if profile.budget_eur > 0.0 { format!(", {:.2} EUR budget", profile.budget_eur) } else { String::new() }))
