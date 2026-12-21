@@ -549,7 +549,7 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         .to_string();
         let mut env = json!({
             "SDL_MCP_ALLOW_HOSTS": ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
-            "SDL_MCP_IMAGE_DIRS": ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""),
+            "SDL_MCP_IMAGE_DIRS": crate::config::image_dirs(ctx),
             "SDL_MCP_DESKTOP": "off",
             "SDL_MCP_DESKTOP_INPUT": "off",
             "SDL_MCP_CACHE_DIR": cache_dir.to_string_lossy(),

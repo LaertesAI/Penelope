@@ -111,7 +111,7 @@ fn command_of(ctx: &Ctx) -> Option<(String, Vec<String>)> {
 fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
     format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
-            ctx.cfg["screencodec"]["images"].as_str().unwrap_or(""), ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off"),
+            crate::config::image_dirs(ctx), ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off"),
             ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off"),
             ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default())
 }
@@ -139,7 +139,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
     };
     let host = ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or("");
-    let images = ctx.cfg["screencodec"]["images"].as_str().unwrap_or("");
+    let images = crate::config::image_dirs(ctx);
     let mut desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off").to_string();
     let mut desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off").to_string();
     // A Wayland desktop without ydotool can use the small uinput helper. Only when input is already on.

@@ -34,6 +34,27 @@ pub fn workspace_root(ctx: &Ctx) -> PathBuf {
     cwd.unwrap_or_else(|| ctx.root.clone())
 }
 
+/// The folders ScreenCodec may read pictures from, `:`-separated (`SDL_MCP_IMAGE_DIRS`).
+/// An explicitly set `screencodec.images` replaces this list, it never adds to it. The default is only the
+/// folders Penelope itself puts pasted attachments in — never `/` or `$HOME`; ScreenCodec realpaths the
+/// requested file and checks the prefix, so `..` and a symlink out of a paste folder stay refused.
+pub fn image_dirs(ctx: &Ctx) -> String {
+    if let Some(explicit) = ctx.cfg["screencodec"]["images"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in [
+        ctx.root.join("pasted"),
+        workspace_root(ctx).join(".penelope").join("pasted"),
+        crate::platform::penelope_home().join("pasted"),
+    ] {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")
+}
+
 pub fn default_config() -> Value {
     json!({
         "main": {"kind": "claude-cli", "model": "sonnet", "effort": "high"},
@@ -719,6 +740,69 @@ mod shared_dir_tests {
         assert_eq!(from_project.cfg["mode"], "chat", "other keys of the project still load");
         let from_home = load_in(&home, &home);
         assert_eq!(from_home.cfg["shared_memory"]["dir"], "/home/me/notes");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod image_dirs_tests {
+    use super::*;
+
+    /// What ScreenCodec does with `SDL_MCP_IMAGE_DIRS`: realpath the file, then check the prefix.
+    fn allows(dirs: &str, path: &Path) -> bool {
+        let Ok(real) = fs::canonicalize(path) else { return false };
+        dirs.split(':').map(Path::new).filter(|d| !d.as_os_str().is_empty())
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .any(|d| real.starts_with(&d))
+    }
+
+    fn project(name: &str) -> (PathBuf, Ctx) {
+        let base = std::env::temp_dir().join(format!("penelope-images-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("proj/.penelope");
+        fs::create_dir_all(root.join("pasted")).unwrap();
+        let ctx = Ctx { root, cfg: default_config() };
+        (base, ctx)
+    }
+
+    #[test]
+    fn a_freshly_pasted_picture_in_the_project_is_readable_by_default() {
+        let (base, ctx) = project("fresh");
+        let pic = ctx.root.join("pasted/image-1797890153388-2.png");
+        fs::write(&pic, b"png").unwrap();
+        let dirs = image_dirs(&ctx);
+        assert!(dirs.contains(&ctx.root.join("pasted").display().to_string()), "{dirs}");
+        assert!(allows(&dirs, &pic), "{dirs} should allow {}", pic.display());
+        let home = crate::platform::penelope_home();
+        assert!(!dirs.split(':').any(|d| Path::new(d) == home), "no home as a whole: {dirs}");
+        assert_ne!(dirs, "/");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn passwd_and_parent_traversal_stay_outside_the_default_picture_folders() {
+        let (base, ctx) = project("outside");
+        fs::write(ctx.root.join("outside.png"), b"png").unwrap();
+        fs::create_dir_all(base.join("proj/sibling")).unwrap();
+        let dirs = image_dirs(&ctx);
+        assert!(!allows(&dirs, &ctx.root.join("pasted/../outside.png")), "{dirs}");
+        assert!(!allows(&dirs, &ctx.root.join("pasted/../../proj/sibling")), "{dirs}");
+        assert!(!allows(&dirs, Path::new("/etc/passwd")), "{dirs}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_explicit_image_dir_list_still_wins_over_the_paste_folders() {
+        let (base, mut ctx) = project("explicit");
+        let mine = base.join("mine");
+        fs::create_dir_all(&mine).unwrap();
+        ctx.cfg["screencodec"]["images"] = json!(format!("{}:/tmp/other", mine.display()));
+        let dirs = image_dirs(&ctx);
+        assert_eq!(dirs, format!("{}:/tmp/other", mine.display()));
+        assert!(!dirs.contains("pasted"), "the explicit list replaces the default: {dirs}");
+        let pic = mine.join("p.png");
+        fs::write(&pic, b"png").unwrap();
+        assert!(allows(&dirs, &pic), "{dirs}");
         let _ = fs::remove_dir_all(&base);
     }
 }
