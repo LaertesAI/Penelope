@@ -1,11 +1,13 @@
 //! Background jobs: a command that keeps running while the conversation goes on, such as a server, a watcher or a
 //! long build. A job is its own process group with its output in `.penelope/jobs/N/out.log`. It outlives the MCP
-//! server that started it, so a later turn can read or stop it.
+//! server that started it, so a later turn can read or stop it. A program that ends for good, such as Penelope Desktop,
+//! calls `stop_started_here` so the jobs it started do not keep running without an owner.
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::process::Command;
 use std::process::Stdio;
@@ -14,6 +16,9 @@ use std::process::Stdio;
 const MAX_RUNNING: usize = 8;
 /// Lines of new output one `job_read` returns at most.
 const READ_LINES: usize = 60;
+
+/// Jobs this process started: the job folder and the process id of its wrapper.
+static STARTED_HERE: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 
 fn dir(ctx: &Ctx, id: u64) -> PathBuf {
     ctx.root.join("jobs").join(id.to_string())
@@ -111,6 +116,7 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         Err(e) => return format!("the job could not start: {}", e),
     };
     let pid = child.id();
+    STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()).push((folder.clone(), pid as u64));
     let _ = fs::write(folder.join("meta.json"), json!({"command": command, "cwd": cwd, "pid": pid, "started": now()}).to_string());
     let exit_file = folder.join("exit");
     std::thread::spawn(move || {
@@ -181,6 +187,25 @@ pub fn stop(ctx: &Ctx, id: u64) -> String {
     format!("job {} stopped after {} s{}", id, now().saturating_sub(m["started"].as_u64().unwrap_or(0)), if gone { "" } else { " with the signal KILL" })
 }
 
+/// Stops every job this process started that still runs: TERM to its process group, KILL if it stays. Marks each one
+/// as stopped. Returns how many it stopped. For a program that ends for good; the MCP server does not call it, because
+/// its jobs are meant to outlive it.
+pub fn stop_started_here() -> usize {
+    let started: Vec<(PathBuf, u64)> = std::mem::take(&mut *STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut stopped = 0;
+    for (folder, pid) in started {
+        let exit = folder.join("exit");
+        let over = fs::read_to_string(&exit).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if over || !crate::platform::process_alive(pid, &exit.to_string_lossy()) {
+            continue;
+        }
+        let _ = crate::platform::kill_tree(pid);
+        let _ = fs::write(&exit, "stopped");
+        stopped += 1;
+    }
+    stopped
+}
+
 /// Every job of this folder, newest first, with its state.
 pub fn list(ctx: &Ctx) -> String {
     let all = ids(ctx);
@@ -199,8 +224,12 @@ pub fn list(ctx: &Ctx) -> String {
 mod tests {
     use super::*;
 
+    /// `stop_started_here` stops every job of the test process, so the job tests take turns.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_job_starts_is_read_and_stops() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("penelope-jobs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut ctx = crate::config::load(&root);
@@ -239,6 +268,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(read(&ctx, 2).starts_with("job 2 ended with exit code 3") && read(&ctx, 9).starts_with("no job 9"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jobs_started_here_end_with_the_program() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-end-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        // The watcher of the bug report: a child that never ends by itself, under the wrapper shell.
+        assert!(start(&ctx, "sleep 300", "").starts_with("job 1 started"));
+        let pid = meta(&ctx, 1).unwrap()["pid"].as_u64().unwrap();
+        assert!(alive(&ctx, 1, pid));
+        assert!(stop_started_here() >= 1);
+        let gone = !std::path::Path::new(&format!("/proc/{}", pid)).exists() || !alive(&ctx, 1, pid);
+        assert!(gone, "the wrapper of job 1 still runs");
+        // The child `sleep 300` was in the same process group, so no process of that group is left.
+        let group_left = Command::new("kill").args(["-0", "--", &format!("-{}", pid)]).output().map(|o| o.status.success()).unwrap_or(false);
+        assert!(!group_left, "a process of job 1 outlived the program");
+        assert_eq!(ended(&ctx, 1).as_deref(), Some("stopped"));
+        assert!(list(&ctx).starts_with("1 jobs, 0 running"));
         let _ = fs::remove_dir_all(&root);
     }
 }
