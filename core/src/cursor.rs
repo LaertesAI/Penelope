@@ -301,8 +301,7 @@ pub fn input_allowed(ctx: &Ctx, what: &str) -> Result<(), String> {
     if standing_right(ctx, &a) || grant_left().is_some() {
         return Ok(());
     }
-    Err(format!("NOT done. {} needs the cursor, and the person has not released it. Ask the person to release the cursor \
-                 (in the desktop app, or /screen grant in the terminal interface), then try again.", what))
+    Err(crate::screenstate::not_released(what))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -392,7 +391,7 @@ pub fn backend(ctx: &Ctx) -> (String, bool) {
 
 fn run(ctx: &Ctx, x: i64, y: i64, label: &str, click: bool) -> Result<String, String> {
     if !ctx.cfg["cursor"]["enabled"].as_bool().unwrap_or(true) {
-        return Err("NOT moved. The cursor is off (cursor.enabled).".to_string());
+        return Err(crate::screenstate::cursor_off());
     }
     input_allowed(ctx, "Moving the cursor")?;
     let said = format!("cursor at {}, {}{}", x, y, if label.is_empty() { String::new() } else { format!(" ({})", label) });

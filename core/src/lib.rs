@@ -126,6 +126,7 @@ pub mod runs;
 pub mod scout;
 pub mod scrape;
 pub mod screen;
+pub mod screenstate;
 pub mod search;
 pub mod server;
 pub mod sessindex;

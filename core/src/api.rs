@@ -641,8 +641,8 @@ fn screen_command(ctx: &Ctx) -> Option<std::path::PathBuf> {
 /// says in one text what is missing, empty when nothing is.
 pub fn screen_state(ctx: &Ctx) -> Value {
     let command = screen_command(ctx);
-    let desktop = match ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off") { v @ ("ask" | "on") => v, _ => "off" };
-    let desktop_input = match ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") { v @ ("ask" | "on") => v, _ => "off" };
+    let desktop = crate::screenstate::desktop(ctx).word();
+    let desktop_input = crate::screenstate::desktop_input(ctx).word();
     let wayland = std::env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
     // Wayland takes ydotool; X11 takes xdotool (the order `cursor` uses).
     let input_tool = if cfg!(target_os = "linux") {
@@ -665,8 +665,10 @@ pub fn screen_state(ctx: &Ctx) -> Value {
             "No ydotool: the uinput helper is installed; penelope input enable points ScreenCodec at it.".to_string()
         });
     }
+    hint.extend(crate::screenstate::problems(ctx));
     json!({"installed": command.is_some(), "command": command.map(|p| p.display().to_string()), "desktop": desktop,
-           "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" ")})
+           "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" "),
+           "state": crate::screenstate::line(ctx).trim_start_matches("6. ")})
 }
 
 /// Writes `screencodec.desktop` (`off`, `ask` or `on`) and `screencodec.desktop_input` (`off`, `on` or a boolean) from
@@ -678,7 +680,10 @@ pub fn screen_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     if let Some(v) = patch.get("desktop").filter(|v| !v.is_null()) {
         match v.as_str() {
             Some(x @ ("off" | "ask" | "on")) => cfg["screencodec"]["desktop"] = json!(x),
-            _ => return Err("desktop must be off, ask or on".to_string()),
+            _ => match v.as_bool() {
+                Some(b) => cfg["screencodec"]["desktop"] = json!(if b { "on" } else { "off" }),
+                None => return Err("desktop must be off, ask or on".to_string()),
+            },
         }
         paths.push(&["screencodec", "desktop"]);
     }
@@ -870,7 +875,7 @@ mod tests {
         let (mut ctx, dir) = temp_ctx("screen");
         ctx.cfg["screencodec"]["command"] = json!(dir.join("no-such-screencodec").display().to_string());
         let s = screen_state(&ctx);
-        assert_eq!((s["installed"].as_bool(), s["desktop"].as_str(), s["desktop_input"].as_str()), (Some(false), Some("off"), Some("off")));
+        assert_eq!((s["installed"].as_bool(), s["desktop"].as_str(), s["desktop_input"].as_str()), (Some(false), Some("ask"), Some("off")));
         assert!(s["command"].is_null() && s["wayland"].is_boolean() && s["hint"].as_str().unwrap().contains("not installed"), "{}", s);
         let fake = dir.join(if cfg!(windows) { "screencodec-mcp.exe" } else { "screencodec-mcp" });
         std::fs::write(&fake, "x").unwrap();

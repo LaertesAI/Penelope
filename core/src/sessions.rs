@@ -23,6 +23,17 @@ pub fn stamp(secs: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rest / 3600, rest % 3600 / 60)
 }
 
+/// Sets one boolean field of a stored session to true, without changing its place in the list.
+pub fn set_flag(ctx: &Ctx, id: &str, key: &str) -> Result<(), String> {
+    update(ctx, |all| match all.iter_mut().find(|s| s["id"].as_str() == Some(id)) {
+        Some(entry) if entry[key] != json!(true) => {
+            entry[key] = json!(true);
+            true
+        }
+        _ => false,
+    })
+}
+
 /// The list of sessions. A missing file is an empty list. A file that is no JSON list is copied to `sessions.json.bak`
 /// and answered with an error: nothing may write over it until a person looks at it.
 fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {

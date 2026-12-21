@@ -108,11 +108,21 @@ fn command_of(ctx: &Ctx) -> Option<(String, Vec<String>)> {
     Some((path, args))
 }
 
+/// True when a ScreenCodec command is configured as a file or found on the PATH.
+pub fn command_exists(ctx: &Ctx) -> bool {
+    let configured = ctx.cfg["screencodec"]["command"].as_str().unwrap_or("").trim();
+    if configured.is_empty() {
+        crate::config::which("screencodec-mcp").is_some()
+    } else {
+        std::path::Path::new(configured).is_file() || crate::config::which(configured).is_some()
+    }
+}
+
 fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
     format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
-            crate::config::image_dirs(ctx), ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off"),
-            ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off"),
+            crate::config::image_dirs(ctx), crate::screenstate::desktop(ctx).word(),
+            crate::screenstate::desktop_input(ctx).word(),
             ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default())
 }
 
@@ -136,12 +146,12 @@ pub fn shared_cache_dir() -> PathBuf {
 
 fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     let Some((command, args)) = command_of(ctx) else {
-        return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
+        return Err(crate::screenstate::not_installed());
     };
     let host = ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or("");
     let images = crate::config::image_dirs(ctx);
-    let mut desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off").to_string();
-    let mut desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off").to_string();
+    let mut desktop = crate::screenstate::desktop(ctx).word().to_string();
+    let mut desktop_input = crate::screenstate::desktop_input(ctx).word().to_string();
     // A Wayland desktop without ydotool can use the small uinput helper. Only when input is already on.
     let mut input_cmd = ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or("").to_string();
     if input_cmd.is_empty() && desktop_input != "off" && std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("ydotool").is_none() {
@@ -183,7 +193,8 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         .env("PENELOPE_STATE_DIR", &state_dir)
         .env("PENELOPE_ACTOR", &actor_json)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}", command, e))?;
+    let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}. Person: check screencodec.command in config.json or install screencodec-mcp. \
+Instead: read files with read and pages with fetch, and tell the person that a visual check is missing.", command, e))?;
     let input = child.stdin.take().ok_or("ScreenCodec has no stdin")?;
     let stdout = child.stdout.take().ok_or("ScreenCodec has no stdout")?;
     let (tx, rx) = channel();
@@ -308,7 +319,7 @@ fn with_bridge<T>(ctx: &Ctx, f: &mut dyn FnMut(&mut Bridge) -> Result<T, String>
     let actor = crate::cursor::current();
     let wanted = signature_of(ctx, &actor);
     if !wanted.split('|').next().map(|c| !c.is_empty()).unwrap_or(false) {
-        return Err("NOT done. No ScreenCodec: set screencodec.command in .penelope/config.json, or put screencodec-mcp on the PATH.".to_string());
+        return Err(crate::screenstate::not_installed());
     }
     let slot = slot_for(&wanted);
     let mut guard = slot.lock().map_err(|_| "the ScreenCodec bridge is poisoned".to_string())?;
@@ -1170,7 +1181,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             let said = call(ctx, "screen", body)?;
             remember_places(actor, &said);
-            let mut out = if said.trim().is_empty() { "the snapshot is empty".to_string() } else { said };
+            let mut out = if said.trim().is_empty() { crate::screenstate::blank("snapshot") } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
                 out.push_str(&format!("\n(question to answer from this text: {})", q));
             }
@@ -1246,6 +1257,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             call(ctx, "zoom_dirty", body)
         }
         "watch" => {
+            if actor.display.is_none() && crate::screenstate::desktop(ctx) == crate::screenstate::Setting::Off {
+                return Err(crate::screenstate::desktop_off());
+            }
             crate::cursor::input_allowed(ctx, "Watching the desktop")?;
             let mut body = json!({});
             if let Some(sec) = args["seconds"].as_f64() { body["seconds"] = json!(sec); }
@@ -1261,7 +1275,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         }
         "desktop" => {
             // A capture of the real screen with input switched on is the first step of a click: it needs the release.
-            let input_on = actor.display.is_none() && ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off") != "off";
+            let input_on = actor.display.is_none() && crate::screenstate::desktop_input(ctx) != crate::screenstate::Setting::Off;
+            if actor.display.is_none() && crate::screenstate::desktop(ctx) == crate::screenstate::Setting::Off {
+                return Err(crate::screenstate::desktop_off());
+            }
             if input_on {
                 crate::cursor::input_allowed(ctx, "A desktop capture with input")?;
             }
@@ -1276,6 +1293,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             call(ctx, "desktop", body)
         }
         "desktop_click" => {
+            if actor.display.is_none() && crate::screenstate::desktop_input(ctx) == crate::screenstate::Setting::Off && crate::cursor::grant_left().is_none() {
+                return Err(crate::screenstate::input_off("A click on the desktop"));
+            }
             crate::cursor::input_allowed(ctx, "A click on the desktop")?;
             let id = need_id("desktop_click")?;
             let mut body = json!({"id": id});
@@ -1569,7 +1589,7 @@ for line in sys.stdin:
         fs::create_dir_all(&dir).unwrap();
         let ctx = env_ctx(&dir);
         let refused = tool(&ctx, &json!({"action": "desktop_click", "id": "b1"})).unwrap_err();
-        assert!(refused.contains("has not released it"), "{}", refused);
+        assert!(refused.contains("desktop_input is off") && refused.contains("release the cursor"), "{}", refused);
         let raw = tool(&ctx, &json!({"action": "call", "tool": "desktop_click", "arguments": {"id": "b1"}})).unwrap_err();
         assert!(raw.contains("not a raw call"), "{}", raw);
         assert!(tool(&ctx, &json!({"action": "call", "tool": "confirm", "arguments": {}})).unwrap_err().contains("not a raw call"));
