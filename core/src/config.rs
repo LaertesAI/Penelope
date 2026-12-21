@@ -35,24 +35,30 @@ pub fn workspace_root(ctx: &Ctx) -> PathBuf {
 }
 
 /// The folders ScreenCodec may read pictures from, `:`-separated (`SDL_MCP_IMAGE_DIRS`).
-/// An explicitly set `screencodec.images` replaces this list, it never adds to it. The default is only the
-/// folders Penelope itself puts pasted attachments in — never `/` or `$HOME`; ScreenCodec realpaths the
-/// requested file and checks the prefix, so `..` and a symlink out of a paste folder stay refused.
+/// A configured `screencodec.images` comes first and keeps working; the folders Penelope itself puts pasted
+/// attachments in are always appended, so a pasted picture is readable whatever the person configured.
+/// Never `/` or `$HOME` by itself. ScreenCodec realpaths the requested file and checks the prefix, so `..`
+/// and a symlink out of a folder stay refused.
 pub fn image_dirs(ctx: &Ctx) -> String {
-    if let Some(explicit) = ctx.cfg["screencodec"]["images"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return explicit.to_string();
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(explicit) = ctx.cfg["screencodec"]["images"].as_str() {
+        for dir in explicit.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_string());
+            }
+        }
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in [
         ctx.root.join("pasted"),
         workspace_root(ctx).join(".penelope").join("pasted"),
         crate::platform::penelope_home().join("pasted"),
     ] {
+        let dir = dir.display().to_string();
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
-    dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")
+    dirs.join(":")
 }
 
 pub fn default_config() -> Value {
@@ -792,17 +798,23 @@ mod image_dirs_tests {
     }
 
     #[test]
-    fn an_explicit_image_dir_list_still_wins_over_the_paste_folders() {
+    fn an_explicit_image_dir_list_is_extended_by_the_paste_folders() {
         let (base, mut ctx) = project("explicit");
         let mine = base.join("mine");
         fs::create_dir_all(&mine).unwrap();
         ctx.cfg["screencodec"]["images"] = json!(format!("{}:/tmp/other", mine.display()));
         let dirs = image_dirs(&ctx);
-        assert_eq!(dirs, format!("{}:/tmp/other", mine.display()));
-        assert!(!dirs.contains("pasted"), "the explicit list replaces the default: {dirs}");
+        assert!(
+            dirs.starts_with(&format!("{}:/tmp/other", mine.display())),
+            "the configured list comes first: {dirs}"
+        );
         let pic = mine.join("p.png");
         fs::write(&pic, b"png").unwrap();
         assert!(allows(&dirs, &pic), "{dirs}");
+        let pasted = ctx.root.join("pasted/image-1797890153388-2.png");
+        fs::write(&pasted, b"png").unwrap();
+        assert!(allows(&dirs, &pasted), "{dirs} should still allow {}", pasted.display());
+        assert_eq!(dirs.matches("/tmp/other").count(), 1, "no duplicate entries: {dirs}");
         let _ = fs::remove_dir_all(&base);
     }
 }
