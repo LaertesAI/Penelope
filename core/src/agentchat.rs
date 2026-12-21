@@ -472,6 +472,20 @@ fn tool_filter(ctx: &Ctx, person: bool, screen: bool) -> Option<Vec<String>> {
     }
 }
 
+/// The model for a lean turn: the lean set keeps its full schemas, every other tool of the role is named in the catalog of
+/// `tool_describe` and runs through `tool_call` (list `catalog`), so a team or inbox turn can still reach every tool its
+/// role may call for about 1,500 bytes more. A profile that sets its own `tool_list` or sends tools as text keeps the
+/// plain lean set (`None`).
+fn lean_index_model(model: &Value, lean: &[String]) -> Option<Value> {
+    if model["tool_list"].as_str().is_some() || model["tool_format"].as_str() == Some("text") {
+        return None;
+    }
+    let mut out = model.clone();
+    out["tool_list"] = json!("catalog");
+    out["core_only"] = json!(lean);
+    Some(out)
+}
+
 thread_local! {
     /// Tokens and list price of the last turn on this thread, also when it failed (a turn that stops after its rounds has
     /// spent its tokens): the pump adds them to its report.
@@ -746,8 +760,17 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // about 100 tokens for the team lines. A turn that a message starts (a team pump, the inbox) therefore gets the lean
         // set `LEAN_TOOLS`. The setting `agents.tools` (a list of tool names) replaces it for every turn, the person's own
         // included; `["*"]` means all tools.
+        // Since 21.12.2026 the default lean set keeps the other tools of the role as index entries (`lean_index_model`):
+        // the lean schemas stay, every tool stays reachable. A list in `agents.tools` is a choice of rights and still
+        // removes the rest.
+        let configured = ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()).is_some();
+        let mut lean_shape: Option<Vec<String>> = None;
         if let Some(only) = tool_filter(ctx, person, screen) {
-            full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
+            if configured || lean_index_model(&active_model, &only).is_none() {
+                full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
+            } else {
+                lean_shape = Some(only);
+            }
         }
         full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
         let allowed: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
@@ -755,7 +778,11 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let base_sys = system_prompt(ctx, &spec, role);
         let dynamic_ctx = dynamic_blob_context(ctx, &spec, &user_text, triangle_note.as_deref(), continuity.as_deref());
         let user_envelope = crate::backend::wrap_context(&dynamic_ctx, &user_text);
-        let shaped_model = crate::calibrate::with_default_tool_list(&active_model, full.len());
+        let shape_for = |m: &Value| match lean_shape.as_ref().and_then(|lean| lean_index_model(m, lean)) {
+            Some(lean) => lean,
+            None => crate::calibrate::with_default_tool_list(m, full.len()),
+        };
+        let shaped_model = shape_for(&active_model);
         let (tools, mut active_system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), base_sys.clone());
         let mut before = history.len();
         crate::llm::append_user_or_merge(&mut history, &active_kind, &user_envelope);
@@ -775,6 +802,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                     return l.call(ctx, &call.name, &call.args, || (String::new(), false));
                 }
             }
+            // `tool_call` of the list `catalog` is the call of the tool it names: same rights, gates and log line.
+            let unwrapped = crate::calibrate::unwrap_call(call);
+            let call = &unwrapped;
             let detail = crate::backend::tool_detail(&call.args);
             let short = crate::backend::short_name(&call.name);
             executed_tools.borrow_mut().push(if detail.is_empty() { short.clone() } else { format!("{}({})", short, detail.chars().take(40).collect::<String>()) });
@@ -834,7 +864,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             active_kind = esc_kind;
             active_model_name = esc_name;
             crate::crew::set(ctx, name, role, &active_model, "working");
-            let shaped_esc = crate::calibrate::with_default_tool_list(&active_model, full.len());
+            let shaped_esc = shape_for(&active_model);
             let (esc_tools, esc_sys) = crate::calibrate::shape_tools(&shaped_esc, full.clone(), base_sys);
             active_system = esc_sys;
             let mut esc_lazy = crate::tools::Lazy::new(&shaped_esc, &full);
@@ -2146,6 +2176,14 @@ mod tests {
         g[at].body["tools"].as_array().map(|l| l.iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()).unwrap_or_default()
     }
 
+    /// The tools of a request that carry a full schema (index entries have an empty object schema).
+    fn schema_names(seen: &std::sync::Arc<std::sync::Mutex<Vec<crate::llm::fake::Seen>>>, at: usize) -> Vec<String> {
+        let g = seen.lock().unwrap();
+        g[at].body["tools"].as_array().map(|l| l.iter()
+            .filter(|t| t["function"]["parameters"] != json!({"type": "object"}))
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
     #[test]
     fn a_turn_that_a_message_starts_gets_the_lean_tool_set_and_the_person_s_turn_the_full_one() {
         let (ctx, seen) = project("lean", vec![say("a"), say("b"), say("c"), say("d")]);
@@ -2153,11 +2191,28 @@ mod tests {
         crate::teams::create(&ctx, "lm", &["lia".into(), "max".into()], "person").unwrap();
         crate::teams::post(&ctx, "lm", "session-cli", "lia", "ask", "hello").unwrap();
         pump_team(&ctx, "lm", 1, None, &mut |_| {}).unwrap();
-        let lean = tool_names(&seen, 0);
+        let lean = schema_names(&seen, 0);
         // `delegate: auto` hides grep from the lead (the scout does the searching), so grep is the one lean tool that may be absent
-        assert!(lean.len() >= 7 && lean.iter().all(|t| LEAN_TOOLS.contains(&t.as_str())), "a pump turn sends only the lean set: {:?}", lean);
+        assert!(lean.len() >= 7 && lean.iter().all(|t| LEAN_TOOLS.contains(&t.as_str()) || t == crate::calibrate::DESCRIBE || t == crate::calibrate::CALL), "a pump turn sends full schemas only for the lean set: {:?}", lean);
+        // every other tool of the role stays reachable as an index entry plus tool_describe
+        let reachable = tool_names(&seen, 0);
+        assert!(reachable.contains(&crate::calibrate::DESCRIBE.to_string()) && reachable.contains(&crate::calibrate::CALL.to_string()), "a pump turn sends the catalog and the proxy: {:?}", reachable);
+        let catalog = seen.lock().unwrap()[0].body["tools"].as_array().unwrap().iter()
+            .find(|t| t["function"]["name"] == crate::calibrate::DESCRIBE).unwrap()["function"]["description"].to_string();
+        assert!(catalog.contains("memory_find") && catalog.contains("board_read"), "the catalog names the tools outside the lean set: {}", catalog);
+        let bytes_lean_index = seen.lock().unwrap()[0].body["tools"].to_string().len();
+        {
+            let g = seen.lock().unwrap();
+            let all = g[0].body["tools"].as_array().unwrap();
+            let schema: usize = all.iter().filter(|t| t["function"]["parameters"] != json!({"type": "object"})).map(|t| t.to_string().len()).sum();
+            let index: usize = all.iter().filter(|t| t["function"]["parameters"] == json!({"type": "object"})).map(|t| t.to_string().len()).sum();
+            let n_index = all.iter().filter(|t| t["function"]["parameters"] == json!({"type": "object"})).count();
+            println!("pump turn: schema entries {} bytes, index entries {} bytes in {} tools", schema, index, n_index);
+        }
         send_message(&ctx, "max", "hi", None, &mut |_| {}).unwrap();
         assert!(tool_names(&seen, 1).len() > 40, "the person's own turn keeps the whole list");
+        let bytes_person = seen.lock().unwrap()[1].body["tools"].to_string().len();
+        println!("pump turn tool bytes (lean schemas + index): {}, person's turn: {}", bytes_lean_index, bytes_person);
         // agents.tools replaces the lean set for every turn, and "*" lifts the narrowing for message turns too
         let mut c = ctx.clone();
         c.cfg["agents"]["tools"] = json!(["read", "team_post"]);
@@ -2170,6 +2225,38 @@ mod tests {
         crate::teams::post(&c, "lm", "session-cli", "lia", "ask", "third").unwrap();
         pump_team(&c, "lm", 1, None, &mut |_| {}).unwrap();
         assert!(tool_names(&seen, 3).len() > 40);
+    }
+
+    #[test]
+    fn a_turn_that_a_message_starts_can_call_a_tool_outside_the_lean_set() {
+        let (ctx, seen) = project("leanreach", vec![call(crate::calibrate::CALL, json!({"name": "tree", "arguments": {}})), say("done")]);
+        store(&ctx, &["ria", "sam"]);
+        crate::teams::create(&ctx, "rs", &["ria".into(), "sam".into()], "person").unwrap();
+        crate::teams::post(&ctx, "rs", "session-cli", "ria", "ask", "list the files").unwrap();
+        pump_team(&ctx, "rs", 1, None, &mut |_| {}).unwrap();
+        assert!(!LEAN_TOOLS.contains(&"tree"), "tree is outside the lean set");
+        let g = seen.lock().unwrap();
+        assert!(g.len() >= 2, "the tool call, then the answer");
+        let result = g[1].body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].to_string()).unwrap_or_default();
+        assert!(!result.contains("unknown tool") && !result.contains("not in the tool list"), "tree must run in a pump turn: {}", result);
+    }
+
+    #[test]
+    fn the_proxy_keeps_the_rights_of_the_role_so_a_judge_cannot_write_through_it() {
+        let (ctx, seen) = project("proxyrights", vec![call(crate::calibrate::CALL, json!({"name": "write", "arguments": {"path": "x.txt", "content": "y"}})), say("done"), say("ok")]);
+        for (n, role) in [("jo", "judge"), ("ki", "lead")] {
+            crate::agents::save(&ctx, &crate::agents::parse(&format!("${}(role={}, max_steps=6)", n, role)).unwrap()).unwrap();
+        }
+        crate::teams::create(&ctx, "jk", &["jo".into(), "ki".into()], "person").unwrap();
+        crate::teams::post(&ctx, "jk", "session-cli", "jo", "ask", "write the file").unwrap();
+        pump_team(&ctx, "jk", 1, None, &mut |_| {}).unwrap();
+        let g = seen.lock().unwrap();
+        let catalog = g[0].body["tools"].as_array().unwrap().iter()
+            .find(|t| t["function"]["name"] == crate::calibrate::DESCRIBE).map(|t| t["function"]["description"].to_string()).unwrap_or_default();
+        assert!(!catalog.contains("write,") && !catalog.contains("multi_edit"), "the judge's catalog names no writing tool: {}", catalog);
+        let result = g[1].body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].to_string()).unwrap_or_default();
+        assert!(result.contains("NOT called"), "write through the proxy is refused for a judge: {}", result);
+        assert!(!ctx.root.parent().unwrap().join("x.txt").exists());
     }
 
     #[test]
@@ -2201,8 +2288,12 @@ mod tests {
         crate::teams::post(&ctx, "sg", "session-cli", "pl", "ask", "go").unwrap();
         pump_team(&ctx, "sg", 1, None, &mut |_| {}).unwrap();
         let (t3, t4) = (tool_names(&seen, 3), tool_names(&seen, 4));
-        let (with, without) = if t3.contains(&"screen".to_string()) { (t3, t4) } else { (t4, t3) };
-        assert!(with.contains(&"screen".to_string()) && with.iter().all(|t| LEAN_TOOLS.contains(&t.as_str()) || t == "screen" || t == "cursor"), "{:?}", with);
+        let t3_has_screen = t3.contains(&"screen".to_string());
+        let (with, without) = if t3_has_screen { (t3, t4) } else { (t4, t3) };
+        assert!(with.contains(&"screen".to_string()), "{:?}", with);
+        let (s3, s4) = (schema_names(&seen, 3), schema_names(&seen, 4));
+        let with_schema = if t3_has_screen { s3 } else { s4 };
+        assert!(with_schema.iter().all(|t| LEAN_TOOLS.contains(&t.as_str()) || t == "screen" || t == "cursor" || t == crate::calibrate::DESCRIBE || t == crate::calibrate::CALL), "full schemas only for the lean set and the screen tools: {:?}", with_schema);
         assert!(!without.contains(&"screen".to_string()), "{:?}", without);
     }
 

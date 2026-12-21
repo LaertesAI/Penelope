@@ -1809,9 +1809,16 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
-    // the tool schemas, about 65,000 bytes of every request. A goal that asks for a check keeps them.
+    // the tool schemas, about 65,000 bytes of every request. A goal that asks for a check keeps them. Since 21.12.2026
+    // the report names every tool in the catalog of `tool_describe` and runs it through `tool_call` (list `catalog`, no
+    // schema in the list), so a tool stays reachable; a profile with its own `tool_list` or text tools keeps the empty list.
     if step.name == "report" && step.role == "lead" && !goal_asks_for_check(&spec.goal) {
-        tools.clear();
+        if model["tool_list"].as_str().is_none() && model["tool_format"].as_str() != Some("text") {
+            model["tool_list"] = json!("catalog");
+            model["core_only"] = json!([]);
+        } else {
+            tools.clear();
+        }
     }
     // A long tool list goes out as index entries plus `tool_describe`, as in the main API path, the Blob chat and the
     // cluster parts (CALIBRATION.md, index-hybrid: -47.2 % tokens per passed task at equal passes). A profile or config
@@ -1832,6 +1839,9 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
         let typed;
         let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
+        // `tool_call` of the list `catalog` is the call of the tool it names: same rights and gates.
+        let unwrapped = crate::calibrate::unwrap_call(call);
+        let call = &unwrapped;
         let run = || crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args);
         // `tool_describe` is answered from the full list; an indexed tool called without it is checked against its schema.
         match lazy.as_mut() {
@@ -3206,7 +3216,12 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let bytes: Vec<usize> = seen.iter().map(|r| r.body.to_string().len()).collect();
         println!("request bytes: plan step {}, report step {}, report with a check goal {}, German check goal {}", bytes[0], bytes[1], bytes[2], bytes[3]);
         assert!(seen[0].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "other steps keep the tools");
-        assert!(seen[1].body.get("tools").map(|t| t.as_array().map(|a| a.is_empty()).unwrap_or(true)).unwrap_or(true), "report without tools: {}", seen[1].body["tools"]);
+        // the report keeps every tool reachable as an index entry plus tool_describe, with no schema
+        let report_tools = seen[1].body["tools"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = report_tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert_eq!(names, vec![crate::calibrate::CALL, crate::calibrate::DESCRIBE], "the report sends only the catalog and the proxy");
+        let catalog = report_tools.iter().find(|t| t["function"]["name"] == crate::calibrate::DESCRIBE).unwrap()["function"]["description"].to_string();
+        assert!(catalog.contains("board_read") && catalog.contains("cluster_start") && catalog.contains("write"), "every tool of the lead is in the catalog: {}", catalog);
         assert!(bytes[1] * 5 < bytes[0], "the report request is a fraction of the plan request");
         assert!(seen[2].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "a goal that asks for a check keeps the tools");
         assert!(seen[3].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "also in German");
