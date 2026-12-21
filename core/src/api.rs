@@ -359,6 +359,7 @@ pub fn costs_json(ctx: &Ctx) -> Value {
     json!({
         "total_eur": cost::total_eur(ctx),
         "month_eur": cost::month_eur(ctx),
+        "today_eur": cost::today_eur(ctx),
         "budget": cost::budget_summary(ctx),
         "monthly_budget_eur": ctx.cfg["monthly_budget_eur"],
         "eur_per_usd": ctx.cfg["eur_per_usd"],
@@ -893,6 +894,35 @@ mod tests {
         screen_save(&mut ctx, &json!({"desktop_input": "off"})).unwrap();
         assert_eq!(screen_state(&ctx)["desktop_input"], "off");
         screen_save(&mut ctx, &json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn costs_json_includes_today_eur() {
+        let (mut ctx, dir) = temp_ctx("costs-today");
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        assert_eq!(costs_json(&ctx)["today_eur"].as_f64(), Some(0.0));
+        // Seed yesterday so total_eur > today_eur.
+        let yesterday = crate::sessions::stamp(cost::now().saturating_sub(86_400)).chars().take(10).collect::<String>();
+        std::fs::write(
+            ctx.root.join("usage.json"),
+            json!({
+                "models": {
+                    "lead|claude-sonnet-5": {"role": "lead", "model": "claude-sonnet-5", "calls": 1, "in": 1_000_000, "out": 0}
+                },
+                "days": {
+                    yesterday: {
+                        "models": {
+                            "lead|claude-sonnet-5": {"role": "lead", "model": "claude-sonnet-5", "calls": 1, "in": 1_000_000, "out": 0}
+                        }
+                    }
+                }
+            }).to_string(),
+        ).unwrap();
+        cost::record(&ctx, "lead", "deepseek-v4.1-flash", 1_000_000, 1_000_000);
+        let snap = costs_json(&ctx);
+        assert!((snap["today_eur"].as_f64().unwrap() - 0.75).abs() < 1e-9, "{}", snap);
+        assert!((snap["total_eur"].as_f64().unwrap() - 2.75).abs() < 1e-9, "{}", snap);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

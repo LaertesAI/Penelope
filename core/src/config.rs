@@ -136,7 +136,9 @@ pub(crate) fn default_prices() -> Value {
            "claude-opus-4-6": [5.0, 25.0], "claude-opus-4-7": [5.0, 25.0], "claude-opus-4-8": [5.0, 25.0],
            "claude-opus-4": [15.0, 75.0],
            "claude-sonnet-5": [2.0, 10.0], "claude-sonnet-4": [3.0, 15.0], "claude-haiku-4": [1.0, 5.0],
-           "deepseek-v4.1": [0.15, 0.6], "mimo-v2.6": [0.14, 0.28],
+           "deepseek-v4.1": [0.15, 0.6], "deepseek-v4.1-flash": [0.15, 0.6],
+           "deepseek-chat": [0.27, 1.1], "deepseek-reasoner": [0.55, 2.19], "deepseek-v3": [0.27, 1.1],
+           "mimo-v2.6": [0.14, 0.28],
            "glm-5.3": [0.2, 0.8], "qwen3.8": [0.2, 0.6], "kimi-k3": [0.6, 2.5]})
 }
 

@@ -256,6 +256,19 @@ pub fn month_eur(ctx: &Ctx) -> f64 {
     total
 }
 
+/// Euro spent today, from the daily rows. Returns 0.0 when today has no rows yet.
+pub fn today_eur(ctx: &Ctx) -> f64 {
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"models": {}}));
+    let day = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
+    let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+    let Some(models) = v["days"][&day]["models"].as_object() else { return 0.0; };
+    let mut total = 0.0;
+    for e in models.values() {
+        total += row_eur(ctx, e, rate).unwrap_or(0.0);
+    }
+    total
+}
+
 /// Consumption and the remaining monthly budget, for the side panel.
 pub fn budget_summary(ctx: &Ctx) -> String {
     let budget = ctx.cfg["monthly_budget_eur"].as_f64().unwrap_or(0.0);
@@ -385,6 +398,54 @@ mod tests {
         assert_eq!(price(&ctx, "claude-haiku-5-5"), Some((0.1, 0.5)));
         assert_eq!(price(&ctx, "claude-opus-5-5"), Some((4.0, 20.0)));
         assert_eq!(price(&ctx, "haiku"), Some((0.1, 0.5)), "the bare claude-cli alias names the current Haiku");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_eur_sums_only_today_and_prices_deepseek_variants() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-today-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+
+        // Missing usage.json yields 0.0.
+        assert_eq!(today_eur(&ctx), 0.0);
+
+        // Default price table covers DeepSeek variants via longest-substring matching.
+        assert_eq!(price(&ctx, "deepseek-v4.1"), Some((0.15, 0.6)));
+        assert_eq!(price(&ctx, "deepseek-v4.1-flash"), Some((0.15, 0.6)));
+        assert_eq!(price(&ctx, "deepseek-ai/DeepSeek-V4.1-Flash"), Some((0.15, 0.6)));
+        assert_eq!(price(&ctx, "deepseek-chat"), Some((0.27, 1.1)));
+        assert_eq!(price(&ctx, "deepseek-reasoner"), Some((0.55, 2.19)));
+        assert_eq!(price(&ctx, "deepseek-v3"), Some((0.27, 1.1)));
+
+        // Seed a yesterday bucket (must be ignored by today_eur).
+        let yesterday = crate::sessions::stamp(now().saturating_sub(86_400)).chars().take(10).collect::<String>();
+        fs::write(
+            ctx.root.join("usage.json"),
+            json!({
+                "models": {
+                    "lead|claude-sonnet-5": {"role": "lead", "model": "claude-sonnet-5", "calls": 1, "in": 1_000_000, "out": 0}
+                },
+                "days": {
+                    yesterday: {
+                        "models": {
+                            "lead|claude-sonnet-5": {"role": "lead", "model": "claude-sonnet-5", "calls": 1, "in": 1_000_000, "out": 0}
+                        }
+                    }
+                }
+            }).to_string(),
+        ).unwrap();
+        assert_eq!(today_eur(&ctx), 0.0, "yesterday's usage must not count towards today");
+
+        // Record today's calls across multiple roles/models (API + subagent/scout).
+        // 1M in @ 0.15 + 1M out @ 0.60 = 0.75 EUR for deepseek-v4.1-flash
+        record(&ctx, "lead", "deepseek-v4.1-flash", 1_000_000, 1_000_000);
+        // 1M in @ 0.27 + 0 out = 0.27 EUR for deepseek-chat
+        record(&ctx, "scout", "deepseek-chat", 1_000_000, 0);
+        assert!((today_eur(&ctx) - 1.02).abs() < 1e-9, "got {}", today_eur(&ctx));
+        // Total includes yesterday's 2.0 EUR + today's 1.02 EUR = 3.02 EUR.
+        assert!((total_eur(&ctx) - 3.02).abs() < 1e-9, "got {}", total_eur(&ctx));
         let _ = fs::remove_dir_all(&dir);
     }
 }
