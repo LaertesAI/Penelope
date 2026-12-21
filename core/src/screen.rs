@@ -1117,6 +1117,7 @@ const READ_ONLY_TOOLS: [&str; 6] = ["screen", "zoom", "zoom_dirty", "image", "de
 pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
     let out = tool_inner(ctx, args, &actor);
+    count_screen_call(ctx, args, &out);
     if let Ok(text) = &out {
         if let Some(w) = waiting_from_answer(text) {
             remember_waiting(&active_confirm_dir(ctx, &actor), w);
@@ -1126,6 +1127,19 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
         live_capture(&actor);
     }
     out
+}
+
+/// Counts one `screen` call per action and level in `stats.json` (`screen.<action>.<level>`: calls, chars of the answer
+/// the model reads). This measures what share of a task the screen text is before any default changes.
+fn count_screen_call(ctx: &Ctx, args: &Value, out: &Result<String, String>) {
+    let action = args["action"].as_str().filter(|a| !a.is_empty()).unwrap_or("unknown").to_string();
+    let level = args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("default").to_string();
+    let chars = match out { Ok(t) | Err(t) => t.chars().count() as u64 };
+    crate::tools::update_stats(ctx, false, |v| {
+        let slot = &mut v["screen"][action.as_str()][level.as_str()];
+        slot["calls"] = json!(slot["calls"].as_u64().unwrap_or(0) + 1);
+        slot["chars"] = json!(slot["chars"].as_u64().unwrap_or(0) + chars);
+    });
 }
 
 fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
@@ -2016,6 +2030,23 @@ for line in sys.stdin:
         assert!(w_ok.contains("\"monitor\": \"DP-1\""), "{w_ok}");
 
         reset();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_screen_call_is_counted_per_action_and_level() {
+        let dir = std::env::temp_dir().join(format!("penelope-screen-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        fs::create_dir_all(&ctx.root).unwrap();
+        count_screen_call(&ctx, &json!({"action": "snapshot"}), &Ok("a b c".to_string()));
+        count_screen_call(&ctx, &json!({"action": "snapshot"}), &Ok("12345".to_string()));
+        count_screen_call(&ctx, &json!({"action": "click", "level": "lean"}), &Err("NOT clicked".to_string()));
+        let stats: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("stats.json")).unwrap()).unwrap();
+        assert_eq!(stats["screen"]["snapshot"]["default"]["calls"], json!(2));
+        assert_eq!(stats["screen"]["snapshot"]["default"]["chars"], json!(10));
+        assert_eq!(stats["screen"]["click"]["lean"]["calls"], json!(1));
+        assert_eq!(stats["screen"]["click"]["lean"]["chars"], json!(11));
         let _ = fs::remove_dir_all(&dir);
     }
 }

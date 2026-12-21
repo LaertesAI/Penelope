@@ -1813,6 +1813,13 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     if step.name == "report" && step.role == "lead" && !goal_asks_for_check(&spec.goal) {
         tools.clear();
     }
+    // A long tool list goes out as index entries plus `tool_describe`, as in the main API path, the Blob chat and the
+    // cluster parts (CALIBRATION.md, index-hybrid: -47.2 % tokens per passed task at equal passes). A profile or config
+    // that sets `tool_list` (also "full") keeps its choice. Twenty tools or fewer keep their full schemas.
+    let full_tools = tools.clone();
+    let model = crate::calibrate::with_default_tool_list(&model, full_tools.len());
+    let mut lazy = crate::tools::Lazy::new(&model, &full_tools);
+    let (tools, system) = crate::calibrate::shape_tools(&model, tools, system);
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
     let rounds = if crate::eval::in_eval_task() {
@@ -1823,7 +1830,14 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         spec.max_steps.clamp(2, 200)
     };
     let out = crate::route::with_role(step.role, || crate::llm::run_loop(&model, &system, &mut history, &tools, rounds, cancel, &mut usage, &mut |call| {
-        crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args)
+        let typed;
+        let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full_tools, call); &typed } else { call };
+        let run = || crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args);
+        // `tool_describe` is answered from the full list; an indexed tool called without it is checked against its schema.
+        match lazy.as_mut() {
+            Some(l) => l.call(ctx, &call.name, &call.args, run),
+            None => run(),
+        }
     }, &mut |_| {}));
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
@@ -3196,6 +3210,39 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(bytes[1] * 5 < bytes[0], "the report request is a fraction of the plan request");
         assert!(seen[2].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "a goal that asks for a check keeps the tools");
         assert!(seen[3].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "also in German");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_api_step_sends_a_long_tool_list_as_index_entries_and_answers_tool_describe() {
+        let text = |t: &str| (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": t}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string());
+        let describe = (200, serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": crate::calibrate::DESCRIBE, "arguments": serde_json::json!({"names": ["grep"]}).to_string()}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![describe, text("done"), text("done")]);
+        let dir = std::env::temp_dir().join(format!("penelope-agents-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let model = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "fake-1", "api_key_env": ""});
+        let spec = parse("$w(goal=\"add a flag to the cli\", max_sub_agents=2)").unwrap();
+        let step = Step { name: "work".to_string(), role: "worker", text: "Do the work.".to_string(), needs: Vec::new() };
+        let done = api_task(&ctx, &spec, &step, &model, "", None).unwrap();
+        assert_eq!(done.text, "done");
+        let mut full = model.clone();
+        full["tool_list"] = serde_json::json!("full");
+        api_task(&ctx, &spec, &step, &full, "", None).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "describe, the answer, then the run with full schemas");
+        let name = |t: &serde_json::Value| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).unwrap_or("").to_string();
+        let shaped = seen[0].body["tools"].as_array().unwrap();
+        assert!(shaped.iter().any(|t| name(t) == crate::calibrate::DESCRIBE), "tool_describe must be in the list");
+        let answer = seen[1].body["messages"].as_array().unwrap().last().unwrap().to_string();
+        assert!(answer.contains("grep") && answer.contains("pattern"), "tool_describe answers with the schema: {}", answer);
+        let explicit = seen[2].body["tools"].as_array().unwrap();
+        assert!(!explicit.iter().any(|t| name(t) == crate::calibrate::DESCRIBE), "an explicit full list keeps its choice");
+        let (small, big) = (seen[0].body["tools"].to_string().len(), seen[2].body["tools"].to_string().len());
+        println!("worker step tool bytes: index-hybrid {}, full {} ({:.1} % less)", small, big, 100.0 * (1.0 - small as f64 / big as f64));
+        assert!(small * 10 < big * 6, "the index list is at least 40 % smaller than the full schemas: {} vs {}", small, big);
         let _ = fs::remove_dir_all(&dir);
     }
 }
