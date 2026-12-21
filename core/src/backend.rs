@@ -1086,7 +1086,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if !near.is_empty() {
             dynamic.push_str(&format!("Skills that fit this request:\n{}\n", near));
         }
-        if std::env::var("PENELOPE_DISABLE_GRAPH").as_deref() != Ok("1") {
+        if std::env::var("PENELOPE_DISABLE_GRAPH").as_deref() != Ok("1")
+            && !crate::context::is_trivial_query(user)
+        {
             let task_dir = crate::eval::task_cwd();
             let cwd_buf;
             let cwd = if !task_dir.is_empty() && std::path::Path::new(&task_dir).is_dir() {

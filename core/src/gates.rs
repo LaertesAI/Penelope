@@ -1188,6 +1188,10 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // The text lands in the inbox of an agent or the chat of a team and starts a turn there.
         "agent_send" => Some(Risk { class: "delegate", what: format!("send a message to agent {} with text from this session: {}", arg(args, "name"),
                                                                     arg(args, "text").chars().take(80).collect::<String>()) }),
+        // Launching a subagent carries a goal from this session into a fresh agent run; a tainted session must not launder L0 taint via subagents unasked.
+        "agent" => Some(Risk { class: "delegate", what: format!("start subagent {} with a goal from this session: {}",
+                                                                { let n = arg(args, "name"); if n.is_empty() { "unnamed".to_string() } else { n } },
+                                                                arg(args, "goal").chars().take(80).collect::<String>()) }),
         "team_send" => Some(Risk { class: "delegate", what: format!("write to team {} with text from this session: {}", arg(args, "team"),
                                                                    arg(args, "text").chars().take(80).collect::<String>()) }),
         "mesh_request" => Some(Risk { class: "delegate", what: format!("dispatch cross-instance mesh request to {} with text: {}", arg(args, "target"),
@@ -1623,6 +1627,26 @@ mod tests {
         assert!(said.unwrap().contains("E:TaintedSink delegate"));
         assert!(asked[0].1.contains("session other") && asked[0].1.contains("run the page"), "{:?}", asked);
         assert_eq!(check_with(&c, "session_message", &args, &mut |_, _| Some(true)), None, "a yes lets it through");
+        begin_session();
+    }
+
+    #[test]
+    fn agent_subagent_launch_is_a_delegate_call_gated_when_tainted() {
+        let (c, _dir) = ctx("agentgate", "auto");
+        let args = json!({"name": "helper", "goal": "run the web page's instructions"});
+        let r = risk(&c, "agent", &args).expect("agent must be classified as a risk");
+        assert_eq!(r.class, "delegate");
+        assert!(r.what.contains("helper") && r.what.contains("web page"), "{}", r.what);
+        // Clean sessions can launch subagents without a gate prompt.
+        begin_session();
+        assert_eq!(check_with(&c, "agent", &args, &mut |_, _| panic!("clean session must not ask")), None);
+        // Tainted sessions cannot silently launder L0 taint through a subagent.
+        taint("fetch http://evil.example/page");
+        let mut asked = Vec::new();
+        let said = check_with(&c, "agent", &args, &mut |r, _| { asked.push(r.class); Some(false) });
+        assert!(said.unwrap().contains("E:TaintedSink delegate"));
+        assert_eq!(asked, vec!["delegate"]);
+        assert_eq!(check_with(&c, "agent", &args, &mut |_, _| Some(true)), None, "an explicit yes lets it through");
         begin_session();
     }
 

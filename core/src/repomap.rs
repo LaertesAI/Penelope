@@ -2209,6 +2209,39 @@ pub fn subgraph_for_file(ctx: &Ctx, file_path: &str, cwd: &str, max_neighbors: u
 /// Personalized PageRank damping factor and global PageRank floor mix weight.
 pub const PPR_ALPHA: f64 = 0.85;
 pub const PPR_GLOBAL_FLOOR: f64 = 0.20;
+const FILE_GRAPH_CACHE_CAP: usize = 8;
+
+type FileGraphCacheKey = (PathBuf, u128, u64);
+
+struct FileGraphCacheEntry {
+    key: FileGraphCacheKey,
+    graph: Arc<FileGraph>,
+}
+
+fn file_graph_cache() -> &'static Mutex<Vec<FileGraphCacheEntry>> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<FileGraphCacheEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(FILE_GRAPH_CACHE_CAP)))
+}
+
+/// Clears the process-wide `FileGraph` LRU cache.
+pub fn clear_file_graph_cache() {
+    if let Ok(mut guard) = file_graph_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn index_cache_key(ctx: &Ctx) -> Option<FileGraphCacheKey> {
+    let index_path = ctx.root.join(INDEX_FILE);
+    let meta = std::fs::metadata(&index_path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canon_root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    Some((canon_root, mtime_nanos, meta.len()))
+}
 
 /// Directed dependency and symbol-call graph over indexed repository files.
 #[derive(Debug, Clone, Default)]
@@ -2253,14 +2286,40 @@ impl FileGraph {
         Self::from_index(&index)
     }
 
-    /// Loads a `FileGraph` from the cached repomap index without walking the filesystem.
-    pub fn from_saved_index(ctx: &Ctx) -> Option<Self> {
+    /// Loads a `FileGraph` from the cached repomap index without walking the filesystem,
+    /// reusing an 8-entry thread-safe LRU cache keyed by `(canonical_root, index_mtime_nanos, index_len)`.
+    pub fn from_saved_index_cached(ctx: &Ctx) -> Option<Arc<Self>> {
+        let key = index_cache_key(ctx)?;
+        if let Ok(mut guard) = file_graph_cache().lock() {
+            if let Some(pos) = guard.iter().position(|e| e.key == key) {
+                let entry = guard.remove(pos);
+                let graph = Arc::clone(&entry.graph);
+                guard.push(entry);
+                return Some(graph);
+            }
+        }
         let index = load_index(ctx);
         if index.is_empty() {
-            None
-        } else {
-            Some(Self::from_index(&index))
+            return None;
         }
+        let graph = Arc::new(Self::from_index(&index));
+        if let Ok(mut guard) = file_graph_cache().lock() {
+            // Drop any stale entry for the same canonical root before inserting the fresh one.
+            guard.retain(|e| e.key.0 != key.0);
+            if guard.len() >= FILE_GRAPH_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push(FileGraphCacheEntry {
+                key,
+                graph: Arc::clone(&graph),
+            });
+        }
+        Some(graph)
+    }
+
+    /// Loads a `FileGraph` from the cached repomap index without walking the filesystem.
+    pub fn from_saved_index(ctx: &Ctx) -> Option<Self> {
+        Self::from_saved_index_cached(ctx).map(|g| (*g).clone())
     }
 
     fn from_index(index: &HashMap<String, FileEntry>) -> Self {
@@ -2467,15 +2526,15 @@ impl FileGraph {
         self.run_pagerank(&uniform, alpha, iterations)
     }
 
-    /// Computes query-seeded Personalized PageRank (`alpha = 0.85`) blended with a 20% global PageRank floor.
-    pub fn personalized_pagerank(&self, query: &str) -> Vec<(String, f64)> {
+    /// Computes Personalized PageRank (`alpha = 0.85`) blended with a 20% global PageRank floor
+    /// from a precomputed seed distribution.
+    pub(crate) fn personalized_pagerank_from_seed(&self, seed: &[f64], has_match: bool) -> Vec<(String, f64)> {
         if self.nodes.is_empty() {
             return Vec::new();
         }
         let global = self.global_pagerank(PPR_ALPHA, 25);
-        let (seed, has_match) = self.seed_scores_for_query(query);
         let ppr = if has_match {
-            self.run_pagerank(&seed, PPR_ALPHA, 25)
+            self.run_pagerank(seed, PPR_ALPHA, 25)
         } else {
             global.clone()
         };
@@ -2494,6 +2553,15 @@ impl FileGraph {
         out.into_iter()
             .map(|(i, s)| (self.nodes[i].clone(), s))
             .collect()
+    }
+
+    /// Computes query-seeded Personalized PageRank (`alpha = 0.85`) blended with a 20% global PageRank floor.
+    pub fn personalized_pagerank(&self, query: &str) -> Vec<(String, f64)> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let (seed, has_match) = self.seed_scores_for_query(query);
+        self.personalized_pagerank_from_seed(&seed, has_match)
     }
 
     /// Returns concise node metadata (symbols and graph neighbor features) for context packing.
@@ -2823,5 +2891,59 @@ export class ApiHandler {
         let unseeded = graph.personalized_pagerank("zxqv_nonexistent_token");
         assert_eq!(unseeded[0].0, "src/core.rs", "unseeded={unseeded:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_graph_lru_cache_reuses_unchanged_index_invalidates_on_change_and_bounds_to_8_entries() {
+        let base = std::env::temp_dir().join(format!("penelope-repomap-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let make_repo = |idx: usize, sym: &str| {
+            let dir = base.join(format!("repo-{idx}"));
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), format!("pub fn {sym}() {{}}\n")).unwrap();
+            let ctx = crate::config::load(&dir.join(".penelope"));
+            refresh(&ctx);
+            (dir, ctx)
+        };
+
+        let (dir0, ctx0) = make_repo(0, "alpha_zero");
+        let g1 = FileGraph::from_saved_index_cached(&ctx0).expect("initial graph");
+        let g2 = FileGraph::from_saved_index_cached(&ctx0).expect("cached graph");
+        assert!(Arc::ptr_eq(&g1, &g2), "repeated load on unchanged index must hit LRU cache");
+
+        // Updating the source + refreshing the saved index changes mtime/len and invalidates the cache.
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(dir0.join("src/lib.rs"), "pub fn alpha_zero_updated_v2() {}\n").unwrap();
+        refresh(&ctx0);
+        let g3 = FileGraph::from_saved_index_cached(&ctx0).expect("refreshed graph");
+        assert!(!Arc::ptr_eq(&g1, &g3), "updated index must invalidate cached FileGraph");
+        assert!(g3.top_symbols("src/lib.rs", 4).iter().any(|(_, s)| s.contains("alpha_zero_updated_v2")));
+
+        // Fill 7 more distinct repos (repos 1..=7) into the 8-entry cache, then touch repo 0 so repo 1 becomes LRU.
+        let mut repos = Vec::new();
+        for i in 1..=7 {
+            let r = make_repo(i, &format!("sym_{i}"));
+            let _ = FileGraph::from_saved_index_cached(&r.1).expect("repo graph");
+            repos.push(r);
+        }
+        let g3_again = FileGraph::from_saved_index_cached(&ctx0).expect("still cached after 7 others");
+        assert!(Arc::ptr_eq(&g3, &g3_again), "repo 0 stays in 8-entry cache and moves to MRU");
+
+        // Adding repo 8 pushes cache past 8, evicting repo 1 (LRU) while keeping repo 0 (MRU).
+        let g1_before = FileGraph::from_saved_index_cached(&repos[1].1).expect("repo 2 still cached");
+        // Actually check repo 1 before touching it: repo 1 is currently at the LRU front.
+        let _ = g1_before;
+        let repo8 = make_repo(8, "sym_8");
+        let _ = FileGraph::from_saved_index_cached(&repo8.1).expect("repo 8 graph");
+        let g3_after_evict = FileGraph::from_saved_index_cached(&ctx0).expect("repo 0 survives LRU eviction");
+        assert!(Arc::ptr_eq(&g3, &g3_after_evict), "recently touched repo 0 must not be evicted");
+
+        // Cache length never exceeds FILE_GRAPH_CACHE_CAP (8).
+        let len = file_graph_cache().lock().unwrap().len();
+        assert!(len <= FILE_GRAPH_CACHE_CAP, "cache len {} exceeded {}", len, FILE_GRAPH_CACHE_CAP);
+        clear_file_graph_cache();
+        let g3_after_clear = FileGraph::from_saved_index_cached(&ctx0).expect("reloads after clear");
+        assert!(!Arc::ptr_eq(&g3, &g3_after_clear), "clear_file_graph_cache must evict cached entries");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

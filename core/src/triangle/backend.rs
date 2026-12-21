@@ -13,10 +13,56 @@ use crate::triangle::protocol::{
 use crate::triangle::roles::TriangleRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const PLUG_NEG_CACHE_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
+const PLUG_NEG_CACHE_TRANSPORT_TTL: Duration = Duration::from_secs(15);
+const PLUG_NEG_CACHE_MAX_ENTRIES: usize = 64;
+
+fn plug_neg_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static PLUG_NEG_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    PLUG_NEG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clears the negative cache for `/v1/triangle/plug` endpoints (e.g. after starting a local model server).
+pub fn clear_plug_neg_cache() {
+    if let Ok(mut guard) = plug_neg_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn plug_neg_cache_hit(endpoint: &str, now: Instant) -> bool {
+    let Ok(mut guard) = plug_neg_cache().lock() else {
+        return false;
+    };
+    if let Some(&expires_at) = guard.get(endpoint) {
+        if now < expires_at {
+            return true;
+        }
+        guard.remove(endpoint);
+    }
+    false
+}
+
+fn plug_neg_cache_record(endpoint: &str, now: Instant, ttl: Duration) {
+    let Ok(mut guard) = plug_neg_cache().lock() else {
+        return;
+    };
+    if guard.len() >= PLUG_NEG_CACHE_MAX_ENTRIES {
+        guard.retain(|_, exp| now < *exp);
+    }
+    guard.insert(endpoint.to_string(), now + ttl);
+}
+
+fn plug_neg_cache_clear_entry(endpoint: &str) {
+    if let Ok(mut guard) = plug_neg_cache().lock() {
+        guard.remove(endpoint);
+    }
+}
 
 fn plug_http_agent() -> &'static ureq::Agent {
     static PLUG_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -147,6 +193,14 @@ pub fn perform_latent_plug_handoff(
         };
     };
 
+    if plug_neg_cache_hit(&endpoint, Instant::now()) {
+        return LatentPlugHandoff {
+            mode: DualModeHandoff::HybridLtpV2PreWarm,
+            plug_id: None,
+            fallback_reason: Some("plug_neg_cached".to_string()),
+        };
+    }
+
     let mut req = plug_http_agent()
         .post(&endpoint)
         .set("Content-Type", "application/octet-stream");
@@ -178,11 +232,14 @@ pub fn perform_latent_plug_handoff(
                         .map(|_| format!("lplg:{}", &crate::brief::sha256_hex(&body)[..16]))
                 });
             match plug_id {
-                Some(id) => LatentPlugHandoff {
-                    mode: DualModeHandoff::WhiteBoxLatentPlug,
-                    plug_id: Some(id),
-                    fallback_reason: None,
-                },
+                Some(id) => {
+                    plug_neg_cache_clear_entry(&endpoint);
+                    LatentPlugHandoff {
+                        mode: DualModeHandoff::WhiteBoxLatentPlug,
+                        plug_id: Some(id),
+                        fallback_reason: None,
+                    }
+                }
                 None => LatentPlugHandoff {
                     mode: DualModeHandoff::HybridLtpV2PreWarm,
                     plug_id: None,
@@ -190,16 +247,24 @@ pub fn perform_latent_plug_handoff(
                 },
             }
         }
-        Err(ureq::Error::Status(code, _)) => LatentPlugHandoff {
-            mode: DualModeHandoff::HybridLtpV2PreWarm,
-            plug_id: None,
-            fallback_reason: Some(format!("http_{code}")),
-        },
-        Err(ureq::Error::Transport(e)) => LatentPlugHandoff {
-            mode: DualModeHandoff::HybridLtpV2PreWarm,
-            plug_id: None,
-            fallback_reason: Some(format!("transport_unavailable: {e}")),
-        },
+        Err(ureq::Error::Status(code, _)) => {
+            if matches!(code, 404 | 405 | 501) {
+                plug_neg_cache_record(&endpoint, Instant::now(), PLUG_NEG_CACHE_UNSUPPORTED_TTL);
+            }
+            LatentPlugHandoff {
+                mode: DualModeHandoff::HybridLtpV2PreWarm,
+                plug_id: None,
+                fallback_reason: Some(format!("http_{code}")),
+            }
+        }
+        Err(ureq::Error::Transport(e)) => {
+            plug_neg_cache_record(&endpoint, Instant::now(), PLUG_NEG_CACHE_TRANSPORT_TTL);
+            LatentPlugHandoff {
+                mode: DualModeHandoff::HybridLtpV2PreWarm,
+                plug_id: None,
+                fallback_reason: Some(format!("transport_unavailable: {e}")),
+            }
+        }
     }
 }
 
@@ -1041,5 +1106,99 @@ mod tests {
         assert_eq!(seen_plug_header.as_deref(), Some("plug-live-42"));
         assert_eq!(seen_plug_body.as_deref(), Some("plug-live-42"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plug_neg_cache_suppresses_repeated_404_and_transport_calls_and_respects_ttls() {
+        use crate::triangle::protocol::LPLG_FLAG_SUBQ4;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct StubLocalBackend {
+            base_url: String,
+        }
+        impl LtpInferenceBackend for StubLocalBackend {
+            fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                unreachable!("complete is not called by perform_latent_plug_handoff")
+            }
+            fn role_is_local(&self, _role: TriangleRole) -> bool {
+                true
+            }
+            fn role_base_url(&self, _role: TriangleRole) -> Option<String> {
+                Some(self.base_url.clone())
+            }
+        }
+
+        // 1. HTTP 404 is negative-cached so the second handoff makes zero network calls until cleared.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let stream = stream.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
+                let _ = stream.flush();
+            }
+        });
+
+        let backend = StubLocalBackend { base_url: format!("http://{addr}/v1") };
+        let payload = LatentPlugPayload::new(LPLG_FLAG_SUBQ4, 4, 16, vec![1, 2, 3, 4]);
+
+        let first = perform_latent_plug_handoff(&backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(first.mode, DualModeHandoff::HybridLtpV2PreWarm);
+        assert_eq!(first.fallback_reason.as_deref(), Some("http_404"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let second = perform_latent_plug_handoff(&backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(second.mode, DualModeHandoff::HybridLtpV2PreWarm);
+        assert_eq!(second.fallback_reason.as_deref(), Some("plug_neg_cached"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "second call must hit neg cache without TCP connection");
+
+        clear_plug_neg_cache();
+        let third = perform_latent_plug_handoff(&backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(third.fallback_reason.as_deref(), Some("http_404"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "clearing cache allows probing again");
+        server.join().unwrap();
+
+        // 2. Transport error (closed local port) is negative-cached on the second immediate call.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let dead_backend = StubLocalBackend { base_url: format!("http://{closed_addr}/v1") };
+        let t1 = perform_latent_plug_handoff(&dead_backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert!(t1.fallback_reason.as_deref().unwrap_or("").starts_with("transport_unavailable:"));
+        let t2 = perform_latent_plug_handoff(&dead_backend, TriangleRole::Utis, TriangleRole::Telemach, &payload, false);
+        assert_eq!(t2.fallback_reason.as_deref(), Some("plug_neg_cached"));
+
+        // 3. Direct TTL expiry checks for 60s (404/405/501) and 15s (transport).
+        let now = Instant::now();
+        let ep_404 = format!("http://127.0.0.1:19991/v1/triangle/plug");
+        let ep_err = format!("http://127.0.0.1:19992/v1/triangle/plug");
+        plug_neg_cache_record(&ep_404, now, PLUG_NEG_CACHE_UNSUPPORTED_TTL);
+        plug_neg_cache_record(&ep_err, now, PLUG_NEG_CACHE_TRANSPORT_TTL);
+        assert!(plug_neg_cache_hit(&ep_404, now + Duration::from_secs(59)));
+        assert!(!plug_neg_cache_hit(&ep_404, now + Duration::from_secs(61)));
+        assert!(plug_neg_cache_hit(&ep_err, now + Duration::from_secs(14)));
+        assert!(!plug_neg_cache_hit(&ep_err, now + Duration::from_secs(16)));
     }
 }

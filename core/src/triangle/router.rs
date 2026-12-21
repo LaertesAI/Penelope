@@ -275,8 +275,40 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let idx = start + rel;
+        let end = idx + word.len();
+        let left_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .unwrap_or(' ')
+                .is_alphanumeric();
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .unwrap_or(' ')
+                .is_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
 pub fn classify_intent(prompt: &str) -> TaskIntent {
     let low = prompt.to_lowercase();
+    let trimmed = low.trim_start();
 
     // 1. Transfer / Cross-session / Blob / Graph / Workflow orchestration
     const TRANSFER_MARKERS: &[&str] = &[
@@ -303,6 +335,43 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
     if contains_any(&low, TRANSFER_MARKERS) {
         return TaskIntent::TransferOrOrchestration;
     }
+
+    // Pure question prompts (German & English) must not be misclassified as multi-file builds or code edits.
+    // Anchored to the start of the prompt so imperative edits like "refactor parse and show me the diff" still match.
+    const QUESTION_STARTS: &[&str] = &[
+        "what is",
+        "what are",
+        "what does",
+        "how does",
+        "how do",
+        "how is",
+        "how can",
+        "how to",
+        "why does",
+        "why is",
+        "why are",
+        "explain",
+        "summarize",
+        "show me",
+        "warum",
+        "wieso",
+        "weshalb",
+        "was ist",
+        "was sind",
+        "was macht",
+        "wie funktioniert",
+        "wie arbeitet",
+        "erkläre",
+        "fasse zusammen",
+    ];
+    let starts_with_question = QUESTION_STARTS.iter().any(|q| {
+        trimmed.starts_with(q)
+            && trimmed
+                .as_bytes()
+                .get(q.len())
+                .map(|b| !b.is_ascii_alphanumeric())
+                .unwrap_or(true)
+    });
 
     // 2. Greenfield / Multi-File coding suitable for full DAG LTP v2
     const CREATE_VERBS: &[&str] = &[
@@ -347,15 +416,19 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
         "ändere in",
         "entferne aus",
         "bug in",
+        "fix the bug",
+        "fix a bug",
+        "fix in ",
     ];
-    if contains_any(&low, CREATE_VERBS)
+    if !starts_with_question
+        && contains_any(&low, CREATE_VERBS)
         && contains_any(&low, MULTI_FILE_CUES)
         && !contains_any(&low, EXISTING_EDIT_OVERRIDE)
     {
         return TaskIntent::CodingNewMultiFile;
     }
 
-    // 3. Existing-file code edit
+    // 3. Existing-file code edit (bilingual: German stem cues + word-boundary English edit/fix/create verbs)
     const EDIT_CUES: &[&str] = &[
         "fixe",
         "behebe",
@@ -371,6 +444,22 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
         "klasse",
         "methode",
         "datei",
+    ];
+    const ENGLISH_EDIT_VERBS: &[&str] = &[
+        "fix",
+        "update",
+        "add",
+        "refactor",
+        "implement",
+        "rename",
+        "remove",
+        "delete",
+        "debug",
+        "create",
+        "change",
+        "patch",
+        "modify",
+        "write",
     ];
     const CODE_CONTEXT_CUES: &[&str] = &[
         ".rs",
@@ -411,13 +500,12 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
         "prüfe ob",
         "fasse zusammen",
     ];
-    // English questions count only as the first words: "refactor parse and show me the diff" is still an edit.
-    const ENGLISH_QUESTION_STARTS: &[&str] = &["explain", "what does", "what is", "why does", "why is", "summarize", "show me"];
-    let english_question = ENGLISH_QUESTION_STARTS.iter().any(|q| low.trim_start().starts_with(q));
-    if contains_any(&low, EDIT_CUES)
+    let has_edit_cue = contains_any(&low, EDIT_CUES)
+        || ENGLISH_EDIT_VERBS.iter().any(|v| contains_word(&low, v));
+    if has_edit_cue
         && contains_any(&low, CODE_CONTEXT_CUES)
         && !contains_any(&low, PURE_READ_OR_QUESTION)
-        && !english_question
+        && !starts_with_question
     {
         return TaskIntent::CodingEditExisting;
     }
@@ -760,6 +848,59 @@ mod tests {
         assert_ne!(classify_intent("What does the function parse in src/lib.rs do?"), TaskIntent::CodingEditExisting);
         assert_eq!(classify_intent("Fixe den Bug in src/main.rs"), TaskIntent::CodingEditExisting);
         assert_eq!(classify_intent("refactor parse in src/lib.rs and show me the diff"), TaskIntent::CodingEditExisting);
+    }
+
+    #[test]
+    fn bilingual_english_edit_verbs_route_to_edit_and_pure_questions_never_route_to_multifile() {
+        for edit_prompt in [
+            "Fix the null check in src/auth.rs",
+            "Update parse_port in core/src/router.rs",
+            "Add retry logic to src/client.ts",
+            "Refactor the cache layer in src/store.rs",
+            "Implement Display for Config in src/config.rs",
+            "Rename helper to format_name in src/util.py",
+            "Remove unused imports in src/lib.rs",
+            "Delete dead code in src/legacy.go",
+            "Debug the panic in src/parser.rs",
+            "Create a helper function in src/util.rs",
+            "Change the return type of function parse in src/lib.rs",
+            "Patch the race condition in src/worker.rs",
+            "Modify the endpoint handler in src/api.rs",
+            "Write a unit test for function parse in src/lib.rs",
+        ] {
+            assert_eq!(
+                classify_intent(edit_prompt),
+                TaskIntent::CodingEditExisting,
+                "expected CodingEditExisting for: {edit_prompt}"
+            );
+        }
+
+        // Substring trap guard: "address" (contains "add") and "prefix" (contains "fix") must not trigger edit verbs.
+        assert_eq!(
+            classify_intent("Inspect the IP address prefix in src/net.rs"),
+            TaskIntent::ChatOrReasoning
+        );
+
+        // Pure question prompts must NOT be misclassified as CodingNewMultiFile or CodingEditExisting.
+        for question in [
+            "What is a multi-file rest-api and how do you build one from scratch?",
+            "How does service.py create a web-app?",
+            "How does parse_port work in src/router.rs?",
+            "Warum erstellt service.py mehrere Dateien?",
+            "Was ist ein neues Modul mit Tests?",
+        ] {
+            let intent = classify_intent(question);
+            assert_ne!(
+                intent,
+                TaskIntent::CodingNewMultiFile,
+                "pure question must not route to CodingNewMultiFile: {question}"
+            );
+            assert_ne!(
+                intent,
+                TaskIntent::CodingEditExisting,
+                "pure question must not route to CodingEditExisting: {question}"
+            );
+        }
     }
 
     #[test]

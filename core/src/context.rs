@@ -612,18 +612,138 @@ pub fn submodular_pack(candidates: &[PackCandidate], budget: usize) -> PackedCon
     }
 }
 
+/// Returns true when `query` explicitly mentions a file path, module path, `@`-attachment,
+/// backticked identifier, snake_case symbol, or CamelCase symbol.
+pub fn has_path_or_symbol_ref(query: &str) -> bool {
+    if query.contains('/')
+        || query.contains('\\')
+        || query.contains("::")
+        || query.contains('_')
+        || query.contains('`')
+        || query.contains('@')
+    {
+        return true;
+    }
+    for tok in query.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-');
+        if cleaned.is_empty() {
+            continue;
+        }
+        // File extension or dotted member reference such as `main.rs`, `app.py`, `cfg.load`.
+        if let Some((left, right)) = cleaned.rsplit_once('.') {
+            if !left.is_empty()
+                && !right.is_empty()
+                && right.len() <= 12
+                && left.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '.'))
+                && right.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+        // CamelCase identifier (e.g. `FileGraph`, `parsePort`).
+        let mut prev_lower = false;
+        for ch in cleaned.chars() {
+            if prev_lower && ch.is_ascii_uppercase() {
+                return true;
+            }
+            prev_lower = ch.is_ascii_lowercase();
+        }
+    }
+    false
+}
+
+/// Returns true for empty prompts or trivial acknowledgments (`"ok"`, `"danke"`, `"weiter"`, `"ja"`,
+/// `"nein"`, `"passt"`, `"good"`, `"thanks"`, `"yes"`, `"no"`, etc.) that should never trigger
+/// 500–750 tokens of global PageRank repository context injection.
+pub fn is_trivial_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if has_path_or_symbol_ref(trimmed) {
+        return false;
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    const TRIVIAL_ACKS: &[&str] = &[
+        "ok",
+        "okay",
+        "k",
+        "danke",
+        "dankeschön",
+        "dankeschoen",
+        "vielen dank",
+        "thanks",
+        "thank you",
+        "thx",
+        "ty",
+        "weiter",
+        "mach weiter",
+        "bitte weiter",
+        "continue",
+        "go on",
+        "ja",
+        "ja bitte",
+        "yes",
+        "yep",
+        "yeah",
+        "y",
+        "nein",
+        "no",
+        "nope",
+        "n",
+        "passt",
+        "passt so",
+        "gut",
+        "good",
+        "great",
+        "super",
+        "top",
+        "nice",
+        "cool",
+        "sure",
+        "alles klar",
+        "verstanden",
+        "got it",
+        "sounds good",
+        "looks good",
+        "lgtm",
+        "perfekt",
+        "perfect",
+        "genau",
+        "stimmt",
+        "alles gut",
+        "fertig",
+        "done",
+    ];
+    TRIVIAL_ACKS.contains(&normalized.as_str())
+}
+
 /// Ranks files with Personalized PageRank + Thalamos Merkle churn weights and packs the densest
 /// submodular context snippet that fits inside `token_budget`.
+/// Skips injection on trivial acknowledgments or when there is zero query match and no explicit path/symbol reference.
 pub fn pack_query_context_with_graph(
     graph: &crate::repomap::FileGraph,
     churn: &BTreeMap<String, f64>,
     query: &str,
     token_budget: usize,
 ) -> Option<PackedContext> {
-    if token_budget == 0 || query.trim().is_empty() || graph.nodes.is_empty() {
+    if token_budget == 0 || graph.nodes.is_empty() || is_trivial_query(query) {
         return None;
     }
-    let ranked = graph.personalized_pagerank(query);
+    let (seed, has_match) = graph.seed_scores_for_query(query);
+    if !has_match && !has_path_or_symbol_ref(query) {
+        return None;
+    }
+    let ranked = graph.personalized_pagerank_from_seed(&seed, has_match);
     if ranked.is_empty() {
         return None;
     }
@@ -681,7 +801,10 @@ pub fn pack_query_context(
     query: &str,
     token_budget: usize,
 ) -> Option<PackedContext> {
-    let graph = crate::repomap::FileGraph::from_saved_index(ctx)?;
+    if token_budget == 0 || is_trivial_query(query) {
+        return None;
+    }
+    let graph = crate::repomap::FileGraph::from_saved_index_cached(ctx)?;
     let mut churn = crate::thalamos::merkle_churn_weights(&ctx.root, None, 24);
     if churn.is_empty() && cwd != ctx.root {
         churn = crate::thalamos::merkle_churn_weights(cwd, None, 24);
@@ -912,6 +1035,52 @@ mod tests {
         assert!(!packed.selected_paths.is_empty());
         assert_eq!(packed.selected_paths[0], "src/hot_auth.rs", "{packed:?}");
         assert!(packed.text.contains("churn="), "{}", packed.text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_query_context_skips_trivial_acks_and_unmatched_short_prompts_but_keeps_paths_and_matches() {
+        let dir = std::env::temp_dir().join(format!("penelope-context-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        // Include "token" and "node" in symbols to ensure "ok" / "no" do NOT falsely trigger via substring matches!
+        fs::write(dir.join("src/auth.rs"), "pub fn verify_token(node_id: &str) {}\n").unwrap();
+        fs::write(dir.join("src/router.rs"), "pub fn route_request() {}\n").unwrap();
+
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let (files, _) = crate::repomap::refresh(&ctx);
+        assert_eq!(files, 2);
+
+        for trivial in [
+            "ok", "ok!", "danke", "Danke!", "weiter", "ja", "nein", "passt",
+            "good", "thanks", "yes", "no", "alles klar", "mach weiter",
+            "hi there", "wie gehts", "tell me a joke",
+        ] {
+            assert!(
+                pack_query_context(&ctx, &dir, trivial, 750).is_none(),
+                "prompt {:?} must not inject global PageRank repo context",
+                trivial
+            );
+        }
+
+        // Direct graph match injects full packed context.
+        let matched = pack_query_context(&ctx, &dir, "check router", 750)
+            .expect("graph match must inject context");
+        assert!(matched.selected_paths.contains(&"src/router.rs".to_string()));
+
+        // Explicit path or symbol reference keeps injection even if not yet indexed.
+        let path_ref = pack_query_context(&ctx, &dir, "create src/new_handler.rs", 750)
+            .expect("explicit path ref must keep context injection");
+        assert!(!path_ref.selected_paths.is_empty());
+
+        let sym_ref = pack_query_context(&ctx, &dir, "debug verify_token", 750)
+            .expect("explicit symbol ref must inject context");
+        assert!(sym_ref.selected_paths.contains(&"src/auth.rs".to_string()));
+
+        let camel_ref = pack_query_context(&ctx, &dir, "inspect FileGraph", 750)
+            .expect("CamelCase symbol ref must keep context injection");
+        assert!(!camel_ref.selected_paths.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

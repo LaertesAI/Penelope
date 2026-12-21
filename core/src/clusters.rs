@@ -1261,9 +1261,19 @@ pub fn note_file(ctx: &Ctx, path: &Path, level: u8) {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let hash = content_hash(&bytes);
-    // The same bytes noted again keep the higher level: a later write of an unchanged file does not clean it.
-    let kept = map.get(&key).filter(|e| e["hash"].as_str() == Some(hash.as_str())).and_then(|e| e["L"].as_u64()).unwrap_or(0) as u8;
-    map.insert(key, json!({"L": level.max(kept).min(3), "hash": hash}));
+    // The same bytes noted again keep the lower (stricter) trust level: L0 (untrusted) can never be silently
+    // upgraded to L1/L3 by a later write of unchanged bytes, while a brand-new file keeps its writer level.
+    let kept: Option<u8> = map
+        .get(&key)
+        .filter(|e| e["hash"].as_str() == Some(hash.as_str()))
+        .and_then(|e| e["L"].as_u64())
+        .map(|v| v as u8);
+    let next = match kept {
+        Some(k) => level.min(k),
+        None => level,
+    }
+    .min(3);
+    map.insert(key, json!({"L": next, "hash": hash}));
     let _ = crate::fslock::write_atomic(&taint_path(ctx), Value::Object(map).to_string().as_bytes());
 }
 
@@ -6432,18 +6442,32 @@ that fails before the fix, and run cargo test for the billing module before you 
     }
 
     #[test]
-    fn noting_unchanged_bytes_at_a_lower_level_keeps_the_higher_level() {
+    fn noting_unchanged_bytes_keeps_the_lower_stricter_trust_level_and_never_upgrades_l0() {
         let dir = std::env::temp_dir().join(format!("penelope-taint-keep-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let ctx = crate::config::load(&dir);
         let file = dir.join("out.txt");
-        fs::write(&file, "from the web").unwrap();
+        // A brand-new clean file keeps L3 (must not be wrongly downgraded to L0 by an unwrap_or(0) bug).
+        fs::write(&file, "clean local content").unwrap();
         note_file(&ctx, &file, 3);
-        note_file(&ctx, &file, 0);
         assert_eq!(file_level(&ctx, &file), Some((3, true)));
-        fs::write(&file, "rewritten").unwrap();
+        // Noting unchanged bytes at L0 downgrades L3 -> L0.
         note_file(&ctx, &file, 0);
+        assert_eq!(file_level(&ctx, &file), Some((0, true)));
+        // Once L0, unchanged bytes must NEVER be silently upgraded back to L1 or L3.
+        note_file(&ctx, &file, 1);
+        assert_eq!(file_level(&ctx, &file), Some((0, true)));
+        note_file(&ctx, &file, 3);
+        assert_eq!(file_level(&ctx, &file), Some((0, true)));
+        // Rewriting the file with new bytes starts fresh with the new writer's level (clamped to 3).
+        fs::write(&file, "rewritten cleanly").unwrap();
+        note_file(&ctx, &file, 9);
+        assert_eq!(file_level(&ctx, &file), Some((3, true)));
+        fs::write(&file, "from the web").unwrap();
+        note_file(&ctx, &file, 0);
+        assert_eq!(file_level(&ctx, &file), Some((0, true)));
+        note_file(&ctx, &file, 3);
         assert_eq!(file_level(&ctx, &file), Some((0, true)));
         let _ = fs::remove_dir_all(&dir);
     }
