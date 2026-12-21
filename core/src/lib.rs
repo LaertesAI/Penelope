@@ -103,6 +103,7 @@ pub mod mode;
 pub mod modes;
 pub mod mods;
 pub mod net;
+pub mod plan;
 pub mod notes;
 pub mod orch;
 pub mod platform;
