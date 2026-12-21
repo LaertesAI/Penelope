@@ -47,19 +47,62 @@ pub const DESCRIBE: &str = "tool_describe";
 /// judged on. The hybrid list keeps full schemas for the tools below; the config `main.core_tools` (a list of names) adds more.
 pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "multi_edit", "check", "memory_go", "plan", "grep", "find", "graph_locate", "nostos_fetch"];
 
-/// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools.
+/// The proxy of the list `catalog`: runs a tool that the list names only in the catalog of `tool_describe`.
+pub const CALL: &str = "tool_call";
+
+/// True for a tool list that sends index entries (name, one sentence, empty schema) for some or all tools. `catalog`
+/// sends the core tools in full and names every other tool only in the description of `tool_describe` (about 10 bytes
+/// a tool against about 180 for an index entry); `tool_call` runs them.
 pub fn indexed_list(list: &str) -> bool {
-    matches!(list, "index" | "index-hybrid" | "hybrid" | "index-lazy")
+    matches!(list, "index" | "index-hybrid" | "hybrid" | "index-lazy" | "catalog")
 }
 
 /// True for a tool list where a call to an indexed tool without `tool_describe` is checked against the full schema,
 /// so a wrong call returns the schema in the same round. `index` keeps the plain behaviour of the first measurement.
 pub fn lazy_repair(list: &str) -> bool {
-    matches!(list, "index-hybrid" | "hybrid" | "index-lazy")
+    matches!(list, "index-hybrid" | "hybrid" | "index-lazy" | "catalog")
 }
 
-/// The tool names that keep a full schema in the list `hybrid`.
+/// The spec of `tool_describe` for the list `catalog`: the description names every tool outside the core set.
+pub fn catalog_describe_spec(names: &[String]) -> Value {
+    let mut spec = describe_spec();
+    spec["description"] = json!(format!(
+        "Returns the full argument schema of the named tools. More tools than the listed ones exist: {}. Describe one, then run it with tool_call.",
+        names.join(", ")));
+    spec
+}
+
+/// The spec of `tool_call`, the proxy of the list `catalog`.
+pub fn call_spec() -> Value {
+    json!({"name": CALL,
+           "description": "Runs a tool named in the catalog of tool_describe, with the arguments of its schema.",
+           "inputSchema": {"type": "object", "properties": {
+               "name": {"type": "string", "description": "tool name from the catalog"},
+               "arguments": {"type": "object", "description": "the arguments of that tool"}},
+               "required": ["name"]}})
+}
+
+/// A `tool_call` turned into the call of the tool it names; every other call comes back unchanged. Arguments sent as
+/// JSON text are parsed.
+pub fn unwrap_call(call: &crate::llm::ToolCall) -> crate::llm::ToolCall {
+    if call.name != CALL {
+        return crate::llm::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() };
+    }
+    let name = call.args["name"].as_str().unwrap_or("").to_string();
+    let args = match &call.args["arguments"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({})),
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    crate::llm::ToolCall { id: call.id.clone(), name, args }
+}
+
+/// The tool names that keep a full schema in the list `hybrid`. `core_only` (a list of names, set by the harness for a
+/// lean turn) replaces `CORE_TOOLS`, so only those tools keep their schema and every other tool is an index entry.
 pub fn core_names(model: &Value) -> Vec<String> {
+    if let Some(only) = model["core_only"].as_array() {
+        return only.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    }
     let mut out: Vec<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
     if let Some(extra) = model["core_tools"].as_array() {
         out.extend(extra.iter().filter_map(|v| v.as_str().map(String::from)));
@@ -303,8 +346,19 @@ fn append_static_system(system: String, suffix: &str) -> String {
 /// The tools to send and the system text for one turn, after the profile's tool list and tool format.
 pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Value>, String) {
     let list = model["tool_list"].as_str().unwrap_or("full");
-    let system = if lazy_repair(list) { append_static_system(system, INDEX_HINT) } else { system };
+    let system = if lazy_repair(list) && list != "catalog" { append_static_system(system, INDEX_HINT) } else { system };
     let mut tools = match list {
+        "catalog" => {
+            let core = core_names(model);
+            let (mut shaped, rest): (Vec<Value>, Vec<Value>) = tools.into_iter().partition(|t| core.iter().any(|c| Some(c.as_str()) == t["name"].as_str()));
+            if !rest.is_empty() {
+                let mut names: Vec<String> = rest.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+                names.sort();
+                shaped.push(catalog_describe_spec(&names));
+                shaped.push(call_spec());
+            }
+            shaped
+        }
         "index-hybrid" | "hybrid" => {
             let core = core_names(model);
             let mut shaped: Vec<Value> = tools.iter().map(|t| {

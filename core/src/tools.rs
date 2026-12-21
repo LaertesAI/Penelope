@@ -1045,7 +1045,7 @@ impl Lazy {
             return None;
         }
         let core = crate::calibrate::core_names(model);
-        let hybrid = matches!(list, "hybrid" | "index-hybrid");
+        let hybrid = matches!(list, "hybrid" | "index-hybrid" | "catalog");
         let indexed = full.iter().filter_map(|t| t["name"].as_str())
             .filter(|n| !hybrid || !core.iter().any(|c| c == n)).map(String::from).collect();
         Some(Lazy { full: full.to_vec(), indexed, known: Default::default(), repair: crate::calibrate::lazy_repair(list) })
