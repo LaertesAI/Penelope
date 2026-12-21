@@ -1855,7 +1855,7 @@ pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value>
             .or_else(|| item["title"].as_str())
             .or_else(|| item["step"].as_str())
             .unwrap_or("");
-        let text: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        let text: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         let raw_state = item["state"]
             .as_str()
             .or_else(|| item["status"].as_str())
@@ -1892,7 +1892,7 @@ pub fn plan(ctx: &Ctx, items: &serde_json::Value) -> String {
     let done = out.iter().filter(|i| i["state"] == "done").count();
     let _ = fs::create_dir_all(&ctx.root);
     let _ = fs::write(ctx.root.join("plan.json"), serde_json::to_string_pretty(&out).unwrap());
-    if out.is_empty() { "plan cleared".to_string() } else { format!("plan stored: {} steps, {} done", out.len(), done) }
+    if out.is_empty() { "plan cleared".to_string() } else { format!("plan stored: {} steps, {} done (update via plan tool as each step completes)", out.len(), done) }
 }
 
 /// The MCP servers of the installed plugins, with their tools when asked.

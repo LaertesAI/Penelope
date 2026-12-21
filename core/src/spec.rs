@@ -90,7 +90,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Run 2 to 4 lookups side by side, each on the weaker model. The reports come back in the order of the tasks. Use it when one task does not depend on another, for example one lookup per module.",
         schema: r#"{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"string"},"description":"2 to 4 tasks."},"cwd":{"type":"string"}},"required":["tasks"]}"# },
     Tool { name: "plan",
-        description: "Store the steps of the running task, each with a state: pending, doing or done. Send the whole list every time. The user sees it next to the conversation.",
+        description: "Store and live-update the steps of the running task, each with a state: pending, doing or done. Send the whole list every time. IMPORTANT: whenever you finish a step and move to the next, call plan again immediately to mark finished steps done and the new step doing — never leave completed steps stuck on doing/pending.",
         schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"state":{"type":"string","enum":["pending","doing","done"]}},"required":["text","state"]}}},"required":["items"]}"# },
     Tool { name: "memory_go",
         description: "Follow the memory map to the waypoint for a topic and return the notes on the way: rules, preferences and facts the user wants kept. A note lives in this project or, with scope global, in every project.",
