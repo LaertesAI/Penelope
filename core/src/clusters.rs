@@ -3967,10 +3967,29 @@ fn mem_put(ctx: &Ctx, c: &Cluster, text: &str, level: u8) -> Result<(), String> 
     fs::OpenOptions::new().create(true).append(true).open(memory_path(ctx, &c.id))
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .map_err(|e| format!("cannot write memory.md: {}", e))?;
+    if c.id.starts_with("eval-") || !crate::eval::task_cwd().is_empty() {
+        return Ok(());
+    }
     let event = serde_json::json!({"t": now(), "C": c.id, "L": level.min(3), "text": text});
     fs::OpenOptions::new().create(true).append(true).open(memory_log_path(ctx, &c.id))
         .and_then(|mut f| writeln!(f, "{}", event))
         .map_err(|e| format!("cannot write memory.log: {}", e))
+}
+
+/// Appends ephemeral prompt-only context (e.g. Prefetched Project Context) to memory.md
+/// without polluting the permanent memory.log / Wissenskarte graph.
+fn append_prompt_only_memory(ctx: &Ctx, c: &Cluster, text: &str) {
+    let _guard = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = cluster_dir(ctx, &c.id);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(_fslock) = crate::fslock::Lock::take(&dir, "memory.lock") else { return };
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(memory_path(ctx, &c.id))
+        .and_then(|mut f| f.write_all(text.as_bytes()));
 }
 
 fn append_memory(ctx: &Ctx, c: &Cluster, text: &str) {
@@ -4462,7 +4481,7 @@ fn append_prefetch_to_memory(ctx: &Ctx, c: &Cluster) {
         let excerpt: String = pack.repo_map.lines().take(24).collect::<Vec<_>>().join("\n");
         section.push_str(&format!("\n### RepoMap\n{}\n", excerpt));
     }
-    append_memory(ctx, c, &section);
+    append_prompt_only_memory(ctx, c, &section);
 }
 
 fn orchestrate_with_spec(
