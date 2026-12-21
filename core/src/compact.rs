@@ -8,6 +8,8 @@
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Turns that stay word for word at the end of the history.
 pub const KEEP_TURNS: usize = 4;
@@ -15,8 +17,12 @@ pub const KEEP_TURNS: usize = 4;
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Characters of a summary that go into the line of the memory map; the note file keeps all of it.
 const MEMORY_LINE_MAX: usize = 1_500;
-/// Characters of the transcript the weaker model reads at most.
-const TRANSCRIPT_MAX: usize = 120_000;
+/// Characters of the transcript the weaker model reads at most (~12K tokens).
+const TRANSCRIPT_MAX: usize = 48_000;
+/// Maximum wall-clock seconds to wait for the weaker model during compaction before falling back locally.
+pub const COMPACT_TIMEOUT_SECS: u64 = 45;
+/// Maximum characters of a deterministic local fallback summary.
+const FALLBACK_SUMMARY_MAX: usize = 2_500;
 /// Characters one message adds to the transcript at most.
 const MESSAGE_MAX: usize = 2_000;
 /// Characters an earlier summary adds at most. A summary is about 350 words, so a cut at `MESSAGE_MAX` would drop its
@@ -112,12 +118,13 @@ pub(crate) fn transcript(old: &[Value]) -> String {
         }
     }
     let all = lines.join("\n");
-    if all.chars().count() <= TRANSCRIPT_MAX {
+    let total = all.chars().count();
+    if total <= TRANSCRIPT_MAX {
         return all;
     }
     // Too long for one request: the start and the end stay, the middle goes.
     let head: String = all.chars().take(TRANSCRIPT_MAX / 3).collect();
-    let tail: String = all.chars().skip(all.chars().count() - TRANSCRIPT_MAX * 2 / 3).collect();
+    let tail: String = all.chars().skip(total - TRANSCRIPT_MAX * 2 / 3).collect();
     format!("{}\n[... the middle of the transcript is left out ...]\n{}", head, tail)
 }
 
@@ -215,11 +222,147 @@ pub fn plan_with(ctx: &Ctx, history: &[Value], last_context: u64, last: Option<M
     Plan::Compact
 }
 
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let suffix = " [cut]";
+    let keep = max.saturating_sub(suffix.chars().count());
+    let at = text.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(text.len());
+    format!("{}{}", &text[..at], suffix)
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Deterministic local extractive summary used when the weaker model fails or times out (and the user did not cancel).
+/// Preserves earlier summaries, user requests/decisions, deduplicated tool calls / files touched, and recent agent notes,
+/// strictly capped to `FALLBACK_SUMMARY_MAX` characters on valid UTF-8 boundaries.
+pub(crate) fn local_fallback_summary(transcript_text: &str, turns: usize, reason: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Earlier,
+        Person,
+        Call,
+        Agent,
+    }
+    let mut earlier: Vec<String> = Vec::new();
+    let mut requests: Vec<String> = Vec::new();
+    let mut calls: Vec<String> = Vec::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    let mut cur: Option<(Kind, String)> = None;
+    let flush = |cur: &mut Option<(Kind, String)>,
+                 earlier: &mut Vec<String>,
+                 requests: &mut Vec<String>,
+                 calls: &mut Vec<String>,
+                 seen_calls: &mut HashSet<String>,
+                 notes: &mut Vec<String>| {
+        let Some((kind, raw)) = cur.take() else { return };
+        let clean = collapse_ws(&raw);
+        if clean.is_empty() {
+            return;
+        }
+        match kind {
+            Kind::Earlier => earlier.push(clean),
+            Kind::Person => requests.push(clean),
+            Kind::Call => {
+                if seen_calls.insert(clean.clone()) {
+                    calls.push(clean);
+                }
+            }
+            Kind::Agent => notes.push(clean),
+        }
+    };
+
+    for line in transcript_text.lines() {
+        if let Some(rest) = line.strip_prefix("EARLIER SUMMARY (keep every fact in it): ") {
+            flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+            cur = Some((Kind::Earlier, rest.to_string()));
+        } else if let Some(rest) = line.strip_prefix("PERSON: ") {
+            flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+            cur = Some((Kind::Person, rest.to_string()));
+        } else if let Some(rest) = line.strip_prefix("AGENT CALLED: ") {
+            flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+            cur = Some((Kind::Call, rest.to_string()));
+        } else if let Some(rest) = line.strip_prefix("AGENT: ") {
+            flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+            cur = Some((Kind::Agent, rest.to_string()));
+        } else if line.trim() == "[... the middle of the transcript is left out ...]" {
+            flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+        } else if let Some((_, ref mut buf)) = cur {
+            if !line.trim().is_empty() {
+                buf.push(' ');
+                buf.push_str(line.trim());
+            }
+        }
+    }
+    flush(&mut cur, &mut earlier, &mut requests, &mut calls, &mut seen_calls, &mut notes);
+
+    let short_reason = cap_chars(&collapse_ws(reason), 100);
+    let mut sections = vec![format!(
+        "[Local extractive summary — remote summarizer unavailable ({}); {} turns compacted]",
+        if short_reason.is_empty() { "error".to_string() } else { short_reason },
+        turns
+    )];
+
+    if let Some(prev) = earlier.last() {
+        sections.push(format!("Earlier summary:\n- {}", cap_chars(prev, 550)));
+    }
+
+    let picked_requests: Vec<String> = if requests.len() <= 8 {
+        requests.iter().map(|r| format!("- {}", cap_chars(r, 160))).collect()
+    } else {
+        let mut v: Vec<String> = requests.iter().take(2).map(|r| format!("- {}", cap_chars(r, 160))).collect();
+        v.extend(requests.iter().skip(requests.len() - 6).map(|r| format!("- {}", cap_chars(r, 160))));
+        v
+    };
+    if !picked_requests.is_empty() {
+        sections.push(format!("Decisions & user requests:\n{}", picked_requests.join("\n")));
+    }
+
+    let picked_calls: Vec<String> = calls.iter().take(20).map(|c| format!("- {}", cap_chars(c, 100))).collect();
+    if !picked_calls.is_empty() {
+        sections.push(format!("Files touched & tool calls:\n{}", picked_calls.join("\n")));
+    }
+
+    let picked_notes: Vec<String> = notes
+        .iter()
+        .skip(notes.len().saturating_sub(4))
+        .map(|n| format!("- {}", cap_chars(n, 220)))
+        .collect();
+    if !picked_notes.is_empty() {
+        sections.push(format!("Key notes:\n{}", picked_notes.join("\n")));
+    }
+
+    if sections.len() == 1 {
+        let snippet = cap_chars(&collapse_ws(transcript_text), 1_000);
+        if !snippet.is_empty() {
+            sections.push(format!("Key notes:\n- {}", snippet));
+        }
+    }
+
+    cap_chars(&sections.join("\n\n"), FALLBACK_SUMMARY_MAX)
+}
+
 /// Summarizes all turns but the last 4 into one message. Returns the new history and the summary text. The new history
 /// is the summary as a user message, a short answer of the agent, and the last 4 turns unchanged, so the roles still
-/// alternate. Tool results of the old turns are not in it. An error when the history holds 4 turns or fewer, or when
-/// the weaker model fails: the old history stays as it is.
+/// alternate. Tool results of the old turns are not in it. Falls back to a deterministic local extractive summary when
+/// the weaker model fails or times out within `COMPACT_TIMEOUT_SECS`.
 pub fn compact(ctx: &Ctx, history: &[Value]) -> Result<(Vec<Value>, String), String> {
+    let cancel = AtomicBool::new(false);
+    compact_with_cancel(ctx, history, &cancel)
+}
+
+/// Like `compact`, checking `cancel` before and after the bounded weaker-model request and returning `Err("stopped")`
+/// immediately when cancelled. If the weaker model fails or exceeds `COMPACT_TIMEOUT_SECS` without cancellation, a
+/// deterministic local extractive summary is returned so compaction always completes and shrinks context cleanly.
+pub fn compact_with_cancel(ctx: &Ctx, history: &[Value], cancel: &AtomicBool) -> Result<(Vec<Value>, String), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("stopped".to_string());
+    }
     let starts: Vec<usize> = history.iter().enumerate().filter(|(_, m)| starts_turn(m)).map(|(i, _)| i).collect();
     if starts.len() <= KEEP_TURNS {
         return Err(format!("nothing to compact: the conversation holds {} turns and the last {} stay as they are.", starts.len(), KEEP_TURNS));
@@ -231,13 +374,31 @@ pub fn compact(ctx: &Ctx, history: &[Value]) -> Result<(Vec<Value>, String), Str
         return Err("nothing to compact: the older turns hold no text.".to_string());
     }
     let (text, _) = crate::tools::guard_count(ctx, &text);
-    let turns = starts.len() - KEEP_TURNS;
-    let (summary, tin, tout) = crate::weak::ask_count(&ctx.cfg["weak"], SYSTEM, &format!("Transcript of {} turns:\n\n{}", turns, text))?;
-    crate::cost::record(ctx, "condenser", ctx.cfg["weak"]["model"].as_str().unwrap_or(""), tin, tout);
-    let summary = summary.trim().to_string();
-    if summary.is_empty() {
-        return Err("the weaker model wrote no summary.".to_string());
+    if cancel.load(Ordering::SeqCst) {
+        return Err("stopped".to_string());
     }
+    let turns = starts.len() - KEEP_TURNS;
+    let prompt = format!("Transcript of {} turns:\n\n{}", turns, text);
+    let summary = match crate::weak::ask_count_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
+        Ok((raw, tin, tout)) => {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("stopped".to_string());
+            }
+            crate::cost::record(ctx, "condenser", ctx.cfg["weak"]["model"].as_str().unwrap_or(""), tin, tout);
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                local_fallback_summary(&text, turns, "the weaker model wrote no summary")
+            } else {
+                trimmed
+            }
+        }
+        Err(err) => {
+            if cancel.load(Ordering::SeqCst) || err == "stopped" {
+                return Err("stopped".to_string());
+            }
+            local_fallback_summary(&text, turns, &err)
+        }
+    };
     let mut out = vec![
         crate::llm::user_message(&format!("{} ({} turns, compacted by Penelope):\n{}", SUMMARY_START, turns, summary)),
         json!({"role": "assistant", "content": SUMMARY_ACK}),
@@ -644,5 +805,67 @@ mod tests {
         assert_eq!(clip_old_results_to_budget(&mut history, false, 10_500, 10_000), 1);
         assert!(history[1]["content"].as_str().unwrap().contains("left out"));
         assert_eq!(history[3]["content"].as_str().unwrap().len(), 5000);
+    }
+
+    #[test]
+    fn deterministic_local_fallback_compacts_cleanly_when_weak_endpoint_fails() {
+        let dir = std::env::temp_dir().join(format!("penelope-compact-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        // Port 9 (discard/closed) fails immediately on loopback without waiting.
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "weak-unreachable"});
+        let history: Vec<Value> = (1..=7).flat_map(turn).collect();
+        let cancel = AtomicBool::new(false);
+        let (new, summary) = compact_with_cancel(&ctx, &history, &cancel).unwrap();
+        assert!(!summary.trim().is_empty());
+        assert!(summary.chars().count() <= FALLBACK_SUMMARY_MAX, "summary too long: {}", summary.chars().count());
+        assert!(summary.contains("request 1") && summary.contains("request 3"), "missing requests: {}", summary);
+        assert!(summary.contains("read(src/file1.rs)") && summary.contains("read(src/file2.rs)"), "missing tool calls: {}", summary);
+        assert!(summary.contains("answer 3"), "missing recent agent note: {}", summary);
+        assert!(!summary.contains("SECRET-RESULT"), "tool result leaked into fallback summary: {}", summary);
+        // summary + ack + KEEP_TURNS (4) turns of 4 messages each
+        assert_eq!(new.len(), 2 + KEEP_TURNS * 4);
+        assert_eq!(new[0]["role"], "user");
+        assert!(new[0]["content"].as_str().unwrap().starts_with(SUMMARY_START));
+        assert_eq!(new[1]["role"], "assistant");
+        assert_eq!(new[2]["content"], "request 4");
+        assert_eq!(new.last().unwrap()["content"], "answer 7");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_with_cancel_returns_stopped_immediately_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("penelope-compact-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "weak-1"});
+        let history: Vec<Value> = (1..=7).flat_map(turn).collect();
+        let cancel = AtomicBool::new(true);
+        let err = compact_with_cancel(&ctx, &history, &cancel).unwrap_err();
+        assert_eq!(err, "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_truncation_at_transcript_max_is_utf8_safe() {
+        assert_eq!(TRANSCRIPT_MAX, 48_000);
+        // Build many turns containing multi-byte UTF-8 characters (umlauts, CJK, emoji) so total > TRANSCRIPT_MAX.
+        let chunk = "Übersicht 日本語 🚀 prüfen — ".repeat(60); // ~1500 chars each, multibyte throughout
+        let old: Vec<Value> = (0..50)
+            .flat_map(|i| vec![
+                json!({"role": "user", "content": format!("START-{} {} END-{}", i, chunk, i)}),
+                json!({"role": "assistant", "content": format!("Antwort-{} {}", i, chunk)}),
+            ])
+            .collect();
+        let out = transcript(&old);
+        assert!(out.contains("[... the middle of the transcript is left out ...]"), "expected middle truncation");
+        assert!(out.contains("START-0"), "expected head to be kept");
+        assert!(out.contains("Antwort-49"), "expected tail to be kept");
+        // Head + tail <= TRANSCRIPT_MAX chars, plus the short marker line (~54 chars).
+        assert!(out.chars().count() <= TRANSCRIPT_MAX + 100, "unexpectedly long transcript: {}", out.chars().count());
+        // Local fallback on this large multibyte transcript also stays UTF-8 safe and capped.
+        let fb = local_fallback_summary(&out, 50, "timeout ⏱️");
+        assert!(!fb.is_empty());
+        assert!(fb.chars().count() <= FALLBACK_SUMMARY_MAX, "fallback too long: {}", fb.chars().count());
     }
 }

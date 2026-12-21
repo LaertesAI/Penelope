@@ -237,6 +237,7 @@ a capability no connected tool has: tool_search, then mcp_install with the best 
 10. After a change, verify with run (tests/checks); call check only if no direct test command already exited 0. Report what passed and what is still open. \
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
 no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
+12. Git goes through branches and pull requests only: never push to main, never create a remote to be able to push, and push or open a pull request only when the person asked for it in this very turn. \
 When a fact is missing, say so; never invent a number or a source. \
 Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen only when the user asks for GUI/browser/image/video, never for git/file tasks): \
 Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
@@ -1304,7 +1305,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             return;
         }
         on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns of the claude session into a summary".to_string() });
-        match crate::compact::compact(ctx, &seeded) {
+        match crate::compact::compact_with_cancel(ctx, &seeded, &self.cancel) {
             Ok((shorter, summary)) => {
                 let (before, after) = (self.context_tokens, crate::compact::estimate_tokens(&shorter));
                 on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}; a new claude session goes on from the summary", seeded.len(), shorter.len()), path: None, added: None, removed: None, diff: None });
@@ -1660,7 +1661,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if plan == crate::compact::Plan::Compact {
             // Over `compact_at` percent of route_context_limit: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
-            match crate::compact::compact(ctx, &self.history) {
+            match crate::compact::compact_with_cancel(ctx, &self.history, &self.cancel) {
                 Ok((shorter, summary)) => {
                     let (was, now) = (self.history.len(), shorter.len());
                     let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
@@ -1668,6 +1669,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     self.read_cache.clear();
                     on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
                     on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
+                }
+                Err(e) if e == "stopped" => {
+                    on(Event::ToolEnd { id: "compact".to_string(), ok: false, summary: e.clone(), path: None, added: None, removed: None, diff: None });
+                    return Err(e);
                 }
                 // Four turns or fewer cannot be summarized; that is no failure, the clipping below makes the room.
                 Err(e) if e.starts_with("nothing to compact") => on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: "the last 4 turns stay as they are".to_string(), path: None, added: None, removed: None, diff: None }),
@@ -1703,7 +1708,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     self.read_cache.clear();
                 }
                 if crate::compact::plan_with(ctx, &self.history, self.context_tokens, self.compacted, overhead) == crate::compact::Plan::Compact {
-                    match crate::compact::compact(ctx, &self.history) {
+                    match crate::compact::compact_with_cancel(ctx, &self.history, &self.cancel) {
                         Ok((shorter, summary)) => {
                             let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
                             self.history = shorter;
@@ -1711,6 +1716,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                             self.compacted = Some(crate::compact::mark(&self.history));
                             on(Event::ToolEnd { id: "preflight".to_string(), ok: true, summary: format!("preflight compacted {} to {} tokens", before, after), path: None, added: None, removed: None, diff: None });
                             on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
+                        }
+                        Err(e) if e == "stopped" => {
+                            on(Event::ToolEnd { id: "preflight".to_string(), ok: false, summary: e.clone(), path: None, added: None, removed: None, diff: None });
+                            return Err(e);
                         }
                         Err(e) => on(Event::ToolEnd { id: "preflight".to_string(), ok: false, summary: e, path: None, added: None, removed: None, diff: None }),
                     }
