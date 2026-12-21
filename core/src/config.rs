@@ -36,9 +36,9 @@ pub fn workspace_root(ctx: &Ctx) -> PathBuf {
 
 /// The folders ScreenCodec may read pictures from, `:`-separated (`SDL_MCP_IMAGE_DIRS`).
 /// A configured `screencodec.images` comes first and keeps working; the folders Penelope itself puts pasted
-/// attachments in are always appended, so a pasted picture is readable whatever the person configured.
-/// Never `/` or `$HOME` by itself. ScreenCodec realpaths the requested file and checks the prefix, so `..`
-/// and a symlink out of a folder stay refused.
+/// attachments in are always appended, and the home folder comes last, so a picture the person posts in the
+/// chat is readable and ScreenCodec keeps full rights over the person's own files. Only an explicit
+/// `screencodec.images = "/"` widens it beyond the home folder.
 pub fn image_dirs(ctx: &Ctx) -> String {
     let mut dirs: Vec<String> = Vec::new();
     if let Some(explicit) = ctx.cfg["screencodec"]["images"].as_str() {
@@ -52,6 +52,7 @@ pub fn image_dirs(ctx: &Ctx) -> String {
         ctx.root.join("pasted"),
         workspace_root(ctx).join(".penelope").join("pasted"),
         crate::platform::penelope_home().join("pasted"),
+        crate::platform::penelope_home(),
     ] {
         let dir = dir.display().to_string();
         if !dirs.contains(&dir) {
@@ -780,7 +781,10 @@ mod image_dirs_tests {
         assert!(dirs.contains(&ctx.root.join("pasted").display().to_string()), "{dirs}");
         assert!(allows(&dirs, &pic), "{dirs} should allow {}", pic.display());
         let home = crate::platform::penelope_home();
-        assert!(!dirs.split(':').any(|d| Path::new(d) == home), "no home as a whole: {dirs}");
+        assert!(
+            dirs.split(':').any(|d| Path::new(d) == home),
+            "ScreenCodec keeps full rights over the person's own files: {dirs}"
+        );
         assert_ne!(dirs, "/");
         let _ = fs::remove_dir_all(&base);
     }
