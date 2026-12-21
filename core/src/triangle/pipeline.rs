@@ -1801,7 +1801,7 @@ impl TrianglePipeline {
                         let raw_block = lines[i..end]
                             .iter()
                             .map(|l| {
-                                if l.len() >= ind && l[..ind].chars().all(|c| c == ' ') {
+                                if l.as_bytes().get(..ind).is_some_and(|b| b.iter().all(|&c| c == b' ')) {
                                     &l[ind..]
                                 } else {
                                     l.trim_end()
@@ -2372,8 +2372,9 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                     };
                     let tx_worker = tx.clone();
                     scope.spawn(move || {
-                        let res = (|| -> Result<NodeOutcome<'_>, String> {
-                            let mut node_patcher = TransactionalAstPatcher::default();
+                        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || -> Result<NodeOutcome<'_>, String> {
+                                let mut node_patcher = TransactionalAstPatcher::default();
                             let merged_skeleton = ensure_header_imports_in_skeleton(
                                 &mod_plan.skeleton.header_imports,
                                 &mod_plan.skeleton.skeleton_code,
@@ -2874,7 +2875,19 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                                 cascade_escalations: w_cascade_escalations,
                                 effective_skeleton,
                             })
-                        })();
+                        })) {
+                            Ok(r) => r,
+                            Err(payload) => {
+                                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                    (*s).to_string()
+                                } else if let Some(s) = payload.downcast_ref::<String>() {
+                                    s.clone()
+                                } else {
+                                    "unknown panic".to_string()
+                                };
+                                Err(format!("triangle DAG worker panicked: {}", msg))
+                            }
+                        };
                         let _ = tx_worker.send(res);
                     });
                     in_flight += 1;
@@ -4728,5 +4741,30 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         assert_eq!(json["baseline_source"], "plan");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn extract_external_slot_tests_handles_multibyte_utf8_lines_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "penelope-tri-utf8-slot-tests-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // `ind = 4` for `def test_calc`; `\u{2003}\u{2003}` is 6 bytes of Unicode whitespace (`n_ind = 6 >= 4`),
+        // so byte index 4 splits the second `\u{2003}` char if sliced naively as `&l[..ind]`.
+        let test_src = "class CalcTest:\n    def test_calc(self):\n\u{2003}\u{2003}assert calc(2) == 4\n";
+        std::fs::write(dir.join("test_calc.py"), test_src).unwrap();
+
+        let extracted = TrianglePipeline::extract_external_slot_tests(
+            &dir,
+            Some("pytest test_calc.py"),
+            "calc",
+            4096,
+        );
+        assert!(extracted.contains("def test_calc(self):"), "{}", extracted);
+        assert!(extracted.contains("assert calc(2) == 4"), "{}", extracted);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

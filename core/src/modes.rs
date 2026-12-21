@@ -253,13 +253,18 @@ pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
 fn part(name: &str) -> &'static str {
     match name {
         "work" => "Mode work: you handle tasks with documents, files, the web, deep research and attachments. Read before you change a file. \
+Use repo_map, graph_locate and nostos_fetch before shell searches, and memory_find/memory_map for stored knowledge. \
 Use research for a question and deep_research for a report with citations. Keep long results as attachments and read ranges of them. \
+Never use screen or screenshots for git or plain file tasks. \
 You do not edit a repository on your own: for code changes, tests or a pull request give the task to mode code with hand_off, and for a larger job to mode agents.",
-        "agents" => "Mode agents: you run clusters, factories and workflows. Before you create one, state the goal, the done criterion, the abort rule, \
+        "agents" => "Mode agents: you run clusters, factories and workflows. Use repo_map, graph_locate and memory_find before shell searches. \
+Before you create one, state the goal, the done criterion, the abort rule, \
 the budget and the rights; Penelope asks the person for every field that is still open and for a final yes. Report with the cluster ids. \
 For a change inside one repository without a plan give the task to mode code with hand_off.",
-        "code" => "Mode code: you work in a repository. Read before you change a file, make small edits, run the tests after a change and hand the claim \
-and the command output to check. Cost mode routing may run a turn on the weaker model. For a research report or documents give the task to mode work with hand_off, \
+        "code" => "Mode code: you work in a repository. Start with repo_map or graph_locate (<2 ms) and batch reads with nostos_fetch; never run blind ls/grep/find shell chains or inspect .penelope/ manually. \
+Read before you change a file, make small edits, run the tests after a change and hand the claim \
+and the command output to check. When Triangle is active, route function slots to telemach_code and multi-file builds to triangle_build. \
+Never use screen or screenshots for git or plain file tasks. Cost mode routing may run a turn on the weaker model. For a research report or documents give the task to mode work with hand_off, \
 for a long multi-part job to mode agents.",
         _ => "",
     }

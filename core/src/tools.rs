@@ -2214,11 +2214,27 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     }
     let thread_name = bg_name.clone();
     std::thread::spawn(move || {
-        crate::gates::adopt(taint);
-        let outcome = crate::agents::run(&bg_ctx, &spec);
-        let status = match outcome {
-            Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
-            Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
+        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::gates::adopt(taint);
+            match crate::agents::run(&bg_ctx, &spec) {
+                Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
+                Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
+            }
+        })) {
+            Ok(status) => status,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                BgAgentStatus::Failed {
+                    error: format!("background agent panicked: {}", msg),
+                    delivered: false,
+                }
+            }
         };
         let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
         map.insert(thread_name, status);
@@ -2594,7 +2610,7 @@ mod tests {
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["global_memory"] = serde_json::json!(dir.join("shared"));
         ctx.cfg["roles"] = serde_json::json!({"judge": {"kind": "laertes", "family": "Argos", "model": "Argos 1", "label": "Argos 1"}});
-        let said = agent(&ctx, &serde_json::json!({"name": "reader", "goal": "read the note", "role": "judge"}));
+        let said = agent(&ctx, &serde_json::json!({"name": "reader", "goal": "read the note", "role": "judge", "wait": true}));
         assert!(said.contains("Argos is in training") && said.contains("reader.check"), "{}", said);
         let crew = crate::crew::list(&ctx);
         assert_eq!(crew.len(), 1);

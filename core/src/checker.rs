@@ -426,6 +426,22 @@ impl Job {
         Ok(self.exec(&self.run, &sandbox))
     }
 
+    /// True when the repository holds a state before the change: something outside the test differs from HEAD, or HEAD
+    /// has a parent commit to go back to. False when the change itself is already in the checked-out commit (a new
+    /// repository whose single root commit holds the whole change): the worktree at HEAD is then the fix, so the test
+    /// can never fail there and a pass says nothing about the reproduction.
+    fn before_state(&self) -> Result<bool, String> {
+        let exclude = format!(":(exclude){}", self.test_rel);
+        let diff = git(&self.top, &["diff", "HEAD", "--binary", "--", ".", &exclude])?;
+        if !diff.trim().is_empty() || has_untracked(self) {
+            return Ok(true);
+        }
+        if git(&self.top, &["rev-parse", "--is-shallow-repository"]).ok().as_deref().map(str::trim) == Some("true") {
+            return Ok(true);
+        }
+        Ok(git(&self.top, &["rev-parse", "--verify", "--quiet", "HEAD~1"]).is_ok())
+    }
+
     /// The module tests on the original code, without the reproduction test.
     fn module_before(&self) -> Result<Run, String> {
         let sandbox = Sandbox::new(&self.top)?;
@@ -502,8 +518,11 @@ impl Candidate {
 pub enum Status {
     /// Fails before, passes after, module tests pass or failed already on HEAD.
     Passed,
-    /// The test passes on the original code: it does not reproduce the issue.
+    /// The test passes on the original code and a state before the change exists: it does not reproduce the issue.
     PassesBefore,
+    /// The test passes on the checked-out code, but the repository holds no state before the change (a single root
+    /// commit that already contains it). The test cannot fail there, so nothing is shown about the issue.
+    NoBefore,
     /// The candidate changes nothing outside the test.
     NoChange,
     /// The test still fails after the change.
@@ -522,6 +541,7 @@ impl Status {
         match self {
             Status::Passed => "passed",
             Status::PassesBefore => "test_passes_before",
+            Status::NoBefore => "no_before_state",
             Status::NoChange => "no_change",
             Status::StillFails => "still_fails",
             Status::BreaksModule => "breaks_module",
@@ -560,10 +580,11 @@ pub fn env_failure(command: &str, r: &Run) -> bool {
 }
 
 /// Decides one candidate from the runs. Kept apart from the runs so the rule has its own tests. `env` is true when
-/// the test failed with an environment error both on HEAD and after the change.
-pub fn decide(before_ok: bool, diff_lines: usize, after_ok: Option<bool>, module_after: Option<bool>, module_before: Option<bool>, env: bool) -> Status {
+/// the test failed with an environment error both on HEAD and after the change; `before_state` is true when the
+/// repository holds a state before the change, so a test that passes on HEAD really does not reproduce the issue.
+pub fn decide(before_ok: bool, before_state: bool, diff_lines: usize, after_ok: Option<bool>, module_after: Option<bool>, module_before: Option<bool>, env: bool) -> Status {
     if before_ok {
-        return Status::PassesBefore;
+        return if before_state { Status::PassesBefore } else { Status::NoBefore };
     }
     if diff_lines == 0 {
         return Status::NoChange;
@@ -577,9 +598,10 @@ pub fn decide(before_ok: bool, diff_lines: usize, after_ok: Option<bool>, module
     Status::Passed
 }
 
-fn check_one(job: &Job, before: &Run, candidate: &Candidate, module_before: &mut Option<Option<Run>>) -> Verdict {
+fn check_one(job: &Job, before: &Run, candidate: &Candidate, before_state: bool, module_before: &mut Option<Option<Run>>) -> Verdict {
     if before.ok {
-        return Verdict { status: Status::PassesBefore, before: Some(before.clone()), after: None, module_after: None, module_before: None,
+        let status = decide(true, before_state, 0, None, None, None, false);
+        return Verdict { status, before: Some(before.clone()), after: None, module_after: None, module_before: None,
                          diff_lines: 0, diff: String::new(), error: String::new() };
     }
     if before.skipped {
@@ -598,18 +620,22 @@ fn check_one(job: &Job, before: &Run, candidate: &Candidate, module_before: &mut
     }
     let mb = module_before.clone().flatten();
     let env = env_failure(&job.run, before) && after.test.as_ref().map(|r| env_failure(&job.run, r)).unwrap_or(false);
-    let status = decide(false, after.diff_lines, after.test.as_ref().map(|r| r.ok), module_ok, mb.as_ref().map(|r| r.ok), env);
+    let status = decide(false, before_state, after.diff_lines, after.test.as_ref().map(|r| r.ok), module_ok, mb.as_ref().map(|r| r.ok), env);
     Verdict { status, before: Some(before.clone()), after: after.test, module_after: after.module,
               module_before: if module_ok == Some(false) { mb } else { None }, diff_lines: after.diff_lines, diff: after.diff, error: String::new() }
 }
 
 /// Checks the working tree against the reproduction test of the job.
 pub fn check_working_tree(job: &Job) -> Verdict {
+    let before_state = match job.before_state() {
+        Ok(b) => b,
+        Err(e) => return Verdict::error(e),
+    };
     let before = match job.before() {
         Ok(r) => r,
         Err(e) => return Verdict::error(e),
     };
-    check_one(job, &before, &Candidate::WorkingTree, &mut None)
+    check_one(job, &before, &Candidate::WorkingTree, before_state, &mut None)
 }
 
 fn describe(job: &Job, v: &Verdict) -> String {
@@ -628,6 +654,10 @@ fn describe(job: &Job, v: &Verdict) -> String {
                                   job.run, code(&v.before), module, v.diff_lines),
         Status::PassesBefore => format!("CHECK FAILED: test_passes_before. `{}` passes on the original code, so {} does not reproduce the issue. \
 Rewrite the test so it fails before the fix, then check again.{}", job.run, job.test_arg, tail(&v.before)),
+        Status::NoBefore => format!("CHECK SKIPPED: no_before_state. `{}` passes on the code the check starts from ({}), but there is no state before \
+the change: the repository holds a single root commit that already contains it, so the test can never fail there. \
+Nothing is proven about the reproduction. Rewrite the test against a state before the change, or commit the old code first.{}",
+                                     job.run, code(&v.before), tail(&v.before)),
         Status::NoChange => format!("CHECK FAILED: no_change. The test fails on the original code ({}), but there is no change outside the test.", code(&v.before)),
         Status::StillFails => format!("CHECK FAILED: still_fails. `{}` fails on the original code ({}) and still fails after the change ({}).{}",
                                       job.run, code(&v.before), code(&v.after), tail(&v.after)),
@@ -996,6 +1026,10 @@ pub fn selection_order(sizes: &[Option<usize>], working_tree: Option<usize>) -> 
 /// passes, it wins, and the model candidates still run for the report while the time budget lasts.
 pub fn best_of_candidates(ctx: &Ctx, job: &Job, candidates: Vec<Candidate>, mut notes: Vec<String>) -> String {
     let record_dir = task_record(ctx, &job.top);
+    let before_state = match job.before_state() {
+        Ok(b) => b || !candidates.iter().all(|c| matches!(c, Candidate::WorkingTree)),
+        Err(e) => return format!("CHECK NOT RUN: {}", e),
+    };
     let before = match job.before() {
         Ok(r) => r,
         Err(e) => return format!("CHECK NOT RUN: {}", e),
@@ -1004,7 +1038,8 @@ pub fn best_of_candidates(ctx: &Ctx, job: &Job, candidates: Vec<Candidate>, mut 
         return format!("CHECK NOT RUN: {}", before.tail);
     }
     if before.ok {
-        let v = Verdict { status: Status::PassesBefore, before: Some(before), after: None, module_after: None, module_before: None,
+        let status = decide(true, before_state, 0, None, None, None, false);
+        let v = Verdict { status, before: Some(before), after: None, module_after: None, module_before: None,
                           diff_lines: 0, diff: String::new(), error: String::new() };
         record(ctx, &job.top, entry("best", job, &v, json!({"candidates": candidates.len()})), true);
         return describe(job, &v);
@@ -1033,7 +1068,7 @@ pub fn best_of_candidates(ctx: &Ctx, job: &Job, candidates: Vec<Candidate>, mut 
             tried.push(format!("{}: not run, the time budget is used up", candidates[i].label()));
             continue;
         }
-        let v = check_one(job, &before, &candidates[i], &mut module_before);
+        let v = check_one(job, &before, &candidates[i], before_state, &mut module_before);
         env_seen |= v.status == Status::EnvError;
         let report_only = winner.is_some();
         tried.push(format!("{}: {}{}", candidates[i].label(), v.status.word(), if report_only { " (report only)" } else { "" }));
@@ -1516,13 +1551,15 @@ mod tests {
 
     #[test]
     fn the_rule_fails_before_passes_after_and_keeps_module_tests() {
-        assert_eq!(decide(true, 3, Some(true), Some(true), None, false), Status::PassesBefore);
-        assert_eq!(decide(false, 0, None, None, None, false), Status::NoChange);
-        assert_eq!(decide(false, 2, Some(false), None, None, false), Status::StillFails);
-        assert_eq!(decide(false, 2, Some(false), None, None, true), Status::EnvError, "an import error before and after shows nothing");
-        assert_eq!(decide(false, 2, Some(true), Some(false), Some(true), false), Status::BreaksModule);
-        assert_eq!(decide(false, 2, Some(true), Some(false), Some(false), false), Status::Passed, "module tests that failed on HEAD do not count");
-        assert_eq!(decide(false, 2, Some(true), None, None, false), Status::Passed);
+        assert_eq!(decide(true, true, 3, Some(true), Some(true), None, false), Status::PassesBefore);
+        assert_eq!(decide(true, false, 0, None, None, None, false), Status::NoBefore, "a root commit that holds the change leaves no state before it");
+        assert_eq!(decide(false, false, 0, None, None, None, false), Status::NoChange);
+        assert_eq!(decide(false, true, 0, None, None, None, false), Status::NoChange);
+        assert_eq!(decide(false, true, 2, Some(false), None, None, false), Status::StillFails);
+        assert_eq!(decide(false, true, 2, Some(false), None, None, true), Status::EnvError, "an import error before and after shows nothing");
+        assert_eq!(decide(false, true, 2, Some(true), Some(false), Some(true), false), Status::BreaksModule);
+        assert_eq!(decide(false, true, 2, Some(true), Some(false), Some(false), false), Status::Passed, "module tests that failed on HEAD do not count");
+        assert_eq!(decide(false, true, 2, Some(true), None, None, false), Status::Passed);
         let run = |code: i32, tail: &str| Run { ok: code == 0, code, timed_out: false, tail: tail.to_string(), skipped: false };
         assert!(env_failure("python3 t.py", &run(1, "ModuleNotFoundError: No module named 'sklearn.utils._cython'")));
         assert!(env_failure("pytest t.py", &run(2, "1 error in 0.1s")) && env_failure("pytest t.py", &run(3, "INTERNALERROR>")) && env_failure("pytest t.py", &run(4, "")));
@@ -1559,6 +1596,32 @@ mod tests {
         assert_eq!(v.status, Status::PassesBefore);
         assert!(describe(&j, &v).contains("does not reproduce"), "{}", describe(&j, &v));
         let _ = fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_root_commit_that_already_holds_the_change_is_skipped_and_not_rejected() {
+        // A new repository whose single commit holds the whole change: there is no state before it, so a test that
+        // passes there is not a lazy test and must not be reported as test_passes_before.
+        let base = std::env::temp_dir().join(format!("penelope-checker-rootfix-{}", unique()));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        sh_git(&repo, &["init", "-q"]);
+        sh_git(&repo, &["config", "user.email", "t@example.org"]);
+        sh_git(&repo, &["config", "user.name", "t"]);
+        sh_git(&repo, &["config", "core.autocrlf", "false"]);
+        fs::write(repo.join("calc.txt"), "def add(a, b):\n    return a + b\n").unwrap();   // the fix, in the root commit
+        fs::write(repo.join("other.txt"), "keep\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "-m", "the new crate"]);
+        let j = job(&repo);                                                             // adds only the test file
+        let v = check_working_tree(&j);
+        assert_eq!(v.status, Status::NoBefore, "{}", describe(&j, &v));
+        assert!(describe(&j, &v).contains("no_before_state") && describe(&j, &v).contains("single root commit"), "{}", describe(&j, &v));
+        // a real change against the committed files brings the strict rule back
+        fs::write(repo.join("calc.txt"), "def add(a, b):\n    return a - b\n").unwrap();
+        let v = check_working_tree(&j);
+        assert_eq!(v.status, Status::PassesBefore, "{}", describe(&j, &v));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1964,5 +2027,29 @@ mod tests {
         assert!(ui_note.contains("Design gate:") && ui_note.contains("bad.html"), "{ui_note}");
 
         let _ = fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn before_state_is_true_for_shallow_clone() {
+        let base = std::env::temp_dir().join(format!("penelope-checker-shallow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let origin = base.join("origin");
+        let shallow = base.join("shallow");
+        fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init"]).unwrap();
+        git(&origin, &["config", "user.email", "t@t"]).unwrap();
+        git(&origin, &["config", "user.name", "t"]).unwrap();
+        fs::write(origin.join("a.txt"), "1\n").unwrap();
+        git(&origin, &["add", "."]).unwrap();
+        git(&origin, &["commit", "-m", "c1"]).unwrap();
+        fs::write(origin.join("a.txt"), "2\n").unwrap();
+        git(&origin, &["commit", "-am", "c2"]).unwrap();
+
+        let origin_url = format!("file://{}", origin.display());
+        git(&base, &["clone", "--depth", "1", &origin_url, &shallow.to_string_lossy()]).unwrap();
+        fs::write(shallow.join("test_repro.py"), "assert True\n").unwrap();
+        let job = Job::new(&shallow, "test_repro.py", "true", "", 5).unwrap();
+        assert_eq!(job.before_state().unwrap(), true);
+        let _ = fs::remove_dir_all(&base);
     }
 }

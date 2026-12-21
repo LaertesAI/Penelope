@@ -412,6 +412,7 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
         ));
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
+    s.push_str("Harness-first rule: orient with repo_map and graph_locate (and nostos_fetch, memory_find, mesh_request when available) before any shell search; never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\n");
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
     }

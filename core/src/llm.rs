@@ -1089,7 +1089,12 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 results.push((call.id.clone(), text, ok));
             }
         }
-        history.extend(result_messages(&kind, &results));
+        let result_kind = if reply.calls.first().is_some_and(|c| c.id.starts_with("text-call-")) {
+            "text"
+        } else {
+            kind.as_str()
+        };
+        history.extend(result_messages(result_kind, &results));
         // Only clip mid-loop when truly over the model's context budget so cached prefix turns stay hot.
         if round >= 2 {
             let ctx_limit = model["context_limit"].as_u64().filter(|n| *n > 0).unwrap_or_else(|| {
@@ -1184,6 +1189,75 @@ mod text_call_tests {
         // Prose in a block is no call.
         let (none, _) = text_tool_calls("<tool_call>I would now read the file to see what it holds.</tool_call>");
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn openai_text_extracted_tool_calls_send_text_result_messages_not_role_tool() {
+        let (addr, seen) = fake::serve(vec![
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"foo.rs\"}}</tool_call>"
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "done"}
+                    }],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 2}
+                })
+                .to_string(),
+            ),
+        ]);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "test-model"});
+        let tools = vec![json!({"name": "read", "description": "read", "input_schema": {"type": "object"}})];
+        let mut history = vec![user_message("read foo.rs")];
+        let mut usage = Usage::default();
+        let out = run_loop_stream_steered(
+            &model,
+            "sys",
+            &mut history,
+            &tools,
+            4,
+            None,
+            &mut usage,
+            &mut |_| None,
+            &mut || None,
+            &mut |c| {
+                assert!(c.id.starts_with("text-call-"), "expected text-call id, got {}", c.id);
+                ("file contents".to_string(), true)
+            },
+            &mut |_| {},
+            None,
+            &mut || Vec::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, "done");
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let msgs = reqs[1].body["messages"].as_array().unwrap();
+        assert!(
+            !msgs.iter().any(|m| m["role"] == "tool"),
+            "text-extracted calls must not produce role:tool messages in OpenAI mode: {:?}",
+            msgs
+        );
+        assert!(
+            msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("file contents")),
+            "expected text-mode user tool result message: {:?}",
+            msgs
+        );
     }
 
     #[test]

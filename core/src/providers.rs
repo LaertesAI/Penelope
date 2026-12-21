@@ -57,6 +57,12 @@ pub const TABLE: &[Provider] = &[
                model: "gpt-4o", note: "a GitHub token with the models scope; rate limited by plan" },
     Provider { name: "openrouter", label: "OpenRouter", kind: "openai", base: "https://openrouter.ai/api/v1", key_env: "OPENROUTER_API_KEY", key_optional: false,
                model: "openai/gpt-5.2", note: "one key for models of many providers" },
+    Provider { name: "alibaba-token-plan", label: "Alibaba Cloud Token Plan (Singapore)", kind: "openai",
+               base: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", key_env: "DASHSCOPE_API_KEY", key_optional: false,
+               model: "qwen4-max", note: "Token Plan subscription key (DashScope sp-key), no workspace ID needed" },
+    Provider { name: "alibaba-coding-plan", label: "Alibaba Cloud Coding Plan (Intl)", kind: "openai",
+               base: "https://coding-intl.dashscope.aliyuncs.com/v1", key_env: "DASHSCOPE_API_KEY", key_optional: false,
+               model: "qwen4-max", note: "Coding Plan subscription key (DashScope sp-key), no workspace ID needed" },
     Provider { name: "alibaba-intl", label: "Alibaba Cloud Model Studio, Singapore", kind: "openai",
                base: "https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", key_env: "DASHSCOPE_API_KEY", key_optional: false,
                model: "qwen4-max", note: "Qwen models, needs --workspace ID, the key belongs to this region" },
@@ -539,7 +545,7 @@ pub fn efforts(provider: &str, model: &str) -> &'static [&'static str] {
         "openai" => openai_efforts(model),
         "openrouter" => routed_efforts(model),
         "deepseek" => DEEPSEEK_EFFORTS,
-        "alibaba-intl" | "alibaba-cn" => qwen_efforts(model),
+        "alibaba-intl" | "alibaba-token-plan" | "alibaba-coding-plan" | "alibaba-cn" => qwen_efforts(model),
         "zhipu" | "zhipu-cn" => if model.to_lowercase().starts_with("glm-5") { GLM_EFFORTS } else { &[] },
         "moonshot" | "moonshot-cn" => if model.to_lowercase().starts_with("kimi-k3") { KIMI_EFFORTS } else { &[] },
         "xai" => if model.to_lowercase().starts_with("grok-4") { GROK_EFFORTS } else { &[] },
@@ -724,7 +730,7 @@ mod tests {
 
     #[test]
     fn the_table_is_well_formed_and_a_setting_names_the_variable_only() {
-        assert_eq!(TABLE.len(), 35);
+        assert_eq!(TABLE.len(), 37);
         for p in TABLE {
             assert!(["openai", "anthropic", "claude-cli", "laertes"].contains(&p.kind) && !p.model.is_empty() && !p.note.is_empty(), "{}", p.name);
             assert!(p.key_env.is_empty() || is_env_name(p.key_env), "{}", p.name);
@@ -739,6 +745,12 @@ mod tests {
         let set = setting(ali, Some("qwen-plus"), Some("llm-abc123"), None).unwrap();
         assert_eq!(set["base_url"], "https://llm-abc123.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1");
         assert_eq!((of(&set).unwrap().name, set["model"].as_str()), ("alibaba-intl", Some("qwen-plus")));
+        let ali_tok = setting(get("alibaba-token-plan").unwrap(), None, None, None).unwrap();
+        assert_eq!(ali_tok["base_url"], "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1");
+        assert_eq!(of(&ali_tok).unwrap().name, "alibaba-token-plan");
+        let ali_code = setting(get("alibaba-coding-plan").unwrap(), None, None, None).unwrap();
+        assert_eq!(ali_code["base_url"], "https://coding-intl.dashscope.aliyuncs.com/v1");
+        assert_eq!(of(&ali_code).unwrap().name, "alibaba-coding-plan");
         assert_eq!(setting(get("ollama").unwrap(), None, None, None).unwrap(), json!({"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}));
         assert!(is_env_name("GROQ_API_KEY") && !is_env_name("sk-abc123") && !is_env_name("gsk_abc") && !is_env_name(""));
         assert_eq!(known_label("mimo-v2.6-flash"), Some("MiMo V2.6 Flash"));

@@ -571,7 +571,11 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 return Err(fail("worktree is not supported inside parallel; use agent with worktree for each part"));
             }
             let schema = schema_of(&opts)?;
-            let k = key(&prompt, &opts);
+            let k = if st.loop_round > 0 {
+                key_text(&prompt, &format!("{:?}#loop{}", opts, st.loop_round))
+            } else {
+                key(&prompt, &opts)
+            };
             let label = opts.get("label").map(|v| v.to_string()).unwrap_or_default();
             let phase = opts.get("phase").map(|v| v.to_string()).unwrap_or_default();
             jobs.push((prompt, opts, schema, k, label, phase));
@@ -718,6 +722,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let default_phase = st.current_phase.clone();
         let spent_eur = st.spent_eur;
         let spent_tokens = st.spent_tokens;
+        let loop_round = st.loop_round;
         let mut handles = Vec::new();
         for (item_idx, item) in items.iter().enumerate() {
             let item = item.to_string();
@@ -739,7 +744,11 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                         return Err("workflow stopped".to_string());
                     }
                     let prompt = template.replace("{item}", &current);
-                    let k = key_text(&prompt, &opts.to_string());
+                    let k = if loop_round > 0 {
+                        key_text(&prompt, &format!("{}#loop{}", opts, loop_round))
+                    } else {
+                        key_text(&prompt, &opts.to_string())
+                    };
                     let label = opts["label"].as_str().unwrap_or("").to_string();
                     let phase = opts["phase"].as_str().unwrap_or("").to_string();
                     let step_phase = if phase.is_empty() { default_phase.clone() } else { phase.clone() };
@@ -886,6 +895,8 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let (ctx, depth, remaining_eur, remaining_tokens, cancel) = {
             let st = s.borrow();
             if st.depth >= 1 { return Err(fail("a workflow may call only one level of workflows")); }
+            ensure_running(&st)?;
+            budget_left(&st)?;
             let eur = if st.budget_eur > 0.0 { (st.budget_eur - st.spent_eur).max(0.0) } else { 0.0 };
             let tokens = if st.budget_tokens > 0 { st.budget_tokens.saturating_sub(st.spent_tokens) } else { 0 };
             (workflow_ctx(&st.ctx), st.depth + 1, eur, tokens, st.cancel.clone())
@@ -2149,5 +2160,58 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_err);
+    }
+
+    #[test]
+    fn loop_until_invalidates_parallel_and_pipeline_cache_and_child_workflow_enforces_budget() {
+        let ok = |txt: &str| {
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+                         "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string())
+        };
+
+        // 1. `parallel` inside `loop_until` gets fresh results in round 2 instead of round 1 cache.
+        let (ctx1, dir1) = ctx_with_fake(vec![ok("p-round1"), ok("p-round2")]);
+        let p1 = dir1.join("loop_parallel.rhai");
+        fs::write(
+            &p1,
+            "loop_until(|r| r[0] == \"p-round2\", || parallel([#{prompt: \"same\"}]), #{max_iterations: 2})",
+        )
+        .unwrap();
+        let r1 = run(&ctx1, &p1, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(r1.output, json!(["p-round2"]));
+
+        // 2. `pipeline` inside `loop_until` gets fresh results in round 2 instead of round 1 cache.
+        let (ctx2, dir2) = ctx_with_fake(vec![ok("pipe-round1"), ok("pipe-round2")]);
+        let p2 = dir2.join("loop_pipeline.rhai");
+        fs::write(
+            &p2,
+            "loop_until(|r| r[0][0] == \"pipe-round2\", || pipeline([\"x\"], [#{prompt: \"same {item}\"}]), #{max_iterations: 2})",
+        )
+        .unwrap();
+        let r2 = run(&ctx2, &p2, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(r2.output, json!([["pipe-round2"]]));
+
+        // 3. Exhausted parent token budget blocks child `workflow(...)` instead of passing 0 (unlimited).
+        let (ctx3, dir3) = ctx_with_fake(vec![ok("spent-all"), ok("child-should-not-run")]);
+        let wf_dir = ctx3.root.join("workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(wf_dir.join("child.rhai"), "agent(\"child\", #{})").unwrap();
+        let p3 = dir3.join("parent_budget.rhai");
+        fs::write(&p3, "let _a = agent(\"parent\", #{}); workflow(\"child\", #{})").unwrap();
+        let err = run(
+            &ctx3,
+            &p3,
+            RunOptions {
+                confirm: false,
+                budget_tokens: 10,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("budget of 10 tokens is used"), "unexpected error: {}", err);
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
     }
 }

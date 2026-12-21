@@ -639,20 +639,37 @@ pub fn expand_prompt_with_attachments(ctx: &Ctx, prompt: &str) -> String {
             break;
         }
         let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '`'));
-        let rel = if let Some(idx) = cleaned.find(".penelope/pasted/") {
-            &cleaned[idx..]
+        let (allowed_sub, rel) = if let Some(idx) = cleaned.find(".penelope/pasted/") {
+            (".penelope/pasted", &cleaned[idx..])
         } else if let Some(idx) = cleaned.find(".penelope/attachments/") {
-            &cleaned[idx..]
+            (".penelope/attachments", &cleaned[idx..])
         } else {
             continue;
         };
-        let path = base_dir.join(rel);
-        if !path.is_file() {
+        if std::path::Path::new(rel)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
+        let Ok(canon_root) = std::fs::canonicalize(base_dir.join(allowed_sub)) else {
+            continue;
+        };
+        let Ok(canon_path) = std::fs::canonicalize(base_dir.join(rel)) else {
+            continue;
+        };
+        if !canon_path.starts_with(&canon_root) || !canon_path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&canon_path) {
             let take = bytes.len().min(6144usize.saturating_sub(total_bytes));
-            if let Ok(txt) = std::str::from_utf8(&bytes[..take]) {
+            let slice = &bytes[..take];
+            let txt_opt = match std::str::from_utf8(slice) {
+                Ok(txt) => Some(txt),
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&slice[..e.valid_up_to()]).ok(),
+                Err(_) => None,
+            };
+            if let Some(txt) = txt_opt {
                 if !txt.trim().is_empty() {
                     total_bytes += txt.len();
                     extras.push(txt.to_string());
@@ -1018,6 +1035,51 @@ mod tests {
         });
         assert!(!s3.nostos_online);
         assert_eq!(calls.load(Ordering::SeqCst), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_prompt_with_attachments_blocks_path_traversal_and_handles_utf8_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "penelope-tri-router-attach-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        let pasted = root.join("pasted");
+        let attachments = root.join("attachments");
+        std::fs::create_dir_all(&pasted).unwrap();
+        std::fs::create_dir_all(&attachments).unwrap();
+        let ctx = crate::config::load(&root);
+
+        std::fs::write(dir.join("secret.txt"), "TOP_SECRET_VALUE").unwrap();
+        std::fs::write(pasted.join("note.txt"), "hello pasted note").unwrap();
+
+        // 1. Valid pasted file expands cleanly
+        let ok = expand_prompt_with_attachments(&ctx, "please read .penelope/pasted/note.txt");
+        assert!(ok.contains("hello pasted note"), "{}", ok);
+
+        // 2. `..` path traversal outside `.penelope/pasted` is rejected
+        let trav = expand_prompt_with_attachments(&ctx, "read .penelope/pasted/../../secret.txt");
+        assert!(!trav.contains("TOP_SECRET_VALUE"), "{}", trav);
+
+        // 3. Symlink escape outside `.penelope/attachments` is rejected
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("secret.txt"), attachments.join("escape.txt")).unwrap();
+            let sym = expand_prompt_with_attachments(&ctx, "read .penelope/attachments/escape.txt");
+            assert!(!sym.contains("TOP_SECRET_VALUE"), "{}", sym);
+        }
+
+        // 4. Multi-byte UTF-8 character straddling the 6144-byte cap is safely truncated instead of dropped
+        let mut big = "a".repeat(6142);
+        big.push('€'); // 3 bytes: occupies bytes 6142..6145, straddling 6144
+        big.push_str("tail");
+        std::fs::write(pasted.join("utf8_edge.txt"), big.as_bytes()).unwrap();
+        let expanded = expand_prompt_with_attachments(&ctx, "inspect .penelope/pasted/utf8_edge.txt");
+        assert!(expanded.contains(&"a".repeat(6142)), "valid UTF-8 prefix should not be dropped");
+        assert!(!expanded.contains("tail"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

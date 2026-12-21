@@ -180,14 +180,13 @@ pub(crate) fn first_line(text: &str) -> String {
 /// Rule 2 of `rules`: where lookups go under the `delegate` setting. The short prompt of a model profile reuses it.
 pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
-        "off" => "2. Use web_search to find pages and fetch to read one. Use find, grep and read to look at files.",
-        "offer" => "2. Hand every lookup that needs more than one step to scout: research on the web, the question where something is in the \
+        "off" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Use web_search to find pages and fetch to read one. Use find, grep and read to look at files.",
+        "offer" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Hand every lookup that needs more than one step to scout: research on the web, the question where something is in the \
 project. scout runs on a weaker model with its own tools and returns a short report. For a single quick lookup use web_search, fetch, find, grep or read yourself.",
-        "web" => "2. Research on the web goes to scout: give it the full question and say what you need back. scout runs on a weaker model with \
+        "web" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Research on the web goes to scout: give it the full question and say what you need back. scout runs on a weaker model with \
 its own tools and returns a short report. You have no web tools of your own. For files use tree, find, grep, outline and read yourself.",
-        _ => "2. Every search goes to scout: research on the web, reading pages, finding files, the question where something is in the project. \
-Give scout the full question and say what you need back. scout runs on a weaker model with its own tools and returns a short report. \
-You have no search tools of your own, only tree and outline for a first look.",
+        _ => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch, tree, outline) instead of blind shell search chains. Every other search goes to scout: research on the web, reading pages, locating files across folders. \
+Give scout the full question and say what you need back. scout runs on a weaker model with its own tools and returns a short report. You have no direct search tools of your own.",
     }
 }
 
@@ -238,7 +237,16 @@ a capability no connected tool has: tool_search, then mcp_install with the best 
 10. After a change, verify with run (tests/checks); call check only if no direct test command already exited 0. Report what passed and what is still open. \
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
 no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
-When a fact is missing, say so; never invent a number or a source.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+When a fact is missing, say so; never invent a number or a source. \
+Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen only when the user asks for GUI/browser/image/video, never for git/file tasks): \
+Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
+Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
+Triangle Protocol (check active status in host runtime context; route tasks to cheaper/specialized models when active): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
+Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find, grep, run, run_detail, job_start, job_read, job_stop, json_query, regex_extract, diff_handles, handle_show, attachment_read, git_diff, git_commit, pr_view, pr_create, pr_merge, verify_fix, check, clipboard, http_request, web_search, fetch, research, deep_research, plan, ask_user. \
+Blobs, Agents, Teams & Mesh: agent, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
+Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
+Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
+ScreenCodec: computer, screen, cursor.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
 }
 
@@ -687,6 +695,7 @@ impl Chat {
         let starts: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| crate::compact::starts_turn(m)).map(|(i, _)| i).collect();
         let cut = if n >= starts.len() { 0 } else { starts[starts.len() - n] };
         self.history.truncate(cut);
+        self.read_cache.clear();
         self.compacted = None;
         self.context_tokens = crate::compact::estimate_tokens(&self.history);
         self.turns = turns;
@@ -1654,6 +1663,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     let (was, now) = (self.history.len(), shorter.len());
                     let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
                     self.history = shorter;
+                    self.read_cache.clear();
                     on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} messages became {}", was, now), path: None, added: None, removed: None, diff: None });
                     on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
                 }
@@ -1668,6 +1678,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if crate::compact::over_threshold(ctx, &self.history) {
                 let cut = crate::compact::clip_old_results(&mut self.history, true);
                 if cut > 0 {
+                    self.read_cache.clear();
                     on(Event::ToolStart { id: "clip".to_string(), name: "compact".to_string(), detail: "old tool results".to_string() });
                     on(Event::ToolEnd { id: "clip".to_string(), ok: true, summary: format!("{} old tool results cut to {} characters", cut, crate::compact::CLIPPED_KEEP), path: None, added: None, removed: None, diff: None });
                 }
@@ -1686,12 +1697,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let total = system.chars().count() as u64 / 4 + schemas + crate::compact::estimate_tokens(&self.history);
             if total > limit {
                 on(Event::ToolStart { id: "preflight".to_string(), name: "compact".to_string(), detail: format!("history plus schemas over the limit of {} tokens", limit) });
-                crate::compact::clip_old_results(&mut self.history, true);
+                if crate::compact::clip_old_results(&mut self.history, true) > 0 {
+                    self.read_cache.clear();
+                }
                 if crate::compact::plan_with(ctx, &self.history, self.context_tokens, self.compacted, overhead) == crate::compact::Plan::Compact {
                     match crate::compact::compact(ctx, &self.history) {
                         Ok((shorter, summary)) => {
                             let (before, after) = (self.context_tokens.max(crate::compact::estimate_tokens(&self.history)), crate::compact::estimate_tokens(&shorter));
                             self.history = shorter;
+                            self.read_cache.clear();
                             self.compacted = Some(crate::compact::mark(&self.history));
                             on(Event::ToolEnd { id: "preflight".to_string(), ok: true, summary: format!("preflight compacted {} to {} tokens", before, after), path: None, added: None, removed: None, diff: None });
                             on(compact_event(ctx, self.session.as_deref(), &summary, before, after));
@@ -1771,7 +1785,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
                     .flatten();
                 let run = || if let Some((ref tname, ref akey, ref pstr)) = cache_key {
-                    let mtime = std::fs::metadata(pstr).and_then(|m| m.modified()).ok();
+                    let resolved = crate::files::resolve(pstr, "");
+                    let mtime = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok();
                     let hit = read_cache.borrow().get(&(tname.clone(), akey.clone())).cloned();
                     match (hit, mtime) {
                         (Some((prev_turn, Some(prev_mt))), Some(cur_mt)) if prev_mt == cur_mt => {
@@ -2374,6 +2389,26 @@ done
         assert!(a.matches(&format!("Today is {} (UTC)", today)).count() == 1, "first request names the date: {}", a);
         assert!(seen[1].body["messages"][3]["content"].as_str().unwrap().contains(&format!("Today is {} (UTC)", today)), "second request names the date too: {}", b);
         assert_eq!(seen[1].body["messages"][0]["content"], seen[0].body["messages"][0]["content"], "system prompt is the same in both turns");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harness_rules_cover_all_spec_tools_and_stay_compact() {
+        let dir = std::env::temp_dir().join(format!("penelope-rules-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir);
+        let text = rules(&ctx);
+        assert!(text.len() < 6000, "rules() too large for cached prefix: {} bytes", text.len());
+        let tokens: std::collections::HashSet<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let missing: Vec<&str> = crate::spec::TOOLS
+            .iter()
+            .map(|t| t.name)
+            .filter(|name| !tokens.contains(name))
+            .collect();
+        assert!(missing.is_empty(), "spec::TOOLS missing from backend::rules() system prompt: {:?}", missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

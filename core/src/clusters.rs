@@ -5232,7 +5232,9 @@ pub fn resume(ctx: &Ctx, id: &str, part_name: &str, extra: &str) -> Result<Strin
     if part.role == "human" {
         return Err("NOT resumed. A human part has no model history; ask the person again with respawn.".to_string());
     }
-    let index = c.parts.iter().position(|p| p.name == part_name).ok_or_else(|| format!("NOT resumed. Cluster {} has no part {}.", c.id, part_name))?;
+    if !c.parts.iter().any(|p| p.name == part_name) {
+        return Err(format!("NOT resumed. Cluster {} has no part {}.", c.id, part_name));
+    }
     if !c.worktree.is_empty() && !Path::new(&c.cwd).is_dir() {
         return Err(format!("NOT resumed. The worktree of cluster {} is gone, so the part would write into the live tree. Use cluster_respawn.", c.id));
     }
@@ -5244,7 +5246,7 @@ pub fn resume(ctx: &Ctx, id: &str, part_name: &str, extra: &str) -> Result<Strin
     let dir = cluster_dir(ctx, &c.id);
     let _ = fs::create_dir_all(&dir);
     let pid_file = dir.join(format!("resume-{}.pid", safe(part_name)));
-    {
+    let at = {
         let _lock = crate::fslock::Lock::take(&dir, "resume.lock")?;
         if let Some(pid) = fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
             if crate::ask::pid_alive(pid) {
@@ -5259,11 +5261,13 @@ pub fn resume(ctx: &Ctx, id: &str, part_name: &str, extra: &str) -> Result<Strin
         c.parts[at].state = "resuming".to_string();
         c.updated = now();
         save(ctx, &c)?;
+        let _ = fs::remove_file(dir.join("kill"));
         fs::write(&pid_file, std::process::id().to_string()).map_err(|e| format!("NOT resumed. Cannot write {}: {}", pid_file.display(), e))?;
-    }
+        at
+    };
     let seed = crate::orch::load_history(ctx, &c.id, part_name, &model_name);
     let instruction = if extra.trim().is_empty() { "Continue where you stopped and finish your part. Report the evidence.".to_string() } else { extra.trim().to_string() };
-    let earlier = c.parts[index].output.clone();
+    let earlier = c.parts[at].output.clone();
     let (task, seeded) = match seed {
         Some(_) => (format!("[resume from the orchestrator]\n{}", instruction), true),
         None => (format!("{}You ran before. Your earlier result:\n{}\n\n[resume from the orchestrator]\n{}",

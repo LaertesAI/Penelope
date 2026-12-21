@@ -2066,7 +2066,7 @@ fn run_steps_with_plan(
     // The agent's own virtual display, when it has one and this PC runs it. It stops when the run ends. Without Xvfb
     // the run goes on without a display, and the cursor then needs the person's release.
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
-    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display));
+    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display.clone()));
     let servers = spec.mcp.clone();
     let _mcp = McpGuard::new(&servers);
     let mut out = format!("${} · role {} · thinking {} · goal: {}\n{} steps, at most {} sub agents, {} in parallel, {} steps per task.{}{}\n",
@@ -2257,29 +2257,48 @@ fn run_steps_with_plan(
                 let model_worker = model.clone();
                 let taint_worker = taint.clone();
                 let task_cwd_worker = task_cwd.clone();
+                let servers_worker = servers.clone();
+                let display_worker = display.clone();
                 let tx_w = tx.clone();
                 scope.spawn(move || {
+                    let _depth = depth_guard();
+                    let _mcp = McpGuard::new(&servers_worker);
+                    let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
-                    let run_inner = || {
-                        crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
-                        match model_worker["kind"].as_str().unwrap_or("claude-cli") {
-                            kind if crate::llm::is_api(kind) => {
-                                api_task(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel)
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let run_inner = || {
+                            crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
+                            match model_worker["kind"].as_str().unwrap_or("claude-cli") {
+                                kind if crate::llm::is_api(kind) => {
+                                    api_task(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel)
+                                }
+                                _ => claude_task_live(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel, &mut |_| {}),
                             }
-                            _ => claude_task(&step_ctx, spec, step, &model_worker, &prev_for_step),
+                        };
+                        crate::route::with_screen(screen, || {
+                            crate::route::with_web_grants(allow_search, allow_visit, || {
+                                if task_cwd_worker.is_empty() {
+                                    run_inner()
+                                } else if in_eval {
+                                    crate::eval::with_eval_task(Path::new(&task_cwd_worker), run_inner)
+                                } else {
+                                    crate::eval::with_task_cwd(Path::new(&task_cwd_worker), run_inner)
+                                }
+                            })
+                        })
+                    })) {
+                        Ok(r) => r,
+                        Err(payload) => {
+                            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_string()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "unknown panic".to_string()
+                            };
+                            Err(format!("agent step worker panicked: {}", msg))
                         }
                     };
-                    let res = crate::route::with_screen(screen, || {
-                        crate::route::with_web_grants(allow_search, allow_visit, || {
-                            if task_cwd_worker.is_empty() {
-                                run_inner()
-                            } else if in_eval {
-                                crate::eval::with_eval_task(Path::new(&task_cwd_worker), run_inner)
-                            } else {
-                                crate::eval::with_task_cwd(Path::new(&task_cwd_worker), run_inner)
-                            }
-                        })
-                    });
                     let _ = tx_w.send((
                         i,
                         StepOutcome::Finished {

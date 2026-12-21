@@ -273,7 +273,8 @@ pub fn rules_for(ctx: &Ctx) -> String {
 {}\n\
 3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 4. After a change, run the check that proves it.\n\
-5. Answer in one or two sentences.{}", cwd, crate::backend::look_rule(ctx), crate::checker::rule(ctx))
+5. Always prefer built-in harness tools (repo_map, graph_locate, nostos_fetch, memory_find, memory_map, telemach_code, triangle_build) over blind shell loops.\n\
+6. Answer in one or two sentences.{}", cwd, crate::backend::look_rule(ctx), crate::checker::rule(ctx))
 }
 
 /// The spec of `tool_describe`.
