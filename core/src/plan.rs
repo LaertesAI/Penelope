@@ -357,7 +357,13 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
         let phases: HashSet<&str> = steps.iter().map(|s| s.phase.as_str()).filter(|p| !p.is_empty()).collect();
         let mut out = format!("plan stored: {} steps{}. {}\n{}", steps.len(),
                               if phases.is_empty() { String::new() } else { format!(" in {} phases", phases.len()) }, counts(&steps), summary(&steps));
-        let adv = advice(&steps);
+        let mut adv = advice(&steps);
+        let reach = reaches(&steps);
+        for s in &steps {
+            let peers = steps.iter().filter(|o| o.id != s.id && !reach[&s.id].contains(&o.id) && !reach[&o.id].contains(&s.id)).count();
+            let h = crate::delegate::step_hint(ctx, s, peers);
+            if !h.is_empty() { adv.push(h); }
+        }
         if !adv.is_empty() { out.push_str(&format!("fix: {}\n", adv.join("; "))); }
         out.push_str(&format!("ready:\n{}", open_text(&steps)));
         return out;

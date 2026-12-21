@@ -575,6 +575,7 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "route" if args.get(1).map(String::as_str) == Some("explain") => print!("{}", penelope_core::delegate::explain(&ctx, &args[2..].join(" "))),
         "route" => print!("{}", route_text(&ctx)),
         "mode" => {
             match args.get(1) {
@@ -2370,6 +2371,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         }
         "cost" => print!("{}", cost::report(ctx)),
         "tools" => print!("{}", tools_table(ctx)),
+        "route" if rest.trim_start().starts_with("explain") => print!("{}", penelope_core::delegate::explain(ctx, rest.trim_start().trim_start_matches("explain"))),
         "route" => print!("{}", route_text(ctx)),
         "agents" => print!("{}", agents::list(ctx)),
         "plugins" => print!("{}", plugins::list(ctx)),

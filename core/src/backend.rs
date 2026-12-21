@@ -226,7 +226,7 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 1. Use the tool run for every shell command. Long output comes back condensed by a weaker model. Ask run_detail for raw lines only when you need them. \
 {} \
 3. Use read (or nostos_fetch for several files) before changing code, then multi_edit for changes across multiple files in one call, edit for one file, or write for a whole new file. A change waits for the user's yes.{tests} \
-4. Call plan only when the user asks for a plan or for large multi-phase refactors (>5 files); skip plan for focused coding tasks. \
+4. Plan (tool plan) only for work of more than 3 tool calls or when asked: cut it by file owner and by checkable result, the step with the most unknown first. Read and change 1 to 3 files yourself; scout is for many files or the web, workers only for parts that share no file. \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are already in context; call memory_go only when you need older details. \
 6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
 7. {clarify} \
