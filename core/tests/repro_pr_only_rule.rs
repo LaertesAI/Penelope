@@ -25,13 +25,13 @@ fn the_rules_send_git_through_a_pull_request_and_forbid_a_push_nobody_asked_for(
         text.len()
     );
     assert!(
-        lower.contains("no push"),
-        "the rules do not forbid a push the person did not ask for: {} bytes",
+        lower.contains("through a branch"),
+        "the rules do not send git work through a branch: {} bytes",
         text.len()
     );
     assert!(
-        lower.contains("unless the person asks"),
-        "the rules do not tie a push to the person asking in this turn: {} bytes",
+        lower.contains("never commit or push on main"),
+        "the rules do not keep commits and pushes off main: {} bytes",
         text.len()
     );
 }
