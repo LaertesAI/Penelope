@@ -2219,8 +2219,9 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
         return "NOT committed. Name 1 to 40 files to stage.".to_string();
     }
     let message = message.trim();
-    if message.len() < 3 || message.len() > 200 || message.contains('\n') {
-        return "NOT committed. The message must be one line of 3 to 200 characters.".to_string();
+    let subject = message.lines().next().unwrap_or("").trim();
+    if subject.len() < 3 || subject.len() > 200 || message.len() > 4000 {
+        return "NOT committed. The first line must be 3 to 200 characters (total <= 4000).".to_string();
     }
     let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
     let shown = files.iter().map(|f| format!("  {}", f)).collect::<Vec<_>>().join("\n");
