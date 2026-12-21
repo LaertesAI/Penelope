@@ -431,9 +431,16 @@ fn cluster_nodes(ctx: &Ctx, tail: usize) -> Vec<Node> {
     names.sort();
     let mut out = Vec::new();
     for name in names {
+        if name.starts_with("eval-") {
+            continue;
+        }
         let Ok(bytes) = fs::read(dir.join(&name).join("memory.log")) else { continue };
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        let lines: Vec<(usize, &str)> = body.lines().enumerate().collect();
+        let lines: Vec<(usize, &str)> = body
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.contains("## Prefetched Project Context"))
+            .collect();
         let from = lines.len().saturating_sub(tail);
         out.extend(lines[from..].iter().filter_map(|(i, line)| log_node(&name, *i, line)));
     }
