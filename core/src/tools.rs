@@ -2119,7 +2119,54 @@ pub fn computer(ctx: &Ctx, task: &str, max_steps: usize) -> String {
     }
 }
 
-/// Hands a goal to a named subagent. A subagent cannot start another subagent; the depth check keeps one run one tree.
+#[derive(Clone, Debug)]
+enum BgAgentStatus {
+    Running { goal: String, started_at: u64 },
+    Done { report: String, delivered: bool },
+    Failed { error: String, delivered: bool },
+}
+
+fn bg_agents() -> &'static std::sync::Mutex<std::collections::HashMap<String, BgAgentStatus>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, BgAgentStatus>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Returns status and unread reports for non-blocking background `agent` tool runs.
+pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
+    let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
+    let filter = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let mut lines = Vec::new();
+    for (name, st) in map.iter_mut() {
+        if let Some(ref f) = filter {
+            if name != f {
+                continue;
+            }
+        }
+        match st {
+            BgAgentStatus::Running { goal, .. } => {
+                let short_goal: String = goal.chars().take(120).collect();
+                lines.push(format!("[background agent '{name}'] status: running ({short_goal})"));
+            }
+            BgAgentStatus::Done { report, delivered } => {
+                if !*delivered || filter.is_some() {
+                    *delivered = true;
+                    lines.push(format!("[background agent '{name}'] status: done\n{report}"));
+                }
+            }
+            BgAgentStatus::Failed { error, delivered } => {
+                if !*delivered || filter.is_some() {
+                    *delivered = true;
+                    lines.push(format!("[background agent '{name}'] status: failed\n{error}"));
+                }
+            }
+        }
+    }
+    if lines.is_empty() { None } else { Some(lines.join("\n\n")) }
+}
+
+/// Hands a goal to a named subagent. Runs asynchronously in the background by default (`wait: false`)
+/// so the orchestrator can keep working in parallel. A subagent cannot start another subagent.
 pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if crate::agents::depth() > 0 {
         return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
@@ -2146,10 +2193,40 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if spec.name.is_empty() {
         return "NOT started. The name is lower case letters, digits, - or _.".to_string();
     }
-    match crate::agents::run(ctx, &spec) {
-        Ok(text) => guard(ctx, &text),
-        Err(e) => e,
+    let wait = args["wait"].as_bool().unwrap_or(false);
+    if wait {
+        return match crate::agents::run(ctx, &spec) {
+            Ok(text) => guard(ctx, &text),
+            Err(e) => e,
+        };
     }
+    let bg_name = spec.name.clone();
+    let bg_goal = spec.goal.clone();
+    let bg_ctx = ctx.clone();
+    let taint = crate::gates::snapshot();
+    {
+        let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: now });
+    }
+    let thread_name = bg_name.clone();
+    std::thread::spawn(move || {
+        crate::gates::adopt(taint);
+        let outcome = crate::agents::run(&bg_ctx, &spec);
+        let status = match outcome {
+            Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
+            Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
+        };
+        let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(thread_name, status);
+    });
+    format!(
+        "Started subagent '{}' in background (non-blocking). You can continue working, answer the user, or start additional agents in parallel. Check status/result with agent_replies(name: \"{}\").",
+        bg_name, bg_name
+    )
 }
 
 /// Opens a pull request with gh after a question. It never pushes; the branch must already be on the remote.

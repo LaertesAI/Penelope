@@ -627,10 +627,112 @@ pub fn decide_route(prompt: &str, specialists: LocalSpecialistStatus) -> Routing
     decide_route_with_mode(prompt, specialists, TriangleWorkerMode::Ask)
 }
 
+/// Extracts inline text previews (up to 6 KB total across at most 3 files) from any
+/// `.penelope/pasted/...` or `.penelope/attachments/...` paths referenced in `prompt`,
+/// so attachment-driven prompts are classified accurately instead of looking like 5-word follow-ups.
+pub fn expand_prompt_with_attachments(ctx: &Ctx, prompt: &str) -> String {
+    let mut extras = Vec::new();
+    let mut total_bytes = 0usize;
+    let base_dir = ctx.root.parent().unwrap_or(&ctx.root);
+    for raw_tok in prompt.split_whitespace() {
+        if extras.len() >= 3 || total_bytes >= 6144 {
+            break;
+        }
+        let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '`'));
+        let rel = if let Some(idx) = cleaned.find(".penelope/pasted/") {
+            &cleaned[idx..]
+        } else if let Some(idx) = cleaned.find(".penelope/attachments/") {
+            &cleaned[idx..]
+        } else {
+            continue;
+        };
+        let path = base_dir.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            let take = bytes.len().min(6144usize.saturating_sub(total_bytes));
+            if let Ok(txt) = std::str::from_utf8(&bytes[..take]) {
+                if !txt.trim().is_empty() {
+                    total_bytes += txt.len();
+                    extras.push(txt.to_string());
+                }
+            }
+        }
+    }
+    if extras.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n{}", extras.join("\n\n"))
+    }
+}
+
+/// Rough relative cost tier ($/M blended in+out) used when `config.json` has no explicit price row.
+fn estimated_model_cost_tier(ctx: &Ctx, model: &str) -> f64 {
+    let m = model.trim().to_ascii_lowercase();
+    if let Some(prices) = ctx.cfg["prices"].as_object() {
+        if let Some(row) = prices.get(model).or_else(|| prices.get(&m)) {
+            let inp = row["in"].as_f64().unwrap_or(0.0);
+            let out = row["out"].as_f64().unwrap_or(0.0);
+            if inp + out > 0.0 {
+                return inp + out;
+            }
+        }
+    }
+    if m.contains("opus") || m.contains("fable") {
+        90.0
+    } else if m.contains("sonnet") || m.contains("gpt-5") && !m.contains("mini") && !m.contains("nano") {
+        18.0
+    } else if m.contains("gpt-4o") || m.contains("pro") {
+        12.0
+    } else if m.contains("haiku") {
+        6.0
+    } else if m.contains("flash") || m.contains("mini") || m.contains("nano") || m.contains("deepseek") || m.contains("ember") {
+        1.5
+    } else {
+        10.0
+    }
+}
+
+/// Returns true only when delegating to a cloud worker actually saves money compared to `main_model`.
+/// Local specialists (0 €) bypass this gate and always route when online.
+pub fn cloud_worker_worth_routing(ctx: &Ctx, main_model: &str, worker_model: &str) -> bool {
+    let main_m = main_model.trim();
+    let work_m = worker_model.trim();
+    if work_m.is_empty() || main_m.eq_ignore_ascii_case(work_m) {
+        return false;
+    }
+    let main_cost = estimated_model_cost_tier(ctx, main_m);
+    let work_cost = estimated_model_cost_tier(ctx, work_m);
+    main_cost > work_cost * 1.15
+}
+
 pub fn route_prompt(ctx: &Ctx, prompt: &str) -> RoutingDecision {
     let specialists = probe_local_specialists(ctx);
     let worker_mode = worker_mode_from_ctx(ctx);
-    decide_route_with_mode(prompt, specialists, worker_mode)
+    let eval_prompt = expand_prompt_with_attachments(ctx, prompt);
+    let mut decision = decide_route_with_mode(&eval_prompt, specialists, worker_mode);
+    if decision.using_cloud_fallback && decision.target != TriangleDispatchTarget::MainModel {
+        let main_model = ctx.cfg["main"]["model"].as_str().unwrap_or("");
+        let worker_model = match decision.target {
+            TriangleDispatchTarget::NostosToolCalling => decision.specialists.nostos_cloud_model.as_str(),
+            TriangleDispatchTarget::TelemachLtpV2 | TriangleDispatchTarget::OrchestratorWithTelemachTool => {
+                decision.specialists.telemach_cloud_model.as_str()
+            }
+            TriangleDispatchTarget::MainModel => "",
+        };
+        if !cloud_worker_worth_routing(ctx, main_model, worker_model) {
+            decision.target = TriangleDispatchTarget::MainModel;
+            decision.active_telemach_cfg = None;
+            decision.active_nostos_cfg = None;
+            decision.using_cloud_fallback = false;
+            decision.reason = format!(
+                "Hauptmodell '{}' ist bereits genauso günstig oder günstiger als Cloud-Worker '{}' — kein Cache-Bruch nötig (lokale Spezialisten offline).",
+                main_model, worker_model
+            );
+        }
+    }
+    decision
 }
 
 #[cfg(test)]
@@ -641,6 +743,30 @@ mod tests {
         assert_ne!(classify_intent("What does the function parse in src/lib.rs do?"), TaskIntent::CodingEditExisting);
         assert_eq!(classify_intent("Fixe den Bug in src/main.rs"), TaskIntent::CodingEditExisting);
         assert_eq!(classify_intent("refactor parse in src/lib.rs and show me the diff"), TaskIntent::CodingEditExisting);
+    }
+
+    #[test]
+    fn cost_gate_skips_cloud_routing_when_main_is_already_cheaper_or_equal() {
+        let dir = std::env::temp_dir().join(format!("penelope-router-cost-{}", std::process::id()));
+        let ctx = Ctx { root: dir, cfg: json!({}) };
+        assert!(!cloud_worker_worth_routing(&ctx, "deepseek-v4.1-flash", "haiku"));
+        assert!(!cloud_worker_worth_routing(&ctx, "deepseek-v4.1-flash", "deepseek-v4.1-flash"));
+        assert!(cloud_worker_worth_routing(&ctx, "claude-opus-4-6", "haiku"));
+        assert!(cloud_worker_worth_routing(&ctx, "claude-sonnet-4-6", "deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn attachment_expansion_reads_pasted_file_for_routing() {
+        let dir = std::env::temp_dir().join(format!("penelope-router-att-{}", std::process::id()));
+        let pasted = dir.join(".penelope/pasted");
+        let _ = std::fs::create_dir_all(&pasted);
+        let f = pasted.join("brief.txt");
+        std::fs::write(&f, "Fixe den Bug in src/main.rs und baue Tests").unwrap();
+        let ctx = Ctx { root: dir.join(".penelope"), cfg: json!({}) };
+        let expanded = expand_prompt_with_attachments(&ctx, "Bitte umsetzen: .penelope/pasted/brief.txt");
+        assert!(expanded.contains("src/main.rs"));
+        assert_eq!(classify_intent(&expanded), TaskIntent::CodingEditExisting);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
