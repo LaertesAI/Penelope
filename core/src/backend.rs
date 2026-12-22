@@ -2974,8 +2974,14 @@ done
     fn limit_with_overhead(ctx: &Ctx, history_limit: u64, percent: u64) -> u64 {
         let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
         full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        if !crate::calibrate::indexed_list(crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len())["tool_list"].as_str().unwrap_or("full")) {
+            // a turn that does not need the screen leaves the two screen schemas out of a full list
+            full.retain(|t| !crate::route::SCREEN_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
+        }
         let shaped = crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len());
         let (tools, system) = crate::calibrate::shape_tools(&shaped, full, crate::modes::compose(ctx, crate::calibrate::rules_for(ctx)));
+        // The skills installed on this PC stand in the system prompt of a turn too.
+        let system = format!("{}{}", system, crate::plugins::skill_index_compact(ctx));
         history_limit + crate::compact::overhead_tokens(&system, &tools) * 100 / percent + 50
     }
 
