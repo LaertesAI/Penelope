@@ -1486,7 +1486,9 @@ mod tests {
     fn pdf_attachment_read_applies_lines_bytes_and_fetch_cap() {
         let (mut c, dir) = ctx("pdf-slice");
         c.cfg["mitos"]["fetch_cap_bytes"] = json!(256);
-        let mut stream = String::from("BT /F1 12 Tf 72 720 Td ");
+        // `TL` sets the line height and the page names its font, as in every real PDF. Without them all lines lie on
+        // each other, and the pdftotext of the Windows runner mixes their letters.
+        let mut stream = String::from("BT /F1 12 Tf 14 TL 72 720 Td ");
         let lines = [
             "Alpha line one with enough text to help push total extracted length over cap",
             "Beta line two second paragraph entry with extra words for padding length",
@@ -1502,7 +1504,7 @@ mod tests {
         let pdf_bytes = format!(
             "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
              2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
-             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >> endobj\n\
              4 0 obj << /Length {} >>\nstream\n{}\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
             stream.len(), stream
         ).into_bytes();

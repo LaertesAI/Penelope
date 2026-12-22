@@ -787,6 +787,8 @@ mod image_dirs_tests {
         (base, ctx)
     }
 
+    // Not on Windows: ScreenCodec 0.8.1 splits `SDL_MCP_IMAGE_DIRS` at every `:`, also at the one in `C:\`.
+    #[cfg(unix)]
     #[test]
     fn a_freshly_pasted_picture_in_the_project_is_readable_by_default() {
         let (base, ctx) = project("fresh");
@@ -831,6 +833,8 @@ mod image_dirs_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // Not on Windows: ScreenCodec 0.8.1 splits `SDL_MCP_IMAGE_DIRS` at every `:`, also at the one in `C:\`.
+    #[cfg(unix)]
     #[test]
     fn an_explicit_image_dir_list_is_extended_by_the_paste_folders() {
         let (base, mut ctx) = project("explicit");

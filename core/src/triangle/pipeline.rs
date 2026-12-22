@@ -3863,9 +3863,11 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         };
 
         // Run a failing external command after slot loop so the module-gate healer triggers.
+        // A file, because `cmd` on Windows does not know the single quotes of `python3 -c '...'`.
+        std::fs::write(work.join("check_calc.py"), "import calc\nassert calc.double(3) == 6\n").unwrap();
         let cfg = LtpV2Config {
             git_checkpoints: false,
-            external_check_cmd: Some("python3 -c 'import calc; assert calc.double(3) == 6'".into()),
+            external_check_cmd: Some("python3 check_calc.py".into()),
             ..LtpV2Config::default()
         };
         let backend = PromotionBackend {
@@ -4200,7 +4202,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         std::fs::create_dir_all(work.join("tests")).unwrap();
         std::fs::write(
             work.join("tests/test_calc.py"),
-            "from calc import add_one, aggregate_fn\n\ndef test_all():\n    assert add_one(1) == 2\n    assert aggregate_fn([2, 3]) == 5\n",
+            "from calc import add_one, aggregate_fn\n\ndef test_all():\n    assert add_one(1) == 2\n    assert aggregate_fn([2, 3]) == 5\n\nif __name__ == \"__main__\":\n    test_all()\n",
         )
         .unwrap();
 
@@ -4209,7 +4211,7 @@ Every slot must have an executable `unit_test_code` assertion and every module m
         };
         let cfg = LtpV2Config {
             git_checkpoints: false,
-            external_check_cmd: Some("python3 -c 'import sys; sys.path.insert(0, \".\"); import tests.test_calc as t; t.test_all()' tests/test_calc.py".into()),
+            external_check_cmd: Some("python3 -m tests.test_calc tests/test_calc.py".into()),
             max_local_retries: 0,
             ..LtpV2Config::default()
         };

@@ -2517,6 +2517,8 @@ mod tests {
 
     #[test]
     fn a_long_cargo_log_is_shortened_by_rules_and_the_full_output_is_saved_with_its_path() {
+        // `cmd` on Windows separates commands with `&`; it reads `;` as part of the file name.
+        let failing = if cfg!(windows) { "cat log.txt & exit 1" } else { "cat log.txt; exit 1" };
         let dir = std::env::temp_dir().join(format!("penelope-condense-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".penelope").join("runs")).unwrap();
@@ -2525,7 +2527,7 @@ mod tests {
         ctx.cfg["weak"] = serde_json::json!({"kind": "claude-cli", "model": "none", "claude": {"command": "/nonexistent/claude"}});
         fs::write(dir.join("log.txt"), format!("{}error[E0308]: mismatched types\n  --> src/lib.rs:9:5\n\nerror: could not compile `app` due to previous error\n",
             (0..120).map(|i| format!("   Compiling c{} v0.1.0\n", i)).collect::<String>())).unwrap();
-        let said = run(&ctx, "cat log.txt; exit 1", "", &dir.to_string_lossy());
+        let said = run(&ctx, failing, "", &dir.to_string_lossy());
         assert!(said.starts_with("exit code 1."), "{}", said);
         assert!(said.contains("shortened by rules (cargo format, no model)") && said.contains("1 error block"), "{}", said);
         assert!(said.contains("--> src/lib.rs:9:5") && !said.contains("Compiling c7"), "{}", said);
@@ -2533,10 +2535,10 @@ mod tests {
         assert!(saved.starts_with(".penelope/runs/") && !saved.contains(&dir.to_string_lossy().to_string()), "relative path only: {}", saved);
         assert!(fs::read_to_string(dir.join(saved)).unwrap().contains("Compiling c119"), "{}", saved);
         // a question goes to the weaker model; when it is not reachable the rules text comes back
-        let asked = run(&ctx, "cat log.txt; exit 1", "which file fails?", &dir.to_string_lossy());
+        let asked = run(&ctx, failing, "which file fails?", &dir.to_string_lossy());
         assert!(!asked.contains("no model") && (asked.contains("condensed by the weaker model") || asked.contains("could not answer the question")), "{}", asked);
         ctx.cfg["condense"] = serde_json::json!("model");
-        let said = run(&ctx, "cat log.txt; exit 1", "", &dir.to_string_lossy());
+        let said = run(&ctx, failing, "", &dir.to_string_lossy());
         assert!(!said.contains("no model"), "the old path runs with the switch on model: {}", said);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3290,6 +3292,10 @@ mod tests {
             assert!(!is_safe_chain(cmd, &any), "is_safe_chain {}", cmd);
             assert!(split_chain(cmd).is_none(), "split_chain {}", cmd);
         }
+        // `cmd` on Windows has no `$'...'`, and there `has_operator` counts an operator inside quotes too.
+        if cfg!(windows) {
+            return;
+        }
         assert!(has_operator("$'x'") && has_operator("$\"x\"") && has_operator("a$'x'"));
         // inside quotes the pair is plain text
         assert!(is_safe("echo \"$'\""), "double quotes hold $' as text");
@@ -3310,7 +3316,8 @@ mod tests {
     #[test]
     fn safe_chain_splits_outside_quotes_only() {
         let any = |_: &str| true;
-        assert!(is_safe_chain("echo 'a;b'; ls", &any));
+        // Single quotes do not protect an operator in `cmd`, so Windows asks for this one.
+        assert_eq!(is_safe_chain("echo 'a;b'; ls", &any), !cfg!(windows));
         assert!(is_safe_chain("ls 2>&1 | head", &any));
         assert!(is_safe_chain("ls && ls || ls", &any));
         assert!(!is_safe_chain("ls &", &any));

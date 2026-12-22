@@ -2662,7 +2662,7 @@ mod tests {
             let _guard = enter_blob_scope("bobby", &sandbox, &[]);
             let wr = write(&ctx, "hello.txt", "inside sandbox\n", "");
             assert!(
-                wr.starts_with("done: create ") && wr.contains(".penelope/blobs/bobby/hello.txt"),
+                wr.starts_with("done: create ") && wr.replace('\\', "/").contains(".penelope/blobs/bobby/hello.txt"),
                 "{wr}"
             );
             assert!(read(&ctx, "hello.txt", 0, 0, "").contains("inside sandbox"));

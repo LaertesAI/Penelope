@@ -1960,10 +1960,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
     }
 
     /// One entry per start of the stand-in, each with its whole argument list.
+    #[cfg(unix)]
     fn spawns(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("args.log")).unwrap_or_default().split("SPAWN ").skip(1).map(String::from).collect()
     }
 
+    #[cfg(unix)]
     fn lines(dir: &std::path::Path, file: &str) -> Vec<String> {
         std::fs::read_to_string(dir.join(file)).unwrap_or_default().lines().map(String::from).collect()
     }
@@ -2476,9 +2478,8 @@ done
         assert!(screen_wanted(&json!({"screencodec": {"always": true}}), "Fix the failing unit test"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_screen_trigger_catches_german_and_english_looks_and_a_resumed_chat_keeps_the_screen() {
+    fn the_screen_trigger_catches_german_and_english_looks() {
         let cfg = json!({});
         for text in ["Schau dir die Oberfläche an", "Mach einen Screenshot davon", "Wie sieht das aus?", "Klick auf Speichern", "Öffne das Fenster", "Check localhost:3000 in the browser",
                      "Does the layout look right on http://127.0.0.1:8080?", "Prüfe das Frontend visuell"] {
@@ -2487,6 +2488,11 @@ done
         for text in ["Fix the failing unit test", "Refactor the parser and add a guide for the module", "Benenne die Funktion um"] {
             assert!(!screen_wanted(&cfg, text), "{}", text);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_chat_keeps_the_screen() {
         let (ctx, dir) = fake_claude_with("screenresume", None);
         crate::sessions::record(&ctx, "sr1", "look at the page", 1, (1, 1)).unwrap();
         crate::sessions::set_flag(&ctx, "sr1", "screen_used").unwrap();

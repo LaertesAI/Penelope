@@ -1740,7 +1740,7 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
             if !is_source(&path) {
                 continue;
             }
-            let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+            let rel = crate::platform::slash_path(path.strip_prefix(&root).unwrap_or(&path));
             if seen.len() >= MAX_FILES {
                 continue;
             }
@@ -1793,7 +1793,7 @@ pub fn refresh_file(ctx: &Ctx, file_path: &Path, cwd: &str) -> bool {
             }
         }
     }
-    let rel = rel_path.display().to_string();
+    let rel = crate::platform::slash_path(&rel_path);
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut index = load_index(ctx);
     let Some((mtime, size)) = mtime_size(file_path) else {

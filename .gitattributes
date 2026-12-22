@@ -12,3 +12,5 @@ cli/tests/data/eval/hard_calib.jsonl -text
 cli/tests/data/eval/hard_holdout.jsonl -text
 cli/tests/data/eval/hard.sha256 -text
 cli/tests/data/eval/make_hard_tasks.py -text
+# The SHA-256 of these files is checked in core/src/factory_templates.rs, so Windows must not change the line ends.
+factories/**/*.json -text
