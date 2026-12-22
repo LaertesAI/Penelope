@@ -431,7 +431,8 @@ mod tests {
         assert!(said.contains("waves 1: a | 2: b,c | 3: d"), "{}", said);
         assert!(said.contains("critical a > b > d") || said.contains("critical a > c > d"), "{}", said);
         assert!(said.contains("ready:\na [S scout]"), "{}", said);
-        assert!(!said.contains("fix:"), "{}", said);
+        assert!(said.contains("step c as worker: a change of 1 or 2 files"), "the routing hint comes with the plan: {}", said);
+        assert!(!said.contains("cycle") && !said.contains("no check"), "{}", said);
     }
 
     #[test]
