@@ -18,6 +18,7 @@ pub mod aesthetic;
 pub mod agentfiles;
 pub mod agentchat;
 pub mod billing;
+pub mod bots;
 pub mod agents;
 pub mod api;
 pub mod apps;
