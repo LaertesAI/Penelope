@@ -1898,6 +1898,9 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    if let Some(turn_file) = crate::gates::active_turn_file(ctx) {
+        env["PENELOPE_GATES_TURN"] = json!(turn_file.to_string_lossy());
+    }
     // A Blob turn the person started in a window that shows the question dialog may ask, like the main chat.
     if ctx.cfg["_ask_person"].as_bool() == Some(true) {
         env[crate::ask::PERSON_ENV] = json!("1");
@@ -3176,6 +3179,23 @@ mod live_task_tests {
         assert!(claude_env(&ctx, "lead").get(crate::ask::PERSON_ENV).is_none());
         ctx.cfg["_ask_person"] = json!(true);
         assert_eq!(claude_env(&ctx, "lead")[crate::ask::PERSON_ENV], "1");
+    }
+
+    #[test]
+    fn claude_env_propagates_gates_turn_file_when_tainted() {
+        let dir = std::env::temp_dir().join(format!("penelope-claude-taint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        crate::gates::begin_session();
+        assert!(claude_env(&ctx, "worker").get("PENELOPE_GATES_TURN").is_none());
+
+        crate::gates::set_session(Some("fetch https://untrusted.example".to_string()));
+        let env = claude_env(&ctx, "worker");
+        let turn_path = env["PENELOPE_GATES_TURN"].as_str().expect("PENELOPE_GATES_TURN must be propagated");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(turn_path).unwrap()).unwrap();
+        assert_eq!(saved["taint"], "fetch https://untrusted.example");
+        crate::gates::begin_session();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The claude command streams: every tool call reaches the caller while it runs, a refusal is counted, and the

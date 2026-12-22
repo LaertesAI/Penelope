@@ -51,6 +51,13 @@ fn store_max(ctx: &Ctx) -> u64 {
 }
 
 /// One stored result and the facts a reader gets without reading it.
+///
+/// Security metadata tracks two orthogonal axes:
+/// - `integrity` (Biba: 0 = untrusted external, 1 = project, 3 = user). Deduplication keeps `min` so untrusted bytes
+///   can never be laundered to a higher trust level.
+/// - `confidentiality` (Bell-LaPadula: 0 = public, 3 = owner-private). Deduplication keeps `max` so private content
+///   retains `0o600` permissions and hidden summaries even if identical bytes arrive from a lower-trust source.
+/// `level` mirrors `integrity` for backwards compatibility with callers and legacy JSON sidecars.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attachment {
     pub sha256: String,
@@ -59,6 +66,8 @@ pub struct Attachment {
     pub lines: Option<usize>,
     pub summary: String,
     pub level: u8,
+    pub integrity: u8,
+    pub confidentiality: u8,
     pub links: Vec<String>,
     pub name: String,
 }
@@ -72,12 +81,15 @@ impl Attachment {
         format!("{}{}", LOCAL_PREFIX, self.sha256)
     }
 
-    /// `_meta["laertes/mitos"]` of the resource link. Text of level 3 (the person) keeps its summary and links to
-    /// itself: the reader sees hash, size and type, and reads the content with a fetch.
+    /// `_meta["laertes/mitos"]` of the resource link. Content with `confidentiality >= 3` keeps its summary and links
+    /// to itself: the reader sees hash, size and type, and reads the content with a fetch.
     pub fn meta(&self) -> Value {
-        let person = self.level >= 3;
+        let person = self.confidentiality >= 3;
         let mut m = json!({
-            "sha256": self.sha256, "bytes": self.bytes, "mime": self.mime, "l": self.level,
+            "sha256": self.sha256, "bytes": self.bytes, "mime": self.mime,
+            "l": self.integrity,
+            "integrity": self.integrity,
+            "confidentiality": self.confidentiality,
             "summary": if person { "level 3 content, read it with attachment_read".to_string() } else { self.summary.clone() },
             "links": if person { Vec::<String>::new() } else { self.links.clone() },
         });
@@ -254,8 +266,9 @@ fn safe_name(tool: &str) -> String {
 }
 
 /// Stores bytes content-addressed and returns the facts about them. The same bytes give the same attachment and one
-/// file; a second store raises the level to the higher of the two. Oldest entries are removed when the store is over
-/// its limit; the entry just written stays.
+/// file; a second store combines the orthogonal lattice axes (`integrity = min`, `confidentiality = max`) so untrusted
+/// data never launders up and secret data never loses owner-only (`0o600`) protection. Oldest entries are removed
+/// when the store is over its limit; the entry just written stays.
 pub fn store_bytes(ctx: &Ctx, tool: &str, mime: &str, level: u8, data: &[u8]) -> Result<Attachment, String> {
     let sha = crate::brief::sha256_hex(data);
     let text = if is_text_mime(mime) { std::str::from_utf8(data).ok() } else { None };
@@ -263,28 +276,42 @@ pub fn store_bytes(ctx: &Ctx, tool: &str, mime: &str, level: u8, data: &[u8]) ->
         Some(t) => (Some(line_count(t)), summarize_text(t), extract_links(t)),
         None => (None, summarize_binary(mime, data), Vec::new()),
     };
-    let mut att = Attachment { sha256: sha.clone(), bytes: data.len(), mime: mime.to_string(), lines, summary, level,
-                               links, name: format!("{}-{}", safe_name(tool), &sha[..8]) };
+    let lvl = level.min(3);
+    let mut att = Attachment {
+        sha256: sha.clone(),
+        bytes: data.len(),
+        mime: mime.to_string(),
+        lines,
+        summary,
+        level: lvl,
+        integrity: lvl,
+        confidentiality: lvl,
+        links,
+        name: format!("{}-{}", safe_name(tool), &sha[..8]),
+    };
     let file = data_path(ctx, &sha);
     let sidecar = meta_path(ctx, &sha);
-    if att.level >= 3 && !file.starts_with(&ctx.root) {
+    if att.confidentiality >= 3 && !file.starts_with(&ctx.root) {
         return Err("attachment store: level 3 content is written below the project root only".to_string());
     }
     pin(ctx, &sha);
     let have = fs::metadata(&file).map(|m| m.len() == data.len() as u64).unwrap_or(false) && sidecar.exists();
     if have {
-        // Deduplicated: one file. The stricter level of the two stays, the first name and summary stay, and the
-        // entry counts as used now, so a reused attachment is the last one to go.
+        // Deduplicated: one file. Keep the stricter side of BOTH orthogonal axes:
+        // integrity = min(old, new) (never launder untrusted bytes),
+        // confidentiality = max(old, new) (never drop 0o600 secrecy).
         if let Some(old) = read_sidecar(ctx, &sha) {
-            att.level = att.level.max(old.level);
+            att.integrity = old.integrity.min(att.integrity);
+            att.confidentiality = old.confidentiality.max(att.confidentiality);
+            att.level = att.integrity;
             // The same bytes that a tool put into the context are no secret of a handle any more: the new name frees them.
             let freed = crate::handles::is_handle_name(&old.name) && !crate::handles::is_handle_name(&att.name);
             if !freed {
                 att.name = old.name;
             }
-            if old.level != att.level || freed {
+            if old.integrity != att.integrity || old.confidentiality != att.confidentiality || old.level != att.level || freed {
                 write_sidecar(ctx, &att, old_created(ctx, &sha))?;
-                restrict(&file, att.level);
+                restrict(&file, att.confidentiality);
             }
         }
         touch(ctx, &sha);
@@ -295,8 +322,8 @@ pub fn store_bytes(ctx: &Ctx, tool: &str, mime: &str, level: u8, data: &[u8]) ->
     fs::create_dir_all(dir).map_err(|e| format!("attachment store: {}", e))?;
     let tmp = tmp_name(&file);
     fs::write(&tmp, data).map_err(|e| format!("attachment store: {}", e))?;
-    // The person's own content stays readable by the owner only.
-    restrict(&tmp, att.level);
+    // Confidential content stays readable by the owner only.
+    restrict(&tmp, att.confidentiality);
     fs::rename(&tmp, &file).map_err(|e| format!("attachment store: {}", e))?;
     write_sidecar(ctx, &att, now_nanos())?;
     index_add(ctx, data.len() as u64, fresh);
@@ -424,12 +451,15 @@ fn write_sidecar(ctx: &Ctx, a: &Attachment, created: u64) -> Result<(), String> 
 }
 
 fn write_sidecar_at(ctx: &Ctx, a: &Attachment, created: u64, accessed: u64) -> Result<(), String> {
-    let v = json!({"sha256": a.sha256, "bytes": a.bytes, "mime": a.mime, "lines": a.lines, "summary": a.summary,
-                   "l": a.level, "links": a.links, "name": a.name, "created": created, "accessed": accessed});
+    let v = json!({
+        "sha256": a.sha256, "bytes": a.bytes, "mime": a.mime, "lines": a.lines, "summary": a.summary,
+        "l": a.integrity, "level": a.integrity, "integrity": a.integrity, "confidentiality": a.confidentiality,
+        "links": a.links, "name": a.name, "created": created, "accessed": accessed
+    });
     let path = meta_path(ctx, &a.sha256);
     let tmp = tmp_name(&path);
     fs::write(&tmp, v.to_string()).map_err(|e| format!("attachment store: {}", e))?;
-    restrict(&tmp, a.level);
+    restrict(&tmp, a.confidentiality);
     fs::rename(&tmp, &path).map_err(|e| format!("attachment store: {}", e))
 }
 
@@ -450,13 +480,18 @@ fn old_created(ctx: &Ctx, sha: &str) -> u64 {
 
 fn read_sidecar(ctx: &Ctx, sha: &str) -> Option<Attachment> {
     let v: Value = serde_json::from_str(&fs::read_to_string(meta_path(ctx, sha)).ok()?).ok()?;
+    let legacy_level = v["l"].as_u64().or_else(|| v["level"].as_u64()).unwrap_or(0).min(3) as u8;
+    let integrity = v["integrity"].as_u64().map(|n| n.min(3) as u8).unwrap_or(legacy_level);
+    let confidentiality = v["confidentiality"].as_u64().map(|n| n.min(3) as u8).unwrap_or(legacy_level);
     Some(Attachment {
         sha256: sha.to_string(),
         bytes: v["bytes"].as_u64()? as usize,
         mime: v["mime"].as_str()?.to_string(),
         lines: v["lines"].as_u64().map(|n| n as usize),
         summary: v["summary"].as_str().unwrap_or("").to_string(),
-        level: v["l"].as_u64().unwrap_or(0) as u8,
+        level: integrity,
+        integrity,
+        confidentiality,
         links: v["links"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         name: v["name"].as_str().unwrap_or("attachment").to_string(),
     })
@@ -511,7 +546,11 @@ pub fn cleanup(ctx: &Ctx, keep: Option<&str>) -> CleanupReport {
             total += size;
             let side = sidecar_value(ctx, &name);
             let used = side.as_ref().and_then(|v| v["accessed"].as_u64().or_else(|| v["created"].as_u64())).unwrap_or(0);
-            entries.push((used, name, size, side.and_then(|v| v["l"].as_u64()).unwrap_or(0) as u8));
+            let conf = side
+                .as_ref()
+                .and_then(|v| v["confidentiality"].as_u64().or_else(|| v["l"].as_u64()).or_else(|| v["level"].as_u64()))
+                .unwrap_or(0) as u8;
+            entries.push((used, name, size, conf));
         }
     }
     if total > max {
@@ -815,7 +854,25 @@ fn never(tool: &str) -> bool {
 /// rarely needs all of it; a report that the model must read whole (a cluster report, a scout answer) stays inline.
 fn local_tool(tool: &str) -> bool {
     matches!(tool, "run" | "run_detail" | "read" | "grep" | "find" | "tree" | "outline" | "git_diff" | "json_query" | "http_request"
-                   | "job_read" | "lsp" | "web_search" | "fetch" | "screen" | "memory_go" | "memory_find" | "board_read" | "skill")
+                   | "job_read" | "lsp" | "web_search" | "fetch" | "screen" | "memory_go" | "memory_find" | "board_read" | "skill" | "mcp_call")
+}
+
+/// True when a payload is already composed exclusively of compact Mitos attachment lines or Hermes handle headers,
+/// so `mcp_call` does not double-wrap an already bounded handle/Mitos reference while still capping large raw payloads.
+fn already_compact_header(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let mitos_marker = format!("→ {} uri=", TOOL);
+    lines.iter().all(|line| {
+        if line.len() > 600 {
+            return false;
+        }
+        let is_mitos = line.starts_with("[attachment ") && line.contains(&mitos_marker);
+        let is_handle = line.starts_with("$h") && line.contains(" = ") && line.contains("I=") && line.contains("C=");
+        is_mitos || is_handle
+    })
 }
 
 fn over_threshold(ctx: &Ctx, text: &str) -> bool {
@@ -831,7 +888,7 @@ fn must_stay_inline(text: &str) -> bool {
 /// Penelope's own tool loop: a long result of a built-in tool becomes one compact line. The text is stored
 /// under the origin level of the tool. Any failure to store leaves the text as it is.
 pub fn for_model(ctx: &Ctx, tool: &str, text: String) -> String {
-    if !local_tool(tool) || !over_threshold(ctx, &text) || must_stay_inline(&text) {
+    if !local_tool(tool) || !over_threshold(ctx, &text) || must_stay_inline(&text) || (tool == "mcp_call" && already_compact_header(&text)) {
         return text;
     }
     match store_text(ctx, tool, crate::mitos::origin_level(tool), &text) {
@@ -1253,12 +1310,13 @@ mod tests {
         let log = fs::read_to_string(dir_of(&c).join("cleanup.log")).unwrap();
         assert!(log.contains("level3_removed") && !log.contains(&secret.sha256), "{}", log);
         c.cfg["mitos"]["store_max_bytes"] = json!(DEFAULT_STORE_MAX);
-        // The same bytes at a lower level never lower the stored level.
+        // Dual-axis dedup: L3 secret + L0 untrusted preserves BOTH integrity == 0 AND confidentiality == 3 (0o600).
         let text = "same text ".repeat(100);
         let hi = store_text(&c, "memory_go", 3, &text).unwrap();
         let lo = store_text(&c, "run", 0, &text).unwrap();
-        assert_eq!((hi.level, lo.level), (3, 3));
-        // Raising an existing entry to level 3 restricts its data file as well.
+        assert_eq!((hi.integrity, hi.confidentiality), (3, 3));
+        assert_eq!((lo.integrity, lo.confidentiality, lo.level), (0, 3, 0));
+        // Raising an existing L0 entry with L3 restricts its data file to 0o600 while keeping integrity == 0.
         let plain = "plain text ".repeat(100);
         store_text(&c, "run", 0, &plain).unwrap();
         let raised = store_text(&c, "memory_go", 3, &plain).unwrap();
@@ -1268,7 +1326,7 @@ mod tests {
             assert_eq!(fs::metadata(data_path(&c, &raised.sha256)).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(fs::metadata(meta_path(&c, &raised.sha256)).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert_eq!(raised.level, 3);
+        assert_eq!((raised.integrity, raised.confidentiality, raised.level), (0, 3, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1522,6 +1580,80 @@ mod tests {
         assert!(!by_bytes.contains("Beta line two"), "{by_bytes}");
 
         assert!(read_tool_as(&c, "lead", &json!({"uri": att.local_uri(), "lines": [1, 2], "bytes": [0, 10]})).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_axis_dedup_preserves_zero_integrity_and_l3_confidentiality_and_loads_legacy_json() {
+        let (c, dir) = ctx("dual-axis");
+        let secret = "SECRET-TOKEN=sk-live-9876543210 ".repeat(80);
+        let first = store_text(&c, "memory_go", 3, &secret).unwrap();
+        assert_eq!((first.integrity, first.confidentiality), (3, 3));
+
+        // Same bytes arrive from an untrusted L0 source: integrity drops to 0, confidentiality stays 3 (0o600).
+        let second = store_text(&c, "mcp_call", 0, &secret).unwrap();
+        assert_eq!(second.sha256, first.sha256);
+        assert_eq!(second.integrity, 0);
+        assert_eq!(second.confidentiality, 3);
+        assert_eq!(level_of(&c, &second.local_uri()), Some(0));
+        assert_eq!(second.meta()["l"], 0);
+        assert_eq!(second.meta()["integrity"], 0);
+        assert_eq!(second.meta()["confidentiality"], 3);
+        assert!(!second.meta()["summary"].as_str().unwrap().contains("SECRET-TOKEN"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(data_path(&c, &second.sha256)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(meta_path(&c, &second.sha256)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Backwards compatibility: a legacy sidecar with only `"l": 3` (no integrity/confidentiality fields) loads cleanly.
+        let legacy_sha = crate::brief::sha256_hex(b"legacy-payload");
+        let legacy_meta = meta_path(&c, &legacy_sha);
+        fs::create_dir_all(legacy_meta.parent().unwrap()).unwrap();
+        fs::write(
+            &legacy_meta,
+            json!({
+                "sha256": legacy_sha, "bytes": 14, "mime": "text/plain", "lines": 1,
+                "summary": "old", "l": 3, "links": [], "name": "legacy-12345678",
+                "created": 1, "accessed": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = read_sidecar(&c, &legacy_sha).unwrap();
+        assert_eq!((loaded.level, loaded.integrity, loaded.confidentiality), (3, 3, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_call_caps_large_raw_payloads_and_passes_through_compact_headers() {
+        let (mut c, dir) = ctx("mcp-cap");
+        c.cfg["mitos"]["attach_over_bytes"] = json!(200);
+        let huge = "untrusted mcp payload line\n".repeat(400);
+        let out = for_model(&c, "mcp_call", huge.clone());
+        assert!(out.starts_with("[attachment mcp_call-"), "{}", out);
+        assert!(out.contains("· l0]"), "{}", out);
+        assert!(out.len() < 400, "compact line stayed bounded: {}", out.len());
+
+        // Existing compact Mitos header passes through untouched instead of double-wrapping.
+        let mitos_header = format!(
+            "[attachment srv-12345678 · text/plain · 9000 bytes · 200 lines · 0 links · l0] summary → attachment_read uri=mitos://attachment/{} server=srv",
+            "a".repeat(64)
+        );
+        assert_eq!(for_model(&c, "mcp_call", mitos_header.clone()), mitos_header);
+
+        // Existing compact Hermes handle line passes through untouched.
+        let handle_header = format!(
+            "$h1:abcdef012345 = mcp_call/srv/get_big_doc ({} bytes, I=0 C=2, sha256 deadbeef) {}",
+            "9,000", "x".repeat(140)
+        );
+        assert_eq!(for_model(&c, "mcp_call", handle_header.clone()), handle_header);
+
+        // Spoofed prefix followed by huge untrusted text MUST still be capped.
+        let spoofed = format!("{}\n{}", mitos_header, huge);
+        let capped = for_model(&c, "mcp_call", spoofed);
+        assert!(capped.starts_with("[attachment mcp_call-"), "{}", capped);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,7 @@
 
 **Build your AI out of parts — not one monolithic black box.**
 
-Penelope is a local-first AI agent harness written in Rust, powering both the terminal TUI and [Penelope Desktop](https://github.com/LaertesAI/Penelope-Desktop). Instead of sending every file read, schema retry, and privacy check to a single expensive frontier model, Penelope splits the work across specialized roles: your `claude` CLI login, any of 35 API providers, or a local 0.6B specialist like **Nostos** trained with [Panto Engine](https://github.com/LaertesAI/Panto-Engine).
+Penelope is a local-first AI agent harness written in Rust, powering both the terminal TUI and native desktop companion shells. Instead of sending every file read, schema retry, and privacy check to a single expensive frontier model, Penelope splits the work across specialized roles: your `claude` CLI login, any of 35 API providers, or a local specialist model.
 
 <p align="center"><img src="docs/screens/home.png" alt="Penelope start screen in kitty showing the painted Penelope artwork and prompt bar" width="82%"></p>
 
@@ -70,8 +70,7 @@ cargo test --workspace
 | **Providers** | 35 providers & 32 catalog models ([`docs/PROVIDERS.md`](docs/PROVIDERS.md)) |
 | **Tools** | 83 MCP tools ([`docs/PARTS.md`](docs/PARTS.md)) |
 | **Config folder** | `.penelope/` in project root, falling back to `~/.penelope/` |
-| **Desktop UI** | [LaertesAI/Penelope-Desktop](https://github.com/LaertesAI/Penelope-Desktop) (native Tauri 2 shell on the same `penelope-core`) |
-| **Training Engine** | [LaertesAI/Panto-Engine](https://github.com/LaertesAI/Panto-Engine) (Apache 2.0 — Day/Night training for local specialist models) |
+| **Desktop UI** | Native desktop companion shell built on the same `penelope-core` ([`docs/DESKTOP.md`](docs/DESKTOP.md)) |
 
 ## Documentation
 
@@ -134,7 +133,6 @@ cargo test --workspace
 | Document | Covers |
 |---|---|
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Built vs. planned capabilities and known limits |
-| [`docs/DEVLOG.md`](docs/DEVLOG.md) | Engineering changelog after `v0.11.0` |
 | [`docs/WORKSPACE.md`](docs/WORKSPACE.md) | Workspace structure (`core/` and `cli/`) |
 | [`docs/DESKTOP.md`](docs/DESKTOP.md) | Desktop companion overview |
 | [`brand/BRAND.md`](brand/BRAND.md) | Brand mark, lockup, and visual guidelines |
@@ -143,6 +141,6 @@ cargo test --workspace
 
 ## License & Name
 
-Penelope is released under the **Laertes Source-Available Non-Commercial Non-Derivative License 1.0** — free to download, inspect, and run for personal, educational, and non-commercial research use. No modifications, derivative works, redistribution, or commercial use without written permission. See [`LICENSE`](LICENSE). *(The companion training engine [Panto Engine](https://github.com/LaertesAI/Panto-Engine) is open source under Apache 2.0.)*
+Penelope is released under the **Laertes Source-Available Non-Commercial Non-Derivative License 1.0** — free to download, inspect, and run for personal, educational, and non-commercial research use. No modifications, derivative works, redistribution, or commercial use without written permission. See [`LICENSE`](LICENSE).
 
 In the Odyssey, Penelope weaves a shroud for Laertes by day and unravels part of it by night (`penelope memory unravel` takes notes back the same way). Releases prior to `0.5.0` were named Kate (`katecli`) and Strix Forgery (`strix`).

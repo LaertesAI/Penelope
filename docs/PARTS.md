@@ -21,7 +21,7 @@ Every part of Penelope with the version that added it and what real use it has. 
 | Sandbox and allowlist | `/sandbox on` runs shell commands through bubblewrap without network; a confirmed command is kept hashed for this project. | 0.12 | 2 tests, live bwrap |
 | CI event stream | `penelope ask --json` writes newline-delimited events for CI and editors. | 0.12 | live Claude event stream |
 | Search ops | `search probe [--daily]`, `search instances add URL`, health file and a systemd timer. `fanout` is on by default: every configured engine is asked in parallel, then the hits are deduplicated, scored and merged. `/search fanout on|off` switches it. | 0.12 | 1 test, live 3 engines |
-| Eyes | With `screencodec-mcp` installed, pages and pictures arrive as text. | 0.1 | wired, no run in the harness |
+| Eyes | With an optional visual protocol adapter installed, pages and pictures arrive as text. | 0.1 | wired, no run in the harness |
 | Auto-learning | After each answer the weaker model files lasting rules of the user at a waypoint. | 0.2 | 2 runs |
 | Plugins | `penelope plugin add DIR` registers a plugin folder of Claude Code with its commands, skills and MCP servers. `/plugins` is a filterable screen; a command runs as `/plugin:command ARGS`. | 0.2 / 0.12 | 3 tests, live command turn |
 | ZIP and server | `unzip` unpacks a ZIP inside the workspace after one question; `penelope serve` runs the local search, read, embed, rerank and redact API. | 0.11 | 3 tests, live ZIP, live HTTP API |

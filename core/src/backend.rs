@@ -239,7 +239,7 @@ a capability no connected tool has: tool_search, then mcp_install with the best 
 no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
 12. Git goes through branches and pull requests only: never push to main, never create a remote to be able to push, and push or open a pull request only when the person asked for it in this very turn. \
 When a fact is missing, say so; never invent a number or a source. \
-Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen only when the user asks for GUI/browser/image/video, never for git/file tasks): \
+Harness capabilities (prefer built-in tools over shell loops or manual .penelope/ reads; use screen only for GUI/browser/image/video): \
 Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
 Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
 Triangle Protocol (check active status in host runtime context; route tasks to cheaper/specialized models when active): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
@@ -1638,18 +1638,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
         full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
-        // A full list leaves out the two big screen schemas for a request that has nothing to do with the screen. A call of
-        // them still goes through (`hidden_screen`), so no tool is out of reach; an index list shows them as one line anyway.
-        let mut hidden_screen: Vec<String> = Vec::new();
-        // Once a request needs the screen, the tools stay listed for the session: a list that changes from turn to turn
-        // throws the whole prompt cache away each time.
+        // Prompt-cache invariant: keep the `tools` schema list byte-identical from turn 0 across the entire session.
+        // Do NOT strip or re-insert screen tools mid-session based on `self.screen_used`, which would invalidate the
+        // cached prompt prefix on the first screen-related turn.
+        let hidden_screen: Vec<String> = Vec::new();
         if screen_wanted(&ctx.cfg, user) {
             self.screen_used = true;
-        }
-        if !self.screen_used
-            && !crate::calibrate::indexed_list(crate::calibrate::with_default_tool_list(m, full.len())["tool_list"].as_str().unwrap_or("full")) {
-            hidden_screen = full.iter().filter_map(|t| t["name"].as_str()).filter(|n| crate::route::SCREEN_TOOLS.contains(n)).map(String::from).collect();
-            full.retain(|t| !hidden_screen.iter().any(|h| Some(h.as_str()) == t["name"].as_str()));
         }
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
@@ -2430,27 +2424,25 @@ done
     }
 
     #[test]
-    fn a_full_tool_list_leaves_out_screen_and_cursor_until_the_request_needs_them_and_a_call_still_works() {
+    fn a_full_tool_list_keeps_screen_and_cursor_invariant_from_turn_zero_for_prompt_cache() {
         let (address, seen) = crate::llm::fake::serve(vec![
             (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
                 {"id": "c1", "type": "function", "function": {"name": "cursor", "arguments": "{}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
             answer("done", 20), answer("with screen", 30), answer("again", 40)]);
-        let (mut ctx, dir) = api_ctx("screen-hidden", &address);
+        let (mut ctx, dir) = api_ctx("screen-cache-invariant", &address);
         ctx.cfg["main"]["tool_list"] = json!("full");
         let mut c = Chat::new();
         c.turn_with(&ctx, "Rename the function in parser.rs", "", &mut |_| {}).unwrap();
         let first = seen.lock().unwrap()[0].body["tools"].to_string();
-        assert!(first.contains("\"name\":\"read\"") && !first.contains("\"name\":\"screen\"") && !first.contains("\"name\":\"cursor\""), "{}", first.len());
+        assert!(first.contains("\"name\":\"read\"") && first.contains("\"name\":\"screen\"") && first.contains("\"name\":\"cursor\""), "{}", first.len());
         let result = seen.lock().unwrap()[1].body["messages"].to_string();
-        assert!(!result.contains("unknown tool cursor"), "a hidden screen tool is still called: {}", result);
-        assert!(c.screen_used, "a call of a hidden screen tool lists it from then on");
+        assert!(!result.contains("unknown tool cursor"), "cursor tool is callable from turn 0: {}", result);
         c.turn_with(&ctx, "Open the browser and click the login button", "", &mut |_| {}).unwrap();
         let later = seen.lock().unwrap()[2].body["tools"].to_string();
-        assert!(later.contains("\"name\":\"screen\"") && later.contains("\"name\":\"cursor\""));
-        // once on, it stays on: a later request without a screen word keeps the same list
+        assert_eq!(later, first, "tools schema must remain byte-identical across turns to preserve prompt cache");
         c.turn_with(&ctx, "Now rename the function in parser.rs", "", &mut |_| {}).unwrap();
         let after = seen.lock().unwrap()[3].body["tools"].to_string();
-        assert_eq!(after, later, "the tool list does not change back");
+        assert_eq!(after, first, "tools schema never mutates mid-session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

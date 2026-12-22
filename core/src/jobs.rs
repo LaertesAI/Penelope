@@ -93,8 +93,9 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         cmd.arg("-c").arg("sh -c \"$0\"; echo $? > \"$1\"").arg(command).arg(folder.join("exit"))
             .env_remove("PENELOPE_APPROVE_DIR")
             .env_remove("PENELOPE_ASK_DIR")
-            .env_remove("PENELOPE_DESKTOP")
-            .stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
+            .env_remove("PENELOPE_DESKTOP");
+        crate::gates::scrub_child_env(&mut cmd);
+        cmd.stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
         if !cwd.is_empty() {
             cmd.current_dir(cwd);
         }
@@ -191,6 +192,7 @@ pub fn stop(ctx: &Ctx, id: u64) -> String {
 /// as stopped. Returns how many it stopped. For a program that ends for good; the MCP server does not call it, because
 /// its jobs are meant to outlive it.
 pub fn stop_started_here() -> usize {
+    let _ = crate::lsp::shutdown_pool();
     let started: Vec<(PathBuf, u64)> = std::mem::take(&mut *STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()));
     let mut stopped = 0;
     for (folder, pid) in started {

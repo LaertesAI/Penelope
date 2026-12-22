@@ -11,10 +11,12 @@
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long the initialize handshake may take.
@@ -29,6 +31,148 @@ const EMPTY_SETTLE: Duration = Duration::from_secs(4);
 const REPORT_SETTLE: Duration = Duration::from_secs(1);
 /// A frame larger than this is refused instead of allocating without end.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// How long an idle language server stays warm in the process-global pool before eviction.
+const POOL_IDLE_TTL: Duration = Duration::from_secs(600);
+/// Maximum number of warm language servers retained concurrently (LRU eviction above this cap).
+const POOL_MAX_SERVERS: usize = 4;
+
+type PoolKey = (PathBuf, String);
+
+struct PooledServer {
+    client: Client,
+    last_used: Instant,
+}
+
+static SERVER_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledServer>>> = OnceLock::new();
+
+fn pool() -> &'static Mutex<HashMap<PoolKey, PooledServer>> {
+    SERVER_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pool_key(root: &Path, lang: &Language, command: &str) -> PoolKey {
+    (root.to_path_buf(), format!("{}:{}", lang.language_id, command))
+}
+
+/// Shuts down and removes every warm language server currently in the process-global pool.
+pub fn shutdown_pool() -> usize {
+    let drained: Vec<PooledServer> = {
+        let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, v)| v).collect()
+    };
+    let count = drained.len();
+    for mut entry in drained {
+        entry.client.stop();
+    }
+    count
+}
+
+fn checkout_pooled(key: &PoolKey) -> Option<Client> {
+    let (taken, evicted) = {
+        let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut stale_keys = Vec::new();
+        for (k, v) in map.iter_mut() {
+            if v.last_used.elapsed() >= POOL_IDLE_TTL || v.client.is_dead() {
+                stale_keys.push(k.clone());
+            }
+        }
+        let mut evicted = Vec::new();
+        for k in stale_keys {
+            if let Some(v) = map.remove(&k) {
+                evicted.push(v);
+            }
+        }
+        let taken = map.remove(key).map(|v| v.client);
+        (taken, evicted)
+    };
+    for mut entry in evicted {
+        entry.client.stop();
+    }
+    taken
+}
+
+fn return_to_pool(key: PoolKey, mut client: Client) {
+    if !client.alive || !client.ready || client.is_dead() {
+        client.stop();
+        return;
+    }
+    let evicted = {
+        let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut stale_keys = Vec::new();
+        for (k, v) in map.iter_mut() {
+            if v.last_used.elapsed() >= POOL_IDLE_TTL || v.client.is_dead() {
+                stale_keys.push(k.clone());
+            }
+        }
+        for k in stale_keys {
+            if let Some(v) = map.remove(&k) {
+                evicted.push(v);
+            }
+        }
+        if let Some(old) = map.remove(&key) {
+            evicted.push(old);
+        }
+        while map.len() >= POOL_MAX_SERVERS {
+            let lru_key = map.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone());
+            if let Some(k) = lru_key {
+                if let Some(v) = map.remove(&k) {
+                    evicted.push(v);
+                }
+            } else {
+                break;
+            }
+        }
+        map.insert(key, PooledServer { client, last_used: Instant::now() });
+        evicted
+    };
+    for mut entry in evicted {
+        entry.client.stop();
+    }
+}
+
+/// Runs an LSP operation against a warm pooled server for `(workspace_root, language_id:command)`, spawning a new one
+/// if none is cached and automatically restarting once if a cached server fails due to broken pipe / EOF.
+fn with_client<T>(
+    ctx: &Ctx,
+    file: &Path,
+    text: &str,
+    mut op: impl FnMut(&mut Client, bool) -> Result<T, String>,
+) -> Result<T, String> {
+    let lang = language_of(file).ok_or_else(|| {
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("?");
+        format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; .{} is none of those.", ext)
+    })?;
+    let command = server_path(ctx, lang)?;
+    let root = workspace_root(file, lang.markers);
+    let key = pool_key(&root, lang, &command);
+    let uri = file_uri(file);
+
+    if let Some(mut client) = checkout_pooled(&key) {
+        let attempt = client
+            .sync_document(&uri, lang.language_id, text)
+            .and_then(|changed| op(&mut client, changed));
+        match attempt {
+            Ok(val) => {
+                return_to_pool(key, client);
+                return Ok(val);
+            }
+            Err(_) if !client.alive || client.is_dead() => {
+                // Warm server died (broken pipe / EOF): evict and retry once with a fresh process.
+                client.stop();
+            }
+            Err(e) => {
+                return_to_pool(key, client);
+                return Err(e);
+            }
+        }
+    }
+
+    let mut client = spawn_client(lang, &command, &root)?;
+    let changed = client.sync_document(&uri, lang.language_id, text)?;
+    let result = op(&mut client, changed);
+    return_to_pool(key, client);
+    result
+}
 
 /// The `lsp` tool. `a` is the checked argument object from the schema in `spec.rs`.
 pub fn tool(ctx: &Ctx, a: &Value) -> Result<String, String> {
@@ -53,10 +197,14 @@ fn diagnostics(ctx: &Ctx, path: &str, cwd: &str) -> Result<String, String> {
     let text = source_text(&file)?;
     let shown = crate::files::show(&file);
     let wait = timeout_of(ctx);
-    let mut client = start(ctx, &file, &text)?;
     let uri = file_uri(&file);
-    let (mut items, saw_report, timed_out) = client.wait_diagnostics(&uri, wait)?;
-    // The server is shut down by Drop as soon as the values are read.
+    let (mut items, saw_report, timed_out) = with_client(ctx, &file, &text, |client, changed| {
+        let (items, saw_report, timed_out) = client.wait_diagnostics(&uri, wait, changed)?;
+        if timed_out && !saw_report {
+            client.alive = false;
+        }
+        Ok((items, saw_report, timed_out))
+    })?;
     items.sort_by_key(|d| {
         (d["range"]["start"]["line"].as_u64().unwrap_or(0), d["range"]["start"]["character"].as_u64().unwrap_or(0))
     });
@@ -102,13 +250,15 @@ fn type_at(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) -> Re
     let (lsp_line, lsp_column) = position(&text, line, column)?;
     let shown = crate::files::show(&file);
     let uri = file_uri(&file);
-    let mut client = start(ctx, &file, &text)?;
-    let answer = client.ask_until(
-        "textDocument/hover",
-        json!({"textDocument": {"uri": uri}, "position": {"line": lsp_line, "character": lsp_column}}),
-        timeout_of(ctx),
-        |answer| !answer.is_null() && !answer["contents"].is_null(),
-    )?;
+    let wait = timeout_of(ctx);
+    let answer = with_client(ctx, &file, &text, |client, _| {
+        client.ask_until(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": uri}, "position": {"line": lsp_line, "character": lsp_column}}),
+            wait,
+            |answer| !answer.is_null() && !answer["contents"].is_null(),
+        )
+    })?;
     if answer.is_null() || answer["contents"].is_null() {
         return Ok(format!("no type at {}:{}:{} (the position may be whitespace, a keyword or outside a symbol).", shown, line, column));
     }
@@ -126,13 +276,15 @@ fn definition(ctx: &Ctx, path: &str, line: &Value, column: &Value, cwd: &str) ->
     let (lsp_line, lsp_column) = position(&text, line, column)?;
     let shown = crate::files::show(&file);
     let uri = file_uri(&file);
-    let mut client = start(ctx, &file, &text)?;
-    let answer = client.ask_until(
-        "textDocument/definition",
-        json!({"textDocument": {"uri": uri}, "position": {"line": lsp_line, "character": lsp_column}}),
-        timeout_of(ctx),
-        |answer| !answer.is_null() && answer.as_array().map(|a| !a.is_empty()).unwrap_or(true),
-    )?;
+    let wait = timeout_of(ctx);
+    let answer = with_client(ctx, &file, &text, |client, _| {
+        client.ask_until(
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": {"line": lsp_line, "character": lsp_column}}),
+            wait,
+            |answer| !answer.is_null() && answer.as_array().map(|a| !a.is_empty()).unwrap_or(true),
+        )
+    })?;
     let places = definition_places(&answer);
     if places.is_empty() {
         return Ok(format!("no definition at {}:{}:{} (the position may not name a symbol).", shown, line, column));
@@ -308,20 +460,18 @@ fn server_path(ctx: &Ctx, lang: &Language) -> Result<String, String> {
     }
 }
 
-/// Starts the language server of the file in its workspace root, performs the handshake and opens the file.
-fn start(ctx: &Ctx, file: &Path, text: &str) -> Result<Client, String> {
-    let lang = language_of(file).ok_or_else(|| {
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("?");
-        format!("NOT done. lsp speaks Rust, TypeScript/JavaScript, Python and Go; .{} is none of those.", ext)
-    })?;
-    let command = server_path(ctx, lang)?;
-    let root = workspace_root(file, lang.markers);
-    let root_uri = file_uri(&root);
+/// Starts the language server of the file in its workspace root and performs the initialize handshake.
+fn spawn_client(lang: &Language, command: &str, root: &Path) -> Result<Client, String> {
+    let root_uri = file_uri(root);
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string();
-    let mut child = Command::new(&command)
-        .current_dir(&root)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .args(server_args(lang))
+    let mut cmd = Command::new(command);
+    cmd.current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .args(server_args(lang));
+    crate::gates::scrub_child_env(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("NOT done. {} could not start ({}): {}. {}.", lang.program, command, e, lang.hint))?;
     let Some(input) = child.stdin.take() else {
@@ -336,7 +486,17 @@ fn start(ctx: &Ctx, file: &Path, text: &str) -> Result<Client, String> {
     };
     let (tx, rx) = channel();
     std::thread::spawn(move || read_loop(stdout, tx));
-    let mut client = Client { child, input: Some(input), rx, next: 0, alive: true, ready: false, stopping: false };
+    let mut client = Client {
+        child,
+        input: Some(input),
+        rx,
+        next: 0,
+        alive: true,
+        ready: false,
+        stopping: false,
+        open_docs: HashMap::new(),
+        diagnostics: HashMap::new(),
+    };
     let hello = client.request("initialize", json!({
         "processId": std::process::id(),
         "clientInfo": {"name": "penelope", "version": env!("CARGO_PKG_VERSION")},
@@ -357,9 +517,6 @@ fn start(ctx: &Ctx, file: &Path, text: &str) -> Result<Client, String> {
     }
     client.notify("initialized", json!({}))?;
     client.ready = true;
-    client.notify("textDocument/didOpen", json!({
-        "textDocument": {"uri": file_uri(file), "languageId": lang.language_id, "version": 1, "text": text}
-    }))?;
     Ok(client)
 }
 
@@ -470,7 +627,7 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body))
 }
 
-/// One rust-analyzer process and the thread that reads its answers.
+/// One language server process and the thread that reads its answers.
 struct Client {
     child: Child,
     input: Option<ChildStdin>,
@@ -480,16 +637,88 @@ struct Client {
     /// True after `initialized`: only then is a graceful `shutdown` worth sending.
     ready: bool,
     stopping: bool,
+    /// Open document versions and last synchronized content so warm pooled servers send `didChange` only when needed.
+    open_docs: HashMap<String, (i64, String)>,
+    /// Latest diagnostics published per document URI on this server.
+    diagnostics: HashMap<String, Vec<Value>>,
 }
 
 impl Client {
+    fn is_dead(&mut self) -> bool {
+        if !self.alive {
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.alive = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sync_document(&mut self, uri: &str, language_id: &str, text: &str) -> Result<bool, String> {
+        if let Some((ver, last)) = self.open_docs.get(uri) {
+            if last == text {
+                return Ok(false);
+            }
+            let next_ver = ver + 1;
+            self.diagnostics.remove(uri);
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {"uri": uri, "version": next_ver},
+                    "contentChanges": [{"text": text}]
+                }),
+            )?;
+            self.open_docs.insert(uri.to_string(), (next_ver, text.to_string()));
+            Ok(true)
+        } else {
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {"uri": uri, "languageId": language_id, "version": 1, "text": text}
+                }),
+            )?;
+            self.open_docs.insert(uri.to_string(), (1, text.to_string()));
+            Ok(true)
+        }
+    }
+
+    fn record_notification(&mut self, message: &Value) {
+        if message["method"].as_str() == Some("textDocument/publishDiagnostics") {
+            if let Some(uri) = message["params"]["uri"].as_str() {
+                let list = message["params"]["diagnostics"].as_array().cloned().unwrap_or_default();
+                self.diagnostics.insert(uri.to_string(), list);
+            }
+        } else {
+            self.answer(message);
+        }
+    }
+
+    fn drain_notifications(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(message) => self.record_notification(&message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.alive = false;
+                    break;
+                }
+            }
+        }
+    }
+
     fn send(&mut self, value: &Value) -> Result<(), String> {
         let Some(input) = self.input.as_mut() else {
             self.alive = false;
             return Err("rust-analyzer has no input".to_string());
         };
         let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        write!(input, "Content-Length: {}\r\n\r\n", body.len()).map_err(|e| format!("rust-analyzer stopped reading: {}", e))?;
+        if let Err(e) = write!(input, "Content-Length: {}\r\n\r\n", body.len()) {
+            self.alive = false;
+            return Err(format!("rust-analyzer stopped reading: {}", e));
+        }
         input.write_all(&body).and_then(|_| input.flush()).map_err(|e| {
             self.alive = false;
             format!("rust-analyzer stopped reading: {}", e)
@@ -522,7 +751,7 @@ impl Client {
                     }
                     return Ok(message["result"].clone());
                 }
-                Ok(message) => self.answer(&message),
+                Ok(message) => self.record_notification(&message),
                 Err(RecvTimeoutError::Timeout) => {
                     self.alive = false;
                     return Err(format!("rust-analyzer did not answer {} within {} s.", method, wait.as_secs()));
@@ -563,8 +792,19 @@ impl Client {
 
     /// Collects `textDocument/publishDiagnostics` for one file. The empty first report is not trusted until it has
     /// stayed quiet for `EMPTY_SETTLE`; a non-empty report is returned after `REPORT_SETTLE`.
+    /// When the document was already synchronized on a warm pooled server and diagnostics were already received,
+    /// drains pending notifications and returns the latest diagnostics immediately.
     /// Returns the last list, whether any report arrived, and whether the deadline passed first.
-    fn wait_diagnostics(&mut self, uri: &str, wait: Duration) -> Result<(Vec<Value>, bool, bool), String> {
+    fn wait_diagnostics(&mut self, uri: &str, wait: Duration, changed: bool) -> Result<(Vec<Value>, bool, bool), String> {
+        if !changed {
+            self.drain_notifications();
+            if !self.alive {
+                return Err(format!("rust-analyzer stopped before it published diagnostics ({}).", self.exit_state()));
+            }
+            if let Some(cached) = self.diagnostics.get(uri).cloned() {
+                return Ok((cached, true, false));
+            }
+        }
         let deadline = Instant::now() + wait;
         let mut diagnostics = Vec::new();
         let mut saw_report = false;
@@ -587,11 +827,15 @@ impl Client {
                 Ok(message) => {
                     if message["method"].as_str() == Some("textDocument/publishDiagnostics") {
                         let params = &message["params"];
-                        if params["uri"].as_str() == Some(uri) {
-                            saw_report = true;
-                            diagnostics = params["diagnostics"].as_array().cloned().unwrap_or_default();
-                            non_empty = !diagnostics.is_empty();
-                            last_report = Some(Instant::now());
+                        if let Some(msg_uri) = params["uri"].as_str() {
+                            let list = params["diagnostics"].as_array().cloned().unwrap_or_default();
+                            self.diagnostics.insert(msg_uri.to_string(), list.clone());
+                            if msg_uri == uri {
+                                saw_report = true;
+                                diagnostics = list;
+                                non_empty = !diagnostics.is_empty();
+                                last_report = Some(Instant::now());
+                            }
                         }
                     } else {
                         self.answer(&message);
@@ -652,7 +896,7 @@ impl Client {
                     }
                     match self.rx.recv_timeout(left) {
                         Ok(message) if message["id"].as_u64() == Some(id) => break,
-                        Ok(message) => self.answer(&message),
+                        Ok(message) => self.record_notification(&message),
                         Err(_) => break,
                     }
                 }
@@ -919,6 +1163,63 @@ for msg in iter(read, None):
             let err_blob = source_file(&ctx, &leak_ext.to_string_lossy(), "").unwrap_err();
             assert!(err_blob.contains("NOT read."), "{err_blob}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const WARM_PID_SERVER: &str = r#"#!/usr/bin/env python3
+import os, sys, json
+def read():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        k, _, v = line.decode().partition(":")
+        headers[k.lower()] = v.strip()
+    body = sys.stdin.buffer.read(int(headers["content-length"]))
+    return json.loads(body)
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b)
+    sys.stdout.buffer.flush()
+for msg in iter(read, None):
+    m = msg.get("method")
+    if "id" in msg and m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"hoverProvider": True}}})
+    elif "id" in msg and m == "textDocument/hover":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "plaintext", "value": f"pid={os.getpid()}"}}})
+    elif "id" in msg and m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+"#;
+
+    #[test]
+    fn warm_lsp_pool_reuses_same_server_process_for_same_workspace_and_key() {
+        let dir = temp("warm-pool");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"warm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let file = dir.join("src/main.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fn main() { let x = 1; }\n").unwrap();
+        let srv = script(&dir, "warm-lsp", WARM_PID_SERVER);
+
+        let lang = language_of(&file).unwrap();
+        let k1 = pool_key(&dir, lang, &srv.to_string_lossy());
+        let k2 = pool_key(&dir, lang, &srv.to_string_lossy());
+        assert_eq!(k1, k2);
+        assert_eq!(k1.0, dir);
+        assert!(k1.1.starts_with("rust:"));
+
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["lsp"] = json!({"rust_analyzer": srv.display().to_string(), "timeout_seconds": 5});
+        let first = tool(&ctx, &json!({"action": "type", "path": file.display().to_string(), "line": 1, "column": 1})).unwrap();
+        let second = tool(&ctx, &json!({"action": "type", "path": file.display().to_string(), "line": 1, "column": 1})).unwrap();
+        assert!(first.contains("pid="), "{}", first);
+        assert_eq!(first, second, "consecutive calls in the same workspace must reuse the warm server PID");
+        assert!(shutdown_pool() >= 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -138,7 +138,7 @@ only in `OPENCODE_API_KEY`; `config.json` stored the variable name. The settings
 
 ScreenCodec 0.8.1 ran from a temporary venv (`/tmp/screencodec-venv`):
 
-- `screencodec-mcp doctor` passed Chromium, Tesseract, OpenCV, a test page, the click check, a real window capture
+- Visual protocol adapter doctor check passed Chromium, Tesseract, OpenCV, a test page, the click check, a real window capture
   (837×668, 1.2 s) and a monitor capture (3440×1440, 8.9 s).
 - `penelope screen demo http://127.0.0.1:8765/` read 122 lines of hardened SDL text in one process; open and snapshot
   in one process is what keeps the page.

@@ -95,11 +95,12 @@ pub fn shell(command: &str) -> Command {
         c.arg("-c").arg(command);
         c
     };
-    // Child commands (including `cargo test`) must never inherit the Desktop approval/question sockets,
-    // otherwise unit tests that exercise dialog flows leak fake question sheets into the live Desktop UI.
+    // Child commands (including `cargo test`) must never inherit the Desktop approval/question sockets
+    // or parent gate turn/nonce environment variables.
     c.env_remove("PENELOPE_APPROVE_DIR")
         .env_remove("PENELOPE_ASK_DIR")
         .env_remove("PENELOPE_DESKTOP");
+    crate::gates::scrub_child_env(&mut c);
     c
 }
 

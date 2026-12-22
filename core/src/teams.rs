@@ -385,15 +385,33 @@ fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str
     let _l = crate::fslock::Lock::take(&dir, "chat.lock")?;
     let path = chat_path(ctx, team);
     let raw = fs::read_to_string(&path).unwrap_or_default();
-    if raw.lines().count() >= CHAT_MAX_LINES {
-        return Err(format!("NOT posted. The chat of '{}' has {} lines. Archive chat.krk first.", team, CHAT_MAX_LINES));
-    }
     let id = raw.lines().rev().find_map(|l| parse_line(l).ok()).map(|l| l.id).unwrap_or(0) + 1;
+    let rotated = if raw.lines().count() >= CHAT_MAX_LINES {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut archive = dir.join(format!("chat-archive-{}.krk", ts));
+        let mut suffix = 1u32;
+        while archive.exists() {
+            archive = dir.join(format!("chat-archive-{}-{}.krk", ts, suffix));
+            suffix += 1;
+        }
+        fs::rename(&path, &archive).map_err(|e| format!("cannot rotate the chat: {}", e))?;
+        let readable = readable_path(ctx, team);
+        if readable.is_file() {
+            let md_archive = archive.with_extension("md");
+            let _ = fs::rename(&readable, &md_archive);
+        }
+        true
+    } else {
+        false
+    };
     let line = Line { id, t: now(), from: from.to_string(), to: to.to_string(), kind: kind.to_string(), text };
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("cannot write the chat: {}", e))?;
-        if !raw.is_empty() && !raw.ends_with('\n') {
+        if !rotated && !raw.is_empty() && !raw.ends_with('\n') {
             let _ = f.write_all(b"\n");
         }
         writeln!(f, "{}", format_line(&line)).map_err(|e| format!("cannot write the chat: {}", e))?;
@@ -1313,5 +1331,43 @@ mod tests {
         assert_eq!(default_kind("*", "ans"), "ans", "an explicit ans to * stays quiet");
         assert_eq!(default_kind("*", "info"), "info", "an explicit info to * stays quiet");
         assert_eq!(default_kind("bob", "block"), "block");
+    }
+
+    #[test]
+    fn chat_auto_rotates_to_archive_when_reaching_max_lines_and_preserves_monotonic_ids() {
+        let ctx = ctx("rotate");
+        create(&ctx, "rot", &["alice".into(), "bob".into()], "person").unwrap();
+        let path = chat_path(&ctx, "rot");
+        let mut seed = String::new();
+        for i in 1..=CHAT_MAX_LINES {
+            let l = Line {
+                id: i as u64,
+                t: 1_700_000_000 + i as u64,
+                from: "alice".to_string(),
+                to: "bob".to_string(),
+                kind: "info".to_string(),
+                text: format!("msg {}", i),
+            };
+            seed.push_str(&format_line(&l));
+            seed.push('\n');
+        }
+        fs::write(&path, &seed).unwrap();
+
+        let next_id = post(&ctx, "rot", "alice", "bob", "info", "after rotation").unwrap();
+        assert_eq!(next_id, CHAT_MAX_LINES as u64 + 1, "ID stays monotonic across rotation");
+
+        let current = fs::read_to_string(&path).unwrap();
+        assert_eq!(current.lines().count(), 1, "fresh chat.krk has only the new post");
+        assert!(current.contains("after rotation"), "{}", current);
+
+        let archives: Vec<String> = fs::read_dir(team_dir(&ctx, "rot"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("chat-archive-") && n.ends_with(".krk"))
+            .collect();
+        assert_eq!(archives.len(), 1, "expected one chat-archive-<ts>.krk file: {:?}", archives);
+        let archived = fs::read_to_string(team_dir(&ctx, "rot").join(&archives[0])).unwrap();
+        assert_eq!(archived.lines().count(), CHAT_MAX_LINES);
     }
 }

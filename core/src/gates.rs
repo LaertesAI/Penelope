@@ -98,19 +98,81 @@ fn gates_dir(ctx: &Ctx) -> PathBuf {
     ctx.root.join("gates")
 }
 
-/// Writes a file only the owner can read. The user text never goes on a command line or into an environment.
+/// Writes a file atomically with owner-only (`0o600`) permissions via a sibling temporary file and rename.
+/// The user text never goes on a command line or into an environment, and readers never observe truncated content.
 fn write_private(path: &Path, text: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path);
-        file.and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
+    use std::io::Write;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (mut f, tmp) = loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rand_tag = crate::mcpauth::random_bytes(8)
+            .map(|b| b.iter().map(|x| format!("{:02x}", x)).collect::<String>())
+            .unwrap_or_else(|_| {
+                format!(
+                    "{}",
+                    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+                )
+            });
+        let candidate = path.with_file_name(format!(".{}.tmp-{}-{}-{}", name, std::process::id(), n, rand_tag));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (file, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    };
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, text).is_ok()
+    true
+}
+
+/// Removes sensitive `PENELOPE_GATES_*` environment variables from a child command without mutating process-wide env.
+pub(crate) fn scrub_child_env(cmd: &mut std::process::Command) {
+    cmd.env_remove("PENELOPE_GATES_LIVE")
+        .env_remove("PENELOPE_GATES_NONCE")
+        .env_remove("PENELOPE_GATES_TURN");
+}
+
+/// Returns an existing live turn file (or writes one carrying the current session taint) so `claude-cli` subagents
+/// inherit `PENELOPE_GATES_TURN` and cannot launder L0 taint.
+pub fn active_turn_file(ctx: &Ctx) -> Option<PathBuf> {
+    if let Some(Some(path)) = TURN_FILE.get() {
+        if path.is_file() {
+            return Some(path.clone());
+        }
     }
+    if let Some(path) = std::env::var_os("PENELOPE_GATES_TURN").map(PathBuf::from) {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let current_taint = snapshot().map(|t| t.source);
+    let has_live = LIVE.get().and_then(|o| o.as_ref()).is_some()
+        || std::env::var_os("PENELOPE_GATES_LIVE").map(PathBuf::from).is_some_and(|p| p.is_file());
+    if current_taint.is_some() || has_live {
+        return write_turn_file(ctx, "", current_taint.as_deref());
+    }
+    None
 }
 
 /// The turn file for the MCP server of a Claude CLI turn: the user text for the anchor rule and the session taint. The
@@ -159,14 +221,59 @@ fn load_turn_from(path: &Path) {
 static LIVE: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
 static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn sign(nonce: &str, seq: u64, user: &str, taint: Option<&str>, session: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (nonce, seq, user, taint.unwrap_or("\u{0}none")).hash(&mut h);
-    if !session.is_empty() {
-        session.hash(&mut h);          // a file without a session signs as before
+/// RFC 2104 HMAC-SHA256 using `crate::brief::sha256`.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = crate::brief::sha256(key);
+        k[..32].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
     }
-    format!("{:016x}", h.finish())
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in k {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = crate::brief::sha256(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k[i] ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    crate::brief::sha256(&outer)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sign(nonce: &str, seq: u64, user: &str, taint: Option<&str>, session: &str) -> String {
+    let mut msg = Vec::with_capacity(32 + user.len() + taint.map_or(0, str::len) + session.len());
+    msg.extend_from_slice(b"penelope-gates-v2\0");
+    msg.extend_from_slice(&seq.to_le_bytes());
+    msg.extend_from_slice(&(user.len() as u64).to_le_bytes());
+    msg.extend_from_slice(user.as_bytes());
+    match taint {
+        Some(t) => {
+            msg.push(1);
+            msg.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            msg.extend_from_slice(t.as_bytes());
+        }
+        None => msg.push(0),
+    }
+    msg.extend_from_slice(&(session.len() as u64).to_le_bytes());
+    msg.extend_from_slice(session.as_bytes());
+    hmac_sha256(nonce.as_bytes(), &msg).iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// A new path for a live turn file. The gates mode does not matter here: a mode that is switched on later reads the
@@ -209,7 +316,8 @@ pub fn set_live_session(session: &str) {
 pub fn read_live_taint(path: &Path, nonce: &str) -> Option<String> {
     let v: Value = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     let (seq, taint) = (v["seq"].as_u64()?, v["taint"].as_str());
-    (v["sig"].as_str()? == sign(nonce, seq, v["user"].as_str().unwrap_or(""), taint, v["session"].as_str().unwrap_or(""))).then(|| taint.map(str::to_string))?
+    let expected = sign(nonce, seq, v["user"].as_str().unwrap_or(""), taint, v["session"].as_str().unwrap_or(""));
+    ct_eq(v["sig"].as_str()?, &expected).then(|| taint.map(str::to_string))?
 }
 
 /// Server side, before each call: a new `seq` in the live file starts a new turn in this process. Returns the user text of
@@ -218,8 +326,6 @@ pub fn refresh_live() -> Option<String> {
     let live = LIVE.get_or_init(|| {
         let path = std::env::var_os("PENELOPE_GATES_LIVE").map(PathBuf::from)?;
         let nonce = std::env::var("PENELOPE_GATES_NONCE").ok()?;
-        std::env::remove_var("PENELOPE_GATES_LIVE");
-        std::env::remove_var("PENELOPE_GATES_NONCE");
         Some((path, nonce))
     });
     live.as_ref().and_then(|(path, nonce)| apply_live(path, nonce))
@@ -229,7 +335,8 @@ fn apply_live(path: &Path, nonce: &str) -> Option<String> {
     let v = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())?;
     let (Some(seq), user, taint) = (v["seq"].as_u64(), v["user"].as_str().unwrap_or(""), v["taint"].as_str()) else { return None };
     let session = v["session"].as_str().unwrap_or("");
-    if v["sig"].as_str() != Some(sign(nonce, seq, user, taint, session).as_str()) {
+    let expected = sign(nonce, seq, user, taint, session);
+    if !v["sig"].as_str().is_some_and(|sig| ct_eq(sig, &expected)) {
         return None;                                 // forged or damaged: the state of the last good turn stays
     }
     if seq <= LIVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
@@ -246,11 +353,10 @@ fn apply_live(path: &Path, nonce: &str) -> Option<String> {
     Some(user.to_string())
 }
 
-/// Reads `PENELOPE_GATES_TURN` once, before the mode check, so the variable never reaches a command the server starts.
+/// Reads `PENELOPE_GATES_TURN` once without mutating process-wide env (child commands scrub it via `scrub_child_env`).
 fn load_turn() {
     TURN_FILE.get_or_init(|| {
         let path = std::env::var_os("PENELOPE_GATES_TURN").map(PathBuf::from)?;
-        std::env::remove_var("PENELOPE_GATES_TURN");
         load_turn_from(&path);
         Some(path)
     });
@@ -764,28 +870,17 @@ pub fn hidden_effect(command: &str) -> bool {
     }
 }
 
-/// Runs `f` under the lock of the gate files (`taint.json`, `stats.json`) of this folder: shared for a read,
-/// exclusive for a change. Cluster processes and scout threads write the same files.
-fn locked<T>(ctx: &Ctx, shared: bool, f: impl FnOnce() -> T) -> T {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(ctx.root.join("gates.lock")).ok();
-    if let Some(lock) = &file {
-        let _ = if shared { lock.lock_shared() } else { lock.lock() };
-    }
-    let out = f();
-    if let Some(lock) = &file {
-        let _ = lock.unlock();
-    }
-    out
+/// Runs `f` under the unified `taint.lock` (matching `clusters::note_file`) of this folder.
+/// Cluster processes and scout threads write the same `taint.json` and `stats.json` files.
+fn locked<T>(ctx: &Ctx, _shared: bool, f: impl FnOnce() -> T) -> T {
+    let _ = std::fs::create_dir_all(&ctx.root);
+    let _lock = crate::fslock::Lock::take(&ctx.root, "taint.lock").ok();
+    f()
 }
 
 /// Replaces a file through a temporary file and a rename, so a reader never sees half of it.
 fn replace(path: &Path, text: &str) {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return;
-    }
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::write(path, text);
+    let _ = crate::fslock::write_atomic(path, text.as_bytes());
 }
 
 fn taint_file(ctx: &Ctx) -> PathBuf {
@@ -829,11 +924,21 @@ pub fn note(ctx: &Ctx, path: &Path, level: u8) {
 }
 
 /// Files in the project that hold level-0 bytes: written while the session was tainted, or left by an unsafe command
-/// or an unzip of outside bytes, and unchanged since.
+/// or an unzip of outside bytes, and unchanged since. Loads `taint.json` once per call instead of per path.
 pub fn level0_files(ctx: &Ctx) -> Vec<PathBuf> {
     let map = locked(ctx, true, || taint_map(ctx));
-    map.iter().filter(|(_, e)| e["L"].as_u64() == Some(0)).map(|(k, _)| PathBuf::from(k))
-        .filter(|p| inside(ctx, p).is_some() && crate::clusters::file_level(ctx, p) == Some((0, true))).collect()
+    map.iter()
+        .filter(|(_, e)| e["L"].as_u64() == Some(0))
+        .filter_map(|(k, e)| {
+            let hash = e["hash"].as_str()?;
+            let p = PathBuf::from(k);
+            if inside(ctx, &p).is_none() {
+                return None;
+            }
+            let same = std::fs::read(&p).map(|b| content_hash(&b) == hash).unwrap_or(false);
+            same.then_some(p)
+        })
+        .collect()
 }
 
 /// The level a new file gets from this turn: 0 after outside text, unless the person read the diff and said yes.
@@ -2150,5 +2255,72 @@ mod tests {
                     "ls > out.txt", "ls; cd", "cd a b", "echo x | tee f"] {
             assert_eq!(level(bad), 0, "{}", bad);
         }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_and_sign_rejects_tampering() {
+        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        let mac: String = hmac_sha256(b"Jefe", b"what do ya want for nothing?")
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+        let _live = fresh_live_seq();
+        let dir = std::env::temp_dir().join(format!("penelope-hmac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.json");
+        let nonce = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f";
+        let sig = sign(nonce, 42, "deploy", Some("fetch https://x"), "sess-1");
+        assert_eq!(sig.len(), 64, "HMAC-SHA256 hex digest is 64 chars");
+        assert_ne!(sig, sign(nonce, 42, "deploy", None, "sess-1"));
+        assert_ne!(sig, sign(nonce, 43, "deploy", Some("fetch https://x"), "sess-1"));
+        assert_ne!(sig, sign("different-nonce", 42, "deploy", Some("fetch https://x"), "sess-1"));
+
+        assert!(write_live_for(&path, nonce, 42, "deploy", Some("fetch https://x"), "sess-1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Flipping one hex character in the HMAC signature must be rejected.
+        let mut tampered: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut s = tampered["sig"].as_str().unwrap().to_string();
+        let flipped = if s.starts_with('a') { 'b' } else { 'a' };
+        s.replace_range(0..1, &flipped.to_string());
+        tampered["sig"] = json!(s);
+        std::fs::write(&path, tampered.to_string()).unwrap();
+        assert_eq!(read_live_taint(&path, nonce), None);
+        assert_eq!(apply_live(&path, nonce), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_private_is_atomic_and_level0_files_loads_taint_map_once() {
+        let (c, dir) = ctx("atomic-l0", "auto");
+        let p = dir.join("secret.json");
+        assert!(write_private(&p, r#"{"ok":1}"#));
+        assert!(write_private(&p, r#"{"ok":2}"#));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"ok":2}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp-")));
+
+        let f1 = dir.join("a.rs");
+        let f2 = dir.join("b.rs");
+        std::fs::write(&f1, "fn a() {}\n").unwrap();
+        std::fs::write(&f2, "fn b() {}\n").unwrap();
+        note_many(&c, &[f1.clone(), f2.clone()], 0);
+        let l0 = level0_files(&c);
+        assert_eq!(l0.len(), 2, "{:?}", l0);
+        // Modifying f2 invalidates its recorded hash while f1 remains tainted.
+        std::fs::write(&f2, "fn b() { /* edited */ }\n").unwrap();
+        let l0_after = level0_files(&c);
+        assert_eq!(l0_after.len(), 1, "{:?}", l0_after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

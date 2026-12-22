@@ -177,11 +177,16 @@ pub fn activity_of_agent(ctx: &Ctx, name: &str) -> Value {
 // The turn lock: one live turn per agent
 // ---------------------------------------------------------------------------------------------------------------
 
-struct TurnLock(PathBuf);
+struct TurnLock {
+    path: PathBuf,
+    token: String,
+}
 
 impl Drop for TurnLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::read_to_string(&self.path).map(|t| t == self.token).unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -228,8 +233,14 @@ fn claim(dir: &std::path::Path, file: &str) -> Result<Option<TurnLock>, String> 
     let _ = fs::remove_file(&path);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("cannot take {}: {}", path.display(), e))?;
     use std::io::Write;
-    let _ = write!(f, "{}:{}", std::process::id(), now());
-    Ok(Some(TurnLock(path)))
+    static TURN_NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TURN_NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rand_hex = crate::mcpauth::random_bytes(8)
+        .map(|b| b.iter().map(|x| format!("{:02x}", x)).collect::<String>())
+        .unwrap_or_else(|_| format!("{:x}", seq));
+    let token = format!("{}:{}:{}-{}", std::process::id(), now(), seq, rand_hex);
+    let _ = f.write_all(token.as_bytes());
+    Ok(Some(TurnLock { path, token }))
 }
 
 impl TurnLock {
@@ -1046,7 +1057,7 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--root").arg(&ctx.root).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     for var in ["PENELOPE_ROLE", "PENELOPE_MODE", "PENELOPE_HANDOFF_DEPTH", "PENELOPE_CALLER", "PENELOPE_CALLER_SESSION", "PENELOPE_ACTOR", "PENELOPE_SESSION",
-                "PENELOPE_TURN", "PENELOPE_GATES_TURN", "PENELOPE_FACTORY_RUN"] {
+                "PENELOPE_TURN", "PENELOPE_GATES_TURN", "PENELOPE_GATES_LIVE", "PENELOPE_GATES_NONCE", "PENELOPE_FACTORY_RUN"] {
         cmd.env_remove(var);
     }
     #[cfg(unix)]
@@ -1950,6 +1961,24 @@ mod tests {
         assert!(!is_busy(&ctx, "cy"));
         assert!(send_message(&ctx, "cy", "hi", None, &mut |_| {}).is_ok());
         assert!(send_message(&ctx, "nobody", "hi", None, &mut |_| {}).unwrap_err().contains("No stored agent"));
+    }
+
+    #[test]
+    fn turn_lock_drop_does_not_remove_a_lock_taken_over_by_another_holder() {
+        let (ctx, _) = project("turnlock-nonce", vec![say("x")]);
+        store(&ctx, &["cy"]);
+        let first = TurnLock::take(&ctx, "cy", false).unwrap();
+        let lock_path = agent_dir(&ctx, "cy").join("turn.lock");
+        let first_content = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(first_content, first.token);
+        assert!(first_content.split(':').count() >= 3, "token carries pid:ts:nonce: {}", first_content);
+
+        // Simulate takeover by a newer holder with a different nonce.
+        let newer = format!("{}:{}:other-holder-nonce", std::process::id(), now());
+        fs::write(&lock_path, &newer).unwrap();
+        drop(first);
+        assert!(lock_path.exists(), "old holder must NOT delete newer holder's lock file");
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), newer);
     }
 
     #[test]

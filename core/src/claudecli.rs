@@ -73,6 +73,9 @@ pub fn print_command(cfg: &Value) -> Command {
 /// 128 random bits as hex, from the keys the standard library seeds per process and the clock. For a secret that two
 /// processes of one Penelope share through their environment.
 pub fn nonce() -> String {
+    if let Ok(bytes) = crate::mcpauth::random_bytes(16) {
+        return bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    }
     use std::hash::BuildHasher;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let part = |salt: u64| {
@@ -81,8 +84,9 @@ pub fn nonce() -> String {
     format!("{:016x}{:016x}", part(1), part(2))
 }
 
-/// Removes the variables that would switch the child to API-key billing.
+/// Removes the variables that would switch the child to API-key billing or leak parent gate tokens.
 pub fn scrub(cmd: &mut Command) {
+    crate::gates::scrub_child_env(cmd);
     if !api_key_mode() {
         for var in KEY_VARS {
             cmd.env_remove(var);

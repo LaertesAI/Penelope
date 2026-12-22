@@ -240,8 +240,7 @@ The design was checked against the current APIs on 2026-11-24:
 - Live: `penelope search "rust tokio select!"` returned 8 results from DuckDuckGo in 0.7 s; `penelope research "What
   is the tokio select macro…"` returned 3 pages and a cited answer in 10.3 s.
 - Live `fetch` of docs.rs: 1,929 words of Markdown, a 9-line answer on the weak model, 4.6 s, no page text in the lead.
-- The persistent ScreenCodec install is `~/.local/share/screencodec-venv` with a symlink at `~/.local/bin/screencodec-mcp`;
-  `penelope screen tools` reads the real tool list from it.
+- An optional visual protocol adapter can be configured in `.penelope/config.json`; `penelope screen tools` reads its live tool list.
 
 ## Limits
 

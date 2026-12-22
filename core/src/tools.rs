@@ -1248,6 +1248,12 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
     let mut args: Vec<String> = [
         "--die-with-parent",
         "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
         "--ro-bind",
         "/",
         "/",
@@ -1257,6 +1263,8 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
         "/proc",
         "--tmpfs",
         "/tmp",
+        "--tmpfs",
+        "/run",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1472,6 +1480,7 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
             .env_remove("PENELOPE_APPROVE_DIR")
             .env_remove("PENELOPE_ASK_DIR")
             .env_remove("PENELOPE_DESKTOP");
+        crate::gates::scrub_child_env(&mut c);
         c
     } else {
         crate::platform::shell(command)
@@ -2706,6 +2715,13 @@ mod tests {
         fs::create_dir_all(dir.join(".penelope")).unwrap();
         let args = sandbox_args("cargo test", &dir);
         assert!(args.contains(&"--unshare-net".to_string()));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--unshare-ipc".to_string()));
+        assert!(args.contains(&"--unshare-uts".to_string()));
+        assert!(args.contains(&"--new-session".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "--cap-drop" && w[1] == "ALL"));
+        assert!(args.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"));
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/run"));
         assert!(args.contains(&"--clearenv".to_string()));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"));
         let dir_s = dir.to_string_lossy().to_string();

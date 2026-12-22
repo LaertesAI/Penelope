@@ -179,9 +179,8 @@ struct State {
     start_eur: f64,
     max_parallel: usize,
     depth: usize,
-    /// The loop round of `loop_until`. It is part of the journal key, so round 2 is a new call, not the memoized
-    /// answer of round 1.
-    loop_round: u32,
+    /// Stack of active `loop_until` rounds (outermost to innermost). Encoded into journal keys so nested loops never collide.
+    loop_stack: Vec<u32>,
     cancel: Arc<AtomicBool>,
     resume: HashMap<String, Value>,
     ask: Option<Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, String>>>,
@@ -192,6 +191,14 @@ struct State {
 }
 
 impl State {
+    fn loop_tag(&self) -> String {
+        self.loop_stack.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(".")
+    }
+
+    fn current_loop_round(&self) -> u32 {
+        self.loop_stack.last().copied().unwrap_or(0)
+    }
+
     fn record_phase(&mut self, phase: &str) {
         let p = phase.trim();
         if !p.is_empty() && !matches!(p, "parallel" | "pipeline" | "loop" | "ask") {
@@ -399,8 +406,9 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     let phase = opts.get("phase").map(|v| v.to_string()).unwrap_or_default();
     let worktree = opts.get("worktree").map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false);
     let schema = schema_of(opts)?;
-    let k = if st.loop_round > 0 {
-        key_text(prompt, &format!("{:?}#loop{}", opts, st.loop_round))
+    let loop_tag = st.loop_tag();
+    let k = if !loop_tag.is_empty() {
+        key_text(prompt, &format!("{:?}#loop{}", opts, loop_tag))
     } else {
         key(prompt, opts)
     };
@@ -417,7 +425,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
         "label": label,
         "phase": step_phase,
         "prompt": prompt.chars().take(200).collect::<String>(),
-        "round": st.loop_round,
+        "round": st.current_loop_round(),
     }));
     let before = crate::cost::total_eur(&st.ctx);
     let before_tokens = crate::cost::total_tokens(&st.ctx);
@@ -561,6 +569,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     e.register_fn("parallel", move |items: Array| -> Result<Array, Box<EvalAltResult>> {
         let mut st = s.borrow_mut();
         ensure_running(&st)?;
+        let loop_tag = st.loop_tag();
         let mut jobs = Vec::new();
         for item in items.iter() {
             let m = item.clone().try_cast::<Map>().ok_or_else(|| fail("parallel needs maps"))?;
@@ -571,8 +580,8 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                 return Err(fail("worktree is not supported inside parallel; use agent with worktree for each part"));
             }
             let schema = schema_of(&opts)?;
-            let k = if st.loop_round > 0 {
-                key_text(&prompt, &format!("{:?}#loop{}", opts, st.loop_round))
+            let k = if !loop_tag.is_empty() {
+                key_text(&prompt, &format!("{:?}#loop{}", opts, loop_tag))
             } else {
                 key(&prompt, &opts)
             };
@@ -580,18 +589,16 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let phase = opts.get("phase").map(|v| v.to_string()).unwrap_or_default();
             jobs.push((prompt, opts, schema, k, label, phase));
         }
-        if jobs.len() > st.max_parallel {
-            return Err(fail(format!("parallel is limited to {} agents", st.max_parallel)));
-        }
         budget_left(&st)?;
         let ctx = workflow_ctx(&st.ctx);
-        let cancel = st.cancel.clone();
+        let outer_cancel = st.cancel.clone();
+        let branch_cancel = Arc::new(AtomicBool::new(outer_cancel.load(Ordering::SeqCst)));
         let stop = st.dir.join("stop");
         let budget = (st.budget_eur, st.start_eur);
         let before = crate::cost::total_eur(&st.ctx);
         let before_tokens = crate::cost::total_tokens(&st.ctx);
         let mut values: Vec<Option<Value>> = vec![None; jobs.len()];
-        let mut handles = Vec::new();
+        let mut queue_items = std::collections::VecDeque::new();
         for (index, (prompt, opts, schema, k, label, phase)) in jobs.iter().enumerate() {
             if let Some(v) = st.resume.get(k) {
                 st.agents_done.fetch_add(1, Ordering::SeqCst);
@@ -600,78 +607,135 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             }
             st.record_phase(phase);
             let step_phase = if phase.is_empty() { st.current_phase.clone() } else { phase.clone() };
-            st.emit("step_start", json!({
-                "key": k,
-                "label": label,
-                "phase": step_phase,
-                "index": index,
-                "parallel": true,
-            }));
             let (model, effort) = opts_model(opts);
+            queue_items.push_back((
+                index,
+                prompt.clone(),
+                model,
+                effort,
+                schema.clone(),
+                k.clone(),
+                label.clone(),
+                phase.clone(),
+                step_phase,
+            ));
+        }
+        let max_workers = st.max_parallel.max(1).min(queue_items.len().max(1));
+        let queue = Arc::new(std::sync::Mutex::new(queue_items));
+        let results: Arc<std::sync::Mutex<Vec<Result<(usize, String, Value), String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_error_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let mut handles = Vec::new();
+        for _ in 0..max_workers {
+            let queue = queue.clone();
+            let results = results.clone();
+            let first_error_slot = first_error_slot.clone();
             let c = ctx.clone();
-            let prompt = prompt.clone();
-            let label = label.clone();
-            let phase = phase.clone();
-            let key = k.clone();
-            let schema = schema.clone();
             let dir = st.dir.clone();
-            let cancel = cancel.clone();
+            let outer_cancel = outer_cancel.clone();
+            let branch_cancel = branch_cancel.clone();
             let stop = stop.clone();
             let events = st.events.clone();
             let agents_done = st.agents_done.clone();
             let phases_snap = st.phases.clone();
             let spent_eur = st.spent_eur;
             let spent_tokens = st.spent_tokens;
-            handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
-                let res = (|| -> Result<Value, String> {
-                    let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
-                    finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
-                })();
-                match res {
-                    Ok(value) => {
-                        let done = agents_done.fetch_add(1, Ordering::SeqCst) + 1;
-                        events.emit(
-                            "step_complete",
-                            "running",
-                            None,
-                            spent_eur,
-                            spent_tokens,
-                            done,
-                            &step_phase,
-                            &phases_snap,
-                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true}),
-                        );
-                        Ok((index, key, value))
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    if outer_cancel.load(Ordering::SeqCst) {
+                        branch_cancel.store(true, Ordering::SeqCst);
                     }
-                    Err(e) => {
-                        let done = agents_done.load(Ordering::SeqCst);
-                        events.emit(
-                            "step_failed",
-                            "running",
-                            None,
-                            spent_eur,
-                            spent_tokens,
-                            done,
-                            &step_phase,
-                            &phases_snap,
-                            json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
-                        );
-                        Err(e)
+                    if branch_cancel.load(Ordering::SeqCst) || stop.is_file() {
+                        break;
+                    }
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((index, prompt, model, effort, schema, key, label, phase, step_phase)) = next else {
+                        break;
+                    };
+                    if outer_cancel.load(Ordering::SeqCst) {
+                        branch_cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    if branch_cancel.load(Ordering::SeqCst) || stop.is_file() {
+                        break;
+                    }
+                    events.emit(
+                        "step_start",
+                        "running",
+                        None,
+                        spent_eur,
+                        spent_tokens,
+                        agents_done.load(Ordering::SeqCst),
+                        &step_phase,
+                        &phases_snap,
+                        json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true}),
+                    );
+                    let res = (|| -> Result<Value, String> {
+                        let text = run_with_stop(&c, &prompt, model, &effort, &branch_cancel, &stop, budget)?;
+                        finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
+                    })();
+                    match res {
+                        Ok(value) => {
+                            let done = agents_done.fetch_add(1, Ordering::SeqCst) + 1;
+                            events.emit(
+                                "step_complete",
+                                "running",
+                                None,
+                                spent_eur,
+                                spent_tokens,
+                                done,
+                                &step_phase,
+                                &phases_snap,
+                                json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true}),
+                            );
+                            results.lock().unwrap_or_else(|e| e.into_inner()).push(Ok((index, key, value)));
+                        }
+                        Err(e) => {
+                            // First error cancels sibling branches immediately via shared AtomicBool.
+                            branch_cancel.store(true, Ordering::SeqCst);
+                            let done = agents_done.load(Ordering::SeqCst);
+                            events.emit(
+                                "step_failed",
+                                "running",
+                                None,
+                                spent_eur,
+                                spent_tokens,
+                                done,
+                                &step_phase,
+                                &phases_snap,
+                                json!({"key": key, "label": label, "phase": step_phase, "index": index, "parallel": true, "error": e}),
+                            );
+                            let mut err_guard = first_error_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            err_guard.get_or_insert(e.clone());
+                            results.lock().unwrap_or_else(|e| e.into_inner()).push(Err(e));
+                            break;
+                        }
                     }
                 }
             }));
         }
         let mut out = vec![Value::Null; jobs.len()];
-        let mut first_error: Option<String> = None;
+        let mut panicked = false;
         for h in handles {
-            match h.join() {
-                Ok(Ok((index, key, value))) => {
+            if h.join().is_err() {
+                branch_cancel.store(true, Ordering::SeqCst);
+                panicked = true;
+            }
+        }
+        let mut first_error = first_error_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for item in results.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            match item {
+                Ok((index, key, value)) => {
                     st.resume.insert(key, value.clone());
                     out[index] = value;
                 }
-                Ok(Err(e)) => { first_error.get_or_insert(e); }
-                Err(_) => { first_error.get_or_insert_with(|| "a parallel agent panicked".to_string()); }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
+        }
+        if panicked {
+            first_error.get_or_insert_with(|| "a parallel agent panicked".to_string());
         }
         for (index, slot) in values.into_iter().enumerate() {
             if let Some(v) = slot { out[index] = v; }
@@ -722,7 +786,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
         let default_phase = st.current_phase.clone();
         let spent_eur = st.spent_eur;
         let spent_tokens = st.spent_tokens;
-        let loop_round = st.loop_round;
+        let loop_tag = st.loop_tag();
         let mut handles = Vec::new();
         for (item_idx, item) in items.iter().enumerate() {
             let item = item.to_string();
@@ -736,6 +800,7 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let agents_done = agents_done.clone();
             let phases_snap = phases_snap.clone();
             let default_phase = default_phase.clone();
+            let loop_tag = loop_tag.clone();
             handles.push(std::thread::spawn(move || -> Result<Vec<(String, String, String, Value)>, String> {
                 let mut out = Vec::new();
                 let mut current = item;
@@ -744,8 +809,8 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
                         return Err("workflow stopped".to_string());
                     }
                     let prompt = template.replace("{item}", &current);
-                    let k = if loop_round > 0 {
-                        key_text(&prompt, &format!("{}#loop{}", opts, loop_round))
+                    let k = if !loop_tag.is_empty() {
+                        key_text(&prompt, &format!("{}#loop{}", opts, loop_tag))
                     } else {
                         key_text(&prompt, &opts.to_string())
                     };
@@ -840,20 +905,26 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
     let s = state.clone();
     e.register_fn("loop_until", move |ctx: NativeCallContext, condition: FnPtr, step: FnPtr, opts: Map|
         -> Result<Dynamic, Box<EvalAltResult>> {
+        struct LoopGuard(Rc<RefCell<State>>);
+        impl Drop for LoopGuard {
+            fn drop(&mut self) {
+                self.0.borrow_mut().loop_stack.pop();
+            }
+        }
         let max = opts.get("max_iterations").map(|v| v.as_int().unwrap_or(4)).unwrap_or(4).max(1).min(12);
+        s.borrow_mut().loop_stack.push(0);
+        let _guard = LoopGuard(s.clone());
         let mut result = Dynamic::UNIT;
         for round in 0..max {
             {
                 let mut st = s.borrow_mut();
                 ensure_running(&st)?;
-                st.loop_round = round as u32 + 1;
+                if let Some(top) = st.loop_stack.last_mut() {
+                    *top = round as u32 + 1;
+                }
                 st.emit("loop_iteration", json!({"round": round + 1, "stage": "start"}));
             }
             result = step.call_within_context(&ctx, ())?;
-            {
-                let mut st = s.borrow_mut();
-                st.loop_round = 0;
-            }
             let verdict: Dynamic = condition.call_within_context(&ctx, (result.clone(),))?;
             let stop = verdict.as_bool().unwrap_or(false);
             let entry = json!({"phase": "loop", "round": round + 1, "result": value(&result)?, "stop": stop});
@@ -957,7 +1028,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         start_eur: crate::cost::total_eur(ctx),
         max_parallel: options.max_parallel.max(1).min(8),
         depth,
-        loop_round: 0,
+        loop_stack: Vec::new(),
         cancel: options.cancel,
         resume,
         ask: options.ask,
@@ -1551,7 +1622,7 @@ mod tests {
         Rc::new(RefCell::new(State {
             ctx: ctx.clone(), id: "bare".to_string(), dir: dir.to_path_buf(),
             spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
-            max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
+            max_parallel: 4, depth: 0, loop_stack: Vec::new(), cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
             agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             current_phase: String::new(),
@@ -1964,7 +2035,7 @@ mod tests {
         let state = State {
             ctx: ctx.clone(), id: "stop-check".to_string(), dir: run_dir.clone(),
             spent_eur: 0.0, spent_tokens: 0, budget_eur: 0.0, budget_tokens: 0, start_eur: 0.0,
-            max_parallel: 4, depth: 0, loop_round: 0, cancel: Arc::new(AtomicBool::new(false)),
+            max_parallel: 4, depth: 0, loop_stack: Vec::new(), cancel: Arc::new(AtomicBool::new(false)),
             resume: HashMap::new(), ask: None,
             agents_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             current_phase: String::new(),
@@ -2017,13 +2088,23 @@ mod tests {
     }
 
     #[test]
-    fn parallel_refuses_more_parts_than_the_limit() {
-        let (ctx, dir) = ctx_with_fake(Vec::new());
+    fn parallel_caps_concurrency_via_bounded_pool_instead_of_erroring_over_max_parallel() {
+        let ok = |s: &str| {
+            (
+                200,
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": s}}],
+                       "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                .to_string(),
+            )
+        };
+        let replies: Vec<(u16, String)> = (0..5).map(|i| ok(&format!("r{}", i))).collect();
+        let (ctx, dir) = ctx_with_fake(replies);
         let path = dir.join("many.rhai");
         let items: Vec<String> = (0..5).map(|i| format!("#{{prompt: \"p{}\", opts: #{{}}}}", i)).collect();
         fs::write(&path, format!("parallel([{}])", items.join(", "))).unwrap();
-        let out = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 4, ..RunOptions::default() });
-        assert!(out.unwrap_err().contains("limited to 4"));
+        let out = run(&ctx, &path, RunOptions { confirm: false, max_parallel: 2, ..RunOptions::default() }).unwrap();
+        let arr = out.output.as_array().unwrap();
+        assert_eq!(arr.len(), 5, "{:?}", arr);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2213,5 +2294,59 @@ mod tests {
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn nested_loop_until_preserves_outer_round_and_parallel_cancels_queued_siblings_on_error() {
+        let ok = |s: &str| {
+            (
+                200,
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": s}}],
+                       "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                .to_string(),
+            )
+        };
+        // Nested loop_until: outer runs 2 rounds, each runs inner 2 rounds + a post-inner agent call with the SAME prompt.
+        // Without a loop stack, the inner loop would zero out loop_round and collide on the post-inner call and outer round 2.
+        let (ctx1, dir1) = ctx_with_fake(vec![
+            ok("in-1-1"), ok("in-1-2"), ok("after-1"),
+            ok("in-2-1"), ok("in-2-2"), ok("after-2"),
+        ]);
+        let p1 = dir1.join("nested.rhai");
+        fs::write(
+            &p1,
+            r#"loop_until(|r| r == "after-2", || {
+                let _inner = loop_until(|x| x == "in-1-2" || x == "in-2-2", || agent("same-inner", #{}), #{max_iterations: 2});
+                agent("same-after", #{})
+            }, #{max_iterations: 2})"#,
+        )
+        .unwrap();
+        let r1 = run(&ctx1, &p1, RunOptions { confirm: false, ..RunOptions::default() }).unwrap();
+        assert_eq!(r1.output, json!("after-2"));
+
+        // Parallel with max_parallel=1 and 4 jobs: job 0 fails with 400 -> remaining queued jobs are cancelled immediately.
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (400, r#"{"error":"boom"}"#.to_string()),
+            ok("should-not-run-1"),
+            ok("should-not-run-2"),
+            ok("should-not-run-3"),
+        ]);
+        let dir2 = std::env::temp_dir().join(format!("penelope-wf-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let mut ctx2 = crate::config::load(&dir2.join(".penelope"));
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "fake", "api_key_env": ""});
+        ctx2.cfg["main"] = model.clone();
+        ctx2.cfg["roles"]["worker"] = model;
+        let p2 = dir2.join("cancel.rhai");
+        fs::write(
+            &p2,
+            r#"parallel([#{prompt: "a"}, #{prompt: "b"}, #{prompt: "c"}, #{prompt: "d"}])"#,
+        )
+        .unwrap();
+        assert!(run(&ctx2, &p2, RunOptions { confirm: false, max_parallel: 1, ..RunOptions::default() }).is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1, "sibling queued jobs must be cancelled on first error");
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
