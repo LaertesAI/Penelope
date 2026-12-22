@@ -1301,6 +1301,7 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "models" if args.get(1).map(String::as_str) == Some("refresh") => print!("{}", models::refresh_text(&ctx)),
         "models" => {
             let current = providers::of(&ctx.cfg["main"]).map(|p| p.name.to_string());
             let provider = args.get(1).cloned().or(current).unwrap_or_else(|| "claude-cli".to_string());
@@ -1771,7 +1772,7 @@ fn main() {
                 ask::mark_terminal();
                 let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
                 repl(ctx, resumed);
-            } else if let Err(e) = tui::run(ctx, resume) {
+            } else if let Err(e) = { let _ = models::refresh_if_due(&ctx); tui::run(ctx, resume) } {
                 loom::warn(&e);
                 std::process::exit(1);
             }

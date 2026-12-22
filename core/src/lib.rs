@@ -101,6 +101,7 @@ pub mod sharedmem;
 pub mod mitos;
 pub mod mitosbridge;
 pub mod mode;
+pub mod models;
 pub mod modes;
 pub mod mods;
 pub mod net;

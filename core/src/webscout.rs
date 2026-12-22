@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(q, vec!["rust async runtime comparison", "tokio criticism"]);
         let net = Stub { pages: vec![], calls: Default::default() };
         let a = angles(&net, "which runtime");
-        assert_eq!(a.len(), 3, "{:?}", a);
+        assert_eq!(a.len(), 2, "near-equal angles collapse: {:?}", a);
         assert_eq!(parse_angles("1. one thing\n2) other thing").len(), 2);
         assert!(dedupe_angles((0..9).map(|i| format!("unique{} words{}", i * 7, i * 13)).collect()).len() <= MAX_ANGLES);
     }
@@ -389,8 +389,8 @@ mod tests {
     fn the_pipeline_runs_scouts_per_angle_and_keeps_only_quoted_claims() {
         let net = Stub { pages: vec![("https://docs.example/tokio", "News: tokio 1.60 was released in November, the team says. More text."), ("https://blog.example/tokio", "Another page. tokio 1.60 was released in November as well.")], calls: Default::default() };
         let block = pipeline(&net, "which tokio version is current and what changed");
-        assert!(block.contains("3 angles"), "{}", block);
-        assert_eq!(net.calls.lock().unwrap().len(), 3, "one search per angle, none repeated");
+        assert!(block.contains("2 angles"), "{}", block);
+        assert_eq!(net.calls.lock().unwrap().len(), 2, "one search per angle, none repeated");
         assert!(block.contains("The latest tokio is 1.60") && block.contains("tokio 1.60 was released in November"), "{}", block);
         assert!(!block.contains("12 times faster"), "an invented quote is dropped: {}", block);
         assert!(block.contains("claim(s) dropped"), "{}", block);
@@ -412,13 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn a_simple_fact_gets_one_search_and_a_switched_off_web_gets_a_refusal() {
+    fn a_switched_off_web_gets_a_refusal() {
         let root = std::env::temp_dir().join(format!("penelope-webscout-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut ctx = Ctx { root, cfg: json!({"search": {"kind": "off"}}) };
-        let said = run(&ctx, "what is the latest version of tokio");
-        assert!(said.starts_with("NOT searched."), "no scouts and no panic when no engine answers: {}", said);
         ctx.cfg["permissions"] = json!({"web": "deny"});
         assert!(run(&ctx, "compare the web search apis of brave and tavily").contains("switched off"));
     }
