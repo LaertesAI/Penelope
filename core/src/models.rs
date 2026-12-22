@@ -355,43 +355,58 @@ pub fn refresh(ctx: &Ctx) -> Value {
     out
 }
 
-/// Fetches the lists older than `min_age` seconds and waits for them. True when a provider answered. The model picker
-/// calls this while it already shows the cached rows. False at once when another refresh runs.
+/// Holds `REFRESHING` while a refresh runs and frees it at the end, also after a panic.
+struct Refreshing;
+
+impl Refreshing {
+    fn take() -> Option<Refreshing> {
+        if REFRESHING.swap(true, Ordering::SeqCst) { None } else { Some(Refreshing) }
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) { REFRESHING.store(false, Ordering::SeqCst); }
+}
+
+/// Fetches the lists older than `min_age` seconds and waits for them. True when lists may have changed. The model picker
+/// calls this while it already shows the cached rows. A refresh that already runs is waited for, its lists count too.
 pub fn refresh_stale(ctx: &Ctx, min_age: u64) -> bool {
-    if REFRESHING.swap(true, Ordering::SeqCst) { return false; }
-    let (done, _) = refresh_older(ctx, min_age);
-    REFRESHING.store(false, Ordering::SeqCst);
-    !done.is_empty()
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(CLI_TIMEOUT_SECS + 10);
+    let mut waited = false;
+    let _busy = loop {
+        if let Some(busy) = Refreshing::take() { break busy; }
+        if std::time::Instant::now() >= end { return false; }
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // The lists that just came in are young enough also for a refresh by hand (`min_age` 0).
+    let (done, _) = refresh_older(ctx, if waited { min_age.max(60) } else { min_age });
+    waited || !done.is_empty()
 }
 
 /// Starts a refresh in a thread for the lists whose last attempt is older than 24 hours. At most one runs at a time.
 pub fn refresh_if_due(ctx: &Ctx) -> bool {
-    if due(ctx, REFETCH_SECS).is_empty() || REFRESHING.swap(true, Ordering::SeqCst) { return false; }
+    if due(ctx, REFETCH_SECS).is_empty() { return false; }
+    let Some(busy) = Refreshing::take() else { return false };
     let ctx = ctx.clone();
     std::thread::spawn(move || {
+        let _busy = busy;
         let _ = refresh_older(&ctx, REFETCH_SECS);
-        REFRESHING.store(false, Ordering::SeqCst);
     });
     true
 }
 
-/// Notes a list that `providers::fetch_models` got outside the daily round, so its new models get their mark. A list
-/// from another address than the provider's own (a company proxy) is not the list of the provider and stays out.
-pub(crate) fn note_fetch(ctx: &Ctx, p: &providers::Provider, base: &str, list: &[providers::ModelInfo]) {
-    if p.kind == "laertes" || !same_host(base, p) { return; }
-    let entries = list.iter().map(|m| Entry { id: m.id.clone(), label: m.label.clone(), efforts: m.efforts.clone(), price: None, first_seen: 0, gone: 0 }).collect();
-    put(ctx, vec![(p.name, Ok(Fetched { entries, source: format!("{}/models", base), aliases: Vec::new() }))]);
-}
-
-/// The models of one provider for a picker: the list of this project (`models/PROVIDER.json`) or the one of the home
-/// folder, whichever is younger, else the built-in table. New models come first, each row says `new`.
+/// The models of one provider for a picker: the list of the home folder, which knows since when a model is there. The
+/// list of this project (`models/PROVIDER.json`) counts when the one of the home folder is empty or more than a day
+/// older. Else the built-in table. New models come first, each row says `new`.
 pub fn picker_rows(ctx: &Ctx, provider: &str) -> Vec<Value> {
     let cache = load(ctx);
     let home = provider_entries(&cache, provider);
     let (project, project_at) = providers::cached_models_at(ctx, provider);
     let home_at = cache["providers"][provider]["at"].as_u64().unwrap_or(0);
     let home_list = infos(&home);
-    let list = if !home_list.is_empty() && (project.is_empty() || home_at >= project_at && !other_address(ctx, provider)) { home_list }
+    let home_counts = !home_list.is_empty() && (project.is_empty() || home_at + REFETCH_SECS >= project_at);
+    let list = if home_counts { home_list }
         else if !project.is_empty() { project } else { providers::static_models(provider) };
     let t = now();
     let mut rows: Vec<Value> = list.iter().map(|m| {
@@ -400,12 +415,6 @@ pub fn picker_rows(ctx: &Ctx, provider: &str) -> Vec<Value> {
     }).collect();
     rows.sort_by_key(|r| r["new"] != true);                // stable: the order of the provider stays inside both parts
     rows
-}
-
-/// True when a role reaches the provider at another address than the one of the table.
-fn other_address(ctx: &Ctx, provider: &str) -> bool {
-    ["main", "weak", "scout"].iter().map(|r| &ctx.cfg[*r])
-        .any(|m| providers::of(m).map(|p| p.name == provider && !same_host(m["base_url"].as_str().unwrap_or(""), p)).unwrap_or(false))
 }
 
 /// True when the provider was asked at least once and answered.
@@ -718,15 +727,43 @@ mod tests {
         let names = ["openai", "deepseek", "zhipu", "moonshot", "xai", "gemini"];
         std::thread::scope(|s| for name in names {
             let c = &c;
-            s.spawn(move || note_fetch(c, providers::get(name).unwrap(), "", &[providers::ModelInfo { id: format!("{}-1", name), label: String::new(), efforts: Vec::new() }]));
+            s.spawn(move || put(c, vec![(name, Ok(answer(&[&format!("{}-1", name)])))]));
         });
         for name in names { assert!(fetched(&c, name), "{} was overwritten by another fetch", name); }
     }
 
+    fn answer(ids: &[&str]) -> Fetched {
+        Fetched { entries: ids.iter().map(|id| Entry { id: id.to_string(), label: id.to_string(), efforts: Vec::new(), price: None, first_seen: 0, gone: 0 }).collect(), source: String::new(), aliases: Vec::new() }
+    }
+
     #[test]
-    fn a_list_of_another_address_is_not_the_list_of_the_provider() {
-        let c = ctx("proxy", json!({}));
-        note_fetch(&c, providers::get("openai").unwrap(), "http://127.0.0.1:9/v1", &[providers::ModelInfo { id: "x".into(), label: "x".into(), efforts: Vec::new() }]);
-        assert!(!fetched(&c, "openai"));
+    fn the_list_of_the_project_counts_only_when_the_home_list_is_missing_or_old() {
+        let c = ctx("project-list", json!({}));
+        let first = |c: &Ctx| picker_rows(c, "openai")[0]["id"].as_str().unwrap().to_string();
+        providers::save_models(&c, "openai", &infos(&answer(&["project"]).entries));
+        assert_eq!(first(&c), "project");
+        put(&c, vec![("openai", Ok(answer(&["home"])))]);
+        providers::save_models(&c, "openai", &infos(&answer(&["project"]).entries));
+        assert_eq!(first(&c), "home", "it knows since when a model is there");
+        let mut cache = load(&c);
+        cache["providers"]["openai"]["at"] = json!(now() - 2 * DAY);
+        store(&c, &cache);
+        assert_eq!(first(&c), "project");
+    }
+
+    #[test]
+    fn a_refresh_by_hand_waits_for_the_one_that_runs() {
+        let c = ctx("wait", json!({}));
+        let busy = loop { if let Some(b) = Refreshing::take() { break b; } std::thread::sleep(std::time::Duration::from_millis(10)); };
+        let start = std::time::Instant::now();
+        let changed = std::thread::scope(|s| {
+            let h = s.spawn(|| refresh_stale(&c, u64::MAX));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(busy);
+            h.join().unwrap()
+        });
+        assert!(changed && start.elapsed().as_millis() >= 300, "the lists of the other refresh count");
+        let _ = std::panic::catch_unwind(|| { let _busy = loop { if let Some(b) = Refreshing::take() { break b; } }; panic!("a fetch that breaks") });
+        assert!(!refresh_stale(&c, u64::MAX), "nothing is due and nothing blocks");
     }
 }

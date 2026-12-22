@@ -215,6 +215,11 @@ pub fn list_models(cfg: &Value, wait: Duration) -> Result<Vec<Value>, String> {
     let mut cmd = command(cfg);
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"]);
     cmd.current_dir(std::env::temp_dir());                 // no project file of the current folder is read
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);                   // CREATE_NO_WINDOW: the window asks for this list by itself
+    }
     let mut stream = Stream::start(cmd, 0, None, String::new())?;
     stream.send_line(&json!({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}))?;
     let end = std::time::Instant::now() + wait;

@@ -696,7 +696,6 @@ pub fn fetch_models(ctx: &Ctx, provider: &str, model: &Value) -> Result<Vec<Mode
     }
     if list.is_empty() { return Err(format!("{} returned no chat model", provider)); }
     save_models(ctx, provider, &list);
-    crate::models::note_fetch(ctx, p, base, &list);
     Ok(list)
 }
 
