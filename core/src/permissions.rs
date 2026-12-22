@@ -654,6 +654,15 @@ mod tests {
         c
     }
 
+    /// `SESSION` belongs to the whole process: a yes in one test answers for the others. The tests that give a yes or
+    /// expect a refusal hold this guard, so they run one after the other, each with an empty memory.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        reset_session();
+        guard
+    }
+
     fn answer(label: &'static str) -> impl Fn(&[crate::ask::Question]) -> Reply {
         move |_| Reply::Answers(vec![Answer { labels: vec![label.to_string()], text: None, closed: false }])
     }
@@ -688,7 +697,7 @@ mod tests {
     #[test]
     fn ask_refuses_without_a_dialog_and_follows_the_answer_with_one() {
         let c = ctx("ask", json!({"memory": "ask"}));
-        reset_session();
+        let _one = alone();
         assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(ONCE)).unwrap_err().contains("only the main chat can ask"));
         assert!(gate_with(&c, "memory_note", &json!({}), true, &answer(NO)).unwrap_err().contains("said no"));
         assert!(gate_with(&c, "memory_note", &json!({}), true, &|_| Reply::Closed).is_err());
@@ -700,7 +709,7 @@ mod tests {
     #[test]
     fn a_session_yes_is_kept_and_always_writes_the_settings() {
         let c = ctx("always", json!({"computer": "ask"}));
-        reset_session();
+        let _one = alone();
         assert!(gate_with(&c, "screen", &json!({}), true, &answer(ALWAYS)).is_ok());
         assert!(gate_with(&c, "cursor", &json!({}), false, &answer(NO)).is_ok(), "the yes covers the group");
         let again = crate::config::load(&c.root);
@@ -725,7 +734,7 @@ mod tests {
     fn a_session_yes_is_kept_in_the_grants_file_for_the_next_process() {
         let mut c = ctx("grants", json!({"memory": "ask"}));
         c.cfg["_session"] = json!("sess-1");
-        reset_session();
+        let _one = alone();
         assert!(gate_with(&c, "memory_note", &json!({}), true, &answer(SESSION_YES)).is_ok());
         reset_session();                       // a new MCP child starts with an empty memory
         assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(NO)).is_ok(), "the file keeps the grant");
@@ -752,7 +761,7 @@ mod tests {
     #[test]
     fn always_writes_the_field_that_asked_and_unset_removes_an_override() {
         let c = ctx("always-tool", json!({"tools": {"fetch": "ask"}}));
-        reset_session();
+        let _one = alone();
         assert!(gate_with(&c, "fetch", &json!({}), true, &answer(ALWAYS)).is_ok());
         let again = crate::config::load(&c.root);
         assert_eq!(again.cfg["permissions"]["tools"]["fetch"], json!("allow"));
@@ -792,7 +801,7 @@ mod tests {
     #[test]
     fn approvals_none_turns_ask_into_yes_but_deny_still_denies() {
         let mut c = ctx("noq", json!({"web": "ask", "tools": {"fetch": "deny"}}));
-        reset_session();
+        let _one = alone();
         let refuse = |_: &[crate::ask::Question]| -> Reply { panic!("no question under approvals none") };
         assert!(gate_with(&c, "web_search", &json!({}), true, &answer(NO)).is_err(), "ask with a no answer refuses today");
         c.cfg["approvals"] = json!("none");
