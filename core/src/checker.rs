@@ -112,10 +112,11 @@ fn cargo_target() -> Option<PathBuf> {
 
 /// The bubblewrap command for one check run: read-only root, the worktree `writable` and the cargo target folder
 /// writable, a private /tmp, no network, started in `dir`.
-fn bwrap(command: &str, writable: &Path, dir: &Path, target: Option<&Path>) -> Command {
+fn bwrap(command: &str, writable: &Path, dir: &Path, target: Option<&Path>, tmp: &crate::scratch::SandboxTmp) -> Command {
     let mut c = Command::new("bwrap");
     let w = writable.to_string_lossy().to_string();
-    c.args(["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+    c.args(["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    c.args(tmp.mount()).args(["--setenv", "TMPDIR", "/tmp"]);
     c.args(["--bind", &w, &w]);
     if let Some(t) = target {
         let _ = fs::create_dir_all(t);
@@ -143,9 +144,10 @@ fn run_command_with(command: &str, dir: &Path, roots: &[PathBuf], timeout: u64, 
         return fail("the output files could not be created".to_string());
     };
     let target = cargo_target();
-    let mut cmd = match sandbox {
-        Some(w) => bwrap(command, w, dir, target.as_deref()),
-        None => crate::platform::shell(command),
+    let sandbox_tmp = sandbox.map(|_| crate::scratch::SandboxTmp::new());          // removed when the check is done
+    let mut cmd = match (sandbox, &sandbox_tmp) {
+        (Some(w), Some(tmp)) => bwrap(command, w, dir, target.as_deref(), tmp),
+        _ => crate::platform::shell(command),
     };
     cmd.current_dir(dir).stdin(Stdio::null()).stdout(out).stderr(err).env("PENELOPE_CHECK", "1");
     if let Some(t) = &target {

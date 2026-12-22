@@ -1210,9 +1210,6 @@ fn is_sandbox_safe_env(name: &str) -> bool {
             | "COLORTERM"
             | "USER"
             | "LOGNAME"
-            | "TMPDIR"
-            | "TEMP"
-            | "TMP"
             | "TZ"
             | "SHELL"
             | "RUSTC"
@@ -1250,7 +1247,7 @@ fn is_sandbox_safe_env(name: &str) -> bool {
 
 /// Runs a shell command. Short output comes back as it is. Long output is stored and condensed by the weaker model.
 /// The argv of the bubblewrap sandbox: read-only root, one writable working folder, a private /tmp and no network.
-pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
+pub fn sandbox_args(command: &str, cwd: &std::path::Path, tmp: &crate::scratch::SandboxTmp) -> Vec<String> {
     let dir = cwd.to_string_lossy().to_string();
     let mut args: Vec<String> = [
         "--die-with-parent",
@@ -1262,12 +1259,12 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
         "/dev",
         "--proc",
         "/proc",
-        "--tmpfs",
-        "/tmp",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    // Before the working folder: a later mount lies on top of an earlier one, and the project may lie under `/tmp`.
+    args.extend(tmp.mount());
 
     let home = crate::platform::home_str();
     let home_path = std::path::Path::new(&home);
@@ -1282,6 +1279,7 @@ pub fn sandbox_args(command: &str, cwd: &std::path::Path) -> Vec<String> {
     }
 
     args.push("--clearenv".to_string());
+    args.extend(["--setenv", "TMPDIR", "/tmp"].map(String::from));
     let mut env_pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| is_sandbox_safe_env(k))
         .collect();
@@ -1469,13 +1467,14 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         return refusal;
     }
     let sandbox = ctx.cfg["sandbox"].as_str().unwrap_or("off") == "bwrap";
-    let mut cmd = if sandbox {
+    let sandbox_tmp = sandbox.then(crate::scratch::SandboxTmp::new);          // removed when the command is done
+    let mut cmd = if let Some(tmp) = &sandbox_tmp {
         if crate::config::which("bwrap").is_none() {
             return "NOT run. The sandbox needs bubblewrap (bwrap) on the PATH.".to_string();
         }
         let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
         let mut c = std::process::Command::new("bwrap");
-        c.args(sandbox_args(command, &dir))
+        c.args(sandbox_args(command, &dir, tmp))
             .env_remove("PENELOPE_APPROVE_DIR")
             .env_remove("PENELOPE_ASK_DIR")
             .env_remove("PENELOPE_DESKTOP");
@@ -2782,7 +2781,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penelope-sandbox-args-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".penelope")).unwrap();
-        let args = sandbox_args("cargo test", &dir);
+        let tmp = crate::scratch::SandboxTmp::new();
+        let args = sandbox_args("cargo test", &dir, &tmp);
+        let at = |word: &str| args.iter().position(|a| a == word).unwrap();
+        assert!(args.windows(3).any(|w| w == tmp.mount()), "/tmp of the sandbox is the folder on the disk");
+        assert!(args.windows(3).any(|w| w == ["--setenv", "TMPDIR", "/tmp"]) && at("--clearenv") < at("TMPDIR"));
+        assert!(!is_sandbox_safe_env("TMPDIR"), "the folder outside is not writable inside");
         assert!(args.contains(&"--unshare-net".to_string()));
         assert!(args.contains(&"--clearenv".to_string()));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"));

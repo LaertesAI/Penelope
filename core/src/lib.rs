@@ -131,6 +131,7 @@ pub mod route;
 pub mod runs;
 pub mod scout;
 pub mod scrape;
+pub mod scratch;
 pub mod screen;
 pub mod screenstate;
 pub mod search;
