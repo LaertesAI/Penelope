@@ -135,7 +135,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Read the instructions of one installed skill by its name. The system prompt lists the skills.",
         schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"# },
     Tool { name: "git_commit",
-        description: "Stage the named files and commit them with a message. It never pushes. The user sees the file list and the message before anything happens.",
+        description: "Stage the named files and commit them with a message. On main, master or a detached HEAD it first creates a branch named after the message, so main stays untouched, and says which branch it used. It never pushes. The user sees the file list and the message before anything happens.",
         schema: r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"Paths to stage, at least one."},"message":{"type":"string"},"cwd":{"type":"string"}},"required":["files","message"]}"# },
     Tool { name: "pr_create",
         description: "Open a pull request with gh. Without push it never pushes: the branch must already be on the remote. With push true it first asks its own explicit push question, then runs git push -u origin HEAD. The user is asked once with the title and the base branch.",
