@@ -186,7 +186,9 @@ pub fn known_label(model: &str) -> Option<&'static str> {
         "sonnet" => Some("Sonnet"),
         "opus" => Some("Opus"),
         "claude-haiku-5-5" => Some("Haiku 5.5"),
+        "claude-sonnet-5-6" => Some("Sonnet 5.6"),
         "claude-sonnet-5-5" => Some("Sonnet 5.5"),
+        "claude-opus-5-6" => Some("Opus 5.6"),
         "claude-opus-5-5" => Some("Opus 5.5"),
         "mimo-v2.6-flash" => Some("MiMo V2.6 Flash"),
         "deepseek-v4.1-flash" => Some("DeepSeek V4.1 Flash"),
@@ -441,7 +443,9 @@ pub struct Model {
 
 const CLAUDE_MODELS: &[Model] = &[
     Model { id: "claude-fable-5-2", label: "Claude Fable 5.2", efforts: &["low", "medium", "high", "max"] },
+    Model { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: &["low", "medium", "high", "max"] },
     Model { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: &["low", "medium", "high", "max"] },
+    Model { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", efforts: &["low", "medium", "high", "max"] },
     Model { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: &["low", "medium", "high", "max"] },
     Model { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", efforts: &["low", "medium", "high", "max"] },
 ];
@@ -611,8 +615,13 @@ pub fn model_known(provider: &str, id: &str, roots: &[std::path::PathBuf]) -> bo
 
 /// The cached list. It is shown at once when the model screen opens, while the provider is asked in the background.
 pub fn cached_models(ctx: &Ctx, provider: &str) -> Vec<ModelInfo> {
+    cached_models_at(ctx, provider).0
+}
+
+/// The cached list and the time it was fetched, in seconds since 1970.
+pub(crate) fn cached_models_at(ctx: &Ctx, provider: &str) -> (Vec<ModelInfo>, u64) {
     let v: Value = fs::read_to_string(model_file(ctx, provider)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    v["models"].as_array().map(|a| a.iter().filter_map(info).collect()).unwrap_or_default()
+    (v["models"].as_array().map(|a| a.iter().filter_map(info).collect()).unwrap_or_default(), v["at"].as_u64().unwrap_or(0))
 }
 
 pub(crate) fn save_models(ctx: &Ctx, provider: &str, list: &[ModelInfo]) {
@@ -644,10 +653,11 @@ pub(crate) fn chat_model(provider: &str, value: &Value, id: &str) -> bool {
     true
 }
 
-/// Asks the provider for its chat models. OpenAI-compatible endpoints answer at `/models`, Anthropic at `/v1/models`.
+/// Asks the provider for its chat models. OpenAI-compatible endpoints answer at `/models`, Anthropic at `/v1/models`,
+/// the claude command names the models of its login.
 /// The answer is cached; a failure leaves the last cached list or the static catalog in place.
 pub fn fetch_models(ctx: &Ctx, provider: &str, model: &Value) -> Result<Vec<ModelInfo>, String> {
-    if provider == "claude-cli" { return Ok(static_models("claude-cli")); }
+    if provider == "claude-cli" { return crate::models::fetch_claude(ctx); }
     let Some(p) = get(provider) else { return Err(format!("no provider named {}", provider)) };
     let gateway = if p.name == "laertes" { Some(crate::cloud::gateway_base()?) } else { None };
     let base = gateway.as_deref().unwrap_or_else(|| model["base_url"].as_str().filter(|b| !b.trim().is_empty()).unwrap_or(p.base)).trim_end_matches('/');

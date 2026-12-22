@@ -130,6 +130,10 @@ impl Stream {
         let mut cmd = print_command(cfg);
         cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
         cmd.args(args);
+        Stream::start(cmd, key, live, nonce)
+    }
+
+    fn start(mut cmd: Command, key: u64, live: Option<std::path::PathBuf>, nonce: String) -> Result<Stream, String> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -171,7 +175,10 @@ impl Stream {
 
     /// One user message, in the shape the Agent SDKs write.
     pub fn send_user(&mut self, text: &str) -> Result<(), String> {
-        let line = json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null, "session_id": "default"});
+        self.send_line(&json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null, "session_id": "default"}))
+    }
+
+    fn send_line(&mut self, line: &Value) -> Result<(), String> {
         let stdin = self.stdin.as_mut().ok_or("the claude command has no input")?;
         writeln!(stdin, "{}", line).and_then(|_| stdin.flush()).map_err(|e| format!("cannot write to the claude command: {}", e))
     }
@@ -197,6 +204,39 @@ impl Stream {
     /// True while the process runs.
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// The models the claude command offers to its login, as it reports them: `value` (an alias or a full name),
+/// `resolvedModel`, `displayName`. The answer to the `initialize` request comes from the program itself, so no model is
+/// called and nothing is billed. Settings, hooks, skills and MCP servers stay out and the process ends right after. The
+/// same answer names the account; that part is dropped here.
+pub fn list_models(cfg: &Value, wait: Duration) -> Result<Vec<Value>, String> {
+    let mut cmd = command(cfg);
+    cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"]);
+    cmd.current_dir(std::env::temp_dir());                 // no project file of the current folder is read
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);                   // CREATE_NO_WINDOW: the window asks for this list by itself
+    }
+    let mut stream = Stream::start(cmd, 0, None, String::new())?;
+    stream.send_line(&json!({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}))?;
+    let end = std::time::Instant::now() + wait;
+    let mut said = String::new();
+    loop {
+        match stream.recv(end.saturating_duration_since(std::time::Instant::now())) {
+            Next::Line(v) if v["type"] == "control_response" && v["response"]["request_id"] == "models" => {
+                return match v["response"]["response"]["models"].as_array() {
+                    Some(list) if !list.is_empty() => Ok(list.clone()),
+                    _ => Err(v["response"]["error"].as_str().map(|e| format!("the claude command answered: {}", e))
+                        .unwrap_or_else(|| "this version of the claude command reports no models".to_string())),
+                };
+            }
+            Next::Line(v) => if v["type"] == "stderr" { said = v["text"].as_str().unwrap_or("").chars().take(200).collect(); },
+            Next::Closed => return Err(if said.is_empty() { "the claude command ended without a model list".to_string() } else { format!("the claude command ended: {}", said) }),
+            Next::TimedOut => return Err(format!("the claude command sent no model list within {} s", wait.as_secs())),
+        }
     }
 }
 
