@@ -145,8 +145,8 @@ seconds writes three one-second reports, is dumped and respawned, and the second
 `Cause:` line of the dump; three equal tool calls are a zombie cause; a respawn without a dump is refused and a third
 respawn is refused; a profile written by the tool keeps `report_every: "2m"` as 120 seconds and `"4 reports"` as 4.
 
-Open: the zombie watch is a heuristic. A part that needs longer than `stuck_after × report_every` without a finished
-part is killed even if it is working; profiles that use long parts must raise `report_every` or `stuck_after`.
+Open: the zombie watch is a heuristic. A part that needed longer than `stuck_after × report_every` without a finished
+part was killed even if it was working. Changed on 2026-12-22, see "The zombie watch leaves working clusters alone".
 
 ### 1.5 Parts of one cluster in parallel
 
@@ -2225,3 +2225,22 @@ chat in the same window, an editor session or an agent therefore ran with the ye
   and `ask` in the settings takes it back, also when another process writes the file.
 - **Same chat, other id.** A model change between the `claude` command and an endpoint gives the chat a new id. Its answers move along.
 - **Not done.** The first turn of a `claude` chat has no id yet. Its yes ends with that turn, as before.
+
+## The zombie watch leaves working clusters alone (branch `fix/zombie-rule-2212`, 2026-12-22)
+
+A slow Windows runner stopped a cluster that worked. Five gaps in the watch came up, four are closed:
+
+- **Progress:** a report counted only finished parts, so one long part stood at `P:0/2` while it called tools. A tool call
+  that brings something new counts now. `activity` reads it from the tool logs, which API parts and Claude parts both write.
+- **Running calls:** `Busy` puts a file beside the tool log while a call runs or a part waits for a free place. Reports in
+  that time are not counted. The file names its process, so the mark of a process that died does not count.
+- **Consecutive reports:** the watch kept one count per focus, and the reports of retry rounds added up. It keeps the last
+  report only.
+- **Lost cause:** the cancel flag was checked before the cause, so a cluster stopped between two steps ended as `killed by
+  the orchestrator`, without a dump and without a respawn. `stop_reason` asks for the kill of a person first, then for the
+  cause, then for the flag.
+- **Waiting for a job:** a `run` command with a pause may repeat. The calls of a Claude part are compared with their results;
+  before, three `job_read` calls in a row were equal because only `ok` was compared.
+
+Not changed: with the default `report_every: 0` no report is counted, `stuck_after` stays 3, and three equal calls with
+equal results without a pause end a cluster. A model answer that takes longer than `stuck_after × report_every` does too.

@@ -110,29 +110,27 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
 /// A cluster validator sets `PENELOPE_TOOL_LOG`: every call is then written there as one JSON line, so the cluster can
 /// report the check the validator really ran.
 pub(crate) fn call_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    let log = std::env::var("PENELOPE_TOOL_LOG").ok().filter(|path| !path.trim().is_empty());
+    call_logged(ctx, name, a, log.as_deref().map(std::path::Path::new))
+}
+
+/// `call_raw` with the tool log of the part, if the call belongs to one.
+pub(crate) fn call_logged(ctx: &Ctx, name: &str, a: &Value, log: Option<&std::path::Path>) -> Result<String, String> {
+    let busy = log.map(crate::clusters::Busy::begin);
     let result = {
         // A raw output of a call with `"as": "handle"` is not written to a log that `read` or `cat` could open.
         let _sealing = crate::handles::sealing(name, a);
         call_raw_inner(ctx, name, a)
     };
+    drop(busy);
     // `"as": "handle"` keeps the text out of the context (Hermes handles): the model gets a token line, and a call that
     // made one taints nothing. The host budget still counts what the call sent.
     let (result, handled) = crate::handles::seal_result(ctx, name, a, result);
     // Every path into a tool ends here: the model loops, the MCP server and the command line. Outside text that the
     // call read taints the session in this one place, so no path can skip it.
     if handled { crate::gates::observe_handle(name, a); } else { crate::gates::observe(ctx, name, a); }
-    if let Ok(path) = std::env::var("PENELOPE_TOOL_LOG") {
-        if !path.trim().is_empty() {
-            let line = json!({"name": name, "args": a, "ok": result.is_ok(),
-                              "result": result.as_deref().unwrap_or("").chars().take(4000).collect::<String>()});
-            if let Some(dir) = std::path::Path::new(&path).parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                use std::io::Write;
-                let _ = writeln!(f, "{}", line);
-            }
-        }
+    if let Some(path) = log {
+        crate::clusters::append_tool_log(path, name, a, result.as_deref().unwrap_or(""), result.is_ok());
     }
     // A part of a cluster reads its mailbox and its steer note here, at the boundary between two calls. The tool log
     // above keeps the result as the tool wrote it.
