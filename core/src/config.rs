@@ -69,6 +69,7 @@ pub fn default_config() -> Value {
         "route_context_limit": 100000,
         "run_policy": "safe",
         "sandbox": "off",
+        "temp": "ssd",
         "edit_policy": "ask",
         "test_command": "",
         "test_attempts": 3,

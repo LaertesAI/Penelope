@@ -170,7 +170,7 @@ fn local_server_path() -> Option<String> {
 pub fn socket_path() -> Option<String> {
     let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
-        let dir = std::env::temp_dir().join(format!("penelope-decisions-{}", std::process::id()));
+        let dir = crate::scratch::system_dir().join(format!("penelope-decisions-{}", std::process::id()));
         #[cfg(unix)]
         {
             *slot = serve_at(&dir.join("d.sock")).ok();

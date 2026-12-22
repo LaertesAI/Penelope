@@ -794,11 +794,11 @@ pub fn cache_of(root: &Path, prices: &Ctx) -> (u64, u64, f64) {
 }
 
 /// The bubblewrap command of a check: read-only root, the copy `work` writable, a private /tmp, no network.
-pub fn sandboxed(command: &str, work: &Path, dir: &Path) -> Command {
+pub fn sandboxed(command: &str, work: &Path, dir: &Path, tmp: &crate::scratch::SandboxTmp) -> Command {
     let mut c = Command::new("bwrap");
     let w = work.to_string_lossy().to_string();
-    c.args(["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind", &w, &w]).arg("--chdir").arg(dir).args(["--", "/bin/sh", "-c", command]);
+    c.args(["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+        .args(tmp.mount()).args(["--setenv", "TMPDIR", "/tmp", "--bind", &w, &w]).arg("--chdir").arg(dir).args(["--", "/bin/sh", "-c", command]);
     c
 }
 
@@ -811,7 +811,8 @@ pub fn check(run: &TaskRun) -> (bool, String) {
 
 /// One check command in the working folder with a time limit: in bubblewrap with `work` writable, or on the host.
 pub fn run_check(command: &str, sandbox: bool, work: &Path, workdir: &Path, timeout_secs: u64, log: &Path) -> (bool, String) {
-    let mut cmd = if sandbox { sandboxed(command, work, workdir) } else { crate::platform::shell(command) };
+    let tmp = crate::scratch::SandboxTmp::new();          // removed when the check is done
+    let mut cmd = if sandbox { sandboxed(command, work, workdir, &tmp) } else { crate::platform::shell(command) };
     cmd.current_dir(workdir);
     match run_bounded(cmd, Duration::from_secs(timeout_secs), log) {
         Ok(b) => {

@@ -7,6 +7,7 @@
   "main": {"kind": "claude-cli", "model": "sonnet"},
   "weak": {"kind": "claude-cli", "model": "haiku"},
   "run_policy": "safe",
+  "temp": "ssd",
   "edit_policy": "ask",
   "route": "fixed",
   "route_context_limit": 100000,
@@ -61,6 +62,7 @@
 | `prices` | object | Dollars per million tokens: `{"model-name": [input, output]}`. The longest name that occurs in the model wins. A model without a price is marked `no price`. |
 | `monthly_budget_eur` | number | A monthly euro limit, default 0 (no limit). The side panel and `/cost` show spent and remaining. Set it with `/budget 20`. |
 | `sandbox` | `off`, `bwrap` | `bwrap` runs every `run` through bubblewrap: read-only root, the working folder writable, private `/tmp`, no network. |
+| `temp` | `ssd`, `ram` | Where temporary files of Penelope and of every command it starts go. `ssd` (default): when the system folder (`/tmp`) is a RAM disk, `TMPDIR` becomes `~/.cache/penelope/tmp`; a system folder on a disk stays as it is. Entries there that nobody touched for 3 days are removed, at most one cleanup a day. `ram`: the system folder when it is a RAM disk, else `/dev/shm/penelope-UID` (Linux only). Read from `~/.penelope/config.json` only, counts from the next start. `penelope temp ssd\|ram` or `/temp ssd\|ram` sets it. |
 | `eur_per_usd` | number | The rate for the cost report, default 0.92. |
 | `global_memory` | path | The shared memory. Empty means `~/.penelope/global-memory`. |
 | `plugin_dirs` | list | Folders that `plugin import` scans. Empty means the folders of Claude, Codex, Cursor, OpenCode and `~/.penelope/plugins`. |
