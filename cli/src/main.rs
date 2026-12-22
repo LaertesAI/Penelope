@@ -268,6 +268,8 @@ penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
 penelope cursor X Y [--click] move Penelope's own cursor, or click there
+penelope cursor selftest      move the real pointer 1 px and back, report the backend and the coordinates
+penelope cursor backend       which pointer interface this system uses
 penelope mcp list [--probe]   the MCP servers of the plugins, optionally with their tools
 penelope mcp login|logout|status [NAME]
                               OAuth sign-in, sign-out and token status for remote HTTP MCP servers
@@ -644,6 +646,14 @@ fn main() {
                 }
             }
         }
+        "cursor" if args.get(1).map(String::as_str) == Some("selftest") => {
+            // Moves the real pointer 1 px and back. Only a person types this.
+            match cursor::selftest(&ctx) {
+                Ok(text) => println!("{}", text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "cursor" if args.get(1).map(String::as_str) == Some("backend") => println!("{}", cursor::backend(&ctx).0),
         "cursor" => {
             let number = |i: usize| -> Result<i64, String> {
                 match args.get(i) {
