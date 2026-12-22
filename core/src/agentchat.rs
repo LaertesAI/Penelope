@@ -570,6 +570,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let session = session_of(ctx, name).unwrap_or_else(|| format!("agent-{}", name));
     let mut c = ctx.clone();
     c.cfg["_session"] = json!(session.clone());
+    c.cfg["_grant_session"] = Value::Null;          // an agent is a chat of its own, also when another agent starts it
     c.cfg["_agent"] = json!(name);
     crate::gates::begin_turn();
     crate::recorder::begin_turn(&c, text);
@@ -1049,7 +1050,7 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
     let Ok(exe) = crate::platform::self_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--root").arg(&ctx.root).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    for var in ["PENELOPE_ROLE", "PENELOPE_MODE", "PENELOPE_HANDOFF_DEPTH", "PENELOPE_CALLER", "PENELOPE_CALLER_SESSION", "PENELOPE_ACTOR", "PENELOPE_SESSION",
+    for var in ["PENELOPE_ROLE", "PENELOPE_MODE", "PENELOPE_HANDOFF_DEPTH", "PENELOPE_CALLER", "PENELOPE_CALLER_SESSION", "PENELOPE_ACTOR", "PENELOPE_SESSION", "PENELOPE_GRANT_SESSION",
                 "PENELOPE_TURN", "PENELOPE_GATES_TURN", "PENELOPE_FACTORY_RUN"] {
         cmd.env_remove(var);
     }

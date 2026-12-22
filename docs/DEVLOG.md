@@ -2212,3 +2212,16 @@ wrote there in seven places, and so did every command of an agent.
 - **Sockets** of `decisions` and the Mitos bridge stay in the system folder, because a socket path is limited to about 104 bytes.
 - **Not done.** The unit tests still leave their folders behind; run them with a `TMPDIR` of their own. macOS and Windows keep
   the system folder, which is on the disk there.
+
+## A yes "for this session" stays in its chat (branch `fix/erlaubnis-je-sitzung`, 2026-12-22)
+
+`permissions.rs` kept the yes answers in one set for the whole process and looked there before it read the session id. A new
+chat in the same window, an editor session or an agent therefore ran with the yes of another chat, against `docs/PERMISSIONS.md`.
+
+- **Per chat.** A yes now belongs to a session id. Helpers of a chat work on a copy of its settings and keep it.
+- **Turns inside a chat.** `turn_once` gives an API turn a new id, so an agent would lose its yes in every step.
+  `permissions::name_session` keeps the outer chat as `_grant_session`, and `PENELOPE_GRANT_SESSION` hands it to a child process.
+- **"Yes, always".** It counts at once in the other chats of the same settings folder. A profile or a parent process still narrows,
+  and `ask` in the settings takes it back, also when another process writes the file.
+- **Same chat, other id.** A model change between the `claude` command and an endpoint gives the chat a new id. Its answers move along.
+- **Not done.** The first turn of a `claude` chat has no id yet. Its yes ends with that turn, as before.
