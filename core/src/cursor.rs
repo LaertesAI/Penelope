@@ -615,7 +615,7 @@ mod tests {
         let _s = test_state("grant");
         let (mut ctx, dir) = project("grant");
         let refused = input_allowed(&ctx, "Moving the cursor").unwrap_err();
-        assert!(refused.contains("has not released it") && refused.contains("Ask the person"), "{}", refused);
+        assert!(refused.contains("has not released it") && refused.contains("Person: release the cursor"), "{}", refused);
         assert!(status_text().contains("not released"));
         // an agent on its own display
         {
