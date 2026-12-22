@@ -102,20 +102,19 @@ pub fn state(ctx: &Ctx) -> State {
     State::Available
 }
 
-const WHEN: &str = "Read text files with read, web pages with web_search and fetch first. Use screen for pages that need JavaScript or a login, \
-for desktop programs and for a visual check of UI work, with level lean or compact first and full only when needed.";
+const WHEN: &str = "Text files: read. Web pages: web_search, fetch first. screen for pages that need JavaScript or a login, desktop programs, visual UI checks; level lean or compact first.";
 
 /// The one line the system prompt holds about the screen. It depends only on the settings, never on the grants of the
 /// moment, so it stays the same within a session and the prompt cache holds.
 pub fn line(ctx: &Ctx) -> String {
     let desk = match desktop(ctx) {
-        Setting::Off => "The desktop capture is off in the settings.",
-        Setting::Ask => "A capture of the desktop asks the person first.",
-        Setting::On => "The desktop capture is on.",
+        Setting::Off => "Desktop capture: off.",
+        Setting::Ask => "Desktop capture: asks first.",
+        Setting::On => "Desktop capture: on.",
     };
     match state(ctx) {
         State::Available => format!("6. Screen: available. {} {}", WHEN, desk),
-        State::AsksFirst => format!("6. Screen: asks the person first (permissions.computer is ask); a refusal is final for that call. {} {}", WHEN, desk),
+        State::AsksFirst => format!("6. Screen: asks the person first (permissions.computer is ask); a no is final. {} {}", WHEN, desk),
         State::Denied => "6. Screen: off because permissions.computer is deny. Do not call screen or cursor. If the task needs a look at a page, a picture or the desktop, say so and name permissions.computer.".to_string(),
         State::NotInMode { mode, has } => format!(
             "6. Screen: not in mode {}; modes with it: {}. Do not call screen or cursor; hand_off to such a mode if the task needs a look at a page, a picture or the desktop.",
@@ -260,7 +259,7 @@ mod tests {
         for (computer, word) in [("allow", "Screen: available"), ("ask", "Screen: asks the person first")] {
             let ctx = ctx_with(json!({"_mode": "work", "permissions": {"computer": computer}, "screencodec": {"command": fake.display().to_string(), "desktop": "ask"}}));
             let l = line(&ctx);
-            assert!(l.contains(word) && l.contains("A capture of the desktop asks the person first") && l.contains("lean or compact"), "{}", l);
+            assert!(l.contains(word) && l.contains("Desktop capture: asks first") && l.contains("lean or compact"), "{}", l);
         }
     }
 }

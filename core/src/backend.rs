@@ -3623,6 +3623,7 @@ done
         ctx.cfg["_policy_home"] = json!(dir.join("home").to_string_lossy());
         std::fs::create_dir_all(dir.join("home")).unwrap();
         ctx.cfg["screencodec"]["command"] = json!("/bin/true");
+        ctx.cfg["screencodec"]["desktop"] = json!("off");
         ctx.cfg["permissions"] = json!({"screen": "allow"});
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);
