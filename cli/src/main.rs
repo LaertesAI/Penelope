@@ -44,6 +44,7 @@ penelope login [NAME]         sign in to Claude, or store the API key of a provi
 penelope logout NAME          remove the stored key of a provider
 penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE|--all]   one real request per model setting, --all also lists search/reader keys
+penelope temp [ssd|ram]       where temporary files go: on the disk (default) or in memory; counts from the next start
 penelope update [--check]     check the update server, or install a newer signed build
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope error \"TEXT\"         report a bug of Penelope to the Blob argos, which fixes it in its own worktrees and opens a PR
@@ -367,6 +368,7 @@ fn parse_cluster_run(args: &[String]) -> ClusterRun {
 
 fn main() {
     let _vault = penelope_core::policy::ExitGuard;          // the placeholder table of the privacy policy goes with the program
+    penelope_core::scratch::install();                     // before any thread: it sets TMPDIR for this program and its children
     timing::start();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut root_arg = None;
@@ -1363,6 +1365,10 @@ fn main() {
             _ => print!("{}", tools::allowed_commands(&ctx)),
         },
         "limits" => print!("{}", penelope_core::governor::report(&ctx)),
+        "temp" => match penelope_core::scratch::cli(args.get(1).map(String::as_str)) {
+            Ok(said) => println!("{}", said),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "jobs" => match (args.get(1).map(String::as_str), args.get(2).and_then(|n| n.parse::<u64>().ok())) {
             (Some("stop"), Some(id)) => print_checked(jobs::stop(&ctx, id)),
             (Some("read"), Some(id)) => print_checked(jobs::read(&ctx, id)),
@@ -2741,7 +2747,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits",
+    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits", "temp",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "bot", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
     "triangle", "thalamos", "design", "doctor", "status", "help", "version",

@@ -1760,7 +1760,7 @@ fn socket_path(dir: &Path) -> Result<PathBuf, String> {
     let uid = unsafe { geteuid() };
     let tag = &crate::brief::sha256_hex(dir.display().to_string().as_bytes())[..16];
     let name = format!("{}.sock", tag);
-    let far = private_runtime_dir(&std::env::temp_dir(), uid).map(|d| d.join(&name));
+    let far = private_runtime_dir(&crate::scratch::system_dir(), uid).map(|d| d.join(&name));
     match far {
         Ok(p) if p.as_os_str().len() <= 90 => Ok(p),
         _ => private_runtime_dir(Path::new("/tmp"), uid).map(|d| d.join(name)),

@@ -23,15 +23,9 @@ pub fn penelope_home() -> PathBuf {
     }
 }
 
-/// Scratch space for downloads, check sandboxes and PDFs: `~/.penelope/tmp`, created on first use. The system temp
-/// folder is often a RAM disk, and a full one ends other programs; this folder lives on disk. If it cannot be created,
-/// the system temp folder is used.
+/// Scratch space for downloads, check sandboxes and PDFs, on the disk unless the person chose RAM (see `scratch`).
 pub fn tmp_dir() -> PathBuf {
-    let dir = penelope_home().join("tmp");
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => dir,
-        Err(_) => std::env::temp_dir(),
-    }
+    crate::scratch::dir()
 }
 
 /// The native pointer helper of a Wayland desktop without ydotool. The command line installs it, ScreenCodec calls it.
@@ -603,11 +597,10 @@ mod tests {
     }
 
     #[test]
-    fn scratch_files_go_to_the_penelope_folder() {
+    fn scratch_files_go_to_the_cache_folder() {
         let dir = tmp_dir();
         assert!(dir.is_dir());
-        assert!(dir == penelope_home().join("tmp") || dir == std::env::temp_dir());
-        assert_ne!(penelope_home(), std::env::temp_dir());
+        assert!(dir == home().join(".cache/penelope/tmp") || dir == std::env::temp_dir());
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub fn text(ctx: &Ctx) -> String {
         ));
     };
     line("folder", true, ctx.root.display().to_string());
+    line("temporary files", true, crate::scratch::report());
     let claude = config::which("claude");
     let needs_claude = ["main", "weak"]
         .iter()

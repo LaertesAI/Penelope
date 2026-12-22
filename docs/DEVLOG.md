@@ -2194,3 +2194,21 @@ Source: `PLAN-0.13.md` Abläufe 1-6. All six workflow packages landed with regre
 
 Measured: `cargo test -p penelope-core --lib` → 1640 passed, 1 failed (pre-existing `handles::finding_1c`, also red without these changes), 4 ignored. `cargo test -p penelope-cli` → 154 passed, 0 failed. Gate failover regression: `turn_routed` keeps `autoroute::pick` (weak/main routing) and `turn_once_with_failover` tries picked + fallbacks.
 - **Not done.** Ablauf 2.4 effort defaults per subagent role (research/scout low, coding medium/high) is open; `$agent` waves run sequentially in dependency order (shared `previous` text, no threads). True parallel execution, F8 live steering (`Enter`/`s`/`y`/`x` act on the listed runs), single command registry + shell completions, and signed release binaries (Ablauf 6.1/6.6) are open.
+
+## Temporary files on the disk (branch `feat/temp-ordner-ssd-ram`, 2026-12-22)
+
+On a PC with 31 GB of memory `/tmp` (a RAM disk) held 12 GB, 25 GB of swap were in use and the desktop stuttered. Penelope
+wrote there in seven places, and so did every command of an agent.
+
+- **One switch (`core/src/scratch.rs`).** `scratch::install()` is the first call of `main`. With `"temp": "ssd"` (default) it
+  points `TMPDIR` at `~/.cache/penelope/tmp` when the system folder is a RAM disk (`/proc/self/mountinfo`). All callers of
+  `std::env::temp_dir()` and all child processes follow, so no caller changed. `"temp": "ram"` keeps memory.
+- **Sandbox.** `/tmp` inside bubblewrap was always a RAM disk. It is now a private folder on the disk that goes with the
+  command, in `run`, the checker and the calibration. `TMPDIR` inside is `/tmp`; before, the outside value was passed on and
+  named a folder that is read-only there.
+- **Cleanup.** At most once a day, entries that nobody touched for 3 days are removed. A mount inside the folder (sshfs, rclone),
+  a socket and a file that was read within the 3 days stay. `platform::tmp_dir()` moved from
+  `~/.penelope/tmp`, which also holds measurement data and is therefore never cleaned, to this folder.
+- **Sockets** of `decisions` and the Mitos bridge stay in the system folder, because a socket path is limited to about 104 bytes.
+- **Not done.** The unit tests still leave their folders behind; run them with a `TMPDIR` of their own. macOS and Windows keep
+  the system folder, which is on the disk there.

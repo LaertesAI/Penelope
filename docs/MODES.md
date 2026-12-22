@@ -25,7 +25,7 @@ Three layers decide what a model may do. Each layer only narrows the one before 
 - `run_policy` is `safe` or `all`. `safe` runs read-only and build commands from a list of 25 programs without shell operators. A command with `|`, `;`, `&&`, `>` or `sudo` always asks. `all` runs every command.
 - `edit_policy` is `ask`, `all` or `never`. `ask` shows the diff of every change to a file and waits for a yes. `never` refuses every change.
 - A question travels as a file `ID.req` in `.penelope/approvals/` and the answer as `ID.ans`. No answer within 120 seconds counts as no. The answers are: run once, allow all in this session, or refuse. A confirmed command is kept hashed for this project (`penelope allow` lists them, values masked).
-- `/sandbox on` runs every shell command through bubblewrap: read-only root, the working folder writable, private `/tmp`, no network.
+- `/sandbox on` runs every shell command through bubblewrap: read-only root, the working folder writable, private `/tmp`, no network. That `/tmp` is a folder on the disk that goes with the command; with `"temp": "ram"` it is a RAM disk.
 - Outside text (a web page, a tool result of level 0) cannot start a risky call without a yes, see [`KERKIS-GATES.md`](KERKIS-GATES.md).
 - A scout, a cluster part and a factory run in a timer cannot ask, so a command that would ask is refused there.
 

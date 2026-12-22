@@ -26,7 +26,7 @@ fn ensure_not_symlink(path: &Path) -> Result<(), String> {
 }
 
 fn is_os_temp_ancestor(path: &Path) -> bool {
-    let td = std::env::temp_dir();
+    let td = crate::scratch::system_dir();
     (td != path && td.starts_with(path)) || matches!(path.to_str(), Some("/" | "/var" | "/tmp"))
 }
 
