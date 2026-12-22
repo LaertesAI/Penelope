@@ -57,17 +57,10 @@ pub fn provider_rows(ctx: &Ctx) -> Value {
     Value::Array(out)
 }
 
-/// The chat models of one provider, with the effort levels it accepts. The cached list wins, the catalog is the floor.
+/// The chat models of one provider, with the effort levels it accepts and the mark `new`. The fetched list wins, the
+/// catalog is the floor.
 pub fn model_rows(ctx: &Ctx, provider: &str) -> Value {
-    let mut list = providers::cached_models(ctx, provider);
-    if list.is_empty() {
-        list = providers::static_models(provider);
-    }
-    Value::Array(
-        list.iter()
-            .map(|m| json!({"id": m.id, "label": m.label, "efforts": m.efforts}))
-            .collect(),
-    )
+    Value::Array(crate::models::picker_rows(ctx, provider))
 }
 
 /// Writes one provider setting for a role. The message of the core is returned unchanged.

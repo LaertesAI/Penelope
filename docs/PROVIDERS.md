@@ -263,9 +263,10 @@ After 2 turns it reads all files below `.penelope` and finds the key in none of 
 `core/src/models.rs` merges the built-in table, the list each provider reports and the person's own entries (roles in
 the config, `models.PROVIDER` lists). The reports are fetched in the background at most once per 24 hours and by
 `penelope models refresh`: Anthropic `GET /v1/models` with paging, OpenAI-compatible `GET /models`, the local lists of
-Ollama and LM Studio, OpenRouter with prices. The cache is `~/.penelope/models-cache.json` (time, source, atomic write,
+Ollama and LM Studio, OpenRouter with prices, and the `claude` command, which names the models of its login in the
+answer to an `initialize` request (no model call, about 2 s; the account part of the answer is dropped). The cache is `~/.penelope/models-cache.json` (time, source, atomic write,
 4 s timeout); offline keeps the old list. A model is marked new for 14 days, a vanished one is marked gone and never
-removed from the config. Embedding, audio, image and moderation models are left out. A newer model of the same family
-comes as a hint; Penelope never switches the chosen model. The desktop calls `models::state(ctx)` and
-`models::refresh(ctx)`. Prices come only from the official documentation (2026-12-22: Fable 5.2 8/40, Opus 5.5 4/20,
+removed from the config. On the first fetch only a model newer than every built-in one of its family is new. Embedding, audio, image and moderation models are left out. A newer model of the same family
+comes as a hint; Penelope never switches the chosen model. The desktop reads `api::model_rows`
+(new models first, each row with `new`) and calls `models::refresh_stale(ctx, seconds)` when the picker opens. Prices come only from the official documentation (2026-12-22: Fable 5.2 8/40, Opus 5.5 4/20,
 Sonnet 5.5 2/10, Haiku 5.5 0.1/0.5 USD per MTok); a model without a documented price shows as unknown.
