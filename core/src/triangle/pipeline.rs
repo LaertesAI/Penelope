@@ -779,7 +779,9 @@ impl TrianglePipeline {
         let shield_t = Arc::clone(&self.shield);
         let rid_t = shielded.redaction_id.clone();
         let done_tx_tele = done_tx.clone();
+        let (origin_t, origin_n) = (crate::ask::thread_origin(), crate::ask::thread_origin());
         let telemach_thread = std::thread::spawn(move || {
+            crate::ask::adopt_origin(origin_t);
             while let Ok(frame) = to_tele_rx.recv() {
                 match decode_packet(&frame) {
                     Ok((_, pkt)) => {
@@ -820,6 +822,7 @@ impl TrianglePipeline {
         let shield_n = Arc::clone(&self.shield);
         let rid_n = shielded.redaction_id.clone();
         let nostos_thread = std::thread::spawn(move || {
+            crate::ask::adopt_origin(origin_n);
             while let Ok(frame) = to_nos_rx.recv() {
                 match decode_packet(&frame) {
                     Ok((_, pkt)) => {
@@ -2371,7 +2374,9 @@ Generate every NEW target module requested in the prompt inside \"modules\" with
                         None
                     };
                     let tx_worker = tx.clone();
+                    let origin = crate::ask::thread_origin();
                     scope.spawn(move || {
+                        crate::ask::adopt_origin(origin);
                         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || -> Result<NodeOutcome<'_>, String> {
                                 let mut node_patcher = TransactionalAstPatcher::default();

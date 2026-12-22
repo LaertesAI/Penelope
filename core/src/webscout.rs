@@ -278,7 +278,9 @@ pub fn pipeline(net: &dyn Net, question: &str) -> String {
     let results: Vec<(Vec<Claim>, usize, usize)> = std::thread::scope(|s| {
         let handles: Vec<_> = list.iter().enumerate().map(|(i, q)| {
             let taint = taint.clone();
+            let origin = crate::ask::thread_origin();
             s.spawn(move || {
+                crate::ask::adopt_origin(origin);
                 crate::gates::adopt(taint);
                 let _outer = crate::governor::adopt(nested);
                 let slot = net.slot(q);

@@ -470,8 +470,10 @@ fn heartbeat_every(lim: &Limits) -> u64 {
 
 fn run_claimed(ctx: &Ctx, started: Vec<Card>, run: Runner, tick: &mut Tick) {
     let every = heartbeat_every(&limits(ctx));
+    let origin = &crate::ask::thread_origin();
     let results: Vec<(Card, Result<String, String>)> = std::thread::scope(|s| {
         let handles: Vec<_> = started.iter().map(|card| s.spawn(move || {
+            crate::ask::adopt_origin(origin.clone());
             let stop = AtomicBool::new(false);
             std::thread::scope(|s2| {
                 s2.spawn(|| heartbeat_loop(ctx, &card.id, &stop, every));

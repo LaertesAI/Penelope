@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 /// How many days of per-day rows `usage.json` keeps.
 const DAYS_KEPT: usize = 62;
+/// Rows of this many runs stay in usage.json.
+const RUNS_KEPT: usize = 40;
 
 /// Parallel clusters add their rows at the same time; one writer at a time keeps usage.json readable.
 static USAGE_LOCK: Mutex<()> = Mutex::new(());
@@ -78,6 +80,28 @@ pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_
         while days.len() > DAYS_KEPT {
             let Some(oldest) = days.keys().min().cloned() else { break };
             days.remove(&oldest);
+        }
+    }
+    // Several sessions of one window book into the same folder at the same time: each named run has its own rows.
+    let run = crate::ask::origin();
+    if !run.is_empty() {
+        if !v["runs"].is_object() { v["runs"] = json!({}); }
+        let r = &mut v["runs"][&run];
+        r["at"] = json!(now());
+        let re = &mut r["models"][key(role, model)];
+        *re = json!({
+            "role": role, "model": model,
+            "calls": re["calls"].as_u64().unwrap_or(0) + 1,
+            "in": re["in"].as_u64().unwrap_or(0) + tokens_in,
+            "out": re["out"].as_u64().unwrap_or(0) + tokens_out,
+            "cached": re["cached"].as_u64().unwrap_or(0) + cached,
+            "cache_read": re["cache_read"].as_u64().unwrap_or(0) + cache_read
+        });
+        if let Some(runs) = v["runs"].as_object_mut() {
+            while runs.len() > RUNS_KEPT {
+                let Some(oldest) = runs.iter().filter(|(k, _)| **k != run).min_by_key(|(_, r)| r["at"].as_u64().unwrap_or(0)).map(|(k, _)| k.clone()) else { break };
+                runs.remove(&oldest);
+            }
         }
     }
     if let Ok(text) = serde_json::to_string_pretty(&v) {
@@ -199,7 +223,7 @@ pub fn budget_stop(ctx: &Ctx, pending: f64, session_before: f64) -> Option<Strin
     }
     let session = session_budget(ctx);
     if session > 0.0 {
-        let spent = (total_eur(ctx) - session_before).max(0.0) + pending;
+        let spent = (spent_here(ctx) - session_before).max(0.0) + pending;
         if spent >= session {
             return Some(format!("BUDGET: the session budget is used up: {:.4} of {:.2} EUR (session_budget_eur). \
 Raise it with \"session_budget_eur\" in .penelope/config.json, or set it to 0 for no limit, or start a new session.", spent, session));
@@ -236,6 +260,18 @@ pub fn total_eur(ctx: &Ctx) -> f64 {
         }
     }
     total
+}
+
+/// The euro this run has spent: the rows of the named run (`ask::with_origin`), or the whole folder when no run is
+/// named. The difference of two calls is the cost of a turn, also while other sessions work in the same folder.
+pub fn spent_here(ctx: &Ctx) -> f64 {
+    let run = crate::ask::origin();
+    if run.is_empty() {
+        return total_eur(ctx);
+    }
+    let v: Value = fs::read_to_string(ctx.root.join("usage.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+    v["runs"][&run]["models"].as_object().map(|m| m.values().map(|e| row_eur(ctx, e, rate).unwrap_or(0.0)).sum()).unwrap_or(0.0)
 }
 
 /// One line for the side panel.
@@ -323,6 +359,27 @@ mod tests {
         let row = &v["days"][&today]["models"]["lead|m-1"];
         assert_eq!((row["calls"].as_u64(), row["in"].as_u64(), row["out"].as_u64()), (Some(2), Some(11), Some(6)), "{}", v);
         assert_eq!(v["days"].as_object().unwrap().len(), DAYS_KEPT, "the oldest day must make room for today");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_runs_in_one_folder_each_see_their_own_cost() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-runs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"m-1": [1.0, 1.0]});
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        crate::ask::with_origin("one", || record(&ctx, "lead", "m-1", 1_000_000, 0));
+        crate::ask::with_origin("two", || record(&ctx, "lead", "m-1", 3_000_000, 0));
+        let one = crate::ask::with_origin("one", || spent_here(&ctx));
+        let two = crate::ask::with_origin("two", || spent_here(&ctx));
+        assert!((two - 3.0 * one).abs() < 1e-9 && one > 0.0, "{} {}", one, two);
+        assert!((spent_here(&ctx) - (one + two)).abs() < 1e-9, "without a run it is the whole folder");
+        for i in 0..RUNS_KEPT + 5 {
+            crate::ask::with_origin(&format!("r{}", i), || record(&ctx, "lead", "m-1", 1, 0));
+        }
+        let v: Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("usage.json")).unwrap()).unwrap();
+        assert_eq!(v["runs"].as_object().unwrap().len(), RUNS_KEPT);
         let _ = fs::remove_dir_all(&dir);
     }
 

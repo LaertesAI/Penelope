@@ -503,7 +503,7 @@ pub fn ask_person_with(auto_yes: bool, command: &str, cwd: &str, kind: &str, dif
         let id = format!("{}-{}", std::process::id(), nanos);
         let (req, ans) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)));
         let tmp = dir.join(format!("{}.tmp", id));
-        fs::write(&tmp, serde_json::json!({"command": command, "cwd": cwd, "kind": kind, "diff": diff}).to_string()).ok()?;
+        fs::write(&tmp, serde_json::json!({"command": command, "cwd": cwd, "kind": kind, "diff": diff, "origin": crate::ask::origin()}).to_string()).ok()?;
         fs::rename(&tmp, &req).ok()?;
         for _ in 0..600 {
             if let Ok(answer) = fs::read_to_string(&ans) {
@@ -574,7 +574,7 @@ fn ask_choice(question: &str, options: &[String]) -> Option<String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let id = format!("{}-{}", std::process::id(), nanos);
     let (req, ans, tmp) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)), dir.join(format!("{}.tmp", id)));
-    fs::write(&tmp, serde_json::json!({"kind": "question", "command": question, "options": options, "cwd": ""}).to_string()).ok()?;
+    fs::write(&tmp, serde_json::json!({"kind": "question", "command": question, "options": options, "cwd": "", "origin": crate::ask::origin()}).to_string()).ok()?;
     fs::rename(&tmp, &req).ok()?;
     for _ in 0..1500 {
         if let Ok(answer) = fs::read_to_string(&ans) {
@@ -2219,7 +2219,9 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: now });
     }
     let thread_name = bg_name.clone();
+    let origin = crate::ask::thread_origin();
     std::thread::spawn(move || {
+        crate::ask::adopt_origin(origin);
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
             match crate::agents::run(&bg_ctx, &spec) {

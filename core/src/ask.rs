@@ -391,6 +391,37 @@ pub fn current_session() -> String {
     if own.is_empty() { std::env::var("PENELOPE_ACP_SESSION").unwrap_or_default() } else { own }
 }
 
+thread_local! {
+    static ORIGIN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Names the run a request comes from, for an interface that runs several sessions in one process. A thread-local on
+/// the turn thread; an MCP child gets it in this variable. Every request file carries it as `origin`.
+pub const ORIGIN_ENV: &str = "PENELOPE_ORIGIN";
+
+/// Runs a block as the run `id`.
+pub fn with_origin<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    let before = ORIGIN.with(|s| s.replace(id.to_string()));
+    let out = f();
+    ORIGIN.with(|s| *s.borrow_mut() = before);
+    out
+}
+
+/// The run set on this thread. A helper thread takes it over with `adopt_origin`.
+pub fn thread_origin() -> String {
+    ORIGIN.with(|s| s.borrow().clone())
+}
+
+pub fn adopt_origin(id: String) {
+    ORIGIN.with(|s| *s.borrow_mut() = id);
+}
+
+/// The run of this request: set on this thread, or inherited by an MCP child. Empty when the interface names none.
+pub fn origin() -> String {
+    let own = thread_origin();
+    if own.is_empty() { std::env::var(ORIGIN_ENV).unwrap_or_default() } else { own }
+}
+
 /// Set for the MCP child of a Blob turn that the person started in Penelope Desktop: that turn may ask like the main chat.
 pub const PERSON_ENV: &str = "PENELOPE_PERSON_TURN";
 
@@ -416,7 +447,7 @@ pub fn ask_in(dir: &Path, qs: &[Question], timeout: u64, confirm: bool) -> Reply
     let (req, ans, tmp) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)), dir.join(format!("{}.tmp", id)));
     let body = json!({"kind": "questions", "command": qs.first().map(|q| q.question.clone()).unwrap_or_default(), "cwd": "",
                       "questions": questions_to_value(qs), "deadline": now_secs() + timeout, "timeout": timeout,
-                      "confirm": confirm, "session": current_session()});
+                      "confirm": confirm, "session": current_session(), "origin": origin()});
     if fs::write(&tmp, body.to_string()).is_err() || fs::rename(&tmp, &req).is_err() {
         return Reply::Nobody;
     }
@@ -1101,6 +1132,28 @@ mod tests {
         audit(&ctx, "run make?", "/tmp/proj", "no", "terminal");
         let text = std::fs::read_to_string(dir.join(".penelope/approvals.jsonl")).unwrap();
         assert!(text.lines().count() == 2 && text.contains("\"answer\":\"yes\"") && text.contains("\"source\":\"terminal\""), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_names_its_run_and_two_runs_do_not_share_it() {
+        let dir = std::env::temp_dir().join(format!("penelope-origin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let q = Question::approval("run it?", "", "");
+        let hs: Vec<_> = ["desk-one", "desk-two"].iter().map(|run| {
+            let (dir, q, run) = (dir.clone(), q.clone(), run.to_string());
+            std::thread::spawn(move || with_origin(&run, || ask_in(&dir, &[q], 1, false)))
+        }).collect();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let mut seen: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("req"))
+            .map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).unwrap()).unwrap()["origin"].as_str().unwrap_or("").to_string()).collect();
+        seen.sort();
+        assert_eq!(seen, ["desk-one", "desk-two"]);
+        for h in hs { let _ = h.join(); }
+        let one = with_origin("desk-one", crate::checker::session);
+        assert_ne!(one, with_origin("desk-two", crate::checker::session));
+        assert_eq!(thread_origin(), "", "the run ends with its block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
