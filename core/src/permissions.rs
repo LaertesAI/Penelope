@@ -297,7 +297,8 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
             pre_ask_web(ctx, tool, can_ask, ask);
             Ok(())
         }
-        Level::Deny => Err(format!("NOT called. {} is switched off ({} is deny). Do the task without it or tell the person; /permissions changes it.", tool, where_set())),
+        Level::Deny => Err(format!("NOT called. {} is switched off ({} is deny). Person: penelope permissions {} ask, or /permissions. Do the task without it or tell the person.", tool, where_set(),
+                    group_of(judged).map(|g| g.key.to_string()).unwrap_or_else(|| format!("tools.{}", judged)))),
         // Config `approvals` "none": questions disappear, a configured deny above stays.
         Level::Ask if crate::config::approvals_none(&ctx.cfg) => Ok(()),
         Level::Ask => {

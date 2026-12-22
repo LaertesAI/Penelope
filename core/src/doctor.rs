@@ -167,15 +167,20 @@ pub fn text(ctx: &Ctx) -> String {
     );
     let (cursor, ok) = cursor::backend(ctx);
     line("cursor (Penelope's own pointer)", ok, cursor);
-    let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
+    let desktop = crate::screenstate::desktop(ctx).word();
     line(
         "ScreenCodec desktop",
         true,
         format!(
-            "{} (SDL_MCP_DESKTOP; ask needs your confirmation, on captures at once)",
-            desktop
+            "{} (default ask; ask needs your confirmation, on captures at once); input {}",
+            desktop,
+            crate::screenstate::desktop_input(ctx).word()
         ),
     );
+    for p in crate::screenstate::problems(ctx) {
+        line("ScreenCodec setting", false, p);
+    }
+    line("screen for the model", true, crate::screenstate::line(ctx).trim_start_matches("6. ").chars().take(110).collect::<String>());
     for (role, _) in route::ROLES {
         if matches!(*role, "router" | "filter") {
             line(

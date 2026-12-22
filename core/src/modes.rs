@@ -144,11 +144,16 @@ pub fn allows(ctx: &Ctx, tool: &str) -> bool {
     open_ended(ctx, &mode)          // a tool Penelope wrote for this project
 }
 
+fn tool_static(tool: &str) -> &'static str {
+    crate::spec::names().into_iter().find(|t| *t == tool).unwrap_or("")
+}
+
 /// The text of a refusal for a tool the mode does not have.
 pub fn refusal(ctx: &Ctx, tool: &str) -> String {
     let mode = current(ctx).unwrap_or_default();
-    format!("NOT called. Mode {} has no tool {}. Its tools: {}. /mode NAME switches the mode; hand_off gives the task to another one.",
-            mode, tool, tool_list(ctx, &mode).join(", "))
+    let has: Vec<&str> = NAMES.iter().copied().filter(|m| tool_list(ctx, m).contains(&tool_static(tool))).collect();
+    format!("NOT called. Mode {} has no tool {}. Its tools: {}. Modes with it: {}. /mode NAME switches the mode; hand_off gives the task to another one.",
+            mode, tool, tool_list(ctx, &mode).join(", "), if has.is_empty() { "none".to_string() } else { has.join(", ") })
 }
 
 /// The model setting of a mode: `main` or an empty string keeps the main model, `weak` takes the weaker model, any

@@ -102,7 +102,7 @@ pub fn default_config() -> Value {
                   "code": {"model": "", "effort": "", "route": "", "edit_policy": "worktree"}},
         "agent_verify": true,
         "roles": {},
-        "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
+        "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "ask", "desktop_input": "off", "input_cmd": ""},
         "cursor": {"command": "", "enabled": true},
         "eur_per_usd": 0.92,
         "monthly_budget_eur": 0.0,
