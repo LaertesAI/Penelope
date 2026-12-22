@@ -1952,6 +1952,8 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
     }
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") { env["PENELOPE_APPROVE_DIR"] = json!(dir); }
+    let origin = crate::ask::origin();
+    if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
     // The validator's MCP server writes every tool call to this file; the cluster reads it after the command ends.
     env["PENELOPE_TOOL_LOG"] = json!(log.to_string_lossy());
     for (k, v) in crate::cursor::child_env() {

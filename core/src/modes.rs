@@ -568,7 +568,9 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
         let (sub_cancel, sub_pid) = (chat.cancel.clone(), chat.pid.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx2 = sub_ctx.clone();
+        let origin = crate::ask::thread_origin();
         std::thread::spawn(move || {
+            crate::ask::adopt_origin(origin);
             let mut calls = 0u64;
             let out = chat.turn_with(&ctx2, &prompt, "", &mut |e| {
                 if matches!(e, crate::backend::Event::ToolStart { .. }) { calls += 1; }
@@ -750,8 +752,10 @@ pub fn hand_off(ctx: &Ctx, a: &Value) -> Result<String, String> {
     // The gates keep the taint per thread. The caller's taint goes into the new thread, so a sub-session of a tainted
     // caller starts tainted and its result is marked as possibly outside text.
     let taint = crate::gates::snapshot();
+    let origin = crate::ask::thread_origin();
     std::thread::spawn(move || {
         crate::gates::adopt(taint);
+        crate::ask::adopt_origin(origin);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&ctx2, &background, None)))
             .unwrap_or_else(|_| Err("NOT handed off. The sub-session thread panicked.".to_string()));
         let (state, text, tainted) = match &result {

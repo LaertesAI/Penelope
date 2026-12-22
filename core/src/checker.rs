@@ -680,10 +680,13 @@ fn dir(ctx: &Ctx) -> PathBuf {
 
 /// The session of this process. The MCP server that the claude command starts gets it in `PENELOPE_CHECK_SESSION`, so
 /// a check there and the verdict line here read the same record.
+/// An interface that runs several sessions in one process names each run (`ask::with_origin`), and each has its record.
 pub fn session() -> String {
     static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    S.get_or_init(|| std::env::var("PENELOPE_CHECK_SESSION").ok().filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{}", std::process::id(), now_ms()))).clone()
+    let base = S.get_or_init(|| std::env::var("PENELOPE_CHECK_SESSION").ok().filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}-{}", std::process::id(), now_ms()))).clone();
+    let run = crate::ask::thread_origin();
+    if run.is_empty() { base } else { format!("{}-{}", base, run) }
 }
 
 /// The record folder of one task: a hash of the repository root and the session. Two eval tasks in parallel, or two

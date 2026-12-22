@@ -62,6 +62,8 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    let origin = crate::ask::origin();
+    if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
     // The permissions, mode and session of the caller travel to the MCP child, so a factory's narrowing holds there.
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);

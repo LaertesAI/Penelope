@@ -191,10 +191,12 @@ fn par_map<T: Sync, R: Send>(workers: usize, items: &[T], f: impl Fn(&T) -> R + 
     let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
     // A part of a subagent runs in the slot of that subagent. Without this it would wait for a slot its own parent holds.
     let nested = crate::governor::inside();
+    let origin = crate::ask::thread_origin();
     std::thread::scope(|s| {
         for _ in 0..workers.clamp(1, items.len().max(1)) {
             s.spawn(|| {
                 let _outer = crate::governor::adopt(nested);
+                crate::ask::adopt_origin(origin.clone());
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= items.len() {
