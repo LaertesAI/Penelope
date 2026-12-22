@@ -513,8 +513,11 @@ impl Slack {
     fn blocks(text: &str, buttons: &[Button]) -> Value {
         let mut blocks = vec![json!({"type": "section", "text": {"type": "mrkdwn", "text": text}})];
         if !buttons.is_empty() {
-            let elements: Vec<Value> = buttons.iter().take(5).map(|b| json!({"type": "button", "text": {"type": "plain_text", "text": b.label.chars().take(70).collect::<String>()}, "action_id": b.data, "value": b.data})).collect();
-            blocks.push(json!({"type": "actions", "elements": elements}));
+            // Slack takes at most 25 elements in one block.
+            for row in buttons.chunks(25).take(4) {
+                let elements: Vec<Value> = row.iter().map(|b| json!({"type": "button", "text": {"type": "plain_text", "text": b.label.chars().take(70).collect::<String>()}, "action_id": b.data, "value": b.data})).collect();
+                blocks.push(json!({"type": "actions", "elements": elements}));
+            }
         }
         json!(blocks)
     }
@@ -595,8 +598,14 @@ impl Transport for Slack {
 // The state file: offsets, pairings, sessions. It holds no token.
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// The folder of the bot files: the home folder of Penelope. The paired chats belong to the token of the person; a
+/// cloned project must not bring its own list. One token has one bot process, whatever folder it works in.
+fn bots_dir(ctx: &Ctx) -> std::path::PathBuf {
+    if cfg!(test) { ctx.root.clone() } else { crate::platform::penelope_home() }
+}
+
 fn state_path(ctx: &Ctx) -> std::path::PathBuf {
-    ctx.root.join("bots-state.json")
+    bots_dir(ctx).join("bots-state.json")
 }
 
 fn read_state(ctx: &Ctx) -> Value {
@@ -605,8 +614,9 @@ fn read_state(ctx: &Ctx) -> Value {
 
 /// Reads the state, lets `f` change it, writes it back. The file is readable by its owner only.
 fn update_state<T>(ctx: &Ctx, f: impl FnOnce(&mut Value) -> T) -> T {
-    let _ = std::fs::create_dir_all(&ctx.root);
-    let _lock = crate::fslock::Lock::take(&ctx.root, "bots.lock");
+    let dir = bots_dir(ctx);
+    let _ = std::fs::create_dir_all(&dir);
+    let _lock = crate::fslock::Lock::take(&dir, "bots.lock");
     let mut v = read_state(ctx);
     let out = f(&mut v);
     let _ = crate::fslock::write_atomic(&state_path(ctx), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
@@ -813,7 +823,9 @@ impl Hub {
         // A question that waits for typed text takes the next plain message.
         if !trimmed.starts_with('/') && files.is_empty() {
             let waiting = slot.typed_wait.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(token) = waiting {
+            // A question that ended by a button or its time leaves the message to a normal turn.
+            let open = |t: &String| self.asks.lock().unwrap_or_else(|e| e.into_inner()).contains_key(t);
+            if let Some(token) = waiting.filter(open) {
                 self.typed_answer(&token, chat, trimmed);
                 return;
             }
@@ -940,6 +952,9 @@ impl Hub {
     fn take_files(&self, chat: &str, files: &[FileRef]) -> String {
         let mut notes = Vec::new();
         for f in files {
+            // The name comes from whoever made the file, so only plain characters of it reach the message.
+            let plain = |s: &str, more: &str| s.chars().map(|c| if c.is_alphanumeric() || more.contains(c) { c } else { '_' }).take(80).collect::<String>();
+            let f = &FileRef { name: plain(&f.name, "._-"), mime: plain(&f.mime, "/.+-"), ..f.clone() };
             if f.size > self.max_file() {
                 self.say(chat, &format!("{} is over the limit of {} MB and was skipped.", f.name, self.max_file() / 1024 / 1024));
                 continue;
@@ -1351,7 +1366,7 @@ pub fn run_slack(ctx: &Ctx, hub: &Arc<Hub>, slack: &Slack, app_token: &str) -> R
 
 /// One bot is one process: a question of the agent finds its chat through `PENELOPE_ASK_DIR`, and a process has only one.
 fn pidfile(ctx: &Ctx, kind: &str) -> std::path::PathBuf {
-    ctx.root.join(format!("bot-{}.pid", kind))
+    bots_dir(ctx).join(format!("bot-{}.pid", kind))
 }
 
 fn running_pid(ctx: &Ctx, kind: &str) -> Option<u64> {
@@ -1473,6 +1488,9 @@ pub fn save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
             paths.push(vec!["bots".into(), kind.into(), "max_file_mb".into()]);
         }
         if let Some(name) = p["token_env"].as_str() {
+            if !cfg!(test) && ctx.root != crate::platform::penelope_home() {
+                return Err("token_env belongs into the config of the home folder; a project cannot set it".to_string());
+            }
             if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return Err("token_env names an environment variable: letters, digits and _ only".to_string());
             }

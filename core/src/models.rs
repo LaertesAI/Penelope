@@ -116,9 +116,16 @@ fn endpoint(ctx: &Ctx, p: &providers::Provider) -> Value {
     }
     for role in ["main", "weak", "scout"] {
         let m = &ctx.cfg[role];
-        if providers::of(m).map(|x| x.name == p.name).unwrap_or(false) { return m.clone(); }
+        if providers::of(m).map(|x| x.name == p.name).unwrap_or(false) && same_host(m["base_url"].as_str().unwrap_or(""), p) { return m.clone(); }
     }
     json!({"kind": p.kind, "base_url": p.base, "api_key_env": p.key_env})
+}
+
+/// The background fetch sends a key without a question, so a role counts only when it asks the host of the provider
+/// table: a project config may name any address for a role. Another host goes into `models_endpoints` of the home config.
+fn same_host(base: &str, p: &providers::Provider) -> bool {
+    let host = |u: &str| u.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").to_lowercase();
+    base.trim().is_empty() || host(base) == host(p.base) || p.base.contains(providers::WORKSPACE) && host(base).ends_with(".aliyuncs.com")
 }
 
 /// True for a provider Penelope fetches from: one with a key, a local server, or one a role or `models_endpoints` names.

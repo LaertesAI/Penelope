@@ -12,6 +12,10 @@ penelope bot install            write the user service unit, print it, start it 
 penelope bot status | stop | test
 ```
 
+`run` works for one bot in its own process. With both bots on, it starts one child per bot. `~/.penelope/bot-telegram.pid` and `bot-slack.pid` hold the process id and its start time, so one token has one process on a PC.
+
+Penelope Desktop has the section "Telegram & Slack" in its settings: it checks and stores the token, shows the pairing code and switches a bot on. The window starts the bot as a process below it, and the bot ends within 5 seconds after the window is gone. `penelope bot install` keeps a bot running without a window.
+
 The unit is `~/.config/systemd/user/penelope-bot.service` (Linux), `~/Library/LaunchAgents/ai.laertes.penelope-bot.plist` (macOS) or a scheduled task from `~/.penelope/penelope-bot-task.xml` (Windows). A service does not see variables of your shell: put the token in the credential store (setup does) instead of the environment.
 
 ## Tokens
@@ -20,7 +24,7 @@ Environment variable (`PENELOPE_TELEGRAM_TOKEN`, `PENELOPE_SLACK_BOT_TOKEN`, `PE
 
 ## Pairing
 
-Only paired chats are served. `setup` shows a code of 8 characters: valid 10 minutes, 5 tries. Send it to the bot in a private chat (Telegram groups are ignored; Slack serves direct messages). An unknown sender gets no answer and is logged once in `bots.log` (id only, never the text). The state (offset, pairings, session ids) is `bots-state.json`, mode 0600.
+Only paired chats are served. `setup` shows a code of 8 characters: valid 10 minutes, 5 tries. Send it to the bot in a private chat (Telegram groups are ignored; Slack serves direct messages). An unknown sender gets no answer and is logged once in `bots.log` (id only, never the text). The state (offset, pairings, session ids) is `~/.penelope/bots-state.json`, mode 0600. A project folder cannot bring its own list, and a project config cannot set `api_base`, `token_env` or `app_token_env`.
 
 ## What a chat can do
 
@@ -46,7 +50,7 @@ Questions and approvals of the agent arrive as messages with buttons. The button
 
 ## For a settings screen
 
-`bots::state(ctx)` returns JSON per bot (enabled, where the token comes from, paired chats, pairing seconds left, file limit), the running pid and the unit path; no token and no code. `bots::save(ctx, patch)` takes `{"telegram": {"enabled", "max_file_mb", "token_env"}, "slack": {...}, "unpair": {"kind", "chat"}}`.
+`bots::state(ctx)` returns JSON per bot (enabled, where the token comes from, paired chats, pairing seconds left, file limit), `running` (the process id or null) and the unit path; no token and no code. `bots::save(ctx, patch)` takes `{"telegram": {"enabled", "max_file_mb"}, "slack": {...}, "unpair": {"kind", "chat"}}`.
 
 ## Tests
 

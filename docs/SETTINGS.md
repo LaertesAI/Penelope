@@ -27,7 +27,7 @@
   "auto_skills": true,
   "suggest_builds": true,
   "update": {"url": "", "channel": "stable", "public_key": ""},
-  "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "off", "desktop_input": "off", "input_cmd": ""},
+  "screencodec": {"command": "", "hosts": "", "images": "", "args": "", "desktop": "ask", "desktop_input": "off", "input_cmd": ""},
   "cursor": {"command": "", "enabled": true},
   "eur_per_usd": 0.92,
   "prices": {"opus": [4.0, 20.0], "sonnet": [2.0, 10.0], "haiku": [0.1, 0.5]},

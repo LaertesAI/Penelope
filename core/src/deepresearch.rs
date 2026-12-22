@@ -189,15 +189,20 @@ fn now() -> u64 {
 fn par_map<T: Sync, R: Send>(workers: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
+    // A part of a subagent runs in the slot of that subagent. Without this it would wait for a slot its own parent holds.
+    let nested = crate::governor::inside();
     std::thread::scope(|s| {
         for _ in 0..workers.clamp(1, items.len().max(1)) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= items.len() {
-                    break;
+            s.spawn(|| {
+                let _outer = crate::governor::adopt(nested);
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let r = f(&items[i]);
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
                 }
-                let r = f(&items[i]);
-                out.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
             });
         }
     });

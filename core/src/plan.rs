@@ -394,6 +394,9 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
         return format!("{}\n{}{}", counts(&steps), summary(&steps), if open.is_empty() { "plan complete".to_string() } else { format!("open:\n{}", open.join("\n")) });
     }
     // The old form: the whole flat list. It replaces the rich plan.
+    if !a["items"].is_array() {
+        return "NOT changed. Give steps (the whole plan), set (states by id), show: true, or items (a flat list).".to_string();
+    }
     let _ = fs::remove_file(path(ctx));
     crate::tools::plan(ctx, &a["items"])
 }
@@ -513,6 +516,15 @@ mod tests {
             json!({"id": "b", "goal": "y", "files": ["f.rs"], "needs": ["a"], "check": "t"}),
         ].iter().map(Step::from_json).collect();
         assert!(advice(&steps).is_empty(), "{:?}", advice(&steps));
+    }
+
+    #[test]
+    fn a_call_without_content_leaves_the_plan_as_it_is() {
+        let c = ctx("empty-call");
+        tool(&c, &json!({"steps": [{"id": "a", "goal": "read the file"}, {"id": "b", "goal": "write the answer", "needs": ["a"]}]}));
+        let before = load(&c).unwrap().len();
+        for a in [json!({}), json!({"set": []}), json!({"show": false})] { assert!(tool(&c, &a).starts_with("NOT changed"), "{}", a); }
+        assert_eq!(load(&c).unwrap().len(), before);
     }
 
     #[test]

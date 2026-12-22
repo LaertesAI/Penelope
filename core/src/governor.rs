@@ -93,7 +93,8 @@ fn measure_speed() -> f64 {
     0.040 / started.elapsed().as_secs_f64().max(0.001)
 }
 
-/// The machine, measured once. The speed is stored in `machine.json`, so only the first start of a PC measures it.
+/// The machine, measured once. The speed is stored in `machine.json` and measured again
+/// after 30 days: a first start on battery or during a build gives a low number.
 pub fn machine() -> Machine {
     static M: OnceLock<Machine> = OnceLock::new();
     *M.get_or_init(|| {
@@ -101,12 +102,12 @@ pub fn machine() -> Machine {
         let ram_gb = crate::agents::memory_gb().0;
         let file = home().join("machine.json");
         let stored = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .filter(|v| v["cores"].as_u64() == Some(cores as u64)).and_then(|v| v["speed"].as_f64());
+            .filter(|v| v["cores"].as_u64() == Some(cores as u64) && now().saturating_sub(v["at"].as_u64().unwrap_or(0)) < 30 * 86_400).and_then(|v| v["speed"].as_f64());
         let speed = stored.unwrap_or_else(|| {
             // The best of three: another program on the core makes a run slower, never faster.
             let s = (0..3).map(|_| measure_speed()).fold(0.0, f64::max);
             if !cfg!(debug_assertions) && std::fs::create_dir_all(home()).is_ok() {
-                let _ = crate::fslock::write_atomic(&file, json!({"cores": cores, "speed": s}).to_string().as_bytes());
+                let _ = crate::fslock::write_atomic(&file, json!({"cores": cores, "speed": s, "at": now()}).to_string().as_bytes());
             }
             s
         });
@@ -124,6 +125,11 @@ pub fn limits(cfg: &Value) -> Limits {
 
 /// Build for a command that compiles, packs or tests, Job for everything else.
 pub fn kind_of(command: &str) -> Kind {
+    // A watcher or a dev server runs all day: it is a job, also when it compiles.
+    static LONG: OnceLock<regex::Regex> = OnceLock::new();
+    if LONG.get_or_init(|| regex::Regex::new(r"(?i)\s--(watch|watch-all|watchAll|continuous|looponfail)\b|:watch\b|\bpytest\b.*\s-f\b|\s(serve|dev|watch)\s*$|\b(cargo|tauri|run)\s+(watch|dev|serve)\b").unwrap()).is_match(command) {
+        return Kind::Job;
+    }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(concat!(
         r"(?i)(^|[\s;&|(/\\])(",
@@ -181,6 +187,11 @@ fn with_table<T>(dir: &Path, f: impl FnOnce(&mut Vec<Value>, &mut Vec<Value>) ->
     let out = f(&mut running, &mut waiting);
     if before != (running.clone(), waiting.clone()) || !dir.join("slots.json").exists() {
         crate::fslock::write_atomic(&dir.join("slots.json"), json!({"running": running, "waiting": waiting}).to_string().as_bytes()).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir.join("slots.json"), std::fs::Permissions::from_mode(0o600));
+        }
     }
     Some(out)
 }
@@ -272,7 +283,7 @@ fn entry(kind: Kind, session: &str, label: &str) -> Value {
     static N: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     json!({"id": format!("{}-{}-{}", pid, N.fetch_add(1, Ordering::Relaxed), now()), "kind": kind.name(), "pid": pid, "start": crate::ask::pid_start(pid),
-           "session": session, "label": label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>(), "since": now()})
+           "session": session, "label": crate::privacy::mask(&label.split_whitespace().collect::<Vec<_>>().join(" ")).0.chars().take(80).collect::<String>(), "since": now()})
 }
 
 /// Takes a slot, or waits in the queue until one is free. `stop` ends the wait (the person stopped the turn); then the
@@ -486,6 +497,14 @@ mod tests {
         assert!(waited.load(Ordering::SeqCst) > 0);
         assert_eq!(load(&dir), (vec![], vec![]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_watcher_is_a_job_and_a_label_holds_no_key() {
+        for c in ["npm run test:watch", "npm test -- --watch", "pytest -f tests", "npm run dev", "cargo watch -x test"] { assert_eq!(kind_of(c), Kind::Job, "{}", c); }
+        for c in ["npm test", "cargo build --release", "pytest tests/dev"] { assert_eq!(kind_of(c), Kind::Build, "{}", c); }
+        let e = entry(Kind::Job, "s", "curl -H 'Authorization: Bearer sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789' https://x.test");
+        assert!(!e["label"].as_str().unwrap().contains("AbCdEfGhIjKl"), "{}", e["label"]);
     }
 
     #[test]

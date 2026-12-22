@@ -9,7 +9,7 @@
 
 use crate::config::Ctx;
 use crate::delegate::{self, Action};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// Angles per question.
@@ -323,6 +323,7 @@ pub fn run(ctx: &Ctx, question: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     struct Stub {
         pages: Vec<(&'static str, &'static str)>,
