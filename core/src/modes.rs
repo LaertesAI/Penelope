@@ -1090,8 +1090,12 @@ mod tests {
         let id = said.split_whitespace().find(|w| w.starts_with("hc-")).unwrap().trim_end_matches('.').to_string();
         let card = wait_card(&c, &id, 30).unwrap();
         assert_eq!(card["state"], "failed");
-        let inbox = crate::inbox::list(&c, false, None, 10);
-        assert!(inbox.iter().any(|e| e["ref"].as_str() == Some(id.as_str()) && e["title"].as_str().unwrap().ends_with("failed")));
+        // The card is stored before the inbox entry is written, so the entry may come a moment later.
+        let reported = || crate::inbox::list(&c, false, None, 10).iter()
+            .any(|e| e["ref"].as_str() == Some(id.as_str()) && e["title"].as_str().unwrap().ends_with("failed"));
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !reported() && std::time::Instant::now() < end { std::thread::sleep(Duration::from_millis(20)); }
+        assert!(reported(), "the inbox names the failed hand-off");
     }
 
     #[test]

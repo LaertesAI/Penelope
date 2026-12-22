@@ -578,14 +578,18 @@ mod tests {
             rules: String::new(),
             module_integration_test: String::new(),
         };
+        // The gate hands the command to `cmd /C` on Windows, which knows no single quotes: the check is a file there.
+        std::fs::write(dir.join("check_ok.py"), "import calc\nassert calc.add(1, 2) == 3\n").unwrap();
+        std::fs::write(dir.join("check_bad.py"), "import calc\nassert calc.add(1, 2) == 99\n").unwrap();
+        let pass_cfg = build_ltp_v2_config(true, Some("python3 check_ok.py"));
         let pass_gate = penelope_core::triangle::gate::run_module_gate_with_check(
             &dir,
             &skel,
-            cfg.external_check_cmd.as_deref(),
+            pass_cfg.external_check_cmd.as_deref(),
         );
         assert!(pass_gate.passed, "expected --check gate to pass: {}", pass_gate.output);
 
-        let fail_cfg = build_ltp_v2_config(false, Some("python3 -c 'import calc; assert calc.add(1, 2) == 99'"));
+        let fail_cfg = build_ltp_v2_config(false, Some("python3 check_bad.py"));
         let fail_gate = penelope_core::triangle::gate::run_module_gate_with_check(
             &dir,
             &skel,

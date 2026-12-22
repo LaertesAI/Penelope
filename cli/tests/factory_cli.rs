@@ -248,7 +248,9 @@ fn a_run_passes_while_other_processes_write_into_the_penelope_folder() {
                     let _ = f.write_all(format!("{}\n", json!({"id": format!("x{}", n), "at": n, "kind": "note", "title": "t", "text": "t", "read": true})).as_bytes());
                 }
                 if let Ok(text) = std::fs::read_to_string(root.join("factories.json")) {
-                    if !text.is_empty() { let _ = std::fs::write(root.join("factories.json"), text); }
+                    // As `fslock::write_atomic` does it: a reader never sees a half written registry.
+                    let tmp = root.join("factories.json.other");
+                    if !text.is_empty() && std::fs::write(&tmp, text).is_ok() { let _ = std::fs::rename(&tmp, root.join("factories.json")); }
                 }
                 n += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));

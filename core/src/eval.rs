@@ -1838,7 +1838,7 @@ mod tests {
         let repo = repo(&d);
         let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
-            tool_call("agent", json!({"name": "helper", "goal": "Read README.md and report what it says.", "verify": false, "max_steps": 3}), 100, 10),
+            tool_call("agent", json!({"name": "helper", "goal": "Read README.md and report what it says.", "verify": false, "max_steps": 3, "wait": true}), 100, 10),
             reply("no plan in JSON", 10, 1),             // the router, which is the main model in this setup; its answer is no plan, so the fixed plan runs
             reply("plan: read the README", 10, 1),
             reply("worker read the README", 20, 2),

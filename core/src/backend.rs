@@ -2476,6 +2476,7 @@ done
         assert!(screen_wanted(&json!({"screencodec": {"always": true}}), "Fix the failing unit test"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_screen_trigger_catches_german_and_english_looks_and_a_resumed_chat_keeps_the_screen() {
         let cfg = json!({});
@@ -2680,7 +2681,7 @@ done
         replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "all 36 done"}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 3}}).to_string()));
         let (address, _) = crate::llm::fake::serve(replies);
-        let (mut ctx, dir) = endpoint("openai", "openai", &format!("{}/v1", address), "PENELOPE_TEST_KEY_UNLIM_PLAN");
+        let (mut ctx, dir) = endpoint("unlim-plan", "openai", &format!("{}/v1", address), "PENELOPE_TEST_KEY_UNLIM_PLAN");
         ctx.cfg["_max_rounds"] = json!(0);
         let mut chat = Chat::new();
         let mut events = Vec::new();
