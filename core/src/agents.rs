@@ -1792,6 +1792,21 @@ pub(crate) struct Done {
     pub(crate) refused: Vec<String>,
 }
 
+/// A worker step that failed goes up once, to the model of the lead, with the reason. A stop, a refusal and a used-up
+/// budget stay as they are: a larger model cannot change them. None when there is no larger model or nothing failed.
+fn climb(ctx: &Ctx, role: &str, model: &Value, result: &Result<Done, String>) -> Option<(Value, String)> {
+    let Err(why) = result else { return None };
+    let low = why.to_lowercase();
+    if role != "worker" || ["stopped", "budget", "not run", "refused", "declined", "sign-in", "api key", "limit"].iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let up = crate::route::model_for(ctx, "lead")?.clone();
+    if up["model"] == model["model"] || crate::crew::family_of(&up).is_some() {
+        return None;
+    }
+    Some((up, why.chars().take(400).collect()))
+}
+
 /// True when the goal names a check, a verification or a test run, so the report step may still need to look at the project.
 fn goal_asks_for_check(goal: &str) -> bool {
     let g = goal.to_lowercase();
@@ -2277,11 +2292,17 @@ fn run_steps_with_plan(
                                 return Err("stopped while it waited for a free place".to_string());
                             }
                             crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
-                            match model_worker["kind"].as_str().unwrap_or("claude-cli") {
-                                kind if crate::llm::is_api(kind) => {
-                                    api_task(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel)
+                            let on = |model: &Value, prev: &str| match model["kind"].as_str().unwrap_or("claude-cli") {
+                                kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel),
+                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |_| {}),
+                            };
+                            let first = on(&model_worker, &prev_for_step);
+                            match climb(&step_ctx, step.role, &model_worker, &first) {
+                                Some((model, why)) => {
+                                    crate::crew::set(&step_ctx, &member_worker, step.role, &model, "working, one level up");
+                                    on(&model, &format!("{}\nA smaller model started this step and failed: {}. Its file changes may be there already: look at them first and go on from there.\n", prev_for_step, why))
                                 }
-                                _ => claude_task_live(&step_ctx, spec, step, &model_worker, &prev_for_step, cancel, &mut |_| {}),
+                                None => first,
                             }
                         };
                         crate::route::with_screen(screen, || {
@@ -3254,6 +3275,18 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         assert!(seen[2].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "a goal that asks for a check keeps the tools");
         assert!(seen[3].body["tools"].as_array().map(|t| t.len() > 20).unwrap_or(false), "also in German");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_worker_step_goes_up_once_and_a_stop_does_not() {
+        let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-climb-{}", std::process::id())));
+        ctx.cfg["main"] = json!({"kind": "openai", "model": "large"});
+        let small = json!({"kind": "openai", "model": "small"});
+        let failed = |why: &str| super::climb(&ctx, "worker", &small, &Err(why.to_string()));
+        assert_eq!(failed("the model gave no usable answer").unwrap().0["model"], "large");
+        assert!(failed("stopped").is_none() && failed("the budget is used").is_none());
+        assert!(super::climb(&ctx, "judge", &small, &Err("x".to_string())).is_none());
+        assert!(super::climb(&ctx, "worker", &json!({"model": "large"}), &Err("x".to_string())).is_none(), "the same model again changes nothing");
     }
 
     #[test]

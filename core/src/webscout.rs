@@ -48,6 +48,8 @@ pub trait Net: Sync {
     /// The text of a page and its date ("" when unknown).
     fn read(&self, url: &str, focus: &str) -> Option<(String, String)>;
     fn ask(&self, system: &str, user: &str) -> Result<String, String>;
+    /// A place among the subagents of this PC, waited for in the queue. None in a test.
+    fn slot(&self, _label: &str) -> Option<crate::governor::Slot> { None }
 }
 
 struct Live<'a> {
@@ -56,6 +58,12 @@ struct Live<'a> {
 }
 
 impl Net for Live<'_> {
+    fn slot(&self, label: &str) -> Option<crate::governor::Slot> {
+        let cancel = crate::modes::current_cancel();
+        let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        crate::governor::acquire(&self.ctx.cfg, crate::governor::Kind::Agent, &crate::governor::session_of(self.ctx), label, &stop, &mut |_| {})
+    }
+
     fn search(&self, query: &str) -> Vec<(String, String)> {
         let opts = crate::search::Options { limit: 8, engine: None, fresh: false, recency: String::new() };
         match crate::search::search_hits(self.ctx, query, &opts) {
@@ -266,8 +274,18 @@ pub fn render(question: &str, angles: &[String], merged: &[Merged], dropped: usi
 /// The pipeline over any `Net`: angles, scouts side by side, merge, block.
 pub fn pipeline(net: &dyn Net, question: &str) -> String {
     let list = angles(net, question);
+    let (nested, taint) = (crate::governor::inside(), crate::gates::snapshot());
     let results: Vec<(Vec<Claim>, usize, usize)> = std::thread::scope(|s| {
-        let handles: Vec<_> = list.iter().enumerate().map(|(i, q)| s.spawn(move || scout(net, question, i + 1, q))).collect();
+        let handles: Vec<_> = list.iter().enumerate().map(|(i, q)| {
+            let taint = taint.clone();
+            s.spawn(move || {
+                crate::gates::adopt(taint);
+                let _outer = crate::governor::adopt(nested);
+                let slot = net.slot(q);
+                let _inside = crate::governor::adopt(slot.is_some());
+                scout(net, question, i + 1, q)
+            })
+        }).collect();
         handles.into_iter().map(|h| h.join().unwrap_or((Vec::new(), 0, 0))).collect()
     });
     let dropped = results.iter().map(|r| r.1).sum();
