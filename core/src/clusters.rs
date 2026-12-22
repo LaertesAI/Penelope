@@ -6359,10 +6359,54 @@ that fails before the fix, and run cargo test for the billing module before you 
         // The read calls name an absolute path, so the fake tool never depends on the test's working directory.
         let probe = dir.join("hello.txt").to_string_lossy().to_string();
         let (address, seen) = crate::llm::fake::serve_parallel(vec![
-            // The first call sleeps long enough for three one-second reports with one P: and F:.
-            (200, tool_reply("read", json!({"path": probe.clone()})), 5_000),
+            // The first cluster gets no answer. Only the report rule ends its call, however long three reports take.
+            (200, text_reply("never"), 600_000),
             (200, text_reply("recovered"), 0),
             (200, tool_reply("read", json!({"path": probe.clone()})), 0),
+            (200, text_reply("PASS: recovered"), 0),
+        ]);
+        fake_models(&mut ctx, &address);
+        let zombie = |report_every: u64| json!({
+            "name": "zombie",
+            "workers": [{"name": "worker", "role": "scout", "model": "main"}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"},
+            "report_every": report_every, "stuck_after": 3, "retries": 0, "worktree": false
+        });
+        write_profile(&ctx, "zombie", zombie(1));
+        let first = new_cluster(&ctx, &profile(&ctx, "zombie").unwrap(), "zombie", "do a thing", None, Vec::new(), 0).unwrap();
+        let said = run_cluster(&ctx, &first.id).unwrap();
+        let cause = "repeated report 3 times at P:0/2 F:working";
+        assert!(said.contains("stuck") && said.contains(cause), "{}", said);
+        assert_eq!(load(&ctx, &first.id).unwrap().state.as_str(), "stuck");
+        let stored = fs::read_to_string(cluster_dir(&ctx, &first.id).join("dump.txt")).unwrap();
+        assert!(stored.lines().any(|line| line.strip_prefix("Cause: ") == Some(cause)), "the dump names the cause: {}", stored);
+        // The respawn reads the profile again. Without periodic reports the rule cannot count, so the second cluster may
+        // take any time: on a slow machine it reported three times itself and was stopped too.
+        write_profile(&ctx, "zombie", zombie(0));
+        let said = respawn(&ctx, &first.id, "");
+        let clusters = list(&ctx);
+        assert_eq!(clusters.len(), 2, "a zombie is kept and respawned: {}", said);
+        let old = clusters.iter().find(|c| c.respawned_from.is_empty()).expect("the first cluster is kept");
+        let new = clusters.iter().find(|c| !c.respawned_from.is_empty()).expect("the respawned cluster is kept");
+        assert_eq!((old.state.as_str(), new.state.as_str()), ("killed", "done"), "{}", said);
+        assert_eq!((new.respawns, new.respawned_from.as_str()), (1, old.id.as_str()));
+        assert!(new.task.contains("Cause from the dump:") && new.task.contains(cause), "{}", new.task);
+        assert!(new.task.contains("CAUSE:") && new.task.contains("AT:") && new.task.contains("CLAIMS:-"), "{}", new.task);
+        let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
+        assert!(bodies.iter().any(|body| body.contains(cause)), "the second prompt names the dump cause: {:?}", bodies);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestrate_respawns_a_zombie_by_itself() {
+        let (mut ctx, dir) = ctx();
+        let probe = dir.join("hello.txt").to_string_lossy().to_string();
+        let read = || (200, tool_reply("read", json!({"path": probe.clone()})), 0);
+        let (address, seen) = crate::llm::fake::serve_parallel(vec![
+            // Three equal calls end the first cluster. This cause counts calls, so no clock decides the test.
+            read(), read(), read(),
+            (200, text_reply("recovered"), 0),
+            read(),
             (200, text_reply("PASS: recovered"), 0),
         ]);
         fake_models(&mut ctx, &address);
@@ -6370,7 +6414,7 @@ that fails before the fix, and run cargo test for the billing module before you 
             "name": "zombie",
             "workers": [{"name": "worker", "role": "scout", "model": "main"}],
             "validator": {"name": "check", "role": "judge", "model": "judge"},
-            "report_every": 1, "stuck_after": 3, "retries": 0, "worktree": false
+            "report_every": 0, "stuck_after": 3, "retries": 0, "worktree": false
         }));
         let said = orchestrate(&ctx, "do a thing", Some("zombie"), true).unwrap();
         assert!(said.contains("1 clusters started"), "{}", said);
@@ -6380,12 +6424,10 @@ that fails before the fix, and run cargo test for the billing module before you 
         let new = clusters.iter().find(|c| !c.respawned_from.is_empty()).expect("the respawned cluster is kept");
         assert_eq!((old.state.as_str(), new.state.as_str()), ("killed", "done"), "{}", said);
         assert_eq!((new.respawns, new.respawned_from.as_str()), (1, old.id.as_str()));
-        let stored = fs::read_to_string(cluster_dir(&ctx, &old.id).join("dump.txt")).unwrap();
-        let cause = stored.lines().find_map(|line| line.strip_prefix("Cause: ")).expect("the dump names a cause").to_string();
-        assert!(new.task.contains("Cause from the dump:") && new.task.contains(&cause), "{}", new.task);
-        assert!(new.task.contains("CAUSE:") && new.task.contains("AT:") && new.task.contains("CLAIMS:-"), "{}", new.task);
-        let bodies: Vec<String> = seen.lock().unwrap().iter().map(|s| s.body.to_string()).collect();
-        assert!(bodies.iter().any(|body| body.contains(&cause)), "the second prompt names the dump cause: {:?}", bodies);
+        let cause = cause_from_dump(&ctx, &old.id).expect("the dump names a cause");
+        assert!(cause.starts_with("repeated tool call 3 times: read"), "{}", cause);
+        assert!(new.task.contains(&cause), "{}", new.task);
+        assert_eq!(seen.lock().unwrap().len(), 6, "three calls of the zombie, three of its successor");
         let _ = fs::remove_dir_all(&dir);
     }
 
