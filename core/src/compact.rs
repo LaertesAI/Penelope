@@ -400,7 +400,7 @@ pub fn compact_with_cancel(ctx: &Ctx, history: &[Value], cancel: &AtomicBool) ->
         }
     };
     let mut out = vec![
-        crate::llm::user_message(&format!("{} ({} turns, compacted by Penelope):\n{}", SUMMARY_START, turns, summary)),
+        crate::llm::user_message(&format!("{} ({} turns, compacted by Penelope):\n{}{}", SUMMARY_START, turns, summary, crate::plan::compact_note(ctx))),
         json!({"role": "assistant", "content": SUMMARY_ACK}),
     ];
     out.extend(recent.iter().cloned());

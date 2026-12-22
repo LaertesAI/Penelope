@@ -78,3 +78,22 @@ Caveats:
   through `run` is not blocked from writing there; the signature key is the only guard against that.
 - The context size of a turn is its fullest single step: input, cache creation and cache read tokens. For an API turn
   it is the largest input of one request.
+
+## Who does a step: `penelope route explain "TASK"`
+
+One function (`core/src/delegate.rs`) picks the main turn, a scout, web scouts, workers, a workflow, a cluster or deep
+research. It reads: read or write, number of files, independent parts, expected answer size, web, risk, context already
+loaded, budget left, and the success of the weak model per kind of task (`stats.json`, `scout.kinds`: read, web, run).
+Each rule returns its reason, and the command prints inputs, result, reason and the failure path. When no rule finds a
+clear gain, the main turn does it: one strong model matched the cluster in most tests, and a subagent pays only when it
+reads much and returns little. A failed subagent result (refusal, stub, failed check) goes up exactly one level, to the
+main turn, with the digest of what was read, once (`Ladder`). The brief of a subagent is built by code: goal, area,
+what is known, answer format, byte limit, check.
+
+## Plans
+
+The tool `plan` takes `steps` (id, phase, goal, files, needs, check, size S/M/L, exec main/scout/worker/person) once,
+stores them in `.penelope/plan-steps.json` and answers with waves, the critical path and what to repair: a cycle, an
+unknown id, a missing check, two parallel steps on one file, a step of size L, more than 5 files, several verbs, or a
+step smaller than a tool call. Later calls send `set` (id and state) and get the ready steps back; `show` lists the open
+ones. The compaction adds one line that points to the file. `items` (the flat list) still works.

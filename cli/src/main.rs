@@ -575,6 +575,7 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "route" if args.get(1).map(String::as_str) == Some("explain") => print!("{}", penelope_core::delegate::explain(&ctx, &args[2..].join(" "))),
         "route" => print!("{}", route_text(&ctx)),
         "mode" => {
             match args.get(1) {
@@ -1300,6 +1301,7 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "models" if args.get(1).map(String::as_str) == Some("refresh") => print!("{}", models::refresh_text(&ctx)),
         "models" => {
             let current = providers::of(&ctx.cfg["main"]).map(|p| p.name.to_string());
             let provider = args.get(1).cloned().or(current).unwrap_or_else(|| "claude-cli".to_string());
@@ -1771,7 +1773,7 @@ fn main() {
                 ask::mark_terminal();
                 let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
                 repl(ctx, resumed);
-            } else if let Err(e) = tui::run(ctx, resume) {
+            } else if let Err(e) = { let _ = models::refresh_if_due(&ctx); tui::run(ctx, resume) } {
                 loom::warn(&e);
                 std::process::exit(1);
             }
@@ -2371,6 +2373,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         }
         "cost" => print!("{}", cost::report(ctx)),
         "tools" => print!("{}", tools_table(ctx)),
+        "route" if rest.trim_start().starts_with("explain") => print!("{}", penelope_core::delegate::explain(ctx, rest.trim_start().trim_start_matches("explain"))),
         "route" => print!("{}", route_text(ctx)),
         "agents" => print!("{}", agents::list(ctx)),
         "plugins" => print!("{}", plugins::list(ctx)),

@@ -180,6 +180,8 @@ pub fn is_env_name(text: &str) -> bool {
 /// A friendly label for a model whose name is a slug. The crew panel shows this instead of `claude-haiku-5-5`.
 pub fn known_label(model: &str) -> Option<&'static str> {
     match model.trim().to_lowercase().as_str() {
+        "fable" => Some("Fable"),
+        "claude-fable-5-2" => Some("Fable 5.2"),
         "haiku" => Some("Haiku"),
         "sonnet" => Some("Sonnet"),
         "opus" => Some("Opus"),
@@ -203,8 +205,11 @@ pub fn known_label(model: &str) -> Option<&'static str> {
 pub fn known_price(model: &str) -> Option<(f64, f64)> {
     let m = model.to_lowercase();
     let mut best: Option<(usize, f64, f64)> = None;
-    // Anthropic list prices, read 2026-11-27: https://platform.claude.com/docs/en/about-claude/pricing
-    for (name, i, o) in [("claude-sonnet-5-5", 2.0, 10.0), ("claude-haiku-5-5", 0.1, 0.5),
+    // Anthropic list prices in USD per MTok, read 2026-12-22 on https://platform.claude.com/docs/en/about-claude/pricing
+    // (Haiku 5.5 at prompts up to 100k tokens; above that 0.5 and 2.5). A name that is not listed has no price here.
+    for (name, i, o) in [("claude-fable-5-2", 8.0, 40.0), ("claude-fable-5-1", 10.0, 50.0), ("claude-fable-5", 10.0, 50.0), ("fable", 8.0, 40.0),
+                         ("claude-opus-5-6", 4.0, 20.0), ("claude-sonnet-5-6", 2.0, 10.0),
+                         ("claude-sonnet-5-5", 2.0, 10.0), ("claude-haiku-5-5", 0.1, 0.5),
                          ("mimo-v2.6", 0.14, 0.28), ("deepseek-v4.1", 0.15, 0.6),
                          ("glm-5.3", 0.2, 0.8), ("qwen3.8", 0.2, 0.6), ("kimi-k3", 0.6, 2.5), ("sonnet", 2.0, 10.0),
                          // Older families keep their own list prices; the longest matching name wins.
@@ -610,7 +615,7 @@ pub fn cached_models(ctx: &Ctx, provider: &str) -> Vec<ModelInfo> {
     v["models"].as_array().map(|a| a.iter().filter_map(info).collect()).unwrap_or_default()
 }
 
-fn save_models(ctx: &Ctx, provider: &str, list: &[ModelInfo]) {
+pub(crate) fn save_models(ctx: &Ctx, provider: &str, list: &[ModelInfo]) {
     let path = model_file(ctx, provider);
     if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
     let models: Vec<Value> = list.iter().map(|m| json!({"id": m.id, "label": m.label, "efforts": m.efforts})).collect();
@@ -630,8 +635,8 @@ pub fn static_models(provider: &str) -> Vec<ModelInfo> {
     }]).unwrap_or_default()
 }
 
-fn chat_model(provider: &str, value: &Value, id: &str) -> bool {
-    if let Some(kind) = value["type"].as_str() { if kind != "chat" { return false; } }
+pub(crate) fn chat_model(provider: &str, value: &Value, id: &str) -> bool {
+    if let Some(kind) = value["type"].as_str() { if kind != "chat" && kind != "model" { return false; } }
     let lower = id.to_lowercase();
     let skip = ["embedding", "embed-", "embed_", "tts", "whisper", "dall-e", "moderation", "transcribe", "speech", "sora", "image-", "audio-",
                 "davinci", "babbage", "curie", "ada-", "text-"];

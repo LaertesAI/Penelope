@@ -627,6 +627,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
 
     match result {
         Ok(r) => {
+            crate::delegate::note_scout(ctx, &task, !crate::delegate::classify(&task, &r.text).is_some());
             crate::cost::record(ctx, "scout", &used_model_name, r.tokens_in, r.tokens_out);
             bump_stats(ctx, |e| {
                 *e = json!({"tasks": e["tasks"].as_u64().unwrap_or(0) + 1, "failed": e["failed"].as_u64().unwrap_or(0),
@@ -638,6 +639,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
                     cut_lines(&crate::tools::guard(ctx, &r.text), REPORT_LINES))
         }
         Err(e) => {
+            crate::delegate::note_scout(ctx, &task, false);
             bump_stats(ctx, |s| s["failed"] = json!(s["failed"].as_u64().unwrap_or(0) + 1));
             format!("the scout failed: {}", e)
         }
