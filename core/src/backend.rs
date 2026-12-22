@@ -3011,8 +3011,8 @@ done
         }
         let shaped = crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len());
         let (tools, system) = crate::calibrate::shape_tools(&shaped, full, crate::modes::compose(ctx, crate::calibrate::rules_for(ctx)));
-        // The skills installed on this PC stand in the system prompt of a turn too.
-        let system = format!("{}{}", system, crate::plugins::skill_index_compact(ctx));
+        // The instructions, skills and memory lines of this PC stand in the system prompt of a turn too.
+        let system = [system, crate::context::project_instructions(ctx), crate::plugins::skill_index_compact(ctx), crate::context::memory_digest(ctx)].join("\n\n");
         history_limit + crate::compact::overhead_tokens(&system, &tools) * 100 / percent + 50
     }
 
