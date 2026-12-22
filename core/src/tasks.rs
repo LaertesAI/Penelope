@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const STATES: &[&str] = &["ready", "running", "blocked", "done", "failed"];
 /// The profile marker of the factory that ticks the board. It has no profile file, and a profile name never holds an
@@ -433,13 +433,12 @@ fn finish(ctx: &Ctx, card: &Card, result: Result<String, String>, tick: &mut Tic
 /// thing the run did, from the log of the run.
 fn heartbeat_loop(ctx: &Ctx, id: &str, stop: &AtomicBool, every: u64) {
     let every = Duration::from_secs(every.max(1));
-    let tick = Duration::from_millis(50);
-    let mut waited = Duration::ZERO;
+    // The clock measures the wait. A sum of the 50 ms naps runs slow on a loaded machine, where one nap takes far longer.
+    let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(tick);
-        waited += tick;
-        if waited < every { continue; }
-        waited = Duration::ZERO;
+        std::thread::sleep(Duration::from_millis(50));
+        if last.elapsed() < every { continue; }
+        last = Instant::now();
         let step = fs::read_to_string(log_path(ctx, id)).map(|t| last_step(&t)).unwrap_or_default();
         let _ = update(ctx, id, |c| {
             if c.state != "running" { return Ok(()); }
@@ -1117,8 +1116,13 @@ mod tests {
         let beats = std::sync::Mutex::new((0u64, 0u64));
         let slow = |ctx: &Ctx, card: &Card| -> Result<String, String> {
             let first = get(ctx, &card.id).unwrap().heartbeat;
-            std::thread::sleep(Duration::from_millis(2300));
-            let later = get(ctx, &card.id).unwrap().heartbeat;
+            // Waits for the beat itself, with room for a loaded machine; one beat is due after one second.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut later = first;
+            while later <= first && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                later = get(ctx, &card.id).unwrap().heartbeat;
+            }
             *beats.lock().unwrap() = (first, later);
             Ok("done".to_string())
         };

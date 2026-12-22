@@ -247,8 +247,12 @@ fn a_run_passes_while_other_processes_write_into_the_penelope_folder() {
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("inbox.jsonl")) {
                     let _ = f.write_all(format!("{}\n", json!({"id": format!("x{}", n), "at": n, "kind": "note", "title": "t", "text": "t", "read": true})).as_bytes());
                 }
-                if let Ok(text) = std::fs::read_to_string(root.join("factories.json")) {
-                    if !text.is_empty() { let _ = std::fs::write(root.join("factories.json"), text); }
+                // As another `penelope` process does it: under the lock of the registry, with an atomic write. Without
+                // the lock this thread can put back the text from before the run was counted.
+                if let Ok(_lock) = penelope_core::fslock::Lock::take(&root, "factories.lock") {
+                    if let Ok(text) = std::fs::read_to_string(root.join("factories.json")) {
+                        let _ = penelope_core::fslock::write_atomic(&root.join("factories.json"), text.as_bytes());
+                    }
                 }
                 n += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));

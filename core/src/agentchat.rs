@@ -2859,7 +2859,8 @@ mod tests {
         assert!(events.iter().any(|e| e.contains("Triangulation:")), "expected Triangle route notice: {events:?}");
         assert!(dir.join(".penelope/blobs/eins").is_dir(), "expected auto-created .penelope/blobs/eins sandbox");
         let reqs = seen.lock().unwrap();
-        let sys_str = reqs[0].body.to_string();
+        // The text is JSON, so a `\` of a Windows path stands there twice.
+        let sys_str = reqs[0].body.to_string().replace("\\\\", "/");
         assert!(sys_str.contains(".penelope/blobs/eins"), "system prompt should confine Blob to sandbox: {sys_str}");
         let _ = fs::remove_dir_all(&dir);
     }

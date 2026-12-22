@@ -849,7 +849,7 @@ mod tests {
         assert!(same_process(me, None), "a marker without a start leaves the id alone to decide");
         assert!(!same_process(4_000_000_000, None));
         let start = pid_start(me);
-        if cfg!(any(target_os = "linux", windows)) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(start.is_some(), "the start of this process can be read");
             assert_eq!(pid_start(me), start, "it does not change");
             assert!(same_process(me, start));
@@ -1065,7 +1065,10 @@ mod tests {
                         let body: Value = serde_json::from_str(&fs::read_to_string(e.path()).unwrap()).unwrap();
                         assert_eq!(body["kind"], "questions");
                         assert!(body["deadline"].as_u64().unwrap() > now_secs());
-                        fs::write(d2.join(format!("{}.ans", id)), answers_file(&[Answer::chosen("beta")])).unwrap();
+                        // Renamed into place: an empty answer file means a closed dialog, so a half written one must not be seen.
+                        let tmp = d2.join(format!("{}.part", id));
+                        fs::write(&tmp, answers_file(&[Answer::chosen("beta")])).unwrap();
+                        fs::rename(&tmp, d2.join(format!("{}.ans", id))).unwrap();
                         return;
                     }
                 }

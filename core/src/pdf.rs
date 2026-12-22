@@ -413,7 +413,9 @@ mod tests {
     use super::*;
 
     fn minimal_test_pdf(lines: &[&str]) -> Vec<u8> {
-        let mut stream = String::from("BT /F1 12 Tf 72 720 Td ");
+        // `TL` sets the line height and the page names its font, as in every real PDF. Without them all lines lie on
+        // each other, and the pdftotext of the Windows runner mixes their letters.
+        let mut stream = String::from("BT /F1 12 Tf 14 TL 72 720 Td ");
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 stream.push_str("T* ");
@@ -425,7 +427,7 @@ mod tests {
         format!(
             "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
              2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
-             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >> endobj\n\
              4 0 obj << /Length {} >>\nstream\n{}\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
             stream.len(),
             stream

@@ -97,6 +97,13 @@ pub fn shell(command: &str) -> Command {
     c
 }
 
+/// A path relative to the project, with `/` on every system. The keys of the project graph, git and the text the
+/// model reads all use `/`, and Windows accepts it when the path is opened.
+pub fn slash_path(rel: &std::path::Path) -> String {
+    let text = rel.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
 /// One word for the line of `shell`: single quotes for sh, double quotes for cmd.
 ///
 /// cmd keeps everything between double quotes as one word, so `&`, `|` and `>` inside lose their meaning. A double

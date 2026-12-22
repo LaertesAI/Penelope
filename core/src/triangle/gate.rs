@@ -502,6 +502,8 @@ AttributeError: 'bool' object has no attribute 'is_set'"#;
         // Even if the planner echoes a shell check command into module_integration_test on .py,
         // `run_module_gate_with_check` validates Python syntax and defers execution to `external_check_cmd`.
         std::fs::write(dir.join("ok.py"), "def f():\n    return 1\n").unwrap();
+        // A file, because `cmd` on Windows does not know the single quotes of `python3 -c '...'`.
+        std::fs::write(dir.join("check_ok.py"), "import ok\nassert ok.f() == 1\n").unwrap();
         let py_skel = ModuleSkeleton {
             file_path: "ok.py".into(),
             header_imports: String::new(),
@@ -510,7 +512,7 @@ AttributeError: 'bool' object has no attribute 'is_set'"#;
             rules: String::new(),
             module_integration_test: "python3 -m unittest test_ok.py".into(),
         };
-        let py_pass = run_module_gate_with_check(&dir, &py_skel, Some("python3 -c 'import ok; assert ok.f() == 1'"));
+        let py_pass = run_module_gate_with_check(&dir, &py_skel, Some("python3 check_ok.py"));
         assert!(py_pass.passed, "external check must bypass shell string in module_integration_test: {}", py_pass.output);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -227,6 +227,7 @@ pub mod win {
     /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     const PER_MONITOR_V2: isize = -4;
 
+    #[link(name = "user32")]
     extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn SetCursorPos(x: i32, y: i32) -> i32;

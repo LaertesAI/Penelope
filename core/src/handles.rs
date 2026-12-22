@@ -1611,7 +1611,8 @@ mod tests {
         let (sens, ..) = new(&c, "mcp_call", 0, 2, "SENSITIVE-nodisk-0123456789");
         let (web, ..) = new(&c, "fetch", 0, 1, "WEBTEXT-nodisk-0123456789");
         // The text of a handle with C >= 2 is kept in one private file per handle below gates/handles/, and nowhere else.
-        let table_dir = c.root.join("gates").join("handles");
+        // `d` is the canonical path; the temp folder of macOS is a link, so the table folder needs the same spelling.
+        let table_dir = std::fs::canonicalize(c.root.join("gates").join("handles")).unwrap();
         let elsewhere = |needle: &str| files_below(&d).iter().filter(|f| !f.starts_with(&table_dir))
             .any(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains(needle)).unwrap_or(false));
         assert!(!elsewhere("SECRETVALUE-nodisk"), "C=3 text is on the disk outside gates/handles");

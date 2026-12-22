@@ -321,7 +321,7 @@ fn copy_files(root: &Path) -> Option<Vec<String>> {
                 walk(root, &path, out, bytes)?;
             } else if let Ok(rel) = path.strip_prefix(root) {
                 *bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push(rel.to_string_lossy().to_string());
+                out.push(crate::platform::slash_path(rel));
                 if out.len() > MAX_COPY_FILES || *bytes > MAX_COPY_BYTES {
                     return None;
                 }

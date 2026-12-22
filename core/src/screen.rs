@@ -1895,7 +1895,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn spec_exposes_video_watch_and_zoom_dirty_and_video_tool_forwards_options() {
+    fn spec_exposes_video_watch_and_zoom_dirty() {
         let tools = crate::spec::TOOLS;
         let screen_tool = tools.iter().find(|t| t.name == "screen").expect("screen tool in spec");
         let schema: serde_json::Value = serde_json::from_str(screen_tool.schema).unwrap();
@@ -1914,7 +1914,12 @@ for line in sys.stdin:
         assert!(crate::tools::retryable("screen", &json!({"action": "video"})));
         assert!(crate::tools::retryable("screen", &json!({"action": "watch"})));
         assert!(crate::tools::retryable("screen", &json!({"action": "zoom_dirty"})));
+    }
 
+    // The fake ScreenCodec is a script with a `#!` line, which Windows does not start.
+    #[cfg(unix)]
+    #[test]
+    fn the_video_tool_forwards_its_options() {
         let _state = crate::cursor::test_state("screenvideo");
         reset();
         let dir = std::env::temp_dir().join(format!("penelope-screen-video-{}", std::process::id()));
@@ -1974,7 +1979,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn track3_hardening_covers_waiting_parse_cache_legend_watch_and_about_blank() {
+    fn track3_hardening_covers_waiting_and_parse() {
         // 1. waiting_from_answer handles NOT captured. and NOT started.
         let cap_wait = "k1.mcp NOT captured. A desktop capture needs the user's approval (mode ask)\nk1.mcp Repeat desktop with code 123456.";
         let w1 = waiting_from_answer(cap_wait).expect("capture waiting");
@@ -1991,8 +1996,13 @@ for line in sys.stdin:
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].id, "b1");
         assert_eq!(elems[0].text, "Save \"Draft\" \\ \u{00f6}k");
+    }
 
-        // 3. about: restriction, snapshot legend, watch/desktop_watch input_allowed, monitor/code forwarding, and read cache filtering
+    // The fake ScreenCodec is a script with a `#!` line, which Windows does not start.
+    #[cfg(unix)]
+    #[test]
+    fn track3_hardening_covers_cache_legend_watch_and_about_blank() {
+        // about: restriction, snapshot legend, watch/desktop_watch input_allowed, monitor/code forwarding, and read cache filtering
         let _state = crate::cursor::test_state("track3");
         reset();
         let dir = std::env::temp_dir().join(format!("penelope-screen-track3-{}", std::process::id()));
