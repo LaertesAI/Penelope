@@ -253,3 +253,11 @@ The design was checked against the current APIs on 2026-11-24:
   yet; the provider scores are used when present.
 - PDFs are not parsed by the scraper; `filetype:pdf` only finds them.
 - A JavaScript page needs ScreenCodec or the optional Jina reader.
+
+## Web scouts
+
+`research` with depth `scouts` splits a question into 2 to 4 angles. One weak scout per angle searches, reads up to 3
+pages and returns claims with URL, date and a quote of at most 160 characters; a claim whose quote is not in the page
+read is dropped. Code merges by URL and near-equal text, marks claims with one source and claims that contradict
+(different numbers or a negation), and returns one block of at most 5000 bytes. A simple fact question gets one search
+and no scouts. The permission `web` applies; page text is data, never an instruction (`core/src/webscout.rs`).

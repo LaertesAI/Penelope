@@ -582,6 +582,14 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
         return format!("the scout model is {} 1, a Laertes family in training. Choose a hosted model: penelope provider use NAME --role scout.", family);
     }
     let (task, _) = crate::tools::guard_count(ctx, task);
+    let cancel = crate::modes::current_cancel();
+    let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+    let Some(_slot) = crate::governor::acquire(&ctx.cfg, crate::governor::Kind::Agent, &crate::governor::session_of(ctx), &task, &stop, &mut |place| {
+        crate::crew::set(ctx, "scout", "scout", primary, &format!("waiting, number {} in the queue", place));
+    }) else {
+        return "the scout failed: stopped while it waited for a free place".to_string();
+    };
+    let _inside = crate::governor::adopt(true);
     let start = std::time::Instant::now();
     let mut used_model_name = primary["model"].as_str().unwrap_or("?").to_string();
     let primary_is_api = crate::llm::is_api(primary["kind"].as_str().unwrap_or("claude-cli"));
@@ -619,6 +627,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
 
     match result {
         Ok(r) => {
+            crate::delegate::note_scout(ctx, &task, !crate::delegate::classify(&task, &r.text).is_some());
             crate::cost::record(ctx, "scout", &used_model_name, r.tokens_in, r.tokens_out);
             bump_stats(ctx, |e| {
                 *e = json!({"tasks": e["tasks"].as_u64().unwrap_or(0) + 1, "failed": e["failed"].as_u64().unwrap_or(0),
@@ -630,6 +639,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
                     cut_lines(&crate::tools::guard(ctx, &r.text), REPORT_LINES))
         }
         Err(e) => {
+            crate::delegate::note_scout(ctx, &task, false);
             bump_stats(ctx, |s| s["failed"] = json!(s["failed"].as_u64().unwrap_or(0) + 1));
             format!("the scout failed: {}", e)
         }

@@ -59,6 +59,7 @@ pub fn command(cfg: &Value) -> Command {
     };
     let mut cmd = Command::new(program);
     scrub(&mut cmd);
+    crate::governor::mark_child(&mut cmd);
     cmd
 }
 

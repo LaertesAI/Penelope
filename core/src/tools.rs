@@ -818,10 +818,16 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
 /// Errors that may go away when the same call is repeated: a timeout, a closed pipe, a busy port, a server that is
 /// still starting. A refusal by a person, a missing argument or a missing file is not transient.
 pub fn transient(text: &str) -> bool {
-    let t = text.to_lowercase();
-    ["timeout", "timed out", "no answer", "connection", "connect", "temporar", "try again", "rate limit", "429", "502",
-     "503", "504", "reset", "broken pipe", "still starting", "busy", "locked", "not ready", "eof"]
-        .iter().any(|m| t.contains(m))
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Whole words: `line 5021`, `disconnected` and `preset` are no reason to call again.
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\b(timeout|timed out|no answer|connect(ion|ing)?|temporar(y|ily)|try again|429|50[234]|reset|broken pipe|still starting|busy|locked|not ready|(unexpected )?eof)\b").unwrap()).is_match(text)
+        || rate_limited(text)
+}
+
+/// The other side asked for fewer calls. A repeat after 200 ms only adds to the count.
+fn rate_limited(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\b(429|rate.?limit(ed|s)?|too many requests)\b").unwrap()).is_match(text)
 }
 
 /// Tools that may be called again without a second effect. A write, an edit, a commit, a shell command, a click or a
@@ -873,7 +879,8 @@ fn retry_loop(mut call: impl FnMut() -> Result<String, String>, name: &str, args
             if !again {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)));
+            let wait = if cfg!(test) { 1 } else if rate_limited(&last) { 1500 * (2 * attempt as u64 + 1) } else { 200 * (attempt as u64 + 1) };
+            std::thread::sleep(std::time::Duration::from_millis(wait));
         }
     }
     (last, false)

@@ -142,7 +142,7 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 - DuckDuckGo's HTML page refused automated searches after 2 queries. The search tool of the claude command took 15 s per query.
 - `grep` with `regex: true` reads one line at a time, so a pattern cannot span 2 lines.
 - `undo` keeps the last 50 changes of `write` and `edit`. A change that `run` or a job made cannot be undone.
-- A background job has no limit for time or for the size of its output file. At most 8 jobs run at once.
+- A background job has no limit for time or for the size of its output file. How many run at once follows the hardware (`core/src/governor.rs`).
 - Background jobs read `/proc` and send signals with the `kill` command, so they work on Linux only.
 - Each of the 4 tools of 0.10.0 has 1 real turn. The answer text of `undo` was shortened after its turn.
 - A lesson is written by the weaker model and is not checked. A wrong lesson stays until `penelope memory unravel` takes it back.

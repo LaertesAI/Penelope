@@ -38,6 +38,8 @@ penelope auth                 the login status of Claude and the providers
 penelope auth verify [ROLE]   one real request per model setting (main, weak or scout)
 penelope audit                look for keys and plain-http leaks in the settings folder
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
+penelope models refresh      fetch the model lists of all configured providers now (see PROVIDERS.md)
+penelope route explain "TASK"  who would do the task (main, scout, workers, ...) and why
 penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json; `laertes` answers "Laertes servers are not active yet" until `laertes_server.enabled` is true (docs/CLOUD.md)
 penelope stats                how much tool output the weaker model kept away from the main model
@@ -54,6 +56,7 @@ penelope check [TEST [--run CMD] [--module CMD]] | check best TEST [N] [--files 
                               run a reproduction test on the original code and on the change; best-of-N tries your change first, then the smallest passing model fix
 penelope undo                 take back the last change that the tools write or edit made to a file
 penelope allow [list|clear]   confirmed shell commands for this project (values are masked)
+penelope limits               what this PC carries at once (subagents, builds, jobs), what runs and what waits
 penelope jobs                 list the background jobs of this folder
 penelope jobs stop N          end background job N
 penelope hooks                list the hooks of config.json

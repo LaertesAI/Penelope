@@ -64,11 +64,10 @@ impl Default for RunOptions {
     }
 }
 
-/// The default number of parallel agents from the machine, not from a wish: half the CPUs, at most 4, and at most
-/// one agent per 1.5 GB of available memory. On the owner's machine the memory bound is the one that matters.
+/// The default number of parallel agents from the machine, not from a wish: the slots of `governor.rs`, at most 6, and
+/// at most one agent per 1.5 GB of available memory. On the owner's machine the memory bound is the one that matters.
 pub fn default_max_parallel() -> usize {
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let by_cpu = (cpus / 2).max(1).min(4);
+    let by_cpu = crate::governor::limits_for(&crate::governor::machine()).agents.min(6);
     let free_gb = fs::read_to_string("/proc/meminfo").ok()
         .and_then(|text| text.lines().find(|l| l.starts_with("MemAvailable:"))
             .and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<u64>().ok()))
@@ -429,7 +428,15 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
     let mut kept = Value::Null;
     // `agent: "NAME"` (or `blob:`) gives the step to a stored blob: its folder, its model, its rights and its memory.
     let blob = opts.get("agent").or_else(|| opts.get("blob")).map(|v| v.to_string().trim().to_string()).filter(|s| !s.is_empty());
+    let stopped = || cancel.load(Ordering::SeqCst) || stop_path.is_file();
+    let slot_label = if label.is_empty() { prompt.to_string() } else { label.clone() };
+    let slot = crate::governor::acquire(&ctx.cfg, crate::governor::Kind::Agent, &format!("workflow {}", st.id), &slot_label, &stopped,
+        &mut |place| st.emit("step_waiting", json!({"key": k, "label": label, "phase": step_phase, "place": place})));
     let text = match (|| -> Result<String, String> {
+        if slot.is_none() {
+            return Err("workflow stopped".to_string());
+        }
+        let _inside = crate::governor::adopt(true);
         if let Some(name) = blob {
             if worktree {
                 return Err("agent and worktree do not go together: a blob works in its own folder".to_string());
@@ -622,7 +629,9 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let phases_snap = st.phases.clone();
             let spent_eur = st.spent_eur;
             let spent_tokens = st.spent_tokens;
+            let nested = crate::governor::inside();
             handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
+                let _outer = crate::governor::adopt(nested);
                 let res = (|| -> Result<Value, String> {
                     let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
                     finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
@@ -736,7 +745,9 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let agents_done = agents_done.clone();
             let phases_snap = phases_snap.clone();
             let default_phase = default_phase.clone();
+            let nested = crate::governor::inside();
             handles.push(std::thread::spawn(move || -> Result<Vec<(String, String, String, Value)>, String> {
+                let _outer = crate::governor::adopt(nested);
                 let mut out = Vec::new();
                 let mut current = item;
                 for (stage_idx, (template, model, effort, schema, opts)) in specs.into_iter().enumerate() {
@@ -2044,7 +2055,7 @@ mod tests {
     #[test]
     fn the_default_parallel_limit_comes_from_the_machine_and_stays_small() {
         let n = default_max_parallel();
-        assert!((1..=4).contains(&n), "{}", n);
+        assert!((1..=6).contains(&n), "{}", n);
     }
 
     #[test]

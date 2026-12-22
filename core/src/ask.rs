@@ -475,7 +475,19 @@ pub fn pid_start(pid: u32) -> Option<u64> {
     {
         win::start(pid)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        // `struct proc_bsdinfo` of <sys/proc_info.h>: 136 bytes, the start time (seconds, microseconds) fills the last 16.
+        extern "C" {
+            fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+        }
+        const PROC_PIDTBSDINFO: i32 = 3;
+        let mut info = [0u64; 17];
+        // SAFETY: the buffer is 136 bytes, aligned to 8, and the call writes at most `size` bytes.
+        let n = unsafe { proc_pidinfo(pid as i32, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), 136) };
+        (n == 136).then(|| info[15] * 1_000_000 + info[16])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
         None

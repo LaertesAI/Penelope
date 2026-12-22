@@ -27,8 +27,8 @@ The model screen and `penelope models` ask the provider instead of relying only 
 - OpenAI-compatible addresses: `GET BASE/models`, with `Authorization: Bearer KEY` when a key is set. OpenCode Go's
   endpoint is public; the other entries need their key.
 - Anthropic: `GET BASE/v1/models`, with `x-api-key` and `anthropic-version`.
-- `claude-cli`: there is no list endpoint behind the subscription command, so the three built-in aliases (`sonnet`,
-  `opus`, `haiku`) stay static.
+- `claude-cli`: there is no list endpoint behind the subscription command. The aliases `fable`, `opus`, `sonnet` and
+  `haiku` always follow the provider; Penelope only starts the unmodified `claude` command and never reads its login.
 - The answer is cached at `.penelope/models/<provider>.json`. The picker shows the cache at once and refreshes it in
   the background; when the provider does not answer, the cache or the static catalog stays in place and the screen
   names the source.
@@ -257,3 +257,15 @@ After 2 turns it reads all files below `.penelope` and finds the key in none of 
 - The history file `sessions/ID.history.json` holds the blocks of the model as they came, without the privacy filter.
   The provider needs these blocks back unchanged in the next request. Requests and tool results in that file passed the filter before.
 - A session keeps its wire format: one stored as `openai` cannot go on as `anthropic` or through the `claude` command.
+
+## Automatic model updates
+
+`core/src/models.rs` merges the built-in table, the list each provider reports and the person's own entries (roles in
+the config, `models.PROVIDER` lists). The reports are fetched in the background at most once per 24 hours and by
+`penelope models refresh`: Anthropic `GET /v1/models` with paging, OpenAI-compatible `GET /models`, the local lists of
+Ollama and LM Studio, OpenRouter with prices. The cache is `~/.penelope/models-cache.json` (time, source, atomic write,
+4 s timeout); offline keeps the old list. A model is marked new for 14 days, a vanished one is marked gone and never
+removed from the config. Embedding, audio, image and moderation models are left out. A newer model of the same family
+comes as a hint; Penelope never switches the chosen model. The desktop calls `models::state(ctx)` and
+`models::refresh(ctx)`. Prices come only from the official documentation (2026-12-22: Fable 5.2 8/40, Opus 5.5 4/20,
+Sonnet 5.5 2/10, Haiku 5.5 0.1/0.5 USD per MTok); a model without a documented price shows as unknown.

@@ -173,6 +173,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 Err(e) => Err(e),
             }
         }
+        "research" if a["depth"].as_str() == Some("scouts") => Ok(crate::webscout::run(ctx, &s("question"))),
         "research" => Ok(crate::research::run(ctx, &s("question"), a["depth"].as_str().unwrap_or("standard"),
                                                a["max_pages"].as_u64().unwrap_or(4) as usize, a["recency"].as_str().unwrap_or(""))),
         "deep_research" => Ok(crate::deepresearch::run_tool(ctx, &s("question"), a["max_rounds"].as_u64())),
@@ -251,7 +252,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             crate::lsp::tool(ctx, &args).map(|text| tools::guard(ctx, &text))
         }
         "ask_user" => Ok(tools::ask_user_args(ctx, a)),
-        "plan" => Ok(tools::plan(ctx, &a["items"])),
+        "plan" => Ok(crate::plan::tool(ctx, a)),
         "run_detail" => Ok(tools::run_detail(ctx, a["id"].as_u64().unwrap_or(0), &s("pattern"))),
         "fetch" => Ok(tools::fetch(ctx, &s("url"), &s("question"))),
         "memory_go" => Ok(tools::guard(ctx, &tools::memory_go(ctx, &s("query")))),

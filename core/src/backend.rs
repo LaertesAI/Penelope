@@ -226,9 +226,9 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 1. Use the tool run for every shell command. Long output comes back condensed by a weaker model. Ask run_detail for raw lines only when you need them. \
 {} \
 3. Use read (or nostos_fetch for several files) before changing code, then multi_edit for changes across multiple files in one call, edit for one file, or write for a whole new file. A change waits for the user's yes.{tests} \
-4. Call plan only when the user asks for a plan or for large multi-phase refactors (>5 files); skip plan for focused coding tasks. \
+4. Plan only above 3 tool calls. Do 1 to 3 files yourself; scout for many files or the web; workers for parts with no shared file. \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are already in context; call memory_go only when you need older details. \
-6. To look at a web page as it is drawn or at a picture use the tool screen, never a screenshot of the terminal. It drives ScreenCodec and moves Penelope's cursor before a click; cursor moves her pointer without a click. \
+{screen} \
 7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
 9. When a fixed command would save steps next time, write it as a tool with tool_new; a call runs through run and asks like run. To create a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides before anything is registered. \
@@ -239,7 +239,7 @@ a capability no connected tool has: tool_search, then mcp_install with the best 
 no filler narration before tool calls (call them directly), never echo raw tool output or diffs, prefer short bullets, no em dashes, no filler opening and no closing offer. \
 12. Git goes through branches and pull requests only: never push to main, never create a remote to be able to push, and push or open a pull request only when the person asked for it in this very turn. \
 When a fact is missing, say so; never invent a number or a source. \
-Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen only when the user asks for GUI/browser/image/video, never for git/file tasks): \
+Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen as rule 6 says, never for git or file tasks): \
 Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
 Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
 Triangle Protocol (check active status in host runtime context; route tasks to cheaper/specialized models when active): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
@@ -247,7 +247,7 @@ Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find,
 Blobs, Agents, Teams & Mesh: agent, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
 Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
 Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec: computer, screen, cursor.{plan}{check}", look, cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+ScreenCodec: computer, screen, cursor.{plan}{check}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
 }
 
@@ -467,7 +467,10 @@ fn screen_wanted(cfg: &Value, user: &str) -> bool {
     let text = typed.to_lowercase();
     ["screen", "bildschirm", "browser", "website", "webseite", "web page", "webpage", "site", "url", "link", "page", "navigate", "visit", "http", "www.",
      "click", "klick", "cursor", "mouse", "maus", "desktop", "window", "fenster", "picture", "image", "bild", "foto", "photo", "seite", "tab ", "scroll",
-     "look at", "schau", "zeig", "tippe", "drücke", "drücken", "öffne", "oeffne", "open "]
+     "look at", "schau", "zeig", "tippe", "drücke", "drücken", "öffne", "oeffne", "open ",
+     "schau dir", "anschauen", "ansehen", "sieht aus", "sieht das aus", "sieht es aus", "sehen aus", "screenshot", "aussehen", "looks", "look like", "oberfläche", "oberflaeche", "layout", " ui ", "ui-", " gui ", "frontend",
+     "darstellung", "visuell", "visual", "localhost", "127.0.0.1", "[::1]", "mockup", "webapp", "web app", "dashboard", "popup",
+     "button", "knopf", "menü", "menu", "app ", "programm", "login", "anmeld", "capture", "snapshot", "pdf", "video"]
         .iter().any(|k| text.contains(k))
 }
 
@@ -525,8 +528,8 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         }
     }
     let sc_cmd = ctx.cfg["screencodec"]["command"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).or_else(|| which("screencodec-mcp"));
-    let desktop = ctx.cfg["screencodec"]["desktop"].as_str().unwrap_or("off");
-    let desktop_input = ctx.cfg["screencodec"]["desktop_input"].as_str().unwrap_or("off");
+    let desktop = crate::screenstate::desktop(ctx).word();
+    let desktop_input = crate::screenstate::desktop_input(ctx).word();
     let interactive_confirm = std::env::var_os("PENELOPE_APPROVE_DIR").is_some()
         || std::env::var_os("PENELOPE_ASK_DIR").is_some()
         || ctx.cfg["screencodec"]["confirm"].as_bool() == Some(true)
@@ -749,6 +752,8 @@ impl Chat {
             chat.session = None;
         }
         chat.turns = entry["turns"].as_u64().unwrap_or(0);
+        // A resumed chat keeps the screen tools it had, so the claude backend does not need a second attempt.
+        chat.screen_used = entry["screen_used"].as_bool().unwrap_or(false);
         chat.input_tokens = entry["in"].as_u64().unwrap_or(0);
         chat.output_tokens = entry["out"].as_u64().unwrap_or(0);
         chat
@@ -1262,6 +1267,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 if let Some(id) = &self.session {
                     let eur = (crate::cost::total_eur(ctx) - eur_turn_start).max(0.0);
                     let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                    if self.screen_used {
+                        let _ = crate::sessions::set_flag(ctx, id, "screen_used");
+                    }
                 }
             }
         }
@@ -1812,7 +1820,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         }
                     }
                 } else if allowed_names.iter().any(|n| n == &call.name) || hidden_screen.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
-                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip" | "triangle_build") {
+                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "unzip" | "triangle_build") {
+                        // `run` keeps the cache: every hit checks the time stamp of its file, so a file the command changed is read again.
                         read_cache.borrow_mut().clear();
                     }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)
@@ -2205,7 +2214,7 @@ case "$*" in *'"screencodec"'*) mode=ok;; *) mode=call;; esac
 while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply_$mode; done
 "#);
         let (mut ctx, dir) = fake_claude_with("screen", Some(&body));
-        ctx.cfg["screencodec"] = json!({"command": dir.join("claude").to_string_lossy()});
+        ctx.cfg["screencodec"] = json!({"command": dir.join("claude").to_string_lossy(), "desktop": "off"});
         let mut chat = Chat::new();
         assert_eq!(chat.turn_with(&ctx, "Fix the failing parser test", "", &mut |_| {}).unwrap(), "ok");
         let started = spawns(&dir);
@@ -2468,11 +2477,33 @@ done
     }
 
     #[test]
+    fn the_screen_trigger_catches_german_and_english_looks_and_a_resumed_chat_keeps_the_screen() {
+        let cfg = json!({});
+        for text in ["Schau dir die Oberfläche an", "Mach einen Screenshot davon", "Wie sieht das aus?", "Klick auf Speichern", "Öffne das Fenster", "Check localhost:3000 in the browser",
+                     "Does the layout look right on http://127.0.0.1:8080?", "Prüfe das Frontend visuell"] {
+            assert!(screen_wanted(&cfg, text), "{}", text);
+        }
+        for text in ["Fix the failing unit test", "Refactor the parser and add a guide for the module", "Benenne die Funktion um"] {
+            assert!(!screen_wanted(&cfg, text), "{}", text);
+        }
+        let (ctx, dir) = fake_claude_with("screenresume", None);
+        crate::sessions::record(&ctx, "sr1", "look at the page", 1, (1, 1)).unwrap();
+        crate::sessions::set_flag(&ctx, "sr1", "screen_used").unwrap();
+        let entry = crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == "sr1").unwrap();
+        assert!(Chat::resume(&ctx, &entry).screen_used, "the flag survives a resume");
+        crate::sessions::record(&ctx, "sr2", "fix a test", 1, (1, 1)).unwrap();
+        let other = crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == "sr2").unwrap();
+        assert!(!Chat::resume(&ctx, &other).screen_used);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chat_and_agents_modes_get_no_plugin_server_and_no_screencodec_tool_and_work_gets_both() {
         let root = std::env::temp_dir().join(format!("penelope-extra-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut ctx = crate::config::load(&root);
         ctx.cfg["screencodec"]["command"] = json!("/bin/true");
+        ctx.cfg["screencodec"]["desktop"] = json!("off");          // a desktop on ask goes through Penelope's screen tool, not straight to the command
         // An http server needs no probe; a stdio server that lists no tools is kept out by the tool scan.
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("mcp.json"), json!({"servers": {"db": {"type": "http", "url": "https://db.example/mcp", "allow": true}}}).to_string()).unwrap();
@@ -2500,6 +2531,7 @@ done
         // Desktop capture/input/confirm gating must NOT attach screencodec directly (must route through Penelope's screen tool).
         let mut desk_ctx = ctx.clone();
         desk_ctx.cfg["screencodec"]["desktop"] = json!("ask");
+        assert!(build("work").0["screencodec"].is_object());
         let (mut s_desk, mut a_desk) = (json!({}), Vec::new());
         extra_servers(&desk_ctx, &mut s_desk, &mut a_desk, true);
         assert!(s_desk.get("screencodec").is_none());
@@ -2973,8 +3005,14 @@ done
     fn limit_with_overhead(ctx: &Ctx, history_limit: u64, percent: u64) -> u64 {
         let mut full: Vec<Value> = mcp::tool_specs_for(ctx, "lead").as_array().cloned().unwrap_or_default();
         full.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        if !crate::calibrate::indexed_list(crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len())["tool_list"].as_str().unwrap_or("full")) {
+            // a turn that does not need the screen leaves the two screen schemas out of a full list
+            full.retain(|t| !crate::route::SCREEN_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
+        }
         let shaped = crate::calibrate::with_default_tool_list(&ctx.cfg["main"], full.len());
         let (tools, system) = crate::calibrate::shape_tools(&shaped, full, crate::modes::compose(ctx, crate::calibrate::rules_for(ctx)));
+        // The instructions, skills and memory lines of this PC stand in the system prompt of a turn too.
+        let system = [system, crate::context::project_instructions(ctx), crate::plugins::skill_index_compact(ctx), crate::context::memory_digest(ctx)].join("\n\n");
         history_limit + crate::compact::overhead_tokens(&system, &tools) * 100 / percent + 50
     }
 
@@ -3592,6 +3630,7 @@ done
         ctx.cfg["_policy_home"] = json!(dir.join("home").to_string_lossy());
         std::fs::create_dir_all(dir.join("home")).unwrap();
         ctx.cfg["screencodec"]["command"] = json!("/bin/true");
+        ctx.cfg["screencodec"]["desktop"] = json!("off");
         ctx.cfg["permissions"] = json!({"screen": "allow"});
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);

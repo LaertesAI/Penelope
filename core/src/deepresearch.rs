@@ -94,6 +94,10 @@ pub trait Io: Sync {
         0.0
     }
     fn progress(&self, _line: &str) {}
+    /// A place among the subagents of this PC, waited for in the queue. None in a test and after a stop.
+    fn slot(&self, _label: &str) -> Option<crate::governor::Slot> {
+        None
+    }
     /// True when the person pressed Esc (terminal UI) or Ctrl+C (command line). The run ends its current step, skips the
     /// rest and writes a partial report.
     fn cancelled(&self) -> bool {
@@ -185,15 +189,20 @@ fn now() -> u64 {
 fn par_map<T: Sync, R: Send>(workers: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
+    // A part of a subagent runs in the slot of that subagent. Without this it would wait for a slot its own parent holds.
+    let nested = crate::governor::inside();
     std::thread::scope(|s| {
         for _ in 0..workers.clamp(1, items.len().max(1)) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= items.len() {
-                    break;
+            s.spawn(|| {
+                let _outer = crate::governor::adopt(nested);
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let r = f(&items[i]);
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
                 }
-                let r = f(&items[i]);
-                out.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
             });
         }
     });
@@ -627,6 +636,8 @@ struct Evidence {
 }
 
 fn research_sub(io: &dyn Io, st: &Settings, dir: &Path, task: &Task, round: usize, seen: &HashSet<String>) -> SubResult {
+    let _slot = io.slot(&task.sub.question);
+    let _inside = crate::governor::adopt(_slot.is_some());
     let (sub, focus) = (&task.sub, task.focus.as_deref());
     let hosts = &task.hosts;
     let mut tables: Vec<crate::datatable::Table> = Vec::new();
@@ -2013,6 +2024,10 @@ impl Io for RealIo<'_> {
 
     fn spent_eur(&self) -> f64 {
         *self.spent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn slot(&self, label: &str) -> Option<crate::governor::Slot> {
+        crate::governor::acquire(&self.ctx.cfg, crate::governor::Kind::Agent, &format!("research {}", crate::governor::session_of(self.ctx)), label, &|| self.cancelled(), &mut |_| {})
     }
 
     fn cancelled(&self) -> bool {

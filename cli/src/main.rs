@@ -268,6 +268,11 @@ penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
 penelope cursor X Y [--click] move Penelope's own cursor, or click there
+penelope bot setup telegram|slack   store the token, open a pairing code (10 min, 5 tries)
+penelope bot status|run|install|stop|test
+                              a two-way Telegram or Slack bot, see docs/BOTS.md
+penelope cursor selftest      move the real pointer 1 px and back, report the backend and the coordinates
+penelope cursor backend       which pointer interface this system uses
 penelope mcp list [--probe]   the MCP servers of the plugins, optionally with their tools
 penelope mcp login|logout|status [NAME]
                               OAuth sign-in, sign-out and token status for remote HTTP MCP servers
@@ -575,6 +580,7 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "route" if args.get(1).map(String::as_str) == Some("explain") => print!("{}", penelope_core::delegate::explain(&ctx, &args[2..].join(" "))),
         "route" => print!("{}", route_text(&ctx)),
         "mode" => {
             match args.get(1) {
@@ -644,6 +650,18 @@ fn main() {
                 }
             }
         }
+        "bot" => match penelope_core::bots::cli(&mut ctx, &args[1..]) {
+            Ok(text) => println!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
+        "cursor" if args.get(1).map(String::as_str) == Some("selftest") => {
+            // Moves the real pointer 1 px and back. Only a person types this.
+            match cursor::selftest(&ctx) {
+                Ok(text) => println!("{}", text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
+        "cursor" if args.get(1).map(String::as_str) == Some("backend") => println!("{}", cursor::backend(&ctx).0),
         "cursor" => {
             let number = |i: usize| -> Result<i64, String> {
                 match args.get(i) {
@@ -1300,6 +1318,7 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "models" if args.get(1).map(String::as_str) == Some("refresh") => print!("{}", models::refresh_text(&ctx)),
         "models" => {
             let current = providers::of(&ctx.cfg["main"]).map(|p| p.name.to_string());
             let provider = args.get(1).cloned().or(current).unwrap_or_else(|| "claude-cli".to_string());
@@ -1343,6 +1362,7 @@ fn main() {
             Some("clear") => println!("{}", tools::clear_allowed(&ctx)),
             _ => print!("{}", tools::allowed_commands(&ctx)),
         },
+        "limits" => print!("{}", penelope_core::governor::report(&ctx)),
         "jobs" => match (args.get(1).map(String::as_str), args.get(2).and_then(|n| n.parse::<u64>().ok())) {
             (Some("stop"), Some(id)) => print_checked(jobs::stop(&ctx, id)),
             (Some("read"), Some(id)) => print_checked(jobs::read(&ctx, id)),
@@ -1770,7 +1790,7 @@ fn main() {
                 ask::mark_terminal();
                 let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
                 repl(ctx, resumed);
-            } else if let Err(e) = tui::run(ctx, resume) {
+            } else if let Err(e) = { let _ = models::refresh_if_due(&ctx); tui::run(ctx, resume) } {
                 loom::warn(&e);
                 std::process::exit(1);
             }
@@ -2370,6 +2390,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         }
         "cost" => print!("{}", cost::report(ctx)),
         "tools" => print!("{}", tools_table(ctx)),
+        "route" if rest.trim_start().starts_with("explain") => print!("{}", penelope_core::delegate::explain(ctx, rest.trim_start().trim_start_matches("explain"))),
         "route" => print!("{}", route_text(ctx)),
         "agents" => print!("{}", agents::list(ctx)),
         "plugins" => print!("{}", plugins::list(ctx)),
@@ -2720,9 +2741,9 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs",
+    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
-    "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
+    "cursor", "bot", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
     "triangle", "thalamos", "design", "doctor", "status", "help", "version",
 ];
 

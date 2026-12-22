@@ -115,7 +115,9 @@ pub(crate) fn with_task_cwd<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
 pub(crate) fn spawn_in_task<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
     let dir = task_cwd();
     let eval = in_eval_task();
+    let slot = crate::governor::inside();
     std::thread::spawn(move || {
+        let _slot = crate::governor::adopt(slot);
         if dir.is_empty() { f() } else if eval { with_eval_task(Path::new(&dir), f) } else { with_task_cwd(Path::new(&dir), f) }
     })
 }

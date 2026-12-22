@@ -301,8 +301,7 @@ pub fn input_allowed(ctx: &Ctx, what: &str) -> Result<(), String> {
     if standing_right(ctx, &a) || grant_left().is_some() {
         return Ok(());
     }
-    Err(format!("NOT done. {} needs the cursor, and the person has not released it. Ask the person to release the cursor \
-                 (in the desktop app, or /screen grant in the terminal interface), then try again.", what))
+    Err(crate::screenstate::not_released(what))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -363,36 +362,47 @@ pub fn backend(ctx: &Ctx) -> (String, bool) {
     }
     #[cfg(windows)]
     {
-        if let Some(p) = crate::config::which("powershell") {
-            return (format!("Windows pointer via PowerShell: {}", p.display()), true);
-        }
+        return ("Windows user32 (SetCursorPos, SendInput), per-monitor DPI aware; x and y are physical pixels of the virtual screen".to_string(), true);
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(p) = crate::config::which("cliclick") {
-            return (format!("cliclick: {}", p.display()), true);
-        }
-        if std::path::Path::new("/usr/bin/python3").is_file() {
-            return ("macOS Quartz through /usr/bin/python3".to_string(), true);
-        }
+        let rights = if crate::pointer::mac::trusted() { "Accessibility allowed" } else { "Accessibility NOT allowed: System Settings, Privacy & Security, Accessibility" };
+        let fallback = if crate::config::which("cliclick").is_some() { ", cliclick as fallback" } else { "" };
+        return (format!("macOS CoreGraphics (CGEventPost){}; {}; x and y are points of the global display space", fallback, rights), crate::pointer::mac::trusted() || fallback.len() > 0);
     }
-    if std::env::var("WAYLAND_DISPLAY").is_ok() {
-        if let Some(p) = crate::config::which("hyprctl") {
-            return (format!("hyprctl native Wayland cursor: {}", p.display()), true);
-        }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let space = "x and y are logical pixels of the whole layout";
+        return match crate::platform::linux_choice() {
+            crate::pointer::LinuxChoice::Missing(why) => (format!("no cursor program. {}", why), false),
+            choice => (format!("{}; {}", choice.name(), if matches!(choice, crate::pointer::LinuxChoice::Xdotool) { "x and y are pixels of the X root window" } else { space }), true),
+        };
     }
-    if let Some(p) = crate::config::which("xdotool") {
-        return (format!("xdotool: {}", p.display()), true);
-    }
-    if let Some(p) = crate::config::which("ydotool") {
-        return (format!("ydotool: {}", p.display()), true);
-    }
-    ("no cursor program: set cursor.command, or install xdotool, ydotool or cliclick".to_string(), false)
 }
+
+/// `penelope cursor selftest`: moves the real pointer 1 px to the right and back, and says what it measured. Only a
+/// person runs this; no test calls it.
+pub fn selftest(ctx: &Ctx) -> Result<String, String> {
+    let (backend, ok) = backend(ctx);
+    if !ok {
+        return Err(format!("NOT tested. {}", backend));
+    }
+    let (x, y) = crate::platform::pointer_position().ok_or_else(|| format!("NOT tested. The pointer position cannot be read with this backend ({}).", backend))?;
+    crate::platform::move_pointer(x + 1, y, false)?;
+    let moved = crate::platform::pointer_position();
+    crate::platform::move_pointer(x, y, false)?;
+    let back = crate::platform::pointer_position();
+    let said = |p: Option<(i64, i64)>| p.map(|(a, b)| format!("{}, {}", a, b)).unwrap_or_else(|| "unknown".to_string());
+    let good = moved == Some((x + 1, y)) && back == Some((x, y));
+    let text = format!("backend: {}\nstart {}, after +1 px {}, back {}\n{}", backend, said(Some((x, y))), said(moved), said(back),
+                       if good { "OK: the pointer moved 1 px and returned." } else { "NOT OK: the pointer did not land where it was sent. On a scaled or Wayland desktop check the coordinate space above." });
+    if good { Ok(text) } else { Err(text) }
+}
+
 
 fn run(ctx: &Ctx, x: i64, y: i64, label: &str, click: bool) -> Result<String, String> {
     if !ctx.cfg["cursor"]["enabled"].as_bool().unwrap_or(true) {
-        return Err("NOT moved. The cursor is off (cursor.enabled).".to_string());
+        return Err(crate::screenstate::cursor_off());
     }
     input_allowed(ctx, "Moving the cursor")?;
     let said = format!("cursor at {}, {}{}", x, y, if label.is_empty() { String::new() } else { format!(" ({})", label) });
@@ -468,6 +478,15 @@ fn platform_move(ctx: &Ctx, x: i64, y: i64, click: bool) -> Result<(i64, i64), S
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn click_at(x: i64, y: i64) -> Result<(), String> {
+    if crate::platform::linux_choice() == crate::pointer::LinuxChoice::Swaymsg {
+        for verb in ["press", "release"] {
+            let out = Command::new("swaymsg").args(["seat", "-", "cursor", verb, "button1"]).output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("swaymsg seat cursor {} failed", verb));
+            }
+        }
+        return Ok(());
+    }
     // Wayland without ydotool can use the uinput helper; X11 uses xdotool.
     if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("ydotool").is_none() {
         let helper = crate::platform::input_binary();
@@ -487,6 +506,17 @@ pub fn move_to(ctx: &Ctx, x: i64, y: i64, label: &str) -> Option<String> {
     run(ctx, x, y, label, false).ok()
 }
 
+/// A pixel of one monitor's own picture as a global pixel. Without a monitor list (Windows, macOS, X11) x and y are global.
+pub fn global_of(list: &[crate::pointer::Monitor], key: &str, x: i64, y: i64) -> Result<(i64, i64), String> {
+    if list.is_empty() {
+        return Err("NOT moved. This system gives no monitor layout, so x and y are global pixels of the whole desktop. Leave out monitor.".to_string());
+    }
+    match crate::pointer::find_monitor(list, key) {
+        Some(m) => Ok(crate::pointer::monitor_to_global(m, x, y)),
+        None => Err(format!("NOT moved. No monitor {}. Monitors: {}.", key, list.iter().enumerate().map(|(i, m)| format!("{} ({})", i, m.name)).collect::<Vec<_>>().join(", "))),
+    }
+}
+
 /// The tool `cursor`.
 pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
     let x = args["x"].as_i64().unwrap_or(0);
@@ -495,6 +525,10 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
         return Err("NOT moved. Give x and y in screen pixels (-32768..100000).".to_string());
     }
     let label = args["label"].as_str().unwrap_or("");
+    let (x, y) = match args["monitor"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(key) => global_of(&crate::platform::monitors(), key, x, y)?,
+        None => (x, y),
+    };
     run(ctx, x, y, label, args["click"].as_bool().unwrap_or(false))
 }
 
@@ -509,6 +543,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn a_monitor_pixel_becomes_a_global_pixel_without_touching_the_pointer() {
+        let list = crate::pointer::parse_monitors(r#"[{"name":"DP-1","width":3840,"height":2160,"x":0,"y":0,"scale":2.0},{"name":"HDMI-A-1","width":1920,"height":1080,"x":1920,"y":0,"scale":1.0}]"#, false);
+        assert_eq!(global_of(&list, "DP-1", 200, 100).unwrap(), (100, 50));
+        assert_eq!(global_of(&list, "1", 10, 10).unwrap(), (1930, 10));
+        assert!(global_of(&list, "7", 1, 1).unwrap_err().contains("No monitor 7"));
+        assert!(global_of(&[], "0", 1, 1).unwrap_err().contains("global pixels"));
     }
 
     #[test]
@@ -572,7 +615,7 @@ mod tests {
         let _s = test_state("grant");
         let (mut ctx, dir) = project("grant");
         let refused = input_allowed(&ctx, "Moving the cursor").unwrap_err();
-        assert!(refused.contains("has not released it") && refused.contains("Ask the person"), "{}", refused);
+        assert!(refused.contains("has not released it") && refused.contains("Person: release the cursor"), "{}", refused);
         assert!(status_text().contains("not released"));
         // an agent on its own display
         {

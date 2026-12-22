@@ -73,7 +73,7 @@ Every part of Penelope with the version that added it and what real use it has. 
 | Undo | `undo` restores the file as it was before the last `write` or `edit`. The last 50 changes are kept. `penelope undo` and `/undo` do the same. | 0.10 | 1 turn |
 | Edit with several places | One `edit` call replaces several pieces of one file. All happen or none, with one question and one diff. | 0.10 | 1 turn with 3 places |
 | Grep with patterns | `grep` takes a regular expression with `regex: true`. Plain text stays the default. | 0.10 | 1 turn, 3 matching lines |
-| Background jobs | `job_start`, `job_read` and `job_stop` run servers, watchers and long builds next to the conversation. At most 8 run at once. A command outside the safe list asks first. | 0.10 | 1 turn with 3 tool calls |
+| Background jobs | `job_start`, `job_read` and `job_stop` run servers, watchers and long builds next to the conversation. How many run at once follows the hardware; the rest waits in a queue (`penelope limits`). When a command ends, everything it started ends. A command outside the safe list asks first. | 0.10 | 1 turn with 3 tool calls |
 | Provider table | 23 entries at 0.10, 35 today. `penelope providers` and `penelope provider use`. | 0.10 | test only |
 | Messages API | The kind `anthropic` talks to the Messages API with tool use. | 0.10 | test only |
 | Eurykleia | `eurykleia.rs` checks every tool call against its schema before it runs, without a model. The third failed call of one tool in a turn closes that tool. Config `eurykleia`, default `on`. | after 0.12 | 309 calls of one SWE-bench run: 0 reports, while 20 of 28 tasks failed ([`CHECKER.md`](CHECKER.md)) |
