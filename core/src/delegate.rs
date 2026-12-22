@@ -364,7 +364,8 @@ mod tests {
     use super::*;
 
     fn ctx() -> Ctx {
-        let root = std::env::temp_dir().join(format!("penelope-delegate-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("penelope-delegate-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         Ctx { root, cfg: json!({}) }
