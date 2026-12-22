@@ -1812,7 +1812,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         }
                     }
                 } else if allowed_names.iter().any(|n| n == &call.name) || hidden_screen.iter().any(|n| n == &call.name) || crate::forge::schema(ctx, &call.name).is_some() {
-                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "run" | "unzip" | "triangle_build") {
+                    if matches!(call.name.as_str(), "write" | "edit" | "undo" | "unzip" | "triangle_build") {
+                        // `run` keeps the cache: every hit checks the time stamp of its file, so a file the command changed is read again.
                         read_cache.borrow_mut().clear();
                     }
                     crate::tools::dispatch_retry(ctx, "lead", &call.name, &call.args)

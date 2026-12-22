@@ -54,6 +54,7 @@ penelope check [TEST [--run CMD] [--module CMD]] | check best TEST [N] [--files 
                               run a reproduction test on the original code and on the change; best-of-N tries your change first, then the smallest passing model fix
 penelope undo                 take back the last change that the tools write or edit made to a file
 penelope allow [list|clear]   confirmed shell commands for this project (values are masked)
+penelope limits               what this PC carries at once (subagents, builds, jobs), what runs and what waits
 penelope jobs                 list the background jobs of this folder
 penelope jobs stop N          end background job N
 penelope hooks                list the hooks of config.json

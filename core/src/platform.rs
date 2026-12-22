@@ -149,6 +149,94 @@ pub fn kill_tree(pid: u64) -> bool {
     }
 }
 
+/// Ends every process whose environment holds `name=value` (Linux). It finds a daemon that left the process group of the
+/// job that started it. Other systems have no cheap way to read a foreign environment and return 0.
+pub fn kill_marked(name: &str, value: &str) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let wanted = format!("{}={}", name, value);
+        let marked = || -> Vec<String> {
+            std::fs::read_dir("/proc").map(|d| d.flatten().filter_map(|e| {
+                let pid = e.file_name().to_string_lossy().to_string();
+                let own = pid.parse::<u32>().ok()? == std::process::id();
+                let env = std::fs::read(e.path().join("environ")).ok()?;
+                (!own && env.split(|b| *b == 0).any(|v| v == wanted.as_bytes())).then_some(pid)
+            }).collect()).unwrap_or_default()
+        };
+        let found = marked();
+        if found.is_empty() {
+            return 0;
+        }
+        let _ = Command::new("kill").arg("-TERM").args(&found).stderr(std::process::Stdio::null()).status();
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if marked().is_empty() {
+                return found.len();
+            }
+        }
+        let left = marked();
+        if !left.is_empty() {
+            let _ = Command::new("kill").arg("-KILL").args(&left).stderr(std::process::Stdio::null()).status();
+        }
+        found.len()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, value);
+        0
+    }
+}
+
+/// Ends what a finished child left behind. On Windows a process keeps no link to the children of a parent that is gone,
+/// so the child goes into a job object at its start and `finish` ends everything in it. On Unix the process group does
+/// this and the type is empty.
+pub struct JobEnd {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> isize;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn TerminateJobObject(job: isize, code: u32) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+impl JobEnd {
+    pub fn of(child: &std::process::Child) -> JobEnd {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: both handles are valid here, the child is not collected yet. A failure gives 0 and `finish` skips it.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle != 0 && AssignProcessToJobObject(handle, child.as_raw_handle() as isize) == 0 {
+                    CloseHandle(handle);
+                    return JobEnd { handle: 0 };
+                }
+                JobEnd { handle }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            JobEnd {}
+        }
+    }
+
+    pub fn finish(self) {
+        #[cfg(windows)]
+        if self.handle != 0 {
+            // SAFETY: the handle comes from CreateJobObjectW and is closed once.
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 /// True while a process with this id lives. On Unix the command line must hold `marker`, so a reused id does not count.
 /// tasklist gives no command line, so Windows checks the id and start time only.
 pub fn process_alive(pid: u64, marker: &str) -> bool {

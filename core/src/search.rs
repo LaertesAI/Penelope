@@ -313,7 +313,7 @@ fn searxng(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
 
 fn brave(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
     let k = key(cfg, "brave", "api_key_env", "BRAVE_API_KEY");
-    if k.is_empty() { return Err("no Brave key".to_string()); }
+    if k.is_empty() { return Err("no Brave key (set BRAVE_API_KEY)".to_string()); }
     let freshness = match cfg["_recency"].as_str().unwrap_or("") { "day" => "&freshness=pd", "week" => "&freshness=pw", "month" => "&freshness=pm", "year" => "&freshness=py", _ => "" };
     let v: Value = crate::net::agent(20).get(&format!("https://api.search.brave.com/res/v1/web/search?count=20&q={}{}", encode(query), freshness))
         .set("X-Subscription-Token", &k).set("Accept", "application/json").call().map_err(|e| format!("the Brave API did not answer: {}", e))?
@@ -327,7 +327,7 @@ fn brave(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
 
 fn tavily(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
     let k = key(cfg, "tavily", "tavily_api_key_env", "TAVILY_API_KEY");
-    if k.is_empty() { return Err("no Tavily key".to_string()); }
+    if k.is_empty() { return Err("no Tavily key (set TAVILY_API_KEY)".to_string()); }
     let topic = if cfg["_recency"].as_str().unwrap_or("") == "news" { "news" } else { "general" };
     let body = serde_json::json!({"query": query, "search_depth": "basic", "max_results": 20, "include_answer": false,
                                   "include_raw_content": false, "topic": topic, "safe_search": cfg["safe"].as_bool().unwrap_or(true)});
@@ -343,7 +343,7 @@ fn tavily(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
 
 fn exa(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
     let k = key(cfg, "exa", "exa_api_key_env", "EXA_API_KEY");
-    if k.is_empty() { return Err("no Exa key".to_string()); }
+    if k.is_empty() { return Err("no Exa key (set EXA_API_KEY)".to_string()); }
     let body = serde_json::json!({"query": query, "type": "auto", "numResults": 20, "contents": {"highlights": true}});
     let v: Value = crate::net::agent(30).post("https://api.exa.ai/search").set("x-api-key", &k).set("Content-Type", "application/json")
         .send_json(body).map_err(|e| format!("Exa did not answer: {}", e))?.into_json().map_err(|e| e.to_string())?;
@@ -357,7 +357,7 @@ fn exa(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
 
 fn firecrawl(cfg: &Value, query: &str) -> Result<Vec<Hit>, String> {
     let k = key(cfg, "firecrawl", "firecrawl_api_key_env", "FIRECRAWL_API_KEY");
-    if k.is_empty() { return Err("no Firecrawl key".to_string()); }
+    if k.is_empty() { return Err("no Firecrawl key (set FIRECRAWL_API_KEY)".to_string()); }
     let body = serde_json::json!({"query": query, "limit": 20, "sources": [{"type": "web"}], "safe": cfg["safe"].as_bool().unwrap_or(true)});
     let v: Value = crate::net::agent(40).post("https://api.firecrawl.dev/v2/search").set("Authorization", &format!("Bearer {}", k))
         .send_json(body).map_err(|e| format!("Firecrawl did not answer: {}", e))?.into_json().map_err(|e| e.to_string())?;
@@ -793,7 +793,7 @@ pub fn search_hits(ctx: &Ctx, query: &str, opts: &Options) -> Result<(Vec<Hit>, 
                 return Ok((hits, vec!["wikipedia".to_string()]));
             }
         }
-        return Err(format!("no source answered the search for \"{}\". {}", query, errors.join(" · ")));
+        return Err(format!("no source answered the search for \"{}\". {}. Next: shorter or English words, or `fetch` on a page you know. `penelope search` lists the sources and their keys.", query, errors.join(" · ")));
     }
     let top = if ctx.cfg["search"]["rerank"]["enabled"].as_bool().unwrap_or(false) { 20 } else { opts.limit };
     let hits = rank(hits, &query, top);

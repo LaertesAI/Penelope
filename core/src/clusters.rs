@@ -2995,7 +2995,10 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             let tx_w = tx.clone();
             crate::eval::spawn_in_task(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let out = run_model(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch);
+                    let slot = crate::governor::acquire(&w_ctx.cfg, crate::governor::Kind::Agent, &format!("cluster {}", snapshot.id), &format!("{}: {}", part.name, task),
+                        &|| w_cancel.load(Ordering::SeqCst), &mut |_| {});
+                    let _inside = crate::governor::adopt(true);
+                    let out = if slot.is_some() { run_model(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch) } else { Err("stopped while it waited for a free place".to_string()) };
                     let (out, schema) = match (out, &part.schema) {
                         (Ok(done), Some(schema)) => {
                             let (out, outcome) = schema_round(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch, schema, done);

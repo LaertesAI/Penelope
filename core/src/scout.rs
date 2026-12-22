@@ -582,6 +582,14 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
         return format!("the scout model is {} 1, a Laertes family in training. Choose a hosted model: penelope provider use NAME --role scout.", family);
     }
     let (task, _) = crate::tools::guard_count(ctx, task);
+    let cancel = crate::modes::current_cancel();
+    let stop = || cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+    let Some(_slot) = crate::governor::acquire(&ctx.cfg, crate::governor::Kind::Agent, &crate::governor::session_of(ctx), &task, &stop, &mut |place| {
+        crate::crew::set(ctx, "scout", "scout", primary, &format!("waiting, number {} in the queue", place));
+    }) else {
+        return "the scout failed: stopped while it waited for a free place".to_string();
+    };
+    let _inside = crate::governor::adopt(true);
     let start = std::time::Instant::now();
     let mut used_model_name = primary["model"].as_str().unwrap_or("?").to_string();
     let primary_is_api = crate::llm::is_api(primary["kind"].as_str().unwrap_or("claude-cli"));

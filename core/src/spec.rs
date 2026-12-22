@@ -21,7 +21,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Lines of the stored raw output of an earlier run that hold a word.",
         schema: r#"{"type":"object","properties":{"id":{"type":"integer"},"pattern":{"type":"string"}},"required":["id"]}"# },
     Tool { name: "job_start",
-        description: "Start a command in the background and return at once with a job number. For servers, watchers and long builds. A command outside the safe list asks the user first, as with run.",
+        description: "Start a command in the background and return at once with a job number. For servers, watchers and long builds; no time limit. If the PC is busy it waits in a queue and starts by itself. When the command ends, everything it started ends too, so run a server in the foreground of its job. A command outside the safe list asks the user first, as with run.",
         schema: r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"Working directory."}},"required":["command"]}"# },
     Tool { name: "job_read",
         description: "The output a background job wrote since the last job_read, at most 60 lines, and whether the job still runs.",

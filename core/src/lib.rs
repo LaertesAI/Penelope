@@ -78,6 +78,7 @@ pub mod runtime_ignore;
 pub mod gates;
 pub mod handles;
 pub mod git;
+pub mod governor;
 pub mod graph;
 pub mod inbox;
 pub mod jobs;

@@ -390,7 +390,7 @@ pub fn set_archived(ctx: &Ctx, name: &str, archived: bool) -> Result<(), String>
 }
 
 #[cfg(windows)]
-fn memory_gb() -> (f64, f64) {
+pub(crate) fn memory_gb() -> (f64, f64) {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -422,7 +422,7 @@ fn memory_gb() -> (f64, f64) {
 }
 
 #[cfg(target_os = "linux")]
-fn memory_gb() -> (f64, f64) {
+pub(crate) fn memory_gb() -> (f64, f64) {
     let raw = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
@@ -437,7 +437,7 @@ fn memory_gb() -> (f64, f64) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn memory_gb() -> (f64, f64) {
+pub(crate) fn memory_gb() -> (f64, f64) {
     let out = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok();
     let total = out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
     (total, (total * 0.5).max(0.0))
@@ -2256,17 +2256,26 @@ fn run_steps_with_plan(
                 let member_worker = member.clone();
                 let model_worker = model.clone();
                 let taint_worker = taint.clone();
+                let nested = crate::governor::inside();
                 let task_cwd_worker = task_cwd.clone();
                 let servers_worker = servers.clone();
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
                 scope.spawn(move || {
+                    let _outer = crate::governor::adopt(nested);
+                    let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
+                        &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
+                        &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));
+                    let _inside = crate::governor::adopt(slot.is_some());
                     let _depth = depth_guard();
                     let _mcp = McpGuard::new(&servers_worker);
                     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
                     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let run_inner = || {
+                            if slot.is_none() {
+                                return Err("stopped while it waited for a free place".to_string());
+                            }
                             crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
                             match model_worker["kind"].as_str().unwrap_or("claude-cli") {
                                 kind if crate::llm::is_api(kind) => {

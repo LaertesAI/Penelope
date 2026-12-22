@@ -1343,6 +1343,7 @@ fn main() {
             Some("clear") => println!("{}", tools::clear_allowed(&ctx)),
             _ => print!("{}", tools::allowed_commands(&ctx)),
         },
+        "limits" => print!("{}", penelope_core::governor::report(&ctx)),
         "jobs" => match (args.get(1).map(String::as_str), args.get(2).and_then(|n| n.parse::<u64>().ok())) {
             (Some("stop"), Some(id)) => print_checked(jobs::stop(&ctx, id)),
             (Some("read"), Some(id)) => print_checked(jobs::read(&ctx, id)),
@@ -2720,7 +2721,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs",
+    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
     "triangle", "thalamos", "design", "doctor", "status", "help", "version",

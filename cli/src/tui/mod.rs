@@ -4319,7 +4319,18 @@ pub fn jump_group(rows: &[(String, String)], sel: usize, forward: bool) -> usize
 }
 
 /// Runs the interface until the person leaves it.
+/// Ends the background jobs of this terminal when it closes, also after an error.
+struct EndJobs(Ctx);
+
+impl Drop for EndJobs {
+    fn drop(&mut self) {
+        penelope_core::jobs::stop_of_app(&self.0);
+    }
+}
+
 pub fn run(ctx: Ctx, resume: Option<serde_json::Value>) -> Result<(), String> {
+    penelope_core::governor::become_app();
+    let _jobs = EndJobs(ctx.clone());
     art::detect_colour();
     picture::detect();
     // Continuous non-blocking background RepoGraph watcher (immediate + every 30s, §8.1).

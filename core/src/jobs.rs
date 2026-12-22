@@ -1,7 +1,13 @@
 //! Background jobs: a command that keeps running while the conversation goes on, such as a server, a watcher or a
 //! long build. A job is its own process group with its output in `.penelope/jobs/N/out.log`. It outlives the MCP
-//! server that started it, so a later turn can read or stop it. A program that ends for good, such as Penelope Desktop,
-//! calls `stop_started_here` so the jobs it started do not keep running without an owner.
+//! server that started it, so a later turn can read or stop it.
+//!
+//! How many run at once follows the hardware (`governor.rs`). A job that finds no free place gets its number at once,
+//! waits in the queue and starts by itself. There is no limit on how long a job runs: a Rust build may take hours.
+//!
+//! Nothing stays behind. When the command of a job ends, every process it left (a compiler daemon, a forgotten
+//! server) is ended too. When the window or the terminal interface ends, `stop_of_app` ends the jobs started for it,
+//! and jobs of an app that crashed are ended the next time a job starts or the list is read.
 
 use crate::config::Ctx;
 use serde_json::{json, Value};
@@ -10,15 +16,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::process::Command;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 
-/// Jobs that may run at the same time.
-const MAX_RUNNING: usize = 8;
 /// Lines of new output one `job_read` returns at most.
 const READ_LINES: usize = 60;
 
-/// Jobs this process started: the job folder and the process id of its wrapper.
-static STARTED_HERE: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+/// The folders of the jobs this process started.
+static STARTED_HERE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn dir(ctx: &Ctx, id: u64) -> PathBuf {
     ctx.root.join("jobs").join(id.to_string())
@@ -54,9 +58,16 @@ fn state(ctx: &Ctx, id: u64, m: &Value) -> String {
     match ended(ctx, id) {
         Some(code) if code == "stopped" => "stopped".to_string(),
         Some(code) => format!("ended with exit code {}", code),
+        None if m["queued"].as_bool() == Some(true) && waits(m) => format!("waiting for a free place for {} s", now().saturating_sub(m["started"].as_u64().unwrap_or(0))),
+        None if m["queued"].as_bool() == Some(true) => "not started: the program that queued it ended first".to_string(),
         None if alive(ctx, id, m["pid"].as_u64().unwrap_or(0)) => format!("running for {} s", now().saturating_sub(m["started"].as_u64().unwrap_or(0))),
         None => "lost: its process is gone and left no exit code".to_string(),
     }
+}
+
+/// True while the program that queued a job still lives; it starts the job.
+fn waits(m: &Value) -> bool {
+    m["by"].as_u64().map(|p| crate::ask::same_process(p as u32, m["by_start"].as_u64())).unwrap_or(false)
 }
 
 fn running(ctx: &Ctx) -> Vec<u64> {
@@ -71,74 +82,159 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
     if crate::scout::inside() {
         return "NOT started. A scout has no background jobs.".to_string();
     }
-    if running(ctx).len() >= MAX_RUNNING {
-        return format!("NOT started. {} jobs run already, the limit. Stop one with job_stop first.", MAX_RUNNING);
-    }
     if let Some(refusal) = crate::tools::permit_command(ctx, command, cwd) {
         return refusal.replacen("NOT run.", "NOT started.", 1);
     }
-    let id = ids(ctx).last().copied().unwrap_or(0) + 1;
-    let folder = dir(ctx, id);
-    let open = |name: &str| fs::File::create(folder.join(name));
-    let (out, err) = match fs::create_dir_all(&folder).and_then(|_| open("out.log")).and_then(|o| o.try_clone().map(|e| (o, e))) {
-        Ok(pair) => pair,
+    sweep(ctx);
+    let (id, folder) = match new_folder(ctx) {
+        Ok(new) => new,
         Err(e) => return format!("the job could not start: {}", e),
     };
+    let short = command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect::<String>();
+    let me = std::process::id();
+    let queued = json!({"command": command, "cwd": cwd, "pid": 0, "started": now(), "queued": true, "by": me, "by_start": crate::ask::pid_start(me), "app": crate::governor::app()});
+    let _ = fs::write(folder.join("meta.json"), queued.to_string());
+    let _ = fs::write(folder.join("out.log"), "");
+    STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()).push(folder.clone());
+    // The thread waits for a place, starts the command and stays with it. The first news comes back here: started,
+    // failed, or waiting at a place in the queue.
+    let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+    let (job_ctx, command, cwd) = (ctx.clone(), command.to_string(), cwd.to_string());
+    std::thread::spawn(move || {
+        let kind = crate::governor::kind_of(&command);
+        let over = || is_over(&folder);
+        let slot = crate::governor::acquire(&job_ctx.cfg, kind, &crate::governor::session_of(&job_ctx), &command, &over, &mut |place| { let _ = tx.send(Ok(place)); });
+        let Some(slot) = slot else { return };
+        if over() {
+            return;          // stopped between the wait and the start
+        }
+        let mut child = match spawn(&folder, &command, &cwd) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::write(folder.join("exit"), "-1");
+                let _ = fs::write(folder.join("out.log"), format!("the job could not start: {}\n", e));
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let pid = child.id();
+        let end = crate::platform::JobEnd::of(&child);
+        slot.hand_over(pid);
+        let mut meta = queued;
+        for (k, v) in [("pid", json!(pid)), ("started", json!(now())), ("queued", json!(false))] {
+            meta[k] = v;
+        }
+        let _ = fs::write(folder.join("meta.json"), meta.to_string());
+        // `stop` may have read the record before the pid was in it: then the mark is there and the process ends here.
+        if over() {
+            crate::platform::kill_tree(pid as u64);
+        }
+        wait_until_visible(&folder, pid as u64);
+        let _ = tx.send(Ok(0));
+        let status = child.wait();          // collects the ended process while this program lives
+        end.finish();
+        #[cfg(windows)]
+        if let (Ok(status), false) = (&status, over()) {
+            let _ = fs::write(folder.join("exit"), status.code().unwrap_or(-1).to_string());
+        }
+        let _ = &status;
+        crate::platform::kill_marked(JOB_ENV, &folder.to_string_lossy());
+    });
+    match rx.recv() {
+        Ok(Ok(0)) => format!("job {} started: {}. Read its output with job_read, end it with job_stop.", id, short),
+        Ok(Ok(place)) => format!("job {} waits for a free place on this PC (number {} in the queue) and starts by itself: {}. job_read shows when it runs, job_stop takes it out of the queue.", id, place, short),
+        Ok(Err(e)) => format!("the job could not start: {}", e),
+        Err(_) => format!("job {} was stopped before it started", id),
+    }
+}
+
+/// The variable every process of a job carries, with the folder of the job. It finds a process that left the group.
+const JOB_ENV: &str = "PENELOPE_JOB";
+
+fn is_over(folder: &std::path::Path) -> bool {
+    fs::read_to_string(folder.join("exit")).map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+/// The next free job folder. Two sessions of one project may ask at the same moment, so `create_dir` decides.
+fn new_folder(ctx: &Ctx) -> std::io::Result<(u64, PathBuf)> {
+    fs::create_dir_all(ctx.root.join("jobs"))?;
+    let mut id = ids(ctx).last().copied().unwrap_or(0) + 1;
+    loop {
+        match fs::create_dir(dir(ctx, id)) {
+            Ok(()) => return Ok((id, dir(ctx, id))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => id += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn spawn(folder: &std::path::Path, command: &str, cwd: &str) -> std::io::Result<Child> {
+    let out = fs::File::create(folder.join("out.log"))?;
+    let err = out.try_clone()?;
     #[cfg(unix)]
-    let child = {
+    let mut cmd = {
         // The wrapper runs the command and writes its exit code. Its own command line names the exit file, which is how
-        // `alive` recognises the job after the pid may have been reused.
+        // `alive` recognises the job after the pid may have been reused. Then it ends what the command left behind in
+        // its process group: TERM, one second, KILL. The wrapper does that itself, so it also happens when Penelope is
+        // gone by then. An exit file that is there already says `stopped` and stays.
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("sh -c \"$0\"; echo $? > \"$1\"").arg(command).arg(folder.join("exit"))
-            .env_remove("PENELOPE_APPROVE_DIR")
-            .env_remove("PENELOPE_ASK_DIR")
-            .env_remove("PENELOPE_DESKTOP")
-            .stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
-        if !cwd.is_empty() {
-            cmd.current_dir(cwd);
-        }
-        cmd.spawn()
+        cmd.arg("-c").arg("sh -c \"$0\"; c=$?; [ -s \"$1\" ] || echo $c > \"$1\"; trap '' TERM; kill -TERM -- -$$ 2>/dev/null; sleep 1; kill -KILL -- -$$").arg(command).arg(folder.join("exit"))
+            .process_group(0);
+        cmd
     };
     #[cfg(windows)]
-    let child = {
-        let exit_path = folder.join("exit");
-        let wrapped = format!("({}) & call echo %errorlevel%>\"{}\"", command, exit_path.display());
-        let mut cmd = crate::platform::shell(&wrapped);
-        cmd.stdin(Stdio::null()).stdout(out).stderr(err);
-        if !cwd.is_empty() {
-            cmd.current_dir(cwd);
-        }
-        cmd.spawn()
-    };
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return format!("the job could not start: {}", e),
-    };
-    let pid = child.id();
-    STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()).push((folder.clone(), pid as u64));
-    let _ = fs::write(folder.join("meta.json"), json!({"command": command, "cwd": cwd, "pid": pid, "started": now()}).to_string());
-    let exit_file = folder.join("exit");
-    std::thread::spawn(move || {
-        let status = child.wait();          // collects the ended process while this program lives
-        #[cfg(windows)]
-        if let Ok(status) = status {
-            let _ = fs::write(exit_file, status.code().unwrap_or(-1).to_string());
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (&status, &exit_file);
-        }
-    });
-    // For a moment after the start the system shows no command line for the new process. The check `alive` reads that
-    // line, so the start waits up to half a second until the line is there or the job is over.
+    let mut cmd = crate::platform::shell(command);
+    cmd.env_remove("PENELOPE_APPROVE_DIR").env_remove("PENELOPE_ASK_DIR").env_remove("PENELOPE_DESKTOP").env_remove(crate::governor::SLOT_ENV)
+        .env(JOB_ENV, folder).stdin(Stdio::null()).stdout(out).stderr(err);
+    if !cwd.is_empty() {
+        cmd.current_dir(cwd);
+    }
+    cmd.spawn()
+}
+
+/// For a moment after the start the system shows no command line for the new process. The check `alive` reads that
+/// line, so the start waits up to half a second until the line is there or the job is over.
+fn wait_until_visible(folder: &std::path::Path, pid: u64) {
+    let marker = folder.join("exit").to_string_lossy().to_string();
     for _ in 0..100 {
-        if alive(ctx, id, pid as u64) || ended(ctx, id).is_some() {
+        if crate::platform::process_alive(pid, &marker) || is_over(folder) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    format!("job {} started: {}. Read its output with job_read, end it with job_stop.", id, command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect::<String>())
+}
+
+/// Ends one job by its folder, waiting or running, and marks it as stopped. False when it was over already.
+fn end(folder: &std::path::Path) -> bool {
+    if is_over(folder) {
+        return false;
+    }
+    let _ = fs::write(folder.join("exit"), "stopped");
+    let m: Value = fs::read_to_string(folder.join("meta.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let pid = m["pid"].as_u64().unwrap_or(0);
+    if crate::platform::process_alive(pid, &folder.join("exit").to_string_lossy()) {
+        crate::platform::kill_tree(pid);
+    }
+    crate::platform::kill_marked(JOB_ENV, &folder.to_string_lossy());
+    true
+}
+
+/// Ends the jobs of this folder whose window or terminal interface is gone, for example after a crash.
+fn sweep(ctx: &Ctx) {
+    for id in ids(ctx) {
+        if ended(ctx, id).is_none() && meta(ctx, id).map(|m| crate::governor::app_gone(m["app"].as_str().unwrap_or(""))).unwrap_or(false) {
+            end(&dir(ctx, id));
+        }
+    }
+}
+
+/// Ends every job that was started for this app in the folder of `ctx`, also by a tool process below it, and the jobs
+/// this process started itself. The desktop window and the terminal interface call it when they end.
+pub fn stop_of_app(ctx: &Ctx) -> usize {
+    let app = crate::governor::app();
+    let mine = ids(ctx).into_iter().filter(|id| !app.is_empty() && ended(ctx, *id).is_none() && meta(ctx, *id).map(|m| m["app"].as_str() == Some(&app)).unwrap_or(false));
+    mine.filter(|id| end(&dir(ctx, *id))).count() + stop_started_here()
 }
 
 /// The output a job wrote since the last read, after the privacy filter. At most 60 lines, the newest ones.
@@ -153,7 +249,7 @@ pub fn read(ctx: &Ctx, id: u64) -> String {
     let text = String::from_utf8_lossy(&bytes[from..]).to_string();
     let lines: Vec<&str> = text.lines().collect();
     let head = format!("job {} {} · {} new lines{}", id, state(ctx, id, &m), lines.len(),
-                       if lines.len() > READ_LINES { format!(", the last {} follow", READ_LINES) } else { String::new() });
+                       if lines.len() > READ_LINES { format!(", the last {} follow, all of them are in {}", READ_LINES, folder.join("out.log").display()) } else { String::new() });
     if lines.is_empty() {
         return head;
     }
@@ -170,49 +266,43 @@ pub fn stop(ctx: &Ctx, id: u64) -> String {
         return format!("job {} is over already: {}", id, if code == "stopped" { "stopped".to_string() } else { format!("exit code {}", code) });
     }
     let pid = m["pid"].as_u64().unwrap_or(0);
+    if m["queued"].as_bool() == Some(true) {
+        end(&dir(ctx, id));
+        return format!("job {} left the queue, it never started", id);
+    }
     if !alive(ctx, id, pid) {
-        let _ = fs::write(dir(ctx, id).join("exit"), "stopped");
+        end(&dir(ctx, id));
         return format!("job {} was gone already and is marked as stopped", id);
     }
-    let _ = crate::platform::kill_tree(pid);
+    end(&dir(ctx, id));
     let mut gone = false;
     for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
         if !alive(ctx, id, pid) {
             gone = true;
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = fs::write(dir(ctx, id).join("exit"), "stopped");
-    format!("job {} stopped after {} s{}", id, now().saturating_sub(m["started"].as_u64().unwrap_or(0)), if gone { "" } else { " with the signal KILL" })
+    format!("job {} stopped after {} s{}", id, now().saturating_sub(m["started"].as_u64().unwrap_or(0)), if gone { "" } else { ", but a process of it did not end" })
 }
 
 /// Stops every job this process started that still runs: TERM to its process group, KILL if it stays. Marks each one
 /// as stopped. Returns how many it stopped. For a program that ends for good; the MCP server does not call it, because
 /// its jobs are meant to outlive it.
 pub fn stop_started_here() -> usize {
-    let started: Vec<(PathBuf, u64)> = std::mem::take(&mut *STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut stopped = 0;
-    for (folder, pid) in started {
-        let exit = folder.join("exit");
-        let over = fs::read_to_string(&exit).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        if over || !crate::platform::process_alive(pid, &exit.to_string_lossy()) {
-            continue;
-        }
-        let _ = crate::platform::kill_tree(pid);
-        let _ = fs::write(&exit, "stopped");
-        stopped += 1;
-    }
-    stopped
+    let started: Vec<PathBuf> = std::mem::take(&mut *STARTED_HERE.lock().unwrap_or_else(|e| e.into_inner()));
+    started.iter().filter(|folder| end(folder)).count()
 }
 
 /// Every job of this folder, newest first, with its state.
 pub fn list(ctx: &Ctx) -> String {
+    sweep(ctx);
     let all = ids(ctx);
     if all.is_empty() {
         return "no jobs yet. The tool job_start starts one.\n".to_string();
     }
-    let mut out = format!("{} jobs, {} running\n", all.len(), running(ctx).len());
+    let waiting = all.iter().filter(|id| ended(ctx, **id).is_none() && meta(ctx, **id).map(|m| m["queued"].as_bool() == Some(true) && waits(&m)).unwrap_or(false)).count();
+    let mut out = format!("{} jobs, {} running{}\n", all.len(), running(ctx).len(), if waiting > 0 { format!(", {} waiting for a free place", waiting) } else { String::new() });
     for id in all.iter().rev().take(30) {
         let m = meta(ctx, *id).unwrap_or(Value::Null);
         out.push_str(&format!("{:>3}  {:<28} {}\n", id, state(ctx, *id, &m), m["command"].as_str().unwrap_or("?").chars().take(90).collect::<String>()));
@@ -268,6 +358,44 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(read(&ctx, 2).starts_with("job 2 ended with exit code 3") && read(&ctx, 9).starts_with("no job 9"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_job_that_ends_takes_the_processes_it_left_with_it() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        // One leftover stays in the process group, one leaves it with setsid like a compiler daemon.
+        assert!(start(&ctx, "sleep 291 & setsid sleep 292 & echo done", "").starts_with("job 1 started"));
+        let left = || Command::new("pgrep").args(["-f", "^sleep 29[12]$"]).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or(0);
+        for _ in 0..60 {
+            if ended(&ctx, 1).is_some() && left() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!((ended(&ctx, 1).as_deref(), left()), (Some("0"), 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_job_of_an_app_that_is_gone_is_cleared_away() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("penelope-jobs-app-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["run_policy"] = json!("all");
+        assert!(start(&ctx, "sleep 293", "").starts_with("job 1 started"));
+        let mut m = meta(&ctx, 1).unwrap();
+        m["app"] = json!("4194303:1");
+        fs::write(dir(&ctx, 1).join("meta.json"), m.to_string()).unwrap();
+        assert!(list(&ctx).starts_with("1 jobs, 0 running"));
+        assert_eq!(ended(&ctx, 1).as_deref(), Some("stopped"));
         let _ = fs::remove_dir_all(&root);
     }
 
