@@ -2313,6 +2313,72 @@ pub fn pr_create_full(ctx: &Ctx, title: &str, body: &str, base: &str, cwd: &str,
 
 /// Stages the named files and commits them. It never pushes. Under "edit_policy": "ask" the person sees the file list
 /// and the message first, because a commit is a change that outlives the session.
+/// The name of the branch a commit gets: the type of the message (feat, fix, chore …, else work) and a slug of its
+/// first line, so a commit on main never lands on main itself.
+fn branch_name(message: &str) -> String {
+    let subject = message.lines().next().unwrap_or("").trim();
+    let kind = ["feat", "fix", "chore", "docs", "test", "refactor", "perf", "build", "ci"]
+        .iter()
+        .find(|k| subject.starts_with(&format!("{}(", k)) || subject.starts_with(&format!("{}:", k)))
+        .copied()
+        .unwrap_or("work");
+    // "feat(git): let the commit ..." gives "feat/git-let-the-commit-...": the scope rides in as a word of its own.
+    let body = if subject.starts_with(&format!("{}(", kind)) {
+        match subject.split_once(')') {
+            Some((head, tail)) => {
+                let scope = head.split_once('(').map(|(_, s)| s).unwrap_or("");
+                format!("{} {}", scope, tail.trim_start_matches(':').trim())
+            }
+            None => subject.to_string(),
+        }
+    } else if subject.starts_with(&format!("{}:", kind)) {
+        subject.split_once(':').map(|(_, r)| r).unwrap_or("").trim().to_string()
+    } else {
+        subject.to_string()
+    };
+    let mut slug = String::new();
+    for ch in body.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        format!("{}/change", kind)
+    } else {
+        format!("{}/{}", kind, slug)
+    }
+}
+
+/// Rule 12, built in: a commit on main or on a detached HEAD first gets a branch of its own. Returns the new branch
+/// name, or an empty string when the repository is already on a branch. An error carries the reason to refuse.
+fn branch_for_commit(dir: &std::path::Path, message: &str) -> Result<String, String> {
+    let repo = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--git-dir"]).output();
+    if !matches!(repo, Ok(ref o) if o.status.success()) {
+        return Ok(String::new()); // no repository here: git add will say so itself
+    }
+    // symbolic-ref also names the branch of a repository without a commit yet (an unborn main), where rev-parse fails.
+    let head = Command::new("git").arg("-C").arg(dir).args(["symbolic-ref", "--short", "HEAD"]).output();
+    let current = match head {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(), // detached HEAD
+    };
+    if !current.is_empty() && current != "main" && current != "master" {
+        return Ok(String::new());
+    }
+    let name = branch_name(message);
+    match Command::new("git").arg("-C").arg(dir).args(["checkout", "-b", &name]).output() {
+        Ok(o) if o.status.success() => Ok(name),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str) -> String {
     let files: Vec<String> = files.as_array().map(|a| a.iter().filter_map(|f| f.as_str().filter(|f| !f.trim().is_empty()).map(str::to_string)).collect()).unwrap_or_default();
     if files.is_empty() || files.len() > 40 {
@@ -2336,6 +2402,10 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
             None => return "NOT committed. Outside the full screen interface nobody can answer the question. The user can allow changes with \"edit_policy\": \"all\".".to_string(),
         }
     }
+    let branch = match branch_for_commit(&dir, message) {
+        Ok(b) => b,
+        Err(e) => return format!("NOT committed. main stays untouched and no branch could be created: {}", e),
+    };
     let mut add = Command::new("git");
     add.arg("-C").arg(&dir).args(["add", "--"]).args(&files);
     let add = match add.output() {
@@ -2361,10 +2431,11 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
     }
     let hash = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--short", "HEAD"]).output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let said_branch = if branch.is_empty() { String::new() } else { format!(" on the new branch {} (main untouched). Next: push the branch and open the pull request.", branch) };
     if hash.is_empty() {
-        format!("committed {} files. Not pushed.\n{}", files.len(), shown)
+        format!("committed {} files{}. Not pushed.\n{}", files.len(), said_branch, shown)
     } else {
-        format!("committed {} files as {}. Not pushed.\n{}", files.len(), hash, shown)
+        format!("committed {} files as {}{}. Not pushed.\n{}", files.len(), hash, said_branch, shown)
     }
 }
 
