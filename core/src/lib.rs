@@ -106,6 +106,7 @@ pub mod net;
 pub mod notes;
 pub mod orch;
 pub mod platform;
+pub mod pointer;
 pub mod panel;
 pub mod pdf;
 pub mod permissions;

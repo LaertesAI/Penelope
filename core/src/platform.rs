@@ -269,6 +269,9 @@ pub fn hyprctl() -> Command {
 pub fn pointer_position() -> Option<(i64, i64)> {
     #[cfg(windows)]
     {
+        if let Some(p) = crate::pointer::win::position() {
+            return Some(p);
+        }
         let script = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public struct PT { public int X; public int Y; } public class P { [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool GetCursorPos(out PT p); }'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); $p=New-Object PT; if([P]::GetCursorPos([ref]$p)){ Write-Output \"$($p.X) $($p.Y)\" }";
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -277,20 +280,22 @@ pub fn pointer_position() -> Option<(i64, i64)> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(p) = crate::pointer::mac::position() {
+            return Some(p);
+        }
         if crate::config::which("cliclick").is_some() {
             let out = Command::new("cliclick").arg("p").output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
             let (x, y) = text.trim().split_once(',')?;
             return Some((x.trim().parse().ok()?, y.trim().parse().ok()?));
         }
-        let script = "import Quartz\ne=Quartz.CGEventCreate(None)\np=Quartz.CGEventGetLocation(e)\nprint(int(p.x), int(p.y))";
-        let out = Command::new("/usr/bin/python3").args(["-c", script]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        return Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?));
+        return None;
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        if linux_choice() == crate::pointer::LinuxChoice::Swaymsg {
+            return None;          // Sway has no call for the pointer position; xdotool would answer for XWayland only
+        }
         if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("hyprctl").is_some() {
             let out = hyprctl().arg("cursorpos").output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
@@ -311,6 +316,15 @@ pub fn pointer_position() -> Option<(i64, i64)> {
 pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     #[cfg(windows)]
     {
+        // user32 directly: no PowerShell start, no C# compile (about 1 s each). PowerShell stays as the fallback below.
+        match crate::pointer::win::move_to(x, y).and_then(|_| if click { crate::pointer::win::click() } else { Ok(()) }) {
+            Ok(()) => return Ok(format!("cursor at {}, {}", x, y)),
+            Err(native) => {
+                if crate::config::which("powershell").is_none() {
+                    return Err(native);
+                }
+            }
+        }
         let script = format!(
             "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class P {{ [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e); }}'; [void][P]::SetProcessDpiAwarenessContext([IntPtr](-4)); [P]::SetCursorPos({x},{y}) | Out-Null; {}",
             if click { "[P]::mouse_event(0x0002,0,0,0,0); [P]::mouse_event(0x0004,0,0,0,0)" } else { "" });
@@ -322,55 +336,121 @@ pub fn move_pointer(x: i64, y: i64, click: bool) -> Result<String, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(cliclick) = crate::config::which("cliclick") {
-            let action = if click { format!("c:{},{}", x, y) } else { format!("m:{},{}", x, y) };
-            let out = Command::new(cliclick).arg(action).output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("cliclick ended with {}", out.status));
+        // CoreGraphics directly; cliclick is the fallback when the native call is refused or fails.
+        let native = crate::pointer::mac::move_to(x, y).and_then(|_| if click { crate::pointer::mac::click() } else { Ok(()) });
+        match native {
+            Ok(()) => return Ok(format!("cursor at {}, {}", x, y)),
+            Err(e) => {
+                let Some(cliclick) = crate::config::which("cliclick") else { return Err(e) };
+                let action = if click { format!("c:{},{}", x, y) } else { format!("m:{},{}", x, y) };
+                let out = Command::new(cliclick).arg(action).output().map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(format!("{} cliclick ended with {} as well.", e, out.status));
+                }
+                return Ok(format!("cursor at {}, {}", x, y));
             }
-            return Ok(format!("cursor at {}, {}", x, y));
         }
-        let script = format!(
-            "import Quartz\ne=Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, ({x},{y}), 0)\nQuartz.CGEventPost(Quartz.kCGHIDEventTap,e)\n{}",
-            if click { format!("d=Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, ({x},{y}), 0)\nQuartz.CGEventPost(Quartz.kCGHIDEventTap,d)\nu=Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, ({x},{y}), 0)\nQuartz.CGEventPost(Quartz.kCGHIDEventTap,u)") } else { String::new() });
-        let out = Command::new("/usr/bin/python3").args(["-c", &script]).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("Quartz ended with {}. Install cliclick or use the python3 of macOS with PyObjC.", out.status));
-        }
-        Ok(format!("cursor at {}, {}", x, y))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = click;          // the Unix path clicks after the move in cursor.rs
-        if std::env::var("WAYLAND_DISPLAY").is_ok() && crate::config::which("hyprctl").is_some() {
-            let out = hyprctl().args(["dispatch", "movecursor", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            if out.status.success() && text.trim() == "ok" {
-                return Ok(format!("cursor at {}, {}", x, y));
+        let say = format!("cursor at {}, {}", x, y);
+        let run = |program: &str, args: &[String]| -> Result<bool, String> {
+            let out = if program == "hyprctl" { hyprctl().args(args).output() } else { Command::new(program).args(args).output() }.map_err(|e| e.to_string())?;
+            Ok(out.status.success())
+        };
+        match linux_choice() {
+            crate::pointer::LinuxChoice::Hyprctl => {
+                let out = hyprctl().args(["dispatch", "movecursor", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+                    return Ok(say);
+                }
+                let code = format!("hl.dispatch(hl.dsp.cursor.move({{x={},y={}}}))", x, y);
+                let out = hyprctl().args(["eval", &code]).output().map_err(|e| e.to_string())?;
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+                    return Ok(say);
+                }
             }
-            let code = format!("hl.dispatch(hl.dsp.cursor.move({{x={},y={}}}))", x, y);
-            let out = hyprctl().args(["eval", &code]).output().map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            if out.status.success() && text.trim() == "ok" {
-                return Ok(format!("cursor at {}, {}", x, y));
+            crate::pointer::LinuxChoice::Swaymsg => {
+                if run("swaymsg", &["seat".into(), "-".into(), "cursor".into(), "set".into(), x.to_string(), y.to_string()])? {
+                    return Ok(say);
+                }
+                return Err("swaymsg seat cursor set failed. Is SWAYSOCK of this session set?".to_string());
             }
+            crate::pointer::LinuxChoice::Ydotool => {
+                // ydotool 1.x takes -x and -y, 0.x takes the two numbers.
+                if run("ydotool", &["mousemove".into(), "--absolute".into(), "-x".into(), x.to_string(), "-y".into(), y.to_string()])?
+                    || run("ydotool", &["mousemove".into(), "--absolute".into(), x.to_string(), y.to_string()])? {
+                    return Ok(say);
+                }
+                return Err("ydotool failed. Is ydotoold running (and its socket readable)?".to_string());
+            }
+            crate::pointer::LinuxChoice::UinputHelper => {
+                if run(&input_binary().to_string_lossy(), &[x.to_string(), y.to_string(), "0".into()])? {
+                    return Ok(say);
+                }
+                return Err("the uinput helper failed. Check the access to /dev/uinput (penelope input install).".to_string());
+            }
+            crate::pointer::LinuxChoice::Xdotool => {
+                if run("xdotool", &["mousemove".into(), "--".into(), x.to_string(), y.to_string()])? {
+                    return Ok(say);
+                }
+                return Err("xdotool failed. On Wayland it moves the pointer only over X windows.".to_string());
+            }
+            crate::pointer::LinuxChoice::Missing(why) => return Err(why),
         }
-        if crate::config::which("xdotool").is_some() {
-            let out = Command::new("xdotool").args(["mousemove", "--", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("xdotool ended with {}", out.status));
-            }
-            return Ok(format!("cursor at {}, {}", x, y));
+        // Hyprland answered but did not move: the old order tried xdotool and ydotool next.
+        if crate::config::which("xdotool").is_some() && run("xdotool", &["mousemove".into(), "--".into(), x.to_string(), y.to_string()])? {
+            return Ok(say);
         }
-        if crate::config::which("ydotool").is_some() {
-            let out = Command::new("ydotool").args(["mousemove", "--absolute", &x.to_string(), &y.to_string()]).output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("ydotool ended with {}", out.status));
-            }
-            return Ok(format!("cursor at {}, {}", x, y));
+        if crate::config::which("ydotool").is_some() && run("ydotool", &["mousemove".into(), "--absolute".into(), x.to_string(), y.to_string()])? {
+            return Ok(say);
         }
         Err("no cursor program".to_string())
     }
+}
+
+/// The monitors of the layout, where the system says so (Hyprland, Sway). Empty elsewhere: x and y are global there.
+pub fn monitors() -> Vec<crate::pointer::Monitor> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        match linux_choice() {
+            crate::pointer::LinuxChoice::Hyprctl => {
+                let out = hyprctl().args(["monitors", "-j"]).output().ok();
+                return out.map(|o| crate::pointer::parse_monitors(&String::from_utf8_lossy(&o.stdout), false)).unwrap_or_default();
+            }
+            crate::pointer::LinuxChoice::Swaymsg => {
+                let out = Command::new("swaymsg").args(["-t", "get_outputs", "-r"]).output().ok();
+                return out.map(|o| crate::pointer::parse_monitors(&String::from_utf8_lossy(&o.stdout), true)).unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// What this Linux session offers, read from the environment and the PATH.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn linux_env() -> crate::pointer::LinuxEnv {
+    let has = |name: &str| std::env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    crate::pointer::LinuxEnv {
+        wayland: has("WAYLAND_DISPLAY"),
+        x11: has("DISPLAY"),
+        hyprland: has("HYPRLAND_INSTANCE_SIGNATURE") || desktop.contains("hyprland") || live_hypr_signature().is_some(),
+        sway: has("SWAYSOCK") || desktop.contains("sway"),
+        desktop,
+        hyprctl: crate::config::which("hyprctl").is_some(),
+        swaymsg: crate::config::which("swaymsg").is_some(),
+        xdotool: crate::config::which("xdotool").is_some(),
+        ydotool: crate::config::which("ydotool").is_some(),
+        helper: input_binary().is_file(),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn linux_choice() -> crate::pointer::LinuxChoice {
+    crate::pointer::linux_choice(&linux_env())
 }
 
 #[cfg(test)]

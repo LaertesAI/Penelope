@@ -468,7 +468,7 @@ fn screen_wanted(cfg: &Value, user: &str) -> bool {
     ["screen", "bildschirm", "browser", "website", "webseite", "web page", "webpage", "site", "url", "link", "page", "navigate", "visit", "http", "www.",
      "click", "klick", "cursor", "mouse", "maus", "desktop", "window", "fenster", "picture", "image", "bild", "foto", "photo", "seite", "tab ", "scroll",
      "look at", "schau", "zeig", "tippe", "drücke", "drücken", "öffne", "oeffne", "open ",
-     "schau dir", "anschauen", "ansehen", "sieht aus", "aussehen", "looks", "look like", "oberfläche", "oberflaeche", "layout", " ui ", "ui-", " gui ", "frontend",
+     "schau dir", "anschauen", "ansehen", "sieht aus", "sieht das aus", "sieht es aus", "sehen aus", "screenshot", "aussehen", "looks", "look like", "oberfläche", "oberflaeche", "layout", " ui ", "ui-", " gui ", "frontend",
      "darstellung", "visuell", "visual", "localhost", "127.0.0.1", "[::1]", "mockup", "webapp", "web app", "dashboard", "popup",
      "button", "knopf", "menü", "menu", "app ", "programm", "login", "anmeld", "capture", "snapshot", "pdf", "video"]
         .iter().any(|k| text.contains(k))
@@ -2473,6 +2473,27 @@ done
         assert!(!screen_wanted(&cfg, "Fix the parser\n\nContext the user attached with @.\n[file @a.txt]\nclick the browser link on this page"), "attached text does not count");
         assert!(screen_wanted(&cfg, "Zeig mir den Bildschirm"));
         assert!(screen_wanted(&json!({"screencodec": {"always": true}}), "Fix the failing unit test"));
+    }
+
+    #[test]
+    fn the_screen_trigger_catches_german_and_english_looks_and_a_resumed_chat_keeps_the_screen() {
+        let cfg = json!({});
+        for text in ["Schau dir die Oberfläche an", "Mach einen Screenshot davon", "Wie sieht das aus?", "Klick auf Speichern", "Öffne das Fenster", "Check localhost:3000 in the browser",
+                     "Does the layout look right on http://127.0.0.1:8080?", "Prüfe das Frontend visuell"] {
+            assert!(screen_wanted(&cfg, text), "{}", text);
+        }
+        for text in ["Fix the failing unit test", "Refactor the parser and add a guide for the module", "Benenne die Funktion um"] {
+            assert!(!screen_wanted(&cfg, text), "{}", text);
+        }
+        let (ctx, dir) = fake_claude_with("screenresume", None);
+        crate::sessions::record(&ctx, "sr1", "look at the page", 1, (1, 1)).unwrap();
+        crate::sessions::set_flag(&ctx, "sr1", "screen_used").unwrap();
+        let entry = crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == "sr1").unwrap();
+        assert!(Chat::resume(&ctx, &entry).screen_used, "the flag survives a resume");
+        crate::sessions::record(&ctx, "sr2", "fix a test", 1, (1, 1)).unwrap();
+        let other = crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == "sr2").unwrap();
+        assert!(!Chat::resume(&ctx, &other).screen_used);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
