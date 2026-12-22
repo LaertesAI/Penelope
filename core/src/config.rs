@@ -34,7 +34,11 @@ pub fn workspace_root(ctx: &Ctx) -> PathBuf {
     cwd.unwrap_or_else(|| ctx.root.clone())
 }
 
-/// The folders ScreenCodec may read pictures from, `:`-separated (`SDL_MCP_IMAGE_DIRS`).
+/// What separates the folders of `SDL_MCP_IMAGE_DIRS` and `screencodec.images`: Python's `os.pathsep`, which ScreenCodec
+/// splits at. A `:` would cut `C:\pictures` in two on Windows.
+const IMAGE_DIRS_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
+/// The folders ScreenCodec may read pictures from (`SDL_MCP_IMAGE_DIRS`), separated by `IMAGE_DIRS_SEPARATOR`.
 /// A configured `screencodec.images` comes first and keeps working; the folders Penelope itself puts pasted
 /// attachments in are always appended, so a pasted picture is readable whatever the person configured.
 /// Never `/` or `$HOME` by itself. ScreenCodec realpaths the requested file and checks the prefix, so `..`
@@ -42,7 +46,7 @@ pub fn workspace_root(ctx: &Ctx) -> PathBuf {
 pub fn image_dirs(ctx: &Ctx) -> String {
     let mut dirs: Vec<String> = Vec::new();
     if let Some(explicit) = ctx.cfg["screencodec"]["images"].as_str() {
-        for dir in explicit.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        for dir in explicit.split(IMAGE_DIRS_SEPARATOR).map(str::trim).filter(|s| !s.is_empty()) {
             if !dirs.iter().any(|known| known == dir) {
                 dirs.push(dir.to_string());
             }
@@ -58,7 +62,7 @@ pub fn image_dirs(ctx: &Ctx) -> String {
             dirs.push(dir);
         }
     }
-    dirs.join(":")
+    dirs.join(&IMAGE_DIRS_SEPARATOR.to_string())
 }
 
 pub fn default_config() -> Value {
@@ -773,7 +777,7 @@ mod image_dirs_tests {
     /// What ScreenCodec does with `SDL_MCP_IMAGE_DIRS`: realpath the file, then check the prefix.
     fn allows(dirs: &str, path: &Path) -> bool {
         let Ok(real) = fs::canonicalize(path) else { return false };
-        dirs.split(':').map(Path::new).filter(|d| !d.as_os_str().is_empty())
+        dirs.split(IMAGE_DIRS_SEPARATOR).map(Path::new).filter(|d| !d.as_os_str().is_empty())
             .filter_map(|d| fs::canonicalize(d).ok())
             .any(|d| real.starts_with(&d))
     }
@@ -787,8 +791,6 @@ mod image_dirs_tests {
         (base, ctx)
     }
 
-    // Not on Windows: ScreenCodec 0.8.1 splits `SDL_MCP_IMAGE_DIRS` at every `:`, also at the one in `C:\`.
-    #[cfg(unix)]
     #[test]
     fn a_freshly_pasted_picture_in_the_project_is_readable_by_default() {
         let (base, ctx) = project("fresh");
@@ -798,7 +800,7 @@ mod image_dirs_tests {
         assert!(dirs.contains(&ctx.root.join("pasted").display().to_string()), "{dirs}");
         assert!(allows(&dirs, &pic), "{dirs} should allow {}", pic.display());
         let home = crate::platform::penelope_home();
-        assert!(!dirs.split(':').any(|d| Path::new(d) == home), "no home as a whole: {dirs}");
+        assert!(!dirs.split(IMAGE_DIRS_SEPARATOR).any(|d| Path::new(d) == home), "no home as a whole: {dirs}");
         assert_ne!(dirs, "/");
         let _ = fs::remove_dir_all(&base);
     }
@@ -833,19 +835,15 @@ mod image_dirs_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // Not on Windows: ScreenCodec 0.8.1 splits `SDL_MCP_IMAGE_DIRS` at every `:`, also at the one in `C:\`.
-    #[cfg(unix)]
     #[test]
     fn an_explicit_image_dir_list_is_extended_by_the_paste_folders() {
         let (base, mut ctx) = project("explicit");
         let mine = base.join("mine");
         fs::create_dir_all(&mine).unwrap();
-        ctx.cfg["screencodec"]["images"] = json!(format!("{}:/tmp/other", mine.display()));
+        let explicit = format!("{}{IMAGE_DIRS_SEPARATOR}/tmp/other", mine.display());
+        ctx.cfg["screencodec"]["images"] = json!(explicit);
         let dirs = image_dirs(&ctx);
-        assert!(
-            dirs.starts_with(&format!("{}:/tmp/other", mine.display())),
-            "the configured list comes first: {dirs}"
-        );
+        assert!(dirs.starts_with(&explicit), "the configured list comes first: {dirs}");
         let pic = mine.join("p.png");
         fs::write(&pic, b"png").unwrap();
         assert!(allows(&dirs, &pic), "{dirs}");
