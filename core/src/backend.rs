@@ -963,7 +963,7 @@ impl Chat {
             self.session = Some(crate::sessions::new_id());          // the undo records of this turn name their session
         }
         if let Some(id) = &self.session {
-            calibrated.cfg["_session"] = serde_json::json!(id);
+            crate::permissions::name_session(&mut calibrated, id);
         }
         let ctx = &calibrated;
         if let Some(family) = crate::crew::family_of(&ctx.cfg["main"]) {
@@ -1338,6 +1338,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             on(Event::ToolStart { id: "convert".to_string(), name: "compact".to_string(), detail: "history of the endpoint session".to_string() });
             on(Event::ToolEnd { id: "convert".to_string(), ok: true, summary: format!("{} messages go along as text to the claude command", saved.len()), path: None, added: None, removed: None, diff: None });
             let out = self.claude_attempt(ctx, user, stable, context.trim(), on, note);
+            if let (Some(old), Some(new)) = (&session, &self.session) {
+                crate::permissions::carry_session(ctx, old, new);          // the yes answers of the person stay with the chat
+            }
             if out.is_err() && self.session.is_none() {
                 (self.history, self.history_kind, self.session) = (saved, kind, session);          // the turn failed: the chat stays as it was
             }
@@ -1449,6 +1452,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
         })?;
         if let Some(s) = v["session_id"].as_str() {
+            crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
             self.session = Some(s.to_string());
         }
         let tin = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
@@ -1633,7 +1637,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             on(Event::ToolEnd { id: "convert".to_string(), ok: true, summary: format!("{} messages carried over from the claude command; tool results are not part of them", seeded.len()), path: None, added: None, removed: None, diff: None });
             self.history = seeded;
             self.history_kind = kind.clone();
-            self.session = Some(crate::sessions::new_id());
+            let next = crate::sessions::new_id();
+            crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), &next);
+            self.session = Some(next);
         }
         if !self.history.is_empty() && self.history_kind != kind {
             // The model was switched to one of the other wire format: the messages move over, so the chat goes on.
@@ -2038,7 +2044,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
     #[test]
     fn a_chat_moves_from_an_endpoint_model_to_the_claude_command_and_back_with_its_words() {
         std::env::set_var("PENELOPE_TEST_KEY_CARRY", "test-key-carry-0123456789");
-        let (mut ctx, dir) = fake_claude("carry");
+        let (ctx, dir) = fake_claude("carry");
         // an endpoint session with one tool round
         let mut chat = Chat::new();
         chat.history_kind = "openai".to_string();
@@ -2050,8 +2056,18 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
             json!({"role": "tool", "tool_call_id": "c1", "content": "SECRET-FILE-BODY"}),
             json!({"role": "assistant", "content": "The bug is a missing comma."}),
         ];
+        // the person said "Yes, for this session" to web search; the yes follows the chat through both moves
+        let web_yes = |id: &str| {
+            let mut c = ctx.clone();
+            c.cfg["_session"] = json!(id);
+            crate::permissions::rows_json(&c)["groups"][0]["session"] == json!(true)
+        };
+        let mut asked = ctx.clone();
+        asked.cfg["_session"] = json!("api-carry");
+        crate::permissions::grant_session_in(&asked, "web");
         let mut events = Vec::new();
         chat.turn_with(&ctx, "now go on with the tests", "", &mut collect(&mut events)).unwrap();
+        assert!(web_yes("S1") && !web_yes("S2"), "the claude session of this chat has the yes, another one has none");
         let sent = lines(&dir, "in.log").join("\n");
         assert!(sent.contains("please fix the parser") && sent.contains("The bug is a missing comma") && sent.contains("AGENT CALLED: read(src/parser.rs)"), "{}", sent);
         assert!(sent.contains("now go on with the tests") && !sent.contains("SECRET-FILE-BODY"), "{}", sent);
@@ -2060,8 +2076,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         // back to an endpoint model: the transcript of the claude session seeds the history
         crate::sessions::save_transcript(&ctx, "S1", &[json!({"k": "user", "t": "now go on with the tests"}), json!({"k": "reply", "t": "ok"})]);
         let (address, seen) = crate::llm::fake::serve(vec![(200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "continued"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string())]);
+        let mut ctx = ctx.clone();
         ctx.cfg["main"] = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "gpt-x", "api_key_env": "PENELOPE_TEST_KEY_CARRY"});
         assert_eq!(chat.turn_with(&ctx, "and now the docs", "", &mut |_| {}).unwrap(), "continued");
+        assert!(web_yes(chat.session.as_deref().unwrap()), "and so has the endpoint session after it");
         let msgs = seen.lock().unwrap()[0].body["messages"].clone();
         let all = msgs.to_string();
         assert!(all.contains("now go on with the tests") && all.contains("and now the docs"), "{}", all);

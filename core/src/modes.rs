@@ -210,6 +210,10 @@ pub fn from_env(ctx: &Ctx) -> Ctx {
     if let Ok(session) = std::env::var("PENELOPE_SESSION") {
         if !session.trim().is_empty() { base.cfg["_session"] = json!(session); }
     }
+    if let Ok(session) = std::env::var("PENELOPE_GRANT_SESSION") {
+        if !session.trim().is_empty() { base.cfg["_grant_session"] = json!(session); }
+    }
+    crate::permissions::own_process(&mut base);
     if let Some(turn) = std::env::var("PENELOPE_TURN").ok().and_then(|t| t.parse::<u64>().ok()) {
         base.cfg["_turn"] = json!(turn);
     }
@@ -238,6 +242,9 @@ pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
     // The undo records and the session grants of the MCP child name the same session and turn as the caller.
     if let Some(session) = ctx.cfg["_session"].as_str().filter(|s| !s.is_empty()) {
         out.push(("PENELOPE_SESSION", session.to_string()));
+    }
+    if let Some(session) = ctx.cfg["_grant_session"].as_str().filter(|s| !s.is_empty()) {
+        out.push(("PENELOPE_GRANT_SESSION", session.to_string()));
     }
     if let Some(turn) = ctx.cfg["_turn"].as_u64() {
         out.push(("PENELOPE_TURN", turn.to_string()));
@@ -551,7 +558,8 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
     }
     confirm_rights(ctx, req)?;
     let deeper = depth(ctx) + 1;
-    let sub_ctx = effective(ctx, &req.to, deeper);
+    let mut sub_ctx = effective(ctx, &req.to, deeper);
+    crate::permissions::inside_caller(&mut sub_ctx);
     let prompt = prompt_for(req, deeper);
     let taint = crate::gates::snapshot().map(|t| t.source).or_else(|| ctx.cfg["_gate_taint"].as_str().map(String::from));
     let (text, session, calls, tainted) = if req.to == "agents" {

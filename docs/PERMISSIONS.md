@@ -37,7 +37,7 @@ The layer only narrows. A tool on `allow` still passes its old gates: the yes fo
 
 - `No`: the call does not run, the model reads a refusal.
 - `Yes, this time`: this call only.
-- `Yes, for this session`: every call of the group in this chat. The grant is kept in `permission-grants.json` under the session id, so the MCP child of the next `claude` turn knows it; entries older than a week are dropped.
+- `Yes, for this session`: every call of the group in this chat. Another chat asks again, also in the same window or process. The grant is kept in `permission-grants.json` under the session id, so the MCP child of the next `claude` turn knows it; entries older than a week are dropped.
 - `Yes, always`: writes `allow` into `config.json`.
 
 Only the interactive main turn asks. A scout, a cluster part, a factory run or a detached workflow gets a refusal for `ask`. Before a scout, agent, hand-off, cluster or workflow starts, the main turn asks once whether helpers may use the web, when `web` is on ask. A denied tool is missing from the tool list the model sees.

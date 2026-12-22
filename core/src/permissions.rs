@@ -14,9 +14,9 @@
 //!
 //! This layer only narrows. A tool on `allow` still passes the gates it had before: the yes for a file change, the run
 //! policy for a command, the rights of a mode. `ask` puts one question through the shared question dialog, which the
-//! terminal interface and Penelope Desktop both show. "Yes, for this session" is kept in memory until the process ends;
-//! "Yes, always" writes `allow` into `config.json`. Where nobody can answer (a factory timer, a headless run), `ask`
-//! refuses the call, so a factory never waits for a person.
+//! terminal interface and Penelope Desktop both show. "Yes, for this session" counts for the chat that gave it and for
+//! no other chat of the same process; "Yes, always" writes `allow` into `config.json`. Where nobody can answer (a factory
+//! timer, a headless run), `ask` refuses the call, so a factory never waits for a person.
 
 use crate::config::Ctx;
 use serde_json::{json, Map, Value};
@@ -92,16 +92,85 @@ pub fn group_of(tool: &str) -> Option<&'static Group> {
     GROUPS.iter().find(|g| g.tools.contains(&tool))
 }
 
-static SESSION: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Whom a yes of this process covers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Owner {
+    /// One chat, by its session id. One process runs many chats: a new chat in the same window, editor sessions, agents.
+    Chat(String),
+    /// Every chat of one settings folder: an `allow` written by this process counts before the other chats reload.
+    Folder(std::path::PathBuf),
+}
+
+static YES: Mutex<Option<HashSet<(Owner, String)>>> = Mutex::new(None);
+
+fn has_yes(owner: Owner, key: &str) -> bool {
+    YES.lock().map(|s| s.as_ref().map(|set| set.contains(&(owner, key.to_string()))).unwrap_or(false)).unwrap_or(false)
+}
+
+fn keep_yes(owner: Owner, key: &str) {
+    if let Ok(mut s) = YES.lock() {
+        s.get_or_insert_with(HashSet::new).insert((owner, key.to_string()));
+    }
+}
 /// One question at a time: two calls of the main turn that hit the same `ask` wait for the first answer.
 static ASKING: Mutex<()> = Mutex::new(());
 
-/// The chat session of this copy of the settings: `_session`, or `PENELOPE_SESSION` in an MCP child of a `claude`
-/// turn. Empty before the first turn has an id.
+/// The chat session of this copy of the settings: the chat a turn runs inside (`name_session`), else `_session`, else
+/// the same two from the environment of a child process. Empty before the first turn has an id.
 fn session_id(ctx: &Ctx) -> String {
-    ctx.cfg["_session"].as_str().map(str::to_string).filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("PENELOPE_SESSION").ok().filter(|s| !s.trim().is_empty()))
+    ["_grant_session", "_session"].iter().find_map(|k| ctx.cfg[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+        .or_else(|| ["PENELOPE_GRANT_SESSION", "PENELOPE_SESSION"].iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())))
         .unwrap_or_default()
+}
+
+/// Names the session of a turn. A turn that runs inside another chat (the finish step of an agent takes a new session
+/// each time) keeps that chat as the owner of the permission answers, so the person is not asked again in every step.
+pub fn name_session(ctx: &mut Ctx, id: &str) {
+    let outer = ctx.cfg["_session"].as_str().filter(|s| !s.is_empty() && *s != id).map(str::to_string);
+    if let (Some(outer), true) = (outer, ctx.cfg["_grant_session"].is_null()) {
+        ctx.cfg["_grant_session"] = json!(outer);
+    }
+    ctx.cfg["_session"] = json!(id);
+}
+
+fn has_owner(ctx: &Ctx) -> bool {
+    ["_grant_session", "_session"].iter().any(|k| ctx.cfg[*k].as_str().map(|s| !s.is_empty()).unwrap_or(false))
+}
+
+/// An MCP server without a session from its caller (the first turn of a `claude` chat, the stream server) serves one
+/// chat. It gets an owner of its own, so the turns it hands off keep the answers. The id is new for every process: a
+/// process number comes back, and the grants file keeps its entries for a week.
+pub fn own_process(ctx: &mut Ctx) {
+    if !has_owner(ctx) {
+        ctx.cfg["_grant_session"] = json!(crate::sessions::new_id().replacen("api-", "mcp-", 1));
+    }
+}
+
+/// A hand-off the person starts from a chat (`/send`, Penelope Desktop) names that chat only as the caller. Its answers
+/// count in the sub-session, as they do when the model hands off.
+pub fn inside_caller(ctx: &mut Ctx) {
+    if !has_owner(ctx) {
+        if let Some(id) = ctx.cfg["_caller_session"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) {
+            ctx.cfg["_grant_session"] = json!(id);
+        }
+    }
+}
+
+/// The same chat goes on under another session id, because its model moved between the `claude` command and an
+/// endpoint. The answers of the person move with it.
+pub fn carry_session(ctx: &Ctx, old: &str, new: &str) {
+    if old.is_empty() || new.is_empty() || old == new {
+        return;
+    }
+    let mut keys: HashSet<String> = YES.lock().ok().and_then(|s| s.as_ref().map(|set| {
+        set.iter().filter(|(o, _)| *o == Owner::Chat(old.to_string())).map(|(_, k)| k.clone()).collect()
+    })).unwrap_or_default();
+    keys.extend(read_grants(ctx)[old]["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)));
+    let mut next = ctx.clone();
+    next.cfg["_grant_session"] = json!(new);
+    for key in &keys {
+        grant_session_in(&next, key);
+    }
 }
 
 /// "Yes, for this session" outlives one process: a `claude` turn runs its tools in a new MCP child every turn, so the
@@ -115,25 +184,52 @@ fn read_grants(ctx: &Ctx) -> Value {
 }
 
 fn session_has(ctx: &Ctx, key: &str) -> bool {
-    if SESSION.lock().map(|s| s.as_ref().map(|set| set.contains(key)).unwrap_or(false)).unwrap_or(false) {
+    let id = session_id(ctx);
+    if has_yes(Owner::Chat(id.clone()), key) {
         return true;
     }
-    let id = session_id(ctx);
     !id.is_empty() && read_grants(ctx)[&id]["keys"].as_array().map(|a| a.iter().any(|k| k.as_str() == Some(key))).unwrap_or(false)
 }
 
-/// Marks a group or tool as granted until the process ends (tests and the in-process path).
-pub fn grant_session(key: &str) {
-    if let Ok(mut s) = SESSION.lock() {
-        s.get_or_insert_with(HashSet::new).insert(key.to_string());
+/// True when this process wrote `allow` for the field that asks and this chat's copy of the settings is older. The file
+/// must still say allow, since another process or an editor can take it back. The layers of a profile or a parent
+/// process still narrow.
+fn allowed_since(ctx: &Ctx, tool: &str) -> bool {
+    let target = always_target(ctx, tool);
+    if !has_yes(Owner::Folder(ctx.root.clone()), &target)
+        || layer_level(&raw_config(ctx)["permissions"], tool) != Some(Level::Allow) {
+        return false;
+    }
+    let mut now = ctx.clone();
+    match target.strip_prefix("tools.") {
+        Some(name) => now.cfg["permissions"]["tools"][name] = json!(Level::Allow.word()),
+        None => now.cfg["permissions"][target.as_str()] = json!(Level::Allow.word()),
+    }
+    level(&now, tool) == Level::Allow
+}
+
+/// True when a call on `ask` needs no question: this chat has a yes, or the settings say allow by now.
+fn answered(ctx: &Ctx, tool: &str) -> bool {
+    session_has(ctx, &grant_key(tool)) || allowed_since(ctx, tool)
+}
+
+/// The settings changed: an `allow` counts at once in every chat of this folder, anything else takes that back.
+fn note_setting(ctx: &Ctx, target: &str, allow: bool) {
+    let owner = Owner::Folder(ctx.root.clone());
+    if allow {
+        keep_yes(owner, target);
+    } else if let Ok(mut s) = YES.lock() {
+        if let Some(set) = s.as_mut() {
+            set.remove(&(owner, target.to_string()));
+        }
     }
 }
 
 /// Marks a grant for this chat session: in memory and, with a session id, in the grants file. Entries older than a
 /// week are dropped on each write.
 pub fn grant_session_in(ctx: &Ctx, key: &str) {
-    grant_session(key);
     let id = session_id(ctx);
+    keep_yes(Owner::Chat(id.clone()), key);
     if id.is_empty() {
         return;
     }
@@ -151,9 +247,9 @@ pub fn grant_session_in(ctx: &Ctx, key: &str) {
     let _ = crate::fslock::write_atomic(&grants_path(ctx), all.to_string().as_bytes());
 }
 
-/// Forgets every grant of this session (`/permissions reset`).
+/// Forgets every yes this process holds in memory, of all chats (`/permissions reset`).
 pub fn reset_session() {
-    if let Ok(mut s) = SESSION.lock() {
+    if let Ok(mut s) = YES.lock() {
         *s = None;
     }
 }
@@ -303,7 +399,7 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
         Level::Ask if crate::config::approvals_none(&ctx.cfg) => Ok(()),
         Level::Ask => {
             let key = grant_key(judged);
-            if session_has(ctx, &key) {
+            if answered(ctx, judged) {
                 pre_ask_web(ctx, tool, can_ask, ask);
                 return Ok(());
             }
@@ -311,7 +407,7 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
                 return Err(format!("NOT called. {} needs a yes ({} is ask), and only the main chat can ask. Report that the task needs it.", tool, where_set()));
             }
             let _one = ASKING.lock();
-            if session_has(ctx, &key) {
+            if answered(ctx, judged) {
                 return Ok(());
             }
             let said = match ask(&[question(judged, args)]) {
@@ -348,11 +444,11 @@ fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::
     if !can_ask || !matches!(tool, "scout" | "scouts" | "agent" | "hand_off" | "cluster_start" | "cluster_spawn" | "workflow_run") {
         return;
     }
-    if level(ctx, "web_search") != Level::Ask || session_has(ctx, "web") {
+    if level(ctx, "web_search") != Level::Ask || answered(ctx, "web_search") {
         return;
     }
     let _one = ASKING.lock();
-    if session_has(ctx, "web") {
+    if answered(ctx, "web_search") {
         return;
     }
     let q = crate::ask::Question {
@@ -410,6 +506,7 @@ pub fn set(ctx: &Ctx, target: &str, level: Level) -> Result<String, String> {
     let mut copy = ctx.clone();
     copy.cfg["permissions"] = cfg["permissions"].clone();
     crate::config::save_paths(&copy, &[&["permissions"]])?;
+    note_setting(ctx, target, level == Level::Allow);
     Ok(format!("{} is {} now.", target, level.word()))
 }
 
@@ -429,6 +526,7 @@ pub fn unset(ctx: &Ctx, target: &str) -> Result<String, String> {
     let mut copy = ctx.clone();
     copy.cfg["permissions"] = cfg["permissions"].clone();
     crate::config::save_paths(&copy, &[&["permissions"]])?;
+    note_setting(ctx, target, false);
     Ok(format!("{} is unset; it follows {} now.", target, if target.starts_with("tools.") { "its group" } else { "allow" }))
 }
 
@@ -654,8 +752,8 @@ mod tests {
         c
     }
 
-    /// `SESSION` belongs to the whole process: a yes in one test answers for the others. The tests that give a yes or
-    /// expect a refusal hold this guard, so they run one after the other, each with an empty memory.
+    /// `reset_session` empties the memory of the whole process, so it would take the yes of a test that runs at the same
+    /// time. The tests that give a yes or reset hold this guard and run one after the other, each with an empty memory.
     fn alone() -> std::sync::MutexGuard<'static, ()> {
         static ONE: Mutex<()> = Mutex::new(());
         let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,6 +841,132 @@ mod tests {
         assert!(gate_with(&other, "memory_note", &json!({}), false, &answer(NO)).is_err(), "another chat has no grant");
         reset_all(&c);
         assert!(gate_with(&c, "memory_note", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    /// The same settings copy in another chat of this process.
+    fn chat(c: &Ctx, id: &str) -> Ctx {
+        let mut other = c.clone();
+        other.cfg["_session"] = json!(id);
+        other
+    }
+
+    #[test]
+    fn a_session_yes_stays_in_its_own_chat_of_the_same_process() {
+        let _one = alone();
+        let a = ctx("chat-a", json!({"web": "ask"}));
+        let b = chat(&a, "chat-b");
+        assert!(gate_with(&a, "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        assert!(gate_with(&a, "fetch", &json!({}), false, &answer(NO)).is_ok(), "the yes covers the group in its chat");
+        assert!(gate_with(&b, "web_search", &json!({}), true, &answer(NO)).unwrap_err().contains("said no"), "the other chat is asked");
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_err(), "its helpers have no yes either");
+        assert_eq!((rows_json(&a)["groups"][0]["session"].clone(), rows_json(&b)["groups"][0]["session"].clone()), (json!(true), json!(false)));
+        // A chat without an id yet gets nothing from the others and gives them nothing.
+        let mut new = a.clone();
+        new.cfg["_session"] = Value::Null;
+        assert!(gate_with(&new, "web_search", &json!({}), false, &answer(NO)).is_err());
+        assert!(gate_with(&new, "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn the_web_yes_for_helpers_stays_in_its_own_chat() {
+        let _one = alone();
+        let a = ctx("helper-a", json!({"web": "ask"}));
+        assert!(gate_with(&a, "scout", &json!({}), true, &answer(WEB_FOR_HELPER)).is_ok());
+        assert!(gate_with(&a, "web_search", &json!({}), false, &answer(NO)).is_ok(), "the helper of this chat");
+        assert!(gate_with(&chat(&a, "helper-b"), "web_search", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn a_yes_always_counts_at_once_in_the_other_chats_of_the_folder() {
+        let _one = alone();
+        let a = ctx("folder-a", json!({"web": "ask"}));
+        let b = chat(&a, "folder-b");                 // its copy of the settings still says ask
+        let elsewhere = chat(&ctx("folder-other", json!({"web": "ask"})), "folder-c");
+        assert!(gate_with(&a, "web_search", &json!({}), true, &answer(ALWAYS)).is_ok());
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_ok());
+        assert!(gate_with(&elsewhere, "web_search", &json!({}), false, &answer(NO)).is_err(), "another folder has settings of its own");
+        let narrowed = scoped(&b, Some(&json!({"web": "ask"})));
+        assert!(gate_with(&narrowed, "web_search", &json!({}), false, &answer(NO)).is_err(), "a profile still narrows");
+        set(&a, "web", Level::Ask).unwrap();
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_err(), "ask in the settings takes it back");
+    }
+
+    #[test]
+    fn a_yes_always_ends_when_the_file_says_ask_again() {
+        let _one = alone();
+        let a = ctx("outside-a", json!({"web": "ask"}));
+        let b = chat(&a, "outside-b");
+        assert!(gate_with(&a, "web_search", &json!({}), true, &answer(ALWAYS)).is_ok());
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_ok());
+        // Another process or an editor writes the file; this process is not told.
+        std::fs::write(a.root.join("config.json"), json!({"permissions": {"web": "ask"}}).to_string()).unwrap();
+        assert!(gate_with(&b, "web_search", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn a_server_process_without_a_session_is_one_chat_of_its_own() {
+        let _one = alone();
+        let mut bare = ctx("process", json!({"web": "ask"}));
+        bare.cfg["_session"] = Value::Null;
+        let (mut first, mut second) = (bare.clone(), bare.clone());
+        own_process(&mut first);
+        std::thread::sleep(std::time::Duration::from_millis(2));          // the id holds the clock, and Windows ticks coarsely
+        own_process(&mut second);
+        assert!(gate_with(&first, "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        let mut handed = first.clone();
+        name_session(&mut handed, "api-sub");
+        assert!(gate_with(&handed, "web_search", &json!({}), false, &answer(NO)).is_ok(), "a hand-off inside the server");
+        assert!(gate_with(&second, "web_search", &json!({}), false, &answer(NO)).is_err(), "the next server finds no yes in the file");
+        let mut named = chat(&bare, "S-1");
+        own_process(&mut named);
+        assert!(named.cfg["_grant_session"].is_null(), "a named session stays the owner");
+    }
+
+    #[test]
+    fn a_hand_off_of_the_person_keeps_the_answers_of_the_chat() {
+        let _one = alone();
+        let main = ctx("caller", json!({"web": "ask"}));
+        assert!(gate_with(&main, "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        let mut sub = main.clone();
+        sub.cfg["_session"] = Value::Null;
+        sub.cfg["_caller_session"] = json!("caller");
+        inside_caller(&mut sub);
+        name_session(&mut sub, "api-handed");
+        assert!(gate_with(&sub, "web_search", &json!({}), false, &answer(NO)).is_ok());
+        // A caller never replaces the owner a copy already has.
+        let mut own = chat(&main, "agent-1");
+        own.cfg["_caller_session"] = json!("caller");
+        inside_caller(&mut own);
+        assert!(gate_with(&own, "web_search", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn a_chat_that_changes_its_id_keeps_its_answers() {
+        let _one = alone();
+        let api = ctx("api-old", json!({"web": "ask", "shell": "ask"}));
+        assert!(gate_with(&api, "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        carry_session(&api, "api-old", "claude-new");
+        let moved = chat(&api, "claude-new");
+        assert!(gate_with(&moved, "web_search", &json!({}), false, &answer(NO)).is_ok());
+        assert!(gate_with(&moved, "run", &json!({"command": "ls"}), false, &answer(NO)).is_err(), "only what was allowed moves");
+        reset_session();
+        assert!(gate_with(&moved, "web_search", &json!({}), false, &answer(NO)).is_ok(), "the MCP child reads it from the file");
+        assert!(gate_with(&chat(&api, "third"), "web_search", &json!({}), false, &answer(NO)).is_err());
+    }
+
+    #[test]
+    fn a_turn_inside_a_chat_asks_for_that_chat() {
+        let _one = alone();
+        let agent = ctx("agent-nora-1", json!({"web": "ask"}));
+        let turn = |id: &str| { let mut c = agent.clone(); name_session(&mut c, id); c };
+        assert!(gate_with(&turn("api-1"), "web_search", &json!({}), true, &answer(SESSION_YES)).is_ok());
+        assert_eq!(turn("api-2").cfg["_session"], json!("api-2"), "the undo records keep the id of the turn");
+        assert!(gate_with(&turn("api-2"), "web_search", &json!({}), false, &answer(NO)).is_ok(), "the next turn of the same agent");
+        assert!(crate::modes::env_for(&turn("api-3")).contains(&("PENELOPE_GRANT_SESSION", "agent-nora-1".to_string())), "a child process asks for it too");
+        let mut own = ctx("plain", json!({"web": "ask"}));
+        name_session(&mut own, "plain");
+        assert!(own.cfg["_grant_session"].is_null() && gate_with(&own, "web_search", &json!({}), false, &answer(NO)).is_err());
     }
 
     #[test]
