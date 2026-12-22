@@ -970,8 +970,8 @@ impl Chat {
             return Err(format!("The main model is {} 1, one of the Laertes families. It is in training and cannot answer yet. \
 Choose a hosted model: penelope provider use NAME --role main.", family));
         }
-        let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::total_eur(ctx));
-        let eur_turn_start = crate::cost::total_eur(ctx);
+        let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::spent_here(ctx));
+        let eur_turn_start = crate::cost::spent_here(ctx);
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
@@ -1172,7 +1172,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     trace.push((name.clone(), detail.clone(), true, String::new()));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
-                        runs.push((id.clone(), kind, detail.clone(), crate::cost::total_eur(ctx)));
+                        runs.push((id.clone(), kind, detail.clone(), crate::cost::spent_here(ctx)));
                         on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new() });
                     }
                 }
@@ -1187,7 +1187,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         let targets = run_targets(&tool, &title, summary);
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
                         on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
-                                        eur: (crate::cost::total_eur(ctx) - before).max(0.0), state: state.to_string(), targets });
+                                        eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets });
                     }
                 }
                 _ => {}
@@ -1265,7 +1265,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
             if !crate::eval::in_eval_task() {
                 if let Some(id) = &self.session {
-                    let eur = (crate::cost::total_eur(ctx) - eur_turn_start).max(0.0);
+                    let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
                     let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
                     if self.screen_used {
                         let _ = crate::sessions::set_flag(ctx, id, "screen_used");
@@ -1361,6 +1361,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
             servers["penelope"]["env"]["PENELOPE_APPROVE_DIR"] = json!(dir);       // the interface answers questions about unsafe commands
+        }
+        let origin = crate::ask::origin();
+        if !origin.is_empty() {
+            servers["penelope"]["env"][crate::ask::ORIGIN_ENV] = json!(origin);   // the interface shows a question in the session it belongs to
         }
         for (k, v) in crate::cursor::child_env() {
             servers["penelope"]["env"][k] = json!(v);       // the actor of an agent run, and the socket for the person's release and answers

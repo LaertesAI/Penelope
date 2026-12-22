@@ -630,8 +630,10 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let spent_eur = st.spent_eur;
             let spent_tokens = st.spent_tokens;
             let nested = crate::governor::inside();
+            let origin = crate::ask::thread_origin();
             handles.push(std::thread::spawn(move || -> Result<(usize, String, Value), String> {
                 let _outer = crate::governor::adopt(nested);
+                crate::ask::adopt_origin(origin);
                 let res = (|| -> Result<Value, String> {
                     let text = run_with_stop(&c, &prompt, model, &effort, &cancel, &stop, budget)?;
                     finish_call(&dir, &key, &phase, &label, text, schema.as_ref())
@@ -746,8 +748,10 @@ fn engine(state: Rc<RefCell<State>>) -> Engine {
             let phases_snap = phases_snap.clone();
             let default_phase = default_phase.clone();
             let nested = crate::governor::inside();
+            let origin = crate::ask::thread_origin();
             handles.push(std::thread::spawn(move || -> Result<Vec<(String, String, String, Value)>, String> {
                 let _outer = crate::governor::adopt(nested);
+                crate::ask::adopt_origin(origin);
                 let mut out = Vec::new();
                 let mut current = item;
                 for (stage_idx, (template, model, effort, schema, opts)) in specs.into_iter().enumerate() {

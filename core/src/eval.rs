@@ -116,8 +116,10 @@ pub(crate) fn spawn_in_task<T: Send + 'static>(f: impl FnOnce() -> T + Send + 's
     let dir = task_cwd();
     let eval = in_eval_task();
     let slot = crate::governor::inside();
+    let origin = crate::ask::thread_origin();
     std::thread::spawn(move || {
         let _slot = crate::governor::adopt(slot);
+        crate::ask::adopt_origin(origin);
         if dir.is_empty() { f() } else if eval { with_eval_task(Path::new(&dir), f) } else { with_task_cwd(Path::new(&dir), f) }
     })
 }

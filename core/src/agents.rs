@@ -1913,6 +1913,8 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    let origin = crate::ask::origin();
+    if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
     // A Blob turn the person started in a window that shows the question dialog may ask, like the main chat.
     if ctx.cfg["_ask_person"].as_bool() == Some(true) {
         env[crate::ask::PERSON_ENV] = json!("1");
@@ -2272,12 +2274,14 @@ fn run_steps_with_plan(
                 let model_worker = model.clone();
                 let taint_worker = taint.clone();
                 let nested = crate::governor::inside();
+                let origin_worker = crate::ask::thread_origin();
                 let task_cwd_worker = task_cwd.clone();
                 let servers_worker = servers.clone();
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
                 scope.spawn(move || {
                     let _outer = crate::governor::adopt(nested);
+                    crate::ask::adopt_origin(origin_worker);
                     let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
                         &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));

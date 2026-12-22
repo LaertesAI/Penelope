@@ -1039,7 +1039,11 @@ fn spawn_self(ctx: &Ctx, args: &[String], inline: Box<dyn FnOnce() + Send>) {
         return;
     }
     if ctx.cfg["_agents_inline"].as_bool().unwrap_or(false) {
-        std::thread::spawn(inline);
+        let origin = crate::ask::thread_origin();
+        std::thread::spawn(move || {
+            crate::ask::adopt_origin(origin);
+            inline()
+        });
         return;
     }
     let Ok(exe) = crate::platform::self_exe() else { return };
@@ -1344,9 +1348,11 @@ fn pump(ctx: &Ctx, team: &str, rounds: usize, cancel: Option<&AtomicBool>, say: 
                     let m = item.member.clone();
                     let text = &item.text;
                     let source = &source;
+                    let origin = crate::ask::thread_origin();
                     handles.push((
                         idx,
                         scope.spawn(move || {
+                            crate::ask::adopt_origin(origin);
                             let mut w_turns = Vec::new();
                             let mut w_says = Vec::new();
                             let (mut w_tin, mut w_tout, mut w_eur) = (0u64, 0u64, 0f64);
