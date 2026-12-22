@@ -24,7 +24,7 @@ Environment variable (`PENELOPE_TELEGRAM_TOKEN`, `PENELOPE_SLACK_BOT_TOKEN`, `PE
 
 ## Pairing
 
-Only paired chats are served. `setup` shows a code of 8 characters: valid 10 minutes, 5 tries. Send it to the bot in a private chat (Telegram groups are ignored; Slack serves direct messages). An unknown sender gets no answer and is logged once in `bots.log` (id only, never the text). The state (offset, pairings, session ids) is `~/.penelope/bots-state.json`, mode 0600. A project folder cannot bring its own list, and a project config cannot set `api_base`, `token_env` or `app_token_env`.
+Only paired chats are served. `setup` shows a code of 8 characters: valid 10 minutes, 5 tries. Send it to the bot in a private chat (Telegram groups are ignored; Slack serves direct messages). An unknown sender gets no answer and is logged once in `bots.log` (id only, never the text). The state (offset, pairings, session ids) is `~/.penelope/bots-state.json`, mode 0600. A project folder cannot bring its own list, and the `bots` part of a project config is ignored: switch, limits, `token_env` and `api_base` come from the home config.
 
 ## What a chat can do
 

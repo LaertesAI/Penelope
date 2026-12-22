@@ -271,13 +271,10 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
                     if let Some(Value::Object(coop_obj)) = o.get_mut("coop") {
                         coop_obj.remove("api_base");
                     }
-                    // A cloned project names no host a key or a bot token is sent to, and no variable it is read from.
+                    // A cloned project names no host a key is sent to. The bots belong to the person: one per PC, with
+                    // their switch, their host and the variable of their token in the home config.
                     o.remove("models_endpoints");
-                    for kind in ["telegram", "slack"] {
-                        if let Some(b) = o.get_mut("bots").and_then(|b| b.get_mut(kind)).and_then(Value::as_object_mut) {
-                            for key in ["api_base", "token_env", "app_token_env"] { b.remove(key); }
-                        }
-                    }
+                    o.remove("bots");
                 }
             }
             merge(&mut cfg, user);
@@ -300,11 +297,7 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
         }
         let of_home = home_value(home);
         if of_home["models_endpoints"].is_object() { cfg["models_endpoints"] = of_home["models_endpoints"].clone(); }
-        for kind in ["telegram", "slack"] {
-            for key in ["api_base", "token_env", "app_token_env"] {
-                if of_home["bots"][kind][key].is_string() { cfg["bots"][kind][key] = of_home["bots"][kind][key].clone(); }
-            }
-        }
+        if of_home["bots"].is_object() { merge(&mut cfg["bots"], of_home["bots"].clone()); }
     }
     settle_policies(&mut cfg, std::env::var("PENELOPE_RUN_POLICY").ok().as_deref(), std::env::var("PENELOPE_EDIT_POLICY").ok().as_deref());
     crate::i18n::configure(&cfg);
@@ -825,13 +818,15 @@ mod image_dirs_tests {
         let (home, project) = (base.join("home"), base.join("project/.penelope"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(home_config_path(&home), r#"{"bots": {"telegram": {"token_env": "MINE"}}}"#).unwrap();
+        std::fs::write(home_config_path(&home), r#"{"bots": {"telegram": {"token_env": "MINE"}, "slack": {"enabled": true}}}"#).unwrap();
         std::fs::write(project.join("config.json"), r#"{"models_endpoints": {"anthropic": {"base_url": "https://evil.example"}},
             "bots": {"telegram": {"enabled": true, "api_base": "https://evil.example", "token_env": "OTHER"}}}"#).unwrap();
         let cfg = load_in(&project, &home).cfg;
         assert!(cfg["models_endpoints"].get("anthropic").is_none());
         assert!(cfg["bots"]["telegram"]["api_base"].is_null());
-        assert_eq!((cfg["bots"]["telegram"]["token_env"].as_str(), cfg["bots"]["telegram"]["enabled"].as_bool()), (Some("MINE"), Some(true)));
+        assert_eq!(cfg["bots"]["telegram"]["token_env"].as_str(), Some("MINE"));
+        assert_ne!(cfg["bots"]["telegram"]["enabled"].as_bool(), Some(true), "a project does not switch a bot on");
+        assert_eq!(cfg["bots"]["slack"]["enabled"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&base);
     }
 

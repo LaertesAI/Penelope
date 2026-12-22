@@ -601,7 +601,9 @@ impl Transport for Slack {
 /// The folder of the bot files: the home folder of Penelope. The paired chats belong to the token of the person; a
 /// cloned project must not bring its own list. One token has one bot process, whatever folder it works in.
 fn bots_dir(ctx: &Ctx) -> std::path::PathBuf {
-    if cfg!(test) { ctx.root.clone() } else { crate::platform::penelope_home() }
+    let dir = if cfg!(test) { ctx.root.clone() } else { crate::platform::penelope_home() };
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn state_path(ctx: &Ctx) -> std::path::PathBuf {
@@ -1424,7 +1426,14 @@ pub fn start_here(ctx: &Ctx) -> Result<Vec<&'static str>, String> {
 
 /// Ends the bot processes this window started.
 pub fn stop_here(ctx: &Ctx) {
-    for (kind, mut child) in HERE.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+    for kind in ["telegram", "slack"] { stop_one(ctx, kind); }
+}
+
+/// Ends the bot `kind` if this window started it. The other bot goes on.
+pub fn stop_one(ctx: &Ctx, kind: &str) {
+    let mut here = HERE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = here.iter().position(|(k, _)| *k == kind) {
+        let (_, mut child) = here.remove(at);
         crate::platform::kill_tree(child.id() as u64);
         let _ = child.wait();
         let _ = std::fs::remove_file(pidfile(ctx, kind));
@@ -1488,9 +1497,6 @@ pub fn save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
             paths.push(vec!["bots".into(), kind.into(), "max_file_mb".into()]);
         }
         if let Some(name) = p["token_env"].as_str() {
-            if !cfg!(test) && ctx.root != crate::platform::penelope_home() {
-                return Err("token_env belongs into the config of the home folder; a project cannot set it".to_string());
-            }
             if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return Err("token_env names an environment variable: letters, digits and _ only".to_string());
             }
@@ -1511,7 +1517,8 @@ pub fn save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
     if !paths.is_empty() {
         let refs: Vec<Vec<&str>> = paths.iter().map(|p| p.iter().map(String::as_str).collect()).collect();
         let slices: Vec<&[&str]> = refs.iter().map(|p| p.as_slice()).collect();
-        let copy = Ctx { root: ctx.root.clone(), cfg: cfg.clone() };
+        // The switch and the limits belong to the PC, so every project shows and uses the same ones.
+        let copy = Ctx { root: bots_dir(ctx), cfg: cfg.clone() };
         crate::config::save_paths(&copy, &slices)?;
         ctx.cfg = cfg;
     }
