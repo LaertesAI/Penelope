@@ -334,13 +334,18 @@ pub fn session_of(ctx: &Ctx) -> String {
 }
 
 /// The variable that names the app a job belongs to: `PID:START` of the window or the terminal interface.
-const APP_ENV: &str = "PENELOPE_APP";
+pub(crate) const APP_ENV: &str = "PENELOPE_APP";
 
 /// Called once at the start of the desktop window and of the terminal interface. Jobs started by any process below it
 /// belong to it, end with it (`jobs::stop_of_app`), and are cleared away later if it crashed.
 pub fn become_app() {
+    std::env::set_var(APP_ENV, this_program());
+}
+
+/// `PID:START` of this process.
+pub(crate) fn this_program() -> String {
     let pid = std::process::id();
-    std::env::set_var(APP_ENV, format!("{}:{}", pid, crate::ask::pid_start(pid).unwrap_or(0)));
+    format!("{}:{}", pid, crate::ask::pid_start(pid).unwrap_or(0))
 }
 
 /// The app this process works for, as stored in the record of a job. Empty without one.

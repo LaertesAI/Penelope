@@ -1349,71 +1349,71 @@ pub fn run_slack(ctx: &Ctx, hub: &Arc<Hub>, slack: &Slack, app_token: &str) -> R
 // The state for a settings screen.
 // ---------------------------------------------------------------------------------------------------------------------
 
-fn pidfile(ctx: &Ctx) -> std::path::PathBuf {
-    ctx.root.join("bots.pid")
+/// One bot is one process: a question of the agent finds its chat through `PENELOPE_ASK_DIR`, and a process has only one.
+fn pidfile(ctx: &Ctx, kind: &str) -> std::path::PathBuf {
+    ctx.root.join(format!("bot-{}.pid", kind))
 }
 
-fn running_pid(ctx: &Ctx) -> Option<u64> {
+fn running_pid(ctx: &Ctx, kind: &str) -> Option<u64> {
     // "PID START": a number the system gave to another program meanwhile has another start time and counts as ended.
-    let text = std::fs::read_to_string(pidfile(ctx)).ok()?;
+    let text = std::fs::read_to_string(pidfile(ctx, kind)).ok()?;
     let mut parts = text.split_whitespace();
     let pid = parts.next()?.parse::<u32>().ok()?;
     let start = parts.next()?.parse::<u64>().ok().filter(|s| *s > 0);
     if crate::ask::same_process(pid, start) { Some(pid as u64) } else { None }
 }
 
-fn write_pidfile(ctx: &Ctx) {
-    let pid = std::process::id();
-    let _ = std::fs::write(pidfile(ctx), format!("{} {}", pid, crate::ask::pid_start(pid).unwrap_or(0)));
+fn write_pidfile(ctx: &Ctx, kind: &str, pid: u32) {
+    let _ = std::fs::write(pidfile(ctx, kind), format!("{} {}", pid, crate::ask::pid_start(pid).unwrap_or(0)));
 }
 
-/// The bots that run inside this program (the desktop window): kind and stop flag.
-static HERE: Mutex<Vec<(&'static str, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
-
-fn launch(ctx: &Ctx, kind: &'static str) -> Result<(Arc<AtomicBool>, std::thread::JoinHandle<()>), String> {
-    let (t, secrets, app) = make_transport(ctx, kind)?;
-    let hub = Hub::new(ctx, t, secrets);
-    let stop = hub.stop_flag();
-    hub.start_ask_poller();
-    let c = ctx.clone();
-    let handle = std::thread::spawn(move || {
-        let r = if kind == "telegram" {
-            let (token, _) = token(&c, "telegram", "bot").unwrap_or_default();
-            run_telegram(&c, &hub, &Telegram::new(&c, token))
-        } else {
-            let (b, _) = token(&c, "slack", "bot").unwrap_or_default();
-            run_slack(&c, &hub, &Slack::new(&c, b, app.clone()), &app.unwrap_or_default())
-        };
-        if let Err(e) = r {
-            eprintln!("penelope bot: {} ended: {}", kind, redact(&e, &[]));
-        }
-    });
-    Ok((stop, handle))
+fn enabled(ctx: &Ctx) -> Vec<&'static str> {
+    ["telegram", "slack"].into_iter().filter(|k| ctx.cfg["bots"][*k]["enabled"].as_bool() == Some(true) && token(ctx, k, "bot").is_some()).collect()
 }
 
-/// Starts every enabled bot that has a token inside this program and returns their names. Bots that run already stay.
+/// The bot processes this window started.
+static HERE: Mutex<Vec<(&'static str, std::process::Child)>> = Mutex::new(Vec::new());
+
+/// `THIS PROGRAM --root FOLDER bot run KIND`, without the approval folders of the interface that starts it.
+fn child_command(ctx: &Ctx, kind: &str) -> Result<std::process::Command, String> {
+    let mut cmd = std::process::Command::new(crate::platform::self_exe()?);
+    cmd.arg("--root").arg(&ctx.root).args(["bot", "run", kind]).stdin(std::process::Stdio::null())
+        .env_remove("PENELOPE_APPROVE_DIR").env_remove("PENELOPE_ASK_DIR").env_remove("PENELOPE_DESKTOP").env_remove(crate::governor::SLOT_ENV)
+        .env(crate::governor::APP_ENV, crate::governor::this_program());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);                 // `kill_tree` ends the bot with everything it started
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);      // CREATE_NO_WINDOW
+    }
+    Ok(cmd)
+}
+
+/// Starts every enabled bot that has a token as a process below this window and returns their names. A bot that runs
+/// already, here or elsewhere, stays as it is. The processes end with the window (`stop_here`, or on their own when
+/// the window is gone).
 pub fn start_here(ctx: &Ctx) -> Result<Vec<&'static str>, String> {
-    if let Some(pid) = running_pid(ctx).filter(|p| *p != std::process::id() as u64) {
-        return Err(format!("A bot already runs (pid {}). penelope bot stop ends it.", pid));
-    }
     let mut here = HERE.lock().unwrap_or_else(|e| e.into_inner());
-    for kind in ["telegram", "slack"] {
-        if here.iter().any(|(k, _)| *k == kind) || ctx.cfg["bots"][kind]["enabled"].as_bool() != Some(true) || token(ctx, kind, "bot").is_none() {
-            continue;
-        }
-        let (stop, _) = launch(ctx, kind)?;
-        here.push((kind, stop));
+    here.retain_mut(|(_, c)| matches!(c.try_wait(), Ok(None)));
+    for kind in enabled(ctx) {
+        if here.iter().any(|(k, _)| *k == kind) || running_pid(ctx, kind).is_some() { continue; }
+        let child = child_command(ctx, kind)?.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("the bot did not start: {}", e))?;
+        here.push((kind, child));
     }
-    if !here.is_empty() { write_pidfile(ctx); }
     Ok(here.iter().map(|(k, _)| *k).collect())
 }
 
-/// Stops the bots that run inside this program. The open request to the service ends by itself within its wait time.
+/// Ends the bot processes this window started.
 pub fn stop_here(ctx: &Ctx) {
-    let mut here = HERE.lock().unwrap_or_else(|e| e.into_inner());
-    if here.is_empty() { return; }
-    for (_, stop) in here.drain(..) { stop.store(true, Ordering::SeqCst); }
-    let _ = std::fs::remove_file(pidfile(ctx));
+    for (kind, mut child) in HERE.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        crate::platform::kill_tree(child.id() as u64);
+        let _ = child.wait();
+        let _ = std::fs::remove_file(pidfile(ctx, kind));
+    }
 }
 
 /// Stores a token after the service accepted it and returns the name of the bot. `slot` is `bot` or `app` (Slack).
@@ -1432,7 +1432,7 @@ pub fn store_token(ctx: &Ctx, kind: &str, slot: &str, secret: &str) -> Result<St
     Ok(name)
 }
 
-/// `{ "telegram": {...}, "slack": {...}, "running": pid|null, "service": ... }` for a settings page. No token, no code.
+/// `{ "telegram": {...}, "slack": {...}, "service": ... }` for a settings page. No token, no code.
 pub fn state(ctx: &Ctx) -> Value {
     let st = read_state(ctx);
     let one = |kind: &str| {
@@ -1448,9 +1448,10 @@ pub fn state(ctx: &Ctx) -> Value {
             "pairing_open": left.map(|l| l > 0).unwrap_or(false),
             "pairing_seconds_left": left.unwrap_or(0),
             "max_file_mb": ctx.cfg["bots"][kind]["max_file_mb"].as_u64().unwrap_or(DEFAULT_MAX_FILE_MB),
+            "running": running_pid(ctx, kind),
         })
     };
-    json!({"telegram": one("telegram"), "slack": one("slack"), "running": running_pid(ctx), "here": running_pid(ctx) == Some(std::process::id() as u64), "service": service_state()})
+    json!({"telegram": one("telegram"), "slack": one("slack"), "service": service_state()})
 }
 
 /// Writes what a settings page may change: `{"telegram": {"enabled": bool, "max_file_mb": n, "token_env": "NAME"}, "slack": {...},
@@ -1620,14 +1621,16 @@ pub fn cli(ctx: &mut Ctx, args: &[String]) -> Result<String, String> {
                     _ => out.push(format!("no service to stop ({})", cmd.join(" "))),
                 }
             }
-            match running_pid(ctx) {
-                Some(pid) if pid != std::process::id() as u64 => {
+            let mut found = false;
+            for kind in ["telegram", "slack"] {
+                if let Some(pid) = running_pid(ctx, kind).filter(|p| *p != std::process::id() as u64) {
                     crate::platform::kill_tree(pid);
-                    let _ = std::fs::remove_file(pidfile(ctx));
-                    out.push(format!("stopped bot process {}", pid));
+                    let _ = std::fs::remove_file(pidfile(ctx, kind));
+                    out.push(format!("stopped the {} bot, process {}", kind, pid));
+                    found = true;
                 }
-                _ => out.push("no foreground bot process".to_string()),
             }
+            if !found { out.push("no foreground bot process".to_string()); }
             Ok(out.join("\n"))
         }
         "test" => test_cmd(ctx),
@@ -1687,7 +1690,8 @@ fn status_text(ctx: &Ctx) -> String {
                               k["paired"].as_array().map(|a| a.iter().map(|p| format!("{} ({})", p["chat"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ")).filter(|t| !t.is_empty()).unwrap_or_else(|| "none".to_string()),
                               if k["pairing_open"].as_bool() == Some(true) { format!("open, {} s left", k["pairing_seconds_left"]) } else { "closed".to_string() }));
     }
-    out.push_str(&format!("running: {}\nservice unit: {} ({})\n", s["running"].as_u64().map(|p| format!("pid {}", p)).unwrap_or_else(|| "no".to_string()), s["service"]["unit"].as_str().unwrap_or(""),
+    let pids: Vec<String> = ["telegram", "slack"].iter().filter_map(|k| s[*k]["running"].as_u64().map(|p| format!("{} pid {}", k, p))).collect();
+    out.push_str(&format!("running: {}\nservice unit: {} ({})\n", if pids.is_empty() { "no".to_string() } else { pids.join(", ") }, s["service"]["unit"].as_str().unwrap_or(""),
                           if s["service"]["installed"].as_bool() == Some(true) { "written" } else { "not written" }));
     out
 }
@@ -1696,27 +1700,59 @@ fn run_cli(ctx: &mut Ctx, only: &str) -> Result<String, String> {
     let kinds: Vec<&'static str> = match only {
         "telegram" => vec!["telegram"],
         "slack" => vec!["slack"],
-        "" | "all" => ["telegram", "slack"].into_iter().filter(|k| ctx.cfg["bots"][*k]["enabled"].as_bool() == Some(true) && token(ctx, k, "bot").is_some()).collect(),
+        "" | "all" => enabled(ctx),
         other => return Err(format!("unknown bot {:?}: telegram or slack", other)),
     };
     if kinds.is_empty() {
         return Err("No bot is set up. Run: penelope bot setup telegram (or slack).".to_string());
     }
-    if let Some(pid) = running_pid(ctx).filter(|p| *p != std::process::id() as u64) {
-        return Err(format!("A bot already runs (pid {}). penelope bot stop ends it.", pid));
+    if let [kind] = kinds[..] {
+        return run_one(ctx, kind);
     }
-    write_pidfile(ctx);
-    let mut threads = Vec::new();
+    let mut children = Vec::new();
     for kind in kinds {
-        let (_, handle) = launch(ctx, kind)?;
-        eprintln!("penelope bot: {} running (Ctrl-C ends it)", kind);
-        threads.push(handle);
+        children.push(child_command(ctx, kind)?.spawn().map_err(|e| format!("the {} bot did not start: {}", kind, e))?);
     }
-    for t in threads {
-        let _ = t.join();
+    for c in children.iter_mut() { let _ = c.wait(); }
+    Ok("bots ended".to_string())
+}
+
+fn run_one(ctx: &Ctx, kind: &'static str) -> Result<String, String> {
+    let me = std::process::id();
+    if let Some(pid) = running_pid(ctx, kind).filter(|p| *p != me as u64) {
+        return Err(format!("The {} bot already runs (pid {}). penelope bot stop ends it.", kind, pid));
     }
-    let _ = std::fs::remove_file(pidfile(ctx));
-    Ok("bot ended".to_string())
+    let (t, secrets, app) = make_transport(ctx, kind)?;
+    let hub = Hub::new(ctx, t, secrets);
+    // Question folders of a bot that ended by a signal: this one is the only bot of its kind here.
+    let old = format!("ask-bot-{}-", kind);
+    for e in std::fs::read_dir(&ctx.root).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&old) { let _ = std::fs::remove_dir_all(e.path()); }
+    }
+    hub.start_ask_poller();
+    write_pidfile(ctx, kind, me);
+    // A bot of a window ends with it, also when the window crashed.
+    let window = crate::governor::app();
+    if !window.is_empty() {
+        let file = pidfile(ctx, kind);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if crate::governor::app_gone(&window) {
+                let _ = std::fs::remove_file(&file);
+                std::process::exit(0);
+            }
+        });
+    }
+    eprintln!("penelope bot: {} running (Ctrl-C ends it)", kind);
+    let r = if kind == "telegram" {
+        let (token, _) = token(ctx, "telegram", "bot").unwrap_or_default();
+        run_telegram(ctx, &hub, &Telegram::new(ctx, token))
+    } else {
+        let (b, _) = token(ctx, "slack", "bot").unwrap_or_default();
+        run_slack(ctx, &hub, &Slack::new(ctx, b, app.clone()), &app.unwrap_or_default())
+    };
+    let _ = std::fs::remove_file(pidfile(ctx, kind));
+    r.map(|_| "bot ended".to_string()).map_err(|e| redact(&e, &[]))
 }
 
 fn test_cmd(ctx: &Ctx) -> Result<String, String> {
@@ -2098,10 +2134,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("penelope-bot-pid-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let ctx = Ctx { root: root.clone(), cfg: json!({}) };
-        write_pidfile(&ctx);
-        assert_eq!(running_pid(&ctx), Some(std::process::id() as u64));
-        std::fs::write(pidfile(&ctx), format!("{} 1", std::process::id())).unwrap();
-        assert_eq!(running_pid(&ctx), None, "same number, other start time");
+        write_pidfile(&ctx, "slack", std::process::id());
+        assert_eq!(running_pid(&ctx, "slack"), Some(std::process::id() as u64));
+        assert_eq!(running_pid(&ctx, "telegram"), None);
+        std::fs::write(pidfile(&ctx, "slack"), format!("{} 1", std::process::id())).unwrap();
+        assert_eq!(running_pid(&ctx, "slack"), None, "same number, other start time");
         assert_eq!(start_here(&ctx).unwrap(), Vec::<&str>::new(), "nothing is enabled");
         let _ = std::fs::remove_dir_all(&root);
     }
