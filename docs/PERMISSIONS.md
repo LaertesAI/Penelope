@@ -65,6 +65,8 @@ A factory created through the clarify dialog turns the `rights` answer into perm
 
 ## The cursor and the screen
 
+Defaults: `screencodec.desktop` is `ask` (reading the real desktop asks the person; pages and pictures need no setting) and `screencodec.desktop_input` is `off` until the person releases the cursor. Both settings take `off`, `ask`, `on` or a boolean; any other value means the default and `penelope doctor` reports it. The system prompt tells the model one line about the true state (available, asks first, off by `permissions.computer`, not in this mode, not installed), and every refusal names the setting and what to do instead.
+
 The group `computer` covers `screen`, `cursor` and `computer`. Three more rules decide who may use the person's real desktop.
 
 **Who acts.** Every screen call has an actor: an `agent` (name as label), a `factory` run (name as label) or the interactive `session` (session title, else "Penelope"). Agents and factory runs are autonomous. The desktop app draws the cursor with this small label from `state/cursor.json` (`x`, `y`, `label`, `actor`, `agent`, `display`, `click`, `ts`), which every cursor move and click rewrites.
