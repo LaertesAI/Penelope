@@ -2,14 +2,14 @@
 
 Penelope Desktop is a graphical window on the same core library as the command. It is in development. It has no release and it is not part of this repository, so nothing here can be built from `core/` and `cli/` alone.
 
-<p align="center"><img src="screens/desktop-code.png" alt="Penelope Desktop, Code mode, empty start screen with a project folder demo and three suggestions; the UI is German" width="80%"></p>
+<p align="center"><img src="screens/desktop-code.png" alt="Penelope Desktop in the mode Code: a left rail with five work areas and the project demo, a greeting, three suggestions and the input box" width="80%"></p>
 
-The picture shows Code mode of a test build with a German interface. The build contains changes that are not merged yet. The window shows:
+The picture shows the mode Code with demo data, 23 December 2026. The window follows the language of the system. It shows:
 
 - a left rail with the work areas, and a list of projects with their sessions;
 - a greeting with the name of the user and the active model, folder and mode;
 - three suggested first requests;
-- an input box with the model and effort (here Sonnet 5.5 at high), the share of the context window used, and the cost so far in EUR (computed list price).
+- an input box with the model and effort (here DeepSeek V4.1 Flash at high), the share of the context window used, and the cost so far in EUR (computed list price).
 
 The window is dark first, orange on black, and quieter than the terminal interface.
 

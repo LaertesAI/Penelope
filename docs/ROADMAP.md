@@ -1,7 +1,7 @@
 # Penelope roadmap
 
 Every part of the plan with its state on 2026-11-24, version 0.11.0. Earlier names: Kate until 0.3.0, Strix Forgery in 0.4.0.
-The repository is public at https://github.com/LaertesAI/Penelope. Licence: MIT, see [`LICENSE`](../LICENSE).
+The repository is public at https://github.com/LaertesAI/Penelope. Licence: Laertes Source-Available Non-Commercial Non-Derivative License 1.0, see [`LICENSE`](../LICENSE).
 
 ## Built
 
@@ -11,7 +11,7 @@ The repository is public at https://github.com/LaertesAI/Penelope. Licence: MIT,
 | Clusters with parts, profiles, reports, one memory file and a validator | `cli/src/clusters.rs` | 5 tests, live solo cluster, [`CLUSTERS.md`](CLUSTERS.md) |
 | Full screen terminal interface | `cli/src/tui/` | 8 tests, 9 real turns |
 | Text that appears piece by piece | `cli/src/backend.rs`, `cli/src/tui/mod.rs` | 1 test, 15 words arrived in 7 pieces |
-| Privacy filter for the request and for tool output, level `pii` for e-mail addresses and IBANs | `cli/src/privacy.rs`, `cli/src/tools.rs` | 4 tests, a made-up token stayed hidden in 4 real turns |
+| Privacy filter for the request and for tool output, level `pii` for names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates | `cli/src/privacy.rs`, `cli/src/tools.rs` | 4 tests, a made-up token stayed hidden in 4 real turns |
 | Privacy filter for the answers of the models, setting `privacy_answers` | `cli/src/backend.rs`, `cli/src/tools.rs` | 1 test, 1 real turn: a made-up token arrived as `[masked:secret]` on the screen and in the transcript |
 | Diff in the question "Change this file?", 12 lines per side | `cli/src/files.rs`, `cli/src/tui/view.rs` | 2 tests, 1 real change, shown in `docs/screens/approve-file.png` |
 | Tools of plugin MCP servers on the allow list, `penelope plugin allow` and `deny` | `cli/src/plugins.rs`, `cli/src/backend.rs` | 1 test, 1 real turn: 1 allowed call worked, 1 denied call was refused |
@@ -93,7 +93,6 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 | A progress view for `plugin install` | a background job with the git output in the transcript |
 | Allow rule for a single tool of a plugin | a list of tool names next to `"allow"` in `plugins.json` |
 | One real call per HTTP kind | set one key, run `penelope ask` once on the cheapest model of that provider, write down tokens and answer |
-| Text piece by piece for the kinds `openai` and `anthropic` | read the event stream of both formats, today whole blocks arrive |
 | MCP client for the kinds `openai` and `anthropic` | start the ScreenCodec server from the harness and pass its tools on |
 | Privacy filter for the pieces of a growing answer | filter the text of the open block on every piece, today the finished block is filtered |
 | Scout with a local model | one run of `scout` against a local model server, the code path has 1 test against a stand-in server |
@@ -123,7 +122,6 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 
 - Real requests reached the `claude` command and OpenCode Go (through the kind `openai`). Every other provider was tested against a stand-in server only.
 - Tool calls are documented for 10 of the 22 HTTP entries of the provider table. For the other 12 no page on tool calls was read.
-- Text appears piece by piece with the claude command only. The kinds `openai` and `anthropic` send whole blocks.
 - The history file of an HTTP session holds the blocks of the model without the privacy filter. The provider needs them back unchanged.
 - A refusal of the Messages API ends the turn. The field `fallbacks` asks for a second model, is off by default and is untested.
 - The privacy filter works with fixed rules. A secret without a known prefix and without a key name passes.
@@ -136,7 +134,7 @@ subagents and 4 ways they work together. Version 0.10 of that plan is built.
 - `"allow"` covers every tool of every MCP server of one plugin. Tools of a denied plugin stay visible to the main model, and the `claude` command refuses the call.
 - The allow rule `mcp__SERVER__*` ran in 1 real turn with 2 servers named `atlas-notes` and `ledger-notes`. Server names with dots or spaces have 1 test and no real turn.
 - The kinds `openai` and `anthropic` connect no MCP server of a plugin, so `"allow"` has no effect there.
-- The level `pii` knows e-mail addresses and IBANs only. Names, addresses and phone numbers pass.
+- The level `pii` finds names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates by fixed rules. An unusual spelling passes.
 - A session keeps the wire format it started in: `claude-cli`, `openai` or `anthropic`. Notes written before 0.5.0 are not in the journal of unravel.
 - A session stored before 0.6.0 has no transcript. Its tab opens with one line that names it.
 - DuckDuckGo's HTML page refused automated searches after 2 queries. The search tool of the claude command took 15 s per query.
@@ -161,11 +159,10 @@ The list that the README carried before it was split. It supersedes the first bu
 - Live runs on 2026-11-24 reached OpenCode Go through the `openai` kind: one `run` tool call, one one-step agent and
   one ScreenCodec click sequence. The key lived only in the environment; `config.json` holds the variable name.
 - The `anthropic` kind and every other provider were tested against a stand-in server only.
-- Text appears piece by piece with the `claude` command only. An HTTP endpoint sends whole blocks.
 - An HTTP endpoint gets Penelope's own tools. Plugin MCP tools are reached with `mcp_servers` and `mcp_call`, one
   process per call; a stateful server (a browser, a database session) still needs the `claude` command or its own tool.
 - The privacy filter works with fixed rules. A secret without a known prefix and without a key name passes.
-- The level `pii` knows e-mail addresses and IBANs only. Names, addresses and phone numbers pass.
+- The level `pii` finds names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates by fixed rules. An unusual spelling passes.
 - A lesson is written by the weaker model and is not checked. `penelope memory unravel` takes a wrong one back.
 - A scout cannot run commands outside the safe list and cannot change files.
 - The interface was run in tmux with 120 and 124 columns and 40 rows. Other terminals are untested.

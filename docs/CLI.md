@@ -1,6 +1,6 @@
 # Command line reference
 
-The command is `penelope`, version 0.12.0. Without arguments it opens the full screen interface. This page lists every shell command, then the keys and slash commands of the interface.
+The command is `penelope`, version 0.13.5. The block of shell commands is of version 0.12.0, `penelope help` prints the newest list. Without arguments it opens the full screen interface. This page lists every shell command, then the keys and slash commands of the interface.
 
 The binary has no `clap` definitions. `cli/src/main.rs` matches the arguments by hand and keeps one help text, `HELP`, with every command and flag. The block below is generated from that text by a script, so it cannot drift from the code. Regenerate it with `gen_cli.py REPO --inject docs/CLI.md`. Last generated on 2026-11-30: 143 help entries.
 
@@ -342,7 +342,7 @@ The side panel shows the woven square. Its loose thread at the lower right takes
 
 Below the mark: tokens and turns of the session, the crew, the way through the memory map, the share of tool output kept away from the main model, ScreenCodec, plugins and the run policy.
 
-<p align="center"><img src="screens/approve-file.png" alt="Question before a change to a file: one removed line in red, two added lines in clay" width="80%"></p>
+<p align="center"><img src="screens/approve-file.png" alt="Question before a change to a file: the line with port 8080 is removed, the line with port 9090 is added" width="80%"></p>
 
 ## How a turn reaches the screen
 
