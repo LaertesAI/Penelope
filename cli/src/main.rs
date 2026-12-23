@@ -2002,7 +2002,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
             if let Some(path) = path { line["path"] = serde_json::json!(path); line["added"] = serde_json::json!(added); line["removed"] = serde_json::json!(removed); line["diff"] = serde_json::json!(diff); }
             emit(line)
         }
-        backend::Event::Run { id, kind, title, phase, done, total, eur, state, targets } =>
+        backend::Event::Run { id, kind, title, phase, done, total, eur, state, targets, .. } =>
             emit(serde_json::json!({"event": "run", "id": id, "kind": kind, "title": title, "phase": phase, "done": done, "total": total, "eur": eur, "state": state, "targets": targets})),
         backend::Event::ToolOutput { id, text } => emit(serde_json::json!({"event": "tool_output", "id": id, "text": text})),
         backend::Event::Tools { state, failed } => emit(serde_json::json!({"event": "tools", "state": state, "failed": failed})),
@@ -2013,6 +2013,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
         backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
+        backend::Event::Usage { .. } => {}
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
