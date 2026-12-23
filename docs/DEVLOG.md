@@ -2263,7 +2263,10 @@ was written once per plugin. The repo map walked a project of 690,000 files to t
 at 4,000 files.
 
 - **Import.** `plugins::import_changed` compares size and times of the files (`import-stamps.json`) and reads only new and changed
-  folders. A changed folder is checked again like a new one. A plugin the person removed stays removed; `plugin import` brings it back.
+  folders. A changed folder is checked again like a new one. The comparison covers the folders a marketplace names outside its own and
+  the MCP file a manifest names. A new Penelope program checks every plugin once more, because the rules of the check are part of it.
+- **Removed plugins.** `removed-plugins.json` holds the names a person removed. A start leaves them out, also after an update of their
+  files. `plugin add` and `plugin import` bring them back.
 - **Registry.** An import reads and checks all folders first and then writes `plugins.json` once, in one step. A switch the person sets
   while the import runs is kept.
 - **Git.** A plugin outside a marketplace repository starts no `git` process any more.
