@@ -74,7 +74,7 @@ pub const GROUPS: &[Group] = &[
     Group { key: "web", label: "Web search", what: "search the web, read pages, research and deep research, HTTP requests",
             tools: &["web_search", "fetch", "research", "deep_research", "http_request"] },
     Group { key: "subagents", label: "Subagents", what: "scouts, agents, hand-offs to another mode, messages to other sessions, clusters",
-            tools: &["scout", "scouts", "agent", "hand_off", "session_message", "agent_send", "team_send", "mesh_request", "telemach_code", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "cluster_steer", "cluster_resume", "cluster_tail", "workflow_run", "task_add", "task_list", "task_done"] },
+            tools: &["scout", "scouts", "agent", "agents_spawn", "hand_off", "session_message", "agent_send", "team_send", "mesh_request", "telemach_code", "cluster_start", "cluster_spawn", "cluster_respawn", "cluster_ask", "cluster_steer", "cluster_resume", "cluster_tail", "workflow_run", "task_add", "task_list", "task_done"] },
     Group { key: "shell", label: "Shell commands", what: "run commands, background jobs, fix checks and the tools Penelope wrote",
             tools: &["run", "job_start", "verify_fix"] },
     Group { key: "write", label: "File changes", what: "write, edit, unzip, undo, commit and pull requests",
@@ -591,7 +591,7 @@ pub const WEB_FOR_HELPER: &str = "Yes, for this chat";
 /// A scout or agent searches the web on its own, where nobody can answer. When `web` is on ask, the main turn asks
 /// once before the helper starts; a no lets the helper run without the web, its web calls are refused.
 fn pre_ask_web(ctx: &Ctx, tool: &str, can_ask: bool, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) {
-    if !can_ask || !matches!(tool, "scout" | "scouts" | "agent" | "hand_off" | "cluster_start" | "cluster_spawn" | "workflow_run") {
+    if !can_ask || !matches!(tool, "scout" | "scouts" | "agent" | "agents_spawn" | "hand_off" | "cluster_start" | "cluster_spawn" | "workflow_run") {
         return;
     }
     if level(ctx, "web_search") != Level::Ask || answered(ctx, "web_search") {

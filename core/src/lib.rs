@@ -20,6 +20,7 @@ pub mod agentchat;
 pub mod billing;
 pub mod bots;
 pub mod agents;
+pub mod agentlive;
 pub mod api;
 pub mod apps;
 pub mod attach;

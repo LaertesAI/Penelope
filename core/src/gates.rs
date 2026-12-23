@@ -1189,7 +1189,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "agent_send" => Some(Risk { class: "delegate", what: format!("send a message to agent {} with text from this session: {}", arg(args, "name"),
                                                                     arg(args, "text").chars().take(80).collect::<String>()) }),
         // Launching a subagent carries a goal from this session into a fresh agent run; a tainted session must not launder L0 taint via subagents unasked.
-        "agent" => Some(Risk { class: "delegate", what: format!("start subagent {} with a goal from this session: {}",
+        "agent" | "agents_spawn" => Some(Risk { class: "delegate", what: format!("start subagent {} with a goal from this session: {}",
                                                                 { let n = arg(args, "name"); if n.is_empty() { "unnamed".to_string() } else { n } },
                                                                 arg(args, "goal").chars().take(80).collect::<String>()) }),
         "team_send" => Some(Risk { class: "delegate", what: format!("write to team {} with text from this session: {}", arg(args, "team"),
@@ -1273,7 +1273,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         }
         // The text of a handle enters the context here, at the integrity the handle carries; a refused handle shows nothing.
         "handle_show" => crate::handles::shown_level(ctx, args),
-        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
+        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "agents_spawn" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
         // Messages of teams and answers of agents are model output: outside text for whoever reads them.
         "team_read" | "agent_replies" => 0,
