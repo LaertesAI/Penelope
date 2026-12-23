@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 /// so `check_url` refuses it. When the domain is back, these addresses and `on_lapsed_domain` change together.
 pub const DEFAULT_URL: &str = "https://62-83-75-122.sslip.io";
 pub const PRICING_URL: &str = "https://62-83-75-122.sslip.io/#/pricing";
+/// How long the terminal and Penelope Desktop wait for the browser. Long enough to reset a forgotten password first: the
+/// link in that mail works for 30 minutes.
+pub const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 const MIN_POLL: u64 = 10;
 const MAX_POLL: u64 = 600;
 const DEFAULT_POLL: u64 = 60;
@@ -353,7 +356,7 @@ pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
 pub fn key_file() -> PathBuf {
     match std::env::var("PENELOPE_CLOUD_FILE").ok().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => crate::platform::home().join(".config").join("penelope").join("cloud.json"),
+        None => crate::platform::sign_in_home().join(".config").join("penelope").join("cloud.json"),
     }
 }
 
@@ -2146,6 +2149,21 @@ pub(crate) mod switch_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sign-out test once deleted the key file of the person who ran the tests and ended the session on the server.
+    #[test]
+    fn a_test_build_never_uses_the_sign_in_of_the_person_who_runs_it() {
+        for path in [key_file(), crate::auth::auth_file()] {
+            assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        }
+    }
+
+    /// Somebody who forgot the password asks for a mail while the terminal waits. The link in it works for 30 minutes.
+    #[test]
+    fn the_browser_sign_in_waits_longer_than_a_reset_link_works() {
+        let reset_link = std::time::Duration::from_secs(30 * 60);
+        assert!(BROWSER_WAIT > reset_link, "{:?}", BROWSER_WAIT);
+    }
     use std::io::Cursor;
 
     const KEY: &str = "lae_abcdefghijABCDEFGHIJ0123456789klmnopqrst";
