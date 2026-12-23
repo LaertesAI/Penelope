@@ -200,6 +200,7 @@ fn summarize(path: &Path) -> Summary {
     Summary { running: !done && alive }
 }
 
+/// True while a process with this id runs, on every system. An id that cannot exist is not alive.
 pub(crate) fn process_alive(pid: u64) -> bool {
     u32::try_from(pid).map(crate::ask::pid_alive).unwrap_or(false)
 }
