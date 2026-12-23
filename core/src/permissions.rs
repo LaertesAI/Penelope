@@ -30,6 +30,11 @@ pub enum Level {
     Deny,
 }
 
+/// The start of the line that names calls which a permission stopped.
+pub(crate) fn not_run_words(lang: crate::i18n::Lang) -> &'static str {
+    crate::i18n::pick(lang, "Not run, no approval", "Ohne Freigabe nicht ausgeführt", "No ejecutado, sin permiso")
+}
+
 impl Level {
     pub fn parse(text: &str) -> Option<Level> {
         match text.trim().to_ascii_lowercase().as_str() {

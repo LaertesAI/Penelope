@@ -448,7 +448,7 @@ fn run_agent(st: &mut State, prompt: &str, opts: &Map) -> Result<Dynamic, Box<Ev
                 .map_err(|e| format!("agent {}: {}", name, e))?;
             // A refused call means the step did not do its task: fail with the reason (Freigabe des Blobs oder /permissions).
             if !report.refused.is_empty() {
-                return Err(format!("agent {}: ohne Freigabe nicht ausgeführt: {}", name, report.refused.join(" · ")));
+                return Err(format!("agent {}: {}: {}", name, crate::permissions::not_run_words(crate::i18n::of(&st.ctx.cfg)), report.refused.join(" · ")));
             }
             Ok(report.text)
         } else if worktree {
@@ -1437,15 +1437,21 @@ pub fn team_command(ctx: &Ctx, text: &str) -> Option<Result<String, String>> {
     }
     let rest = rest.trim();
     let (name, input) = rest.split_once(char::is_whitespace).map(|(n, i)| (n, i.trim())).unwrap_or((rest, ""));
-    if name.is_empty() {
+    let lang = crate::i18n::of(&ctx.cfg);
+    let stored = || {
         let known = list(ctx);
-        return Some(Err(format!("/workflow NAME [Eingabe] startet einen gespeicherten Workflow. Gespeichert: {}.",
-                                if known.is_empty() { "keiner".to_string() } else { known.join(", ") })));
+        let names = if known.is_empty() { crate::i18n::pick(lang, "none", "keiner", "ninguno").to_string() } else { known.join(", ") };
+        format!("{}: {}.", crate::i18n::pick(lang, "Stored", "Gespeichert", "Guardados"), names)
+    };
+    if name.is_empty() {
+        let usage = crate::i18n::pick(lang, "/workflow NAME [INPUT] starts a stored workflow.", "/workflow NAME [Eingabe] startet einen gespeicherten Workflow.",
+                                      "/workflow NOMBRE [ENTRADA] inicia un workflow guardado.");
+        return Some(Err(format!("{} {}", usage, stored())));
     }
     let path = match named_path(ctx, name) { Ok(p) => p, Err(e) => return Some(Err(e)) };
     if !path.is_file() {
-        let known = list(ctx);
-        return Some(Err(format!("Kein Workflow namens {}. Gespeichert: {}.", name, if known.is_empty() { "keiner".to_string() } else { known.join(", ") })));
+        let missing = crate::i18n::pick(lang, "No workflow named", "Kein Workflow namens", "No hay ningún workflow llamado");
+        return Some(Err(format!("{} {}. {}", missing, name, stored())));
     }
     let args = if input.is_empty() { json!({}) } else { json!({"input": input}) };
     Some(spawn_run(ctx, name, &args, 1.0))
@@ -1896,9 +1902,9 @@ mod tests {
         assert!(team_command(&ctx, "bitte den workflow starten").is_none());
         assert!(team_command(&ctx, "/workflowx a").is_none());
         let empty = team_command(&ctx, "/workflow").unwrap().unwrap_err();
-        assert!(empty.contains("Gespeichert: keiner"), "{}", empty);
+        assert!(empty.contains("Stored: none"), "{}", empty);
         let missing = team_command(&ctx, "/workflow ghost los").unwrap().unwrap_err();
-        assert!(missing.contains("Kein Workflow namens ghost"), "{}", missing);
+        assert!(missing.contains("No workflow named ghost"), "{}", missing);
         assert!(team_command(&ctx, "/workflow ../x").unwrap().is_err(), "a name cannot leave the folder");
         let _ = fs::remove_dir_all(&dir);
     }

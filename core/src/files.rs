@@ -3,6 +3,7 @@
 //! change the old file is copied to `.penelope/undo/N/`, so `undo` can bring it back.
 
 use crate::config::Ctx;
+use crate::i18n::{current, pick, Lang};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -820,8 +821,9 @@ pub fn check_blob_path(op: &str, target: &Path) -> Result<(), String> {
     if scope.contains(target) {
         return Ok(());
     }
+    let lang = current();
     let extras = if scope.extra.is_empty() {
-        "keine weiteren Ordner freigegeben".to_string()
+        pick(lang, "no other folder is allowed", "keine weiteren Ordner freigegeben", "ninguna otra carpeta permitida").to_string()
     } else {
         scope
             .extra
@@ -830,15 +832,39 @@ pub fn check_blob_path(op: &str, target: &Path) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Err(format!(
-        "NOT {}. Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (oder mir diesen Ordner hinzuzufügen). \
-         Derzeit befinde ich mich in `{}` (weitere erlaubte Ordner: {}). \
-         Ich kann aus Sicherheitsgründen nur Dateien in dem Ordner bearbeiten oder lesen, in dem ich mich befinde bzw. die mir freigegeben wurden — `{}` liegt außerhalb und diese Sicherheitsmaßnahme wird nicht umgangen.",
-        op,
-        scope.primary.display(),
-        extras,
-        target.display()
+    let (here, there) = (scope.primary.display(), target.display());
+    Err(pick(
+        lang,
+        format!(
+            "NOT {}. I think you forgot to move me to the right folder (or to add this folder for me). \
+             I am currently in `{}` (other allowed folders: {}). \
+             For security reasons I can only read or edit files in the folder I am in and in the folders you allowed. `{}` lies outside, and this protection is not bypassed.",
+            op, here, extras, there
+        ),
+        format!(
+            "NOT {}. Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (oder mir diesen Ordner hinzuzufügen). \
+             Derzeit befinde ich mich in `{}` (weitere erlaubte Ordner: {}). \
+             Ich kann aus Sicherheitsgründen nur Dateien in dem Ordner bearbeiten oder lesen, in dem ich mich befinde bzw. die mir freigegeben wurden — `{}` liegt außerhalb und diese Sicherheitsmaßnahme wird nicht umgangen.",
+            op, here, extras, there
+        ),
+        format!(
+            "NOT {}. Creo que olvidaste moverme a la carpeta correcta (o añadirme esta carpeta). \
+             Ahora estoy en `{}` (otras carpetas permitidas: {}). \
+             Por seguridad solo puedo leer o editar archivos de la carpeta en la que estoy y de las que me permitiste. `{}` queda fuera y esta protección no se elude.",
+            op, here, extras, there
+        ),
     ))
+}
+
+/// The words an agent uses when the person asks for a file outside its folder.
+pub(crate) fn wrong_folder_words(lang: Lang, here: &Path) -> String {
+    let here = here.display();
+    pick(
+        lang,
+        format!("I think you forgot to move me to the right folder (I am currently in `{}`). I can only edit files in the folder I am in.", here),
+        format!("Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (derzeit befinde ich mich in `{}`). Ich kann nur Dateien bearbeiten, in deren Ordner ich auch bin.", here),
+        format!("Creo que olvidaste moverme a la carpeta correcta (ahora estoy en `{}`). Solo puedo editar archivos de la carpeta en la que estoy.", here),
+    )
 }
 
 /// Guidance appended when a file inside the Blob's current workspace cannot be found.
@@ -846,9 +872,12 @@ pub fn blob_missing_file_hint() -> String {
     let Some(scope) = active_blob_scope() else {
         return String::new();
     };
-    format!(
-        " Hinweis: Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (oder den Zielordner meinen Ordnern hinzuzufügen). Derzeit befinde ich mich in `{}`. Ich kann nur Dateien lesen oder bearbeiten, in dessen Ordner ich auch bin.",
-        scope.primary.display()
+    let here = scope.primary.display();
+    pick(
+        current(),
+        format!(" Note: I think you forgot to move me to the right folder (or to add the target folder to my folders). I am currently in `{}`. I can only read or edit files in the folder I am in.", here),
+        format!(" Hinweis: Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (oder den Zielordner meinen Ordnern hinzuzufügen). Derzeit befinde ich mich in `{}`. Ich kann nur Dateien lesen oder bearbeiten, in dessen Ordner ich auch bin.", here),
+        format!(" Nota: creo que olvidaste moverme a la carpeta correcta (o añadir la carpeta de destino a las mías). Ahora estoy en `{}`. Solo puedo leer o editar archivos de la carpeta en la que estoy.", here),
     )
 }
 
@@ -973,9 +1002,12 @@ pub fn check_blob_command(command: &str, cwd: &str) -> Result<String, String> {
         }
 
         if tok.split(['/', '\\']).any(|seg| seg == "..") {
-            return Err(format!(
-                "NOT run. Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben — Elternpfade (`..`) außerhalb meines Ordners `{}` sind aus Sicherheitsgründen gesperrt.",
-                scope.primary.display()
+            let here = scope.primary.display();
+            return Err(pick(
+                current(),
+                format!("NOT run. I think you forgot to move me to the right folder. Parent paths (`..`) outside my folder `{}` are blocked for security reasons.", here),
+                format!("NOT run. Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben — Elternpfade (`..`) außerhalb meines Ordners `{}` sind aus Sicherheitsgründen gesperrt.", here),
+                format!("NOT run. Creo que olvidaste moverme a la carpeta correcta. Las rutas superiores (`..`) fuera de mi carpeta `{}` están bloqueadas por seguridad.", here),
             ));
         }
 
@@ -2667,19 +2699,23 @@ mod tests {
             );
             assert!(read(&ctx, "hello.txt", 0, 0, "").contains("inside sandbox"));
 
-            // Escape attempt is blocked with exact German guidance mentioning current folder.
+            // Escape attempt is blocked with guidance that names the current folder.
             let refused_abs = read(&ctx, &outside.join("secret.txt").to_string_lossy(), 0, 0, "");
-            assert!(refused_abs.starts_with("NOT read.") && refused_abs.contains("vergessen, mich in den richtigen Ordner zu verschieben") && refused_abs.contains(&sandbox.display().to_string()), "{refused_abs}");
+            assert!(refused_abs.starts_with("NOT read.") && refused_abs.contains("forgot to move me to the right folder") && refused_abs.contains(&sandbox.display().to_string()), "{refused_abs}");
 
             let refused_rel = read(&ctx, "../../outside/secret.txt", 0, 0, "");
-            assert!(refused_rel.starts_with("NOT read.") && refused_rel.contains("Sicherheitsgründen"), "{refused_rel}");
+            assert!(refused_rel.starts_with("NOT read.") && refused_rel.contains("security reasons"), "{refused_rel}");
 
             let refused_cmd = check_blob_command("cat ../../outside/secret.txt", "").unwrap_err();
-            assert!(refused_cmd.contains("NOT run.") && refused_cmd.contains("vergessen"), "{refused_cmd}");
+            assert!(refused_cmd.contains("NOT run.") && refused_cmd.contains("forgot"), "{refused_cmd}");
 
-            // Missing file inside current folder gives German move hint.
+            // Missing file inside current folder gives the move hint, in the language of the person.
             let missing = read(&ctx, "not_here.txt", 0, 0, "");
-            assert!(missing.contains("cannot read") && missing.contains("vergessen, mich in den richtigen Ordner zu verschieben"), "{missing}");
+            assert!(missing.contains("cannot read") && missing.contains("forgot to move me to the right folder"), "{missing}");
+            crate::i18n::set_test_lang(Some(Lang::De));
+            let german = read(&ctx, "not_here.txt", 0, 0, "");
+            crate::i18n::set_test_lang(None);
+            assert!(german.contains("vergessen, mich in den richtigen Ordner zu verschieben"), "{german}");
         }
 
         // Now move Blob to `proj/work` via set_workspace -> `.penelope/blobs/bobby` file moves and `.penelope` copy is deleted.

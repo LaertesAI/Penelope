@@ -3456,7 +3456,10 @@ pub(crate) fn run_once_cancel(
     // A step that a permission stopped did not do its task: it fails with the reason instead of a report around it.
     let refused: Vec<String> = done.checks.iter().filter_map(|c| c.refused.as_ref().map(|r| format!("{}: {}", c.name, r))).collect();
     if !refused.is_empty() {
-        return Err(format!("Ohne Freigabe nicht ausgeführt: {}. Freigabe in /permissions oder beim Blob ändern.", refused.join(" · ")));
+        let lang = crate::i18n::of(&ctx.cfg);
+        let change = crate::i18n::pick(lang, "Change the approval in /permissions or in the settings of the Blob.", "Freigabe in /permissions oder beim Blob ändern.",
+                                       "Cambia el permiso en /permissions o en los ajustes del Blob.");
+        return Err(format!("{}: {}. {}", crate::permissions::not_run_words(lang), refused.join(" · "), change));
     }
     Ok(done.text)
 }

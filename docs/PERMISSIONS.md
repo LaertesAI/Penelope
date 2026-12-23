@@ -86,7 +86,7 @@ The group `computer` covers `screen`, `cursor` and `computer`. Three more rules 
 
 | Pending click | Autonomous actor | Person's session |
 |---|---|---|
-| payment or transfer (or the risk word pay, buy, order, checkout, transfer) | `declined`, "Agenten dürfen keine Käufe oder Überweisungen abschließen." | asks the person |
+| payment or transfer (or the risk word pay, buy, order, checkout, transfer) | `declined`, "Agents may not complete purchases or transfers." | asks the person |
 | sending messages, agent with `mail_access` allow | `approved` | asks the person |
 | anything else | asks the person, else refused | asks the person |
 

@@ -122,7 +122,7 @@ penelope cloud agent [--once]
 penelope coop status|opt-in|opt-out|wash-preview TEXT|pool|vote CAUSE
                               opt-in Data Co-op (P-Points), local Utis 27B wash preview & 15% community voting
 penelope triangle [status|set SLOT VALUE|bench|run TEXT|build TEXT|simulate TEXT|journal] [--json]
-                              inspect, benchmark & run the LTP v2 Laertes-Dreieck pipeline (Utis + Orchestrator + Telemach + Nostos)
+                              inspect, benchmark & run the LTP v2 Laertes Triangle pipeline (Utis + Orchestrator + Telemach + Nostos)
 penelope thalamos [init|snapshot|checkout|lease|unlock|gc|status] [--store DIR] [--json]
                               central content-addressed object store & workspace versioning (dedup, delta, leases, GC)
 

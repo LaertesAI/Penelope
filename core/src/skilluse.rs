@@ -6,7 +6,7 @@
 //!
 //! - at or above `skills.load_without_asking` (default 0.6): the skill is loaded and one line says so;
 //! - from `skills.ask_from` (default 0.2) up to that: one question through the question dialog, only when somebody can
-//!   answer (`crate::ask::available()`). "Ja, nutzen" is the recommended answer when the score is in the upper half of
+//!   answer (`crate::ask::available()`). "Yes, use it" is the recommended answer when the score is in the upper half of
 //!   the band;
 //! - below `skills.ask_from`: nothing happens.
 //!
@@ -22,6 +22,7 @@
 
 use crate::ask::{Answer, Opt, Question, Reply};
 use crate::config::Ctx;
+use crate::i18n::{pick, Lang};
 use std::collections::BTreeSet;
 
 pub const DEFAULT_LOAD: f64 = 0.6;
@@ -119,13 +120,22 @@ pub fn decide(ctx: &Ctx, hits: &[Hit]) -> Decision {
     }
 }
 
-/// The question of the ask band. The recommended answer comes first: "Ja, nutzen" in the upper half of the band.
+/// The question of the ask band. The recommended answer comes first: "Yes, use it" in the upper half of the band.
 pub fn question(ctx: &Ctx, hit: &Hit) -> Question {
     let (high, low) = thresholds(ctx);
     let closer_to_high = hit.score >= (high + low) / 2.0;
     let desc = crate::skills::list(ctx).into_iter().find(|(n, _)| *n == hit.name).map(|(_, d)| d).unwrap_or_default();
-    let yes = Opt { label: "Ja, nutzen".into(), description: if closer_to_high { "empfohlen: der Treffer liegt nah an der sicheren Schwelle".into() } else { "lädt den Skill in diese Sitzung".into() } };
-    let no = Opt { label: "Nein, ohne".into(), description: if closer_to_high { "arbeitet ohne den Skill".into() } else { "empfohlen: der Treffer ist unsicher".into() } };
+    let lang = crate::i18n::of(&ctx.cfg);
+    let yes = Opt { label: yes_label(lang).into(), description: if closer_to_high {
+        pick(lang, "recommended: the match is close to the safe threshold", "empfohlen: der Treffer liegt nah an der sicheren Schwelle", "recomendado: la coincidencia está cerca del umbral seguro")
+    } else {
+        pick(lang, "loads the skill into this session", "lädt den Skill in diese Sitzung", "carga el skill en esta sesión")
+    }.into() };
+    let no = Opt { label: pick(lang, "No, without it", "Nein, ohne", "No, sin él").into(), description: if closer_to_high {
+        pick(lang, "works without the skill", "arbeitet ohne den Skill", "trabaja sin el skill")
+    } else {
+        pick(lang, "recommended: the match is uncertain", "empfohlen: der Treffer ist unsicher", "recomendado: la coincidencia es incierta")
+    }.into() };
     Question {
         question: format!("The skill \"{}\" may fit this request (score {:.2}): {}. Use it?", hit.name, hit.score, desc.chars().take(120).collect::<String>()),
         header: "Skill".into(),
@@ -135,9 +145,13 @@ pub fn question(ctx: &Ctx, hit: &Hit) -> Question {
                 diff: String::new(), cwd: String::new() }
 }
 
-/// True when the reply chose "Ja, nutzen".
+fn yes_label(lang: Lang) -> &'static str {
+    pick(lang, "Yes, use it", "Ja, nutzen", "Sí, usarlo")
+}
+
+/// True when the reply chose the yes of `question`, in any language.
 fn said_yes(reply: &Reply) -> bool {
-    matches!(reply, Reply::Answers(a) if a.first().map(|x: &Answer| x.labels.iter().any(|l| l == "Ja, nutzen")).unwrap_or(false))
+    matches!(reply, Reply::Answers(a) if a.first().map(|x: &Answer| x.labels.iter().any(|l| [Lang::En, Lang::De, Lang::Es].iter().any(|lang| l == yes_label(*lang)))).unwrap_or(false))
 }
 
 /// What the start of a session found: lines for the person and a body for the prompt.
@@ -288,15 +302,15 @@ mod tests {
     fn a_middle_score_asks_once_and_loads_only_after_a_yes() {
         let (ctx, dir) = ctx("mid");
         let asked: RefCell<Vec<Question>> = RefCell::new(Vec::new());
-        let yes = |qs: &[Question]| { asked.borrow_mut().extend(qs.to_vec()); Reply::Answers(vec![Answer { labels: vec!["Ja, nutzen".into()], text: None, closed: false }]) };
-        let no = |_: &[Question]| Reply::Answers(vec![Answer { labels: vec!["Nein, ohne".into()], text: None, closed: false }]);
+        let yes = |qs: &[Question]| { asked.borrow_mut().extend(qs.to_vec()); Reply::Answers(vec![Answer { labels: vec!["Yes, use it".into()], text: None, closed: false }]) };
+        let no = |_: &[Question]| Reply::Answers(vec![Answer { labels: vec!["No, without it".into()], text: None, closed: false }]);
         // 2 of 5 words in the name: 0.4, the upper half of 0.2 to 0.6
         let request = "improve the settings page of the laertes ui";
         let s = start_with(&ctx, request, &[], true, &yes);
         assert!(s.lines[0].contains("loaded after your yes") && s.body.is_some(), "{:?}", s);
         let q = &asked.borrow()[0];
-        assert_eq!(q.options[0].label, "Ja, nutzen", "a score of 0.4 is closer to 0.6 than to 0.2: yes is recommended and first");
-        assert!(q.options[0].description.contains("empfohlen") && !q.allow_text);
+        assert_eq!(q.options[0].label, "Yes, use it", "a score of 0.4 is closer to 0.6 than to 0.2: yes is recommended and first");
+        assert!(q.options[0].description.contains("recommended") && !q.allow_text);
         assert_eq!(crate::skillcare::usage(&ctx, "ui-creation-laertes").use_count, 1);
         let s = start_with(&ctx, request, &[], true, &no);
         assert_eq!(s, Start::default(), "a no loads nothing");
@@ -314,8 +328,12 @@ mod tests {
         let (ctx, dir) = ctx("low");
         let hit = Hit { name: "ui-creation-laertes".into(), score: 0.25, proven: true };
         let q = question(&ctx, &hit);
-        assert_eq!(q.options[0].label, "Nein, ohne");
-        assert!(q.options[1].label == "Ja, nutzen");
+        assert_eq!(q.options[0].label, "No, without it");
+        assert_eq!(q.options[1].label, "Yes, use it");
+        let mut german = ctx.clone();
+        german.cfg["language"] = json!("de");
+        assert_eq!(question(&german, &hit).options[1].label, "Ja, nutzen");
+        assert!(said_yes(&Reply::Answers(vec![Answer { labels: vec!["Ja, nutzen".into()], text: None, closed: false }])));
         // one word in six: below 0.2
         assert_eq!(start_with(&ctx, "tidy the build scripts and the docs of laertes today please", &[], true, &never), Start::default());
         assert_eq!(start_with(&ctx, "write a poem about the sea", &[], true, &never), Start::default());
