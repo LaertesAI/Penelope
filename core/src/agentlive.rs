@@ -200,20 +200,9 @@ fn summarize(path: &Path) -> Summary {
     Summary { running: !done && alive }
 }
 
-#[cfg(target_os = "linux")]
+/// True while a process with this id runs, on every system. An id that cannot exist is not alive.
 pub(crate) fn process_alive(pid: u64) -> bool {
-    Path::new(&format!("/proc/{}", pid)).exists()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn process_alive(pid: u64) -> bool {
-    std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null())
-        .status().map(|s| s.success()).unwrap_or(true)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn process_alive(_pid: u64) -> bool {
-    true
+    u32::try_from(pid).map(|p| p != 0 && crate::ask::pid_alive(p)).unwrap_or(false)
 }
 
 /// The newest journal of an agent: `<name>-<ms>` with digits after the last dash of the agent name.
