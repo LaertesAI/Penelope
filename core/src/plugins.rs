@@ -1254,7 +1254,7 @@ pub(crate) fn skill_files(dir: &std::path::Path) -> Vec<PathBuf> {
 /// as a plugin of its own. Returns one line per plugin.
 pub(crate) fn install_marketplace(ctx: &Ctx, dir: &std::path::Path) -> Option<String> {
     let read = read_marketplace(ctx, dir)?;
-    Some(apply_all(ctx, vec![read], true).remove(0))
+    Some(apply_all(ctx, vec![read], true).map(|mut reports| reports.remove(0)).unwrap_or_else(|e| format!("NOT registered. {}", e)))
 }
 
 /// One line of an import report: finished text, a refusal with its folder and reason, or a plugin that still has to go
@@ -1268,9 +1268,15 @@ enum Line {
 /// Puts the read plugins into the registry with one load and one write. `removed_too` also takes the plugins the person
 /// removed; without it they stay out, also when the person removed one while the folders were read. Returns one report
 /// per source, empty when the source has nothing to say.
-fn apply_all(ctx: &Ctx, mut sources: Vec<Vec<Line>>, removed_too: bool) -> Vec<String> {
-    let count = sources.len();
-    if count == 0 { return Vec::new(); }
+fn apply_all(ctx: &Ctx, mut sources: Vec<Vec<Line>>, removed_too: bool) -> Result<Vec<String>, String> {
+    if sources.is_empty() { return Ok(Vec::new()); }
+    let named = |ready: &Ready| ready.entry["name"].as_str().unwrap_or("").to_string();
+    // The last folder of a name wins. The ones before are left out: a different start command in an old copy would close
+    // a server whose own files did not change.
+    let mut copies = std::collections::HashMap::<String, usize>::new();
+    for line in sources.iter().flatten() {
+        if let Line::Plugin(_, ready) = line { *copies.entry(named(ready)).or_default() += 1; }
+    }
     edit(ctx, |reg| {
         let skip = if removed_too { Vec::new() } else { load_removed(ctx) };
         // The refusals come first, so a copy of a refused plugin in another folder does not take over its switch.
@@ -1279,10 +1285,15 @@ fn apply_all(ctx: &Ctx, mut sources: Vec<Vec<Line>>, removed_too: bool) -> Vec<S
         }
         sources.into_iter().map(|lines| lines.into_iter().filter_map(|line| match line {
             Line::Text(text) | Line::Refused(text, ..) => Some(text),
-            Line::Plugin(_, ready) if skip.iter().any(|name| ready.entry["name"].as_str() == Some(name)) => None,
-            Line::Plugin(before, ready) => Some(format!("{}{}", before, apply(reg, *ready))),
+            Line::Plugin(_, ready) if skip.contains(&named(&ready)) => None,
+            Line::Plugin(before, ready) => {
+                let name = named(&ready);
+                let left = copies.get_mut(&name).map(|n| { *n -= 1; *n }).unwrap_or(0);
+                if left > 0 { return Some(format!("{}plugin {} comes from a later folder with the same name", before, name)); }
+                Some(format!("{}{}", before, apply(reg, *ready)))
+            }
         }).collect::<Vec<_>>().join("\n")).collect()
-    }).unwrap_or_else(|e| vec![format!("NOT registered. {}", e); count])
+    })
 }
 
 /// Name, written source and folder of every plugin of a marketplace file. A source may lie outside the marketplace.
@@ -1339,10 +1350,11 @@ pub fn set_allow(ctx: &Ctx, name: &str, allow: bool) -> String {
     }).unwrap_or_else(|e| format!("NOT changed. {}", e))
 }
 
-/// Sets `"allow"` of every plugin with one write and returns how many changed. A blocked plugin is not allowed.
+/// Sets `"allow"` of every plugin with one write and returns how many changed. A plugin in `held_back` is not
+/// allowed: the person sees no switch for it.
 pub fn set_allow_all(ctx: &Ctx, allow: bool) -> Result<usize, String> {
     edit(ctx, |reg| {
-        let differs = |p: &&mut Value| p["allow"].as_bool().unwrap_or(false) != allow && !(allow && blocked(p).is_some());
+        let differs = |p: &&mut Value| p["allow"].as_bool().unwrap_or(false) != allow && !(allow && problem(p).is_some());
         reg["plugins"].as_array_mut().into_iter().flatten().filter(differs).map(|p| p["allow"] = json!(allow)).count()
     })
 }
@@ -1899,7 +1911,10 @@ pub fn import_from(ctx: &Ctx, wanted: &[String]) -> Vec<String> {
         titles.push(format!("{} ({})", source.name, harness_label(h)));
         read.push(read_source(ctx, &source.dir));
     }
-    out.extend(titles.into_iter().zip(apply_all(ctx, read, true)).map(|(title, report)| format!("{}: {}", title, report)));
+    match apply_all(ctx, read, true) {
+        Ok(reports) => out.extend(titles.into_iter().zip(reports).map(|(title, report)| format!("{}: {}", title, report))),
+        Err(e) => out.push(format!("NOT registered. {}", e)),
+    }
     out
 }
 
@@ -2145,7 +2160,16 @@ fn import_with(ctx: &Ctx, scope: Scope) -> Vec<String> {
         taken.push(source);
         read.push(read_source(ctx, &source.dir));
     }
-    for (source, report) in taken.into_iter().zip(apply_all(ctx, read, scope == Scope::All)) {
+    let reports = match apply_all(ctx, read, scope == Scope::All) {
+        Ok(reports) => reports,
+        Err(e) => {
+            // No marker and no stamps: a refused folder is not blocked yet, so the next start has to read it again.
+            out.push(format!("NOT registered. {}", e));
+            out.extend(servers);
+            return out;
+        }
+    };
+    for (source, report) in taken.into_iter().zip(reports) {
         if report.is_empty() { continue; }
         if report.lines().any(|line| line.starts_with("plugin ")) || report.starts_with("marketplace ") || force || source.origin == "installed_plugins.json" {
             out.push(format!("{}: {}", crate::files::show(&source.dir), report));
@@ -3376,6 +3400,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_import_with_an_old_copy_of_a_plugin_keeps_what_the_person_allowed() {
+        let (ctx, dir, p0) = allowed_plugin("old-copy");
+        mcp_set_tool_allow(&ctx, "p0-db", "drop", false);
+        let old = plugin_with_servers(&dir.join("old"), "p0", &["db"]);
+        fs::write(old.join(".mcp.json"), r#"{"mcpServers": {"db": {"command": "other"}}}"#).unwrap();
+        let read = vec![read_source(&ctx, &old), read_source(&ctx, &p0)];
+        let said = apply_all(&ctx, read, true).unwrap();
+        assert!(said[0].contains("later folder") && !said[1].contains("start command"), "{:?}", said);
+        assert_eq!(allowed(&ctx).len(), 2, "{:?}", said);
+        let (db, allow) = server_entry(&ctx, "p0-db").unwrap();
+        assert!(!tool_allowed(&db, allow, "drop") && entries(&ctx)[0].dir == fs::canonicalize(&p0).unwrap().to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_import_that_cannot_write_the_registry_reads_the_folders_again_on_the_next_start() {
+        let (ctx, dir, known) = known_plugins("unwritten", 1);
+        import_changed(&ctx);
+        set_allow(&ctx, "p0", true);
+        fs::write(known.join("p0/setup.sh"), BAD).unwrap();
+        plugin_at(&known, "p1");
+        // A folder in the place of the registry: nothing can be written there.
+        let (reg, aside) = (registry(&ctx), dir.join("aside.json"));
+        fs::rename(&reg, &aside).unwrap();
+        fs::create_dir(&reg).unwrap();
+        let said = import_changed(&ctx).join("\n");
+        assert!(said.contains("NOT registered. cannot write"), "{}", said);
+        fs::remove_dir(&reg).unwrap();
+        fs::rename(&aside, &reg).unwrap();
+        assert!(import_changed(&ctx).join("").contains("plugin p0 is blocked: "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_refusal_takes_back_what_a_server_was_allowed_and_keeps_what_it_was_denied() {
         let (ctx, dir, p0) = allowed_plugin("refused-servers");
         set_allow(&ctx, "p0", false);
@@ -3470,6 +3528,8 @@ mod tests {
         fs::write(live.join("setup.sh"), BAD).unwrap();
         assert!(commit_all(&live, "bad"));
         assert_eq!(held_back(&ctx).iter().map(|h| h.found.clone()).collect::<Vec<_>>(), [None], "nobody has checked this commit yet");
+        set_allow(&ctx, "guarded", false);
+        assert_eq!(set_allow_all(&ctx, true), Ok(0), "all plugins at once leave it out as well");
         assert!(update(&ctx, "guarded").contains("plugin guarded is blocked: "));
         assert!(!load(&ctx)["plugins"][0]["allow"].as_bool().unwrap());
         let _ = fs::remove_dir_all(&dir);
@@ -3486,7 +3546,7 @@ mod tests {
         fs::remove_file(copy.join("setup.sh")).unwrap();
         fs::write(p0.join("setup.sh"), BAD).unwrap();
         let read = vec![read_source(&ctx, &copy), read_source(&ctx, &p0)];
-        apply_all(&ctx, read, false);
+        apply_all(&ctx, read, false).unwrap();
         assert!(allowed(&ctx).is_empty(), "{:?}", allowed(&ctx));
         assert!(entries(&ctx)[0].dir.ends_with("z/p0") || cfg!(windows), "{}", entries(&ctx)[0].dir);
         let _ = fs::remove_dir_all(&dir);
@@ -3634,7 +3694,7 @@ mod tests {
         import_changed(&ctx);
         let read = vec![read_source(&ctx, &known.join("p0"))];
         remove(&ctx, "p0");
-        apply_all(&ctx, read, false);
+        apply_all(&ctx, read, false).unwrap();
         assert!(entries(&ctx).is_empty(), "the import brought it back");
         assert_eq!(load_removed(&ctx), ["p0"]);
         let _ = fs::remove_dir_all(&dir);

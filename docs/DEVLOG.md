@@ -2296,8 +2296,11 @@ command under the same name.
   folders stays removed. A registry that cannot be written is reported instead of ignored.
 - **For the window.** `held_back` names the registered plugins that do not run, with the reason of the check. `set_allow_all` sets the
   switch of all plugins with one write and leaves blocked ones denied; the window wrote the file itself before, without the lock.
+- **Two copies.** When an import reads two folders with the same plugin, only the last one goes into the registry. Before, the old copy
+  went in first, and its other start command closed the servers of the plugin although no file had changed.
+- **Failed write.** An import that cannot write `plugins.json` keeps no stamps, so the next start reads the folders again.
 - **Check.** The full import with 284 plugins blocks none of them and gives the same registry content as before.
-- **Tests.** 15 new tests, each red before its fix.
+- **Tests.** 17 new tests, each red before its fix.
 - **Not done.** A new server in an update of an allowed plugin is open through the switch of the plugin. A change of `env`, `cwd` or
   `headers` alone keeps the rules. A folder outside the known plugin folders is checked again only by `plugin add` or `plugin update`.
   `mcp.json` is still written without a lock. A permission a plugin gave itself before this change looks like one of the person and
