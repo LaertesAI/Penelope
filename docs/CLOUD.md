@@ -1,10 +1,33 @@
-# Hosted factories
+# Account, release lock and hosted factories
+
+## Account and release lock
+
+Penelope runs only with a signed-in Laertes account, and the account server keeps it locked until the first release.
+
+| Command | What it does |
+| --- | --- |
+| `penelope login laertes` | Signs in through the browser (OAuth with PKCE). `--device` shows a code for a machine without a browser. |
+| `penelope logout laertes` | Ends the session on the server and removes the token. `/logout laertes` also closes the interface. |
+
+- **Without an account** these work: `login`, `logout`, `auth`, `update`, `doctor`, `cloud`, `help` and `version`. Every other
+  command ends with exit code 1 and names the sign-in. `penelope` and `penelope agents` show the sign-in screen on a terminal.
+- **The server decides.** `GET /api/desktop/me` answers `access.state` with `open` or `locked`. While it is not `open`, every
+  start asks again, so Penelope opens with the first start after the release.
+- **Offline.** An `open` answer is stored under `onboarding` in `~/.penelope/config.json`, which Penelope Desktop shares. From
+  then on Penelope starts without a network, and factory timers need no sign-in of their own.
+- **Ended sessions.** `penelope` and `penelope agents` ask again behind the start. A session that was ended on the website asks
+  for a sign-in at the next start.
+- **API keys.** `lae_...` pays for requests and is no sign-in. On a machine without a person, sign in once with `--device`, or
+  set `LAERTES_API_KEY` to the token `pen_desk_...`.
+- **Hosted servers** with an agent token in `/etc/penelope/agent.env` run without an account; the backend decides there.
+
+## Hosted factories
 
 A hosted factory is a factory (`docs/CLUSTERS.md`) that runs on a Laertes server instead of your machine. You create it
 here, the Laertes account backend stores the wish, and the agent on the server turns the wish into a local factory with
 a systemd timer.
 
-## Commands
+### Commands
 
 | Command | What it does |
 | --- | --- |
@@ -25,7 +48,7 @@ The schedule goes through the same normalizers as a local factory (`3H` becomes 
 becomes `1-5`) before it is sent. Exactly one of `--every`, `--at`, `--cron`. `--goal` is required. Without `--profile`
 the server agent uses the base profile `solo`.
 
-Errors: 402 names the hosted plans and `https://laertes.ai/#/pricing`, 403 (factory limit), 409 (name exists) and 400
+Errors: 402 names the hosted plans and `https://62-83-75-122.sslip.io/#/pricing`, 403 (factory limit), 409 (name exists) and 400
 (validation) print the text of the backend after `NOT created.`.
 
 ## From `factory new --cloud` to a running timer
@@ -68,7 +91,7 @@ The key comes from `LAERTES_API_KEY`, then the key file, then `LAERTES_AGENT_TOK
 `LAERTES_AGENT_TOKEN=` of `/etc/penelope/agent.env`. Model requests go to the Messages API address of the section
 "Laertes server switch" below, not to `/api/v1/gateway`. The account commands (`cloud status`, factories) still use
 the backend address from `LAERTES_API`, then the field `url` of the key
-file, then the line `LAERTES_API=` of `/etc/penelope/agent.env`, then `https://laertes.ai`. Penelope puts the address in at
+file, then the line `LAERTES_API=` of `/etc/penelope/agent.env`, then `https://62-83-75-122.sslip.io`. Penelope puts the address in at
 every request and ignores the `base_url` stored in `config.json`, so a config of a cloned repository cannot send the key
 to another host. Each request sends `X-Laertes-Role` with the role it was set for.
 
@@ -98,7 +121,7 @@ Turn it on:
 
 ```bash
 # ~/.penelope/config.json (the user config; a project config is never read for the switch or the address)
-{"laertes_server": {"enabled": true, "messages_api_url": "https://cloud.laertes.ai/api/v1/messages"}}
+{"laertes_server": {"enabled": true, "messages_api_url": "https://62-83-75-122.sslip.io/api/v1/messages"}}
 
 # or for one shell
 LAERTES_SERVER_ENABLED=1 penelope cloud status
@@ -201,7 +224,7 @@ Penelope shows its message, does not retry, and the turn ends. Fix the key and a
 | Variable | Meaning |
 | --- | --- |
 | `LAERTES_API_KEY` | Customer key, wins over the saved file `~/.config/penelope/cloud.json` (mode 0600). |
-| `LAERTES_API` | Backend address. Else the field `url` of `~/.config/penelope/cloud.json`, else `https://laertes.ai`. It must start with `https://`; `http://` works only for `localhost` and `127.0.0.1`. A project `.penelope/config.json` is never read for it, so a cloned repository cannot send your key to another server. |
+| `LAERTES_API` | Backend address. Else the field `url` of `~/.config/penelope/cloud.json`, else `https://62-83-75-122.sslip.io`. An address on `laertes.ai` is refused, because the domain lapsed. It must start with `https://`; `http://` works only for `localhost` and `127.0.0.1`. A project `.penelope/config.json` is never read for it, so a cloned repository cannot send your key to another server. |
 | `LAERTES_PROVIDER_KEY` | Your own key at the model provider, sent to the Messages API only while the switch is on (section "Own provider key"). |
 | `LAERTES_AGENT_TOKEN` | Agent token `lai_` + 40 letters or digits, for `penelope cloud agent`. |
 

@@ -72,7 +72,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
 const ALLOWED_HTTPS_SUFFIXES: &[&str] = &[
-    "laertes.ai",
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
@@ -368,7 +367,7 @@ pub fn check(ctx: &Ctx) -> Result<String, String> {
     let url = manifest_url(ctx)?;
     if url.is_empty() {
         return Ok("No update server is set. The blueprint is in docs/AUTOUPDATE.md.\n\
-Set update.url in ~/.config/penelope/config.json, for example https://updates.laertes.ai/penelope, then run penelope update --check.".to_string());
+Set update.url in ~/.config/penelope/config.json, for example https://github.com/LaertesAI/Penelope/releases/latest/download, then run penelope update --check.".to_string());
     }
     let resp = fetch_allowed_url(&url, std::time::Duration::from_secs(20))
         .map_err(|e| format!("the update manifest could not be read from {}: {}", url, e))?;
@@ -506,7 +505,7 @@ mod tests {
     #[test]
     fn updater_enforces_host_allowlist_and_extracts_single_binary_safely() {
         assert!(safe_update_url("https://github.com/LaertesAI/Penelope/releases/download/v1/penelope-linux-x86_64.tar.gz").is_ok());
-        assert!(safe_update_url("https://updates.laertes.ai/penelope/stable.json").is_ok());
+        assert!(safe_update_url("https://updates.laertes.ai/penelope/stable.json").is_err(), "the domain lapsed");
         assert!(safe_update_url("http://127.0.0.1:9000/stable.json").is_ok());
         assert!(safe_update_url("http://github.com/file.tar.gz").is_err());
         assert!(safe_update_url("https://evil.example/penelope.tar.gz").is_err());
@@ -554,10 +553,10 @@ mod tests {
         );
         assert_eq!(
             resolve_redirect_url(
-                "https://updates.laertes.ai/penelope/stable.json",
+                "https://github.com/penelope/stable.json",
                 "/penelope/v0.13.1/penelope.tar.gz"
             ).unwrap(),
-            "https://updates.laertes.ai/penelope/v0.13.1/penelope.tar.gz"
+            "https://github.com/penelope/v0.13.1/penelope.tar.gz"
         );
     }
 

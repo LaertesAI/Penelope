@@ -290,7 +290,7 @@ fn backend_errors_map_to_plain_messages() {
     let args = ["factory", "new", "news", "--cloud", "--every", "3h", "--goal", "g"];
     b.route("POST", "/api/v1/cloud/factories", 402, json!({"error": "A hosted plan is needed."}));
     let (ok, _, err) = run(&e, Some(&b), &k, None, &args);
-    assert!(!ok && err.contains("A hosted plan is needed.") && err.contains("https://laertes.ai/#/pricing") && err.contains("penelope cloud plans"), "{}", err);
+    assert!(!ok && err.contains("A hosted plan is needed.") && err.contains("https://62-83-75-122.sslip.io/#/pricing") && err.contains("penelope cloud plans"), "{}", err);
     b.route("POST", "/api/v1/cloud/factories", 409, json!({"error": "A factory named news exists."}));
     let (ok, _, err) = run(&e, Some(&b), &k, None, &args);
     assert!(!ok && err.contains("A factory named news exists.") && err.contains("NOT created"), "{}", err);

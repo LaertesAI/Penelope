@@ -40,6 +40,7 @@ Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
 penelope setup [--here]       answer seven questions: models, who searches, privacy, policies, web search
 penelope providers            list the provider table and say per entry whether its key is set
+penelope login laertes [--device]  sign in with the Laertes account; Penelope needs it (docs/CLOUD.md)
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
 penelope auth                 the login status of Claude and the providers
@@ -404,6 +405,16 @@ fn main() {
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
         println!("penelope {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if needs_account(cmd) {
+        let interactive = cmd == "chat" || (cmd == "agents" && args.len() == 1);
+        if let Err(e) = login_anim::require_account(interactive) {
+            loom::warn(&e);
+            std::process::exit(1);
+        }
+        if interactive {
+            penelope_core::release::refresh_in_background();
+        }
     }
     if cmd == "init" {
         let cwd = match std::env::current_dir() {
@@ -1038,10 +1049,6 @@ fn main() {
         }
         "agents" => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !args.iter().any(|a| a == "--list") {
-                if let Err(e) = login_anim::ensure_interactive_login(&mut ctx) {
-                    loom::warn(&e);
-                    std::process::exit(1);
-                }
                 ctx.cfg["_start_mode"] = serde_json::json!("agents");
                 if let Err(e) = tui::run(ctx, None) {
                     loom::warn(&e);
@@ -1786,12 +1793,6 @@ fn main() {
                 ctx.cfg["tui"]["reduced_motion"] = serde_json::json!(true);
             }
             let plain = args.iter().any(|a| a == "--plain") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal();
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                if let Err(e) = login_anim::ensure_interactive_login(&mut ctx) {
-                    loom::warn(&e);
-                    std::process::exit(1);
-                }
-            }
             if plain {
                 ask::mark_terminal();
                 let resumed = resume.map(|entry| backend::Chat::resume(&ctx, &entry));
@@ -2742,6 +2743,14 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
     ))
 }
 
+/// The commands that work without an account: signing in and out, the state of this install, and updates. `cloud` asks the
+/// account server itself. Every other command, a new one included, needs a signed-in account that is not locked.
+const OPEN_COMMANDS: &[&str] = &["login", "logout", "auth", "update", "doctor", "cloud"];
+
+fn needs_account(cmd: &str) -> bool {
+    !OPEN_COMMANDS.contains(&cmd)
+}
+
 const KNOWN_COMMANDS: &[&str] = &[
     "chat", "ask", "init", "setup", "providers", "provider", "login", "logout", "auth", "update",
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
@@ -3236,8 +3245,8 @@ mod cli_flag_tests {
         let mut ctx = config::Ctx { root: dir, cfg: serde_json::json!({}) };
 
         assert!(login_wants_laertes(&ctx, &vecs(&["login", "--device"]), false));
-        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site", "https://eu.laertes.ai"]), false));
-        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site=https://eu.laertes.ai"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site", "https://penelope.example"]), false));
+        assert!(login_wants_laertes(&ctx, &vecs(&["login", "--site=https://penelope.example"]), false));
         assert!(login_wants_laertes(&ctx, &vecs(&["login", "laertes"]), false));
         assert!(login_wants_laertes(&ctx, &vecs(&["login", "laertes", "--device"]), false));
         assert!(!login_wants_laertes(&ctx, &vecs(&["login", "claude"]), true));
