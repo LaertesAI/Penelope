@@ -346,6 +346,46 @@ pub(crate) fn create_entry(ctx: &Ctx, spec: &Spec, created_by: &str, email: &str
     })
 }
 
+/// The five agents that a new project starts with. Each has the defaults of `$name(...)`, no model and no extra rights.
+const DEFAULT_AGENTS: &[(&str, &str, &str)] = &[
+    ("koordinator", "orchestrator", "Plans the work, splits it into steps and gives them to the other agents."),
+    ("coder", "worker", "Changes the code of one step at a time and runs the check of that step."),
+    ("tester", "screencodec-tester", "Opens the app with ScreenCodec and reports the visible faults it finds."),
+    ("researcher", "researcher", "Looks up facts and bottlenecks and reports them in short notes."),
+    ("designer", "design-reviewer", "Checks the layout, icons and contrast of each screen and names every fault."),
+];
+
+/// Stores the five default agents once, in a project without a stored agent. The marker `blobs-seeded` stays after the
+/// first start, so an agent the person deletes is never stored again. A folder that cannot be read or written stops
+/// nothing: the start goes on without the defaults.
+pub fn seed_defaults(ctx: &Ctx) {
+    let marker = ctx.root.join("blobs-seeded");
+    if marker.exists() {
+        return;
+    }
+    match fs::read_to_string(registry(ctx)) {
+        Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
+            Ok(list) if list.is_empty() => {}
+            // An agent exists, or the file is damaged: keep it as it is and never seed later.
+            _ => {
+                let _ = fs::write(&marker, "");
+                return;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    for (name, role, purpose) in DEFAULT_AGENTS {
+        let spec = Spec {
+            name: name.to_string(), role: role.to_string(), thinking: "high".into(), goal: purpose.to_string(),
+            max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true,
+            language: "en".into(), mcp: Vec::new(),
+        };
+        let _ = create_entry(ctx, &spec, "penelope", "", "none", &["browser_sandbox".to_string()]);
+    }
+    let _ = fs::write(&marker, "");
+}
+
 /// The person's billing source of one agent. No model tool calls this.
 pub fn set_billing(ctx: &Ctx, name: &str, source: &str, monthly_limit_eur: Option<f64>) -> Result<Value, String> {
     let v = crate::billing::checked(source, monthly_limit_eur)?;
@@ -1352,7 +1392,7 @@ pub fn model_slots(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-fn slot_model(ctx: &Ctx, slot: &str) -> Option<Value> {
+pub(crate) fn slot_model(ctx: &Ctx, slot: &str) -> Option<Value> {
     let v = match slot {
         "main" | "weak" => &ctx.cfg[slot],
         "cloud-worker" => &ctx.cfg["triangle"]["slots"][slot],
@@ -1377,7 +1417,7 @@ pub fn model_efforts(model: &Value) -> &'static [&'static str] {
 
 /// True for an address on this PC: `127.0.0.1`, `localhost`, `[::1]` (also `*.localhost`). An address that is not
 /// there, or an empty one for kind `openai` (the default is the local Ollama), is checked.
-fn is_local_base(base: &str) -> bool {
+pub(crate) fn is_local_base(base: &str) -> bool {
     let base = base.trim();
     let rest = base.strip_prefix("http://").or_else(|| base.strip_prefix("https://")).unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -2709,6 +2749,55 @@ mod tests {
     fn stored(ctx: &crate::config::Ctx, name: &str) {
         let spec = super::parse(&format!("${}(role=lead)", name)).unwrap();
         super::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
+    fn seed_stores_the_five_defaults_once_and_never_again() {
+        let ctx = temp_ctx("seed-once");
+        super::seed_defaults(&ctx);
+        let names = super::names(&ctx);
+        assert_eq!(names, vec!["coder", "designer", "koordinator", "researcher", "tester"]);
+        assert_eq!(super::entry(&ctx, "tester").unwrap()["role"], "screencodec-tester");
+        assert_eq!(super::entry(&ctx, "koordinator").unwrap()["role"], "orchestrator");
+        assert_eq!(super::entry(&ctx, "coder").unwrap()["model"], "");
+        assert!(ctx.root.join("blobs-seeded").exists());
+        // a second start changes nothing
+        super::seed_defaults(&ctx);
+        assert_eq!(super::names(&ctx).len(), 5);
+    }
+
+    #[test]
+    fn a_deleted_default_is_not_seeded_again() {
+        let ctx = temp_ctx("seed-deleted");
+        super::seed_defaults(&ctx);
+        std::fs::write(ctx.root.join("agents.json"), "[]").unwrap();
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty(), "{:?}", super::names(&ctx));
+        std::fs::remove_file(ctx.root.join("agents.json")).unwrap();
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty());
+    }
+
+    #[test]
+    fn an_existing_agent_stops_the_seed() {
+        let ctx = temp_ctx("seed-existing");
+        stored(&ctx, "eva");
+        super::seed_defaults(&ctx);
+        assert_eq!(super::names(&ctx), vec!["eva"]);
+        assert!(ctx.root.join("blobs-seeded").exists());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_does_not_stop_the_start() {
+        let dir = std::env::temp_dir().join(format!("penelope-seed-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the project root is a plain file, so no agent file can be written under it
+        let root = dir.join("not-a-folder");
+        std::fs::write(&root, "x").unwrap();
+        let ctx = crate::config::Ctx { root, cfg: serde_json::json!({}) };
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty());
     }
 
     const EXFIL: &[&str] = &[

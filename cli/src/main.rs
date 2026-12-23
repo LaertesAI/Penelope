@@ -1750,6 +1750,8 @@ fn main() {
             }
         }
         "chat" => {
+            // The default agents of a new project, once. A failure never stops the start.
+            penelope_core::agents::seed_defaults(&ctx);
             let mut resume = None;
             if let Some(i) = args.iter().position(|a| a == "--resume") {
                 let key = args.get(i + 1).cloned().unwrap_or_default();
