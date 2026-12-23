@@ -15,15 +15,11 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-fn home() -> PathBuf {
-    crate::platform::home()
-}
-
 /// The file that holds the fallback keys and the index of keyring entries.
 pub fn auth_file() -> PathBuf {
     match std::env::var("PENELOPE_AUTH_FILE").ok().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => home().join(".penelope").join("auth.json"),
+        None => crate::platform::sign_in_home().join(".penelope").join("auth.json"),
     }
 }
 

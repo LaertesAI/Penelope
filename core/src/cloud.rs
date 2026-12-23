@@ -356,7 +356,7 @@ pub fn ensure_gateway(ctx: &mut Ctx) -> Result<Vec<&'static str>, String> {
 pub fn key_file() -> PathBuf {
     match std::env::var("PENELOPE_CLOUD_FILE").ok().filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => crate::platform::home().join(".config").join("penelope").join("cloud.json"),
+        None => crate::platform::sign_in_home().join(".config").join("penelope").join("cloud.json"),
     }
 }
 
@@ -2107,6 +2107,14 @@ pub(crate) mod switch_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sign-out test once deleted the key file of the person who ran the tests and ended the session on the server.
+    #[test]
+    fn a_test_build_never_uses_the_sign_in_of_the_person_who_runs_it() {
+        for path in [key_file(), crate::auth::auth_file()] {
+            assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        }
+    }
 
     /// Somebody who forgot the password asks for a mail while the terminal waits. The link in it works for 30 minutes.
     #[test]
