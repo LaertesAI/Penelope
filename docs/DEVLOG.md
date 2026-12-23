@@ -2255,3 +2255,21 @@ although the person had said "Yes, for this session", or "Yes, for this chat" to
 - **Tests.** `cli/tests/workflow_cli.rs` plays a chat, the answers of the person and the run with the real binary.
 - **Not done.** The web yes reaches steps with the role `scout`. A `worker` step has no web tools in a run (`route::allowed_for`).
   A run that the first turn of a `claude` chat starts does not see answers from later turns, because that chat has no id yet.
+
+## The desktop start reads only changed plugins, the folder walk ends at its limit (branch `fix/plugin-import-cache-2312`, 2026-12-23)
+
+The desktop window ran the full plugin import at every start. With 284 plugins it took about a minute, and the registry of 616 KB
+was written once per plugin. The repo map walked a project of 690,000 files to the end every 30 seconds, although its index is full
+at 4,000 files.
+
+- **Import.** `plugins::import_changed` compares size and times of the files (`import-stamps.json`) and reads only new and changed
+  folders. A changed folder is checked again like a new one. The comparison covers the folders a marketplace names outside its own and
+  the MCP file a manifest names. A new Penelope program checks every plugin once more, because the rules of the check are part of it.
+- **Removed plugins.** `removed-plugins.json` holds the names a person removed. A start leaves them out, also after an update of their
+  files. `plugin add` and `plugin import` bring them back.
+- **Registry.** An import reads and checks all folders first and then writes `plugins.json` once, in one step. A switch the person sets
+  while the import runs is kept.
+- **Git.** A plugin outside a marketplace repository starts no `git` process any more.
+- **Repo map.** The walk ends when the index is full. `repomap::pause_after` makes the pause at least 20 times as long as the last walk.
+- **Check.** The full import with 284 plugins gives the same registry content as before and writes it once.
+- **Not done.** In a large project the 4,000 files of the index are the first ones of the walk, not the most useful ones.
