@@ -1153,6 +1153,14 @@ fn count_screen_call(ctx: &Ctx, args: &Value, out: &Result<String, String>) {
     });
 }
 
+/// The answer of ScreenCodec with one line of Penelope below it.
+fn with_note(said: String, note: Option<String>) -> String {
+    match note {
+        Some(n) => format!("{}\n{}", said, n),
+        None => said,
+    }
+}
+
 fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
     let action = args["action"].as_str().unwrap_or("");
     let level = args["level"].as_str().filter(|l| !l.is_empty());
@@ -1290,7 +1298,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 confirm_gate(ctx, actor, code)?;
             }
             if args["full"].as_bool() == Some(true) { body["full"] = json!(true); }
-            call(ctx, "desktop", body)
+            // After the capture, so the cursor does not cover what the capture reads.
+            let said = call(ctx, "desktop", body)?;
+            Ok(with_note(said, crate::cursor::show_start(ctx)))
         }
         "desktop_click" => {
             if actor.display.is_none() && crate::screenstate::desktop_input(ctx) == crate::screenstate::Setting::Off && crate::cursor::grant_left().is_none() {
@@ -1303,11 +1313,12 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 confirm_gate(ctx, actor, code)?;
                 body["code"] = json!(code);
             }
+            let note = crate::cursor::show_start(ctx);
             let said = call(ctx, "desktop_click", body)?;
             if click_succeeded(&said) {
                 crate::cursor::note_click(parse_clicked_coords(&said));
             }
-            Ok(said)
+            Ok(with_note(said, note))
         }
         "confirm" => {
             let code = args["code"].as_str().unwrap_or("");

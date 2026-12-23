@@ -2069,7 +2069,7 @@ impl App {
                     self.streaming = false;
                     self.scroll = 0;
                 }
-                Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state, targets }) => {
+                Msg::Turn(TurnEvent::Run { id, kind, title, phase, done, total, eur, state, targets, .. }) => {
                     self.upsert_run(runs::RunCard { id, kind, title, phase, done, total, eur, state, background: false, targets }, true);
                 }
                 Msg::Turn(TurnEvent::ToolOutput { .. }) => {}          // the transcript shows the condensed line of the call
@@ -2098,7 +2098,8 @@ impl App {
                 Msg::Turn(TurnEvent::Plan(_)) => {
                     self.refresh_side_async();
                 }
-                Msg::Turn(TurnEvent::Steered(text)) => {
+                Msg::Turn(TurnEvent::Usage { .. }) => {}
+            Msg::Turn(TurnEvent::Steered(text)) => {
                     self.note("→", "steer", text, art::SEA);
                 }
                 Msg::Turn(TurnEvent::MaskedAnswer(n)) => {
@@ -6288,7 +6289,7 @@ mod tests {
     }
 
     fn run_event(id: &str, kind: &str, done: u32, total: u32, state: &str) -> Msg {
-        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into(), targets: Vec::new() })
+        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() })
     }
 
     fn write_cluster(a: &App, id: &str, state: &str) {

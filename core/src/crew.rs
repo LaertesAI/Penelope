@@ -80,6 +80,7 @@ pub fn set(ctx: &Ctx, name: &str, role: &str, model: &Value, state: &str) {
         "kind": model["kind"].as_str().unwrap_or("claude-cli"),
         "state": state,
         "family": family,
+        "pid": std::process::id(),
         "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     });
     let _ = fs::write(dir(ctx).join(format!("{}.json", safe(name))), serde_json::to_string_pretty(&value).unwrap());
@@ -110,10 +111,29 @@ pub fn list(ctx: &Ctx) -> Vec<Member> {
     out
 }
 
-/// Ends the list of a finished run. Called when a new agent run starts, not when one ends, so the last names stay
-/// readable until the next run replaces them.
+/// Ends the list of finished runs. Called only by a new top-level run (never by a subagent), not when one ends, so the
+/// last names stay readable until the next run replaces them. While any member still works or waits for a place, nothing
+/// is cleared: a run that starts next to other agents must not erase their entries. An entry whose process is gone, or
+/// that did not change for a day, is a leftover of a crash and holds nothing back.
 pub fn clear(ctx: &Ctx) {
-    let _ = fs::remove_dir_all(dir(ctx));
+    let Ok(entries) = fs::read_dir(dir(ctx)) else { return };
+    let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let busy = |v: &Value| {
+        let state = v["state"].as_str().unwrap_or("");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let alive = v["pid"].as_u64().map(crate::agentlive::process_alive).unwrap_or(false);
+        (state.starts_with("working") || state.starts_with("waiting")) && alive && now.saturating_sub(v["at"].as_u64().unwrap_or(0)) < 24 * 3600
+    };
+    let running = files.iter().any(|p| {
+        fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| busy(&v)).unwrap_or(false)
+    });
+    if running {
+        return;
+    }
+    for path in files {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_dir(dir(ctx));
 }
 
 #[cfg(test)]
@@ -134,6 +154,14 @@ mod tests {
         assert_eq!((members[0].name.as_str(), members[0].model.as_str(), members[0].state.as_str()), ("builder.check", "argos-1", "working"));
         assert!(members[0].family.as_deref() == Some("Argos"));
         assert_eq!((members[1].name.as_str(), members[1].model.as_str()), ("builder.work", "Haiku 5.5 Mid"));
+        clear(&ctx);
+        // while members still work, nothing is cleared: a run next to them must not erase their entries
+        assert_eq!(list(&ctx).len(), 3);
+        set(&ctx, "builder.work", "worker", &json!({"kind": "anthropic"}), "done");
+        // a leftover of a crashed process does not count as work
+        let left = super::dir(&ctx).join("crashed.json");
+        fs::write(&left, json!({"name": "crashed", "state": "working", "pid": 4_000_000_000u64, "at": 1}).to_string()).unwrap();
+        set(&ctx, "builder.check", "judge", &json!({"kind": "anthropic"}), "done");
         clear(&ctx);
         assert!(list(&ctx).is_empty() && !dir.join(".penelope/crew").exists());
         assert_eq!(family_of(&json!({"model": "Telemach 1 Pro"})), Some("Telemach"));

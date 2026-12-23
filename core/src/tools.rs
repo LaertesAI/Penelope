@@ -2183,16 +2183,27 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if name.is_empty() || goal.trim().len() < 3 {
         return "NOT started. Give a name and a goal.".to_string();
     }
+    // The model and the role of the call are checked before anything starts; an unknown model is an error.
+    let model = args["model"].as_str().unwrap_or("").trim().to_string();
+    if !model.is_empty() {
+        if let Err(e) = crate::agents::agent_model(ctx, &model) {
+            return e;
+        }
+    }
+    let role = args["role"].as_str().unwrap_or("orchestrator");
+    if !["orchestrator", "lead", "worker", "judge"].contains(&role) {
+        return "NOT started. role is orchestrator, lead, worker or judge.".to_string();
+    }
     let spec = crate::agents::Spec {
         name: name.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_').collect(),
         role: args["role"].as_str().unwrap_or("orchestrator").to_string(),
         thinking: args["thinking"].as_str().unwrap_or("high").to_string(),
         goal: goal.to_string(),
-        max_sub_agents: args["max_sub_agents"].as_u64().unwrap_or(3).clamp(1, 8) as usize,
-        max_parallel: args["max_parallel"].as_u64().unwrap_or(2).clamp(1, 4) as usize,
+        max_sub_agents: args["max_sub_agents"].as_u64().unwrap_or(6).clamp(1, 16) as usize,
+        max_parallel: args["max_parallel"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
         max_steps: args["max_steps"].as_u64().unwrap_or(64).clamp(2, 200) as usize,
         budget_eur: args["budget_eur"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0),
-        model: String::new(),
+        model: model.clone(),
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
         language: "en".into(),
         mcp: args["mcp"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect()).unwrap_or_default(),
@@ -2207,6 +2218,35 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
             Err(e) => e,
         };
     }
+    start_background(ctx, spec, None)
+}
+
+/// True while a background agent of this name still works.
+fn bg_running(name: &str) -> bool {
+    matches!(bg_agents().lock().unwrap_or_else(|e| e.into_inner()).get(name), Some(BgAgentStatus::Running { .. }))
+}
+
+fn name_taken(name: &str) -> String {
+    format!("NOT started. An agent '{}' still works. Read it with agent_replies(name: \"{}\"), or give the new one another name.", name, name)
+}
+
+/// The folder a task of agents_spawn works in: an existing folder inside the project or in a worktree of its repository.
+fn agent_folder(project: &std::path::Path, text: &str) -> Result<std::path::PathBuf, String> {
+    let given = std::path::Path::new(text);
+    let real = crate::files::real_target(&if given.is_absolute() { given.to_path_buf() } else { project.join(given) });
+    let project = crate::files::real_target(project);
+    if !real.is_dir() {
+        return Err(format!("the folder {} does not exist. Make the worktree first.", crate::pathguard::label(&real)));
+    }
+    if !real.starts_with(&project) && !crate::pathguard::same_work(&project, &real) {
+        return Err(format!("the folder {} is neither inside the project nor a worktree of its repository.", crate::pathguard::label(&real)));
+    }
+    Ok(real)
+}
+
+/// Starts one agent in the background under a journal id (`run_id`, None makes one). The text is for the orchestrator.
+pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<String>) -> String {
+    let run_id = run_id.unwrap_or_else(|| crate::agentlive::new_run_id(ctx, &spec.name));
     let bg_name = spec.name.clone();
     let bg_goal = spec.goal.clone();
     let bg_ctx = ctx.clone();
@@ -2217,6 +2257,9 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        if matches!(map.get(&bg_name), Some(BgAgentStatus::Running { .. })) {
+            return name_taken(&bg_name);
+        }
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: now });
     }
     let thread_name = bg_name.clone();
@@ -2225,7 +2268,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         crate::ask::adopt_origin(origin);
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
-            match crate::agents::run(&bg_ctx, &spec) {
+            match crate::agents::run_with_id(&bg_ctx, &spec, None, Some(run_id.clone())) {
                 Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
                 Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
             }
@@ -2245,6 +2288,9 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
                 }
             }
         };
+        if let BgAgentStatus::Failed { error, .. } = &status {
+            crate::agentlive::close_failed(&bg_ctx, &thread_name, &run_id, &spec.goal, error);
+        }
         let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
         map.insert(thread_name, status);
     });
@@ -2252,6 +2298,72 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         "Started subagent '{}' in background (non-blocking). You can continue working, answer the user, or start additional agents in parallel. Check status/result with agent_replies(name: \"{}\").",
         bg_name, bg_name
     )
+}
+
+/// Starts up to 12 named subagents at once, each in the background (`wait: false`). Every task is checked first: names,
+/// roles, goals, models. When one is wrong, none starts. The answer names each run id and the model that really runs.
+pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
+    if crate::agents::depth() > 0 {
+        return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
+    }
+    let Some(tasks) = args["tasks"].as_array() else {
+        return "NOT started. Give tasks: an array of 1 to 12 objects with name, goal and optional role and model.".to_string();
+    };
+    if tasks.is_empty() || tasks.len() > 12 {
+        return format!("NOT started. tasks holds 1 to 12 entries, got {}.", tasks.len());
+    }
+    let mut checked: Vec<(crate::agents::Spec, serde_json::Value)> = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        let no = i + 1;
+        let name = task["name"].as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            return format!("NOT started. Task {} needs a name of 1 to 32 lower case letters, digits, - or _.", no);
+        }
+        if checked.iter().any(|(s, _)| s.name == name) {
+            return format!("NOT started. The name '{}' is in task {} twice; names must be unique.", name, no);
+        }
+        let role = task["role"].as_str().unwrap_or("orchestrator");
+        if !["orchestrator", "lead", "worker", "judge"].contains(&role) {
+            return format!("NOT started. Task {}: role is orchestrator, lead, worker or judge.", no);
+        }
+        if bg_running(&name) {
+            return name_taken(&name);
+        }
+        let mut goal = task["goal"].as_str().unwrap_or("").trim().to_string();
+        if goal.len() < 3 {
+            return format!("NOT started. Task {} ('{}') needs a goal of at least 3 characters.", no, name);
+        }
+        if let Some(folder) = task["worktree"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
+            match agent_folder(ctx.root.parent().unwrap_or(&ctx.root), folder) {
+                Ok(path) => goal = format!("{}\n\nWork only in this folder and give it as cwd to every tool: {}", goal, path.display()),
+                Err(e) => return format!("NOT started. Task {} ('{}'): {}", no, name, e),
+            }
+        }
+        let model = task["model"].as_str().unwrap_or("").trim().to_string();
+        let shown = if model.is_empty() {
+            crate::route::model_for(ctx, "lead").cloned().unwrap_or_else(|| serde_json::json!({"kind": "claude-cli", "model": "sonnet"}))
+        } else {
+            match crate::agents::agent_model(ctx, &model) {
+                Ok(m) => m,
+                Err(e) => return format!("{} (task {}, '{}')", e, no, name),
+            }
+        };
+        let spec = crate::agents::Spec {
+            name, role: role.to_string(), thinking: "high".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
+            budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
+        };
+        checked.push((spec, shown));
+    }
+    // Everything is checked; now the agents start, each under its own run id.
+    let mut lines = Vec::new();
+    for (spec, shown) in checked {
+        let run_id = crate::agentlive::new_run_id(ctx, &spec.name);
+        let line = format!("- {} · run_id {} · model {} · provider {} · role {}", spec.name, run_id,
+            shown["model"].as_str().unwrap_or(""), crate::agentlive::provider_of(&shown), spec.role);
+        let answer = start_background(ctx, spec, Some(run_id));
+        lines.push(if answer.starts_with("NOT") { format!("- {}", answer) } else { line });
+    }
+    format!("Started {} agents in background (wait: false). Each answer names its run:\n{}\nRead them with agent_replies(name). None of them waits for this answer.", lines.len(), lines.join("\n"))
 }
 
 /// Opens a pull request with gh after a question. It never pushes; the branch must already be on the remote.

@@ -49,7 +49,14 @@ pub enum Event {
     /// `targets` joins the card with `api::run_cards`: the cluster ids a `cluster_start` or `cluster_spawn` started,
     /// or the workflow name of a `workflow_run` (the `title` of its background card). Empty for scouts and agents.
     Run { id: String, kind: String, title: String, phase: String, done: u32, total: u32, eur: f64, state: String,
-          #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String> },
+          #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String>,
+          /// The model and the provider of a helper; empty when the call does not name them.
+          model: String, provider: String,
+          /// The role and the name of an `agent` call, from its input; empty when unknown.
+          role: String, agent_name: String },
+    /// The tokens of one assistant message: `context` is input + cache read + cache creation, `output` the output tokens,
+    /// `session` the tokens of this turn so far (input + cache creation + output of each message). A message id counts once.
+    Usage { context: u64, output: u64, session: u64 },
     /// The whole result of a shell tool call (`run`, `job_start`, `job_read`, `run_detail`), at most 20,000 characters,
     /// right after its `ToolEnd`. An interface shows the command with its output under it.
     ToolOutput { id: String, text: String },
@@ -154,6 +161,8 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
         format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default())
+    } else if let Some(tasks) = input["tasks"].as_array().filter(|t| t.iter().any(|t| t["goal"].is_string())) {          // several agents: their names
+        tasks.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ")
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -174,6 +183,34 @@ pub(crate) fn tool_detail(input: &Value) -> String {
 
 pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect()
+}
+
+/// A word a run card never shows as its title: the state of the run, in English or German.
+fn is_status_word(text: &str) -> bool {
+    matches!(text.trim().to_lowercase().as_str(), "running" | "done" | "failed" | "stopped" | "pending" | "queued" | "waiting" | "started" | "läuft" | "wartet" | "fertig" | "fehlgeschlagen" | "gestoppt")
+}
+
+/// The start card of an `agent` call. Role and name come from its input; a model or provider the call does not name stays empty.
+pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
+    let field = |key: &str| {
+        let text = input[key].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || is_status_word(&text) { String::new() } else { text }
+    };
+    let name = field("name");
+    let title = if name.is_empty() { field("goal") } else { name.clone() };
+    Event::Run { id: id.to_string(), kind: "agent".to_string(), title: crate::privacy::mask(&title).0.chars().take(160).collect(), phase: "running".to_string(),
+                 done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
+                 model: field("model"), provider: field("provider"), role: field("role"), agent_name: name }
+}
+
+/// The start cards of a call that starts agents: one for `agent`, one per task for `agents_spawn` (`<call id>:<n>`).
+pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Event> {
+    match tool {
+        "agent" => vec![agent_start_card(id, input)],
+        "agents_spawn" => input["tasks"].as_array().map(|tasks| tasks.iter().take(12).enumerate()
+            .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// The rules the main model works by. They depend on the setting "delegate": who does the searching.
@@ -208,6 +245,17 @@ const PLAN_RULE: &str = " 13. PLAN MODE is on. You may read, search and look thi
 is refused until the person approves. Explore what the task needs, then end your answer with a numbered plan: the files you will change, what changes in each, \
 the check that proves it, and the risks. Do not start the work. Keep the list of steps with plan.";
 
+/// The mandatory Triangle section, only on the triangle route. It names only the tools this mode has, and nothing that changes
+/// from turn to turn, so the cached prefix stays the same.
+fn triangle_section(ctx: &Ctx) -> String {
+    if !crate::livesteer::triangle_route(ctx) { return String::new(); }
+    let have = |names: &[&str]| names.iter().copied().filter(|n| crate::modes::allows(ctx, n)).collect::<Vec<_>>().join(", ");
+    format!("\n\n[TRIANGLE PROTOCOL ACTIVE — MANDATORY] You are the orchestrator and architect, not the hand. Read files with {}; never run cat, sed or head on files. \
+Give file edits to {} (existing files: telemach_code; new modules: triangle_build). \
+Parallel fan-out: when the plan has several independent parts, start all of them at once in one wave with clear names (for example desktop-perf, console-ui), never one after another.",
+        have(&["nostos_fetch", "repo_map", "graph_locate"]), have(&["telemach_code", "triangle_build", "agent"]))
+}
+
 pub fn rules(ctx: &Ctx) -> String {
     let look = look_rule(ctx);
     let home = crate::platform::home_str();
@@ -226,8 +274,8 @@ above it holds a repository. Paths are relative to it, and ~ stands for the home
 1. Use run for every shell command; long output is condensed by a weaker model, run_detail for raw lines. \
 {} \
 3. Read (nostos_fetch for several files) before changing code, then multi_edit across files in one call, edit for one file, write for a new file. A change waits for the user's yes.{tests} \
-4. Plan above 3 tool calls; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file. \
-5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are already in context; call memory_go only when you need older details. \
+4. Call tool plan first for more than 3 steps and update it; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file. \
+5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are in context; call memory_go only for older details. \
 {screen} \
 7. {clarify} \
 8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
@@ -239,16 +287,16 @@ a capability no connected tool has: tool_search, then mcp_install with the best 
 no narration before tool calls, never echo raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer. \
 12. Git works on a branch with a pull request, and you do this yourself: never commit or push to main, never create a remote to push. git_commit makes the branch itself off main, master or a detached HEAD, named after the message; after the verified change push and open the pull request without asking, name branch and link in the answer, merge only when asked. Take a git worktree when the tree is dirty, another agent shares the repository, or a branch must run beside the live copy, and remove it afterwards. \
 When a fact is missing, say so; never invent a number or a source. \
-Harness capabilities (always prefer built-in tools over blind shell loops or manual inspection of .penelope/; use screen as rule 6 says, never for git or file tasks): \
+Harness tools (built-in over shell loops; screen as rule 6 says): \
 Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
 Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
 Triangle Protocol (check active status in host runtime context; route tasks to cheaper/specialized models when active): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
 Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find, grep, run, run_detail, job_start, job_read, job_stop, json_query, regex_extract, diff_handles, handle_show, attachment_read, git_diff, git_commit, pr_view, pr_create, pr_merge, verify_fix, check, clipboard, http_request, web_search, fetch, research, deep_research, plan, ask_user. \
-Blobs, Agents, Teams & Mesh: agent, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
+Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
 Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
 Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec: computer, screen, cursor.{plan}{check}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
-            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
+ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" }, triangle = triangle_section(ctx))
 }
 
 /// What one turn of the claude command reports, read line by line.
@@ -275,6 +323,12 @@ struct Parse {
     plans: Vec<(String, Vec<Value>)>,
     /// The state of Penelope's own MCP server in the `init` line of this turn, as the claude command reports it.
     penelope_tools: Option<String>,
+    /// The message ids whose usage is counted already: one message comes once per content block.
+    usage_ids: Vec<String>,
+    /// The tokens of this turn so far, as `Event::Usage` reports them.
+    session_tokens: u64,
+    /// The nonce of this turn's steer block (`livesteer`); empty when no steering runs on this turn.
+    steer_nonce: String,
 }
 
 /// The counts of a file change that the claude command announces in a tool call: its own Edit, MultiEdit and Write.
@@ -319,6 +373,17 @@ impl Parse {
         match v["type"].as_str().unwrap_or("") {
             "assistant" => {
                 self.step_max = self.step_max.max(crate::autoroute::step_context(&v["message"]["usage"]));
+                  if let Some(u) = v["message"]["usage"].as_object().filter(|u| !u.is_empty()) {
+                      let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
+                      if mid.is_empty() || !self.usage_ids.contains(&mid) {
+                          if !mid.is_empty() { self.usage_ids.push(mid); }
+                          let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                          let (input, output) = (n("input_tokens"), n("output_tokens"));
+                          let context = input + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+                          self.session_tokens += input + n("cache_creation_input_tokens") + output;
+                          on(Event::Usage { context, output, session: self.session_tokens });
+                      }
+                  }
                 for c in v["message"]["content"].as_array().cloned().unwrap_or_default() {
                     match c["type"].as_str().unwrap_or("") {
                         "text" => {
@@ -335,11 +400,17 @@ impl Parse {
                             if name == "plan" {
                                 self.plans.push((id.clone(), crate::tools::normalize_plan_items(&c["input"]["items"])));
                             }
+                            if name == "TodoWrite" {
+                                // the checklist of the claude command: content and status become text and state
+                                let items: Vec<Value> = c["input"]["todos"].as_array().map(|a| a.iter().map(|t| json!({"text": t["content"], "state": t["status"]})).collect()).unwrap_or_default();
+                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(items))));
+                            }
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
                                 self.edits.push((id.clone(), stat));
                             }
                             if crate::timing::on() { self.tool_at.push((id.clone(), std::time::Instant::now())); }
+                            for card in agent_start_cards(&name, &id, &c["input"]) { on(card); }
                             on(Event::ToolStart { id, name, detail: tool_detail(&c["input"]) })
                         }
                         _ => {}
@@ -359,6 +430,8 @@ impl Parse {
                         }
                         let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
                         let ok = !c["is_error"].as_bool().unwrap_or(false);
+                        let (text, steered) = crate::livesteer::split_block(&text, &self.steer_nonce);
+                        for m in steered { on(Event::Steered(m)); }
                         let (text, marked) = crate::tools::split_edit_marker(&text);
                         let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
                         let (path, added, removed, diff) = match (stat, marked) {
@@ -1130,11 +1203,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let mut answers = Answers::default();
         // The run cards of this turn: id, kind, title and the euro total when the call started.
         let mut runs: Vec<(String, &'static str, String, f64)> = Vec::new();
+        // The start card of each agent call, as it came from the claude command or the endpoint: its role and name end up on the end card.
+        let mut agent_starts: std::collections::HashMap<String, Event> = std::collections::HashMap::new();
         let stop_flag = self.cancel.clone();
         // Pieces of an answer pass the privacy filter like a finished block: held back to the line end, masked, then let go.
         // An empty Delta or Thinking asks for the rest of that stream to be let go (end of a block, a tool, the turn).
         let (mut text_mask, mut think_mask) = (crate::streammask::StreamMask::default(), crate::streammask::StreamMask::default());
         let mut watch = |e: Event| {
+            if let Event::Run { id, kind, .. } = &e {
+                if kind == "agent" { agent_starts.insert(id.clone(), e.clone()); }
+            }
             match &e {
                 Event::Delta(t) => {
                     let out = if t.is_empty() { text_mask.flush(ctx) } else { text_mask.push(ctx, t) };
@@ -1175,7 +1253,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
                         runs.push((id.clone(), kind, detail.clone(), crate::cost::spent_here(ctx)));
-                        on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new() });
+                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }); }
                     }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {
@@ -1183,13 +1261,25 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         trace[i].2 = *ok;
                         trace[i].3 = summary.clone();
                     }
+                    // The agents of one agents_spawn call: each card learns that its agent runs in the background, or that none started.
+                    for n in 1..=12 {
+                        let Some(Event::Run { id, title, model, provider, role, agent_name, .. }) = agent_starts.remove(&format!("{}:{}", id, n)) else { break };
+                        let phase = if *ok { format!("Started subagent '{}' in background", agent_name) } else { summary.clone() };
+                        on(Event::Run { id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
+                                        state: if *ok { "done" } else { "failed" }.to_string(), targets: Vec::new(), model, provider, role, agent_name });
+                    }
                     if let Some(i) = runs.iter().position(|r| r.0 == *id) {
                         let (id, kind, title, before) = runs.remove(i);
                         let tool = ids.iter().position(|x| *x == id).map(|j| trace[j].0.clone()).unwrap_or_default();
                         let targets = run_targets(&tool, &title, summary);
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
+                        let (title, model, provider, role, agent_name) = match agent_starts.remove(&id) {
+                            Some(Event::Run { title, model, provider, role, agent_name, .. }) => (title, model, provider, role, agent_name),
+                            _ => (title, String::new(), String::new(), String::new(), String::new()),
+                        };
+                        let title = if is_status_word(&title) { String::new() } else { title };
                         on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
-                                        eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets });
+                                        eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets, model, provider, role, agent_name });
                     }
                 }
                 _ => {}
@@ -1295,9 +1385,30 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             self.screen_used = true;
             self.screen_missing = false;
             self.stream = None;
-            return self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
+            let again = self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
+            return self.late_steers(ctx, again, stable, dynamic, on);
         }
-        first
+        self.late_steers(ctx, first, stable, dynamic, on)
+    }
+
+    /// Messages the person sent during the turn that no tool result took, because no tool ran after them, go on in the
+    /// same session as the next request. The tool loop of an endpoint does the same.
+    fn late_steers(&mut self, ctx: &Ctx, mut out: Result<String, String>, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        for _ in 0..8 {
+            if out.is_err() || self.cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let refused = std::sync::Mutex::new(Vec::new());
+            let late = crate::livesteer::take_screened(ctx, &self.steer, &refused);
+            for why in refused.into_inner().unwrap_or_default() { on(Event::Notice(why)); }
+            if late.is_empty() {
+                break;
+            }
+            for msg in &late { on(Event::Steered(msg.clone())); }
+            self.inbox_block.clear();                 // the first request carried it
+            out = self.claude_attempt(ctx, &late.join("\n\n"), stable, dynamic, on, "");
+        }
+        out
     }
 
     /// The claude command keeps the history of its session itself and compacts it only near the end of its window. Above
@@ -1487,9 +1598,18 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Some(path) = &turn_file {
             servers["penelope"]["env"]["PENELOPE_GATES_TURN"] = json!(path.to_string_lossy());
         }
+        // the steer file of this turn: the MCP process of the lead reads it with its next tool result
+        let steer = turn_file.as_ref().map(|p| p.with_extension("steer"));
+        if let Some(path) = &steer {
+            servers["penelope"]["env"][crate::livesteer::FILE_ENV] = json!(path.to_string_lossy());
+        }
+        let pump = steer.as_deref().and_then(|path| crate::livesteer::Pump::start(ctx, path, &self.steer)).map(|(pump, nonce)| {
+            parse.steer_nonce = nonce;
+            pump
+        });
         let cfg = json!({"mcpServers": servers}).to_string();
         let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-        cmd.args(["-p", &format!("{}{}", with_messages(&self.inbox_block_for(note), user), note), "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--mcp-config", &cfg]);
+        cmd.args(["-p", &format!("{}{}", with_messages(&self.inbox_block_for(note), &wrap_context(&crate::livesteer::hint(&parse.steer_nonce), user)), note), "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--mcp-config", &cfg]);
         cmd.args(&flags);
         if let Some(s) = &self.session {
             cmd.args(["--resume", s]);
@@ -1535,6 +1655,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::timing::mark("claude result received", "");
         let _ = child.wait();
+        for why in pump.map(|p| p.finish()).unwrap_or_default() { on(Event::Notice(why)); }
         self.pid.store(0, Ordering::SeqCst);
         if let Some(taint) = turn_file.as_deref().and_then(crate::gates::read_turn_file) {
             self.gate_taint = Some(taint);
@@ -1569,6 +1690,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let pidfile = live.with_extension("mcp.pid");
             let _ = std::fs::remove_file(&pidfile);
             servers["penelope"]["env"]["PENELOPE_MCP_PIDFILE"] = json!(pidfile.to_string_lossy());
+            servers["penelope"]["env"][crate::livesteer::FILE_ENV] = json!(live.with_extension("steer").to_string_lossy());
             self.mcp_pidfile = Some(pidfile);
             let mut args = vec!["--mcp-config".to_string(), json!({"mcpServers": servers}).to_string()];
             args.extend(flags);
@@ -1588,13 +1710,21 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // The gates state of this turn must reach the server before the message does. A failed write ends the turn.
         self.live_seq += 1;
         let live = stream.live.clone().unwrap_or_default();
+        // the steer file of this process: a new nonce for this turn, and the messages that wait go to the file now
+        let steer = live.with_extension("steer");
+        let pump = crate::livesteer::Pump::start(ctx, &steer, &self.steer).map(|(pump, nonce)| {
+            parse.steer_nonce = nonce;
+            pump
+        });
         if !crate::gates::write_live_for(&live, &stream.nonce, self.live_seq, user, self.gate_taint.as_deref(), &session) {
             self.pid.store(0, Ordering::SeqCst);
             self.stream = None;
             return Err("cannot write the gates file for this turn. The turn is refused so that no old gate state applies.".to_string());
         }
         stream.drain_stale();                         // lines of the last turn that came late
-        let message = format!("{}{}", with_messages(&block, &wrap_context(dynamic, user)), note);
+        let hint = crate::livesteer::hint(&parse.steer_nonce);
+        let context = [dynamic, hint.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+        let message = format!("{}{}", with_messages(&block, &wrap_context(&context, user)), note);
         let mut failed = stream.send_user(&message).err();
         let mut ended = false;
         while failed.is_none() && !ended {
@@ -1612,6 +1742,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::timing::mark("claude result received", "");
         self.pid.store(0, Ordering::SeqCst);
+        for why in pump.map(|p| p.finish()).unwrap_or_default() { on(Event::Notice(why)); }
         if let Some(taint) = stream.live.as_deref().and_then(|p| crate::gates::read_live_taint(p, &stream.nonce)) {
             self.gate_taint = Some(taint);
         }
@@ -1789,6 +1920,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
                 drawn.set(false);
                 let short = short_name(&call.name);
+                for card in agent_start_cards(&short, &call.id, &call.args) { (*events.borrow_mut())(card); }
                 (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
                 let sig = format!("{}\0{}", call.name, call.args);
@@ -1937,11 +2069,134 @@ mod tests {
         assert_eq!(run_targets("cluster_start", "fix it", "2 clusters started: c-12ab, c-34cd"), vec!["c-12ab".to_string(), "c-34cd".to_string()]);
         assert_eq!(run_targets("workflow_run", "review-src args", "workflow review-src started as process 9"), vec!["review-src".to_string()]);
         assert!(run_targets("scout", "x", "found 3").is_empty());
-        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new() }).unwrap();
+        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }).unwrap();
         assert!(v["data"].get("targets").is_none(), "an empty list is left out: {}", v);
     }
 
     use super::*;
+
+    #[test]
+    fn claude_stream_usage_is_live_and_a_message_counts_once() {
+        let mut parse = Parse::default();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        let m1 = json!({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "a"}], "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5, "output_tokens": 7}}});
+        parse.feed(&m1, &mut on);
+        parse.feed(&m1, &mut on);          // the same message again, one line per content block
+        let m2 = json!({"type": "assistant", "message": {"id": "msg_2", "content": [], "usage": {"input_tokens": 20, "cache_read_input_tokens": 200, "output_tokens": 9}}});
+        parse.feed(&m2, &mut on);
+        let usage: Vec<(u64, u64, u64)> = events.iter().filter_map(|e| match e {
+            Event::Usage { context, output, session } => Some((*context, *output, *session)),
+            _ => None,
+        }).collect();
+        assert_eq!(usage, vec![(115, 7, 22), (220, 9, 51)], "{:?}", usage);
+        let v = crate::api::event_json(&Event::Usage { context: 115, output: 7, session: 15 });
+        assert_eq!(v["type"], "usage");
+        assert_eq!(v["data"]["context"], 115);
+    }
+
+    #[test]
+    fn an_agent_card_names_its_role_and_agent_and_its_title_is_never_a_status_word() {
+        let mut parse = Parse::default();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        let call = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "a1", "name": "mcp__penelope__agent", "input": {"name": "core-stream", "role": "worker", "goal": "Fix bug 4"}}]}});
+        parse.feed(&call, &mut on);
+        let odd = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "a2", "name": "mcp__penelope__agent", "input": {"name": "running", "role": "judge", "goal": "Review"}}]}});
+        parse.feed(&odd, &mut on);
+        let runs: Vec<Event> = events.into_iter().filter(|e| matches!(e, Event::Run { .. })).collect();
+        match &runs[0] {
+            Event::Run { kind, title, role, agent_name, model, provider, .. } => {
+                assert_eq!(kind, "agent");
+                assert_eq!(title, "core-stream");
+                assert_eq!(role, "worker");
+                assert_eq!(agent_name, "core-stream");
+                assert!(model.is_empty() && provider.is_empty(), "an unnamed model stays empty");
+            }
+            other => panic!("{:?}", other),
+        }
+        match &runs[1] {
+            Event::Run { title, agent_name, .. } => {
+                assert_eq!(title, "Review", "a status word is no title");
+                assert!(agent_name.is_empty());
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn agents_spawn_gives_every_task_its_own_card() {
+        let input = json!({"tasks": [{"name": "ui-cards", "goal": "Fix bug 2", "role": "worker", "model": "weak"}, {"name": "ui-scroll", "goal": "Fix bug 6"}]});
+        assert_eq!(tool_detail(&input), "ui-cards, ui-scroll");
+        let mut parse = Parse::default();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "s1", "name": "mcp__penelope__agents_spawn", "input": input}]}}), &mut on);
+        let cards: Vec<(String, String, String, String)> = events.iter().filter_map(|e| match e {
+            Event::Run { id, agent_name, role, model, .. } => Some((id.clone(), agent_name.clone(), role.clone(), model.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(cards, vec![("s1:1".into(), "ui-cards".into(), "worker".into(), "weak".into()), ("s1:2".into(), "ui-scroll".into(), String::new(), String::new())]);
+        assert!(agent_start_cards("scout", "x", &json!({"name": "a"})).is_empty());
+    }
+
+    #[test]
+    fn a_todo_checklist_becomes_the_plan_with_pending_doing_and_done() {
+        let mut parse = Parse::default();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        let todo = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [
+            {"content": "read the spec", "status": "completed", "activeForm": "reading"},
+            {"content": "fix bug 4", "status": "in_progress", "activeForm": "fixing"},
+            {"content": "run tests", "status": "pending", "activeForm": "running"}]}}]}});
+        parse.feed(&todo, &mut on);
+        let result = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}});
+        parse.feed(&result, &mut on);
+        let plan = events.iter().find_map(|e| match e { Event::Plan(items) => Some(items.clone()), _ => None }).expect("a plan event");
+        let states: Vec<&str> = plan.iter().map(|i| i["state"].as_str().unwrap_or("")).collect();
+        assert_eq!(states, vec!["done", "doing", "pending"]);
+        assert_eq!(plan[1]["text"], "fix bug 4");
+    }
+
+    #[test]
+    fn a_steer_block_in_a_tool_result_is_one_steered_event_per_message_and_leaves_the_result_text() {
+        let mut parse = Parse::default();
+        parse.steer_nonce = "n-7f3a".to_string();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        let blk = crate::livesteer::block("n-7f3a", &["Nutze Triangle".to_string(), "zwei".to_string()]);
+        let result = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": format!("Ergebnis\n\n{}", blk)}]}});
+        parse.feed(&result, &mut on);
+        let steered: Vec<String> = events.iter().filter_map(|e| match e { Event::Steered(t) => Some(t.clone()), _ => None }).collect();
+        assert_eq!(steered, vec!["Nutze Triangle".to_string(), "zwei".to_string()]);
+        let end = events.iter().find_map(|e| match e { Event::ToolEnd { summary, .. } => Some(summary.clone()), _ => None }).unwrap_or_default();
+        assert_eq!(end, "Ergebnis");
+        // a parse without the turn's nonce, such as a process of another turn, reads no steer
+        let mut other = Parse::default();
+        let mut none: Vec<Event> = Vec::new();
+        let mut on2 = |e: Event| none.push(e);
+        other.feed(&result, &mut on2);
+        assert!(none.iter().all(|e| !matches!(e, Event::Steered(_))));
+    }
+
+    #[test]
+    fn the_triangle_section_is_only_on_the_triangle_route_and_rule_four_names_the_plan_tool() {
+        let dir = std::env::temp_dir().join(format!("penelope-triangle-section-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = json!("fixed");
+        let fixed = rules(&ctx);
+        assert!(!fixed.contains("[TRIANGLE PROTOCOL ACTIVE"), "no section on the fixed route");
+        assert!(fixed.contains("Call tool plan first for more than 3 steps"), "rule 4 names the plan tool");
+        ctx.cfg.as_object_mut().unwrap().remove("route");
+        assert_eq!(rules(&ctx), fixed, "without the route the prompt is byte-equal");
+        ctx.cfg["route"] = json!("triangle");
+        let tri = rules(&ctx);
+        for name in ["[TRIANGLE PROTOCOL ACTIVE — MANDATORY]", "nostos_fetch", "telemach_code", "triangle_build", "Parallel fan-out"] {
+            assert!(tri.contains(name), "{} missing from the triangle section", name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A folder with a stand-in for the claude command. It logs its arguments and every message it reads.
     #[cfg(unix)]
@@ -2089,6 +2344,70 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pflicht (Bug 10): a message sent while a tool runs reaches the running turn with the next tool result.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_sent_during_a_tool_reaches_the_running_claude_turn_once() {
+        // The stand-in plays the claude command and the MCP process of the lead: it takes the message out of the turn file.
+        const BODY: &str = r#"#!/bin/sh
+D="$(dirname "$0")"
+F=$(printf '%s' "$*" | tr -d '\n' | sed -n 's/.*PENELOPE_STEER_FILE":"\([^"]*\)".*/\1/p')
+play() {
+  printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"r1","name":"mcp__penelope__run","input":{"command":"make"}}],"usage":{}}}'
+  i=0
+  while [ $i -lt 100 ] && [ "$(wc -l < "$F")" -lt 2 ]; do sleep 0.1; i=$((i+1)); done
+  N=$(sed -n 1p "$F"); M=$(sed -n 2p "$F" | tr -d '"')
+  printf '%s\n' "$N" > "$F"
+  printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":"built\\n\\n[LIVE USER STEERING %s — SOFORT BEACHTEN]: %s"}]}}\n' "$N" "$M"
+  printf '%s\n' '{"type":"result","is_error":false,"result":"ok","session_id":"S1","usage":{"input_tokens":3,"output_tokens":1},"num_turns":1}'
+}
+case " $* " in *" -p "*) printf 'x\n' >> "$D/in.log"; play; exit 0;; esac
+while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; play; done
+"#;
+        for transport in ["stream", "per-turn"] {
+            let (mut ctx, dir) = fake_claude_with(&format!("steer-{}", transport), Some(BODY));
+            ctx.cfg["claude"]["transport"] = json!(transport);
+            let mut chat = Chat::new();
+            let queue = Arc::clone(&chat.steer);
+            let person = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                queue.lock().unwrap().push("Nutze Triangle".to_string());
+            });
+            let mut events = Vec::new();
+            assert_eq!(chat.turn_with(&ctx, "Build it please", "", &mut |e| events.push(e)).unwrap(), "ok");
+            person.join().unwrap();
+            let steered: Vec<&String> = events.iter().filter_map(|e| match e { Event::Steered(t) => Some(t), _ => None }).collect();
+            assert_eq!(steered, vec!["Nutze Triangle"], "{}", transport);
+            let end = events.iter().position(|e| matches!(e, Event::ToolEnd { summary, .. } if summary == "built")).expect("the tool result without the block");
+            assert!(events[..end].iter().any(|e| matches!(e, Event::Steered(_))), "inside the turn, with the tool result");
+            assert_eq!(lines(&dir, "in.log").len(), 1, "no second request: the turn took it ({})", transport);
+            assert!(chat.steer.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A message no tool result could take is not lost: it goes on in the same session as the next request.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_after_the_last_tool_goes_on_as_the_next_request() {
+        let (ctx, dir) = fake_claude("steer-late");
+        let mut chat = Chat::new();
+        let queue = Arc::clone(&chat.steer);
+        let (mut sent, mut steered) = (false, Vec::new());
+        let out = chat.turn_with(&ctx, "First request please answer", "", &mut |e| match e {
+            Event::Text(_) if !sent => { sent = true; queue.lock().unwrap().push("noch etwas".to_string()); }
+            Event::Steered(t) => steered.push(t),
+            _ => {}
+        });
+        assert_eq!(out.unwrap(), "ok");
+        assert_eq!(steered, vec!["noch etwas".to_string()]);
+        let input = lines(&dir, "in.log");
+        assert_eq!(input.len(), 2, "{:?}", input);
+        assert!(input[1].contains("noch etwas") && !input[1].contains("First request"), "{}", input[1]);
+        assert!(chat.steer.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_per_turn_transport_starts_a_process_for_each_turn() {
@@ -2099,7 +2418,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         chat.turn_with(&ctx, "Second request please answer", "", &mut |_| {}).unwrap();
         let args = spawns(&dir);
         assert_eq!(args.len(), 2);
-        assert!(args[0].contains("-p First request") && args[1].contains("--resume S1") && !args[1].contains("--input-format"), "{:?}", args);
+        assert!(args[0].contains("\nFirst request please answer") && args[0].contains(" -p ") && args[1].contains("--resume S1") && !args[1].contains("--input-format"), "{:?}", args);
         assert!(lines(&dir, "in.log").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2691,6 +3010,7 @@ done
             Event::Notice(t) => format!("notice {}", t),
             Event::Plan(items) => format!("plan {}", items.len()),
             Event::Steered(t) => format!("steered {}", t),
+            Event::Usage { context, session, .. } => format!("usage {} {}", context, session),
             Event::Delta(_) | Event::Thinking(_) | Event::Masked(_) | Event::MaskedAnswer(_) => "other".to_string(),
         })
     }
