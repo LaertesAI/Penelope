@@ -110,10 +110,26 @@ pub fn list(ctx: &Ctx) -> Vec<Member> {
     out
 }
 
-/// Ends the list of a finished run. Called when a new agent run starts, not when one ends, so the last names stay
-/// readable until the next run replaces them.
+/// Ends the list of finished runs. Called only by a new top-level run (never by a subagent), not when one ends, so the
+/// last names stay readable until the next run replaces them. While any member still works or waits for a place, nothing
+/// is cleared: a run that starts next to other agents must not erase their entries.
 pub fn clear(ctx: &Ctx) {
-    let _ = fs::remove_dir_all(dir(ctx));
+    let Ok(entries) = fs::read_dir(dir(ctx)) else { return };
+    let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let busy = |v: &Value| {
+        let state = v["state"].as_str().unwrap_or("");
+        state.starts_with("working") || state.starts_with("waiting")
+    };
+    let running = files.iter().any(|p| {
+        fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| busy(&v)).unwrap_or(false)
+    });
+    if running {
+        return;
+    }
+    for path in files {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_dir(dir(ctx));
 }
 
 #[cfg(test)]
@@ -134,6 +150,11 @@ mod tests {
         assert_eq!((members[0].name.as_str(), members[0].model.as_str(), members[0].state.as_str()), ("builder.check", "argos-1", "working"));
         assert!(members[0].family.as_deref() == Some("Argos"));
         assert_eq!((members[1].name.as_str(), members[1].model.as_str()), ("builder.work", "Haiku 5.5 Mid"));
+        clear(&ctx);
+        // while members still work, nothing is cleared: a run next to them must not erase their entries
+        assert_eq!(list(&ctx).len(), 3);
+        set(&ctx, "builder.work", "worker", &json!({"kind": "anthropic"}), "done");
+        set(&ctx, "builder.check", "judge", &json!({"kind": "anthropic"}), "done");
         clear(&ctx);
         assert!(list(&ctx).is_empty() && !dir.join(".penelope/crew").exists());
         assert_eq!(family_of(&json!({"model": "Telemach 1 Pro"})), Some("Telemach"));

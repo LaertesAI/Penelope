@@ -160,7 +160,7 @@ pub fn parse(text: &str) -> Result<Spec, String> {
         return Err("NOT parsed. The name of an agent is 1 to 32 lower case letters, digits, _ or -.".to_string());
     }
     let mut spec = Spec { name: name.to_string(), role: "orchestrator".into(), thinking: "high".into(), goal: String::new(),
-                          max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() };
+                          max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() };
     for part in split_args(inside)? {
         let Some((key, value)) = part.split_once('=') else {
             return Err(format!("NOT parsed. {} is no key=value pair.", part));
@@ -200,8 +200,8 @@ pub fn parse(text: &str) -> Result<Spec, String> {
                 }
                 spec.goal = v;
             }
-            "max_sub_agents" => spec.max_sub_agents = number(value, 1.0, 8.0)? as usize,
-            "max_parallel" => spec.max_parallel = number(value, 1.0, 4.0)? as usize,
+            "max_sub_agents" => spec.max_sub_agents = number(value, 1.0, 16.0)? as usize,
+            "max_parallel" => spec.max_parallel = number(value, 1.0, 12.0)? as usize,
             "max_steps" => spec.max_steps = number(value, 2.0, 200.0)? as usize,
             "budget_eur" => spec.budget_eur = number(value, 0.0, 100.0)?,
             "model" => spec.model = unquote(value),
@@ -276,8 +276,8 @@ pub(crate) fn sync_remote_agents(ctx: &Ctx, remote: &[Value]) -> Result<(usize, 
             let p = |k: &str| prev.as_ref().map(|e| e[k].clone()).unwrap_or(Value::Null);
             let keep = |k: &str, default: Value| { let v = p(k); if v.is_null() { default } else { v } };
             let mut entry = json!({
-                "name": name, "role": role, "thinking": thinking, "max_sub_agents": 3,
-                "max_parallel": 2, "max_steps": 12, "budget_eur": 0.0,
+                "name": name, "role": role, "thinking": thinking, "max_sub_agents": 6,
+                "max_parallel": 6, "max_steps": 12, "budget_eur": 0.0,
                 "model": "", "verify": true, "language": "de", "mcp": [],
                 "archived": archived,
                 "virtual_desktop": if archived { json!(false) } else { keep("virtual_desktop", json!(false)) },
@@ -1268,8 +1268,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "name": name,
             "role": a["role"].as_str().unwrap_or("orchestrator"),
             "thinking": a["thinking"].as_str().unwrap_or("high"),
-            "max_sub_agents": a["max_sub_agents"].as_u64().unwrap_or(3),
-            "max_parallel": a["max_parallel"].as_u64().unwrap_or(2),
+            "max_sub_agents": a["max_sub_agents"].as_u64().unwrap_or(6),
+            "max_parallel": a["max_parallel"].as_u64().unwrap_or(6),
             "max_steps": a["max_steps"].as_u64().unwrap_or(12),
             "budget_eur": a["budget_eur"].as_f64().unwrap_or(0.0),
             "model": a["model"].as_str().unwrap_or(""),
@@ -1606,8 +1606,8 @@ pub fn load(ctx: &Ctx, name: &str) -> Option<Spec> {
         role: a["role"].as_str().unwrap_or("orchestrator").to_string(),
         thinking: a["thinking"].as_str().unwrap_or("high").to_string(),
         goal: String::new(),
-        max_sub_agents: a["max_sub_agents"].as_u64().unwrap_or(3) as usize,
-        max_parallel: a["max_parallel"].as_u64().unwrap_or(2) as usize,
+        max_sub_agents: a["max_sub_agents"].as_u64().unwrap_or(6) as usize,
+        max_parallel: a["max_parallel"].as_u64().unwrap_or(6) as usize,
         max_steps: a["max_steps"].as_u64().unwrap_or(12) as usize,
         budget_eur: a["budget_eur"].as_f64().unwrap_or(0.0),
         model: a["model"].as_str().unwrap_or("").to_string(),
@@ -1850,7 +1850,7 @@ fn goal_asks_for_check(goal: &str) -> bool {
     ["check", "verif", "validat", "prüf", "pruef", "kontrollier", "überprüf"].iter().any(|w| g.contains(w))
 }
 
-fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
+fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, cancel: Option<&std::sync::atomic::AtomicBool>, sink: &std::cell::RefCell<crate::agentlive::StepSink>) -> Result<Done, String> {
     let mut model = model.clone();
     if !spec.thinking.is_empty() {
         model["effort"] = json!(spec.thinking);
@@ -1896,11 +1896,14 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         let call = &unwrapped;
         let run = || crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args);
         // `tool_describe` is answered from the full list; an indexed tool called without it is checked against its schema.
-        match lazy.as_mut() {
+        sink.borrow_mut().tool_start(&call.id, &call.name, &call.args.to_string().chars().take(200).collect::<String>());
+        let result = match lazy.as_mut() {
             Some(l) => l.call(ctx, &call.name, &call.args, run),
             None => run(),
-        }
-    }, &mut |_| {}));
+        };
+        sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
+        result
+    }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
             crate::llm::append_user_or_merge(
@@ -2075,10 +2078,62 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
                       verify: false, language: "en".into(), mcp: Vec::new() };
     let step = Step { name: "task".to_string(), role: role_static, text: task.to_string(), needs: Vec::new() };
     let done = match model["kind"].as_str().unwrap_or("claude-cli") {
-        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None),
+        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
         _ => claude_task(ctx, &spec, &step, &model, ""),
     }?;
     Ok(done.text)
+}
+
+/// The model an agent call names: a slot (`main`, `weak`, a role) or a model id that a configured slot or the provider
+/// list knows. Anything else is an error, never a silent change of the model.
+pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
+    let name = text.trim();
+    let base = crate::route::model_for(ctx, "worker").cloned()
+        .or_else(|| crate::route::model_for(ctx, "lead").cloned())
+        .unwrap_or_else(|| json!({"kind": "claude-cli", "model": "sonnet"}));
+    let slots = model_slots(ctx);
+    if slots.iter().any(|s| s == name) {
+        return resolve_model_setting_restricted(ctx, &base, &json!(name)).map_err(|e| format!("NOT started. {}", e));
+    }
+    let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).any(|m| m["model"].as_str() == Some(name));
+    let provider = provider_name(&base);
+    let claude_name = (provider == "claude-cli" || provider == "anthropic") && (name.starts_with("claude-") || ["sonnet", "opus", "haiku"].contains(&name));
+    if !(configured || claude_name || crate::providers::model_known(provider, name, &[])) {
+        return Err(format!("NOT started. The model '{}' is unknown. Name a slot (main, weak or a role) or a model that penelope providers lists.", name));
+    }
+    resolve_model_setting_restricted(ctx, &base, &json!(name)).map_err(|e| format!("NOT started. {}", e))
+}
+
+/// How many agents of one run work at the same time: the wish, at most `agents.max_parallel` (1 to 12, standard 6), at
+/// most the places of the governor on this PC. The memory bound (1.5 GB free per agent) applies only to a local model or
+/// a virtual desktop, because only those use this PC's memory.
+pub fn parallel_limit(ctx: &Ctx, wanted: usize, local: bool) -> usize {
+    let cap = ctx.cfg["agents"]["max_parallel"].as_u64().unwrap_or(6).clamp(1, 12) as usize;
+    let places = crate::governor::limits(&ctx.cfg).agents.max(1);
+    let mut n = wanted.clamp(1, 12).min(cap).min(places);
+    if local {
+        let free_gb = memory_gb().1;
+        n = n.min(((free_gb / 1.5).floor() as usize).max(1));
+    }
+    n.max(1)
+}
+
+/// A model that runs on this PC (an address on this machine), not in a cloud.
+fn is_local_model(model: &Value) -> bool {
+    !matches!(model["kind"].as_str().unwrap_or("claude-cli"), "claude-cli" | "anthropic")
+        && model["base_url"].as_str().map(is_local_base).unwrap_or(false)
+}
+
+/// Passes one event of a claude step to the journal of the step: tool calls with their duration, and the text.
+fn feed_sink(sink: &std::cell::RefCell<crate::agentlive::StepSink>, ev: crate::backend::Event) {
+    use crate::backend::Event;
+    let mut s = sink.borrow_mut();
+    match ev {
+        Event::ToolStart { id, name, detail } => s.tool_start(&id, &name, &detail),
+        Event::ToolEnd { id, ok, summary, .. } => s.tool_end(&id, ok, &summary),
+        Event::Text(t) => s.text_piece(&t),
+        _ => {}
+    }
 }
 
 /// Runs the plan. Every step sees the short reports of the steps before it. A step that fails is reported and the run
@@ -2090,20 +2145,26 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Result<String, String> {
 /// The same run, with a flag another thread can set to stop it before the next step and inside the tool loop of an
 /// HTTP model. A running claude command is not killed; the run stops after it returns.
 pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
+    run_with_id(ctx, spec, cancel, None)
+}
+
+/// The same run under a journal id (see `agentlive`): a background agent reports this id before it starts. None makes one.
+pub fn run_with_id(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {
     let (allow_search, allow_visit) = web_permissions(ctx, &spec.name);
     crate::route::with_screen(needs_screen(ctx, &spec.name), || {
-        crate::route::with_web_grants(allow_search, allow_visit, || run_steps(ctx, spec, cancel))
+        crate::route::with_web_grants(allow_search, allow_visit, || run_steps(ctx, spec, cancel, run_id.clone()))
     })
 }
 
-fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
+fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
     }
     let (steps, routing) = routed_plan(ctx, spec);
-    run_steps_with_plan(ctx, spec, steps, routing, cancel)
+    run_plan(ctx, spec, steps, routing, cancel, run_id)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_steps_with_plan(
     ctx: &Ctx,
     spec: &Spec,
@@ -2111,12 +2172,30 @@ fn run_steps_with_plan(
     routing: Option<String>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
+    run_plan(ctx, spec, steps, routing, cancel, None)
+}
+
+/// The run of a plan. `run_id` names its journal; None makes a new id.
+fn run_plan(
+    ctx: &Ctx,
+    spec: &Spec,
+    steps: Vec<Step>,
+    routing: Option<String>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    run_id: Option<String>,
+) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
     }
+    // A model the call names is resolved before anything starts; an unknown one is an error, not a silent change.
+    let forced: Option<Value> = if spec.model.trim().is_empty() { None } else { Some(agent_model(ctx, &spec.model)?) };
+    // Only a new top-level run clears the crew list; a subagent never does.
+    let top_level = depth() == 0;
     let _depth = depth_guard();
-    crate::crew::clear(ctx);
+    if top_level {
+        crate::crew::clear(ctx);
+    }
     // The agent's own virtual display, when it has one and this PC runs it. It stops when the run ends. Without Xvfb
     // the run goes on without a display, and the cursor then needs the person's release.
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
@@ -2131,6 +2210,14 @@ fn run_steps_with_plan(
     if let Some(d) = &virtual_display {
         out.push_str(&format!("Virtual desktop {} for this run.\n", d.display));
     }
+    let lead_model = forced.clone().or_else(|| crate::route::model_for(ctx, "lead").cloned()).unwrap_or_else(|| json!({"kind": "claude-cli", "model": ""}));
+    let local = virtual_display.is_some() || forced.as_ref().map(is_local_model).unwrap_or(false)
+        || ["lead", "worker", "judge"].iter().any(|r| crate::route::model_for(ctx, r).map(is_local_model).unwrap_or(false));
+    // The journal starts before the first step, with the model that is really chosen (agentlive, contract 2312).
+    let journal = crate::agentlive::Journal::start(ctx, &spec.name, run_id, json!({
+        "role": spec.role, "model": lead_model["model"].as_str().unwrap_or(""),
+        "provider": crate::agentlive::provider_of(&lead_model), "goal": spec.goal, "folder": ctx.root.display().to_string()
+    }));
     let before = crate::cost::total_eur(ctx);
     let mut log = Vec::new();
     let mut spent_tokens = (0u64, 0u64);
@@ -2138,10 +2225,7 @@ fn run_steps_with_plan(
     // Steps are prioritized by downward critical-path rank b(v) = 1 + max_{u in succ(v)} b(u)
     // and dispatched immediately upon dependency completion up to `wave_cap`, with deterministic
     // result merging in topological step order.
-    let wave_cap = spec
-        .max_parallel
-        .max(1)
-        .min(crate::workflows::default_max_parallel().max(1));
+    let wave_cap = parallel_limit(ctx, spec.max_parallel, local);
     let order = waves(&steps, wave_cap);
     if order.len() > 1 || order.first().map(|w| w.len()).unwrap_or(0) > 1 {
         out.push_str(&format!(
@@ -2258,7 +2342,9 @@ fn run_steps_with_plan(
                 let step = &steps[i];
                 let member = format!("{}.{}", spec.name, step.name);
                 let role_label = crate::route::model_name(ctx, step.role);
-                let model = if step.role == "lead" && (!spec.model.is_empty() || has_model_override(ctx, &spec.name)) {
+                let model = if let Some(f) = forced.clone() {
+                      f
+                  } else if step.role == "lead" && has_model_override(ctx, &spec.name) {
                     let base = crate::route::model_for(ctx, "lead")
                         .cloned()
                         .unwrap_or_else(|| json!({"kind": "claude-cli"}));
@@ -2316,6 +2402,7 @@ fn run_steps_with_plan(
                 let servers_worker = servers.clone();
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
+                  let journal_w = journal.clone();
                 scope.spawn(move || {
                     let _outer = crate::governor::adopt(nested);
                     crate::ask::adopt_origin(origin_worker);
@@ -2327,20 +2414,23 @@ fn run_steps_with_plan(
                     let _mcp = McpGuard::new(&servers_worker);
                     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
+                      let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal_w.clone(), &step.name, step.role, &model_worker));
                     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let run_inner = || {
                             if slot.is_none() {
                                 return Err("stopped while it waited for a free place".to_string());
                             }
                             crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, "working");
+                              sink.borrow().step_state("running", "");
                             let on = |model: &Value, prev: &str| match model["kind"].as_str().unwrap_or("claude-cli") {
-                                kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel),
-                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |_| {}),
+                                kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel, &sink),
+                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| feed_sink(&sink, ev)),
                             };
                             let first = on(&model_worker, &prev_for_step);
                             match climb(&step_ctx, step.role, &model_worker, &first) {
                                 Some((model, why)) => {
                                     crate::crew::set(&step_ctx, &member_worker, step.role, &model, "working, one level up");
+                                      sink.borrow_mut().set_model(&model);
                                     on(&model, &format!("{}\nA smaller model started this step and failed: {}. Its file changes may be there already: look at them first and go on from there.\n", prev_for_step, why))
                                 }
                                 None => first,
@@ -2370,7 +2460,17 @@ fn run_steps_with_plan(
                             Err(format!("agent step worker panicked: {}", msg))
                         }
                     };
-                    let _ = tx_w.send((
+                    {
+                          let mut s = sink.borrow_mut();
+                          match &res {
+                              Ok(d) => {
+                                  s.usage(d.tokens_in, d.tokens_out);
+                                  s.step_state("done", &d.text.chars().take(240).collect::<String>());
+                              }
+                              Err(e) => s.step_state("failed", &e.chars().take(240).collect::<String>()),
+                          }
+                      }
+                      let _ = tx_w.send((
                         i,
                         StepOutcome::Finished {
                             member,
@@ -2527,6 +2627,10 @@ fn run_steps_with_plan(
     let spent = crate::cost::total_eur(ctx) - before;
     let ran = log.iter().filter(|l| l["ok"].as_bool().unwrap_or(false)).count();
     out.push_str(&format!("\n{} steps ran, {} tokens in and {} out, {:.4} EUR this run.\n", ran, spent_tokens.0, spent_tokens.1, spent));
+    if let Some(j) = &journal {
+        let failed = log.iter().any(|l| !l["ok"].as_bool().unwrap_or(false));
+        j.done(if failed { "failed" } else { "done" }, &out.chars().take(2400).collect::<String>(), spent);
+    }
     let dir = ctx.root.join("agents").join("runs");
     let _ = fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -2789,7 +2893,7 @@ mod tests {
         let spec = parse("$claude(role=orchestrator,thinking=max,goal=\"Baue mir eine komplette Website\",max_sub_agents=3)").unwrap();
         assert_eq!(spec.name, "claude");
         assert_eq!((spec.role.as_str(), spec.thinking.as_str(), spec.goal.as_str()), ("orchestrator", "max", "Baue mir eine komplette Website"));
-        assert_eq!((spec.max_sub_agents, spec.max_parallel, spec.verify), (3, 2, true));
+        assert_eq!((spec.max_sub_agents, spec.max_parallel, spec.verify), (3, 6, true));
         assert_eq!(plan(&spec).len(), 4);
         let quiet = parse("$w(role=worker, goal='fix the test', verify=false, max_sub_agents=1, max_steps=4, budget_eur=1.5, model=haiku, mcp='demo.echo,notes')").unwrap();
         assert_eq!(quiet.mcp, vec!["demo.echo".to_string(), "notes".to_string()]);
@@ -3015,6 +3119,183 @@ mod tests {
 
         save(&ctx, &spec).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An OpenAI-style mock for parallel agents. It answers `OK`, keeps the model of every request, and holds the first
+    /// `gate` requests until all of them have arrived (or 15 seconds passed). `max_in_flight` is the most requests that
+    /// were open at the same time.
+    struct ParMock {
+        addr: std::net::SocketAddr,
+        models: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn par_mock(gate: usize) -> ParMock {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        // (arrived, open)
+        let state: Arc<(Mutex<(usize, usize)>, Condvar)> = Arc::new((Mutex::new((0, 0)), Condvar::new()));
+        let (m_all, mx_all, st_all) = (models.clone(), max_in_flight.clone(), state.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let (models, max_in_flight, state) = (m_all.clone(), mx_all.clone(), st_all.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body);
+                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    models.lock().unwrap().push(body["model"].as_str().unwrap_or("").to_string());
+                    {
+                        let (lock, cv) = &*state;
+                        let mut g = lock.lock().unwrap();
+                        g.0 += 1;
+                        g.1 += 1;
+                        max_in_flight.fetch_max(g.1, Ordering::SeqCst);
+                        cv.notify_all();
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while g.0 < gate && std::time::Instant::now() < deadline {
+                            let left = deadline.saturating_duration_since(std::time::Instant::now());
+                            let (ng, _) = cv.wait_timeout(g, left).unwrap();
+                            g = ng;
+                        }
+                    }
+                    let reply = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}}).to_string();
+                    let mut stream = reader.into_inner();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply);
+                    let _ = stream.flush();
+                    let (lock, cv) = &*state;
+                    lock.lock().unwrap().1 -= 1;
+                    cv.notify_all();
+                });
+            }
+        });
+        ParMock { addr, models, max_in_flight }
+    }
+
+    fn par_ctx(tag: &str, addr: std::net::SocketAddr) -> (std::path::PathBuf, Ctx) {
+        let dir = std::env::temp_dir().join(format!("penelope-agents-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let model = json!({"kind": "openai", "base_url": format!("http://{addr}/v1"), "model": "mock-model-b", "api_key_env": ""});
+        ctx.cfg["main"] = model.clone();
+        for role in ["lead", "worker", "scout", "judge"] {
+            ctx.cfg["roles"][role] = model.clone();
+        }
+        (dir, ctx)
+    }
+
+    /// Pflicht (Bug 8): five agents started together run at the same time, each with the model it was given, and none
+    /// of them erases the crew entries of another.
+    #[test]
+    fn five_parallel_agents_run_at_once_with_their_model_and_keep_each_others_crew_entries() {
+        let mock = par_mock(5);
+        let (dir, ctx) = par_ctx("five", mock.addr);
+        let names = ["alpha1", "beta2", "gamma3", "delta4", "eps5"];
+        let tasks: Vec<Value> = names.iter()
+            .map(|n| json!({"name": n, "goal": format!("Check the file {}.txt and report", n), "model": "mock-model-b"}))
+            .collect();
+        let answer = crate::tools::agents_spawn(&ctx, &json!({"tasks": tasks}));
+        assert!(answer.starts_with("Started 5 agents"), "{answer}");
+        for n in names {
+            assert!(answer.contains(&format!("- {} · run_id {}-", n, n)), "{answer}");
+        }
+        assert_eq!(answer.matches("model mock-model-b").count(), 5, "{answer}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let states: Vec<String> = names.iter().map(|n| crate::agentlive::read(&ctx, n)["state"].as_str().unwrap_or("").to_string()).collect();
+            if states.iter().all(|s| s == "done") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the agents did not finish: {:?}", states);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let most = mock.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(most >= 5, "at most {} requests were open at once; five agents must run together", most);
+        let models = mock.models.lock().unwrap().clone();
+        assert!(!models.is_empty() && models.iter().all(|m| m == "mock-model-b"), "a requested model must be used: {:?}", models);
+        let members: Vec<String> = crate::crew::list(&ctx).into_iter().map(|m| m.name).collect();
+        for n in names {
+            assert!(members.iter().any(|m| m.starts_with(&format!("{n}."))), "{n} lost its crew entries: {:?}", members);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Pflicht (Bug 9): a run leaves a journal with its start, its steps and its done line, and `read` shows them.
+    #[test]
+    fn a_run_leaves_a_journal_with_start_step_and_done_lines() {
+        let mock = par_mock(1);
+        let (dir, ctx) = par_ctx("journal", mock.addr);
+        let spec = super::Spec { name: "jrnl".into(), role: "orchestrator".into(), thinking: "low".into(),
+            goal: "Write one line about the log".into(), max_sub_agents: 6, max_parallel: 6, max_steps: 4, budget_eur: 0.0,
+            model: "mock-model-b".into(), verify: false, language: "en".into(), mcp: Vec::new() };
+        let out = super::run_with_id(&ctx, &spec, None, Some("jrnl-424242".into())).unwrap();
+        assert!(out.contains("steps ran"), "{out}");
+        let raw = fs::read_to_string(crate::agentlive::dir(&ctx).join("jrnl-424242.jsonl")).unwrap();
+        for kind in ["\"type\":\"start\"", "\"type\":\"step\"", "\"type\":\"done\""] {
+            assert!(raw.contains(kind), "the journal misses {kind}: {raw}");
+        }
+        let v = crate::agentlive::read(&ctx, "jrnl-424242");
+        assert_eq!((v["found"].clone(), v["state"].clone(), v["model"].clone(), v["role"].clone()),
+            (json!(true), json!("done"), json!("mock-model-b"), json!("orchestrator")), "{v}");
+        assert!(v["steps"].as_array().unwrap().iter().any(|s| s["state"] == json!("done")), "{v}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unknown model is an error, and a batch with one bad task starts nothing.
+    #[test]
+    fn an_unknown_model_is_an_error_and_a_bad_batch_starts_nothing() {
+        let mock = par_mock(1);
+        let (dir, ctx) = par_ctx("unknown", mock.addr);
+        let single = crate::tools::agent(&ctx, &json!({"name": "nomodel", "goal": "look at the readme", "model": "no-such-model-xyz"}));
+        assert!(single.starts_with("NOT started") && single.contains("no-such-model-xyz"), "{single}");
+        let batch = crate::tools::agents_spawn(&ctx, &json!({"tasks": [
+            {"name": "ok1", "goal": "look at it"}, {"name": "bad", "goal": "look at it", "model": "no-such-model-xyz"}]}));
+        assert!(batch.starts_with("NOT started"), "{batch}");
+        assert_eq!(crate::agentlive::read(&ctx, "ok1")["found"], json!(false), "a valid task starts only when all pass");
+        let dup = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "same", "goal": "look at it"}, {"name": "same", "goal": "look at it"}]}));
+        assert!(dup.starts_with("NOT started") && dup.contains("twice"), "{dup}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A subagent cannot start agents, and the parallel width follows the setting and the governor, never above 12.
+    #[test]
+    fn a_subagent_cannot_spawn_and_the_width_stays_within_the_setting() {
+        let mock = par_mock(1);
+        let (dir, mut ctx) = par_ctx("width", mock.addr);
+        {
+            let _inside = super::depth_guard();
+            let refused = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "x1", "goal": "look at it"}]}));
+            assert!(refused.starts_with("NOT started") && refused.contains("subagent"), "{refused}");
+        }
+        let places = crate::governor::limits(&ctx.cfg).agents.max(1);
+        assert_eq!(super::parallel_limit(&ctx, 6, false), 6.min(places));
+        assert_eq!(super::parallel_limit(&ctx, 40, false), 6.min(places), "the standard cap is 6");
+        ctx.cfg["agents"] = json!({"max_parallel": 99});
+        assert_eq!(super::parallel_limit(&ctx, 40, false), 12.min(places), "the cap of the setting is 12");
+        ctx.cfg["agents"] = json!({"max_parallel": 2});
+        assert_eq!(super::parallel_limit(&ctx, 6, false), 2.min(places));
+        assert!(super::parallel_limit(&ctx, 6, true) >= 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3296,7 +3577,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let run = |goal: &str, name: &str| {
             let spec = parse(&format!("$r(goal=\"{}\", max_sub_agents=2)", goal)).unwrap();
             let step = Step { name: name.to_string(), role: "lead", text: "Report what was done.".to_string(), needs: Vec::new() };
-            api_task(&ctx, &spec, &step, &model, "work: edited a.rs", None).unwrap();
+            api_task(&ctx, &spec, &step, &model, "work: edited a.rs", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())).unwrap();
         };
         run("add a flag to the cli", "plan");
         run("add a flag to the cli", "report");
@@ -3343,11 +3624,11 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let model = serde_json::json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "fake-1", "api_key_env": ""});
         let spec = parse("$w(goal=\"add a flag to the cli\", max_sub_agents=2)").unwrap();
         let step = Step { name: "work".to_string(), role: "worker", text: "Do the work.".to_string(), needs: Vec::new() };
-        let done = api_task(&ctx, &spec, &step, &model, "", None).unwrap();
+        let done = api_task(&ctx, &spec, &step, &model, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())).unwrap();
         assert_eq!(done.text, "done");
         let mut full = model.clone();
         full["tool_list"] = serde_json::json!("full");
-        api_task(&ctx, &spec, &step, &full, "", None).unwrap();
+        api_task(&ctx, &spec, &step, &full, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())).unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3, "describe, the answer, then the run with full schemas");
         let name = |t: &serde_json::Value| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).unwrap_or("").to_string();

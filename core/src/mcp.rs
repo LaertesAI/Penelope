@@ -317,6 +317,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "git_diff" => Ok(tools::git_diff(ctx, &s("path"), a["staged"].as_bool().unwrap_or(false), &s("cwd"))),
         "clipboard" => Ok(tools::clipboard(ctx, &s("action"), &s("text"))),
         "agent" => Ok(tools::agent(ctx, a)),
+        "agents_spawn" => Ok(tools::agents_spawn(ctx, a)),
         "cluster_start" => {
             let profile = a["profile"].as_str().filter(|p| !p.trim().is_empty());
             let known: serde_json::Map<String, serde_json::Value> = ["done", "abort", "budget", "max_iterations", "rights", "models", "results_to"].iter()
