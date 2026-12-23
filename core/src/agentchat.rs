@@ -3192,4 +3192,39 @@ mod tests {
         let footer = triangle_footer("eins", "/ws", &planned);
         assert!(footer.contains("Nostos 250 Tok") && !footer.contains("feste Baseline"), "{footer}");
     }
+
+    /// Blob workflow in one project: the five defaults, two delegated runs in parallel, one failed run, one deleted agent.
+    #[test]
+    fn blob_workflow_end_to_end() {
+        let (mut ctx, _seen) = project("blobflow", vec![say("coder step done"), say("research step done"), (500, "{}".to_string())]);
+        // no background wake: the test drains each inbox itself, so the runs do not race the asserts
+        ctx.cfg["agents"] = json!({"wake": false});
+        // 1. seed: the five defaults, once
+        crate::agents::seed_defaults(&ctx);
+        assert_eq!(crate::agents::names(&ctx), vec!["coder", "designer", "koordinator", "researcher", "tester"]);
+        // 2. the session delegates to two agents; both runs go in parallel on their own inboxes
+        tool_send(&ctx, &json!({"name": "coder", "text": "write step 1"})).unwrap();
+        tool_send(&ctx, &json!({"name": "researcher", "text": "find the bottleneck"})).unwrap();
+        std::thread::scope(|s| {
+            let a = s.spawn(|| drain_inbox(&ctx, "coder"));
+            let b = s.spawn(|| drain_inbox(&ctx, "researcher"));
+            assert!(a.join().unwrap().is_ok());
+            assert!(b.join().unwrap().is_ok());
+        });
+        // 3. both answers come back, and the second read finds nothing new
+        let first = tool_replies(&ctx, &json!({})).unwrap();
+        assert!(first.contains("coder step done") && first.contains("research step done"), "{first}");
+        assert_eq!(tool_replies(&ctx, &json!({})).unwrap(), "none");
+        // 4. a delegated run that fails is reported as an error, not as done
+        tool_send(&ctx, &json!({"name": "tester", "text": "open the app"})).unwrap();
+        assert!(drain_inbox(&ctx, "tester").is_err());
+        let failed = tool_replies(&ctx, &json!({"name": "tester"})).unwrap();
+        assert!(failed.contains("NOT answered") && !failed.contains("done"), "{failed}");
+        // 5. a deleted agent is gone and seed_defaults does not bring it back
+        crate::agents::remove(&ctx, "designer").unwrap();
+        crate::agents::seed_defaults(&ctx);
+        let left = crate::agents::names(&ctx);
+        assert!(!left.contains(&"designer".to_string()), "{left:?}");
+        assert_eq!(left.len(), 4);
+    }
 }
