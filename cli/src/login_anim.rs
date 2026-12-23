@@ -1,11 +1,11 @@
 //! Interactive Codex-style terminal login flow and step animations for Laertes accounts.
 //!
-//! Runs OAuth 2.0 PKCE S256 via browser loopback (`penelope_core::cloud::login_oauth`),
-//! RFC 8628 device-code sign-in for headless/SSH terminals, or explicit Local/BYOK mode
-//! (`onboarding.account = "skipped"`). Skips automatically when non-interactive or in tests.
+//! Runs OAuth 2.0 PKCE S256 via browser loopback (`penelope_core::cloud::login_oauth`) or RFC 8628 device-code sign-in
+//! for headless/SSH terminals. `require_account` stands in front of every command that uses Penelope.
 
 use penelope_core::cloud::{self, AccountSession, LoginStep};
 use penelope_core::config::Ctx;
+use penelope_core::release::{self, Refusal};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::crossterm::terminal;
 use std::io::{BufRead, IsTerminal, Write};
@@ -70,28 +70,6 @@ pub fn ring_bell_if_enabled(ctx: &Ctx) {
     }
 }
 
-/// True only when an interactive user needs the Laertes login prompt before entering the interface.
-pub fn should_prompt_login(ctx: &Ctx) -> bool {
-    if cfg!(test) || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return false;
-    }
-    if std::env::var("PENELOPE_SKIP_LOGIN")
-        .ok()
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    if std::env::var("PENELOPE_FORCE_LOGIN")
-        .ok()
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    !cloud::has_account_or_local_session(ctx)
-}
-
 fn term_cols() -> usize {
     terminal::size().map(|(w, _)| w as usize).unwrap_or(80).clamp(40, 120)
 }
@@ -152,7 +130,6 @@ fn render_gate_lines(
     let options = [
         ("1", "Mit Laertes-Konto anmelden", "Browser-OAuth PKCE · empfohlen"),
         ("2", "Mit Einmalcode anmelden", "Gerätecode für SSH / Headless"),
-        ("3", "Lokal / eigener API-Key fortfahren", "Ohne Konto starten"),
     ];
     for (idx, (num, label, hint)) in options.iter().enumerate() {
         let active = idx == selected;
@@ -168,7 +145,7 @@ fn render_gate_lines(
     } else {
         lines.push(format!(
             "  {}",
-            style(&clip_plain("↑↓ / 1-3 wählen · Enter starten · u Server-URL · Esc abbrechen", inner.saturating_sub(3)), "2", color)
+            style(&clip_plain("↑↓ / 1-2 wählen · Enter starten · u Server-URL · Esc abbrechen", inner.saturating_sub(3)), "2", color)
         ));
     }
     lines.push(bottom);
@@ -437,7 +414,7 @@ fn run_device_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acc
     }
 }
 
-/// Shows the interactive animated terminal login gate until the user signs in, picks Local/BYOK, or aborts.
+/// Shows the interactive animated terminal login gate until the user signs in or aborts.
 pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), String> {
     let color = color_enabled();
     let reduced = reduced_motion(ctx);
@@ -467,7 +444,6 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
         enum Action {
             OAuth,
             Device,
-            LocalSkip,
             EditSite,
             Abort,
         }
@@ -485,18 +461,16 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
                     let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
                     match k.code {
                         KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1).min(2),
+                        KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1).min(1),
                         KeyCode::Char('1') => break Action::OAuth,
                         KeyCode::Char('2') => break Action::Device,
-                        KeyCode::Char('3') => break Action::LocalSkip,
                         KeyCode::Char('u') | KeyCode::Char('U') => break Action::EditSite,
                         KeyCode::Esc | KeyCode::Char('q') => break Action::Abort,
                         _ if ctrl_c => break Action::Abort,
                         KeyCode::Enter => {
                             break match selected {
                                 0 => Action::OAuth,
-                                1 => Action::Device,
-                                _ => Action::LocalSkip,
+                                _ => Action::Device,
                             };
                         }
                         _ => {}
@@ -515,11 +489,6 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
                     site_override = Some(next_url);
                 }
             }
-            Action::LocalSkip => {
-                cloud::skip_onboarding(ctx)?;
-                println!("  {} Lokaler Modus aktiv (ohne Laertes-Konto).\n", style("✓", "1;32", color));
-                return Ok(());
-            }
             Action::OAuth => match run_oauth_animated(ctx, site_override.as_deref()) {
                 Ok(_) => return Ok(()),
                 Err(e) if e == "switch_device" => match run_device_animated(ctx, site_override.as_deref()) {
@@ -536,12 +505,19 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
     }
 }
 
-/// Ensures interactive CLI/TUI launches require account login (or explicit Local/BYOK opt-out) first.
-pub fn ensure_interactive_login(ctx: &mut Ctx) -> Result<(), String> {
-    if !should_prompt_login(ctx) {
-        return Ok(());
+/// The account check before Penelope starts: signed in, and not locked by the account server. With `ask` a terminal
+/// shows the sign-in screen; without it the text says how to sign in.
+pub fn require_account(ask: bool) -> Result<(), String> {
+    let mut answer = release::require();
+    if ask && answer == Err(Refusal::SignIn) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let mut home = penelope_core::config::load(&penelope_core::platform::penelope_home());
+        show_login_gate(&mut home, None)?;
+        answer = release::require();
     }
-    show_login_gate(ctx, None)
+    answer.map_err(|refusal| {
+        let config = cloud::user_config().unwrap_or(serde_json::Value::Null);
+        refusal.text(penelope_core::i18n::of(&config))
+    })
 }
 
 /// Interactive `penelope login laertes [--device] [--site URL]` command handler.
@@ -572,17 +548,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_gate_never_blocks_in_tests_or_non_tty() {
-        let ctx = Ctx { root: std::path::PathBuf::from("/nonexistent/.penelope"), cfg: serde_json::json!({}) };
-        assert!(!should_prompt_login(&ctx));
-    }
-
-    #[test]
     fn render_gate_produces_compact_rounded_box() {
-        let lines = render_gate_lines("https://laertes.ai", 0, "◈", None, false, 80);
+        let lines = render_gate_lines(cloud::DEFAULT_URL, 0, "◈", None, false, 80);
         assert!(lines.first().unwrap().starts_with("╭─"));
         assert!(lines.last().unwrap().starts_with("╰─"));
         assert!(lines.iter().any(|l| l.contains("Mit Laertes-Konto anmelden")));
-        assert!(lines.iter().any(|l| l.contains("Lokal / eigener API-Key")));
+        assert!(lines.iter().any(|l| l.contains("Mit Einmalcode anmelden")));
+        assert!(!lines.iter().any(|l| l.contains("[3]") || l.contains("Ohne Konto")), "there is no way in without an account");
     }
 }

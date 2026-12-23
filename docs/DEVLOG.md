@@ -2226,6 +2226,20 @@ chat in the same window, an editor session or an agent therefore ran with the ye
 - **Same chat, other id.** A model change between the `claude` command and an endpoint gives the chat a new id. Its answers move along.
 - **Not done.** The first turn of a `claude` chat has no id yet. Its yes ends with that turn, as before.
 
+## The terminal client needs an account and waits for the release (branch `feat/anmeldepflicht-terminal`, 2026-12-23)
+
+Penelope Desktop asks for a Laertes account since 2026-12-22. The terminal client still offered a way in without one, and its
+default server was `https://laertes.ai`, a domain that lapsed in October 2026.
+
+- **Gate.** `core/src/release.rs` checks the account before every command except `login`, `logout`, `auth`, `update`, `doctor`,
+  `cloud` and `thalamos`. A new command is behind the gate without further work. Details are in `CLOUD.md`.
+- **Removed.** The entry "continue without an account" of the sign-in screen, `PENELOPE_SKIP_LOGIN`, `PENELOPE_FORCE_LOGIN` and the
+  saved state `skipped`.
+- **Server.** The default is `https://62-83-75-122.sslip.io` for the account the Messages API, error reports and the
+  data co-op. `laertes.ai` is refused, also in a saved setting, and it left the host list of the updater.
+- **Tests.** A build with the feature `test-fake` runs without the gate; `cli/tests/account_cli.rs` switches it on again.
+- **Not done.** The check runs on the machine of the person, so a changed build can remove it.
+
 ## A workflow works with the yes of the chat that started it (branch `fix/erlaubnis-im-workflow`, 2026-12-23)
 
 `workflow_run` starts `penelope workflow run NAME --yes` as a process of its own. It named no chat, so its steps were refused

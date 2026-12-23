@@ -9,7 +9,7 @@ fi
 
 if [ -z "${LAERTES_AGENT_TOKEN:-}" ]; then
   echo "Bitte LAERTES_AGENT_TOKEN setzen (aus der Laertes Control Plane):"
-  echo "  LAERTES_AGENT_TOKEN=lai_... LAERTES_CONTROL_URL=https://cloud.laertes.ai ./install-worker.sh"
+  echo "  LAERTES_AGENT_TOKEN=lai_... LAERTES_CONTROL_URL=https://62-83-75-122.sslip.io ./install-worker.sh"
   exit 2
 fi
 

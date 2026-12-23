@@ -32,6 +32,7 @@ penelope doctor               check the programs and models Penelope needs
 
 ```text
 penelope providers            list the provider table and say per entry whether its key is set
+penelope login laertes [--device]  sign in with the Laertes account; Penelope needs it (docs/CLOUD.md)
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
 penelope auth                 the login status of Claude and the providers

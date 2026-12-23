@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use crate::config::{self, Ctx};
 
-pub const DEFAULT_SITE: &str = "https://laertes.ai";
+pub const DEFAULT_SITE: &str = crate::cloud::DEFAULT_URL;
 pub const DEFAULT_UTIS_PASSES: u8 = 2;
 pub const DEFAULT_POOL_SHARE_PCT: u8 = 20;
 pub const DEFAULT_THRESHOLD_BPS: u32 = 1_500;
@@ -391,7 +391,7 @@ pub fn wash_preview(ctx: &Ctx, sample: &str) -> Value {
 pub fn fetch_pool(ctx: &Ctx, site_override: Option<&str>) -> Result<Value, String> {
     if let Some(ov) = site_override.map(str::trim).filter(|s| !s.is_empty()) {
         if !crate::cloud::trusted_host(ov) {
-            return Err("Untrusted Co-op API site (allowed: https://laertes.ai or https://*.laertes.ai).".to_string());
+            return Err(format!("Untrusted Co-op API site (allowed: {}).", DEFAULT_SITE));
         }
     }
     let base = api_base(ctx, site_override);
@@ -426,7 +426,7 @@ pub fn cast_vote(
     }
     if let Some(ov) = site_override.map(str::trim).filter(|s| !s.is_empty()) {
         if !crate::cloud::trusted_host(ov) {
-            return Err("Untrusted Co-op API site (allowed: https://laertes.ai or https://*.laertes.ai).".to_string());
+            return Err(format!("Untrusted Co-op API site (allowed: {}).", DEFAULT_SITE));
         }
     }
     let token = token_override
@@ -435,7 +435,7 @@ pub fn cast_vote(
         .map(str::to_string)
         .or_else(crate::cloud::customer_token)
         .ok_or_else(|| {
-            "Not signed in to Laertes. Connect your account (`penelope cloud login` or Desktop Onboarding) before voting.".to_string()
+            "Not signed in to Laertes. Connect your account (`penelope login laertes` or Penelope Desktop) before voting.".to_string()
         })?;
     let base = api_base(ctx, site_override);
     if !crate::cloud::trusted_host(&base) {

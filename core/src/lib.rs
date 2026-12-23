@@ -66,6 +66,7 @@ pub mod factory_templates;
 pub mod recorder;
 pub mod reports;
 pub mod refine;
+pub mod release;
 pub mod learnoffer;
 pub mod repeats;
 pub mod repomap;
