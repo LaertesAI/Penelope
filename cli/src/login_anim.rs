@@ -216,7 +216,7 @@ fn run_oauth_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acco
         let res = cloud::login_oauth(
             &mut worker_ctx,
             site_owned.as_deref(),
-            Duration::from_secs(300),
+            cloud::BROWSER_WAIT,
             Some(worker_cancel.as_ref()),
             |step| {
                 let _ = tx.send(OAuthUiEvent::Step(step));
