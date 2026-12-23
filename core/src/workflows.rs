@@ -1531,6 +1531,19 @@ pub fn run_tool_with(ctx: &Ctx, args: &Value, can_ask: bool, ask: &dyn Fn(&[crat
     spawn(ctx, &name, &args["args"], budget).unwrap_or_else(|e| format!("NOT started. {}", e))
 }
 
+/// `EXE workflow run NAME --yes` for the chat of this ctx. The steps of the run ask nobody: the yes answers of that chat
+/// count for them, and so does what narrows the caller beyond the settings on disk.
+fn run_command(exe: &Path, ctx: &Ctx, name: &str, args: &Value, budget: f64) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["workflow", "run", name, "--yes", "--budget", &format!("{}", budget)]);
+    if args.is_object() { cmd.args(["--args", &args.to_string()]); }
+    // The project of this ctx: the child finds the same .penelope folder.
+    if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
+    if let Some((key, id)) = crate::permissions::owner_env(ctx) { cmd.env(key, id); }
+    if let Some(layer) = crate::permissions::narrowing(ctx) { cmd.env("PENELOPE_PERMISSIONS", layer); }
+    cmd
+}
+
 /// Starts `penelope workflow run NAME --yes` as its own process with the log next to the runs.
 fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String, String> {
     let exe = crate::platform::self_exe()?;
@@ -1539,13 +1552,7 @@ fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String,
     let log_path = dir.join(format!("{}-last.log", name));
     let log = fs::File::create(&log_path).map_err(|e| format!("cannot write {}: {}", log_path.display(), e))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["workflow", "run", name, "--yes", "--budget", &format!("{}", budget)]);
-    if args.is_object() { cmd.args(["--args", &args.to_string()]); }
-    // The project of this ctx: the child finds the same .penelope folder.
-    if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
-    // The run belongs to the chat that starts it: its steps ask nobody, so the yes answers of that chat count for them.
-    if let Some((key, id)) = crate::permissions::owner_env(ctx) { cmd.env(key, id); }
+    let mut cmd = run_command(&exe, ctx, name, args, budget);
     cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
     // An own process group: the run outlives the chat turn that started it. In the group of the turn, the end of the
     // turn (or a timeout that kills the group) killed the run after its first step and left it `open`.
@@ -1578,6 +1585,23 @@ mod tests {
                 budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None,
             },
         }))
+    }
+
+    #[test]
+    fn a_run_gets_the_chat_and_the_narrowing_of_its_caller() {
+        let dir = std::env::temp_dir().join(format!("penelope-workflow-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["permissions"] = json!({"web": "ask"});
+        ctx.cfg["_session"] = json!("api-7");
+        let env = |ctx: &Ctx, key: &str| run_command(Path::new("penelope"), ctx, "w", &Value::Null, 1.0).get_envs()
+            .find(|(k, _)| *k == key).and_then(|(_, v)| v.map(|v| v.to_string_lossy().to_string()));
+        assert_eq!(env(&ctx, crate::permissions::OWNER_ENV).as_deref(), Some("api-7"));
+        // The run reads the settings itself. The copy of this chat may be older than the file, so it does not travel.
+        assert!(!env(&ctx, "PENELOPE_PERMISSIONS").unwrap_or_default().contains("web"));
+        let narrowed = crate::permissions::scoped(&ctx, Some(&json!({"shell": "deny"})));
+        assert_eq!(serde_json::from_str::<Value>(&env(&narrowed, "PENELOPE_PERMISSIONS").unwrap()).unwrap()["shell"], json!("deny"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

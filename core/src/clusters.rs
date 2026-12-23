@@ -6357,7 +6357,7 @@ that fails before the fix, and run cargo test for the billing module before you 
             let args = fs::read_to_string(dir.join("args.log")).unwrap();
             args.split("\"PENELOPE_GRANT_SESSION\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("").to_string()
         };
-        assert_eq!(owner(&ctx), "", "without a chat there is no owner");
+        assert_eq!(owner(&ctx), crate::permissions::owner_env(&ctx).map(|(_, id)| id).unwrap_or_default(), "without a chat there is no owner");
         ctx.cfg["_session"] = json!("api-turn");
         assert_eq!(owner(&ctx), "api-turn");
         ctx.cfg["_grant_session"] = json!("agent-nora-1");

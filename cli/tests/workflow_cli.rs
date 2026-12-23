@@ -48,21 +48,23 @@ fn person(dir: PathBuf, label: &'static str, stop: Arc<AtomicBool>) -> std::thre
     })
 }
 
-/// One chat turn in which the model starts the saved workflow `cards`, whose only step lists the task cards. The group
-/// `subagents` is on ask, so the chat is asked for `workflow_run` and the step needs the same yes. Returns the log of
-/// the run and what the step's model read back from its tool.
-fn chat_starts_workflow(name: &str, label: &'static str) -> (String, String) {
+/// One chat turn in which the model starts the saved workflow `cards`. Its only step has the options `opts` and calls
+/// `tool`. The group `subagents` is on ask, so the chat is asked for `workflow_run`. Returns the log of the run and what
+/// the step's model read back from its tool.
+fn chat_starts_workflow(name: &str, label: &'static str, opts: &str, tool: (u16, String)) -> (String, String) {
     let (chat, _) = fake::serve(vec![calls("workflow_run", json!({"name": "cards"})), said("started")]);
-    let (worker, seen) = fake::serve(vec![calls("task_list", json!({})), said("the board is read")]);
+    let (worker, seen) = fake::serve(vec![tool, said("the step is done")]);
     let dir = std::env::temp_dir().join(format!("penelope-workflow-cli-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (root, asks) = (dir.join(".penelope"), dir.join("asks"));
     std::fs::create_dir_all(root.join("workflows")).unwrap();
     std::fs::create_dir_all(&asks).unwrap();
-    std::fs::write(root.join("workflows/cards.rhai"), "agent(\"list the cards\", #{})").unwrap();
+    std::fs::write(root.join("workflows/cards.rhai"), format!("agent(\"do the step\", {})", opts)).unwrap();
     let config = json!({"main": model(&chat), "weak": model(&chat), "roles": {"worker": model(&worker)}, "route": "fixed",
-                        "prices": {"test-model": [1.0, 2.0]}, "auto_learn": false, "delegate": "off", "permissions": {"subagents": "ask"}});
+                        "prices": {"test-model": [1.0, 2.0]}, "auto_learn": false, "delegate": "off", "run_policy": "all", "permissions": {"subagents": "ask"}});
     std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let ctx = penelope_core::config::load(&root);
+    penelope_core::agents::save(&ctx, &penelope_core::agents::parse("$ann(role=worker)").unwrap()).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let person = person(asks.clone(), label, stop.clone());
@@ -74,7 +76,8 @@ fn chat_starts_workflow(name: &str, label: &'static str) -> (String, String) {
     assert!(out.status.success() && asked.len() == 2, "asked {:?}\n{}", asked, text);
 
     let log = end_of(&root.join("workflows/cards-last.log")).unwrap_or_else(|| panic!("the run did not end\n{}", text));
-    let read = seen.lock().unwrap().get(1).map(|s| s.body["messages"].to_string()).unwrap_or_default();
+    let read = seen.lock().unwrap().get(1).and_then(|s| s.body["messages"].as_array()?.iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].to_string()))
+        .unwrap_or_else(|| panic!("the step's model got no tool result\n{}", log));
     let _ = std::fs::remove_dir_all(&dir);
     (log, read)
 }
@@ -90,16 +93,31 @@ fn end_of(log: &Path) -> Option<String> {
     None
 }
 
+/// `task_list` belongs to `subagents`, so the step needs the yes the chat was asked for.
+fn lists_the_cards(name: &str, label: &'static str) -> (String, String) {
+    chat_starts_workflow(name, label, "#{}", calls("task_list", json!({})))
+}
+
 #[test]
 fn a_workflow_runs_with_the_session_yes_of_the_chat_that_started_it() {
-    let (log, read) = chat_starts_workflow("yes", "Yes, for this session");
+    let (log, read) = lists_the_cards("yes", "Yes, for this session");
     assert!(log.contains("done:") && !log.contains("Freigabe"), "{}", log);
     assert!(!read.contains("NOT called"), "{}", read);
 }
 
 #[test]
 fn a_workflow_gets_no_yes_the_person_gave_for_one_call_only() {
-    let (log, read) = chat_starts_workflow("once", "Yes, this time");
+    let (log, read) = lists_the_cards("once", "Yes, this time");
     assert!(log.contains("Freigabe") && log.contains("task_list"), "{}", log);
     assert!(read.contains("NOT called"), "{}", read);
+}
+
+/// A stored agent is a chat of its own. A Penelope program in its shell must not find the chat of the run.
+#[cfg(unix)]
+#[test]
+fn a_stored_agent_in_a_workflow_does_not_hand_the_chat_to_its_shell() {
+    let tool = calls("run", json!({"command": "printenv PENELOPE_GRANT_SESSION"}));
+    let (log, read) = chat_starts_workflow("agent-shell", "Yes, for this session", "#{agent: \"ann\"}", tool);
+    assert!(log.contains("done:"), "{}", log);
+    assert!(read.contains("agent-ann") && !read.contains("api-"), "the agent names itself: {}", read);
 }

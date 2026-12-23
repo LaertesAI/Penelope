@@ -108,7 +108,7 @@ pub fn start(ctx: &Ctx, command: &str, cwd: &str) -> String {
         if over() {
             return;          // stopped between the wait and the start
         }
-        let mut child = match spawn(&folder, &command, &cwd) {
+        let mut child = match spawn(&job_ctx, &folder, &command, &cwd) {
             Ok(c) => c,
             Err(e) => {
                 let _ = fs::write(folder.join("exit"), "-1");
@@ -168,7 +168,7 @@ fn new_folder(ctx: &Ctx) -> std::io::Result<(u64, PathBuf)> {
     }
 }
 
-fn spawn(folder: &std::path::Path, command: &str, cwd: &str) -> std::io::Result<Child> {
+fn spawn(ctx: &Ctx, folder: &std::path::Path, command: &str, cwd: &str) -> std::io::Result<Child> {
     let out = fs::File::create(folder.join("out.log"))?;
     let err = out.try_clone()?;
     #[cfg(unix)]
@@ -187,6 +187,7 @@ fn spawn(folder: &std::path::Path, command: &str, cwd: &str) -> std::io::Result<
     let mut cmd = crate::platform::shell(command);
     cmd.env_remove("PENELOPE_APPROVE_DIR").env_remove("PENELOPE_ASK_DIR").env_remove("PENELOPE_DESKTOP").env_remove(crate::governor::SLOT_ENV)
         .env(JOB_ENV, folder).stdin(Stdio::null()).stdout(out).stderr(err);
+    crate::permissions::own_shell(ctx, &mut cmd);
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
     }

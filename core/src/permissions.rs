@@ -133,6 +133,24 @@ pub fn owner_env(ctx: &Ctx) -> Option<(&'static str, String)> {
     (!id.is_empty()).then_some((OWNER_ENV, id))
 }
 
+/// For a shell command of a turn. A process that works for another chat (a workflow run) names that chat in its
+/// environment; a Penelope program in the shell of a stored agent must ask for the agent. Elsewhere nothing is added.
+pub fn own_shell(ctx: &Ctx, cmd: &mut std::process::Command) {
+    if [OWNER_ENV, "PENELOPE_SESSION"].iter().any(|k| std::env::var_os(k).is_some()) {
+        if let Some((key, id)) = owner_env(ctx) {
+            cmd.env(key, id);
+        }
+    }
+}
+
+/// What narrows this turn beyond the settings on disk (a profile, the approval mode of an agent, a parent process), as
+/// the value of `PENELOPE_PERMISSIONS`. For a process that reads config.json itself: it gets no older copy of that file.
+pub fn narrowing(ctx: &Ctx) -> Option<String> {
+    let mut layers = ctx.clone();
+    layers.cfg["permissions"] = Value::Null;
+    env_value(&layers)
+}
+
 /// Names the session of a turn. A turn that runs inside another chat (the finish step of an agent takes a new session
 /// each time) keeps that chat as the owner of the permission answers, so the person is not asked again in every step.
 pub fn name_session(ctx: &mut Ctx, id: &str) {
@@ -383,7 +401,7 @@ fn always_target(ctx: &Ctx, tool: &str) -> String {
 
 /// Checks one call before it runs. `Ok` lets it pass to the gates it had before; `Err` is the text the model reads.
 /// Only the interactive main turn asks: a scout, a cluster part, a factory run or a detached workflow gets a refusal
-/// for `ask`, so no dialog from the background holds the main chat.
+/// for `ask` unless its chat has a yes for the session, so no dialog from the background holds the main chat.
 pub fn gate(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), String> {
     match crate::ask::confirm_here(ctx) {
         Some(ask) => gate_with(ctx, tool, args, true, ask.as_ref()),
