@@ -202,7 +202,7 @@ fn summarize(path: &Path) -> Summary {
 
 /// True while a process with this id runs, on every system. An id that cannot exist is not alive.
 pub(crate) fn process_alive(pid: u64) -> bool {
-    u32::try_from(pid).map(|p| p != 0 && crate::ask::pid_alive(p)).unwrap_or(false)
+    u32::try_from(pid).map(crate::ask::pid_alive).unwrap_or(false)
 }
 
 /// The newest journal of an agent: `<name>-<ms>` with digits after the last dash of the agent name.

@@ -473,8 +473,12 @@ pub fn ask_in(dir: &Path, qs: &[Question], timeout: u64, confirm: bool) -> Reply
 }
 
 /// True if a process with this id runs. Linux reads `/proc`, other Unix systems send signal 0, Windows opens the process
-/// and reads its exit code. A process of another user that cannot be inspected counts as alive.
+/// and reads its exit code. A process of another user that cannot be inspected counts as alive. 0 is no process of ours:
+/// for `kill` it means the own process group and would always succeed.
 pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(windows)]
     {
         win::alive(pid)
