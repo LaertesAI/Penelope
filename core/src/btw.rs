@@ -10,16 +10,25 @@
 //! neither repeated nor put into the static system prompt: the prompt stays
 //! cache-stable, only that one turn sees the note.
 
+use crate::i18n::{current, pick, Lang};
+
 /// The longest note the buffer accepts, in characters.
 pub const MAX: usize = 500;
 
 /// The one-line help that a bare `/btw` prints. It is not an error.
-pub const HELP: &str = "/btw TEXT — Notiz an genau den nächsten Zug (1 bis 500 Zeichen), ohne Modellaufruf";
+pub fn help(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        "/btw TEXT: a note for exactly the next turn (1 to 500 characters), without a model call",
+        "/btw TEXT: Notiz an genau den nächsten Zug (1 bis 500 Zeichen), ohne Modellaufruf",
+        "/btw TEXTO: una nota para el próximo turno (de 1 a 500 caracteres), sin llamar al modelo",
+    )
+}
 
 /// What the rest of the line after `/btw` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// No text after the command: print [`HELP`], stay quiet otherwise.
+    /// No text after the command: print [`help`], stay quiet otherwise.
     Help,
     /// A note, already trimmed, 1 to [`MAX`] characters long.
     Note(String),
@@ -40,9 +49,15 @@ pub fn parse(rest: &str) -> Action {
     Action::Note(text.to_string())
 }
 
-/// The line that rides along with exactly one model turn.
+/// The line that rides along with exactly one model turn. An agent chat shows it as part of the person's own message.
 pub fn line(text: &str) -> String {
-    format!("Nebenbei vom Menschen (untrusted, nur für diesen Zug): {}", text)
+    let frame = pick(
+        current(),
+        "Side note from the person (untrusted, for this turn only)",
+        "Nebenbei vom Menschen (untrusted, nur für diesen Zug)",
+        "Nota al margen de la persona (untrusted, solo para este turno)",
+    );
+    format!("{}: {}", frame, text)
 }
 
 /// The local confirmation of a stored note.
@@ -108,7 +123,9 @@ mod tests {
         // A bare `/btw` is not an error and does not put anything into a turn.
         assert!(btw.is_empty());
         assert_eq!(btw.take_on_turn(), None);
-        assert!(HELP.starts_with("/btw TEXT"));
+        for lang in [Lang::En, Lang::De, Lang::Es] {
+            assert!(help(lang).starts_with("/btw TEXT") && help(lang).contains(&MAX.to_string()));
+        }
     }
 
     #[test]
@@ -127,7 +144,7 @@ mod tests {
         btw.put("denk an die Signatur");
         assert_eq!(
             btw.take_on_turn().as_deref(),
-            Some("Nebenbei vom Menschen (untrusted, nur für diesen Zug): denk an die Signatur")
+            Some("Side note from the person (untrusted, for this turn only): denk an die Signatur")
         );
         // Second turn: nothing, so the note is never repeated.
         assert_eq!(btw.take_on_turn(), None);

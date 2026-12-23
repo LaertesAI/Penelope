@@ -878,9 +878,11 @@ impl Chat {
                 let why = fired_why.unwrap_or_else(|| "weak model turn error".to_string());
                 let summary = err.lines().next().unwrap_or(&err).chars().take(240).collect::<String>();
                 let _ = crate::autoroute::escalate_now(ctx, Some(&self.route.id));
-                on(Event::Notice(format!(
-                    "Nostos/Weak meldete Fehler ({}); Hauptmodell übernimmt zur Diagnose.",
-                    summary
+                on(Event::Notice(crate::i18n::pick(
+                    crate::i18n::of(&ctx.cfg),
+                    format!("The weaker model reported an error ({}). The main model takes over to diagnose it.", summary),
+                    format!("Nostos/Weak meldete Fehler ({}); Hauptmodell übernimmt zur Diagnose.", summary),
+                    format!("El modelo más débil informó de un error ({}). El modelo principal se encarga del diagnóstico.", summary),
                 )));
                 let follow = format!(
                     "The local/weaker model (Nostos) failed on this step ({}: {}). Inspect the failure details above, identify the cause or missing parameters, and execute or direct the next step on the main model:\n{}",

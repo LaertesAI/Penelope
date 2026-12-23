@@ -79,7 +79,7 @@ pub fn parse(answer: &str) -> Vec<Question> {
         let mut first = opts.remove(rec);
         first.label = format!("{} (Recommended)", first.label);
         opts.insert(0, first);
-        let header = q["header"].as_str().unwrap_or("Frage").trim().chars().take(24).collect();
+        let header = q["header"].as_str().unwrap_or(crate::i18n::pick(crate::i18n::current(), "Question", "Frage", "Pregunta")).trim().chars().take(24).collect();
         out.push(Question::plain(question.chars().take(300).collect(), header, opts, false, true));
     }
     out

@@ -307,7 +307,7 @@ fn cmd_status(ctx: &Ctx, want_json: bool) -> Result<String, String> {
         .unwrap_or_default());
     }
     Ok(format!(
-        "Laertes-Dreieck (LTP v2 · max_local_retries=1 · scope=single-slot)\n  Main:               {}\n  Weak (worker):      {}\n  Worker mode:        {}\n  Utis (Privacy):     {} (1k stateless)\n  Orchestrator:       {} (200k stateful head)\n  Telemach (Surgeon): {} (4k stateless)\n  Nostos (Tools):     {} (1k stateless)\n  Journal:            {} records (Merkle lineage: {})\n  Change a slot:      penelope triangle set SLOT VALUE [--effort LEVEL]\n",
+        "Laertes Triangle (LTP v2 · max_local_retries=1 · scope=single-slot)\n  Main:               {}\n  Weak (worker):      {}\n  Worker mode:        {}\n  Utis (Privacy):     {} (1k stateless)\n  Orchestrator:       {} (200k stateful head)\n  Telemach (Surgeon): {} (4k stateless)\n  Nostos (Tools):     {} (1k stateless)\n  Journal:            {} records (Merkle lineage: {})\n  Change a slot:      penelope triangle set SLOT VALUE [--effort LEVEL]\n",
         if main_text.is_empty() { "not set" } else { main_text.as_str() },
         if weak_text.is_empty() { "not set (main finishes alone)" } else { weak_text.as_str() },
         worker_mode,
