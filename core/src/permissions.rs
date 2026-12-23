@@ -119,8 +119,18 @@ static ASKING: Mutex<()> = Mutex::new(());
 /// the same two from the environment of a child process. Empty before the first turn has an id.
 fn session_id(ctx: &Ctx) -> String {
     ["_grant_session", "_session"].iter().find_map(|k| ctx.cfg[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string))
-        .or_else(|| ["PENELOPE_GRANT_SESSION", "PENELOPE_SESSION"].iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())))
+        .or_else(|| [OWNER_ENV, "PENELOPE_SESSION"].iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())))
         .unwrap_or_default()
+}
+
+/// The variable that names a child process the chat whose answers count there.
+pub const OWNER_ENV: &str = "PENELOPE_GRANT_SESSION";
+
+/// `OWNER_ENV` for a process that works for this chat with settings of its own from disk: a workflow run, a cluster
+/// part on the `claude` command. None before the chat has an id.
+pub fn owner_env(ctx: &Ctx) -> Option<(&'static str, String)> {
+    let id = session_id(ctx);
+    (!id.is_empty()).then_some((OWNER_ENV, id))
 }
 
 /// Names the session of a turn. A turn that runs inside another chat (the finish step of an agent takes a new session

@@ -2225,3 +2225,15 @@ chat in the same window, an editor session or an agent therefore ran with the ye
   and `ask` in the settings takes it back, also when another process writes the file.
 - **Same chat, other id.** A model change between the `claude` command and an endpoint gives the chat a new id. Its answers move along.
 - **Not done.** The first turn of a `claude` chat has no id yet. Its yes ends with that turn, as before.
+
+## A workflow works with the yes of the chat that started it (branch `fix/erlaubnis-im-workflow`, 2026-12-23)
+
+`workflow_run` starts `penelope workflow run NAME --yes` as a process of its own. It named no chat, so its steps were refused
+although the person had said "Yes, for this session", or "Yes, for this chat" to the web question that comes before the start.
+
+- **Workflow run.** `spawn_run` sets `PENELOPE_GRANT_SESSION` to the chat of the caller (`permissions::owner_env`). The run reads the
+  answers from `permission-grants.json`, so a yes the person gives later in the chat counts too, and `permissions reset` ends it.
+- **Cluster parts on the `claude` command.** They had the same gap: their MCP server got the permissions of the run, and no chat.
+- **Stored agents.** An agent is a chat of its own. As a step of such a run it names itself to its child, so the inherited variable
+  does not hand it the yes of the chat.
+- **Tests.** `cli/tests/workflow_cli.rs` plays a chat, the answers of the person and the run with the real binary.

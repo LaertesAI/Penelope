@@ -1544,6 +1544,8 @@ fn spawn_run(ctx: &Ctx, name: &str, args: &Value, budget: f64) -> Result<String,
     if args.is_object() { cmd.args(["--args", &args.to_string()]); }
     // The project of this ctx: the child finds the same .penelope folder.
     if let Some(project) = ctx.root.parent() { cmd.current_dir(project); }
+    // The run belongs to the chat that starts it: its steps ask nobody, so the yes answers of that chat count for them.
+    if let Some((key, id)) = crate::permissions::owner_env(ctx) { cmd.env(key, id); }
     cmd.stdin(std::process::Stdio::null()).stdout(log).stderr(err);
     // An own process group: the run outlives the chat turn that started it. In the group of the turn, the end of the
     // turn (or a timeout that kills the group) killed the run after its first step and left it `open`.

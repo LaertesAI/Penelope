@@ -210,7 +210,7 @@ pub fn from_env(ctx: &Ctx) -> Ctx {
     if let Ok(session) = std::env::var("PENELOPE_SESSION") {
         if !session.trim().is_empty() { base.cfg["_session"] = json!(session); }
     }
-    if let Ok(session) = std::env::var("PENELOPE_GRANT_SESSION") {
+    if let Ok(session) = std::env::var(crate::permissions::OWNER_ENV) {
         if !session.trim().is_empty() { base.cfg["_grant_session"] = json!(session); }
     }
     crate::permissions::own_process(&mut base);
@@ -235,6 +235,14 @@ pub fn from_name(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
     effective(ctx, if valid(name.trim()) { name.trim() } else { "chat" }, depth)
 }
 
+/// The chat whose permission answers count in a child of this turn. A turn that is a chat of its own needs no word for
+/// it, unless this process works for another chat (`inherited`, a workflow run). There a stored agent names itself, or
+/// its child would take the yes of that chat from the environment; a helper without a session passes that chat on.
+fn owner_for(ctx: &Ctx, inherited: Option<String>) -> Option<String> {
+    let id = |key: &str| ctx.cfg[key].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    id("_grant_session").or_else(|| inherited.filter(|s| !s.trim().is_empty()).map(|chat| id("_session").unwrap_or(chat)))
+}
+
 /// The variables a `claude` turn passes to its MCP server so the server applies the same mode.
 pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
     // The permissions travel with or without a mode: the MCP child reads config.json, but not a profile's narrowing.
@@ -243,8 +251,8 @@ pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
     if let Some(session) = ctx.cfg["_session"].as_str().filter(|s| !s.is_empty()) {
         out.push(("PENELOPE_SESSION", session.to_string()));
     }
-    if let Some(session) = ctx.cfg["_grant_session"].as_str().filter(|s| !s.is_empty()) {
-        out.push(("PENELOPE_GRANT_SESSION", session.to_string()));
+    if let Some(session) = owner_for(ctx, std::env::var(crate::permissions::OWNER_ENV).ok()) {
+        out.push((crate::permissions::OWNER_ENV, session));
     }
     if let Some(turn) = ctx.cfg["_turn"].as_u64() {
         out.push(("PENELOPE_TURN", turn.to_string()));
@@ -807,6 +815,19 @@ mod tests {
         let root = std::env::temp_dir().join(format!("penelope-modes-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         crate::config::load(&root)
+    }
+
+    #[test]
+    fn an_agent_inside_a_process_of_another_chat_names_itself_to_its_child() {
+        let chat = || Some("api-7".to_string());
+        let mut agent = ctx("owner");
+        assert_eq!(owner_for(&agent, None), None, "nothing to name without a session");
+        assert_eq!(owner_for(&agent, chat()), chat(), "a helper works for the chat of the process");
+        agent.cfg["_session"] = json!("agent-ann-1");
+        assert_eq!(owner_for(&agent, None), None, "the session itself is enough");
+        assert_eq!(owner_for(&agent, chat()).as_deref(), Some("agent-ann-1"), "the chat of the process must not answer for it");
+        agent.cfg["_grant_session"] = json!("agent-ann-0");
+        assert_eq!(owner_for(&agent, chat()).as_deref(), Some("agent-ann-0"));
     }
 
     #[test]
