@@ -67,35 +67,39 @@ pub fn require() -> Result<(), Refusal> {
     if off_in_tests() || cloud::is_hosted_server() || is_open(&saved()) {
         return Ok(());
     }
-    let token = cloud::sign_in_token().ok_or(Refusal::SignIn)?;
-    ask_server(&token)
+    ask_server()
 }
 
 fn home_ctx() -> Ctx {
     crate::config::load(&crate::platform::penelope_home())
 }
 
-fn ask_server(token: &str) -> Result<(), Refusal> {
+fn ask_server() -> Result<(), Refusal> {
     let mut home = home_ctx();
-    let site = cloud::site_url(&home, None);
-    let answer = cloud::account_access(&site, token);
-    if cloud::sign_in_token().as_deref() != Some(token) {
-        return Err(Refusal::SignIn); // somebody signed out or in meanwhile: this answer belongs to the account before
-    }
     let root = home.root.clone();
-    match answer {
-        Ok((account, open)) => {
-            let access = if open { "open" } else { "locked" };
-            // An answer that cannot be saved still counts; the next start asks again.
-            let _ = cloud::save_onboarding_at(&root, &mut home, "connected", access, &account.email, &account.plan, &site);
-            if open { Ok(()) } else { Err(Refusal::Locked) }
+    let site = cloud::site_url(&home, None);
+    let tokens = cloud::sign_in_tokens();
+    // An old token (a variable of the shell, the file of an ended session) must not hide a newer sign-in.
+    for token in &tokens {
+        let answer = cloud::account_access(&site, token);
+        if cloud::sign_in_tokens() != tokens {
+            return Err(Refusal::SignIn); // somebody signed out or in meanwhile: this answer belongs to the account before
         }
-        Err(AccessError::SignedOut) => {
-            let _ = cloud::save_onboarding_at(&root, &mut home, "", "", "", "", &site);
-            Err(Refusal::SignIn)
+        match answer {
+            Ok((account, open)) => {
+                let access = if open { "open" } else { "locked" };
+                // An answer that cannot be saved still counts; the next start asks again.
+                let _ = cloud::save_onboarding_at(&root, &mut home, "connected", access, &account.email, &account.plan, &site);
+                return if open { Ok(()) } else { Err(Refusal::Locked) };
+            }
+            Err(AccessError::SignedOut) => continue,
+            Err(AccessError::Failed(why)) => return Err(Refusal::Unreachable(why)),
         }
-        Err(AccessError::Failed(why)) => Err(Refusal::Unreachable(why)),
     }
+    if !tokens.is_empty() {
+        forget();
+    }
+    Err(Refusal::SignIn)
 }
 
 /// Asks again behind an interactive start, so a session that ended on the website ends here with the next start. Only for
@@ -104,14 +108,13 @@ pub fn refresh_in_background() {
     if off_in_tests() || saved()["by"].as_str() != Some("cli") {
         return;
     }
-    if let Some(token) = cloud::sign_in_token() {
-        std::thread::spawn(move || {
-            let _ = ask_server(&token);
-        });
-    }
+    std::thread::spawn(|| {
+        let _ = ask_server();
+    });
 }
 
-/// `penelope cloud logout` removed the token: the saved sign-in of the terminal client goes with it.
+/// The token is gone or the server ended it: the saved sign-in goes with it, if it is one of the terminal client. A
+/// sign-in of Penelope Desktop has its own token in the keychain of the system and stays.
 pub fn forget() {
     let now = saved();
     if now["by"].as_str() == Some("cli") {

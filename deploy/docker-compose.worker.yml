@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     environment:
       LAERTES_AGENT_TOKEN: ${LAERTES_AGENT_TOKEN:?set LAERTES_AGENT_TOKEN from control plane}
-      LAERTES_CONTROL_URL: ${LAERTES_CONTROL_URL:-https://cloud.laertes.ai}
+      LAERTES_CONTROL_URL: ${LAERTES_CONTROL_URL:-https://62-83-75-122.sslip.io}
       PENELOPE_ROOT: /var/lib/penelope/.penelope
     volumes:
       - penelope_state:/var/lib/penelope/.penelope

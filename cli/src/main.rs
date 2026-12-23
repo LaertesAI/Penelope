@@ -2744,8 +2744,10 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
 }
 
 /// The commands that work without an account: signing in and out, the state of this install, and updates. `cloud` asks the
-/// account server itself. Every other command, a new one included, needs a signed-in account that is not locked.
-const OPEN_COMMANDS: &[&str] = &["login", "logout", "auth", "update", "doctor", "cloud"];
+/// account server itself, and `thalamos` keeps the store of a Penelope server, where nobody signs in
+/// (`deploy/install-penelope-server.sh`). Every other command, a new one included, needs a signed-in account that is not
+/// locked.
+const OPEN_COMMANDS: &[&str] = &["login", "logout", "auth", "update", "doctor", "cloud", "thalamos"];
 
 fn needs_account(cmd: &str) -> bool {
     !OPEN_COMMANDS.contains(&cmd)

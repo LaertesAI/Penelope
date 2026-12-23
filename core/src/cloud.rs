@@ -654,13 +654,16 @@ pub fn customer_token() -> Option<String> {
     }
 }
 
-/// The token of a signed-in account (`pen_desk_...`), from the same places as `customer_token`. An API key (`lae_...`)
-/// pays for requests and is no sign-in.
-pub fn sign_in_token() -> Option<String> {
-    let ok = |s: String| Some(s.trim().to_string()).filter(|s| valid_desktop_token(s));
-    std::env::var("LAERTES_API_KEY").ok().and_then(ok)
-        .or_else(|| read_key_file(&key_file()).and_then(ok))
-        .or_else(|| ok(crate::auth::get("laertes")))
+/// The tokens of signed-in accounts (`pen_desk_...`), from the same places as `customer_token` and in that order. There
+/// can be two: a sign-in of Penelope Desktop reaches the key store and leaves the key file as it is. An API key
+/// (`lae_...`) pays for requests and is no sign-in.
+pub fn sign_in_tokens() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let places = [std::env::var("LAERTES_API_KEY").ok(), read_key_file(&key_file()), Some(crate::auth::get("laertes"))];
+    for token in places.into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| valid_desktop_token(s)) {
+        if !found.contains(&token) { found.push(token); }
+    }
+    found
 }
 
 /// Why `account_access` has no answer.
@@ -900,7 +903,7 @@ fn device_poll_loop(
             return Err("the login was stopped".to_string());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("device code expired — run `penelope cloud device-login` again".to_string());
+            return Err("device code expired — run `penelope login laertes --device` again".to_string());
         }
         let step = std::time::Duration::from_millis(200);
         let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(interval);
@@ -937,7 +940,7 @@ fn device_poll_loop(
                         continue;
                     }
                     "access_denied" => return Err("device login denied on website".to_string()),
-                    "expired_token" => return Err("device code expired — run `penelope cloud device-login` again".to_string()),
+                    "expired_token" => return Err("device code expired — run `penelope login laertes --device` again".to_string()),
                     other => {
                         let desc = s(&body, "error_description");
                         return Err(if desc.is_empty() { format!("device login failed ({})", other) } else { desc.to_string() });

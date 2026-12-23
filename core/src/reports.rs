@@ -34,7 +34,7 @@ pub const MAX_BODY: usize = 16 * 1024;
 pub const MAX_MESSAGE: usize = 2000;
 pub const MAX_CONTEXT: usize = 4096;
 pub const SEND_TIMEOUT_SECS: u64 = 5;
-pub const DEFAULT_BASE: &str = "https://laertes.ai";
+pub const DEFAULT_BASE: &str = crate::cloud::DEFAULT_URL;
 /// A turn longer than this many seconds is reported as `slow`.
 pub const SLOW_SECS: u64 = 60;
 const BACKOFF_START: u64 = 30;
@@ -489,7 +489,7 @@ pub fn base_url_of(env: Option<&str>, home_cfg: &Value) -> String {
     let pick = env.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
         .or_else(|| home_cfg["reports_url"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
     match pick {
-        Some(u) if url_allowed(&u) => u.trim_end_matches('/').to_string(),
+        Some(u) if url_allowed(&u) && !crate::cloud::on_lapsed_domain(&u) => u.trim_end_matches('/').to_string(),
         _ => DEFAULT_BASE.to_string(),
     }
 }
@@ -864,12 +864,13 @@ mod tests {
 
     #[test]
     fn only_https_or_loopback_urls_are_used() {
-        assert!(url_allowed("https://laertes.ai") && url_allowed("http://127.0.0.1:8080") && url_allowed("http://localhost:3000/x"));
+        assert!(url_allowed(DEFAULT_BASE) && url_allowed("http://127.0.0.1:8080") && url_allowed("http://localhost:3000/x"));
         assert!(url_allowed("http://[::1]:9"));
         assert!(!url_allowed("http://attacker.example") && !url_allowed("http://127.0.0.1.evil.com") && !url_allowed("ftp://x")
             && !url_allowed("http://localhost@evil.com") && !url_allowed(""));
         assert_eq!(base_url_of(Some("http://attacker.example"), &json!({})), DEFAULT_BASE);
-        assert_eq!(base_url_of(Some("https://stage.laertes.ai/"), &json!({})), "https://stage.laertes.ai");
+        assert_eq!(base_url_of(Some("https://stage.example/"), &json!({})), "https://stage.example");
+        assert_eq!(base_url_of(Some("https://laertes.ai"), &json!({"reports_url": "https://laertes.ai"})), DEFAULT_BASE, "the domain lapsed");
         assert_eq!(base_url_of(None, &json!({"reports_url": "http://x.example"})), DEFAULT_BASE);
         assert_eq!(base_url_of(None, &json!({})), DEFAULT_BASE);
     }

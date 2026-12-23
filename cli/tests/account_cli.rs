@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "pen_desk_0123456789abcdef0123456789abcdef01234567";
+/// The server never knows this one.
+const STALE: &str = "pen_desk_ffffffffffffffffffffffffffffffffffffffff";
 
 struct Server {
     address: String,
@@ -31,9 +33,13 @@ impl Server {
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
                 let is_me = line.starts_with("GET /api/desktop/me ");
-                while reader.read_line(&mut line).unwrap_or(0) > 2 { line.clear(); }
+                let mut stale = false;
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    stale |= line.contains(STALE);
+                    line.clear();
+                }
                 if is_me { count.fetch_add(1, Ordering::SeqCst); }
-                let (status, body) = answer.lock().unwrap().clone();
+                let (status, body) = if stale { (401, json!({"error": "invalid_token"})) } else { answer.lock().unwrap().clone() };
                 let text = body.to_string();
                 let _ = write!(reader.into_inner(), "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, text.len(), text);
             }
@@ -179,4 +185,22 @@ fn a_session_the_server_ended_or_cannot_confirm_does_not_open_penelope() {
     assert_eq!(person.saved()["account"], "", "the chat asked behind its start");
     let (code, _, err) = person.run(Some(TOKEN), &["sessions"]);
     assert!(code == Some(1) && err.contains("penelope login laertes"), "{err}");
+}
+
+#[test]
+fn an_old_token_hides_no_newer_sign_in_and_ends_no_sign_in_of_the_desktop() {
+    let server = Server::start(200, account("open"));
+    let person = Person::new("stale", &server.address);
+    // The desktop app signed in here and waits for the release. Its own token is in the keychain, unknown to this program.
+    let desktop = json!({"account": "connected", "access": "locked", "email": "person@example.test", "done": true});
+    person.save(desktop.clone());
+    let (code, _, err) = person.run(Some(STALE), &["sessions"]);
+    assert!(code == Some(1) && err.contains("penelope login laertes"), "{err}");
+    assert_eq!(person.saved(), desktop);
+
+    // A forgotten variable of the shell, and a sign-in after it in the key file.
+    std::fs::write(person.dir.join("home/cloud.json"), json!({"key": TOKEN}).to_string()).unwrap();
+    let (code, _, err) = person.run(Some(STALE), &["sessions"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(person.saved()["access"], "open");
 }

@@ -9,8 +9,8 @@ Penelope runs only with a signed-in Laertes account, and the account server keep
 | `penelope login laertes` | Signs in through the browser (OAuth with PKCE). `--device` shows a code for a machine without a browser. |
 | `penelope logout laertes` | Ends the session on the server and removes the token. `/logout laertes` also closes the interface. |
 
-- **Without an account** these work: `login`, `logout`, `auth`, `update`, `doctor`, `cloud`, `help` and `version`. Every other
-  command ends with exit code 1 and names the sign-in. `penelope` and `penelope agents` show the sign-in screen on a terminal.
+- **Without an account** these work: `login`, `logout`, `auth`, `update`, `doctor`, `cloud`, `thalamos`, `help` and `version`. Every
+  other command ends with exit code 1 and names the sign-in. `penelope` and `penelope agents` show the sign-in screen on a terminal.
 - **The server decides.** `GET /api/desktop/me` answers `access.state` with `open` or `locked`. While it is not `open`, every
   start asks again, so Penelope opens with the first start after the release.
 - **Offline.** An `open` answer is stored under `onboarding` in `~/.penelope/config.json`, which Penelope Desktop shares. From
@@ -19,6 +19,8 @@ Penelope runs only with a signed-in Laertes account, and the account server keep
   for a sign-in at the next start.
 - **API keys.** `lae_...` pays for requests and is no sign-in. On a machine without a person, sign in once with `--device`, or
   set `LAERTES_API_KEY` to the token `pen_desk_...`.
+- **Another `PENELOPE_HOME`.** Timers and the bot service start without that variable and read `~/.penelope`. Sign in once
+  without the variable as well.
 - **Hosted servers** with an agent token in `/etc/penelope/agent.env` run without an account; the backend decides there.
 
 ## Hosted factories
