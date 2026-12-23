@@ -1189,7 +1189,13 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "agent_send" => Some(Risk { class: "delegate", what: format!("send a message to agent {} with text from this session: {}", arg(args, "name"),
                                                                     arg(args, "text").chars().take(80).collect::<String>()) }),
         // Launching a subagent carries a goal from this session into a fresh agent run; a tainted session must not launder L0 taint via subagents unasked.
-        "agent" | "agents_spawn" => Some(Risk { class: "delegate", what: format!("start subagent {} with a goal from this session: {}",
+        "agents_spawn" => {
+            let tasks = args["tasks"].as_array().cloned().unwrap_or_default();
+            let list: Vec<String> = tasks.iter().take(12).map(|t| format!("{}: {}", { let n = arg(t, "name"); if n.is_empty() { "unnamed".to_string() } else { n } },
+                                                                         arg(t, "goal").chars().take(80).collect::<String>())).collect();
+            Some(Risk { class: "delegate", what: format!("start {} subagents with goals from this session: {}", tasks.len(), list.join("; ")) })
+        }
+        "agent" => Some(Risk { class: "delegate", what: format!("start subagent {} with a goal from this session: {}",
                                                                 { let n = arg(args, "name"); if n.is_empty() { "unnamed".to_string() } else { n } },
                                                                 arg(args, "goal").chars().take(80).collect::<String>()) }),
         "team_send" => Some(Risk { class: "delegate", what: format!("write to team {} with text from this session: {}", arg(args, "team"),

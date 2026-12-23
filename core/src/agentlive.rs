@@ -108,6 +108,21 @@ impl Journal {
     }
 }
 
+/// Ends a run that stopped without its `done` line: an error before the first step, or a panic. Without this line the
+/// desktop would show the agent as running for as long as Penelope lives.
+pub fn close_failed(ctx: &Ctx, agent: &str, run_id: &str, goal: &str, error: &str) {
+    if !valid_name(run_id) { return; }
+    let path = dir(ctx).join(format!("{}.jsonl", run_id));
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    if text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|v| v["type"] == "done") { return; }
+    let journal = if text.is_empty() {
+        Journal::start(ctx, agent, Some(run_id.to_string()), json!({"goal": goal}))
+    } else {
+        Some(Journal { path, run_id: run_id.to_string() })
+    };
+    if let Some(j) = journal { j.done("failed", error, 0.0); }
+}
+
 /// Masks every string, cuts it to the entry limit and shortens the longest string until the line fits.
 fn bounded_line(mut line: Value) -> String {
     mask_value(&mut line);
@@ -186,18 +201,18 @@ fn summarize(path: &Path) -> Summary {
 }
 
 #[cfg(target_os = "linux")]
-fn process_alive(pid: u64) -> bool {
+pub(crate) fn process_alive(pid: u64) -> bool {
     Path::new(&format!("/proc/{}", pid)).exists()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_alive(pid: u64) -> bool {
+pub(crate) fn process_alive(pid: u64) -> bool {
     std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null())
         .status().map(|s| s.success()).unwrap_or(true)
 }
 
 #[cfg(not(unix))]
-fn process_alive(_pid: u64) -> bool {
+pub(crate) fn process_alive(_pid: u64) -> bool {
     true
 }
 

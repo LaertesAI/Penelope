@@ -1037,6 +1037,7 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
+    crate::livesteer::claim();
     // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
     if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
         if !path.trim().is_empty() {
@@ -1147,6 +1148,8 @@ pub fn serve(ctx: &Ctx) {
                     Some(_) => crate::mitos::origin_level(name),
                     None => crate::attach::result_level(ctx, name, args),
                 };
+                // Last, so the message of the person is neither recorded nor rated as output of the tool.
+                let text = crate::livesteer::decorate(ctx, name, args, text);
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {

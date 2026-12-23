@@ -161,6 +161,8 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
         format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default())
+    } else if let Some(tasks) = input["tasks"].as_array().filter(|t| t.iter().any(|t| t["goal"].is_string())) {          // several agents: their names
+        tasks.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ")
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -199,6 +201,16 @@ pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
     Event::Run { id: id.to_string(), kind: "agent".to_string(), title: crate::privacy::mask(&title).0.chars().take(160).collect(), phase: "running".to_string(),
                  done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
                  model: field("model"), provider: field("provider"), role: field("role"), agent_name: name }
+}
+
+/// The start cards of a call that starts agents: one for `agent`, one per task for `agents_spawn` (`<call id>:<n>`).
+pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Event> {
+    match tool {
+        "agent" => vec![agent_start_card(id, input)],
+        "agents_spawn" => input["tasks"].as_array().map(|tasks| tasks.iter().take(12).enumerate()
+            .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// The rules the main model works by. They depend on the setting "delegate": who does the searching.
@@ -387,19 +399,19 @@ impl Parse {
                             self.names.push((id.clone(), name.clone()));
                             if name == "plan" {
                                 self.plans.push((id.clone(), crate::tools::normalize_plan_items(&c["input"]["items"])));
-                              }
-                              if name == "TodoWrite" {
-                                  // the checklist of the claude command: content and status become text and state
-                                  let items: Vec<Value> = c["input"]["todos"].as_array().map(|a| a.iter().map(|t| json!({"text": t["content"], "state": t["status"]})).collect()).unwrap_or_default();
-                                  self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(items))));
+                            }
+                            if name == "TodoWrite" {
+                                // the checklist of the claude command: content and status become text and state
+                                let items: Vec<Value> = c["input"]["todos"].as_array().map(|a| a.iter().map(|t| json!({"text": t["content"], "state": t["status"]})).collect()).unwrap_or_default();
+                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(items))));
                             }
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
                                 self.edits.push((id.clone(), stat));
                             }
                             if crate::timing::on() { self.tool_at.push((id.clone(), std::time::Instant::now())); }
-                            if name == "agent" { on(agent_start_card(&id, &c["input"])); }
-                              on(Event::ToolStart { id, name, detail: tool_detail(&c["input"]) })
+                            for card in agent_start_cards(&name, &id, &c["input"]) { on(card); }
+                            on(Event::ToolStart { id, name, detail: tool_detail(&c["input"]) })
                         }
                         _ => {}
                     }
@@ -419,8 +431,8 @@ impl Parse {
                         let id = c["tool_use_id"].as_str().unwrap_or("").to_string();
                         let ok = !c["is_error"].as_bool().unwrap_or(false);
                         let (text, steered) = crate::livesteer::split_block(&text, &self.steer_nonce);
-                          for m in steered { on(Event::Steered(m)); }
-                          let (text, marked) = crate::tools::split_edit_marker(&text);
+                        for m in steered { on(Event::Steered(m)); }
+                        let (text, marked) = crate::tools::split_edit_marker(&text);
                         let stat = self.edits.iter().position(|(eid, _)| *eid == id).map(|i| self.edits.remove(i).1).filter(|_| ok);
                         let (path, added, removed, diff) = match (stat, marked) {
                             (Some(s), _) => (Some(s.path), Some(s.added), Some(s.removed), Some(s.diff)),
@@ -1249,17 +1261,24 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         trace[i].2 = *ok;
                         trace[i].3 = summary.clone();
                     }
+                    // The agents of one agents_spawn call: each card learns that its agent runs in the background, or that none started.
+                    for n in 1..=12 {
+                        let Some(Event::Run { id, title, model, provider, role, agent_name, .. }) = agent_starts.remove(&format!("{}:{}", id, n)) else { break };
+                        let phase = if *ok { format!("Started subagent '{}' in background", agent_name) } else { summary.clone() };
+                        on(Event::Run { id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
+                                        state: if *ok { "done" } else { "failed" }.to_string(), targets: Vec::new(), model, provider, role, agent_name });
+                    }
                     if let Some(i) = runs.iter().position(|r| r.0 == *id) {
                         let (id, kind, title, before) = runs.remove(i);
                         let tool = ids.iter().position(|x| *x == id).map(|j| trace[j].0.clone()).unwrap_or_default();
                         let targets = run_targets(&tool, &title, summary);
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
                         let (title, model, provider, role, agent_name) = match agent_starts.remove(&id) {
-                              Some(Event::Run { title, model, provider, role, agent_name, .. }) => (title, model, provider, role, agent_name),
-                              _ => (title, String::new(), String::new(), String::new(), String::new()),
-                          };
-                          let title = if is_status_word(&title) { String::new() } else { title };
-                          on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
+                            Some(Event::Run { title, model, provider, role, agent_name, .. }) => (title, model, provider, role, agent_name),
+                            _ => (title, String::new(), String::new(), String::new(), String::new()),
+                        };
+                        let title = if is_status_word(&title) { String::new() } else { title };
+                        on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
                                         eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets, model, provider, role, agent_name });
                     }
                 }
@@ -1366,9 +1385,30 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             self.screen_used = true;
             self.screen_missing = false;
             self.stream = None;
-            return self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
+            let again = self.claude_attempt(ctx, user, stable, dynamic, on, "\n\n(The screen tools were not available in your first attempt. They are started now: go on with the request.)");
+            return self.late_steers(ctx, again, stable, dynamic, on);
         }
-        first
+        self.late_steers(ctx, first, stable, dynamic, on)
+    }
+
+    /// Messages the person sent during the turn that no tool result took, because no tool ran after them, go on in the
+    /// same session as the next request. The tool loop of an endpoint does the same.
+    fn late_steers(&mut self, ctx: &Ctx, mut out: Result<String, String>, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event)) -> Result<String, String> {
+        for _ in 0..8 {
+            if out.is_err() || self.cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let refused = std::sync::Mutex::new(Vec::new());
+            let late = crate::livesteer::take_screened(ctx, &self.steer, &refused);
+            for why in refused.into_inner().unwrap_or_default() { on(Event::Notice(why)); }
+            if late.is_empty() {
+                break;
+            }
+            for msg in &late { on(Event::Steered(msg.clone())); }
+            self.inbox_block.clear();                 // the first request carried it
+            out = self.claude_attempt(ctx, &late.join("\n\n"), stable, dynamic, on, "");
+        }
+        out
     }
 
     /// The claude command keeps the history of its session itself and compacts it only near the end of its window. Above
@@ -1563,9 +1603,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Some(path) = &steer {
             servers["penelope"]["env"][crate::livesteer::FILE_ENV] = json!(path.to_string_lossy());
         }
+        let pump = steer.as_deref().and_then(|path| crate::livesteer::Pump::start(ctx, path, &self.steer)).map(|(pump, nonce)| {
+            parse.steer_nonce = nonce;
+            pump
+        });
         let cfg = json!({"mcpServers": servers}).to_string();
         let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-        cmd.args(["-p", &format!("{}{}", with_messages(&self.inbox_block_for(note), user), note), "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--mcp-config", &cfg]);
+        cmd.args(["-p", &format!("{}{}", with_messages(&self.inbox_block_for(note), &wrap_context(&crate::livesteer::hint(&parse.steer_nonce), user)), note), "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--mcp-config", &cfg]);
         cmd.args(&flags);
         if let Some(s) = &self.session {
             cmd.args(["--resume", s]);
@@ -1592,14 +1636,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             })
         });
         self.pid.store(child.id(), Ordering::SeqCst);
-        if let Some(path) = &steer {
-            parse.steer_nonce = crate::livesteer::begin_turn(path).unwrap_or_default();
-            crate::livesteer::flush(path, &self.steer);
-        }
         crate::timing::mark("claude spawned (per turn)", "");
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let line = match line { Ok(l) => l, Err(_) => break };
-            if let Some(path) = &steer { crate::livesteer::flush(path, &self.steer); }
             let v: Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(_) => { parse.seen = line; continue } };
             parse.feed(&v, on);
             if parse.tools_down() {
@@ -1616,7 +1655,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::timing::mark("claude result received", "");
         let _ = child.wait();
-        if let Some(path) = &steer { crate::livesteer::end_turn(path, &self.steer); }
+        for why in pump.map(|p| p.finish()).unwrap_or_default() { on(Event::Notice(why)); }
         self.pid.store(0, Ordering::SeqCst);
         if let Some(taint) = turn_file.as_deref().and_then(crate::gates::read_turn_file) {
             self.gate_taint = Some(taint);
@@ -1673,15 +1712,19 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let live = stream.live.clone().unwrap_or_default();
         // the steer file of this process: a new nonce for this turn, and the messages that wait go to the file now
         let steer = live.with_extension("steer");
-        parse.steer_nonce = crate::livesteer::begin_turn(&steer).unwrap_or_default();
-        crate::livesteer::flush(&steer, &self.steer);
+        let pump = crate::livesteer::Pump::start(ctx, &steer, &self.steer).map(|(pump, nonce)| {
+            parse.steer_nonce = nonce;
+            pump
+        });
         if !crate::gates::write_live_for(&live, &stream.nonce, self.live_seq, user, self.gate_taint.as_deref(), &session) {
             self.pid.store(0, Ordering::SeqCst);
             self.stream = None;
             return Err("cannot write the gates file for this turn. The turn is refused so that no old gate state applies.".to_string());
         }
         stream.drain_stale();                         // lines of the last turn that came late
-        let message = format!("{}{}", with_messages(&block, &wrap_context(dynamic, user)), note);
+        let hint = crate::livesteer::hint(&parse.steer_nonce);
+        let context = [dynamic, hint.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+        let message = format!("{}{}", with_messages(&block, &wrap_context(&context, user)), note);
         let mut failed = stream.send_user(&message).err();
         let mut ended = false;
         while failed.is_none() && !ended {
@@ -1692,7 +1735,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         break;                        // no answer without Penelope's tools: the process ends below
                     }
                     ended = v["type"] == "result" && parse.result.is_some();
-                      crate::livesteer::flush(&steer, &self.steer);
                 }
                 crate::claudecli::Next::TimedOut => failed = Some(format!("the claude command sent nothing for {} seconds. It was stopped.", idle.as_secs())),
                 crate::claudecli::Next::Closed => break,
@@ -1700,7 +1742,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::timing::mark("claude result received", "");
         self.pid.store(0, Ordering::SeqCst);
-        crate::livesteer::end_turn(&steer, &self.steer);
+        for why in pump.map(|p| p.finish()).unwrap_or_default() { on(Event::Notice(why)); }
         if let Some(taint) = stream.live.as_deref().and_then(|p| crate::gates::read_live_taint(p, &stream.nonce)) {
             self.gate_taint = Some(taint);
         }
@@ -1878,8 +1920,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
                 drawn.set(false);
                 let short = short_name(&call.name);
-                if short == "agent" { (*events.borrow_mut())(agent_start_card(&call.id, &call.args)); }
-                  (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: tool_detail(&call.args) });
+                for card in agent_start_cards(&short, &call.id, &call.args) { (*events.borrow_mut())(card); }
+                (*events.borrow_mut())(Event::ToolStart { id: call.id.clone(), name: short.clone(), detail: tool_detail(&call.args) });
                 crate::files::clear_edit_stat();
                 let sig = format!("{}\0{}", call.name, call.args);
                 let repeats = if *last_call_sig.borrow() == sig {
@@ -2080,6 +2122,22 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
+    }
+
+    #[test]
+    fn agents_spawn_gives_every_task_its_own_card() {
+        let input = json!({"tasks": [{"name": "ui-cards", "goal": "Fix bug 2", "role": "worker", "model": "weak"}, {"name": "ui-scroll", "goal": "Fix bug 6"}]});
+        assert_eq!(tool_detail(&input), "ui-cards, ui-scroll");
+        let mut parse = Parse::default();
+        let mut events: Vec<Event> = Vec::new();
+        let mut on = |e: Event| events.push(e);
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "s1", "name": "mcp__penelope__agents_spawn", "input": input}]}}), &mut on);
+        let cards: Vec<(String, String, String, String)> = events.iter().filter_map(|e| match e {
+            Event::Run { id, agent_name, role, model, .. } => Some((id.clone(), agent_name.clone(), role.clone(), model.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(cards, vec![("s1:1".into(), "ui-cards".into(), "worker".into(), "weak".into()), ("s1:2".into(), "ui-scroll".into(), String::new(), String::new())]);
+        assert!(agent_start_cards("scout", "x", &json!({"name": "a"})).is_empty());
     }
 
     #[test]
@@ -2286,6 +2344,70 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pflicht (Bug 10): a message sent while a tool runs reaches the running turn with the next tool result.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_sent_during_a_tool_reaches_the_running_claude_turn_once() {
+        // The stand-in plays the claude command and the MCP process of the lead: it takes the message out of the turn file.
+        const BODY: &str = r#"#!/bin/sh
+D="$(dirname "$0")"
+F=$(printf '%s' "$*" | tr -d '\n' | sed -n 's/.*PENELOPE_STEER_FILE":"\([^"]*\)".*/\1/p')
+play() {
+  printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"r1","name":"mcp__penelope__run","input":{"command":"make"}}],"usage":{}}}'
+  i=0
+  while [ $i -lt 100 ] && [ "$(wc -l < "$F")" -lt 2 ]; do sleep 0.1; i=$((i+1)); done
+  N=$(sed -n 1p "$F"); M=$(sed -n 2p "$F" | tr -d '"')
+  printf '%s\n' "$N" > "$F"
+  printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":"built\\n\\n[LIVE USER STEERING %s — SOFORT BEACHTEN]: %s"}]}}\n' "$N" "$M"
+  printf '%s\n' '{"type":"result","is_error":false,"result":"ok","session_id":"S1","usage":{"input_tokens":3,"output_tokens":1},"num_turns":1}'
+}
+case " $* " in *" -p "*) printf 'x\n' >> "$D/in.log"; play; exit 0;; esac
+while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; play; done
+"#;
+        for transport in ["stream", "per-turn"] {
+            let (mut ctx, dir) = fake_claude_with(&format!("steer-{}", transport), Some(BODY));
+            ctx.cfg["claude"]["transport"] = json!(transport);
+            let mut chat = Chat::new();
+            let queue = Arc::clone(&chat.steer);
+            let person = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                queue.lock().unwrap().push("Nutze Triangle".to_string());
+            });
+            let mut events = Vec::new();
+            assert_eq!(chat.turn_with(&ctx, "Build it please", "", &mut |e| events.push(e)).unwrap(), "ok");
+            person.join().unwrap();
+            let steered: Vec<&String> = events.iter().filter_map(|e| match e { Event::Steered(t) => Some(t), _ => None }).collect();
+            assert_eq!(steered, vec!["Nutze Triangle"], "{}", transport);
+            let end = events.iter().position(|e| matches!(e, Event::ToolEnd { summary, .. } if summary == "built")).expect("the tool result without the block");
+            assert!(events[..end].iter().any(|e| matches!(e, Event::Steered(_))), "inside the turn, with the tool result");
+            assert_eq!(lines(&dir, "in.log").len(), 1, "no second request: the turn took it ({})", transport);
+            assert!(chat.steer.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A message no tool result could take is not lost: it goes on in the same session as the next request.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_after_the_last_tool_goes_on_as_the_next_request() {
+        let (ctx, dir) = fake_claude("steer-late");
+        let mut chat = Chat::new();
+        let queue = Arc::clone(&chat.steer);
+        let (mut sent, mut steered) = (false, Vec::new());
+        let out = chat.turn_with(&ctx, "First request please answer", "", &mut |e| match e {
+            Event::Text(_) if !sent => { sent = true; queue.lock().unwrap().push("noch etwas".to_string()); }
+            Event::Steered(t) => steered.push(t),
+            _ => {}
+        });
+        assert_eq!(out.unwrap(), "ok");
+        assert_eq!(steered, vec!["noch etwas".to_string()]);
+        let input = lines(&dir, "in.log");
+        assert_eq!(input.len(), 2, "{:?}", input);
+        assert!(input[1].contains("noch etwas") && !input[1].contains("First request"), "{}", input[1]);
+        assert!(chat.steer.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_per_turn_transport_starts_a_process_for_each_turn() {
@@ -2296,7 +2418,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; reply; done
         chat.turn_with(&ctx, "Second request please answer", "", &mut |_| {}).unwrap();
         let args = spawns(&dir);
         assert_eq!(args.len(), 2);
-        assert!(args[0].contains("-p First request") && args[1].contains("--resume S1") && !args[1].contains("--input-format"), "{:?}", args);
+        assert!(args[0].contains("\nFirst request please answer") && args[0].contains(" -p ") && args[1].contains("--resume S1") && !args[1].contains("--input-format"), "{:?}", args);
         assert!(lines(&dir, "in.log").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

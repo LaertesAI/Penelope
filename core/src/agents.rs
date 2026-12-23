@@ -3262,6 +3262,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A name that still works is refused, a folder outside the work is refused, and a run that dies before its first
+    /// step leaves a journal that says failed.
+    #[test]
+    fn a_running_name_and_a_foreign_folder_are_refused_and_a_dead_run_is_closed() {
+        let mock = par_mock(2);          // the first request waits for a second one, so the first agent stays at work
+        let (dir, ctx) = par_ctx("taken", mock.addr);
+        let first = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "taken-one", "goal": "look at the file", "model": "mock-model-b"}]}));
+        assert!(first.starts_with("Started 1"), "{first}");
+        let again = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "taken-one", "goal": "look at the file"}]}));
+        assert!(again.starts_with("NOT started") && again.contains("still works"), "{again}");
+        let single = crate::tools::agent(&ctx, &json!({"name": "taken-one", "goal": "look at the file"}));
+        assert!(single.starts_with("NOT started"), "{single}");
+        let foreign = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "far", "goal": "look at it", "worktree": "/"}]}));
+        assert!(foreign.starts_with("NOT started") && foreign.contains("neither inside"), "{foreign}");
+        let missing = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "far", "goal": "look at it", "worktree": "no-such"}]}));
+        assert!(missing.starts_with("NOT started") && missing.contains("does not exist"), "{missing}");
+        crate::agentlive::close_failed(&ctx, "dead", "dead-1", "a goal", "it broke");
+        crate::agentlive::close_failed(&ctx, "dead", "dead-1", "a goal", "a second time");
+        let v = crate::agentlive::read(&ctx, "dead-1");
+        assert_eq!((v["state"].clone(), v["report"].clone()), (json!("failed"), json!("it broke")), "{v}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An unknown model is an error, and a batch with one bad task starts nothing.
     #[test]
     fn an_unknown_model_is_an_error_and_a_bad_batch_starts_nothing() {

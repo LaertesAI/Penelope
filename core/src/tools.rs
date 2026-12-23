@@ -2221,8 +2221,32 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     start_background(ctx, spec, None)
 }
 
+/// True while a background agent of this name still works.
+fn bg_running(name: &str) -> bool {
+    matches!(bg_agents().lock().unwrap_or_else(|e| e.into_inner()).get(name), Some(BgAgentStatus::Running { .. }))
+}
+
+fn name_taken(name: &str) -> String {
+    format!("NOT started. An agent '{}' still works. Read it with agent_replies(name: \"{}\"), or give the new one another name.", name, name)
+}
+
+/// The folder a task of agents_spawn works in: an existing folder inside the project or in a worktree of its repository.
+fn agent_folder(project: &std::path::Path, text: &str) -> Result<std::path::PathBuf, String> {
+    let given = std::path::Path::new(text);
+    let real = crate::files::real_target(&if given.is_absolute() { given.to_path_buf() } else { project.join(given) });
+    let project = crate::files::real_target(project);
+    if !real.is_dir() {
+        return Err(format!("the folder {} does not exist. Make the worktree first.", crate::pathguard::label(&real)));
+    }
+    if !real.starts_with(&project) && !crate::pathguard::same_work(&project, &real) {
+        return Err(format!("the folder {} is neither inside the project nor a worktree of its repository.", crate::pathguard::label(&real)));
+    }
+    Ok(real)
+}
+
 /// Starts one agent in the background under a journal id (`run_id`, None makes one). The text is for the orchestrator.
 pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<String>) -> String {
+    let run_id = run_id.unwrap_or_else(|| crate::agentlive::new_run_id(ctx, &spec.name));
     let bg_name = spec.name.clone();
     let bg_goal = spec.goal.clone();
     let bg_ctx = ctx.clone();
@@ -2233,6 +2257,9 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        if matches!(map.get(&bg_name), Some(BgAgentStatus::Running { .. })) {
+            return name_taken(&bg_name);
+        }
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: now });
     }
     let thread_name = bg_name.clone();
@@ -2241,7 +2268,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
         crate::ask::adopt_origin(origin);
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
-            match crate::agents::run_with_id(&bg_ctx, &spec, None, run_id.clone()) {
+            match crate::agents::run_with_id(&bg_ctx, &spec, None, Some(run_id.clone())) {
                 Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
                 Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
             }
@@ -2261,6 +2288,9 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
                 }
             }
         };
+        if let BgAgentStatus::Failed { error, .. } = &status {
+            crate::agentlive::close_failed(&bg_ctx, &thread_name, &run_id, &spec.goal, error);
+        }
         let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
         map.insert(thread_name, status);
     });
@@ -2296,12 +2326,18 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if !["orchestrator", "lead", "worker", "judge"].contains(&role) {
             return format!("NOT started. Task {}: role is orchestrator, lead, worker or judge.", no);
         }
-        let goal = task["goal"].as_str().unwrap_or("").trim().to_string();
+        if bg_running(&name) {
+            return name_taken(&name);
+        }
+        let mut goal = task["goal"].as_str().unwrap_or("").trim().to_string();
         if goal.len() < 3 {
             return format!("NOT started. Task {} ('{}') needs a goal of at least 3 characters.", no, name);
         }
-        if !task["worktree"].is_null() && task["worktree"].as_bool() != Some(false) {
-            return format!("NOT started. Task {} ('{}'): worktree is not supported for agents yet.", no, name);
+        if let Some(folder) = task["worktree"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
+            match agent_folder(ctx.root.parent().unwrap_or(&ctx.root), folder) {
+                Ok(path) => goal = format!("{}\n\nWork only in this folder and give it as cwd to every tool: {}", goal, path.display()),
+                Err(e) => return format!("NOT started. Task {} ('{}'): {}", no, name, e),
+            }
         }
         let model = task["model"].as_str().unwrap_or("").trim().to_string();
         let shown = if model.is_empty() {
@@ -2322,9 +2358,10 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
     let mut lines = Vec::new();
     for (spec, shown) in checked {
         let run_id = crate::agentlive::new_run_id(ctx, &spec.name);
-        lines.push(format!("- {} · run_id {} · model {} · provider {} · role {}", spec.name, run_id,
-            shown["model"].as_str().unwrap_or(""), crate::agentlive::provider_of(&shown), spec.role));
-        let _ = start_background(ctx, spec, Some(run_id));
+        let line = format!("- {} · run_id {} · model {} · provider {} · role {}", spec.name, run_id,
+            shown["model"].as_str().unwrap_or(""), crate::agentlive::provider_of(&shown), spec.role);
+        let answer = start_background(ctx, spec, Some(run_id));
+        lines.push(if answer.starts_with("NOT") { format!("- {}", answer) } else { line });
     }
     format!("Started {} agents in background (wait: false). Each answer names its run:\n{}\nRead them with agent_replies(name). None of them waits for this answer.", lines.len(), lines.join("\n"))
 }
