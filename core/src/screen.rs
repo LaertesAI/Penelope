@@ -724,7 +724,7 @@ pub fn confirm_gate_in(ctx: &Ctx, dir: &Path, actor: &Actor, code: &str, ask: &m
     let p = Pending { code: w.code, summary, risk: w.risk, reason: w.reason };
     if actor.autonomous && payment_like(&p) {
         write_answer(dir, "declined", &p.code);
-        return Err("NOT done. Agenten dürfen keine Käufe oder Überweisungen abschließen. Nothing was clicked. Tell the person and do not try another way.".to_string());
+        return Err("NOT done. Agents may not complete purchases or transfers. Nothing was clicked. Tell the person and do not try another way.".to_string());
     }
     if actor.autonomous && actor.kind == "agent" && send_like(&p) && crate::agents::mail_access(ctx, &actor.name) == "allow" {
         write_answer(dir, "approved", &p.code);
@@ -1683,14 +1683,14 @@ for line in sys.stdin:
         for risk in ["payment", "transfer"] {
             pending_in(&confirm, risk, "x");
             let said = confirm_gate_in(&ctx, &confirm, &agent("mailer"), "123456", never).unwrap_err();
-            assert!(said.contains("Agenten dürfen keine Käufe oder Überweisungen abschließen"), "{}", said);
+            assert!(said.contains("Agents may not complete purchases or transfers"), "{}", said);
             assert_eq!(fs::read_to_string(confirm.join("declined")).unwrap(), "123456");
             assert!(!confirm.join("approved").exists());
             fs::remove_file(confirm.join("declined")).unwrap();
         }
         // a click on a real screen with the risk word pay is a purchase too
         pending_in(&confirm, "desktop click", "risk word: buy");
-        assert!(confirm_gate_in(&ctx, &confirm, &Actor::factory("nightly"), "123456", never).unwrap_err().contains("keine Käufe"));
+        assert!(confirm_gate_in(&ctx, &confirm, &Actor::factory("nightly"), "123456", never).unwrap_err().contains("may not complete purchases"));
         fs::remove_file(confirm.join("declined")).unwrap();
         // sending messages: an agent with mail access allow is approved without a question
         pending_in(&confirm, "sending messages", "x");
@@ -1739,7 +1739,7 @@ for line in sys.stdin:
         remember_waiting(&confirm, Waiting { code: "654321".into(), risk: "payment".into(), reason: String::new() });
         fs::write(confirm.join("pending.json"), json!({"code": "654321", "summary": "Open the help", "risk": "", "reason": "mode ask"}).to_string()).unwrap();
         let said = confirm_gate_in(&ctx, &confirm, &agent("mailer"), "654321", never).unwrap_err();
-        assert!(said.contains("keine Käufe"), "{}", said);
+        assert!(said.contains("may not complete purchases"), "{}", said);
         let _ = fs::remove_dir_all(&dir);
     }
 

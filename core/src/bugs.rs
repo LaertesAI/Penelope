@@ -10,6 +10,7 @@
 //! (a pull request exists), `no_fix` (cause found, no safe fix), `failed` (the run broke) and `skipped` (hourly limit).
 //! Reports from the person are queued at once. An interface error is queued at its second sighting, so a single
 //! glitch never starts a model run.
+use crate::i18n::{current, pick};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -97,7 +98,7 @@ pub fn get(id: &str) -> Option<Value> {
 pub fn report(text: &str, source: &str, context: &Value) -> Result<Value, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err("Beschreibe den Fehler: /error WAS PASSIERT IST".to_string());
+        return Err(pick(current(), "Describe the bug: /error WHAT HAPPENED", "Beschreibe den Fehler: /error WAS PASSIERT IST", "Describe el error: /error QUÉ HA PASADO").to_string());
     }
     let source = if source == "auto" { "auto" } else { "person" };
     let text = clip(&crate::privacy::mask(text).0, TEXT_MAX);
@@ -141,31 +142,53 @@ pub fn report(text: &str, source: &str, context: &Value) -> Result<Value, String
 /// One line for the chat after a report.
 pub fn receipt(entry: &Value) -> String {
     let id = entry["id"].as_str().unwrap_or("?");
+    let lang = current();
     match entry["state"].as_str() {
-        Some("watch") => format!("Fehler #{} notiert. Beim zweiten Auftreten repariert ihn Argos.", id),
-        Some("working") => format!("Fehler #{} ist schon bei Argos in Arbeit ({}× gemeldet).", id, entry["seen"].as_u64().unwrap_or(1)),
-        _ if !runner_ready() => format!(
-            "Fehler #{} gespeichert. Argos ist noch nicht eingerichtet: agents/argos/install.sh im Penelope-Repo ausführen.",
-            id
+        Some("watch") => pick(
+            lang,
+            format!("Bug #{} noted. Argos repairs it when it shows up a second time.", id),
+            format!("Fehler #{} notiert. Beim zweiten Auftreten repariert ihn Argos.", id),
+            format!("Error #{} anotado. Argos lo repara cuando aparezca por segunda vez.", id),
         ),
-        _ => format!("Fehler #{} an Argos gegeben. Er sucht die Ursache in eigenen Worktrees und öffnet einen PR, du kannst weiterarbeiten.", id),
+        Some("working") => {
+            let seen = entry["seen"].as_u64().unwrap_or(1);
+            pick(
+                lang,
+                format!("Argos already works on bug #{} (reported {}×).", id, seen),
+                format!("Fehler #{} ist schon bei Argos in Arbeit ({}× gemeldet).", id, seen),
+                format!("Argos ya trabaja en el error #{} (notificado {}×).", id, seen),
+            )
+        }
+        _ if !runner_ready() => pick(
+            lang,
+            format!("Bug #{} stored. Argos is not set up yet: run agents/argos/install.sh in the Penelope repo.", id),
+            format!("Fehler #{} gespeichert. Argos ist noch nicht eingerichtet: agents/argos/install.sh im Penelope-Repo ausführen.", id),
+            format!("Error #{} guardado. Argos aún no está configurado: ejecuta agents/argos/install.sh en el repositorio de Penelope.", id),
+        ),
+        _ => pick(
+            lang,
+            format!("Bug #{} given to Argos. It looks for the cause in worktrees of its own and opens a PR, you can keep working.", id),
+            format!("Fehler #{} an Argos gegeben. Er sucht die Ursache in eigenen Worktrees und öffnet einen PR, du kannst weiterarbeiten.", id),
+            format!("Error #{} entregado a Argos. Busca la causa en sus propios worktrees y abre un PR; puedes seguir trabajando.", id),
+        ),
     }
 }
 
 /// The reports as a short text list for `/error` without text and `penelope error list`.
 pub fn list_text(limit: usize) -> String {
     let all = list();
+    let lang = current();
     if all.is_empty() {
-        return "Keine Fehlermeldungen. /error TEXT meldet einen.".to_string();
+        return pick(lang, "No bug reports. /error TEXT files one.", "Keine Fehlermeldungen. /error TEXT meldet einen.", "No hay informes de errores. /error TEXTO envía uno.").to_string();
     }
     let word = |s: &str| match s {
-        "watch" => "beobachtet",
-        "queued" => "wartet",
-        "working" => "in Arbeit",
-        "fixed" => "PR offen",
-        "no_fix" => "kein sicherer Fix",
-        "failed" => "gescheitert",
-        "skipped" => "Stundenlimit",
+        "watch" => pick(lang, "watched", "beobachtet", "en observación"),
+        "queued" => pick(lang, "waiting", "wartet", "en espera"),
+        "working" => pick(lang, "in progress", "in Arbeit", "en curso"),
+        "fixed" => pick(lang, "PR open", "PR offen", "PR abierto"),
+        "no_fix" => pick(lang, "no safe fix", "kein sicherer Fix", "sin arreglo seguro"),
+        "failed" => pick(lang, "failed", "gescheitert", "fallido"),
+        "skipped" => pick(lang, "hourly limit", "Stundenlimit", "límite por hora"),
         _ => "?",
     };
     let mut out = String::new();
@@ -231,11 +254,18 @@ mod tests {
     }
 
     #[test]
-    fn the_list_names_states_in_german() {
+    fn the_list_and_the_receipt_follow_the_language() {
+        use crate::i18n::{set_test_lang, Lang};
         with_dir(|| {
-            report("Fork springt in den falschen Chat", "person", &json!({})).unwrap();
-            let text = list_text(10);
-            assert!(text.contains("wartet") && text.contains("Fork springt"), "{}", text);
+            assert_eq!(list_text(10), "No bug reports. /error TEXT files one.");
+            let r = report("Fork opens the wrong chat", "person", &json!({})).unwrap();
+            for (lang, state, noun) in [(Lang::En, "waiting", "Bug #"), (Lang::De, "wartet", "Fehler #"), (Lang::Es, "en espera", "Error #")] {
+                set_test_lang(Some(lang));
+                let (text, receipt) = (list_text(10), receipt(&r));
+                set_test_lang(None);
+                assert!(text.contains(state) && text.contains("Fork opens"), "{:?}: {}", lang, text);
+                assert!(receipt.starts_with(noun), "{:?}: {}", lang, receipt);
+            }
         });
     }
 }

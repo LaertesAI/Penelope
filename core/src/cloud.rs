@@ -590,6 +590,17 @@ pub struct AccountSession {
     pub site: String,
 }
 
+/// The closing line of `penelope login laertes`: account, plan and server.
+pub fn signed_in_line(session: &AccountSession, lang: Lang) -> String {
+    let (email, plan, site) = (&session.email, &session.plan, &session.site);
+    pick(
+        lang,
+        format!("laertes: signed in as {} · plan: {} · {}", email, plan, site),
+        format!("laertes: angemeldet als {} · Plan: {} · {}", email, plan, site),
+        format!("laertes: sesión iniciada como {} · plan: {} · {}", email, plan, site),
+    )
+}
+
 /// Progress milestones reported while signing into a Laertes account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginStep {
@@ -753,7 +764,13 @@ fn persist_account_login(
     use_auth_store: bool,
 ) -> Result<(), String> {
     if !valid_customer_token(token) {
-        return Err("Der Server hat ein ungültiges Desktop-/Kunden-Token zurückgegeben.".to_string());
+        return Err(pick(
+            crate::i18n::of(&ctx.cfg),
+            "The server returned an invalid desktop or customer token.",
+            "Der Server hat ein ungültiges Desktop-/Kunden-Token zurückgegeben.",
+            "El servidor devolvió un token de escritorio o de cliente no válido.",
+        )
+        .to_string());
     }
     let save_url = if base == DEFAULT_URL && read_file_url(key_path).is_none() { None } else { Some(base) };
     write_key_file_with_url(key_path, token, save_url)?;
@@ -803,8 +820,16 @@ fn login_oauth_with(
     open_fn: &dyn Fn(&str) -> Result<(), String>,
     mut on_step: impl FnMut(LoginStep),
 ) -> Result<AccountSession, String> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("Lokaler Callback-Port auf 127.0.0.1 konnte nicht geöffnet werden: {}", e))?;
+    let lang = crate::i18n::of(&ctx.cfg);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
+        let what = pick(
+            lang,
+            "The local callback port on 127.0.0.1 could not be opened",
+            "Lokaler Callback-Port auf 127.0.0.1 konnte nicht geöffnet werden",
+            "No se pudo abrir el puerto local de callback en 127.0.0.1",
+        );
+        format!("{}: {}", what, e)
+    })?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
     on_step(LoginStep::PreparingCallback { redirect_uri: redirect_uri.clone() });
@@ -833,13 +858,16 @@ fn login_oauth_with(
     if let Some(err) = crate::mcpauth::query_value(&pairs, "error") {
         let desc = crate::mcpauth::query_value(&pairs, "error_description").unwrap_or("");
         if err == "access_denied" {
-            return Err("Anmeldung im Browser abgebrochen.".to_string());
+            return Err(pick(lang, "The sign-in was cancelled in the browser.", "Anmeldung im Browser abgebrochen.", "El inicio de sesión se canceló en el navegador.").to_string());
         }
-        return Err(if desc.is_empty() { format!("OAuth-Fehler: {}", err) } else { format!("{} ({})", desc, err) });
+        return Err(if desc.is_empty() { format!("{}: {}", pick(lang, "OAuth error", "OAuth-Fehler", "Error de OAuth"), err) } else { format!("{} ({})", desc, err) });
     }
     let code = crate::mcpauth::query_value(&pairs, "code")
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| "Browser-Antwort enthält keinen Autorisierungscode.".to_string())?
+        .ok_or_else(|| {
+            pick(lang, "The browser answer has no authorization code.", "Browser-Antwort enthält keinen Autorisierungscode.", "La respuesta del navegador no contiene un código de autorización.")
+                .to_string()
+        })?
         .to_string();
 
     on_step(LoginStep::ExchangingCode);
@@ -988,7 +1016,13 @@ pub fn login_device(_ctx: &Ctx) -> Result<String, String> {
 
 fn verify_token_at(base: &str, token: &str) -> Result<AccountSession, String> {
     if !valid_customer_token(token) {
-        return Err("gespeicherter Token hat kein gültiges Format (lae_... oder pen_desk_...)".to_string());
+        return Err(pick(
+            crate::i18n::current(),
+            "the stored token has no valid format (lae_... or pen_desk_...)",
+            "gespeicherter Token hat kein gültiges Format (lae_... oder pen_desk_...)",
+            "el token guardado no tiene un formato válido (lae_... o pen_desk_...)",
+        )
+        .to_string());
     }
     let body = if valid_desktop_token(token) {
         call("GET", &format!("{}/api/desktop/me", base), Some(token), None).map_err(|e| explain(&e))?
@@ -1001,7 +1035,15 @@ fn verify_token_at(base: &str, token: &str) -> Result<AccountSession, String> {
 /// Verifies the stored Laertes token (`cloud.json`, env, or `auth::get("laertes")`) against the backend.
 pub fn verify_laertes_token(ctx: &Ctx) -> Result<AccountSession, String> {
     let token = customer_token()
-        .ok_or_else(|| "kein Laertes-Token gespeichert — `penelope login laertes` ausführen".to_string())?;
+        .ok_or_else(|| {
+            pick(
+                crate::i18n::of(&ctx.cfg),
+                "no Laertes token stored. Run `penelope login laertes`",
+                "kein Laertes-Token gespeichert. `penelope login laertes` ausführen",
+                "no hay ningún token de Laertes guardado. Ejecuta `penelope login laertes`",
+            )
+            .to_string()
+        })?;
     let base = check_url(&site_url(ctx, None))?;
     verify_token_at(&base, &token)
 }
@@ -1018,7 +1060,7 @@ pub fn logout_account(ctx: &mut Ctx) -> Result<String, String> {
     let _ = std::fs::remove_file(&path);
     let _ = crate::auth::remove("laertes");
     let _ = save_onboarding_at(&crate::platform::penelope_home(), ctx, "", "", "", "", &base);
-    Ok(format!("laertes: Konto abgemeldet{}\n", remote_note))
+    Ok(format!("laertes: {}{}\n", pick(crate::i18n::of(&ctx.cfg), "signed out", "Konto abgemeldet", "sesión cerrada"), remote_note))
 }
 
 pub fn whoami(_ctx: &Ctx) -> Result<String, String> {

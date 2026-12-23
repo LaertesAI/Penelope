@@ -11,6 +11,7 @@
 //! limits, and a limit that is reached stops the run instead of being ignored.
 
 use crate::config::Ctx;
+use crate::i18n::{current, pick};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -483,21 +484,42 @@ fn detect_desktop_backends() -> Vec<String> {
 /// Pure capacity evaluator so both live hardware checks and unit tests share the exact same gate.
 pub fn evaluate_desktop_capacity(cpu_cores: usize, ram_total_gb: f64, ram_free_gb: f64, backends: &[String]) -> Value {
     let cap = if ram_total_gb >= 32.0 { 6 } else { 4 };
+    let lang = current();
     let (max_desktops, tier, reason) = if backends.is_empty() {
-        (0usize, "unsupported", "Kein Virtual-Desktop-Backend gefunden (z. B. Browser-Sandbox, Docker oder Xvfb).".to_string())
+        (0usize, "unsupported", pick(
+            lang,
+            "No virtual desktop backend found (for example a browser sandbox, Docker or Xvfb).",
+            "Kein Virtual-Desktop-Backend gefunden (z. B. Browser-Sandbox, Docker oder Xvfb).",
+            "No se encontró ningún backend de escritorio virtual (por ejemplo sandbox de navegador, Docker o Xvfb).",
+        ).to_string())
     } else if cpu_cores < 4 || ram_total_gb < 8.0 {
-        (0usize, "unsupported", format!("System unter Mindestgrenze ({} Kerne, {:.1} GB RAM; benötigt mind. 4 Kerne und 8 GB RAM).", cpu_cores, ram_total_gb))
+        (0usize, "unsupported", pick(
+            lang,
+            format!("System below the minimum ({} cores, {:.1} GB RAM; needs at least 4 cores and 8 GB RAM).", cpu_cores, ram_total_gb),
+            format!("System unter Mindestgrenze ({} Kerne, {:.1} GB RAM; benötigt mind. 4 Kerne und 8 GB RAM).", cpu_cores, ram_total_gb),
+            format!("Sistema por debajo del mínimo ({} núcleos, {:.1} GB de RAM; necesita al menos 4 núcleos y 8 GB de RAM).", cpu_cores, ram_total_gb),
+        ))
     } else if ram_free_gb < 3.0 {
-        (0usize, "unsupported", format!("Zu wenig freier RAM ({:.1} GB frei; benötigt mind. 3.0 GB frei für einen virtuellen Agent-Desktop).", ram_free_gb))
+        (0usize, "unsupported", pick(
+            lang,
+            format!("Too little free RAM ({:.1} GB free; a virtual agent desktop needs at least 3.0 GB free).", ram_free_gb),
+            format!("Zu wenig freier RAM ({:.1} GB frei; benötigt mind. 3.0 GB frei für einen virtuellen Agent-Desktop).", ram_free_gb),
+            format!("Muy poca RAM libre ({:.1} GB libres; un escritorio virtual de agente necesita al menos 3.0 GB libres).", ram_free_gb),
+        ))
     } else {
         let by_ram = ((ram_free_gb - 2.0) / 2.0).floor().max(1.0) as usize;
         let by_cpu = ((cpu_cores.saturating_sub(2)) / 2).max(1);
         let max_d = by_ram.min(by_cpu).min(cap);
         let tier = if max_d >= 4 { "workstation" } else if max_d >= 2 { "standard" } else { "light" };
-        let reason = format!(
-            "{} Kerne, {:.1} GB RAM ({:.1} GB frei), Backends: {} → bis zu {} virtuelle{} Agent-Desktop{} tragbar.",
-            cpu_cores, ram_total_gb, ram_free_gb, backends.join(", "), max_d,
-            if max_d == 1 { "r" } else { "" }, if max_d == 1 { "" } else { "s" }
+        let (one, names) = (max_d == 1, backends.join(", "));
+        let reason = pick(
+            lang,
+            format!("{} cores, {:.1} GB RAM ({:.1} GB free), backends: {} → room for up to {} virtual agent desktop{}.",
+                    cpu_cores, ram_total_gb, ram_free_gb, names, max_d, if one { "" } else { "s" }),
+            format!("{} Kerne, {:.1} GB RAM ({:.1} GB frei), Backends: {} → bis zu {} virtuelle{} Agent-Desktop{} tragbar.",
+                    cpu_cores, ram_total_gb, ram_free_gb, names, max_d, if one { "r" } else { "" }, if one { "" } else { "s" }),
+            format!("{} núcleos, {:.1} GB de RAM ({:.1} GB libres), backends: {} → hasta {} escritorio{} virtual{} de agente.",
+                    cpu_cores, ram_total_gb, ram_free_gb, names, max_d, if one { "" } else { "s" }, if one { "" } else { "es" }),
         );
         (max_d, tier, reason)
     };
@@ -650,12 +672,22 @@ pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value
     let mut all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let idx = all.iter().position(|a| a["name"].as_str() == Some(name)).ok_or_else(|| format!("no stored agent '{}'", name))?;
     if all[idx]["archived"].as_bool().unwrap_or(false) && enabled {
-        return Err(format!("Agent '{}' ist archiviert. Bitte zuerst wiederherstellen.", name));
+        return Err(pick(
+            crate::i18n::of(&ctx.cfg),
+            format!("Agent '{}' is archived. Restore it first: penelope agents unarchive {}.", name, name),
+            format!("Agent '{}' ist archiviert. Bitte zuerst wiederherstellen: penelope agents unarchive {}.", name, name),
+            format!("El agente '{}' está archivado. Restáuralo primero: penelope agents unarchive {}.", name, name),
+        ));
     }
     let cap = probe_desktop_capacity(ctx);
     if enabled {
         if !cap["can_host"].as_bool().unwrap_or(false) {
-            return Err(format!("System-Test nicht bestanden: {}", cap["reason"].as_str().unwrap_or("zu wenig Ressourcen")));
+            let lang = crate::i18n::of(&ctx.cfg);
+            return Err(format!(
+                "{}: {}",
+                pick(lang, "System test not passed", "System-Test nicht bestanden", "Prueba del sistema no superada"),
+                cap["reason"].as_str().unwrap_or(pick(lang, "too few resources", "zu wenig Ressourcen", "recursos insuficientes"))
+            ));
         }
         let max_d = cap["max_virtual_desktops"].as_u64().unwrap_or(0) as usize;
         let already = all[idx]["virtual_desktop"].as_bool().unwrap_or(false);
@@ -663,7 +695,12 @@ pub fn set_virtual_desktop(ctx: &Ctx, name: &str, enabled: bool) -> Result<Value
             .filter(|(i, a)| *i != idx && !a["archived"].as_bool().unwrap_or(false) && a["virtual_desktop"].as_bool().unwrap_or(false))
             .count();
         if !already && active_other >= max_d {
-            return Err(format!("Kapazitätslimit erreicht: bereits {}/{} virtuelle Agent-Desktops aktiv.", active_other, max_d));
+            return Err(pick(
+                crate::i18n::of(&ctx.cfg),
+                format!("Capacity limit reached: {}/{} virtual agent desktops are already active.", active_other, max_d),
+                format!("Kapazitätslimit erreicht: bereits {}/{} virtuelle Agent-Desktops aktiv.", active_other, max_d),
+                format!("Límite de capacidad alcanzado: ya hay {}/{} escritorios virtuales de agente activos.", active_other, max_d),
+            ));
         }
         let desk_dir = ctx.root.join("agents").join("desktops").join(name);
         fs::create_dir_all(desk_dir.join("profile")).map_err(|e| format!("cannot create desktop profile: {}", e))?;

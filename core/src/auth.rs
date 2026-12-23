@@ -9,6 +9,7 @@
 //! override a login for one session.
 
 use crate::config::Ctx;
+use crate::i18n::pick;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -253,6 +254,7 @@ pub fn login(provider: &str) -> Result<String, String> {
     if p.kind == "laertes" {
         let root = crate::config::find_root(None);
         let mut ctx = crate::config::load(&root);
+        let lang = crate::i18n::of(&ctx.cfg);
         let no_browser = std::env::var("NO_BROWSER").ok().map(|v| matches!(v.trim(), "1" | "true" | "yes")).unwrap_or(false);
         let linux_headless = cfg!(target_os = "linux")
             && std::env::var("DISPLAY").ok().map(|v| v.trim().is_empty()).unwrap_or(true)
@@ -262,24 +264,29 @@ pub fn login(provider: &str) -> Result<String, String> {
                 &mut ctx,
                 None,
                 None,
-                |uri, code| eprintln!("Im Browser öffnen: {}\nGerätecode: {}", uri, code),
+                |uri, code| {
+                    let (open, enter) = pick(lang, ("Open in your browser", "Device code"), ("Im Browser öffnen", "Gerätecode"),
+                                             ("Abre en el navegador", "Código de dispositivo"));
+                    eprintln!("{}: {}\n{}: {}", open, uri, enter, code);
+                },
                 || {},
             )?
         } else {
             crate::cloud::login_oauth(&mut ctx, None, std::time::Duration::from_secs(300), None, |step| match step {
                 crate::cloud::LoginStep::OpeningBrowser { authorize_url } => {
-                    eprintln!("laertes: Browser öffnet sich für die Anmeldung:\n{}", authorize_url);
+                    let line = pick(lang, "the browser opens for the sign-in", "Browser öffnet sich für die Anmeldung", "el navegador se abre para iniciar sesión");
+                    eprintln!("laertes: {}:\n{}", line, authorize_url);
                 }
                 crate::cloud::LoginStep::WaitingForBrowser => {
-                    eprintln!("laertes: warte auf Bestätigung im Browser …");
+                    eprintln!("laertes: {}", pick(lang, "waiting for confirmation in the browser …", "warte auf Bestätigung im Browser …", "esperando la confirmación en el navegador …"));
                 }
                 crate::cloud::LoginStep::ExchangingCode => {
-                    eprintln!("laertes: tausche Code gegen Sitzungs-Token …");
+                    eprintln!("laertes: {}", pick(lang, "exchanging the code for a session token …", "tausche Code gegen Sitzungs-Token …", "cambiando el código por un token de sesión …"));
                 }
                 _ => {}
             })?
         };
-        return Ok(format!("laertes: angemeldet als {} · Plan: {} · {}", session.email, session.plan, session.site));
+        return Ok(crate::cloud::signed_in_line(&session, lang));
     }
     if p.key_env.is_empty() {
         return Err(format!("{} takes no API key.", p.name));

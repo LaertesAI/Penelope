@@ -5,6 +5,7 @@
 
 use penelope_core::cloud::{self, AccountSession, LoginStep};
 use penelope_core::config::Ctx;
+use penelope_core::i18n::{self, pick, Lang};
 use penelope_core::release::{self, Refusal};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::crossterm::terminal;
@@ -110,10 +111,11 @@ fn render_gate_lines(
     error: Option<&str>,
     color: bool,
     cols: usize,
+    lang: Lang,
 ) -> Vec<String> {
     let w = cols.min(72);
     let inner = w.saturating_sub(2);
-    let title = format!(" {} Penelope · Laertes Konto ", glyph);
+    let title = format!(" {} Penelope · {} ", glyph, pick(lang, "Laertes account", "Laertes Konto", "Cuenta de Laertes"));
     let top = format!(
         "╭─{}{}",
         style(&title, "1;38;2;217;158;96", color),
@@ -124,12 +126,20 @@ fn render_gate_lines(
     lines.push(top);
     lines.push(format!(
         "  {} {}",
-        style("Server:", "2", color),
+        style(pick(lang, "Server:", "Server:", "Servidor:"), "2", color),
         style(&clip_plain(site, inner.saturating_sub(11)), "36", color)
     ));
     let options = [
-        ("1", "Mit Laertes-Konto anmelden", "Browser-OAuth PKCE · empfohlen"),
-        ("2", "Mit Einmalcode anmelden", "Gerätecode für SSH / Headless"),
+        (
+            "1",
+            pick(lang, "Sign in with Laertes account", "Mit Laertes-Konto anmelden", "Entrar con tu cuenta de Laertes"),
+            pick(lang, "Browser OAuth PKCE · recommended", "Browser-OAuth PKCE · empfohlen", "OAuth PKCE · recomendado"),
+        ),
+        (
+            "2",
+            pick(lang, "Sign in with one-time code", "Mit Einmalcode anmelden", "Entrar con código de un solo uso"),
+            pick(lang, "device code for SSH / headless", "Gerätecode für SSH / Headless", "para SSH / sin pantalla"),
+        ),
     ];
     for (idx, (num, label, hint)) in options.iter().enumerate() {
         let active = idx == selected;
@@ -143,18 +153,88 @@ fn render_gate_lines(
     if let Some(err) = error {
         lines.push(format!("  {}", style(&clip_plain(&format!("! {}", err), inner.saturating_sub(3)), "1;31", color)));
     } else {
-        lines.push(format!(
-            "  {}",
-            style(&clip_plain("↑↓ / 1-2 wählen · Enter starten · u Server-URL · Esc abbrechen", inner.saturating_sub(3)), "2", color)
-        ));
+        let keys = pick(
+            lang,
+            "↑↓ / 1-2 choose · Enter start · u server URL · Esc cancel",
+            "↑↓ / 1-2 wählen · Enter starten · u Server-URL · Esc abbrechen",
+            "↑↓ / 1-2 elegir · Enter iniciar · u URL del servidor · Esc cancelar",
+        );
+        lines.push(format!("  {}", style(&clip_plain(keys, inner.saturating_sub(3)), "2", color)));
     }
     lines.push(bottom);
     lines
 }
 
-fn prompt_site_url(current: &str) -> Option<String> {
+/// The progress block of the browser sign-in. `stage`: 0 callback, 1 browser waiting, 2 exchanging, 3 done.
+fn render_oauth_lines(stage: u8, spin: &str, color: bool, cols: usize, lang: Lang) -> Vec<String> {
+    let mark = |done_at: u8, active_at: u8| -> String {
+        if stage >= done_at {
+            style("✓", "1;32", color)
+        } else if stage == active_at {
+            style(spin, "1;36", color)
+        } else {
+            style("·", "2", color)
+        }
+    };
+    let title = pick(lang, "Laertes browser sign-in", "Laertes Browser-Anmeldung", "Inicio de sesión de Laertes en el navegador");
+    let keys = pick(
+        lang,
+        "[d] device code instead · [Esc] cancel",
+        "[d] Gerätecode stattdessen · [Esc] abbrechen",
+        "[d] usar código de dispositivo · [Esc] cancelar",
+    );
+    vec![
+        format!("  {} {}", style("◈", "1;38;2;217;158;96", color), style(title, "1;97", color)),
+        format!("  {} {}", mark(1, 0), pick(lang, "Local PKCE callback ready", "Lokaler PKCE-Callback bereit", "Callback PKCE local listo")),
+        format!(
+            "  {} {}",
+            mark(2, 1),
+            pick(lang, "Waiting for confirmation in the browser …", "Warte auf Bestätigung im Browser …", "Esperando la confirmación en el navegador …")
+        ),
+        format!(
+            "  {} {}",
+            mark(3, 2),
+            pick(lang, "Check & store the session token", "Sitzungs-Token prüfen & sichern", "Comprobar y guardar el token de sesión")
+        ),
+        format!("  {}", style(&clip_plain(keys, cols.saturating_sub(4)), "2", color)),
+    ]
+}
+
+/// The progress block of the device-code sign-in. An empty `user_code` means the server has not sent one yet.
+fn render_device_lines(verify_uri: &str, user_code: &str, spin: &str, color: bool, cols: usize, lang: Lang) -> Vec<String> {
+    let title = pick(lang, "Laertes device code sign-in", "Laertes Gerätecode-Anmeldung", "Inicio de sesión de Laertes con código");
+    let mut rows = vec![format!("  {} {}", style(spin, "1;38;2;217;158;96", color), style(title, "1;97", color))];
+    if user_code.is_empty() {
+        rows.push(format!("  {}", pick(lang, "Requesting a code …", "Code wird angefordert …", "Solicitando un código …")));
+        rows.push(String::new());
+    } else {
+        rows.push(format!("  URL:  {}", style(&clip_plain(verify_uri, cols.saturating_sub(10)), "36", color)));
+        rows.push(format!("  {} {}", pick(lang, "Code:", "Code:", "Código:"), style(user_code, "1;38;2;217;158;96", color)));
+    }
+    let keys = pick(
+        lang,
+        "The confirmation is detected automatically · [Esc] cancel",
+        "Bestätigung wird automatisch erkannt · [Esc] abbrechen",
+        "La confirmación se detecta sola · [Esc] cancelar",
+    );
+    rows.push(format!("  {}", style(keys, "2", color)));
+    rows
+}
+
+/// The line after a successful sign-in: account and plan.
+fn connected_line(session: &AccountSession, lang: Lang) -> String {
+    let (email, plan) = (&session.email, &session.plan);
+    pick(
+        lang,
+        format!("Connected as {} · plan: {}", email, plan),
+        format!("Verbunden als {} · Plan: {}", email, plan),
+        format!("Conectado como {} · plan: {}", email, plan),
+    )
+}
+
+fn prompt_site_url(current: &str, lang: Lang) -> Option<String> {
     println!();
-    print!("Laertes Server-URL [{}]: ", current);
+    print!("{} [{}]: ", pick(lang, "Laertes server URL", "Laertes Server-URL", "URL del servidor de Laertes"), current);
     let _ = std::io::stdout().flush();
     let mut buf = String::new();
     if std::io::stdin().lock().read_line(&mut buf).is_err() {
@@ -177,10 +257,7 @@ fn celebrate_connected(ctx: &Ctx, session: &AccountSession, color: bool) {
             "  {} {}",
             style(g, "1;32", color),
             style(
-                &clip_plain(
-                    &format!("Verbunden als {} · Plan: {}", session.email, session.plan),
-                    cols.saturating_sub(6),
-                ),
+                &clip_plain(&connected_line(session, i18n::of(&ctx.cfg)), cols.saturating_sub(6)),
                 "1;97",
                 color
             )
@@ -206,6 +283,7 @@ enum OAuthUiEvent {
 fn run_oauth_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<AccountSession, String> {
     let color = color_enabled();
     let reduced = reduced_motion(ctx);
+    let lang = i18n::of(&ctx.cfg);
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<OAuthUiEvent>();
     let mut worker_ctx = ctx.clone();
@@ -249,7 +327,7 @@ fn run_oauth_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acco
                         let _ = write!(
                             std::io::stdout(),
                             "\r  {} {}\r\n",
-                            style("Browser-Link:", "2", color),
+                            style(pick(lang, "Browser link:", "Browser-Link:", "Enlace del navegador:"), "2", color),
                             authorize_url
                         );
                         let _ = std::io::stdout().flush();
@@ -287,22 +365,7 @@ fn run_oauth_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acco
 
         let spin = if reduced { "·" } else { SPINNER[tick % SPINNER.len()] };
         let cols = term_cols().min(72);
-        let mark = |done_at: u8, active_at: u8| -> String {
-            if stage >= done_at {
-                style("✓", "1;32", color)
-            } else if stage == active_at {
-                style(spin, "1;36", color)
-            } else {
-                style("·", "2", color)
-            }
-        };
-        let rows = vec![
-            format!("  {} {}", style("◈", "1;38;2;217;158;96", color), style("Laertes Browser-Anmeldung", "1;97", color)),
-            format!("  {} Lokaler PKCE-Callback bereit", mark(1, 0)),
-            format!("  {} Warte auf Bestätigung im Browser …", mark(2, 1)),
-            format!("  {} Sitzungs-Token prüfen & sichern", mark(3, 2)),
-            format!("  {}", style(&clip_plain("[d] Gerätecode stattdessen · [Esc] abbrechen", cols.saturating_sub(4)), "2", color)),
-        ];
+        let rows = render_oauth_lines(stage, spin, color, cols, lang);
         prev = draw_block(&rows, prev);
         tick = tick.wrapping_add(1);
 
@@ -329,6 +392,7 @@ enum DeviceUiEvent {
 fn run_device_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<AccountSession, String> {
     let color = color_enabled();
     let reduced = reduced_motion(ctx);
+    let lang = i18n::of(&ctx.cfg);
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<DeviceUiEvent>();
     let mut worker_ctx = ctx.clone();
@@ -387,19 +451,7 @@ fn run_device_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acc
 
         let spin = if reduced { "·" } else { ORB_FRAMES[tick % ORB_FRAMES.len()] };
         let cols = term_cols().min(72);
-        let mut rows = vec![format!(
-            "  {} {}",
-            style(spin, "1;38;2;217;158;96", color),
-            style("Laertes Gerätecode-Anmeldung", "1;97", color)
-        )];
-        if user_code.is_empty() {
-            rows.push("  Code wird angefordert …".to_string());
-            rows.push(String::new());
-        } else {
-            rows.push(format!("  URL:  {}", style(&clip_plain(&verify_uri, cols.saturating_sub(10)), "36", color)));
-            rows.push(format!("  Code: {}", style(&user_code, "1;38;2;217;158;96", color)));
-        }
-        rows.push(format!("  {}", style("Bestätigung wird automatisch erkannt · [Esc] abbrechen", "2", color)));
+        let rows = render_device_lines(&verify_uri, &user_code, spin, color, cols, lang);
         prev = draw_block(&rows, prev);
         tick = tick.wrapping_add(1);
 
@@ -418,6 +470,7 @@ fn run_device_animated(ctx: &mut Ctx, site_override: Option<&str>) -> Result<Acc
 pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), String> {
     let color = color_enabled();
     let reduced = reduced_motion(ctx);
+    let lang = i18n::of(&ctx.cfg);
     let mut site_override = initial_site.map(str::to_string);
     let mut selected = 0usize;
     let mut error: Option<String> = None;
@@ -434,7 +487,7 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
 
         let mut prev = 0usize;
         for glyph in if reduced { &["◈"][..] } else { INTRO_GLYPHS } {
-            let lines = render_gate_lines(&active_site, selected, glyph, error.as_deref(), color, cols);
+            let lines = render_gate_lines(&active_site, selected, glyph, error.as_deref(), color, cols, lang);
             prev = draw_block(&lines, prev);
             if !reduced {
                 std::thread::sleep(Duration::from_millis(45));
@@ -451,7 +504,7 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
         let mut tick = 0usize;
         let action = loop {
             let glyph = if reduced { "◈" } else { ORB_FRAMES[(tick / 3) % ORB_FRAMES.len()] };
-            let lines = render_gate_lines(&active_site, selected, glyph, error.as_deref(), color, term_cols());
+            let lines = render_gate_lines(&active_site, selected, glyph, error.as_deref(), color, term_cols(), lang);
             prev = draw_block(&lines, prev);
             tick = tick.wrapping_add(1);
 
@@ -483,9 +536,9 @@ pub fn show_login_gate(ctx: &mut Ctx, initial_site: Option<&str>) -> Result<(), 
         println!();
 
         match action {
-            Action::Abort => return Err("Anmeldung abgebrochen.".to_string()),
+            Action::Abort => return Err(pick(lang, "Sign-in cancelled.", "Anmeldung abgebrochen.", "Inicio de sesión cancelado.").to_string()),
             Action::EditSite => {
-                if let Some(next_url) = prompt_site_url(&active_site) {
+                if let Some(next_url) = prompt_site_url(&active_site, lang) {
                     site_override = Some(next_url);
                 }
             }
@@ -516,7 +569,7 @@ pub fn require_account(ask: bool) -> Result<(), String> {
     }
     answer.map_err(|refusal| {
         let config = cloud::user_config().unwrap_or(serde_json::Value::Null);
-        refusal.text(penelope_core::i18n::of(&config))
+        refusal.text(i18n::of(&config))
     })
 }
 
@@ -540,20 +593,62 @@ pub fn login_laertes_cli(ctx: &mut Ctx, args: &[String]) -> Result<String, Strin
             Err(e) => return Err(e),
         }
     };
-    Ok(format!("laertes: angemeldet als {} · Plan: {} · {}", session.email, session.plan, session.site))
+    Ok(cloud::signed_in_line(&session, i18n::of(&ctx.cfg)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LANGS: [Lang; 3] = [Lang::En, Lang::De, Lang::Es];
+
+    fn session() -> AccountSession {
+        AccountSession { email: "ann@example.com".into(), plan: "pro".into(), site: cloud::DEFAULT_URL.into() }
+    }
+
+    /// Every text of the account window and its two sign-in flows in one language.
+    fn all_texts(lang: Lang) -> String {
+        let mut lines = render_gate_lines(cloud::DEFAULT_URL, 0, "◈", None, false, 80, lang);
+        lines.extend(render_oauth_lines(1, "·", false, 72, lang));
+        lines.extend(render_device_lines("", "", "·", false, 72, lang));
+        lines.extend(render_device_lines("https://example.com/device", "ABCD-EFGH", "·", false, 72, lang));
+        lines.push(connected_line(&session(), lang));
+        lines.push(cloud::signed_in_line(&session(), lang));
+        lines.join("\n")
+    }
+
     #[test]
     fn render_gate_produces_compact_rounded_box() {
-        let lines = render_gate_lines(cloud::DEFAULT_URL, 0, "◈", None, false, 80);
-        assert!(lines.first().unwrap().starts_with("╭─"));
-        assert!(lines.last().unwrap().starts_with("╰─"));
-        assert!(lines.iter().any(|l| l.contains("Mit Laertes-Konto anmelden")));
-        assert!(lines.iter().any(|l| l.contains("Mit Einmalcode anmelden")));
-        assert!(!lines.iter().any(|l| l.contains("[3]") || l.contains("Ohne Konto")), "there is no way in without an account");
+        for (lang, account, code) in [
+            (Lang::En, "Sign in with Laertes account", "Sign in with one-time code"),
+            (Lang::De, "Mit Laertes-Konto anmelden", "Mit Einmalcode anmelden"),
+            (Lang::Es, "Entrar con tu cuenta de Laertes", "Entrar con código de un solo uso"),
+        ] {
+            let lines = render_gate_lines(cloud::DEFAULT_URL, 0, "◈", None, false, 80, lang);
+            assert!(lines.first().unwrap().starts_with("╭─"));
+            assert!(lines.last().unwrap().starts_with("╰─"));
+            assert!(lines.iter().any(|l| l.contains(account)), "{:?}", lines);
+            assert!(lines.iter().any(|l| l.contains(code)), "{:?}", lines);
+            assert!(!lines.iter().any(|l| l.contains("[3]")), "there is no way in without an account");
+        }
+    }
+
+    #[test]
+    fn every_line_of_the_account_window_fits_its_width_in_every_language() {
+        for lang in LANGS {
+            for line in render_gate_lines(cloud::DEFAULT_URL, 0, "◈", None, false, 80, lang) {
+                assert!(line.chars().count() <= 72, "{:?}: {} characters: {}", lang, line.chars().count(), line);
+            }
+        }
+    }
+
+    #[test]
+    fn the_english_account_window_has_no_german_text() {
+        let (en, de) = (all_texts(Lang::En), all_texts(Lang::De));
+        assert!(!en.contains(['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü']), "{}", en);
+        for word in ["Konto", "anmelden", "Anmeldung", "angemeldet", "empfohlen", "abbrechen", "Verbunden", "Warte", "Sitzung", "angefordert"] {
+            assert!(!en.contains(word), "'{}' in the English texts:\n{}", word, en);
+            assert!(de.contains(word), "'{}' is missing in the German texts:\n{}", word, de);
+        }
     }
 }

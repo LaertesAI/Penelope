@@ -281,7 +281,7 @@ pub fn expand(ctx: &Ctx, text: &str) -> Expanded {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
                     let bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    format!("[Angehängtes Bild @{} ({} Bytes, Format {})]\n", token, bytes, ext)
+                    format!("[attached image @{} ({} bytes, format {})]\n", token, bytes, ext)
                 } else {
                     match fs::read(&p) {
                         Ok(raw_bytes) if crate::pdf::is_pdf(&p, &raw_bytes) => {
@@ -293,7 +293,7 @@ pub fn expand(ctx: &Ctx, text: &str) -> Expanded {
                                     notes.push(note_line);
                                     masked_parts.push(format!("@{}: {}", token, sum));
                                     let total = res.text.lines().count();
-                                    format!("[pdf @{} · {} Zeilen · {}]\n{}\n", token, total, sum, res.text.trim_end())
+                                    format!("[pdf @{} · {} lines · {}]\n{}\n", token, total, sum, res.text.trim_end())
                                 }
                                 Err(e) => {
                                     notes.push(format!("PDF @{} was not read: {}", token, e));
@@ -955,8 +955,8 @@ mod tests {
         let img = dir.join("shot.png");
         fs::write(&img, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
         let e = expand(&ctx, &format!("siehe @{} bitte", img.display()));
-        assert!(e.text.contains("[Angehängtes Bild @"), "{}", e.text);
-        assert!(e.text.contains("8 Bytes"), "{}", e.text);
+        assert!(e.text.contains("[attached image @"), "{}", e.text);
+        assert!(e.text.contains("8 bytes"), "{}", e.text);
         let _ = fs::remove_dir_all(&dir);
     }
 

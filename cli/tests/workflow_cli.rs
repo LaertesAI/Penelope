@@ -61,7 +61,7 @@ fn chat_starts_workflow(name: &str, label: &'static str, opts: &str, tool: (u16,
     std::fs::create_dir_all(&asks).unwrap();
     std::fs::write(root.join("workflows/cards.rhai"), format!("agent(\"do the step\", {})", opts)).unwrap();
     let config = json!({"main": model(&chat), "weak": model(&chat), "roles": {"worker": model(&worker)}, "route": "fixed",
-                        "prices": {"test-model": [1.0, 2.0]}, "auto_learn": false, "delegate": "off", "run_policy": "all", "permissions": {"subagents": "ask"}});
+                        "prices": {"test-model": [1.0, 2.0]}, "language": "en", "auto_learn": false, "delegate": "off", "run_policy": "all", "permissions": {"subagents": "ask"}});
     std::fs::write(root.join("config.json"), config.to_string()).unwrap();
     let ctx = penelope_core::config::load(&root);
     penelope_core::agents::save(&ctx, &penelope_core::agents::parse("$ann(role=worker)").unwrap()).unwrap();
@@ -101,14 +101,14 @@ fn lists_the_cards(name: &str, label: &'static str) -> (String, String) {
 #[test]
 fn a_workflow_runs_with_the_session_yes_of_the_chat_that_started_it() {
     let (log, read) = lists_the_cards("yes", "Yes, for this session");
-    assert!(log.contains("done:") && !log.contains("Freigabe"), "{}", log);
+    assert!(log.contains("done:") && !log.contains("no approval"), "{}", log);
     assert!(!read.contains("NOT called"), "{}", read);
 }
 
 #[test]
 fn a_workflow_gets_no_yes_the_person_gave_for_one_call_only() {
     let (log, read) = lists_the_cards("once", "Yes, this time");
-    assert!(log.contains("Freigabe") && log.contains("task_list"), "{}", log);
+    assert!(log.contains("no approval") && log.contains("task_list"), "{}", log);
     assert!(read.contains("NOT called"), "{}", read);
 }
 

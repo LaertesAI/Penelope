@@ -6,6 +6,7 @@
 //! privacy policy checks so every sensitive item is masked and counted before reaching any model.
 
 use crate::config::Ctx;
+use crate::i18n::{current, pick, Lang};
 use flate2::read::ZlibDecoder;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -28,38 +29,37 @@ pub struct PdfRedacted {
 impl PdfRedacted {
     /// Human-readable count summary suitable for CLI, Desktop UI, and model headers.
     pub fn summary_line(&self) -> String {
+        let lang = current();
         if self.total_masked == 0 {
-            return "0 Elemente geschwärzt (keine sensiblen Daten erkannt)".to_string();
+            return pick(lang, "0 items redacted (no sensitive data found)", "0 Elemente geschwärzt (keine sensiblen Daten erkannt)", "0 elementos ocultados (sin datos sensibles)").to_string();
         }
-        let parts: Vec<String> = self
-            .breakdown
-            .iter()
-            .map(|(k, n)| format!("{}: {}", kind_label(k), n))
-            .collect();
-        if parts.is_empty() {
-            format!("{} Elemente geschwärzt", self.total_masked)
+        let parts: Vec<String> = self.breakdown.iter().map(|(k, n)| format!("{}: {}", kind_label(k, lang), n)).collect();
+        let n = self.total_masked;
+        let head = if n == 1 {
+            pick(lang, "1 item redacted", "1 Element geschwärzt", "1 elemento ocultado").to_string()
         } else {
-            format!("{} Elemente geschwärzt ({})", self.total_masked, parts.join(", "))
-        }
+            format!("{} {}", n, pick(lang, "items redacted", "Elemente geschwärzt", "elementos ocultados"))
+        };
+        if parts.is_empty() { head } else { format!("{} ({})", head, parts.join(", ")) }
     }
 }
 
-fn kind_label(kind: &str) -> &str {
+fn kind_label(kind: &str, lang: Lang) -> &str {
     match kind {
-        "name" => "Namen",
-        "email" => "E-Mail",
-        "phone" => "Telefon",
+        "name" => pick(lang, "names", "Namen", "nombres"),
+        "email" => pick(lang, "email", "E-Mail", "correo"),
+        "phone" => pick(lang, "phone", "Telefon", "teléfono"),
         "iban" => "IBAN",
-        "card" => "Kreditkarte",
-        "tax_id" => "Steuer-ID",
-        "svnr" => "SVNR",
-        "id_doc" => "Ausweis/Pass",
-        "address" => "Adresse",
-        "birth_date" => "Geburtsdatum",
-        "key" => "API-Key",
-        "secret" => "Secret",
-        "private key" => "Private Key",
-        "policy" => "Policy-Regel",
+        "card" => pick(lang, "credit card", "Kreditkarte", "tarjeta de crédito"),
+        "tax_id" => pick(lang, "tax ID", "Steuer-ID", "número fiscal"),
+        "svnr" => pick(lang, "social security number", "SVNR", "número de la seguridad social"),
+        "id_doc" => pick(lang, "ID card/passport", "Ausweis/Pass", "documento de identidad/pasaporte"),
+        "address" => pick(lang, "address", "Adresse", "dirección"),
+        "birth_date" => pick(lang, "date of birth", "Geburtsdatum", "fecha de nacimiento"),
+        "key" => pick(lang, "API key", "API-Key", "clave de API"),
+        "secret" => pick(lang, "secret", "Secret", "secreto"),
+        "private key" => pick(lang, "private key", "Private Key", "clave privada"),
+        "policy" => pick(lang, "policy rule", "Policy-Regel", "regla de política"),
         other => other,
     }
 }
@@ -454,7 +454,11 @@ mod tests {
         assert!(!res.text.contains("Max Mustermann"), "{}", res.text);
         assert!(res.total_masked >= 4, "expected >= 4 masked items, got {}: {:?}", res.total_masked, res);
         let summary = res.summary_line();
-        assert!(summary.contains("Elemente geschwärzt"), "{summary}");
+        assert!(summary.contains("items redacted (") && !summary.contains("geschwärzt"), "{summary}");
+        crate::i18n::set_test_lang(Some(Lang::De));
+        let german = res.summary_line();
+        crate::i18n::set_test_lang(None);
+        assert!(german.contains("Elemente geschwärzt ("), "{german}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

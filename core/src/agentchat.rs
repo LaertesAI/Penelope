@@ -15,6 +15,7 @@
 
 use crate::backend::Event;
 use crate::config::Ctx;
+use crate::i18n::{pick, Lang};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -368,6 +369,16 @@ fn triangle_footer(name: &str, workspace: &str, m: &crate::triangle::metrics::Tr
     )
 }
 
+/// The answer of a turn that used up its tool rounds and got no summary from the model.
+fn round_limit_note(lang: Lang, rounds: usize, steps: u64) -> String {
+    pick(
+        lang,
+        format!("Interim state after {} tool rounds ({} steps done). All results so far are saved. Send \"continue\" to go on.", rounds, steps),
+        format!("Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert. Sende einfach „weiter“, um fortzufahren.", rounds, steps),
+        format!("Estado intermedio tras {} rondas de herramientas ({} pasos hechos). Todos los resultados están guardados. Envía «continue» para seguir.", rounds, steps),
+    )
+}
+
 /// Formats a concise synthetic assistant summary for failed/partial turns so `history.json` stays aligned with `conversation.jsonl`.
 fn failed_turn_history_summary(err: &str, executed_tools: &[String]) -> String {
     let mut s = format!("[Unvollständiger vorheriger Schritt — Fehler: {}.", err.trim());
@@ -405,10 +416,10 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
         };
         s.push_str(&format!(
             "Assigned workspace folder: `{}`. Extra allowed folders: {}.\n\
-             Security boundary: all file tools and shell commands are strictly restricted to your assigned folder and extra allowed folders. If a requested file lies outside or cannot be found here, tell the user clearly: \"Ich glaube, du hast vergessen, mich in den richtigen Ordner zu verschieben (derzeit befinde ich mich in `{}`). Ich kann nur Dateien bearbeiten, in deren Ordner ich auch bin.\"\n",
+             Security boundary: all file tools and shell commands are strictly restricted to your assigned folder and extra allowed folders. If a requested file lies outside or cannot be found here, tell the user clearly: \"{}\"\n",
             ws.display(),
             extra_line,
-            ws.display()
+            crate::files::wrong_folder_words(crate::i18n::of(&ctx.cfg), &ws)
         ));
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
@@ -884,10 +895,16 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         };
         let out = match out {
             Err(e) if e.starts_with("stopped after ") && !is_cancelled() => {
+                let lang = crate::i18n::of(&ctx.cfg);
                 crate::llm::append_user_or_merge(
                     &mut history,
                     &active_kind,
-                    "Du hast das Tool-Rundenlimit für diesen Zug erreicht. Rufe keine weiteren Werkzeuge auf. Fasse jetzt alle bereits gewonnenen Ergebnisse, geänderten Dateien und ggf. offenen Punkte klar und vollständig zusammen.",
+                    pick(
+                        lang,
+                        "You have reached the limit of tool rounds for this turn. Call no further tools. Now summarize all results so far, the changed files and any open points clearly and completely.",
+                        "Du hast das Tool-Rundenlimit für diesen Zug erreicht. Rufe keine weiteren Werkzeuge auf. Fasse jetzt alle bereits gewonnenen Ergebnisse, geänderten Dateien und ggf. offenen Punkte klar und vollständig zusammen.",
+                        "Has alcanzado el límite de rondas de herramientas de este turno. No llames a más herramientas. Resume ahora con claridad y por completo los resultados obtenidos, los archivos modificados y los puntos pendientes.",
+                    ),
                 );
                 match crate::llm::chat_stream(&active_model, &active_system, &history, &[], cancel, Some(&mut |piece| match piece {
                     crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())); }
@@ -904,20 +921,14 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                             history.push(reply.message);
                             Ok(reply.text)
                         } else {
-                            let fb = format!(
-                                "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
-                                rounds, usage.steps
-                            );
+                            let fb = round_limit_note(lang, rounds, usage.steps);
                             history.push(crate::llm::assistant_message(&active_kind, &fb));
                             Ok(fb)
                         }
                     }
                     Err(e2) if e2 == "stopped" || is_cancelled() => Err("stopped".to_string()),
                     Err(_) => {
-                        let fb = format!(
-                            "Zwischenstand nach {} Werkzeug-Runden ({} Schritte ausgeführt). Alle bisherigen Ergebnisse wurden gesichert — sende einfach „weiter“, um fortzufahren.",
-                            rounds, usage.steps
-                        );
+                        let fb = round_limit_note(lang, rounds, usage.steps);
                         history.push(crate::llm::assistant_message(&active_kind, &fb));
                         Ok(fb)
                     }
@@ -982,7 +993,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 report.tokens_in = d.tokens_in;
                 report.tokens_out = d.tokens_out;
                 if !d.refused.is_empty() {
-                    (*events.borrow_mut())(Event::Notice(format!("Ohne Freigabe nicht ausgeführt: {}", d.refused.join(" · "))));
+                    (*events.borrow_mut())(Event::Notice(format!("{}: {}", crate::permissions::not_run_words(crate::i18n::of(&ctx.cfg)), d.refused.join(" · "))));
                 }
                 report.refused = d.refused;
                 // The stream already sent every text block as Event::Text.
