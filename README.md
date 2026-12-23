@@ -1,148 +1,162 @@
 <p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="68%"></p>
 
-<p align="center">
-  <a href="cli/Cargo.toml"><img src="https://img.shields.io/badge/v0.12.0-alpha-D2693F?style=flat-square&labelColor=181818" alt="v0.12.0 alpha"></a>
-  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/providers-35-262626?style=flat-square&labelColor=181818" alt="35 providers"></a>
-  <a href="docs/PARTS.md"><img src="https://img.shields.io/badge/MCP_tools-83-262626?style=flat-square&labelColor=181818" alt="83 MCP tools"></a>
-  <a href="core/src/"><img src="https://img.shields.io/badge/tests-1340%2B_passing-6FA58C?style=flat-square&labelColor=181818" alt="1340+ tests passing"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Source--Available_(Non--Commercial)-D2693F?style=flat-square&labelColor=181818" alt="Source-Available Non-Commercial"></a>
-</p>
-
 # Penelope
 
-**Build your AI out of parts — not one monolithic black box.**
+Penelope is an agent for your terminal, written in Rust. You type a task, a language model of your choice plans and writes, and Penelope does the work around it: it runs the tools, repairs broken calls, asks you before something changes, masks secrets, lets a cheaper model read the long outputs and remembers what went wrong last time.
 
-Penelope is a local-first AI agent harness written in Rust, powering both the terminal TUI and [Penelope Desktop](https://github.com/LaertesAI/Penelope-Desktop). Instead of sending every file read, schema retry, and privacy check to a single expensive frontier model, Penelope splits the work across specialized roles: your `claude` CLI login, any of 35 API providers, or a local 0.6B specialist like **Nostos** trained with [Panto Engine](https://github.com/LaertesAI/Panto-Engine).
+It works with your `claude` login, with an API key, or with a model on your own computer (Ollama, LM Studio, llama.cpp, vLLM).
 
-<p align="center"><img src="docs/screens/home.png" alt="Penelope start screen in kitty showing the painted Penelope artwork and prompt bar" width="82%"></p>
+**State:** version 0.13.5, an alpha before its first release. You can read and build everything here. The program itself needs a Laertes account and stays locked until the release, see [Account](#account). It is free for personal use, teaching and non-commercial research, see [Licence](#licence).
 
-## Why Penelope
+<p align="center"><img src="docs/screens/home.png" alt="The start screen of Penelope: a painting of Penelope at her loom, an input box, below it the mode, the model and the version 0.13.5" width="82%"></p>
 
-| Problem in typical harnesses | How Penelope handles it |
-|---|---|
-| **Wasted round-trips on trivial JSON typos** (`"42"` instead of `42`, `file_path` instead of `path`) | **Typestate-Eurykleia (`core/src/eurykleia.rs`):** deterministic `<50 µs` schema repair and protocol preconditions before the tool runs — zero extra LLM retries. |
-| **Parallel agents clobbering each other's files** | **Mitos v2 + Ariadne-MVCC (`core/src/mitosbridge.rs`):** key-scoped optimistic concurrency so workers editing disjoint files never false-conflict. |
-| **Leaking secrets & PII to cloud models** | **Local Privacy Filter (`core/src/privacy.rs`):** strips API keys, bearer tokens, DB-URI passwords, and PII locally before payloads leave the machine. |
-| **Blind spending & runaway agent loops** | **Explicit approval gates**, causal memory graph (`penelope memory`), token/cost ledger, plus library-ready `cascade.rs`, `sisyphus.rs`, and `budget.rs` controllers. |
+## Measured against Claude Code
 
-## Architecture (`v0.12`)
+Both got the same tasks with hidden checks, three rounds each. Euros are computed list prices for one round.
 
-<p align="center"><img src="docs/architecture.svg" alt="Penelope Core v0.12 Modular Agent Harness Architecture" width="96%"></p>
+| Tasks | Claude Code | Penelope | Difference in cost |
+|---|---|---|---|
+| 10 hard tasks, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-claude-vs-penelope.jsonl) | 28 of 30 solved, 0.770 € | 30 of 30 solved, 0.298 € | −61 % |
+| 15 tasks from SWE-bench Lite, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-swebench-lite-claude-vs-penelope.jsonl) | 41 of 45 solved, 1.878 € | 41 of 45 solved, 1.270 € | −32 % |
+| 8 small programs from nothing, in Penelope Haiku works and Sonnet checks, [18 December 2026](docs/bench/2026-12-18-newbuild-twp9.jsonl) | 23 of 24 solved, 1.631 € | 23 of 24 solved, 0.425 € | −74 % |
 
-## Quickstart (Build from Source)
+- The sets are small. One or two solved tasks more or less prove nothing.
+- Penelope needed 18 % more time on the 10 hard tasks and wrote 30 % more output.
+- The setup of the last row was changed after a review and has not been measured again.
 
-> **Status:** Early alpha (`v0.12.0`). No prebuilt binaries yet. Linux is the primary tested platform (background jobs read `/proc`); Windows and macOS pass CI checks and clippy.
+[`docs/RESEARCH.md`](docs/RESEARCH.md) holds every run with its method, including the ideas that lost.
 
-Requirements: Rust stable (edition 2021) and at least one model source (`claude` CLI, an API key in env, or a local server).
+## What happens with one tool call
 
-```bash
+<p align="center"><img src="docs/architecture.svg" alt="The path of one tool call: the main model writes it, Penelope repairs it, asks the person, runs it, masks secrets and shortens a long output, then the short text goes back to the model" width="100%"></p>
+
+- **Repair.** A number in quotes or `file_path` in place of `path` is fixed in Rust. The model is not asked a second time.
+- **Question.** Each group of tools (web, shell, write, computer and more) stands on allow, ask or deny. In a git repository the mode `code` works in a worktree of its own and asks once before the change reaches your files. With `"edit_policy": "ask"` it asks before every change:
+
+<p align="center"><img src="docs/screens/approve-file.png" alt="Question before a change: line 4 of src/main.rs, the port 8080 becomes 9090, with the keys y to change it, a to allow all in this session and n to refuse" width="66%"></p>
+
+- **Filter.** Keys, tokens and passwords in known formats become `[masked:…]` before a model reads the text. A secret without a known format passes. The level `pii` adds e-mail addresses and IBANs.
+- **Shorten.** An output over 40 lines goes to the cheaper model. The main model reads 12 lines at most.
+
+## Install
+
+You need a stable [Rust](https://rustup.rs) and one source of a model.
+
+```sh
 git clone https://github.com/LaertesAI/Penelope.git
 cd Penelope
 cargo build --release -p penelope-cli
-
-# Verify local tools, environment, and configuration
-./target/release/penelope doctor
+./target/release/penelope doctor     # says what is missing
 ```
 
-First run inside a project directory:
+Copy `target/release/penelope` into a folder of your `PATH`, then start it in a project:
 
-```bash
-penelope setup --here             # creates .penelope/ and asks 7 setup questions
-penelope                          # opens the full-screen terminal UI
+```sh
+penelope login laertes               # sign in, --device for a computer without a browser
+penelope setup --here                # seven questions: models, search, privacy, policies
+penelope                             # the full screen interface
 penelope ask "Run the tests and tell me what fails"
-penelope provider use groq        # switch provider (see docs/PROVIDERS.md)
 ```
 
-Run the offline test suite (zero API keys or network calls required):
+To use another model:
 
-```bash
-cargo test --workspace
+```sh
+penelope providers                   # 37 entries, and which ones have a key
+penelope login openrouter            # stores the key
+penelope provider use ollama --role weak --model qwen3:8b
 ```
 
-<p align="center"><img src="docs/screens/chat.png" alt="Penelope terminal chat view with transcript on the left and session metrics on the right" width="96%"></p>
+Linux is the system in daily use. The tests also run on macOS and Windows with every push. Background jobs need `/proc` and therefore Linux.
 
-## At a Glance
+### Account
 
-| Property | Value |
-|---|---|
-| **Version** | `0.12.0` (`penelope-core` + `penelope-cli`) |
-| **Workspace** | [`core/`](core) (shared Rust library), [`cli/`](cli) (ratatui TUI & CLI), [`apps/`](apps) (sample apps) |
-| **Providers** | 35 providers & 32 catalog models ([`docs/PROVIDERS.md`](docs/PROVIDERS.md)) |
-| **Tools** | 83 MCP tools ([`docs/PARTS.md`](docs/PARTS.md)) |
-| **Config folder** | `.penelope/` in project root, falling back to `~/.penelope/` |
-| **Desktop UI** | [LaertesAI/Penelope-Desktop](https://github.com/LaertesAI/Penelope-Desktop) (native Tauri 2 shell on the same `penelope-core`) |
-| **Training Engine** | [LaertesAI/Panto-Engine](https://github.com/LaertesAI/Panto-Engine) (Apache 2.0 — Day/Night training for local specialist models) |
+Penelope runs with a signed-in Laertes account. The account server keeps it locked until the first release, and every start asks again until then. After that Penelope also starts offline. `login`, `logout`, `auth`, `doctor`, `update` and `help` work without an account. [`docs/CLOUD.md`](docs/CLOUD.md) has the details.
 
-## Documentation
+## What else is inside
+
+| Part | What it does | More |
+|---|---|---|
+| Memory map | Notes lie at waypoints such as `java/api`. A failed call leaves a lesson, `penelope memory unravel` takes the newest notes back. | [MEMORY-GRAPH](docs/MEMORY-GRAPH.md) |
+| Clusters, workflows, factories | An orchestrator splits a goal among several workers. A factory repeats that on a schedule. | [CLUSTERS](docs/CLUSTERS.md), [WORKFLOWS](docs/WORKFLOWS.md) |
+| Agents, teams, bots | Agents keep their own role and memory, teams share a chat. A bot answers in Telegram or Slack. | [AGENTS](docs/AGENTS.md), [TEAMS](docs/TEAMS.md), [BOTS](docs/BOTS.md) |
+| Search | Several engines are asked side by side, the ranking runs on your computer. | [SEARCH](docs/SEARCH.md), [DEEP-RESEARCH](docs/DEEP-RESEARCH.md) |
+| MCP server | `penelope mcp` offers 98 tools to any MCP client. | [MCP-SERVERS](docs/MCP-SERVERS.md), [PARTS](docs/PARTS.md) |
+| Cost | Tokens and euros per role and model, with a budget per month. | [ROUTING](docs/ROUTING.md), [SETTINGS](docs/SETTINGS.md) |
+
+## What leaves your computer
+
+- Your request and what the tools return go to the provider you chose, after the filter.
+- The account server learns that your account starts Penelope.
+- Search terms go to the engines you allow.
+- Error reports go to Laertes only after you said yes. They hold no prompt and no file content. `PENELOPE_REPORTS=0` switches them off for good.
+- None of this trains a model of Laertes. The data co-op turns cleaned texts into datasets that are sold. It is off until you join it with `penelope coop opt-in`.
+
+## Known limits
+
+- Live runs went through the `claude` command and OpenCode Go. The other providers were tested against a stand-in server only.
+- Text appears piece by piece with the `claude` command only.
+- The privacy filter works with fixed rules, so it misses what has no known form.
+- `undo` cannot take back what a shell command changed.
+
+[`docs/ROADMAP.md`](docs/ROADMAP.md) has the full list, [`docs/NEXT.md`](docs/NEXT.md) says what comes next. A graphical version, [Penelope Desktop](docs/DESKTOP.md), uses the same core. It is locked until the first release as well.
+
+## Documents
 
 <details>
-<summary><strong>Core Usage, CLI & Providers</strong></summary>
+<summary>Use</summary>
 
 | Document | Covers |
 |---|---|
-| [`docs/CLI.md`](docs/CLI.md) | Commands, flags, keybindings, and slash commands |
-| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | All 35 providers and 32 catalog models (generated from `core/src/providers.rs`) |
-| [`docs/MODES.md`](docs/MODES.md) | Work modes, policy presets, access levels, and approvals |
-| [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) | Allow / ask / deny rules per tool group |
-| [`docs/SETTINGS.md`](docs/SETTINGS.md) | Every key in `config.json` |
-| [`docs/CLAUDE-BACKEND.md`](docs/CLAUDE-BACKEND.md) | Driving the `claude` CLI with your existing login |
-| [`docs/SESSIONS.md`](docs/SESSIONS.md) | Stored sessions, resume, and replay |
-| [`docs/QUESTIONS.md`](docs/QUESTIONS.md) | Structured user clarification prompts before guessing |
+| [CLI](docs/CLI.md) | commands, flags, keys and slash commands |
+| [SETTINGS](docs/SETTINGS.md) | every key of `config.json` |
+| [PROVIDERS](docs/PROVIDERS.md) | the table of providers and models |
+| [CLAUDE-BACKEND](docs/CLAUDE-BACKEND.md) | how Penelope drives the `claude` command with your login |
+| [MODES](docs/MODES.md) | the work modes `chat`, `work`, `agents` and `code` |
+| [PERMISSIONS](docs/PERMISSIONS.md) | allow, ask or deny per group of tools |
+| [SESSIONS](docs/SESSIONS.md), [TASKS](docs/TASKS.md), [INBOX](docs/INBOX.md) | stored conversations, tasks across sessions, events |
+| [QUESTIONS](docs/QUESTIONS.md) | when a model asks you before it guesses |
+| [SKILLS](docs/SKILLS.md), [MODS](docs/MODS.md) | skills Penelope writes for a project, and mods |
+| [CONTROL](docs/CONTROL.md) | what can be steered and where (German) |
+| [AUTOUPDATE](docs/AUTOUPDATE.md) | the signed updater. Its server is not running yet |
 
 </details>
 
 <details>
-<summary><strong>Architecture, Memory, Mitos & Security</strong></summary>
+<summary>How it is built</summary>
 
 | Document | Covers |
 |---|---|
-| [`docs/PARTS.md`](docs/PARTS.md) | All components, versions, and the 83 MCP tools |
-| [`docs/MEMORY-GRAPH.md`](docs/MEMORY-GRAPH.md) | Memory map, notes, knowledge graph, and Obsidian export |
-| [`docs/MITOS.md`](docs/MITOS.md) | Mitos MCP extension (tool index & attachments) |
-| [`docs/MITOS-BRIDGE.md`](docs/MITOS-BRIDGE.md) | Running Mitos in front of any third-party MCP server |
-| [`docs/KERKIS-GATES.md`](docs/KERKIS-GATES.md) | Gates preventing untrusted external text from triggering risky tools |
-| [`docs/TOOL-SCAN.md`](docs/TOOL-SCAN.md) | Scanning tool descriptions for prompt injections |
-| [`docs/CLUSTERS.md`](docs/CLUSTERS.md) | Orchestrator, profiles, cascade, factories, apps, and mods |
-| [`docs/AGENTS.md`](docs/AGENTS.md) | Agents written with `$name(...)` and the eight model families |
-| [`docs/WORKFLOWS.md`](docs/WORKFLOWS.md) | Multi-agent steering scripts |
-| [`docs/WHITEBOARD.md`](docs/WHITEBOARD.md) | Shared short-term project memory |
-| [`docs/ROUTING.md`](docs/ROUTING.md) | Cost-aware routing with automatic escalation |
-| [`docs/CLOUD.md`](docs/CLOUD.md) | Hosted factories blueprint (`penelope factory new --cloud`, hoster not live yet) |
+| [WORKSPACE](docs/WORKSPACE.md) | [`core/`](core) is the library, [`cli/`](cli) the terminal program |
+| [PARTS](docs/PARTS.md) | every part, the version that added it and its real use |
+| [MITOS](docs/MITOS.md), [MITOS-BRIDGE](docs/MITOS-BRIDGE.md) | a tool index and attachments for MCP, also in front of other servers |
+| [KERKIS-GATES](docs/KERKIS-GATES.md), [TOOL-SCAN](docs/TOOL-SCAN.md) | gates against orders hidden in foreign text and in tool descriptions |
+| [MEMORY](docs/MEMORY.md), [WHITEBOARD](docs/WHITEBOARD.md) | speed and quality of the memory, shared notes of a project |
+| [SERVER](docs/SERVER.md), [SERVER-APIS](docs/SERVER-APIS.md) | the local HTTP API for search, read, embed, rerank and redact |
+| [CLOUD](docs/CLOUD.md), [deploy](deploy) | the account, the release lock and workers on a server |
+| [agents](agents), [apps](apps) | ready agents and small sample apps |
 
 </details>
 
 <details>
-<summary><strong>Benchmarks, Evals & Local API</strong></summary>
+<summary>Measurements</summary>
 
 | Document | Covers |
 |---|---|
-| [`docs/RESEARCH.md`](docs/RESEARCH.md) | Measured runs with dates, including failures |
-| [`docs/RUNS.md`](docs/RUNS.md) | Full run ledger with raw numbers |
-| [`docs/EVAL.md`](docs/EVAL.md) | `penelope eval` and `penelope replay` |
-| [`docs/MEMORY.md`](docs/MEMORY.md) | Memory speed and quality benchmarks |
-| [`docs/PRIVACY-FACTORY.md`](docs/PRIVACY-FACTORY.md) | Privacy filter measurements on synthetic documents |
-| [`docs/CHECKER.md`](docs/CHECKER.md) | Executable verification checker for code tasks |
-| [`docs/CALIBRATION.md`](docs/CALIBRATION.md) | Per-model self-calibration |
-| [`docs/SERVER.md`](docs/SERVER.md) | Local HTTP API (search, read, embed, rerank, redact) |
-| [`docs/SEARCH.md`](docs/SEARCH.md) | Web search engines, ranking, scraper, and deep research ([`docs/DEEP-RESEARCH.md`](docs/DEEP-RESEARCH.md)) |
+| [RESEARCH](docs/RESEARCH.md) | results with date and method, from 11 December on in German |
+| [bench](docs/bench) | the raw data of the comparisons above |
+| [RUNS](docs/RUNS.md) | the ledger of all runs |
+| [EVAL](docs/EVAL.md), [CHECKER](docs/CHECKER.md), [CALIBRATION](docs/CALIBRATION.md) | how to measure on your own computer |
+| [PRIVACY-FACTORY](docs/PRIVACY-FACTORY.md) | the filter on synthetic documents |
+| [RECORDER](docs/RECORDER.md) | a local record of every tool call for later analysis |
 
 </details>
 
-<details>
-<summary><strong>Roadmap, Devlogs & Brand</strong></summary>
+## Take part
 
-| Document | Covers |
-|---|---|
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Built vs. planned capabilities and known limits |
-| [`docs/DEVLOG.md`](docs/DEVLOG.md) | Engineering changelog after `v0.11.0` |
-| [`docs/WORKSPACE.md`](docs/WORKSPACE.md) | Workspace structure (`core/` and `cli/`) |
-| [`docs/DESKTOP.md`](docs/DESKTOP.md) | Desktop companion overview |
-| [`brand/BRAND.md`](brand/BRAND.md) | Brand mark, lockup, and visual guidelines |
+A bug or an idea goes into an [issue](https://github.com/LaertesAI/Penelope/issues/new/choose). `penelope doctor` prints most of what it needs. A weakness goes to a [private report](https://github.com/LaertesAI/.github/blob/main/SECURITY.md). The tests need no key and no network: `cargo test --workspace` ran 2,402 of them on Linux on 22 December 2026.
 
-</details>
+## Licence
 
-## License & Name
+[Laertes Source-Available Non-Commercial Non-Derivative License 1.0](LICENSE). You may download, read, build and run Penelope for personal use, teaching, your own evaluation and non-commercial research. Changed versions, redistribution and commercial use need a written permission.
 
-Penelope is released under the **Laertes Source-Available Non-Commercial Non-Derivative License 1.0** — free to download, inspect, and run for personal, educational, and non-commercial research use. No modifications, derivative works, redistribution, or commercial use without written permission. See [`LICENSE`](LICENSE). *(The companion training engine [Panto Engine](https://github.com/LaertesAI/Panto-Engine) is open source under Apache 2.0.)*
-
-In the Odyssey, Penelope weaves a shroud for Laertes by day and unravels part of it by night (`penelope memory unravel` takes notes back the same way). Releases prior to `0.5.0` were named Kate (`katecli`) and Strix Forgery (`strix`).
+In the Odyssey Penelope weaves a shroud for Laertes by day and undoes part of it at night. Until version 0.3.0 the program was called Kate, in 0.4.0 Strix Forgery.

@@ -1,47 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="Penelope Core Modular Architecture">
-  <rect width="1200" height="360" fill="#121212" rx="6"/>
-  <rect x="0.5" y="0.5" width="1199" height="359" fill="none" stroke="#2A2A2A" stroke-width="1" rx="6"/>
-  <text x="36" y="42" fill="#7C7874" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="1.5">PENELOPE CORE v0.12 · MODULAR AGENT HARNESS ARCHITECTURE</text>
-  <line x1="36" y1="56" x2="1164" y2="56" stroke="#2A2A2A" stroke-width="1"/>
-
-  <!-- Row 1: Front-End / Control Plane -->
-  <rect x="36" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="52" y="96" width="8" height="8" fill="#D2693F"/>
-  <text x="68" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">TYPESTATE-EURYKLEIA</text>
-  <text x="52" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">&lt;50 µs deterministic arg repair (0 retries)</text>
-  <text x="52" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">eurykleia.rs · scalar/enum/alias + ProtocolState</text>
-
-  <rect x="422" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="438" y="96" width="8" height="8" fill="#D2693F"/>
-  <text x="454" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">HERMES-HANDLES &amp; KERKIS</text>
-  <text x="438" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Capability-SSA handles + taint &amp; policy gates</text>
-  <text x="438" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">handles.rs · gates.rs · policy.rs · privacy.rs</text>
-
-  <rect x="808" y="78" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="824" y="96" width="8" height="8" fill="#D2693F"/>
-  <text x="840" y="104" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">MITOS v2 + ARIADNE-MVCC</text>
-  <text x="824" y="128" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Key-scoped MVCC + speculative read cache</text>
-  <text x="824" y="150" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">mitosbridge.rs · speculate.rs · parallel workers</text>
-
-  <!-- Row 2: Memory, Telemetry & System-1 -->
-  <rect x="36" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="52" y="220" width="8" height="8" fill="#6FA58C"/>
-  <text x="68" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">MNEMOSYNE-DAG &amp; MAPDB</text>
-  <text x="52" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Causal Merkle-CRDT claim lattice &amp; memory</text>
-  <text x="52" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">merkle_mem.rs · mapdb.rs · mcpmem.rs</text>
-
-  <rect x="422" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="438" y="220" width="8" height="8" fill="#6FA58C"/>
-  <text x="454" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">CONFORMAL + SISYPHUS + AEGIS</text>
-  <text x="438" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">System-1 gate, loop breaker &amp; EWMA budget</text>
-  <text x="438" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">cascade.rs · sisyphus.rs · budget.rs</text>
-
-  <rect x="808" y="202" width="356" height="96" fill="#181818" stroke="#2A2A2A" rx="3"/>
-  <rect x="824" y="220" width="8" height="8" fill="#6FA58C"/>
-  <text x="840" y="228" fill="#E8E6E3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">CHRONOS-FORGE &amp; TEAMS</text>
-  <text x="824" y="252" fill="#A8A4A0" font-family="Inter, sans-serif" font-size="13">Counterfactual flight recorder &amp; multi-agent</text>
-  <text x="824" y="274" fill="#7C7874" font-family="ui-monospace, monospace" font-size="11">recorder.rs · teams.rs · clusters.rs</text>
-
-  <!-- Footer -->
-  <text x="36" y="334" fill="#7C7874" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">35 PROVIDERS · ANTHROPIC 3-BREAKPOINT CACHING · LOCAL PRIVACY FILTER · 1,340+ UNIT TESTS</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" role="img" aria-labelledby="t d" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Noto Sans, sans-serif">
+<title id="t">One tool call in Penelope</title><desc id="d">The main model writes a call. Penelope repairs it, asks the person, runs it, masks secrets and shortens a long output. The short text goes back to the main model.</desc>
+<rect width="1200" height="430" rx="10" fill="#0d0c0c"/>
+<path d="M120.0 150 V96 Q120.0 80 104.0 80 H36" fill="none" stroke="#8b8580" stroke-width="2"/>
+<text x="36" y="66" fill="#f3ede6" font-size="17" font-weight="600">You type a task</text>
+<rect x="36" y="150" width="168" height="104" rx="8" fill="#2a1710"/>
+<text x="52" y="183" fill="#f3ede6" font-size="18" font-weight="600">Main model</text>
+<text x="52" y="211" fill="#b9b1a8" font-size="13.5">picks a tool and</text>
+<text x="52" y="233" fill="#b9b1a8" font-size="13.5">writes the call</text>
+<path d="M207 202.0 H221" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M219 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="228" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
+<text x="244" y="183" fill="#f3ede6" font-size="18" font-weight="600">Repair</text>
+<text x="244" y="211" fill="#b9b1a8" font-size="13.5">fixes types and names</text>
+<text x="244" y="233" fill="#8f877f" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">eurykleia.rs</text>
+<path d="M399 202.0 H413" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M411 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="420" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
+<text x="436" y="183" fill="#f3ede6" font-size="18" font-weight="600">Question</text>
+<text x="436" y="211" fill="#b9b1a8" font-size="13.5">allow, ask or refuse</text>
+<text x="436" y="233" fill="#8f877f" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">permissions.rs</text>
+<path d="M591 202.0 H605" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M603 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="612" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
+<text x="628" y="183" fill="#f3ede6" font-size="18" font-weight="600">Run</text>
+<text x="628" y="211" fill="#b9b1a8" font-size="13.5">on your computer</text>
+<text x="628" y="233" fill="#8f877f" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">tools.rs</text>
+<path d="M783 202.0 H797" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M795 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="804" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
+<text x="820" y="183" fill="#f3ede6" font-size="18" font-weight="600">Filter</text>
+<text x="820" y="211" fill="#b9b1a8" font-size="13.5">masks secrets</text>
+<text x="820" y="233" fill="#8f877f" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">privacy.rs</text>
+<path d="M975 202.0 H989" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M987 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="996" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
+<text x="1012" y="183" fill="#f3ede6" font-size="18" font-weight="600">Shorten</text>
+<text x="1012" y="211" fill="#b9b1a8" font-size="13.5">a cheaper model</text>
+<text x="1012" y="233" fill="#b9b1a8" font-size="13.5">leaves 12 lines</text>
+<path d="M1080.0 258 V314 Q1080.0 330 1064.0 330 H136.0 Q120.0 330 120.0 314 V264" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M114.0 268 l6 -7 l6 7" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="600.0" y="316" text-anchor="middle" fill="#f3ede6" font-size="15">The short text goes back. The full output stays on disk under a run number.</text>
+<text x="36" y="378" fill="#e8804f" font-size="14.5" font-weight="600">Memory map</text><text x="36" y="400" fill="#b9b1a8" font-size="13.5">A failed call leaves a note for the next task.</text>
+<text x="436" y="378" fill="#e8804f" font-size="14.5" font-weight="600">Bill</text><text x="436" y="400" fill="#b9b1a8" font-size="13.5">Tokens and computed euros per role and model.</text>
+<text x="836" y="378" fill="#e8804f" font-size="14.5" font-weight="600">Undo</text><text x="836" y="400" fill="#b9b1a8" font-size="13.5">penelope undo takes back a write or an edit.</text>
 </svg>

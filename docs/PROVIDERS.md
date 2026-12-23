@@ -1,7 +1,7 @@
 # Penelope providers
 
-The table in `core/src/providers.rs` has 35 entries: 1 for the `claude` command, 1 for a Laertes family in training and
-33 for HTTP endpoints (29 cloud endpoints with a key, 4 local servers). Every address and every variable name was read in the provider's own documentation, or in the
+The table in `core/src/providers.rs` has 37 entries: 1 for the `claude` command, 1 for the Laertes model gateway and
+35 for HTTP endpoints (31 cloud endpoints with a key, 4 local servers). Every address and every variable name was read in the provider's own documentation, or in the
 service's own model list, on 2026-11-24. OpenCode Go answered three live runs on that day; the other HTTP endpoints ran
 against stand-in servers only.
 
@@ -17,7 +17,7 @@ penelope provider use llamacpp --base-url http://localhost:8080/v1 --role scout
 export GROQ_API_KEY=...                             # the key lives in the environment and nowhere else
 ```
 
-`penelope setup` offers the same 35 entries and one more answer `custom` for any other address.
+`penelope setup` offers the same 37 entries and one more answer `custom` for any other address.
 The full screen interface shows the same table with the command `/providers`. `penelope doctor` prints one line per model in use.
 
 ## Model lists from the provider
@@ -49,7 +49,7 @@ The model screen and `penelope models` ask the provider instead of relying only 
 ## The table
 
 <!-- providers:start -->
-Generated on 2026-11-30 from `core/src/providers.rs` by a script. **35 providers**: 1 through the `claude` command, 1 for the Laertes model gateway (and the families in training), 29 cloud endpoints with a key, 4 local servers. **32 catalog models**: 4 Claude models and 29 OpenCode Go models, 1 id in both lists. The table also names 30 distinct example models, so the code names 56 distinct model ids in all. Regenerate with `gen_providers.py REPO --inject docs/PROVIDERS.md`.
+Generated on 2026-11-30 from `core/src/providers.rs` by a script, the two rows for the Alibaba plans added on 2026-12-23. **37 providers**: 1 through the `claude` command, 1 for the Laertes model gateway (and the families in training), 31 cloud endpoints with a key, 4 local servers. **32 catalog models**: 4 Claude models and 29 OpenCode Go models, 1 id in both lists. The table also names 30 distinct example models, so the code names 56 distinct model ids in all. Regenerate with `gen_providers.py REPO --inject docs/PROVIDERS.md`.
 
 | Provider | Name for commands | Kind | How it connects | Base address | Example model |
 |---|---|---|---|---|---|
@@ -68,6 +68,8 @@ Generated on 2026-11-30 from `core/src/providers.rs` by a script. **35 providers
 | Nous Research | `nous` | `openai` | key in `NOUS_API_KEY` | `https://inference-api.nousresearch.com/v1` | `Hermes-3-Llama-3.1-70B` |
 | GitHub Models | `github-models` | `openai` | key in `GITHUB_TOKEN` | `https://models.inference.ai.azure.com` | `gpt-4o` |
 | OpenRouter | `openrouter` | `openai` | key in `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `openai/gpt-5.2` |
+| Alibaba Cloud Token Plan (Singapore) | `alibaba-token-plan` | `openai` | key in `DASHSCOPE_API_KEY` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | `qwen4-max` |
+| Alibaba Cloud Coding Plan (Intl) | `alibaba-coding-plan` | `openai` | key in `DASHSCOPE_API_KEY` | `https://coding-intl.dashscope.aliyuncs.com/v1` | `qwen4-max` |
 | Alibaba Cloud Model Studio, Singapore | `alibaba-intl` | `openai` | key in `DASHSCOPE_API_KEY` | `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | `qwen4-max` |
 | Alibaba Cloud Model Studio, Beijing | `alibaba-cn` | `openai` | key in `DASHSCOPE_API_KEY` | `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen4-max` |
 | DeepSeek | `deepseek` | `openai` | key in `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | `deepseek-flash` |
@@ -211,7 +213,7 @@ The page each address and variable name was read on, 2026-11-24. This list is ke
   The documentation names both only as addresses to migrate away from. The flag `--base-url` can still set one of the 2 old addresses.
 - The token `LM_API_TOKEN` of LM Studio appears in an example for the path `/api/v1/chat`. Its use on the path
   `/v1/chat/completions` was not found on the 2 pages read.
-- Tool calls were found in the documentation of 10 of the 33 HTTP entries: `anthropic`, `openai`, `alibaba-intl`, `mistral`, `gemini`,
+- Tool calls were found in the documentation of 10 of the 35 HTTP entries: `anthropic`, `openai`, `alibaba-intl`, `mistral`, `gemini`,
   `moonshot`, `zhipu`, `ollama`, `llamacpp` and `vllm`. For the other 23 HTTP entries no page on tool calls was read.
 - DeepSeek documents a second address `https://api.deepseek.com/anthropic` in the format of the Messages API. Alibaba
   documents a path `/apps/anthropic` in the same format on its regions page. Neither has an entry, because the version header they accept was not looked up.
