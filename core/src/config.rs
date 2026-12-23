@@ -163,6 +163,8 @@ pub fn default_config() -> Value {
 /// Haiku 5.5 up to 100K prompt $0.10/$0.50, Sonnet 5.5 $2/$10, Opus 5.5 $4/$20.
 pub(crate) fn default_prices() -> Value {
     json!({"opus": [4.0, 20.0], "sonnet": [2.0, 10.0], "haiku": [0.1, 0.5],
+           "claude-fable-5-2": [8.0, 40.0], "claude-fable-5": [10.0, 50.0],
+           "claude-opus-5-6": [4.0, 20.0], "claude-sonnet-5-6": [2.0, 10.0],
            "claude-sonnet-5-5": [2.0, 10.0], "claude-haiku-5-5": [0.1, 0.5],
            "claude-opus-5-5": [4.0, 20.0], "claude-opus-5": [5.0, 25.0], "claude-opus-4-5": [5.0, 25.0],
            "claude-opus-4-6": [5.0, 25.0], "claude-opus-4-7": [5.0, 25.0], "claude-opus-4-8": [5.0, 25.0],
@@ -242,6 +244,22 @@ fn seed_from(home_config: &Path, root: &Path) -> bool {
     fs::write(&target, text).is_ok()
 }
 
+/// The config text an eval put aside while it runs with widened rights.
+pub(crate) const EVAL_BACKUP: &str = "config.eval-backup.json";
+
+/// Puts the config back that a killed eval left widened. An eval that still runs keeps its config.
+pub(crate) fn undo_dead_eval(root: &Path) {
+    let backup = root.join(EVAL_BACKUP);
+    let Some(v) = fs::read_to_string(&backup).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+    let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+    if crate::ask::pid_alive(pid) && crate::ask::pid_start(pid) == v["start"].as_u64() {
+        return;
+    }
+    let path = root.join("config.json");
+    let done = match v["before"].as_str() { Some(text) => crate::fslock::write_atomic(&path, text.as_bytes()).is_ok(), None => fs::remove_file(&path).is_ok() };
+    if done { let _ = fs::remove_file(&backup); }
+}
+
 pub fn load(root: &Path) -> Ctx {
     let ctx = load_in(root, &crate::platform::penelope_home());
     NO_QUESTIONS.store(approvals_none(&ctx.cfg), std::sync::atomic::Ordering::Relaxed);
@@ -281,6 +299,7 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
     let root = redirected.as_path();
     crate::cursor::note_root(root);
     let _ = fs::create_dir_all(root.join("runs"));
+    undo_dead_eval(root);
     let path = root.join("config.json");
     let mut cfg = default_config();
     if let Ok(text) = fs::read_to_string(&path) {

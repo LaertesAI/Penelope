@@ -535,6 +535,7 @@ impl Drop for EvalConfig {
             Some(text) => { let _ = fs::write(&self.path, text); }
             None => { let _ = fs::remove_file(&self.path); }
         }
+        let _ = fs::remove_file(self.path.with_file_name(crate::config::EVAL_BACKUP));
     }
 }
 
@@ -558,7 +559,16 @@ impl EvalConfig {
 
 fn widen_eval_config(ctx: &Ctx) -> Result<EvalConfig, String> {
     let path = ctx.root.join("config.json");
+    // Without this file a killed eval would leave `run_policy: all` behind; `config::load` puts the old text back.
+    let backup = ctx.root.join(crate::config::EVAL_BACKUP);
+    crate::config::undo_dead_eval(&ctx.root);
+    if backup.exists() {
+        return Err("another eval runs in this folder; wait until it ends".to_string());
+    }
     let before = fs::read_to_string(&path).ok();
+    let me = std::process::id();
+    crate::fslock::write_atomic(&backup, json!({"pid": me, "start": crate::ask::pid_start(me), "before": before}).to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {}", backup.display(), e))?;
     let mut cfg: Value = before.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| ctx.cfg.clone());
     cfg["edit_policy"] = json!("all");
     cfg["run_policy"] = json!("all");
@@ -1493,6 +1503,23 @@ mod tests {
         assert_eq!(run.cfg["auto_skills"], json!(false));
         assert_eq!(ctx.cfg["run_policy"].as_str(), Some("safe"), "the caller keeps its policy");
         assert_eq!(ctx.cfg["sandbox"].as_str(), Some("off"), "the caller keeps its sandbox");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_killed_eval_leaves_no_widened_rights_behind() {
+        let (ctx, d) = ctx("killed");
+        let (file, backup) = (ctx.root.join("config.json"), ctx.root.join(crate::config::EVAL_BACKUP));
+        fs::write(&file, r#"{"run_policy": "safe"}"#).unwrap();
+        std::mem::forget(widen_eval_config(&ctx).unwrap()); // no Drop, as after a kill
+        assert_eq!(crate::config::load(&ctx.root).cfg["run_policy"], "all", "this process lives, so the eval still runs");
+        assert!(widen_eval_config(&ctx).err().unwrap().contains("another eval"));
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&backup).unwrap()).unwrap();
+        v["pid"] = json!(0);
+        fs::write(&backup, v.to_string()).unwrap();
+        assert_eq!(crate::config::load(&ctx.root).cfg["run_policy"], "safe");
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"run_policy": "safe"}"#);
+        assert!(!backup.exists());
         let _ = fs::remove_dir_all(&d);
     }
 
