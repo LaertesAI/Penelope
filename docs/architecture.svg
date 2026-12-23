@@ -30,8 +30,8 @@
 <path d="M975 202.0 H989" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M987 197.0 l6 5 l-6 5" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="996" y="150" width="168" height="104" rx="8" fill="#1a1817"/>
 <text x="1012" y="183" fill="#f3ede6" font-size="18" font-weight="600">Shorten</text>
-<text x="1012" y="211" fill="#b9b1a8" font-size="13.5">a cheaper model</text>
-<text x="1012" y="233" fill="#b9b1a8" font-size="13.5">leaves 12 lines</text>
+<text x="1012" y="211" fill="#b9b1a8" font-size="13.5">by rules or by a</text>
+<text x="1012" y="233" fill="#b9b1a8" font-size="13.5">cheaper model</text>
 <path d="M1080.0 258 V314 Q1080.0 330 1064.0 330 H136.0 Q120.0 330 120.0 314 V264" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round"/><path d="M114.0 268 l6 -7 l6 7" fill="none" stroke="#e8804f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="600.0" y="316" text-anchor="middle" fill="#f3ede6" font-size="15">The short text goes back. The full output stays on disk under a run number.</text>
 <text x="36" y="378" fill="#e8804f" font-size="14.5" font-weight="600">Memory map</text><text x="36" y="400" fill="#b9b1a8" font-size="13.5">A failed call leaves a note for the next task.</text>

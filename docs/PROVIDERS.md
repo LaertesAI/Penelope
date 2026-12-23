@@ -250,7 +250,7 @@ After 2 turns it reads all files below `.penelope` and finds the key in none of 
 ## Limits
 
 - No real provider call was made, so all 22 HTTP entries are untested against their real endpoint.
-- Answers arrive as whole blocks for both HTTP kinds. Text piece by piece exists for the `claude` command only.
+- Answers arrive piece by piece for both HTTP kinds. `"stream": false` in the model entry asks for whole blocks.
 - The `anthropic` kind sends no `temperature`, because API version `2026-10-21` answers that field with status 400.
 - A refusal (`stop_reason: refusal`) ends the turn with its category. The field `fallbacks` is off by default and untested.
 - The tool loop ends after 12 rounds for the main model and after 10 rounds for a scout.

@@ -7,7 +7,7 @@
 
 # Penelope
 
-Penelope is an agent for your terminal, written in Rust. You type a task, a language model of your choice plans and writes, and Penelope does the work around it: it runs the tools, repairs broken calls, asks you before something changes, masks secrets, lets a cheaper model read the long outputs and remembers what went wrong last time.
+Penelope is an agent for your terminal, written in Rust. You type a task, a language model of your choice plans and writes, and Penelope does the work around it: it runs the tools, repairs broken calls, asks you before something changes, masks secrets, shortens long outputs with rules and a cheaper model, and remembers what went wrong last time.
 
 It works with your `claude` login, with an API key, or with a model on your own computer (Ollama, LM Studio, llama.cpp, vLLM).
 
@@ -17,13 +17,13 @@ It works with your `claude` login, with an API key, or with a model on your own 
 
 ## Measured against Claude Code
 
-Both got the same tasks with hidden checks, three rounds each. Euros are computed list prices for one round.
+Both got the same tasks with hidden checks, three rounds each. Euros are computed for one round with one formula for both sides, from the tokens and the list prices.
 
 | Tasks | Claude Code | Penelope | Difference in cost |
 |---|---|---|---|
 | 10 hard tasks, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-claude-vs-penelope.jsonl) | 28 of 30 solved<br>0.770 € | 30 of 30 solved<br>0.298 € | −61 % |
 | 15 tasks from SWE-bench Lite, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-swebench-lite-claude-vs-penelope.jsonl) | 41 of 45 solved<br>1.878 € | 41 of 45 solved<br>1.270 € | −32 % |
-| 8 small programs from nothing, in Penelope Haiku works and Sonnet checks, [18 December 2026](docs/bench/2026-12-18-newbuild-twp9.jsonl) | 23 of 24 solved<br>1.631 € | 23 of 24 solved<br>0.425 € | −74 % |
+| 8 small programs from nothing, in Penelope Haiku works and Sonnet checks, Claude Code [17 December](docs/bench/2026-12-18-newbuild-twp-haiku-sonnet.jsonl), Penelope [18 December 2026](docs/bench/2026-12-18-newbuild-twp9.jsonl) | 23 of 24 solved<br>1.631 € | 23 of 24 solved<br>0.425 € | −74 % |
 
 - The sets are small. One or two solved tasks more or less prove nothing.
 - Penelope needed 18 % more time on the 10 hard tasks and wrote 30 % more output.
@@ -36,12 +36,12 @@ Both got the same tasks with hidden checks, three rounds each. Euros are compute
 <p align="center"><img src="docs/architecture.svg" alt="The path of one tool call: the main model writes it, Penelope repairs it, asks the person, runs it, masks secrets and shortens a long output, then the short text goes back to the model" width="100%"></p>
 
 - **Repair.** A number in quotes or `file_path` in place of `path` is fixed in Rust. The model is not asked a second time.
-- **Question.** Each group of tools (web, shell, write, computer and more) stands on allow, ask or deny. In a git repository the mode `code` works in a worktree of its own and asks once before the change reaches your files. With `"edit_policy": "ask"` it asks before every change:
+- **Question.** Each group of tools (web, shell, write, computer and more) stands on allow, ask or deny. In a git repository the mode `code` works in a worktree of its own and asks once before the change reaches your files. With `"ask"` under `modes.code.edit_policy` it asks before every change:
 
 <p align="center"><img src="docs/screens/approve-file.png" alt="Question before a change: line 4 of src/main.rs, the port 8080 becomes 9090, with the keys y to change it, a to allow all in this session and n to refuse" width="66%"></p>
 
-- **Filter.** Keys, tokens and passwords in known formats become `[masked:…]` before a model reads the text. A secret without a known format passes. The level `pii` adds e-mail addresses and IBANs.
-- **Shorten.** An output over 40 lines goes to the cheaper model. The main model reads 12 lines at most.
+- **Filter.** Keys, tokens and passwords in known formats become `[masked:…]` before a model reads the text. A secret without a known format passes. The level `pii` adds names, addresses, phone numbers, e-mail addresses, IBANs, tax ids and birth dates.
+- **Shorten.** A long command output is cut before the main model reads it. Fixed rules handle known formats of builds and tests. The cheaper model turns the rest into 12 lines at most.
 
 ## Install
 
@@ -54,7 +54,7 @@ cargo build --release -p penelope-cli
 ./target/release/penelope doctor     # says what is missing
 ```
 
-Copy `target/release/penelope` into a folder of your `PATH`, then start it in a project:
+Copy `target/release/penelope` into a folder of your `PATH`. Of the commands below only `penelope login` works before the release:
 
 ```sh
 penelope login laertes               # sign in, --device for a computer without a browser
@@ -71,17 +71,17 @@ penelope login openrouter            # stores the key
 penelope provider use ollama --role weak --model qwen3:8b
 ```
 
-Linux is the system in daily use. The tests also run on macOS and Windows with every push. Background jobs need `/proc` and therefore Linux.
+Linux is the system in daily use. The tests also run on macOS and Windows with every pull request. Background jobs need `/proc` and therefore Linux.
 
 ### Account
 
-Penelope runs with a signed-in Laertes account. The account server keeps it locked until the first release, and every start asks again until then. After that Penelope also starts offline. `login`, `logout`, `auth`, `doctor`, `update` and `help` work without an account. [`docs/CLOUD.md`](docs/CLOUD.md) has the details.
+Penelope runs with a signed-in Laertes account. The account server keeps it locked until the first release, and every start asks again until then. After the release Penelope also starts offline. Until then `login`, `logout`, `auth`, `doctor`, `update` and `help` work, the other commands of this page do not. [`docs/CLOUD.md`](docs/CLOUD.md) has the details.
 
 ## What else is inside
 
 | Part | What it does | More |
 |---|---|---|
-| Memory map | Notes lie at waypoints such as `java/api`. A failed call leaves a lesson, `penelope memory unravel` takes the newest notes back. | [MEMORY-GRAPH](docs/MEMORY-GRAPH.md) |
+| Memory map | Notes lie at waypoints such as `java/api`. A failed call can leave a lesson, `penelope memory unravel` takes the newest notes back. | [MEMORY-GRAPH](docs/MEMORY-GRAPH.md) |
 | Clusters, workflows, factories | An orchestrator splits a goal among several workers. A factory repeats that on a schedule. | [CLUSTERS](docs/CLUSTERS.md), [WORKFLOWS](docs/WORKFLOWS.md) |
 | Agents, teams, bots | Agents keep their own role and memory, teams share a chat. A bot answers in Telegram or Slack. | [AGENTS](docs/AGENTS.md), [TEAMS](docs/TEAMS.md), [BOTS](docs/BOTS.md) |
 | Search | Several engines are asked side by side, the ranking runs on your computer. | [SEARCH](docs/SEARCH.md), [DEEP-RESEARCH](docs/DEEP-RESEARCH.md) |
@@ -94,12 +94,11 @@ Penelope runs with a signed-in Laertes account. The account server keeps it lock
 - The account server learns that your account starts Penelope.
 - Search terms go to the engines you allow.
 - Error reports go to Laertes only after you said yes. They hold no prompt and no file content. `PENELOPE_REPORTS=0` switches them off for good.
-- None of this trains a model of Laertes. The data co-op turns cleaned texts into datasets that are sold. It is off until you join it with `penelope coop opt-in`.
+- None of this trains a model of Laertes. The data co-op (`penelope coop`) is meant to sell datasets of cleaned texts. It is off by default and collects nothing yet.
 
 ## Known limits
 
 - Live runs went through the `claude` command and OpenCode Go. The other providers were tested against a stand-in server only.
-- Text appears piece by piece with the `claude` command only.
 - The privacy filter works with fixed rules, so it misses what has no known form.
 - `undo` cannot take back what a shell command changed.
 
@@ -113,7 +112,7 @@ Penelope runs with a signed-in Laertes account. The account server keeps it lock
 | Document | Covers |
 |---|---|
 | [CLI](docs/CLI.md) | commands, flags, keys and slash commands |
-| [SETTINGS](docs/SETTINGS.md) | every key of `config.json` |
+| [SETTINGS](docs/SETTINGS.md) | the keys of `config.json` |
 | [PROVIDERS](docs/PROVIDERS.md) | the table of providers and models |
 | [CLAUDE-BACKEND](docs/CLAUDE-BACKEND.md) | how Penelope drives the `claude` command with your login |
 | [MODES](docs/MODES.md) | the work modes `chat`, `work`, `agents` and `code` |
@@ -122,7 +121,7 @@ Penelope runs with a signed-in Laertes account. The account server keeps it lock
 | [QUESTIONS](docs/QUESTIONS.md) | when a model asks you before it guesses |
 | [SKILLS](docs/SKILLS.md), [MODS](docs/MODS.md) | skills Penelope writes for a project, and mods |
 | [CONTROL](docs/CONTROL.md) | what can be steered and where (German) |
-| [AUTOUPDATE](docs/AUTOUPDATE.md) | the signed updater. Its server is not running yet |
+| [AUTOUPDATE](docs/AUTOUPDATE.md) | the updater with checksum and signature. Its server is not running yet |
 
 </details>
 
@@ -132,7 +131,7 @@ Penelope runs with a signed-in Laertes account. The account server keeps it lock
 | Document | Covers |
 |---|---|
 | [WORKSPACE](docs/WORKSPACE.md) | [`core/`](core) is the library, [`cli/`](cli) the terminal program |
-| [PARTS](docs/PARTS.md) | every part, the version that added it and its real use |
+| [PARTS](docs/PARTS.md) | the parts up to version 0.12.0 and their real use |
 | [MITOS](docs/MITOS.md), [MITOS-BRIDGE](docs/MITOS-BRIDGE.md) | a tool index and attachments for MCP, also in front of other servers |
 | [KERKIS-GATES](docs/KERKIS-GATES.md), [TOOL-SCAN](docs/TOOL-SCAN.md) | gates against orders hidden in foreign text and in tool descriptions |
 | [MEMORY](docs/MEMORY.md), [WHITEBOARD](docs/WHITEBOARD.md) | speed and quality of the memory, shared notes of a project |
@@ -158,7 +157,7 @@ Penelope runs with a signed-in Laertes account. The account server keeps it lock
 
 ## Take part
 
-A bug or an idea goes into an [issue](https://github.com/LaertesAI/Penelope/issues/new/choose). `penelope doctor` prints most of what it needs. A weakness goes to a [private report](https://github.com/LaertesAI/.github/blob/main/SECURITY.md). The tests need no key and no network: `cargo test --workspace` ran 2,402 of them on Linux on 22 December 2026.
+A bug or an idea goes into an [issue](https://github.com/LaertesAI/Penelope/issues/new/choose). `penelope doctor` prints most of what it needs. A weakness goes to a [private report](https://github.com/LaertesAI/.github/blob/main/SECURITY.md). The tests need no key and no network: `cargo test --workspace` starts them. On 22 December 2026 the CI ran 2,402 on Linux.
 
 ## Licence
 
