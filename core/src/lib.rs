@@ -30,6 +30,7 @@ pub mod autoroute;
 pub mod gate;
 pub mod condense;
 pub mod backend;
+pub mod livesteer;
 pub mod board;
 pub mod bugs;
 pub mod brain;
