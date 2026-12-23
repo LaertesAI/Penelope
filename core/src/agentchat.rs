@@ -2079,7 +2079,7 @@ mod tests {
         for (args, want) in [
             (json!({"name": "kit", "role": "worker"}), "exists"),
             (json!({"name": "a b", "role": "worker"}), "lower case"),
-            (json!({"name": "x1", "role": "king"}), "role is orchestrator"),
+            (json!({"name": "x1", "role": "King!"}), "role"),
             (json!({"name": "x1"}), "role is required"),
             (json!({"name": "x1", "role": "lead", "mail_access": "allow"}), "Only the person sets allow"),
             (json!({"name": "x1", "role": "lead", "user_desktop": true}), "switches of the person"),

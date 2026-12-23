@@ -592,7 +592,40 @@ fn target(args: &Value, key: &str) -> PathBuf {
 }
 
 fn inside(ctx: &Ctx, p: &Path) -> Option<PathBuf> {
-    workspaces(ctx).into_iter().find(|w| p.starts_with(w)).map(|w| p.strip_prefix(&w).unwrap_or(p).to_path_buf())
+    if let Some(rel) = workspaces(ctx).into_iter().find(|w| p.starts_with(w)).map(|w| p.strip_prefix(&w).unwrap_or(p).to_path_buf()) {
+        // Turn worktrees live under `.penelope/worktrees/turn-*`: strip that prefix so normal source files inside a
+        // turn worktree are NOT falsely flagged as `.penelope` control files, while real `.git`/`.github`/`.penelope`
+        // files inside the worktree still trigger `is_control`.
+        let mut comps = rel.components();
+        if let (Some(Component::Normal(c0)), Some(Component::Normal(c1)), Some(Component::Normal(c2))) = (comps.next(), comps.next(), comps.next()) {
+            if c0 == ".penelope" && c1 == "worktrees" && c2.to_string_lossy().starts_with("turn-") {
+                return Some(comps.as_path().to_path_buf());
+            }
+        }
+        return Some(rel);
+    }
+    // Also recognize a linked git worktree whose `.git` file points into this project's `.git/worktrees/`.
+    let proj_git = canonical(&project(ctx).join(".git").join("worktrees"));
+    let mut anc = p.parent();
+    while let Some(dir) = anc {
+        let dot_git = dir.join(".git");
+        if dot_git.is_file() {
+            if let Ok(txt) = std::fs::read_to_string(&dot_git) {
+                if let Some(raw_gitdir) = txt.lines().next().and_then(|l| l.strip_prefix("gitdir:")) {
+                    let gd = {
+                        let gp = Path::new(raw_gitdir.trim());
+                        if gp.is_absolute() { canonical(gp) } else { canonical(&dir.join(gp)) }
+                    };
+                    if gd.starts_with(&proj_git) {
+                        return Some(p.strip_prefix(dir).unwrap_or(p).to_path_buf());
+                    }
+                }
+            }
+            break;
+        }
+        anc = dir.parent();
+    }
+    None
 }
 
 /// Folders and files whose bytes later run or instruct an agent: hooks, CI, the Penelope config, editor tasks, build

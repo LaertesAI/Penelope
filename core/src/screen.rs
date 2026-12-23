@@ -120,7 +120,7 @@ pub fn command_exists(ctx: &Ctx) -> bool {
 
 fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
-    format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or(""),
+    format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), crate::config::screen_hosts(ctx),
             crate::config::image_dirs(ctx), crate::screenstate::desktop(ctx).word(),
             crate::screenstate::desktop_input(ctx).word(),
             ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default())
@@ -148,7 +148,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     let Some((command, args)) = command_of(ctx) else {
         return Err(crate::screenstate::not_installed());
     };
-    let host = ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or("");
+    let host = crate::config::screen_hosts(ctx);
     let images = crate::config::image_dirs(ctx);
     let mut desktop = crate::screenstate::desktop(ctx).word().to_string();
     let mut desktop_input = crate::screenstate::desktop_input(ctx).word().to_string();
@@ -1108,6 +1108,80 @@ pub fn desktop_click_text(ctx: &Ctx, find: &str) -> Result<String, String> {
 // The tool
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Stages a regular picture file from the active workspace or temp/scratch directory into `ctx.root/shots`
+/// when it is outside `SDL_MCP_IMAGE_DIRS`, so ScreenCodec can inspect agent screenshots (`probe-shot.png`,
+/// `.scratch/...`, `/tmp/...`) without ever opening `$HOME`, `/etc`, or `.penelope/` secrets.
+fn stage_screen_media(ctx: &Ctx, raw_path: &str, allowed_exts: &[&str], max_bytes: u64, fallback_name: &str) -> String {
+    let trimmed = raw_path.trim();
+    let ws = crate::config::workspace_root(ctx);
+    let candidate = {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() { p } else { ws.join(p) }
+    };
+    let Ok(real) = std::fs::canonicalize(&candidate) else {
+        return trimmed.to_string();
+    };
+    let ext = real.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !allowed_exts.contains(&ext.as_str()) {
+        return trimmed.to_string();
+    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let allowed_dirs = crate::config::image_dirs(ctx);
+    let already_allowed = allowed_dirs
+        .split(sep)
+        .filter(|d| !d.is_empty())
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .any(|d| real.starts_with(&d));
+    if already_allowed {
+        return real.display().to_string();
+    }
+    // Never stage anything from inside `.penelope/` (config/vault/keys) outside `pasted`/`shots`.
+    if let Ok(pen_root) = std::fs::canonicalize(&ctx.root) {
+        if real.starts_with(&pen_root) {
+            return trimmed.to_string();
+        }
+    }
+    let safe_source = [
+        std::fs::canonicalize(&ws).ok(),
+        std::fs::canonicalize(std::env::temp_dir()).ok(),
+        std::fs::canonicalize(crate::scratch::system_dir()).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|root| real.starts_with(&root));
+    if !safe_source {
+        return trimmed.to_string();
+    }
+    let Ok(meta) = std::fs::metadata(&real) else {
+        return trimmed.to_string();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return trimmed.to_string();
+    }
+    let shots_dir = ctx.root.join("shots");
+    if std::fs::create_dir_all(&shots_dir).is_err() {
+        return trimmed.to_string();
+    }
+    let fname = real.file_name().and_then(|n| n.to_str()).unwrap_or(fallback_name);
+    let safe_name: String = fname
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let dest = shots_dir.join(if safe_name.is_empty() { fallback_name.to_string() } else { safe_name });
+    if std::fs::copy(&real, &dest).is_ok() {
+        return dest.display().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn stage_screen_image(ctx: &Ctx, raw_path: &str) -> String {
+    stage_screen_media(ctx, raw_path, &["png", "jpg", "jpeg", "webp", "gif", "bmp"], 20 * 1024 * 1024, "shot.png")
+}
+
+fn stage_screen_video(ctx: &Ctx, raw_path: &str) -> String {
+    stage_screen_media(ctx, raw_path, &["mp4", "webm", "mov", "mkv", "avi", "gif"], 100 * 1024 * 1024, "clip.mp4")
+}
+
 /// The extra arguments of an input action. `look` says whether ScreenCodec sends a new screen at all; `level`
 /// defaults to full so page element IDs and labels stay complete after input actions.
 fn input_extra(args: &Value, mut body: Value) -> Value {
@@ -1243,14 +1317,16 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if path.is_empty() {
                 return Err("NOT done. image needs the path of a picture inside SDL_MCP_IMAGE_DIRS.".to_string());
             }
-            call(ctx, "image", with_level(json!({"path": path})))
+            let effective_path = stage_screen_image(ctx, path);
+            call(ctx, "image", with_level(json!({"path": effective_path})))
         }
         "video" => {
             let path = args["path"].as_str().unwrap_or("");
             if path.is_empty() {
                 return Err("NOT done. video needs the path of a video or frame folder inside SDL_MCP_IMAGE_DIRS.".to_string());
             }
-            let mut body = json!({ "path": path });
+            let effective_path = stage_screen_video(ctx, path);
+            let mut body = json!({ "path": effective_path });
             if let Some(fps) = args["fps"].as_f64() { body["fps"] = json!(fps); }
             if let Some(mf) = args["max_frames"].as_i64() { body["max_frames"] = json!(mf); }
             if let Some(budget) = args["budget"].as_i64() { body["budget"] = json!(budget); }

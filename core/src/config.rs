@@ -54,8 +54,12 @@ pub fn image_dirs(ctx: &Ctx) -> String {
     }
     for dir in [
         ctx.root.join("pasted"),
+        ctx.root.join("shots"),
         workspace_root(ctx).join(".penelope").join("pasted"),
+        workspace_root(ctx).join(".penelope").join("shots"),
+        workspace_root(ctx).join(".scratch"),
         crate::platform::penelope_home().join("pasted"),
+        crate::platform::penelope_home().join("shots"),
     ] {
         let dir = dir.display().to_string();
         if !dirs.contains(&dir) {
@@ -63,6 +67,28 @@ pub fn image_dirs(ctx: &Ctx) -> String {
         }
     }
     dirs.join(&IMAGE_DIRS_SEPARATOR.to_string())
+}
+
+/// Allowed hosts for ScreenCodec (`SDL_MCP_ALLOW_HOSTS`). Always includes local loopback (`localhost`, `127.0.0.1`,
+/// `[::1]`) so ScreenCodec can inspect local dev servers and preview pages out of the box, unless explicitly set
+/// to `"none"` or `"off"`.
+pub fn screen_hosts(ctx: &Ctx) -> String {
+    let raw = ctx.cfg["screencodec"]["hosts"].as_str().unwrap_or("").trim();
+    if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+        return String::new();
+    }
+    let mut hosts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    for local in ["localhost", "127.0.0.1", "[::1]"] {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(local)) {
+            hosts.push(local.to_string());
+        }
+    }
+    hosts.join(",")
 }
 
 pub fn default_config() -> Value {
