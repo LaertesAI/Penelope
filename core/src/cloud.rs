@@ -13,8 +13,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_URL: &str = "https://laertes.ai";
-pub const PRICING_URL: &str = "https://laertes.ai/#/pricing";
+/// The account server of this build. `laertes.ai` lapsed in October 2026, and whoever registers it could collect sign-ins,
+/// so `check_url` refuses it. When the domain is back, these addresses and `on_lapsed_domain` change together.
+pub const DEFAULT_URL: &str = "https://62-83-75-122.sslip.io";
+pub const PRICING_URL: &str = "https://62-83-75-122.sslip.io/#/pricing";
 const MIN_POLL: u64 = 10;
 const MAX_POLL: u64 = 600;
 const DEFAULT_POLL: u64 = 60;
@@ -64,14 +66,24 @@ pub fn mask(key: &str) -> String {
 /// a cloned repository could point the key of the user at a server of its own. No trailing slash.
 fn base_from(env: Option<String>, file_url: Option<String>) -> Result<String, String> {
     let url = env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        .or_else(|| file_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| file_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !on_lapsed_domain(s)))
         .unwrap_or_else(|| DEFAULT_URL.to_string());
     check_url(&url)
 }
 
+/// True for an address on `laertes.ai`, the default of older builds.
+pub fn on_lapsed_domain(address: &str) -> bool {
+    let host = url::Url::parse(address.trim()).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
+    host.is_some_and(|h| h == "laertes.ai" || h.ends_with(".laertes.ai"))
+}
+
 /// `https://` always; `http://` only for `localhost` and `127.0.0.1`, where the traffic never leaves the machine.
+/// Never `laertes.ai` (see `DEFAULT_URL`).
 fn check_url(url: &str) -> Result<String, String> {
     let url = url.trim_end_matches('/');
+    if on_lapsed_domain(url) {
+        return Err(format!("the address {:?} is refused: laertes.ai does not belong to Laertes at the moment. The account server is {}.", url, DEFAULT_URL));
+    }
     let bad = || format!("the address {:?} is refused: it must start with https:// (http:// only for localhost and 127.0.0.1)", url);
     let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
         (Some(rest), _) => (true, rest),
@@ -119,7 +131,7 @@ fn env_file_value(path: &Path, name: &str) -> Option<String> {
 pub const NOT_ACTIVE: &str = "Laertes servers are not active yet";
 
 /// The public address of the Messages API of Laertes. Requests go to `{url}/v1/chat/completions`.
-pub const MESSAGES_API_URL: &str = "https://cloud.laertes.ai/api/v1/messages";
+pub const MESSAGES_API_URL: &str = "https://62-83-75-122.sslip.io/api/v1/messages";
 
 /// The user config that holds `laertes_server`. A project config is never read for it, because a cloned repository
 /// could switch the server on or point the key of the user at a host of its own. Cached by `(path, mtime, len)`.
@@ -173,20 +185,21 @@ pub fn require_server() -> Result<(), String> {
 /// `LAERTES_MESSAGES_API_URL`, then the field `laertes_server.messages_api_url`, then `MESSAGES_API_URL`. No trailing slash.
 ///
 /// The key, the prompts and the own provider key go to this address. The settings file is a file a model could edit
-/// if a check failed, so it may name only Laertes (`laertes.ai` and its subdomains) or the local machine. Any other
-/// host takes the environment variable, which a model cannot set in the process of the person.
+/// if a check failed, so it may name only the server of `DEFAULT_URL` or the local machine. Any other host takes the
+/// environment variable, which a model cannot set in the process of the person. A saved address on the lapsed domain,
+/// the default of older builds, counts as not set.
 fn messages_url_from(env: Option<String>, config: Option<&Value>) -> Result<String, String> {
     let pick = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(url) = pick(env) {
         return check_url(&url);
     }
-    match pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))) {
+    match pick(config.and_then(|c| c["laertes_server"]["messages_api_url"].as_str().map(str::to_string))).filter(|u| !on_lapsed_domain(u)) {
         Some(url) => {
             let url = check_url(&url)?;
             if trusted_host(&url) {
                 Ok(url)
             } else {
-                Err(format!("the address {:?} in the settings file is refused: it must be on laertes.ai or localhost. For another host set LAERTES_MESSAGES_API_URL.", url))
+                Err(format!("the address {:?} in the settings file is refused: it must be on {} or localhost. For another host set LAERTES_MESSAGES_API_URL.", url, DEFAULT_URL))
             }
         }
         None => check_url(MESSAGES_API_URL),
@@ -233,9 +246,9 @@ pub fn is_self_hosted(url: &str) -> bool {
     is_self_hosted_with(url, std::env::var(SELF_HOSTED_SITE_ENV).ok().as_deref())
 }
 
-/// `laertes.ai` (HTTPS only), a subdomain of it (HTTPS only), the one self-hosted server of
-/// `LAERTES_SELF_HOSTED_SITE` (HTTPS only), or loopback (`localhost` / `127.0.0.1` / `::1`)
-/// only under `cfg!(test)`, `test-fake`, or explicit `LAERTES_ALLOW_DEV_SITE=1`.
+/// The server of `DEFAULT_URL` (HTTPS only), the one self-hosted server of `LAERTES_SELF_HOSTED_SITE` (HTTPS only), or
+/// loopback (`localhost` / `127.0.0.1` / `::1`) only under `cfg!(test)`, `test-fake`, or explicit
+/// `LAERTES_ALLOW_DEV_SITE=1`. No subdomain counts: `1-2-3-4.62-83-75-122.sslip.io` can lead to another machine.
 pub fn trusted_host(url: &str) -> bool {
     trusted_host_with_dev(url, allow_dev_site())
 }
@@ -265,14 +278,7 @@ pub fn trusted_host_with_dev(url: &str, allow_dev: bool) -> bool {
     if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
         return allow_dev;
     }
-    if is_self_hosted(trimmed) {
-        return true;
-    }
-    scheme == "https"
-        && (host == "laertes.ai"
-            || host
-                .strip_suffix(".laertes.ai")
-                .is_some_and(|sub| !sub.is_empty() && !sub.ends_with('.')))
+    is_self_hosted_with(trimmed, Some(DEFAULT_URL)) || is_self_hosted(trimmed)
 }
 
 /// The base of the model requests while the switch is on: the Messages API address with `/v1`, so the request code
@@ -648,20 +654,44 @@ pub fn customer_token() -> Option<String> {
     }
 }
 
-fn has_session_from(token_present: bool, ctx_cfg: &Value, home_cfg: Option<&Value>) -> bool {
-    if token_present {
-        return true;
+/// The tokens of signed-in accounts (`pen_desk_...`), from the same places as `customer_token` and in that order. There
+/// can be two: a sign-in of Penelope Desktop reaches the key store and leaves the key file as it is. An API key
+/// (`lae_...`) pays for requests and is no sign-in.
+pub fn sign_in_tokens() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let places = [std::env::var("LAERTES_API_KEY").ok(), read_key_file(&key_file()), Some(crate::auth::get("laertes"))];
+    for token in places.into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| valid_desktop_token(s)) {
+        if !found.contains(&token) { found.push(token); }
     }
-    let is_skipped = |cfg: &Value| cfg["onboarding"]["account"].as_str() == Some("skipped");
-    home_cfg.map(is_skipped).unwrap_or(false) || is_skipped(ctx_cfg)
+    found
 }
 
-/// True when a valid Laertes token is available or the user explicitly chose Local/BYOK mode (`onboarding.account = "skipped"`).
-pub fn has_account_or_local_session(ctx: &Ctx) -> bool {
-    let env_token = std::env::var("LAERTES_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| valid_customer_token(s)).is_some();
-    let file_token = read_key_file(&key_file()).filter(|s| valid_customer_token(s)).is_some();
-    let keyring_token = crate::auth::has("laertes");
-    has_session_from(env_token || file_token || keyring_token, &ctx.cfg, user_config().as_ref())
+/// Why `account_access` has no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccessError {
+    /// The server does not know the token (any more).
+    SignedOut,
+    Failed(String),
+}
+
+/// Asks the account server who the token belongs to and whether this account may use Penelope.
+pub fn account_access(base: &str, token: &str) -> Result<(AccountSession, bool), AccessError> {
+    let url = format!("{}/api/desktop/me", check_url(base).map_err(AccessError::Failed)?);
+    let answer = crate::net::agent(10).get(&url).set("Accept", "application/json").set("Authorization", &format!("Bearer {}", token)).call();
+    match answer {
+        Ok(response) => {
+            let body = response.into_json::<Value>().map_err(|e| AccessError::Failed(format!("{}: {}", url, e)))?;
+            Ok((parse_account_session(&body, base), body["access"]["state"].as_str() == Some("open")))
+        }
+        Err(ureq::Error::Status(401, _)) => Err(AccessError::SignedOut),
+        Err(ureq::Error::Status(status, _)) => Err(AccessError::Failed(format!("{} answered {}", url, status))),
+        Err(e) => Err(AccessError::Failed(format!("{}: {}", url, e))),
+    }
+}
+
+/// True on a hosted server of Laertes: cloud-init wrote its agent token. The backend decides what runs there.
+pub fn is_hosted_server() -> bool {
+    env_file_value(Path::new(AGENT_ENV), "LAERTES_AGENT_TOKEN").is_some_and(|t| valid_agent_token(&t))
 }
 
 fn parse_account_session(body: &Value, base: &str) -> AccountSession {
@@ -679,11 +709,16 @@ fn parse_account_session(body: &Value, base: &str) -> AccountSession {
     AccountSession { email, plan, site: base.to_string() }
 }
 
-fn save_onboarding_at(penelope_home: &Path, ctx: &mut Ctx, account: &str, email: &str, plan: &str, site: &str) -> Result<(), String> {
+/// Writes the account into the global `config.json`, which Penelope Desktop shares. `access` is the last answer of the
+/// server (`open`, `locked`, or empty when it was not asked for this sign-in). `by` marks a state of the terminal
+/// client: the desktop app drops the field when it writes its own sign-in.
+pub(crate) fn save_onboarding_at(penelope_home: &Path, ctx: &mut Ctx, account: &str, access: &str, email: &str, plan: &str, site: &str) -> Result<(), String> {
     if !ctx.cfg["onboarding"].is_object() {
         ctx.cfg["onboarding"] = json!({});
     }
     ctx.cfg["onboarding"]["account"] = json!(account);
+    ctx.cfg["onboarding"]["access"] = json!(access);
+    ctx.cfg["onboarding"]["by"] = json!(if account.is_empty() { "" } else { "cli" });
     ctx.cfg["onboarding"]["email"] = json!(email);
     ctx.cfg["onboarding"]["plan"] = json!(plan);
     ctx.cfg["onboarding"]["site"] = json!(site);
@@ -696,17 +731,13 @@ fn save_onboarding_at(penelope_home: &Path, ctx: &mut Ctx, account: &str, email:
         &home_ctx,
         &[
             &["onboarding", "account"],
+            &["onboarding", "access"],
+            &["onboarding", "by"],
             &["onboarding", "email"],
             &["onboarding", "plan"],
             &["onboarding", "site"],
         ],
     )
-}
-
-/// Persists explicit Local/BYOK opt-out metadata without writing any secret token.
-pub fn skip_onboarding(ctx: &mut Ctx) -> Result<(), String> {
-    let site = site_url(ctx, None);
-    save_onboarding_at(&crate::platform::penelope_home(), ctx, "skipped", "", "", &site)
 }
 
 fn persist_account_login(
@@ -726,7 +757,7 @@ fn persist_account_login(
     if use_auth_store {
         crate::auth::store("laertes", token)?;
     }
-    save_onboarding_at(penelope_home, ctx, "connected", &session.email, &session.plan, base)?;
+    save_onboarding_at(penelope_home, ctx, "connected", "", &session.email, &session.plan, base)?;
     Ok(())
 }
 
@@ -872,7 +903,7 @@ fn device_poll_loop(
             return Err("the login was stopped".to_string());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("device code expired — run `penelope cloud device-login` again".to_string());
+            return Err("device code expired — run `penelope login laertes --device` again".to_string());
         }
         let step = std::time::Duration::from_millis(200);
         let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(interval);
@@ -909,7 +940,7 @@ fn device_poll_loop(
                         continue;
                     }
                     "access_denied" => return Err("device login denied on website".to_string()),
-                    "expired_token" => return Err("device code expired — run `penelope cloud device-login` again".to_string()),
+                    "expired_token" => return Err("device code expired — run `penelope login laertes --device` again".to_string()),
                     other => {
                         let desc = s(&body, "error_description");
                         return Err(if desc.is_empty() { format!("device login failed ({})", other) } else { desc.to_string() });
@@ -983,7 +1014,7 @@ pub fn logout_account(ctx: &mut Ctx) -> Result<String, String> {
     let remote_note = token.as_deref().map(|t| revoke_remote_if_desktop(&base, t)).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     let _ = crate::auth::remove("laertes");
-    let _ = save_onboarding_at(&crate::platform::penelope_home(), ctx, "", "", "", &base);
+    let _ = save_onboarding_at(&crate::platform::penelope_home(), ctx, "", "", "", "", &base);
     Ok(format!("laertes: Konto abgemeldet{}\n", remote_note))
 }
 
@@ -1005,6 +1036,7 @@ pub fn logout() -> Result<String, String> {
         }
     }
     let _ = crate::auth::remove("laertes");
+    crate::release::forget();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(format!("key file {} deleted{}\n", path.display(), remote_note)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("no key file. Nothing to delete.\n".to_string()),
@@ -1200,7 +1232,7 @@ pub fn app_verb(_ctx: &Ctx, verb: &str, name: &str) -> Result<String, String> {
 }
 
 pub fn help_text() -> String {
-    "Laertes cloud: hosted factories, agents (with virtual desktop + PII/Privacy shield) and apps\n\n\
+    format!("Laertes cloud: hosted factories, agents (with virtual desktop + PII/Privacy shield) and apps\n\n\
      Every command below answers \"Laertes servers are not active yet\" until laertes_server.enabled is true (default false).\n\n\
      penelope cloud login                  read a key lae_... from stdin, check it and save it (0600)\n\
      penelope cloud logout                 delete the saved key\n\
@@ -1217,9 +1249,8 @@ pub fn help_text() -> String {
      penelope factory new NAME --cloud (--every 3h | --at HH:MM | --cron \"MIN HOUR DOM MON DOW\") --goal TEXT [--profile P]\n\
                                            create a hosted factory; the server agent starts its timer\n\
      penelope cloud agent [--once]         on the hosted server: poll the backend and run factories/agents/apps\n\n\
-     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (else ~/.config/penelope/cloud.json, default https://laertes.ai),\n\
-     LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|agents|apps ...\n"
-        .to_string()
+     LAERTES_API_KEY overrides the saved key, LAERTES_API the address (else ~/.config/penelope/cloud.json, default {}),\n\
+     LAERTES_AGENT_TOKEN is the token of the server agent. In the interface: /cloud status|plans|factories|agents|apps ...\n", DEFAULT_URL)
 }
 
 pub fn cli(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -2167,10 +2198,12 @@ mod tests {
 
     #[test]
     fn the_messages_api_address_follows_env_then_user_config_then_the_default() {
-        let cfg = json!({"laertes_server": {"messages_api_url": "https://eu.laertes.ai/api/v1/messages/"}});
+        let cfg = json!({"laertes_server": {"messages_api_url": "https://62-83-75-122.sslip.io/eu/messages/"}});
         assert_eq!(messages_url_from(None, None).unwrap(), MESSAGES_API_URL);
         assert_eq!(messages_url_from(None, Some(&json!({"laertes_server": {"messages_api_url": ""}}))).unwrap(), MESSAGES_API_URL);
-        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://eu.laertes.ai/api/v1/messages");
+        assert_eq!(messages_url_from(None, Some(&cfg)).unwrap(), "https://62-83-75-122.sslip.io/eu/messages");
+        let old = json!({"laertes_server": {"messages_api_url": "https://cloud.laertes.ai/api/v1/messages"}});
+        assert_eq!(messages_url_from(None, Some(&old)).unwrap(), MESSAGES_API_URL, "the saved default of an older build");
         assert_eq!(messages_url_from(Some("http://127.0.0.1:8000/m/".into()), Some(&cfg)).unwrap(), "http://127.0.0.1:8000/m");
         assert!(messages_url_from(Some("http://evil.example/m".into()), None).is_err(), "plain http only for localhost");
         let _g = switch_test::set(true, Some("http://127.0.0.1:9/api/v1/messages"));
@@ -2180,12 +2213,13 @@ mod tests {
     #[test]
     fn the_settings_file_may_name_only_laertes_or_localhost_and_a_free_host_needs_the_environment() {
         let cfg = |u: &str| json!({"laertes_server": {"messages_api_url": u}});
-        for ok in ["https://cloud.laertes.ai/api/v1/messages", "https://laertes.ai/m", "https://EU.Laertes.AI:8443/m", "http://localhost:8090/m", "http://127.0.0.1:8090/m"] {
+        for ok in [MESSAGES_API_URL, "https://62-83-75-122.SSLIP.io/m", "http://localhost:8090/m", "http://127.0.0.1:8090/m"] {
             assert!(messages_url_from(None, Some(&cfg(ok))).is_ok(), "{ok}");
         }
-        for bad in ["https://attacker.example/m", "https://laertes.ai.attacker.example/m", "https://notlaertes.ai/m", "https://attacker.example/laertes.ai", "https://evil.example/?h=cloud.laertes.ai"] {
+        for bad in ["https://attacker.example/m", "https://62-83-75-122.sslip.io.attacker.example/m", "https://1-2-3-4.62-83-75-122.sslip.io/m", "https://62-83-75-122.sslip.io:8443/m",
+                    "https://attacker.example/62-83-75-122.sslip.io", "https://evil.example/?h=62-83-75-122.sslip.io"] {
             let e = messages_url_from(None, Some(&cfg(bad))).unwrap_err();
-            assert!(e.contains("laertes.ai or localhost") && e.contains("LAERTES_MESSAGES_API_URL"), "{bad}: {e}");
+            assert!(e.contains(&format!("{} or localhost", DEFAULT_URL)) && e.contains("LAERTES_MESSAGES_API_URL"), "{bad}: {e}");
         }
         // the environment variable is the way to another host
         assert_eq!(messages_url_from(Some("https://my-proxy.example/m".into()), Some(&cfg("https://attacker.example/m"))).unwrap(), "https://my-proxy.example/m");
@@ -2521,13 +2555,17 @@ mod tests {
 
     #[test]
     fn plain_http_is_allowed_for_localhost_only() {
-        for ok in ["https://laertes.ai", "https://laertes.ai/", "http://localhost", "http://localhost:8001/", "http://127.0.0.1:8000"] {
+        for ok in [DEFAULT_URL, "https://notlaertes.ai/", "http://localhost", "http://localhost:8001/", "http://127.0.0.1:8000"] {
             assert!(check_url(ok).is_ok(), "{}", ok);
         }
-        for bad in ["http://laertes.ai", "http://evil.example:80", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
-                    "http://localhost@evil.example", "http://evil.example/localhost", "ftp://laertes.ai", "laertes.ai", "https://", "http://",
+        for bad in ["http://62-83-75-122.sslip.io", "http://evil.example:80", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+                    "http://localhost@evil.example", "http://evil.example/localhost", "ftp://host.example", "host.example", "https://", "http://",
                     "https://user@host.example", "http://127.0.0.2"] {
             assert!(check_url(bad).is_err(), "{} was accepted", bad);
+        }
+        for lapsed in ["https://laertes.ai", "https://laertes.ai/", "https://laertes.ai./", "https://EU.Laertes.AI:8443/m"] {
+            assert!(check_url(lapsed).unwrap_err().contains(DEFAULT_URL), "{}", lapsed);
+            assert_eq!(base_from(None, Some(lapsed.into())).unwrap(), DEFAULT_URL, "a saved address of an older build");
         }
         let e = base_from(Some("http://evil.example".into()), None).unwrap_err();
         assert!(e.contains("https://") && e.contains("localhost"), "{}", e);
@@ -2615,7 +2653,7 @@ mod tests {
             "instances": [{"id": 17, "status": "running", "host": "h1.example", "vcpu": 2, "ram_gb": 4, "region": "fsn", "created_at": "2026-12-01"}],
             "factories": [{"name": "news", "profile": "research", "every": "3h", "desired": "running", "state": "armed", "runs": 4, "last_run": 0, "message": ""}]
         });
-        let t = status_text("https://laertes.ai", KEY, &v);
+        let t = status_text(DEFAULT_URL, KEY, &v);
         for want in ["Cloud S", "apps: 3 planned", "used 1200 of 2000000", "1998800 left", " 17 ", "2 vCPU", "news", "every 3h", "armed", "lae_abcdefgh..."] {
             assert!(t.contains(want), "{} missing in\n{}", want, t);
         }
@@ -2629,7 +2667,7 @@ mod tests {
         let v = json!({"currency": "EUR", "vat_included": true, "orderable": false, "plans": [
             {"slug": "cloud-s", "name": "Cloud S", "kind": "hosted", "price_cents": 2900, "price_text": "29 EUR / month", "monthly_tokens": 2000000,
              "vcpu": 2, "ram_gb": 4, "max_factories": 5, "max_apps": 3, "desktop": false, "description": "Small.", "features": ["5 factories"]}]});
-        let t = plans_text("https://laertes.ai", &v);
+        let t = plans_text(DEFAULT_URL, &v);
         for want in ["Cloud S", "29 EUR / month incl. VAT", "apps: 3 planned", "factories: up to 5", "- 5 factories", "not open yet"] {
             assert!(t.contains(want), "{} missing in\n{}", want, t);
         }
@@ -2735,15 +2773,35 @@ mod tests {
     }
 
     #[test]
-    fn site_url_and_session_precedence_respect_trust_and_skipped_state() {
+    fn the_site_follows_the_choice_of_the_person_and_never_the_lapsed_domain() {
         assert_eq!(site_url_from(None, None, None, Some("https://evil.example"), None, None, false), DEFAULT_URL);
-        assert_eq!(site_url_from(None, None, None, Some("https://eu.laertes.ai/"), None, None, false), "https://eu.laertes.ai");
         assert_eq!(site_url_from(None, None, None, Some("https://evil.example"), None, None, true), "https://evil.example");
-        assert_eq!(site_url_from(Some("http://127.0.0.1:8000/"), Some("https://laertes.ai".into()), None, None, None, None, false), "http://127.0.0.1:8000");
+        assert_eq!(site_url_from(Some("http://127.0.0.1:8000/"), Some("https://site.example".into()), None, None, None, None, false), "http://127.0.0.1:8000");
+        let old = Some("https://laertes.ai");
+        assert_eq!(site_url_from(old, None, None, old, old, old.map(str::to_string), true), DEFAULT_URL);
+    }
 
-        assert!(!has_session_from(false, &json!({"onboarding": {"account": "connected"}}), None), "connected without token requires re-auth");
-        assert!(has_session_from(false, &json!({"onboarding": {"account": "skipped"}}), None));
-        assert!(has_session_from(true, &json!({}), None));
+    #[test]
+    fn the_server_says_whether_an_account_may_use_penelope() {
+        let token = "pen_desk_0123456789abcdef0123456789abcdef01234567";
+        let me = |access: Value| (200, json!({"email": "a@example.test", "plan": {"name": "Free"}, "access": access}).to_string());
+        let (base, seen) = crate::llm::fake::serve(vec![
+            me(json!({"state": "open", "reason": "released"})),
+            me(json!({"state": "locked"})),
+            me(Value::Null),
+            (401, json!({"error": "invalid_token"}).to_string()),
+            (503, "{}".to_string()),
+        ]);
+        let (session, open) = account_access(&base, token).unwrap();
+        assert_eq!((session.email.as_str(), session.plan.as_str(), open), ("a@example.test", "Free", true));
+        assert!(!account_access(&base, token).unwrap().1);
+        assert!(!account_access(&base, token).unwrap().1, "an answer without access is no permission");
+        assert_eq!(account_access(&base, token), Err(AccessError::SignedOut));
+        assert!(matches!(account_access(&base, token), Err(AccessError::Failed(e)) if e.contains("503")));
+        assert!(matches!(account_access("https://laertes.ai", token), Err(AccessError::Failed(_))), "the token never goes to the lapsed domain");
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.len(), seen[0].path.as_str()), (5, "/api/desktop/me"));
+        assert!(seen[0].headers.contains(&format!("authorization: bearer {}", token)));
     }
 
     #[test]
@@ -2800,6 +2858,9 @@ mod tests {
         assert!(!home_cfg.contains(fake_token), "config.json must never hold secrets");
         assert!(!home_cfg.contains("pen_desk_"));
         assert!(home_cfg.contains("rene@laertes.ai"));
+        let saved: Value = serde_json::from_str(&home_cfg).unwrap();
+        assert_eq!(saved["onboarding"]["account"], "connected");
+        assert_eq!(saved["onboarding"]["access"], "", "every sign-in asks for the access again");
 
         let reqs = seen.lock().unwrap();
         assert_eq!(reqs[0].path, "/api/desktop/oauth/token");
@@ -2834,8 +2895,8 @@ mod tests {
 
     #[test]
     fn trusted_host_enforces_https_for_laertes_and_rejects_userinfo() {
-        assert!(trusted_host("https://laertes.ai"));
-        assert!(trusted_host("https://eu.laertes.ai:8443/v1"));
+        assert!(trusted_host(DEFAULT_URL));
+        assert!(trusted_host(MESSAGES_API_URL));
         assert!(trusted_host("http://localhost:8000"));
         assert!(trusted_host("https://127.0.0.1:8443"));
         assert!(trusted_host("http://[::1]:8000"));
@@ -2843,14 +2904,14 @@ mod tests {
         assert!(!trusted_host_with_dev("http://localhost:8000", false));
         assert!(!trusted_host_with_dev("http://127.0.0.1:8000", false));
         assert!(!trusted_host_with_dev("http://[::1]:8000", false));
-        assert!(trusted_host_with_dev("https://laertes.ai", false));
-        assert!(trusted_host_with_dev("https://eu.laertes.ai", false));
+        assert!(trusted_host_with_dev(DEFAULT_URL, false));
 
-        assert!(!trusted_host("http://laertes.ai"));
-        assert!(!trusted_host("http://eu.laertes.ai"));
-        assert!(!trusted_host("https://user@laertes.ai"));
+        assert!(!trusted_host("http://62-83-75-122.sslip.io"));
+        assert!(!trusted_host("https://1-2-3-4.62-83-75-122.sslip.io"));
+        assert!(!trusted_host("https://user@62-83-75-122.sslip.io"));
+        assert!(!trusted_host("https://laertes.ai"));
+        assert!(!trusted_host("https://eu.laertes.ai"));
         assert!(!trusted_host("http://user@localhost:8000"));
-        assert!(!trusted_host("https://.laertes.ai"));
         assert!(!trusted_host("https://evil.example"));
     }
 

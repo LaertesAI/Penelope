@@ -33,6 +33,10 @@ One JSON file per channel:
 Address: `update.url` is either the full manifest (`.../stable.json`) or a base (`https://updates.laertes.ai/penelope`);
 the client adds `/<channel>.json`.
 
+The client accepts only `github.com` and its download hosts, plus the local machine (`ALLOWED_HTTPS_SUFFIXES` in
+`cli/src/update.rs`). `updates.laertes.ai` stands here as an example: the domain lapsed in October 2026 and is refused until it
+is back.
+
 ## The server
 
 A static host is enough; no application server is needed for the happy path:

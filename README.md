@@ -1,4 +1,9 @@
-<p align="center"><img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="68%"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/lockup-dark.png">
+    <img src="brand/lockup.png" alt="Penelope, the harness of Laertes" width="68%">
+  </picture>
+</p>
 
 # Penelope
 
@@ -16,9 +21,9 @@ Both got the same tasks with hidden checks, three rounds each. Euros are compute
 
 | Tasks | Claude Code | Penelope | Difference in cost |
 |---|---|---|---|
-| 10 hard tasks, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-claude-vs-penelope.jsonl) | 28 of 30 solved, 0.770 € | 30 of 30 solved, 0.298 € | −61 % |
-| 15 tasks from SWE-bench Lite, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-swebench-lite-claude-vs-penelope.jsonl) | 41 of 45 solved, 1.878 € | 41 of 45 solved, 1.270 € | −32 % |
-| 8 small programs from nothing, in Penelope Haiku works and Sonnet checks, [18 December 2026](docs/bench/2026-12-18-newbuild-twp9.jsonl) | 23 of 24 solved, 1.631 € | 23 of 24 solved, 0.425 € | −74 % |
+| 10 hard tasks, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-claude-vs-penelope.jsonl) | 28 of 30 solved<br>0.770 € | 30 of 30 solved<br>0.298 € | −61 % |
+| 15 tasks from SWE-bench Lite, Sonnet on both sides, [17 December 2026](docs/bench/2026-12-17-swebench-lite-claude-vs-penelope.jsonl) | 41 of 45 solved<br>1.878 € | 41 of 45 solved<br>1.270 € | −32 % |
+| 8 small programs from nothing, in Penelope Haiku works and Sonnet checks, [18 December 2026](docs/bench/2026-12-18-newbuild-twp9.jsonl) | 23 of 24 solved<br>1.631 € | 23 of 24 solved<br>0.425 € | −74 % |
 
 - The sets are small. One or two solved tasks more or less prove nothing.
 - Penelope needed 18 % more time on the 10 hard tasks and wrote 30 % more output.
