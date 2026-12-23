@@ -11,6 +11,18 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into()))
 }
 
+/// The home folder for the files of the sign-in. A test build stays away from those of the person who runs the tests: a
+/// home that is no temporary folder is replaced by one of its own.
+pub fn sign_in_home() -> PathBuf {
+    let home = home();
+    // A started program has a switched TMPDIR (see `scratch`), so the folder of the system counts too.
+    let temporary = || home.starts_with(std::env::temp_dir()) || home.starts_with(crate::scratch::system_dir());
+    if cfg!(any(test, feature = "test-fake")) && !temporary() {
+        return std::env::temp_dir().join(format!("penelope-test-home-{}", std::process::id()));
+    }
+    home
+}
+
 pub fn home_str() -> String {
     home().display().to_string()
 }

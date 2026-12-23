@@ -6,7 +6,7 @@ Penelope runs only with a signed-in Laertes account, and the account server keep
 
 | Command | What it does |
 | --- | --- |
-| `penelope login laertes` | Signs in through the browser (OAuth with PKCE). `--device` shows a code for a machine without a browser. |
+| `penelope login laertes` | Signs in through the browser (OAuth with PKCE) and waits 45 minutes for it, long enough to reset a forgotten password. `--device` shows a code for a machine without a browser. |
 | `penelope logout laertes` | Ends the session on the server and removes the token. `/logout laertes` also closes the interface. |
 
 - **Without an account** these work: `login`, `logout`, `auth`, `update`, `doctor`, `cloud`, `thalamos`, `help` and `version`. Every
