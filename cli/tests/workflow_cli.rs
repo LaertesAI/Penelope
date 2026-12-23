@@ -49,9 +49,9 @@ fn person(dir: PathBuf, label: &'static str, stop: Arc<AtomicBool>) -> std::thre
 }
 
 /// One chat turn in which the model starts the saved workflow `cards`. Its only step has the options `opts` and calls
-/// `tool`. The group `subagents` is on ask, so the chat is asked for `workflow_run`. Returns the log of the run and what
-/// the step's model read back from its tool.
-fn chat_starts_workflow(name: &str, label: &'static str, opts: &str, tool: (u16, String)) -> (String, String) {
+/// `tool`. The group `subagents` is on ask, so the chat is asked for `workflow_run`. `parent` is what the process above
+/// the chat denies (`PENELOPE_PERMISSIONS`). Returns the log of the run and what the step's model read back.
+fn chat_starts_workflow(name: &str, label: &'static str, opts: &str, tool: (u16, String), parent: &str) -> (String, String) {
     let (chat, _) = fake::serve(vec![calls("workflow_run", json!({"name": "cards"})), said("started")]);
     let (worker, seen) = fake::serve(vec![tool, said("the step is done")]);
     let dir = std::env::temp_dir().join(format!("penelope-workflow-cli-{}-{}", name, std::process::id()));
@@ -69,7 +69,7 @@ fn chat_starts_workflow(name: &str, label: &'static str, opts: &str, tool: (u16,
     let stop = Arc::new(AtomicBool::new(false));
     let person = person(asks.clone(), label, stop.clone());
     let out = Command::new(env!("CARGO_BIN_EXE_penelope")).args(["--root", root.to_str().unwrap(), "ask", "--json", "start the workflow cards"])
-        .env("PENELOPE_ASK_DIR", &asks).current_dir(&dir).stdin(std::process::Stdio::null()).output().unwrap();
+        .env("PENELOPE_ASK_DIR", &asks).env("PENELOPE_PERMISSIONS", parent).current_dir(&dir).stdin(std::process::Stdio::null()).output().unwrap();
     stop.store(true, Ordering::SeqCst);
     let asked = person.join().unwrap();
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -95,7 +95,7 @@ fn end_of(log: &Path) -> Option<String> {
 
 /// `task_list` belongs to `subagents`, so the step needs the yes the chat was asked for.
 fn lists_the_cards(name: &str, label: &'static str) -> (String, String) {
-    chat_starts_workflow(name, label, "#{}", calls("task_list", json!({})))
+    chat_starts_workflow(name, label, "#{}", calls("task_list", json!({})), "{}")
 }
 
 #[test]
@@ -117,7 +117,15 @@ fn a_workflow_gets_no_yes_the_person_gave_for_one_call_only() {
 #[test]
 fn a_stored_agent_in_a_workflow_does_not_hand_the_chat_to_its_shell() {
     let tool = calls("run", json!({"command": "printenv PENELOPE_GRANT_SESSION"}));
-    let (log, read) = chat_starts_workflow("agent-shell", "Yes, for this session", "#{agent: \"ann\"}", tool);
+    let (log, read) = chat_starts_workflow("agent-shell", "Yes, for this session", "#{agent: \"ann\"}", tool, "{}");
     assert!(log.contains("done:"), "{}", log);
     assert!(read.contains("agent-ann") && !read.contains("api-"), "the agent names itself: {}", read);
+}
+
+/// `read` belongs to no group, so only its own field under `tools` can deny it.
+#[test]
+fn a_tool_the_parent_process_denies_stays_denied_in_the_workflow() {
+    let tool = calls("read", json!({"path": "asks"}));
+    let (_, read) = chat_starts_workflow("denied", "Yes, for this session", "#{}", tool, r#"{"web": "deny", "tools": {"read": "deny"}}"#);
+    assert!(read.contains("switched off"), "{}", read);
 }

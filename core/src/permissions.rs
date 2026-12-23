@@ -735,7 +735,9 @@ pub fn env_value(ctx: &Ctx) -> Option<String> {
             }
         }
     }
-    for layer in [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"]] {
+    // The value replaces the one this process got, so a tool that one names goes in as well.
+    let parent = std::env::var("PENELOPE_PERMISSIONS").ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    for layer in [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"], &parent] {
         if let Some(map) = layer["tools"].as_object() {
             for name in map.keys() {
                 let l = level(ctx, name);
