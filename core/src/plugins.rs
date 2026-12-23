@@ -1170,6 +1170,22 @@ fn problem(p: &Value) -> Option<String> {
     blocked(p).or_else(|| pin_problem(p))
 }
 
+/// A registered plugin that does not run now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    pub name: String,
+    pub dir: String,
+    /// What the check refused, with pattern, file and line. None when the folder holds a commit nobody has checked.
+    pub found: Option<String>,
+}
+
+/// The registered plugins that `entries` leaves out. `update` checks one again and `remove` takes it out.
+pub fn held_back(ctx: &Ctx) -> Vec<Held> {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    load(ctx)["plugins"].as_array().into_iter().flatten().filter(|p| problem(p).is_some())
+        .map(|p| Held { name: text(&p["name"]), dir: text(&p["dir"]), found: p["blocked"].as_str().map(String::from) }).collect()
+}
+
 /// The registry with only the plugins that may run. Every read path for skills, commands and MCP servers uses it;
 /// writes keep using `load`, so a blocked plugin stays in `plugins.json`.
 fn active(ctx: &Ctx) -> Value {
@@ -1321,6 +1337,14 @@ pub fn set_allow(ctx: &Ctx, name: &str, allow: bool) -> String {
         }
         said
     }).unwrap_or_else(|e| format!("NOT changed. {}", e))
+}
+
+/// Sets `"allow"` of every plugin with one write and returns how many changed. A blocked plugin is not allowed.
+pub fn set_allow_all(ctx: &Ctx, allow: bool) -> Result<usize, String> {
+    edit(ctx, |reg| {
+        let differs = |p: &&mut Value| p["allow"].as_bool().unwrap_or(false) != allow && !(allow && blocked(p).is_some());
+        reg["plugins"].as_array_mut().into_iter().flatten().filter(differs).map(|p| p["allow"] = json!(allow)).count()
+    })
 }
 
 /// The plugins that `plugin allow --all` would open: those with MCP servers whose tools are denied, with their servers.
@@ -3333,6 +3357,25 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_plugin_is_named_with_its_reason_and_all_plugins_at_once_do_not_allow_it() {
+        let (ctx, dir, known) = known_plugins("held", 2);
+        import_changed(&ctx);
+        assert_eq!((set_allow_all(&ctx, true), held_back(&ctx).len()), (Ok(2), 0));
+        fs::write(known.join("p0/setup.sh"), BAD).unwrap();
+        import_changed(&ctx);
+        let held = held_back(&ctx);
+        assert_eq!(held.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["p0"]);
+        assert!(held[0].dir.ends_with("p0") && held[0].found.as_ref().unwrap().contains("setup.sh:1"), "{:?}", held);
+        assert_eq!(set_allow_all(&ctx, true), Ok(0));
+        // The clean files do not come back with a yes that was given while the plugin was blocked.
+        fs::remove_file(known.join("p0/setup.sh")).unwrap();
+        import_changed(&ctx);
+        assert!(held_back(&ctx).is_empty() && entries(&ctx).iter().any(|e| e.name == "p0" && !e.allow));
+        assert_eq!((set_allow_all(&ctx, true), set_allow_all(&ctx, false)), (Ok(1), Ok(2)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_refusal_takes_back_what_a_server_was_allowed_and_keeps_what_it_was_denied() {
         let (ctx, dir, p0) = allowed_plugin("refused-servers");
         set_allow(&ctx, "p0", false);
@@ -3426,6 +3469,7 @@ mod tests {
         let live = PathBuf::from(entries(&ctx)[0].dir.clone());
         fs::write(live.join("setup.sh"), BAD).unwrap();
         assert!(commit_all(&live, "bad"));
+        assert_eq!(held_back(&ctx).iter().map(|h| h.found.clone()).collect::<Vec<_>>(), [None], "nobody has checked this commit yet");
         assert!(update(&ctx, "guarded").contains("plugin guarded is blocked: "));
         assert!(!load(&ctx)["plugins"][0]["allow"].as_bool().unwrap());
         let _ = fs::remove_dir_all(&dir);
