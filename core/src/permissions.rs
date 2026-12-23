@@ -372,8 +372,43 @@ pub const ONCE: &str = "Yes, this time";
 pub const SESSION_YES: &str = "Yes, for this session";
 pub const ALWAYS: &str = "Yes, always";
 
+/// The picture or video a call of `screen` only looks at. Such a call reads one file: no screen, no pointer, no click.
+fn looks_at_file(tool: &str, args: &Value) -> Option<(bool, String)> {
+    if tool != "screen" {
+        return None;
+    }
+    let (kind, path) = match args["action"].as_str() {
+        Some("call") => (args["tool"].as_str()?, args["arguments"]["path"].as_str()?),
+        other => (other?, args["path"].as_str()?),
+    };
+    let video = match kind {
+        "image" => false,
+        "video" => true,
+        _ => return None,
+    };
+    let name = std::path::Path::new(path.trim()).file_name()?;
+    Some((video, crate::pathguard::label(std::path::Path::new(name))))
+}
+
 /// The question for one call of a tool on `ask`.
 pub fn question(tool: &str, args: &Value) -> crate::ask::Question {
+    use crate::i18n::{current, pick};
+    if let Some((video, name)) = looks_at_file(tool, args) {
+        let lang = current();
+        return crate::ask::Question::plain(
+            if video {
+                pick(lang, format!("Check video: `{}`", name), format!("Video prüfen: `{}`", name), format!("Revisar vídeo: `{}`", name))
+            } else {
+                pick(lang, format!("Check image: `{}`", name), format!("Bild prüfen: `{}`", name), format!("Revisar imagen: `{}`", name))
+            },
+            pick(lang, "Image check", "Bildprüfung", "Revisión").to_string(),
+            vec![
+                crate::ask::Opt { label: NO.to_string(), description: pick(lang, "the file is not opened", "die Datei wird nicht geöffnet", "el archivo no se abre").to_string() },
+                crate::ask::Opt { label: ONCE.to_string(), description: pick(lang, "only this file, no access to the screen", "nur diese Datei, kein Zugriff auf den Bildschirm", "solo este archivo, sin acceso a la pantalla").to_string() },
+                crate::ask::Opt { label: SESSION_YES.to_string(), description: pick(lang, "every image check in this chat, no access to the screen", "jede Bildprüfung in diesem Chat, kein Zugriff auf den Bildschirm", "cada revisión de imagen en este chat, sin acceso a la pantalla").to_string() },
+            ],
+            false, false);
+    }
     let g = group_of(tool);
     let label = g.map(|g| g.label).unwrap_or("Tool");
     let detail = args_line(args);
@@ -431,7 +466,10 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
         // Config `approvals` "none": questions disappear, a configured deny above stays.
         Level::Ask if crate::config::approvals_none(&ctx.cfg) => Ok(()),
         Level::Ask => {
-            let key = grant_key(judged);
+            // A yes to look at a picture is no yes to the screen. The yes to computer use covers both.
+            let file_only = looks_at_file(judged, args).is_some();
+            let key = if file_only { "image".to_string() } else { grant_key(judged) };
+            let answered = |ctx: &Ctx, tool: &str| answered(ctx, tool) || (file_only && session_has(ctx, &key));
             if answered(ctx, judged) {
                 pre_ask_web(ctx, tool, can_ask, ask);
                 return Ok(());
@@ -466,6 +504,85 @@ pub fn gate_with(ctx: &Ctx, tool: &str, args: &Value, can_ask: bool, ask: &dyn F
             }
             said
         }
+    }
+}
+
+/// The most paths one question names. A person cannot judge a longer list.
+const PATHS_ASKED: usize = 6;
+
+/// The paths this chat may touch outside the project: `(may change, path)`.
+fn outside_grants(ctx: &Ctx) -> Vec<(bool, std::path::PathBuf)> {
+    let id = session_id(ctx);
+    let mut keys: Vec<String> = YES.lock().ok().and_then(|s| s.as_ref().map(|set| {
+        set.iter().filter(|(o, _)| *o == Owner::Chat(id.clone())).map(|(_, k)| k.clone()).collect()
+    })).unwrap_or_default();
+    if !id.is_empty() {
+        keys.extend(read_grants(ctx)[&id]["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)));
+    }
+    keys.iter().filter_map(|k| {
+        k.strip_prefix("path-write:").map(|p| (true, p.into())).or_else(|| k.strip_prefix("path-read:").map(|p| (false, p.into())))
+    }).collect()
+}
+
+/// The yes for paths outside the project folder. It counts for exactly the named file, or for the named folder and what
+/// is below it, and a yes to read does not cover a change. Where nobody can answer, the call is refused; `approvals`
+/// "none" switches questions off and never opens the disk.
+pub fn gate_outside(ctx: &Ctx, tool: &str, project: &std::path::Path, paths: &[std::path::PathBuf], write: bool,
+                    ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Result<(), String> {
+    use crate::i18n::{current, pick};
+    use crate::pathguard::label;
+    let open = || -> Vec<std::path::PathBuf> {
+        let have = outside_grants(ctx);
+        paths.iter().filter(|p| !have.iter().any(|(change, root)| (*change || !write) && p.starts_with(root))).cloned().collect()
+    };
+    let needed = open();
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let names = |list: &[std::path::PathBuf]| list.iter().map(|p| format!("`{}`", label(p))).collect::<Vec<_>>().join(", ");
+    let why = format!("{} is outside the project {}. First check whether the goal really needs it. If not, stay in the project.", names(&needed[..needed.len().min(PATHS_ASKED)]), label(project));
+    let Some(ask) = ask.filter(|_| !crate::config::approvals_none(&ctx.cfg)) else {
+        return Err(format!("NOT called. {} If it does, report the path: only the main chat can ask the person, or the person puts the folder into mcp.roots in config.json.", why));
+    };
+    if needed.len() > PATHS_ASKED {
+        return Err(format!("NOT called. {} The call names {} paths there; ask for one folder or at most {} files.", why, needed.len(), PATHS_ASKED));
+    }
+    let _one = ASKING.lock();
+    let needed = open();
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let lang = current();
+    let does = if write { pick(lang, "read and change", "lesen und ändern", "leer y cambiar") } else { pick(lang, "read only", "nur lesen", "solo leer") };
+    let list = names(&needed);
+    let mut options = vec![
+        crate::ask::Opt { label: pick(lang, NO, "Ablehnen", "Rechazar").to_string(), description: pick(lang, "the call does not run", "der Aufruf läuft nicht", "la llamada no se ejecuta").to_string() },
+        crate::ask::Opt { label: pick(lang, ONCE, "Einmal", "Una vez").to_string(), description: pick(lang, "only this call", "nur dieser Aufruf", "solo esta llamada").to_string() },
+    ];
+    // A yes for the session on the home folder or the root would open the whole disk.
+    if !needed.iter().any(|p| crate::pathguard::too_wide(project, p)) {
+        options.push(crate::ask::Opt { label: pick(lang, SESSION_YES, "Für diese Session", "Para esta sesión").to_string(),
+            description: pick(lang, "only this path, only this chat", "nur dieser Pfad, nur dieser Chat", "solo esta ruta, solo este chat").to_string() });
+    }
+    let q = crate::ask::Question::plain(
+        pick(lang,
+             format!("Allow access outside the project folder: {}?\n{} · {}", list, tool, does),
+             format!("Zugriff außerhalb des Projektordners erlauben: {}?\n{} · {}", list, tool, does),
+             format!("¿Permitir acceso fuera de la carpeta del proyecto: {}?\n{} · {}", list, tool, does)),
+        pick(lang, "Path", "Pfad", "Ruta").to_string(), options.clone(), false, false);
+    let chosen = match ask(&[q]) {
+        crate::ask::Reply::Answers(a) => a.first().and_then(|a| a.labels.first()).and_then(|l| options.iter().position(|o| o.label == *l)),
+        _ => return Err(format!("NOT called. {} The dialog closed without a yes.", why)),
+    };
+    match chosen {
+        Some(1) => Ok(()),
+        Some(2) => {
+            for p in &needed {
+                grant_session_in(ctx, &format!("{}:{}", if write { "path-write" } else { "path-read" }, p.to_string_lossy()));
+            }
+            Ok(())
+        }
+        _ => Err(format!("NOT called. The person said no to {}. Do not try this path again in this turn, also not with another tool; go on inside the project.", list)),
     }
 }
 
@@ -848,6 +965,43 @@ mod tests {
         let again = crate::config::load(&c.root);
         assert_eq!(again.cfg["permissions"]["computer"], json!("allow"));
         reset_session();
+    }
+
+    #[test]
+    fn a_picture_check_is_named_as_one_and_opens_no_screen() {
+        let image = json!({"action": "image", "path": ".scratch/out/online-desk.png", "question": "is it cut off?"});
+        crate::i18n::set_test_lang(Some(crate::i18n::Lang::De));
+        let q = question("screen", &image);
+        crate::i18n::set_test_lang(None);
+        assert_eq!(q.question, "Bild prüfen: `online-desk.png`");
+        assert!(!q.options.iter().any(|o| o.label == ALWAYS), "a picture never writes allow for the screen");
+        for live in [json!({"action": "desktop"}), json!({"action": "click", "id": "b1", "path": "a.png"}), json!({"path": "a.png"})] {
+            assert!(question("screen", &live).question.contains("computer use"), "{}", live);
+        }
+        let c = ctx("image", json!({"computer": "ask"}));
+        let _one = alone();
+        assert!(gate_with(&c, "screen", &image, true, &answer(SESSION_YES)).is_ok());
+        assert!(gate_with(&c, "screen", &image, false, &answer(NO)).is_ok(), "the yes is kept for pictures");
+        assert!(gate_with(&c, "screen", &json!({"action": "desktop"}), false, &answer(NO)).is_err(), "and opens no screen");
+        assert!(gate_with(&c, "cursor", &json!({"x": 1, "y": 1}), false, &answer(NO)).is_err());
+        reset_all(&c);
+    }
+
+    #[test]
+    fn a_wide_folder_offers_no_session_yes_and_no_questions_means_no() {
+        let mut c = ctx("wide", json!({}));
+        let _one = alone();
+        let project = std::path::PathBuf::from("/srv/work/project");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let once = |qs: &[crate::ask::Question]| { seen.borrow_mut().push(qs[0].options.len()); Reply::Answers(vec![Answer::chosen(ONCE)]) };
+        assert!(gate_outside(&c, "tree", &project, &["/srv".into()], false, Some(&once)).is_ok());
+        assert!(gate_outside(&c, "tree", &project, &["/srv/other".into()], false, Some(&once)).is_ok());
+        assert_eq!(*seen.borrow(), [2, 3]);
+        let many: Vec<std::path::PathBuf> = (0..7).map(|i| format!("/srv/other/{}", i).into()).collect();
+        assert!(gate_outside(&c, "read", &project, &many, false, Some(&once)).unwrap_err().contains("7 paths"));
+        c.cfg["approvals"] = json!("none");
+        assert!(gate_outside(&c, "tree", &project, &["/srv/other".into()], false, Some(&once)).is_err());
+        reset_all(&c);
     }
 
     #[test]

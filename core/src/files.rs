@@ -129,7 +129,7 @@ pub(crate) fn is_sensitive_user_file(path: &Path) -> bool {
 }
 
 /// Checks secret-token and privacy-policy path rules against both `p` and its resolved `real` target.
-fn target_policy_refusal(ctx: &Ctx, verb: &str, p: &Path, real: &Path) -> Option<String> {
+pub(crate) fn target_policy_refusal(ctx: &Ctx, verb: &str, p: &Path, real: &Path) -> Option<String> {
     if crate::mcpauth::is_secret_path(p) || crate::mcpauth::is_secret_path(real) {
         return Some(format!("NOT {} {} holds the MCP sign-in tokens. Penelope keeps it from every model.", verb, show(p)));
     }

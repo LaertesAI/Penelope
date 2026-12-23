@@ -909,11 +909,12 @@ pub fn set_root_given(given: bool) {
     ROOT_GIVEN.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Tools that take a file or folder in `path`, `file_path`, `dir`, `cwd`, `test`, `files` or `slices[*].path`.
+/// Tools that take a file or folder in `path`, `file_path`, `dir`, `cwd`, `test`, `files`, `files[*].path` or
+/// `slices[*].path`.
 const PATH_TOOLS: &[&str] = &[
     "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "telemach_code",
     "lsp", "json_query", "git_diff", "git_commit",
-    "write", "edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
+    "write", "edit", "multi_edit", "unzip", "verify_fix", "pr_create", "pr_view", "pr_merge", "run", "job_start",
     "scout", "scouts",
 ];
 
@@ -934,7 +935,7 @@ fn collect_arg_paths<'a>(args: &'a Value, include_cwd: bool) -> Vec<(&'a str, bo
         }
     }
     if let Some(files) = args["files"].as_array() {
-        for text in files.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()) {
+        for text in files.iter().filter_map(|f| f.as_str().or_else(|| f["path"].as_str())).filter(|t| !t.is_empty()) {
             out.push((text, false));
         }
     }
@@ -965,9 +966,21 @@ fn eval_record_refusal(ctx: &Ctx, name: &str, a: &Value) -> Option<String> {
     None
 }
 
-/// With `--root`, a file tool may only touch the project folder, the folders in `brief.roots`, `plugin_dirs` and
-/// `mcp.roots`, unless `mcp.allow_outside_root` is true in config.json. Returns the refusal text.
+/// The tools of `PATH_TOOLS` that only read. A yes for one of them does not cover a change at the same path.
+const PATH_READERS: &[&str] = &[
+    "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "telemach_code", "lsp",
+    "json_query", "git_diff", "pr_view", "scout", "scouts",
+];
+
+/// With `--root`, a file tool touches the project folder, the worktrees of its repositories, the folders in
+/// `brief.roots`, `plugin_dirs` and `mcp.roots`, or anything when `mcp.allow_outside_root` is true in config.json. Any
+/// other path needs a yes of the person for that path. Returns the refusal text.
 pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: bool) -> Option<String> {
+    let ask = crate::ask::confirm_here(ctx);
+    outside_root_refusal_with(ctx, name, args, root_given, ask.as_deref())
+}
+
+fn outside_root_refusal_with(ctx: &Ctx, name: &str, args: &Value, root_given: bool, ask: Option<&dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply>) -> Option<String> {
     if !root_given || !PATH_TOOLS.contains(&name) || ctx.cfg["mcp"]["allow_outside_root"].as_bool().unwrap_or(false) {
         return None;
     }
@@ -983,14 +996,20 @@ pub fn outside_root_refusal(ctx: &Ctx, name: &str, args: &Value, root_given: boo
         }
     }
     let cwd = args["cwd"].as_str().unwrap_or("");
+    let mut outside: Vec<std::path::PathBuf> = Vec::new();
     for (text, is_cwd) in collect_arg_paths(args, true) {
         let base = if is_cwd { "" } else { cwd };
         let resolved = settle(&crate::files::resolve(text, base));
-        if !allowed.iter().any(|a| resolved.starts_with(a)) {
-            return Some(format!("NOT called. {} is outside the project {} that this server was started with --root for. Put the folder into mcp.roots in config.json, or set mcp.allow_outside_root to true.", text, allowed[0].display()));
+        if allowed.iter().any(|a| resolved.starts_with(a)) || outside.contains(&resolved) || crate::pathguard::same_work(&allowed[0], &resolved) {
+            continue;
         }
+        // What no model may read is refused here, so no dialog offers it.
+        if let Some(refusal) = crate::files::target_policy_refusal(ctx, "called.", &resolved, &resolved) {
+            return Some(refusal);
+        }
+        outside.push(resolved);
     }
-    None
+    crate::permissions::gate_outside(ctx, name, &allowed[0], &outside, !PATH_READERS.contains(&name), ask).err()
 }
 
 /// The capabilities of this server: the brief extension and Mitos, both under `experimental`.
@@ -1373,6 +1392,42 @@ mod tests {
         assert!(extra.contains("helper_dep(n) + 1"), "{}", extra);
         assert!(extra.contains("1-hop Project Graph for src/mod.rs"), "{}", extra);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_outside_the_project_asks_once_for_exactly_this_path() {
+        use crate::ask::{Answer, Question, Reply};
+        let dir = temp("path-ask");
+        let outside = temp("path-ask-out");
+        fs::write(outside.join("plan.md"), "plan").unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_session"] = json!("path-ask");
+        let asked = std::cell::RefCell::new(Vec::<Question>::new());
+        let reply = |label: &'static str| {
+            let asked = &asked;
+            move |qs: &[Question]| { asked.borrow_mut().extend_from_slice(qs); Reply::Answers(vec![Answer::chosen(label)]) }
+        };
+        let plan = json!({"path": outside.join("plan.md").to_string_lossy()});
+        let near = json!({"path": outside.join("other.md").to_string_lossy()});
+        let (yes, no, once) = (reply(crate::permissions::SESSION_YES), reply(crate::permissions::NO), reply(crate::permissions::ONCE));
+        // Inside the project nothing is asked.
+        assert!(outside_root_refusal_with(&ctx, "read", &json!({"path": dir.join("a.rs").to_string_lossy()}), true, Some(&no)).is_none());
+        assert!(asked.borrow().is_empty());
+        // No is final for the call, and the text tells the model to check whether it needs the path.
+        let said = outside_root_refusal_with(&ctx, "read", &plan, true, Some(&no)).unwrap();
+        assert!(said.contains("said no"), "{}", said);
+        assert!(asked.borrow()[0].question.contains("plan.md"), "{}", asked.borrow()[0].question);
+        // Once is not kept; the session yes is, for this file and for reading only.
+        assert!(outside_root_refusal_with(&ctx, "read", &plan, true, Some(&once)).is_none());
+        assert!(outside_root_refusal_with(&ctx, "read", &plan, true, None).is_some());
+        assert!(outside_root_refusal_with(&ctx, "read", &plan, true, Some(&yes)).is_none());
+        assert!(outside_root_refusal_with(&ctx, "read", &plan, true, None).is_none());
+        assert!(outside_root_refusal_with(&ctx, "read", &near, true, None).unwrap().contains("outside the project"));
+        assert!(outside_root_refusal_with(&ctx, "write", &plan, true, None).is_some(), "a yes to read is no yes to write");
+        let many = json!({"files": [{"path": outside.join("plan.md").to_string_lossy(), "edits": []}]});
+        assert!(outside_root_refusal_with(&ctx, "multi_edit", &many, true, None).is_some(), "multi_edit has no way around");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[cfg(unix)]

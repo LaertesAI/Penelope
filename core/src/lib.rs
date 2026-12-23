@@ -115,6 +115,7 @@ pub mod platform;
 pub mod pointer;
 pub mod panel;
 pub mod pdf;
+pub mod pathguard;
 pub mod permissions;
 pub mod i18n;
 pub mod pii;

@@ -330,6 +330,41 @@ pub fn write_cursor_file(x: i64, y: i64, click: bool) {
     write_json_atomic(&state_dir.join("cursor.json"), &v);
 }
 
+/// The file in which the desktop app says whether it can draw the cursor: `{pid, error, limited}`.
+pub const OVERLAY_FILE: &str = "cursor-overlay.json";
+
+/// Why the person does not see Penelope's cursor, or None when the desktop app draws it.
+fn overlay_gap(state: &Value) -> Option<String> {
+    let running = state["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).map(crate::ask::pid_alive).unwrap_or(false);
+    if !running {
+        return Some("Penelope Desktop is not running, and only the app draws the cursor".to_string());
+    }
+    if let Some(e) = state["error"].as_str().filter(|e| !e.trim().is_empty()) {
+        return Some(format!("the overlay window could not be made ({})", e.chars().filter(|c| !c.is_control()).take(160).collect::<String>()));
+    }
+    state["limited"].as_bool().unwrap_or(false).then(|| "this Wayland desktop may keep the overlay below other windows".to_string())
+}
+
+static GAP_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shows Penelope's cursor at the pointer when work on the real desktop starts, not only after the first move. Returns
+/// one line for the model, once per process, when the person cannot see the cursor.
+pub fn show_start(ctx: &Ctx) -> Option<String> {
+    if current().display.is_some() || !ctx.cfg["cursor"]["enabled"].as_bool().unwrap_or(true) {
+        return None;
+    }
+    let gap = match pointer_now(None) {
+        Some((x, y)) => {
+            write_cursor_file(x, y, false);
+            let file = crate::autoroute::state_dir().join(OVERLAY_FILE);
+            overlay_gap(&std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null))
+        }
+        None => Some("this desktop does not tell where the pointer is (Wayland?), so the cursor appears with the first move".to_string()),
+    }?;
+    (!GAP_SAID.swap(true, std::sync::atomic::Ordering::Relaxed))
+        .then(|| format!("(Penelope's cursor is not visible to the person: {}. Tell the person once.)", gap))
+}
+
 /// Where the pointer is on `display` (xdotool) or, without one, on the real desktop.
 pub fn pointer_now(display: Option<&str>) -> Option<(i64, i64)> {
     let Some(d) = display else { return crate::platform::pointer_position() };
@@ -552,6 +587,17 @@ mod tests {
         assert_eq!(global_of(&list, "1", 10, 10).unwrap(), (1930, 10));
         assert!(global_of(&list, "7", 1, 1).unwrap_err().contains("No monitor 7"));
         assert!(global_of(&[], "0", 1, 1).unwrap_err().contains("global pixels"));
+    }
+
+    #[test]
+    fn a_cursor_nobody_draws_is_named_with_its_reason() {
+        let gap = |v: Value| overlay_gap(&v);
+        let me = std::process::id();
+        assert!(gap(Value::Null).unwrap().contains("not running"));
+        assert!(gap(json!({"pid": 0})).unwrap().contains("not running"));
+        assert!(gap(json!({"pid": me, "error": "no compositor"})).unwrap().contains("no compositor"));
+        assert!(gap(json!({"pid": me, "error": "", "limited": true})).unwrap().contains("Wayland"));
+        assert_eq!(gap(json!({"pid": me, "error": "", "limited": false})), None);
     }
 
     #[test]
