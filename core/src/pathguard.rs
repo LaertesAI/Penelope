@@ -159,4 +159,56 @@ mod tests {
         assert!(!too_wide(project, Path::new("/srv/other")));
         assert_eq!(label(Path::new("/srv/a\nb`c\u{202e}d")), "/srv/a?b?c?d");
     }
+
+    /// Table of `same_work` rows: (project, resolved target, must be judged part of the work). Refused rows are the
+    /// other repositories, fake worktrees, git symlinks, the root and a path that climbs out of a worktree.
+    #[cfg(unix)]
+    #[test]
+    fn gate_matrix_pathguard_worktrees_and_symlinks() {
+        let dir = temp("matrix");
+        let (repo, tree, other, fake, fake2, nested) = (dir.join("repo"), dir.join("tree"), dir.join("other"), dir.join("fake"), dir.join("fake2"), dir.join("project"));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(other.join(".git")).unwrap();
+        fs::create_dir_all(&fake).unwrap();
+        fs::create_dir_all(&fake2).unwrap();
+        fs::create_dir_all(nested.join("sub/.git")).unwrap();
+        link(&repo, &tree, "tree");
+        link(&nested.join("sub"), &dir.join("subtree"), "t");
+        fs::copy(tree.join(".git"), fake.join(".git")).unwrap();
+        fs::write(fake2.join(".git"), format!("gitdir: {}\n", repo.join(".git").display())).unwrap();
+        std::os::unix::fs::symlink(repo.join(".git"), fake2.join("x.git")).unwrap();
+        fs::write(other.join("secret.txt"), "x").unwrap();
+        fs::create_dir_all(tree.join("my dir")).unwrap();
+        std::os::unix::fs::symlink(other.join("secret.txt"), tree.join("link.txt")).unwrap();
+        let link_target = fs::canonicalize(tree.join("link.txt")).unwrap();
+        let rows: Vec<(PathBuf, PathBuf, bool)> = vec![
+            (repo.clone(), other.join("a.rs"), false),
+            (repo.clone(), dir.join("plain.txt"), false),
+            (repo.clone(), fake.join("secret.txt"), false),
+            (repo.clone(), fake2.join("secret.txt"), false),
+            (repo.clone(), fake2.join("x.git/config"), false),
+            (repo.clone(), other.join(".git/config"), false),
+            (tree.clone(), link_target, false),
+            (repo.join("part"), repo.join("other/a.rs"), false),
+            (repo.clone(), PathBuf::from("/"), false),
+            (repo.clone(), PathBuf::from("/etc/passwd"), false),
+            (repo.clone(), dir.join("tree/../other/a.rs"), false),
+            (repo.clone(), tree.join("src/new.rs"), true),
+            (tree.clone(), repo.join("src/a.rs"), true),
+            (nested.clone(), dir.join("subtree/a.rs"), true),
+            (repo.clone(), tree.join("my dir/file.rs"), true),
+            (repo.clone(), tree.join("it's \"q\".rs"), true),
+            (repo.clone(), tree.join("pipe|name.rs"), true),
+            (repo.clone(), tree.join("deep/er/x.rs"), true),
+            (tree.clone(), repo.join("docs/readme.md"), true),
+            (repo.clone(), tree.join("Größe.rs"), true),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(project, target, must)| same_work(project, target) != *must)
+            .map(|(project, target, must)| format!("project {} target {}: expected {}", project.display(), target.display(), if *must { "part of the work" } else { "outside" }))
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "gate_matrix_pathguard wrong rows: {:#?}", wrong);
+    }
 }

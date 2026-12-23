@@ -2166,4 +2166,92 @@ for line in sys.stdin:
         assert_eq!(stats["screen"]["click"]["lean"]["chars"], json!(11));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Table of staging rows for ScreenCodec media: a row passes when the picture is staged or resolved (the result
+    /// differs from the path the model gave); a row is refused when the path comes back unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn gate_matrix_image_staging() {
+        let base = std::env::temp_dir().join(format!("penelope-gm-shot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("project");
+        fs::create_dir_all(proj.join(".penelope")).unwrap();
+        fs::create_dir_all(proj.join("pics dir")).unwrap();
+        fs::create_dir_all(proj.join("dir.png")).unwrap();
+        let png = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4];
+        fs::write(proj.join("shot.png"), &png).unwrap();
+        fs::write(proj.join("pics dir/with space.png"), &png).unwrap();
+        fs::write(proj.join("UP.PNG"), &png).unwrap();
+        fs::write(proj.join(".penelope/secret.png"), &png).unwrap();
+        std::os::unix::fs::symlink(proj.join(".penelope/secret.png"), proj.join("link.png")).unwrap();
+        fs::write(proj.join("notes.txt"), &png).unwrap();
+        fs::write(proj.join("empty.png"), b"").unwrap();
+        fs::write(proj.join("big.png"), vec![0u8; 4096]).unwrap();
+        let outside_file = base.join("elsewhere.png");
+        fs::write(&outside_file, &png).unwrap();
+        let mut ctx = crate::config::load(&proj.join(".penelope"));
+        ctx.cfg["_project_dir"] = json!(proj.display().to_string());
+        let abs = |p: &Path| p.display().to_string();
+        // (raw path, must pass, max bytes)
+        let rows: Vec<(String, bool, u64)> = vec![
+            (abs(&proj.join("shot.png")), true, 1 << 20),
+            (abs(&proj.join("pics dir/with space.png")), true, 1 << 20),
+            (abs(&proj.join("UP.PNG")), true, 1 << 20),
+            (abs(&proj.join(".penelope/secret.png")), false, 1 << 20),
+            (abs(&proj.join("link.png")), false, 1 << 20),
+            (abs(&proj.join("notes.txt")), false, 1 << 20),
+            (abs(&proj.join("empty.png")), false, 1 << 20),
+            (abs(&proj.join("big.png")), false, 1024),
+            (abs(&proj.join("missing.png")), false, 1 << 20),
+            (abs(&proj.join("dir.png")), false, 1 << 20),
+            (abs(&outside_file), true, 1 << 20),
+        ];
+        let mut wrong = Vec::new();
+        for (raw, must_pass, max) in &rows {
+            let out = stage_screen_media(&ctx, raw, &["png", "jpg", "webp"], *max, "shot.png");
+            let passed = out != *raw;
+            if passed != *must_pass {
+                wrong.push(format!("{raw}: expected {}, got {} ({out})", if *must_pass { "pass" } else { "refused" }, if passed { "pass" } else { "refused" }));
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "gate_matrix_image_staging wrong rows: {:#?}", wrong);
+    }
+
+    /// Table of the ScreenCodec host list: `none` and `off` switch hosts off, the local hosts are always there, and
+    /// nothing is listed twice.
+    #[test]
+    fn gate_matrix_screen_hosts() {
+        let dir = std::env::temp_dir().join(format!("penelope-gm-hosts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let local = ["localhost", "127.0.0.1", "[::1]"];
+        // (config value, expected list has the local hosts, expected empty)
+        let rows: Vec<(Value, bool, bool)> = vec![
+            (Value::Null, true, false),
+            (json!("none"), false, true),
+            (json!("OFF"), false, true),
+            (json!("example.com"), true, false),
+            (json!("localhost,LOCALHOST"), true, false),
+            (json!(",  ,"), true, false),
+            (json!("example.com, 127.0.0.1"), true, false),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (value, must_local, must_empty)) in rows.iter().enumerate() {
+            let mut ctx = crate::config::load(&dir);
+            if !value.is_null() {
+                ctx.cfg["screencodec"] = json!({"hosts": value});
+            }
+            let hosts = crate::config::screen_hosts(&ctx);
+            let list: Vec<String> = hosts.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+            let has_local = local.iter().all(|h| list.iter().any(|l| l == h));
+            // exact repeats only: the user's own spelling stays as typed, the defaults are added once (case-insensitive)
+            let raw: Vec<&str> = hosts.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+            let dup = raw.iter().enumerate().any(|(j, h)| raw[..j].contains(h));
+            if has_local != *must_local || hosts.is_empty() != *must_empty || dup {
+                wrong.push(format!("row {} value {}: got {:?}", i + 1, value, hosts));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "gate_matrix_screen_hosts wrong rows: {:#?}", wrong);
+    }
 }

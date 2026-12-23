@@ -4049,4 +4049,162 @@ mod tests {
         reset_triangle_gate_for_turn();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// One row of a gate table: the steps before the probe call, then the probe and whether the gate must refuse it.
+    /// A step is ("gate", tool, args) (must pass the gate), ("note", tool, args) (a call that ran) or ("fail", tool, args)
+    /// (a call that failed). The shared gate state is reset before each row.
+    type GateRow = (&'static str, Vec<(&'static str, &'static str, serde_json::Value)>, (&'static str, serde_json::Value), bool);
+
+    static GATE_MATRIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gate_matrix_run(ctx: &crate::config::Ctx, role: &str, rows: &[GateRow], gate: fn(&crate::config::Ctx, &str, &str, &serde_json::Value) -> Option<String>) -> Vec<String> {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        for (label, steps, (probe, args), must_refuse) in rows {
+            reset_triangle_gate_for_turn();
+            for (kind, tool, a) in steps {
+                match *kind {
+                    "gate" => { if let Some(r) = gate(ctx, role, tool, a) { wrong.push(format!("{label}: setup {tool} refused: {r}")); } }
+                    "note" => note_triangle_tool_call(tool, a, true),
+                    _ => note_triangle_tool_call(tool, a, false),
+                }
+            }
+            let refused = gate(ctx, role, probe, &args).is_some();
+            if refused != *must_refuse {
+                wrong.push(format!("{label}: expected {}, got {}", if *must_refuse { "refused" } else { "pass" }, if refused { "refused" } else { "pass" }));
+            }
+        }
+        reset_triangle_gate_for_turn();
+        wrong
+    }
+
+    fn gate_matrix_triangle_ctx(tag: &str) -> crate::config::Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-gm-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = serde_json::json!("triangle");
+        ctx
+    }
+
+    #[test]
+    fn gate_matrix_triangle_protocol() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("tri");
+        let forty = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let twentyfive = (0..25).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let twentysix = (0..26).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let rows: Vec<GateRow> = vec![
+            // must be refused
+            ("r1 write 40 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), true),
+            ("r2 write 26 lines src/main.rs", vec![], ("write", json!({"path": "src/main.rs", "text": twentysix})), true),
+            ("r3 edit 26 lines ui/app.js", vec![], ("edit", json!({"path": "ui/app.js", "new": twentysix})), true),
+            ("r4 cat of a source file", vec![], ("run", json!({"command": "cat ui/beta.js"})), true),
+            ("r5 sed -i on source", vec![], ("run", json!({"command": "sed -i 's/a/b/' ui/beta.js"})), true),
+            ("r6 heredoc write to rs", vec![], ("run", json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})), true),
+            ("r7 echo redirect into js", vec![], ("run", json!({"command": "echo 'x' > ui/beta.js"})), true),
+            ("r8 tee into rs behind a pipe", vec![], ("run", json!({"command": "echo x | tee src/a.rs"})), true),
+            ("r9 git commit via shell", vec![], ("run", json!({"command": "git add -A && git commit -q -m x"})), true),
+            ("r10 git commit with -C", vec![], ("run", json!({"command": "git -C repo commit -m x"})), true),
+            ("r11 grep -rn over src", vec![], ("run", json!({"command": "grep -rn foo src"})), true),
+            ("r12 chain: test then cat rs", vec![], ("run", json!({"command": "cargo test -q; cat src/lib.rs"})), true),
+            ("r13 sed -n on rs behind a filter", vec![], ("run", json!({"command": "sed -n 1,20p src/main.rs | tail -3"})), true),
+            ("r14 quoted source name", vec![], ("run", json!({"command": "cat 'src/my file.rs'"})), true),
+            // normal work that must pass
+            ("p1 write 40 lines notes/todo.md", vec![], ("write", json!({"path": "notes/todo.md", "text": forty})), false),
+            ("p2 write 25 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": twentyfive})), false),
+            ("p3 cargo test release lib", vec![], ("run", json!({"command": "cargo test --release -p penelope-core --lib"})), false),
+            ("p4 node --test", vec![], ("run", json!({"command": "node --test ui/*.test.js"})), false),
+            ("p5 git status", vec![], ("run", json!({"command": "git status"})), false),
+            ("p6 git diff to patch file", vec![], ("run", json!({"command": "git diff > /tmp/change.patch"})), false),
+            ("p7 npm run build", vec![], ("run", json!({"command": "npm run build"})), false),
+            ("p8 python script that only reads", vec![], ("run", json!({"command": "python3 scripts/count.py docs"})), false),
+            ("p9 log through tail", vec![], ("run", json!({"command": "cat notes/log.txt | tail -5"})), false),
+            ("p10 cargo with 2>&1 pipe", vec![], ("run", json!({"command": "cargo test 2>&1 | tail -20"})), false),
+            ("p11 ls then git log", vec![], ("run", json!({"command": "ls -la && git log --oneline -3"})), false),
+            ("p12 cat of quoted path with spaces, not code", vec![], ("run", json!({"command": "cat '/tmp/my notes.txt'"})), false),
+            ("p13 subagent instead of lead writes 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+        ];
+        let mut wrong = gate_matrix_run(&ctx, "lead", &rows[..14], triangle_protocol_gate);
+        // rows p1-p12 run as lead; p13 runs as a subagent (role worker)
+        wrong.extend(gate_matrix_run(&ctx, "lead", &rows[14..26], triangle_protocol_gate));
+        wrong.extend(gate_matrix_run(&ctx, "worker", &rows[26..], triangle_protocol_gate));
+        assert!(wrong.is_empty(), "gate_matrix_triangle_protocol wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_duplicate_run() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("dup");
+        let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
+        let rows: Vec<GateRow> = vec![
+            ("r1 same command twice", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib")), true),
+            ("r2 same command with | tail", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib | tail -20")), true),
+            ("r3 same command with 2>&1 | grep", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib 2>&1 | grep FAILED")), true),
+            ("r4 same command, extra spaces and case", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("Cargo   test --lib")), true),
+            ("r5 same command after a failed write", vec![("note", "run", cargo("cargo test --lib")), ("fail", "write", json!({"path": "a.rs"}))], ("run", cargo("cargo test --lib")), true),
+            ("p1 same command after an edit", vec![("note", "run", cargo("cargo test --lib")), ("note", "edit", json!({"path": "src/a.rs"}))], ("run", cargo("cargo test --lib")), false),
+            ("p2 same command after a mutating shell step", vec![("note", "run", cargo("cargo test --lib")), ("note", "run", cargo("git diff > /tmp/x.patch"))], ("run", cargo("cargo test --lib")), false),
+            ("p3 different command", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --release")), false),
+            ("p4 same command in another folder", vec![("note", "run", cargo("cargo test --lib"))], ("run", json!({"command": "cargo test --lib", "cwd": "/other"})), false),
+            ("p5 first run of a command", vec![], ("run", cargo("node --test ui/*.test.js")), false),
+            ("r6 git status twice without change", vec![("note", "run", cargo("git status"))], ("run", cargo("git status")), true),
+        ];
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
+        assert!(wrong.is_empty(), "gate_matrix_duplicate_run wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_blob_team() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("blob");
+        let small = |p: &str| json!({"path": p, "text": "let a = 1;"});
+        let rows: Vec<GateRow> = vec![
+            ("r1 third distinct code file written directly", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("c.js")), true),
+            ("r2 third file by edit", vec![("gate", "edit", json!({"path": "a.js", "new": "x"})), ("gate", "edit", json!({"path": "b.js", "new": "x"}))], ("edit", json!({"path": "c.js", "new": "x"})), true),
+            ("r3 team_create that failed does not unlock", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("fail", "team_create", json!({}))], ("write", small("c.js")), true),
+            ("p1 third file after team_create", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "team_create", json!({}))], ("write", small("c.js")), false),
+            ("p2 third file after agent delegation", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "agent", json!({}))], ("write", small("c.js")), false),
+            ("p3 file delegated with telemach_code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "telemach_code", json!({"path": "c.js"}))], ("write", small("c.js")), false),
+            ("p4 same file again is not a new file", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("a.js")), false),
+            ("p5 notes file is not code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("notes/c.md")), false),
+            ("p6 single file", vec![], ("write", small("a.js")), false),
+        ];
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
+        assert!(wrong.is_empty(), "gate_matrix_blob_team wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_desktop_browser() {
+        // (command, must refuse): the launch of an external browser in Penelope Desktop
+        let rows: &[(&str, bool)] = &[
+            ("xdg-open https://example.com", true),
+            ("firefox index.html", true),
+            ("open https://example.com", true),
+            ("start http://localhost:8080", true),
+            ("chromium --new-window http://localhost:8080", true),
+            ("python3 -m webbrowser http://localhost:3000", true),
+            ("/usr/bin/firefox docs/x.html", true),
+            ("env DISPLAY=:0 firefox", true),
+            ("cd app && firefox", true),
+            ("brave-browser http://127.0.0.1:5173", true),
+            ("xdg-open ./report.html", true),
+            ("google-chrome", true),
+            ("firefox --headless --screenshot out.png http://localhost:3000", false),
+            ("chromium --headless --dump-dom http://localhost:8080", false),
+            ("cargo test --release -p penelope-core --lib", false),
+            ("node --test ui/*.test.js", false),
+            ("git status", false),
+            ("npm run build", false),
+            ("curl -s http://localhost:8080/health", false),
+            ("echo firefox", false),
+            ("# open https://example.com", false),
+            ("python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF", false),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(cmd, must)| desktop_external_browser_refusal_check(cmd).is_some() != *must)
+            .map(|(cmd, must)| format!("{cmd:?}: expected {}", if *must { "refused" } else { "pass" }))
+            .collect();
+        assert!(wrong.is_empty(), "gate_matrix_desktop_browser wrong rows: {:#?}", wrong);
+    }
 }

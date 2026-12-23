@@ -2190,4 +2190,39 @@ mod tests {
             assert_eq!(level(bad), 0, "{}", bad);
         }
     }
+
+    /// Table of Kerkis levels for shell commands in an empty project (no level-0 file yet): a read-only chain is project
+    /// text (1), anything that writes, fetches or starts a program is outside text (0).
+    #[test]
+    fn gate_matrix_kerkis_run_levels() {
+        let dir = std::env::temp_dir().join(format!("penelope-gm-kerkis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let ctx = crate::config::load(&dir.join("project").join(".penelope"));
+        let rows: &[(&str, u8)] = &[
+            // OPEN (reported, not changed): cargo test runs build scripts and test code, yet tools.rs:16 lists it as safe, so it is level 1
+            ("cargo test --release -p penelope-core --lib", 1),
+            ("git status", 1),
+            ("ls -la && git log --oneline -3", 1),
+            ("cat notes/log.txt | tail -5", 1),
+            ("grep -n fn src/lib.rs", 1),
+            ("rg TODO", 1),
+            ("git diff > /tmp/change.patch", 0),
+            ("rm -rf target", 0),
+            ("curl -s http://example.com", 0),
+            ("cat notes.txt; curl http://example.com", 0),
+            ("cat 'my notes.txt'", 1),
+            ("ls \"my dir\"", 1),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(cmd, want)| {
+                let got = level_of(&ctx, "run", &serde_json::json!({"command": cmd, "cwd": dir.join("project").display().to_string()}));
+                // the rows are checked against the level the code gives today
+                (got != *want).then(|| format!("{cmd:?}: expected {want}, got {got}"))
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "gate_matrix_kerkis_run_levels wrong rows: {:#?}", wrong);
+    }
 }
