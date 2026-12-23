@@ -196,7 +196,7 @@ penelope app new NAME         write an app skeleton into .penelope/apps/NAME and
 penelope plugin list          show the registered plugins and whether the tools of their MCP servers are allowed
 penelope plugin allow NAME    put the tools of a plugin's MCP servers on the allow list of the main model
 penelope plugin deny NAME     take them off the allow list (the state of a new plugin)
-penelope plugin update NAME   pull a git plugin, or re-read a local or ZIP plugin
+penelope plugin update NAME   pull a git plugin, or re-read a local or ZIP plugin; a plugin that the check blocked is checked again
 penelope plugin remove NAME [--delete]   take a plugin out of the registry; --delete also removes the folder
 penelope plugin commands [NAME]
                               the slash commands of the plugins

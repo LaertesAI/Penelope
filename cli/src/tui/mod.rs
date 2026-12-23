@@ -4301,8 +4301,11 @@ fn summarize_import(lines: Vec<String>) -> Vec<String> {
         return lines;
     }
     let failed = lines.iter().filter(|l| l.contains("NOT ")).count();
-    vec![format!("{} plugins imported from the folders of other harnesses{} · /plugins lists them", lines.len() - failed,
-                 if failed > 0 { format!(", {} refused", failed) } else { String::new() })]
+    let mut out = vec![format!("{} plugins imported from the folders of other harnesses{} · /plugins lists them", lines.len() - failed,
+                               if failed > 0 { format!(", {} refused", failed) } else { String::new() })];
+    // A plugin the person used until now is off: that needs its reason, not only a count.
+    out.extend(lines.iter().flat_map(|l| l.lines()).filter(|l| l.starts_with("plugin ") && l.contains(" is blocked: ")).map(String::from));
+    out
 }
 
 fn folder_settings(root: &std::path::Path) -> Vec<String> {
@@ -4663,6 +4666,15 @@ mod tests {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }
+    }
+
+    #[test]
+    fn the_short_import_note_still_names_a_blocked_plugin() {
+        let blocked = "~/p/x: NOT registered. The check found y\nplugin x is blocked: y at ~/p/x/setup.sh:1".to_string();
+        let lines = vec!["~/p/a: plugin a registered".to_string(), "~/p/b: plugin b registered".to_string(), blocked];
+        let note = summarize_import(lines);
+        assert!(note[0].starts_with("2 plugins imported") && note[0].contains("1 refused"), "{:?}", note);
+        assert_eq!(note[1..], ["plugin x is blocked: y at ~/p/x/setup.sh:1".to_string()]);
     }
 
     #[test]
