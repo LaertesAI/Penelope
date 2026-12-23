@@ -2273,3 +2273,35 @@ at 4,000 files.
 - **Repo map.** The walk ends when the index is full. `repomap::pause_after` makes the pause at least 20 times as long as the last walk.
 - **Check.** The full import with 284 plugins gives the same registry content as before and writes it once.
 - **Not done.** In a large project the 4,000 files of the index are the first ones of the walk, not the most useful ones.
+
+## A refused or changed plugin loses what the person allowed (branch `fix/plugin-freigabe-2312`, 2026-12-23)
+
+An allowed plugin whose files changed and failed the check kept its entry in `plugins.json` with the yes of the person. Its commands
+and MCP servers ran on with the refused files. A server also kept its switch and its tool rules when an update put another start
+command under the same name.
+
+- **Refused files.** A refusal blocks the plugin that is registered from this folder: `blocked` holds the reason, its switch and the
+  allowed tools of its servers are taken back, and its commands, skills and servers are off. The report and `plugin list` name the
+  reason. This holds for the import, a marketplace, `plugin add`, `plugin install` and `plugin update`. Denied tools stay denied.
+- **Way back.** The next clean check of the folder ends the block. The tools stay denied until `plugin allow NAME`. While the plugin is
+  blocked, `plugin allow`, `mcp allow` and `mcp allow-tool` refuse and name the reason. `plugin update` checks the folder of a blocked
+  git plugin too, also without a remote.
+- **Start command.** A server whose `command`, `args` or `url` changed is denied until `mcp allow NAME`, also when the plugin itself is
+  allowed. A new version folder counts as the same command, because the plugin folder is compared as `${CLAUDE_PLUGIN_ROOT}`.
+- **Own permissions.** A plugin could write `"allow": true` into its `.mcp.json` and was allowed without the person. Permissions from
+  the files of a plugin are dropped now; what a plugin denies itself stays. The tool rules of the person also survive when the plugin
+  names tools itself. Before, a tool the person had denied was open again after the next read.
+- **Two writers.** An import in the background and a switch of the person could overwrite each other. Every change of `plugins.json`
+  goes through `plugins::edit`, which loads and writes under `plugins.lock`. A plugin the person removes while an import reads the
+  folders stays removed. A registry that cannot be written is reported instead of ignored.
+- **For the window.** `held_back` names the registered plugins that do not run, with the reason of the check. `set_allow_all` sets the
+  switch of all plugins with one write and leaves blocked ones denied; the window wrote the file itself before, without the lock.
+- **Two copies.** When an import reads two folders with the same plugin, only the last one goes into the registry. Before, the old copy
+  went in first, and its other start command closed the servers of the plugin although no file had changed.
+- **Failed write.** An import that cannot write `plugins.json` keeps no stamps, so the next start reads the folders again.
+- **Check.** The full import with 284 plugins blocks none of them and gives the same registry content as before.
+- **Tests.** 17 new tests, each red before its fix.
+- **Not done.** A new server in an update of an allowed plugin is open through the switch of the plugin. A change of `env`, `cwd` or
+  `headers` alone keeps the rules. A folder outside the known plugin folders is checked again only by `plugin add` or `plugin update`.
+  `mcp.json` is still written without a lock. A permission a plugin gave itself before this change looks like one of the person and
+  stays until `mcp deny NAME`.
