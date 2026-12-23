@@ -1947,6 +1947,10 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     if let Some(p) = crate::permissions::env_value(ctx) {
         env["PENELOPE_PERMISSIONS"] = json!(p);
     }
+    // The yes answers of the chat that started this run count for its parts, as they do for a part on an endpoint model.
+    if let Some((k, id)) = crate::permissions::owner_env(ctx) {
+        env[k] = json!(id);
+    }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
@@ -6333,6 +6337,31 @@ that fails before the fix, and run cargo test for the billing module before you 
         let out = run_once_cancel(&ctx, "go", json!("main"), "", &AtomicBool::new(true), 0.0, 0.0);
         assert!(out.is_err(), "{:?}", out);
         assert!(seen.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The tools of a part on the `claude` command run in an MCP server of its own, which knows the chat only by name.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_on_the_claude_command_asks_for_the_chat_that_started_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut ctx, dir) = ctx();
+        let script = dir.join("claude");
+        fs::write(&script, "#!/bin/sh\nprintf '%s' \"$*\" > \"$(dirname \"$0\")/args.log\"\n\
+                            printf '%s' '{\"is_error\":false,\"result\":\"ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        ctx.cfg["main"] = json!({"kind": "claude-cli", "model": "haiku"});
+        let owner = |ctx: &Ctx| {
+            assert_eq!(run_once_cancel(ctx, "go", json!("main"), "", &AtomicBool::new(false), 0.0, 0.0).unwrap(), "ok");
+            let args = fs::read_to_string(dir.join("args.log")).unwrap();
+            args.split("\"PENELOPE_GRANT_SESSION\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("").to_string()
+        };
+        assert_eq!(owner(&ctx), crate::permissions::owner_env(&ctx).map(|(_, id)| id).unwrap_or_default(), "without a chat there is no owner");
+        ctx.cfg["_session"] = json!("api-turn");
+        assert_eq!(owner(&ctx), "api-turn");
+        ctx.cfg["_grant_session"] = json!("agent-nora-1");
+        assert_eq!(owner(&ctx), "agent-nora-1", "a turn inside a chat asks for that chat");
         let _ = fs::remove_dir_all(&dir);
     }
 

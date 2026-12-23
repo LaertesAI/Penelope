@@ -119,8 +119,36 @@ static ASKING: Mutex<()> = Mutex::new(());
 /// the same two from the environment of a child process. Empty before the first turn has an id.
 fn session_id(ctx: &Ctx) -> String {
     ["_grant_session", "_session"].iter().find_map(|k| ctx.cfg[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string))
-        .or_else(|| ["PENELOPE_GRANT_SESSION", "PENELOPE_SESSION"].iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())))
+        .or_else(|| [OWNER_ENV, "PENELOPE_SESSION"].iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())))
         .unwrap_or_default()
+}
+
+/// The variable that names a child process the chat whose answers count there.
+pub const OWNER_ENV: &str = "PENELOPE_GRANT_SESSION";
+
+/// `OWNER_ENV` for a process that works for this chat with settings of its own from disk: a workflow run, a cluster
+/// part on the `claude` command. None before the chat has an id.
+pub fn owner_env(ctx: &Ctx) -> Option<(&'static str, String)> {
+    let id = session_id(ctx);
+    (!id.is_empty()).then_some((OWNER_ENV, id))
+}
+
+/// For a shell command of a turn. A process that works for another chat (a workflow run) names that chat in its
+/// environment; a Penelope program in the shell of a stored agent must ask for the agent. Elsewhere nothing is added.
+pub fn own_shell(ctx: &Ctx, cmd: &mut std::process::Command) {
+    if [OWNER_ENV, "PENELOPE_SESSION"].iter().any(|k| std::env::var_os(k).is_some()) {
+        if let Some((key, id)) = owner_env(ctx) {
+            cmd.env(key, id);
+        }
+    }
+}
+
+/// What narrows this turn beyond the settings on disk (a profile, the approval mode of an agent, a parent process), as
+/// the value of `PENELOPE_PERMISSIONS`. For a process that reads config.json itself: it gets no older copy of that file.
+pub fn narrowing(ctx: &Ctx) -> Option<String> {
+    let mut layers = ctx.clone();
+    layers.cfg["permissions"] = Value::Null;
+    env_value(&layers)
 }
 
 /// Names the session of a turn. A turn that runs inside another chat (the finish step of an agent takes a new session
@@ -373,7 +401,7 @@ fn always_target(ctx: &Ctx, tool: &str) -> String {
 
 /// Checks one call before it runs. `Ok` lets it pass to the gates it had before; `Err` is the text the model reads.
 /// Only the interactive main turn asks: a scout, a cluster part, a factory run or a detached workflow gets a refusal
-/// for `ask`, so no dialog from the background holds the main chat.
+/// for `ask` unless its chat has a yes for the session, so no dialog from the background holds the main chat.
 pub fn gate(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), String> {
     match crate::ask::confirm_here(ctx) {
         Some(ask) => gate_with(ctx, tool, args, true, ask.as_ref()),
@@ -707,7 +735,9 @@ pub fn env_value(ctx: &Ctx) -> Option<String> {
             }
         }
     }
-    for layer in [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"]] {
+    // The value replaces the one this process got, so a tool that one names goes in as well.
+    let parent = std::env::var("PENELOPE_PERMISSIONS").ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    for layer in [&ctx.cfg["permissions"], &ctx.cfg["_scope_permissions"], &parent] {
         if let Some(map) = layer["tools"].as_object() {
             for name in map.keys() {
                 let l = level(ctx, name);

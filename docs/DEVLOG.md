@@ -2239,3 +2239,19 @@ default server was `https://laertes.ai`, a domain that lapsed in October 2026.
   data co-op. `laertes.ai` is refused, also in a saved setting, and it left the host list of the updater.
 - **Tests.** A build with the feature `test-fake` runs without the gate; `cli/tests/account_cli.rs` switches it on again.
 - **Not done.** The check runs on the machine of the person, so a changed build can remove it.
+
+## A workflow works with the yes of the chat that started it (branch `fix/erlaubnis-im-workflow`, 2026-12-23)
+
+`workflow_run` starts `penelope workflow run NAME --yes` as a process of its own. It named no chat, so its steps were refused
+although the person had said "Yes, for this session", or "Yes, for this chat" to the web question that comes before the start.
+
+- **Workflow run.** `spawn_run` sets `PENELOPE_GRANT_SESSION` to the chat of the caller (`permissions::owner_env`). The run reads the
+  answers from `permission-grants.json`, so a yes the person gives later in the chat counts too, and `permissions reset` ends it.
+- **Narrowing.** The run also gets what narrows the caller beyond `config.json` (`permissions::narrowing`). Without it a cluster part
+  whose profile denies the shell could have started a run that has the shell through the yes of the chat.
+- **Cluster parts on the `claude` command.** They had the same gap: their MCP server got the permissions of the run, and no chat.
+- **Stored agents.** An agent is a chat of its own. As a step of such a run it names itself to its child and in its shell commands,
+  so the inherited variable does not hand it the yes of the chat.
+- **Tests.** `cli/tests/workflow_cli.rs` plays a chat, the answers of the person and the run with the real binary.
+- **Not done.** The web yes reaches steps with the role `scout`. A `worker` step has no web tools in a run (`route::allowed_for`).
+  A run that the first turn of a `claude` chat starts does not see answers from later turns, because that chat has no id yet.

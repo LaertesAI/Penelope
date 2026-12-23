@@ -1485,6 +1485,7 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     if !cwd.is_empty() && !sandbox {
         cmd.current_dir(cwd);
     }
+    crate::permissions::own_shell(ctx, &mut cmd);
     let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
     let out = match run_watched(cmd, limit, crate::modes::current_cancel()) {
         Ok(o) => o,
