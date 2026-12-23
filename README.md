@@ -44,9 +44,11 @@ cargo build --release -p penelope-cli
 ./target/release/penelope doctor
 ```
 
-First run inside a project directory:
+Penelope needs a Laertes account, and the account server keeps it locked until the first release
+([`docs/CLOUD.md`](docs/CLOUD.md)). First run inside a project directory:
 
 ```bash
+penelope login laertes            # sign in; --device for a machine without a browser
 penelope setup --here             # creates .penelope/ and asks 7 setup questions
 penelope                          # opens the full-screen terminal UI
 penelope ask "Run the tests and tell me what fails"
