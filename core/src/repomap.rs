@@ -22,6 +22,11 @@ const MAX_FILES: usize = 4000;
 /// Default interval between background RepoGraph scans in interactive hosts (TUI / Desktop).
 pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+thread_local! {
+    /// Folders the last walk of this thread opened, for the test of the file limit.
+    static VISITED_DIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A file extension and the marker that opens a definition line, shared with
 /// the `outline` tool (`OPENERS` in `files.rs` plus classes and interfaces).
@@ -1722,7 +1727,14 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
     let mut changed = !ctx.root.join(INDEX_FILE).exists();
     let mut seen = HashSet::new();
     let mut stack = vec![root.clone()];
+    // A full index ends the walk: no later file can enter it. Without this a folder with 690,000 files was walked to
+    // the end every 30 seconds.
     while let Some(dir) = stack.pop() {
+        if seen.len() >= MAX_FILES {
+            break;
+        }
+        #[cfg(test)]
+        VISITED_DIRS.with(|n| n.set(n.get() + 1));
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
             let path = e.path();
@@ -1730,7 +1742,12 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
             if name.starts_with('.') || name == "target" || name == "node_modules" {
                 continue;
             }
-            if path.is_dir() {
+            // The entry itself names its type; only a link needs a look at its target.
+            let is_dir = match e.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => path.is_dir(),
+            };
+            if is_dir {
                 if path == ctx.root {
                     continue;
                 }
@@ -1742,7 +1759,7 @@ fn refresh_index_in(ctx: &Ctx, cwd: &str) -> (usize, usize, HashMap<String, File
             }
             let rel = crate::platform::slash_path(path.strip_prefix(&root).unwrap_or(&path));
             if seen.len() >= MAX_FILES {
-                continue;
+                break;
             }
             seen.insert(rel.clone());
             let Some((mtime, size)) = mtime_size(&path) else { continue };
@@ -1808,6 +1825,12 @@ pub fn refresh_file(ctx: &Ctx, file_path: &Path, cwd: &str) -> bool {
     true
 }
 
+/// The pause before the next background walk: the interval, or 20 times the last walk when that is longer. A project
+/// whose walk takes seconds then costs at most 5 % of the time.
+pub fn pause_after(took: Duration, interval: Duration) -> Duration {
+    interval.max(took.saturating_mul(20))
+}
+
 /// Handle returned by `spawn_periodic_refresh` that stops the background RepoGraph thread cleanly on drop.
 pub struct RefreshGuard {
     stop: Arc<AtomicBool>,
@@ -1830,17 +1853,21 @@ pub fn spawn_periodic_refresh(ctx: Ctx, cwd: String, interval: Duration) -> Refr
     let handle = std::thread::Builder::new()
         .name("repomap-periodic".into())
         .spawn(move || {
+            let begun = Instant::now();
             let _ = refresh_in(&ctx, &cwd);
             let step = Duration::from_millis(200);
             let mut last = Instant::now();
+            let mut pause = pause_after(last - begun, interval);
             while !stop_bg.load(Ordering::SeqCst) {
                 std::thread::sleep(step.min(interval));
                 if stop_bg.load(Ordering::SeqCst) {
                     break;
                 }
-                if last.elapsed() >= interval {
+                if last.elapsed() >= pause {
+                    let begun = Instant::now();
                     let _ = refresh_in(&ctx, &cwd);
                     last = Instant::now();
+                    pause = pause_after(last - begun, interval);
                 }
             }
         })
@@ -2623,6 +2650,39 @@ mod tests {
         let (files2, symbols2) = refresh(&ctx);
         assert_eq!((files, symbols), (files2, symbols2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_walk_ends_at_the_file_limit() {
+        let dir = std::env::temp_dir().join(format!("penelope-repomap-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Two folders, each with enough files to fill the index alone.
+        for d in 0..2 {
+            let sub = dir.join(format!("d{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..MAX_FILES {
+                std::fs::write(sub.join(format!("f{f}.txt")), "").unwrap();
+            }
+        }
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        VISITED_DIRS.with(|n| n.set(0));
+        let (files, _) = refresh_in(&ctx, &dir.to_string_lossy());
+        let visited = VISITED_DIRS.with(|n| n.get());
+        assert_eq!(files, MAX_FILES);
+        assert_eq!(visited, 2, "the root and one full folder; the other one cannot add a file");
+        // The second walk keeps the same files, so the index file is not written again.
+        let index = ctx.root.join(INDEX_FILE);
+        let before = std::fs::metadata(&index).unwrap().modified().unwrap();
+        assert_eq!(refresh_in(&ctx, &dir.to_string_lossy()).0, MAX_FILES);
+        assert_eq!(std::fs::metadata(&index).unwrap().modified().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_walk_gets_a_longer_pause() {
+        let interval = Duration::from_secs(30);
+        assert_eq!(pause_after(Duration::from_millis(40), interval), interval);
+        assert_eq!(pause_after(Duration::from_secs(12), interval), Duration::from_secs(240));
     }
 
     #[test]

