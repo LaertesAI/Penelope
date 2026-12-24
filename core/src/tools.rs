@@ -979,9 +979,21 @@ thread_local! {
 
 /// Starts a new user turn: the test loop counts from zero again.
 pub fn begin_turn() {
+    reset_triangle_gate_for_turn();
+    begin_turn_counters();
+}
+
+/// A new turn of one chat. Plans and stored results of other chats in this process stay.
+pub fn begin_turn_of(ctx: &Ctx, session: Option<&str>) {
+    let mut own = ctx.clone();
+    if let Some(id) = session { own.cfg["_session"] = serde_json::json!(id); }
+    reset_triangle_gate(&own);
+    begin_turn_counters();
+}
+
+fn begin_turn_counters() {
     TEST_FAILURES.with(|n| n.set(0));
     TEST_STOPPED.with(|s| s.set(false));
-    reset_triangle_gate_for_turn();
     crate::eurykleia::begin_turn();
     crate::checker::begin_turn();
     crate::gates::begin_turn();
@@ -4943,6 +4955,19 @@ mod tests {
         assert!(said.contains("status: done") && said.contains("REPORT"), "{said}");
         let said = background_with("silent", "sleep 6");
         assert!(said.contains("timed out"), "{said}");
+    }
+
+    #[test]
+    fn a_new_turn_leaves_the_plan_of_another_chat() {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = |id: &str| { let mut c = gate_matrix_triangle_ctx("two-chats"); c.cfg["_session"] = serde_json::json!(id); c };
+        let (a, b) = (chat("a"), chat("b"));
+        with_gate(&a, |s| s.plan_called = true);
+        with_gate(&b, |s| s.plan_called = true);
+        let mut base = a.clone();
+        base.cfg["_session"] = serde_json::Value::Null;
+        begin_turn_of(&base, Some("a"));
+        assert!(!with_gate(&a, |s| s.plan_called) && with_gate(&b, |s| s.plan_called));
     }
 
     #[test]

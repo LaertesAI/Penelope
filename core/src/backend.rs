@@ -1246,7 +1246,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             crate::isolated::ensure(ctx, turn_session.as_deref())?;
         }
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
-        crate::tools::begin_turn();
+        crate::tools::begin_turn_of(ctx, self.session.as_deref());
         crate::recorder::begin_turn(ctx, user);
         crate::gates::set_session(self.gate_taint.clone());
         self.cancel.store(false, Ordering::SeqCst);
