@@ -141,6 +141,54 @@ pub fn threshold(ctx: &Ctx) -> u64 {
         .filter(|p| (1..=99).contains(p)).unwrap_or(DEFAULT_COMPACT_AT)
 }
 
+/// Real context window of the active main model for mid-session/mid-turn auto-compaction.
+/// Prefers explicit `main.context_limit` (injected by Desktop/config), then `route_context_limit`,
+/// then model-family heuristics matching Desktop's `model_info::known_model_context_limit`.
+pub fn effective_context_limit(ctx: &Ctx) -> u64 {
+    if let Some(n) = ctx.cfg["main"]["context_limit"].as_u64().filter(|n| *n >= 1_024) {
+        return n;
+    }
+    if let Some(n) = ctx.cfg["route_context_limit"].as_u64().filter(|n| *n >= 1_024) {
+        return n;
+    }
+    let m = ctx.cfg["main"]["model"].as_str().unwrap_or("").to_ascii_lowercase();
+    if m.contains("deepseek") {
+        return if m.contains("v4") || m.contains("r2") { 1_000_000 } else { 128_000 };
+    }
+    if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|k| m.contains(k)) {
+        if m.contains("1m")
+            || m.contains("opus-5") || m.contains("opus 5")
+            || m.contains("opus-4-6") || m.contains("opus-4.6")
+            || m.contains("sonnet-5")
+            || m.contains("sonnet-4-6") || m.contains("sonnet-4.6")
+        {
+            return 1_000_000;
+        }
+        return 200_000;
+    }
+    if m.contains("gemini") || m.contains("gpt-4.1") {
+        return 1_000_000;
+    }
+    if m.contains("gpt-5") {
+        return 400_000;
+    }
+    if m.contains("llama-4") {
+        return 256_000;
+    }
+    if m.contains("qwen3") || m.contains("qwen-2.5") || m.contains("qwen2.5") {
+        return 131_072;
+    }
+    if ["gpt-4o", "mistral-large", "codestral"].iter().any(|k| m.contains(k)) {
+        return 128_000;
+    }
+    crate::autoroute::limit(ctx)
+}
+
+/// Token count at which mid-turn / mid-session auto-compact fires (`compact_at` %, default 80%).
+pub fn mid_turn_trigger_tokens(ctx: &Ctx) -> u64 {
+    effective_context_limit(ctx).saturating_mul(threshold(ctx)) / 100
+}
+
 /// True when `tokens` is above `compact_at` percent of `route_context_limit`.
 fn over(ctx: &Ctx, tokens: u64) -> bool {
     tokens * 100 > crate::autoroute::limit(ctx) * threshold(ctx)
@@ -404,6 +452,87 @@ pub fn compact_with_cancel(ctx: &Ctx, history: &[Value], cancel: &AtomicBool) ->
         json!({"role": "assistant", "content": SUMMARY_ACK}),
     ];
     out.extend(recent.iter().cloned());
+    Ok((out, summary))
+}
+
+/// Summarizes an arbitrary transcript text (used for mid-turn / single-long-turn compaction at >= 80%).
+/// Uses the bounded weaker-model request and falls back to the deterministic local extractor on timeout/error.
+pub fn compact_text_with_cancel(ctx: &Ctx, raw_transcript: &str, turns: usize, cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("stopped".to_string());
+    }
+    let trimmed_in = raw_transcript.trim();
+    if trimmed_in.is_empty() {
+        return Err("nothing to compact: transcript is empty.".to_string());
+    }
+    let total = trimmed_in.chars().count();
+    let bounded = if total <= TRANSCRIPT_MAX {
+        trimmed_in.to_string()
+    } else {
+        let head: String = trimmed_in.chars().take(TRANSCRIPT_MAX / 3).collect();
+        let tail: String = trimmed_in.chars().skip(total - TRANSCRIPT_MAX * 2 / 3).collect();
+        format!("{}\n[... the middle of the transcript is left out ...]\n{}", head, tail)
+    };
+    let (safe_text, _) = crate::tools::guard_count(ctx, &bounded);
+    if cancel.load(Ordering::SeqCst) {
+        return Err("stopped".to_string());
+    }
+    let prompt = format!("Transcript of {} turns (auto-compacted mid-session at {}% context):\n\n{}", turns.max(1), threshold(ctx), safe_text);
+    let summary = match crate::weak::ask_count_with_timeout(&ctx.cfg["weak"], SYSTEM, &prompt, COMPACT_TIMEOUT_SECS, Some(cancel)) {
+        Ok((raw, tin, tout)) => {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("stopped".to_string());
+            }
+            crate::cost::record(ctx, "condenser", ctx.cfg["weak"]["model"].as_str().unwrap_or(""), tin, tout);
+            let s = raw.trim().to_string();
+            if s.is_empty() {
+                local_fallback_summary(&safe_text, turns.max(1), "the weaker model wrote no summary")
+            } else {
+                s
+            }
+        }
+        Err(err) => {
+            if cancel.load(Ordering::SeqCst) || err == "stopped" {
+                return Err("stopped".to_string());
+            }
+            local_fallback_summary(&safe_text, turns.max(1), &err)
+        }
+    };
+    Ok(summary)
+}
+
+/// Aggressive compaction for sessions that hit >= 80% context even with `<= KEEP_TURNS` turns (e.g. a single massive
+/// multi-tool session or mid-turn). Summarizes older turns or earlier tool rounds and keeps at most the last turn
+/// (clipped) or last 2 messages verbatim so the session drops safely well below 80%.
+pub fn compact_history_aggressive(ctx: &Ctx, history: &[Value], cancel: &AtomicBool) -> Result<(Vec<Value>, String), String> {
+    if history.is_empty() {
+        return Err("nothing to compact: history is empty.".to_string());
+    }
+    let starts: Vec<usize> = history.iter().enumerate().filter(|(_, m)| starts_turn(m)).map(|(i, _)| i).collect();
+    if starts.len() > KEEP_TURNS {
+        return compact_with_cancel(ctx, history, cancel);
+    }
+    let keep_from = if starts.len() >= 2 {
+        starts[starts.len() - 1]
+    } else if history.len() > 2 {
+        history.len().saturating_sub(2)
+    } else {
+        history.len()
+    };
+    let (old, recent) = history.split_at(keep_from);
+    let source = if old.is_empty() { history } else { old };
+    let text = transcript(source);
+    let summary = compact_text_with_cancel(ctx, &text, starts.len().max(1), cancel)?;
+    let mut kept = recent.to_vec();
+    clip_old_results(&mut kept, true);
+    let mut out = vec![
+        crate::llm::user_message(&format!("{} ({} turns, auto-compacted by Penelope at {}%):\n{}{}", SUMMARY_START, starts.len().max(1), threshold(ctx), summary, crate::plan::compact_note(ctx))),
+        json!({"role": "assistant", "content": SUMMARY_ACK}),
+    ];
+    // Only append recent messages if they start with a user turn (so roles alternate cleanly).
+    if kept.first().is_some_and(starts_turn) {
+        out.extend(kept);
+    }
     Ok((out, summary))
 }
 

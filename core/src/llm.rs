@@ -1095,11 +1095,18 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
             kind.as_str()
         };
         history.extend(result_messages(result_kind, &results));
-        // Only clip mid-loop when truly over the model's context budget so cached prefix turns stay hot.
+        // Mid-turn 80% auto-compaction & clipping so a long multi-round turn never suffers context rot.
         if round >= 2 {
             let ctx_limit = model["context_limit"].as_u64().filter(|n| *n > 0).unwrap_or_else(|| {
                 let mname = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
-                if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| mname.contains(m)) {
+                if mname.contains("1m")
+                    || mname.contains("opus-5") || mname.contains("opus-4-6") || mname.contains("opus-4.6")
+                    || mname.contains("sonnet-5") || mname.contains("sonnet-4-6") || mname.contains("sonnet-4.6")
+                    || (mname.contains("deepseek") && (mname.contains("v4") || mname.contains("r2")))
+                    || mname.contains("gemini") || mname.contains("gpt-4.1")
+                {
+                    1_000_000
+                } else if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| mname.contains(m)) {
                     200_000
                 } else {
                     150_000
@@ -1111,8 +1118,16 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 .unwrap_or(crate::compact::DEFAULT_COMPACT_AT);
             let clip_budget = ctx_limit.saturating_mul(pct) / 100;
             let current_tokens = usage.max_in.max(crate::compact::estimate_tokens(history));
-            if current_tokens > clip_budget {
+            if current_tokens >= clip_budget {
                 crate::compact::clip_old_results_to_budget(history, false, current_tokens, clip_budget);
+                let after_clip = crate::compact::estimate_tokens(history);
+                if after_clip >= clip_budget {
+                    // Still over 80%: clip earlier tool results inside the current turn too (keeping the latest round intact).
+                    let safe_end = history.len().saturating_sub(2);
+                    if safe_end > 0 {
+                        crate::compact::clip_old_results_to_budget(&mut history[..safe_end], true, after_clip, clip_budget * 3 / 4);
+                    }
+                }
             }
         }
         if let Some(stop) = stop_text {

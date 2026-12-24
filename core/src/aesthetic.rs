@@ -941,6 +941,10 @@ fn parse_decl_map(body: &str) -> Vec<(String, String)> {
 
 fn parse_font_size_px(val: &str) -> Option<f64> {
     let s = val.trim().to_ascii_lowercase();
+    // The upper bound of a clamp() is the size on a desktop.
+    if let Some(max) = s.strip_prefix("clamp(").and_then(|r| r.strip_suffix(')')).and_then(|r| r.rsplit(',').next()) {
+        return parse_font_size_px(max);
+    }
     if let Some(px) = s.strip_suffix("px") {
         px.trim().parse().ok()
     } else if let Some(rem) = s.strip_suffix("rem").or_else(|| s.strip_suffix("em")) {
@@ -2928,9 +2932,12 @@ pub fn pick_next_archetype(
         *counts.entry(*h).or_insert(0) += 1;
     }
 
+    // Dark tokens with the surfaces of a light archetype contradict each other, so a known polarity is a filter.
+    let known = ARCHETYPES.iter().any(|a| Some(a.polarity) == preferred_polarity);
     let mut candidates: Vec<(&Archetype, f64)> = ARCHETYPES
         .iter()
         .enumerate()
+        .filter(|(_, a)| !known || Some(a.polarity) == preferred_polarity)
         .map(|(idx, arch)| {
             let mut score = 100.0 - idx as f64 * 0.1;
             let used_count = *counts.get(arch.id).unwrap_or(&0) as f64;
@@ -3008,6 +3015,20 @@ pub struct CompiledDesignSpec {
     pub fits_budget: bool,
 }
 
+/// The polarity the goal asks for in words. It wins over the stored taste.
+fn goal_polarity(goal: &str) -> Option<&'static str> {
+    let low = goal.to_lowercase();
+    const DARK: &[&str] = &["dark", "dark-mode", "darkmode", "dunkel", "dunkle", "dunkler", "dunkles", "dunklen", "dunklem"];
+    const LIGHT: &[&str] = &["light mode", "light-mode", "light theme", "white background", "helles", "heller", "hellen", "hellem", "hell"];
+    let first = |words: &[&str]| words.iter().filter(|w| has_word(&low, w)).filter_map(|w| low.find(w)).min();
+    match (first(DARK), first(LIGHT)) {
+        (Some(d), Some(l)) => Some(if d <= l { "dark" } else { "light" }),
+        (Some(_), None) => Some("dark"),
+        (None, Some(_)) => Some("light"),
+        (None, None) => None,
+    }
+}
+
 pub fn compile_design_spec(
     goal: &str,
     taste_memory: Option<&TasteMemory>,
@@ -3028,13 +3049,14 @@ pub fn compile_design_spec(
     let history = taste_memory
         .map(|m| m.archetype_history.as_slice())
         .unwrap_or(&[]);
-    let pref_pol = taste_memory.map(|m| m.polarity.as_str());
+    let taste_pol = taste_memory.map(|m| m.polarity.as_str());
+    let asked = goal_polarity(&clean_goal);
+    let pref_pol = asked.or(taste_pol);
     let arch = pick_next_archetype(history, pref_pol);
 
-    let palette_override = taste_memory.and_then(|m| m.liked_palettes.last());
-    let pol = taste_memory
-        .map(|m| m.polarity.clone())
-        .unwrap_or_else(|| arch.polarity.clone());
+    // A liked palette belongs to the stored polarity, so it does not fit a goal that asks for the other one.
+    let palette_override = taste_memory.filter(|_| asked.is_none() || asked == taste_pol).and_then(|m| m.liked_palettes.last());
+    let pol = pref_pol.map(str::to_string).unwrap_or_else(|| arch.polarity.clone());
 
     let surfaces = match palette_override {
         Some(p) if p.surfaces.len() >= 2 => p.surfaces.iter().take(3).cloned().collect::<Vec<_>>(),
@@ -3469,6 +3491,17 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let a1 = pick_next_archetype(&[], Some("dark"));
         let a2 = pick_next_archetype(std::slice::from_ref(&a1.archetype), Some("dark"));
         assert_ne!(a1.archetype, a2.archetype, "anti-mode-collapse must rotate");
+    }
+
+    #[test]
+    fn a_goal_that_asks_for_dark_wins_over_a_light_taste() {
+        let taste = TasteMemory { polarity: "light".into(), ..default_taste_memory("t") };
+        for (goal, want) in [("settings page, dark mode first", "dark"), ("Eine dunkle Übersicht", "dark"), ("a lightweight page for a bakery", "light")] {
+            let s = compile_design_spec(goal, Some(&taste), "auto");
+            let arch = ARCHETYPES.iter().find(|a| a.id == s.archetype).unwrap();
+            assert_eq!((s.spec["tokens"]["pol"].as_str(), arch.polarity), (Some(want), want), "{goal}");
+        }
+        assert_eq!(parse_font_size_px("clamp(2rem, 5vw, 4rem)"), Some(64.0));
     }
 
     #[test]

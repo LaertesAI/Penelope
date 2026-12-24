@@ -1813,6 +1813,24 @@ fn test_cmd(ctx: &Ctx) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
+/// Sends one line to every paired chat of each switched-on bot and returns how many chats were reached.
+/// No token, no pairing or no network gives 0. A failed send is skipped, nothing here panics.
+pub fn report(ctx: &Ctx, text: &str) -> usize {
+    let mut reached = 0;
+    for kind in enabled(ctx) {
+        let Ok((t, secrets, _)) = make_transport(ctx, kind) else { continue };
+        let one_line = text.replace(['\n', '\r'], " ");
+        let line: String = redact(&one_line, &secrets).chars().take(300).collect();
+        for p in read_state(ctx)[kind]["paired"].as_array().cloned().unwrap_or_default() {
+            let chat = p["chat"].as_str().unwrap_or("");
+            if !chat.is_empty() && t.send(chat, &line, &[]).is_ok() {
+                reached += 1;
+            }
+        }
+    }
+    reached
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2193,5 +2211,37 @@ mod tests {
         assert!(sent.iter().any(|s| s.contains("42")), "{:?}", sent);
         assert!(mock.edits.lock().unwrap().iter().any(|e| e.1.starts_with("Done")), "{:?}", mock.edits.lock().unwrap());
         assert!(read_state(&ctx)["telegram"]["sessions"]["11"].is_string(), "the session id is kept for the next start");
+    }
+
+    #[test]
+    fn report_reaches_each_paired_chat_of_a_switched_on_bot_only() {
+        let ok = json!({"ok": true, "result": {"message_id": 1}}).to_string();
+        let (address, seen) = crate::llm::fake::serve(vec![(200, ok.clone()), (200, ok)]);
+        std::env::set_var("PENELOPE_TEST_REPORT_TOKEN", TOKEN);
+        let mut ctx = project("report");
+        ctx.cfg["bots"]["telegram"] = json!({"enabled": true, "api_base": address, "token_env": "PENELOPE_TEST_REPORT_TOKEN"});
+        assert_eq!(report(&ctx, "no pairing yet"), 0);
+        update_state(&ctx, |v| v["telegram"]["paired"] = json!([{"chat": "1", "name": "a"}, {"chat": "2", "name": "b"}]));
+        let line = format!("Lauf fertig: {}\n{}", "x".repeat(400), "second line");
+        assert_eq!(report(&ctx, &line), 2);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let sent = seen[0].body["text"].as_str().unwrap_or("");
+            assert!(sent.chars().count() <= 300 && !sent.contains('\n'), "{}", sent);
+        }
+        ctx.cfg["bots"]["telegram"]["enabled"] = json!(false);
+        assert_eq!(report(&ctx, "off"), 0, "a bot that is switched off sends nothing");
+        std::env::remove_var("PENELOPE_TEST_REPORT_TOKEN");
+    }
+
+    #[test]
+    fn report_without_a_token_is_zero_and_never_panics() {
+        // Nothing switched on: no transport is built, so no stored credential can reach a network here.
+        let mut ctx = project("report-none");
+        ctx.cfg["bots"]["telegram"] = json!({"enabled": false, "token_env": "PENELOPE_TEST_NO_SUCH_VAR"});
+        update_state(&ctx, |v| v["telegram"]["paired"] = json!([{"chat": "1", "name": "a"}]));
+        assert_eq!(report(&ctx, "anything"), 0);
+        assert_eq!(report(&project("report-empty"), ""), 0);
     }
 }

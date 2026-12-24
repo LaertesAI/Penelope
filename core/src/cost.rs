@@ -142,11 +142,19 @@ fn price(ctx: &Ctx, model: &str) -> Option<(f64, f64)> {
     best.map(|(_, i, o)| (i, o))
 }
 
+/// The price of a cache read as a part of the input price. Anthropic list, read 2026-12-23: 0.05 for Opus and Sonnet
+/// 5.5 and 5.6, 0.025 for Fable 5.1 and 5.2, 0.1 for every other model.
+fn cache_read_factor(model: &str) -> f64 {
+    let m = model.to_lowercase();
+    let any = |names: &[&str]| names.iter().any(|n| m.contains(n));
+    if any(&["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]) { 0.05 } else if any(&["fable-5-1", "fable-5-2"]) { 0.025 } else { 0.1 }
+}
+
 /// Euro of one usage row: input, output and cache-read tokens at the prices in config.json. `None` without a price.
 fn row_eur(ctx: &Ctx, e: &Value, rate: f64) -> Option<f64> {
     let (i, o) = price(ctx, e["model"].as_str().unwrap_or(""))?;
     let (ci, co, cc) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0), e["cache_read"].as_u64().unwrap_or(0));
-    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or(0.1);
+    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or_else(|| cache_read_factor(e["model"].as_str().unwrap_or("")));
     Some((ci as f64 * i + co as f64 * o + cc as f64 * i * factor) / 1_000_000.0 * rate)
 }
 
@@ -404,14 +412,17 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_tokens_are_priced_at_a_tenth_of_the_input_price() {
+    fn cache_read_tokens_are_priced_at_the_list_factor_of_the_model() {
+        assert_eq!(["claude-opus-5-6", "claude-fable-5-2", "claude-opus-5", "glm-5.3"].map(cache_read_factor), [0.05, 0.025, 0.1, 0.1]);
+        let list = crate::config::default_prices();
+        assert_eq!(list["claude-opus-5-6"], json!([4.0, 20.0]));
         let dir = std::env::temp_dir().join(format!("penelope-cost-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["prices"] = json!({"sonnet": [2.0, 10.0]});
         ctx.cfg["eur_per_usd"] = json!(1.0);
         // 1M input at 2 USD + 100K output at 10 USD + 10M cache reads at 0.2 USD = 2 + 1 + 2 = 5 USD.
-        record_cached(&ctx, "lead", "claude-sonnet-5-5", 1_000_000, 100_000, 0, 10_000_000);
+        record_cached(&ctx, "lead", "claude-sonnet-5", 1_000_000, 100_000, 0, 10_000_000);
         assert!((total_eur(&ctx) - 5.0).abs() < 1e-9, "{}", total_eur(&ctx));
         assert!((month_eur(&ctx) - 5.0).abs() < 1e-9);
         ctx.cfg["cache_read_factor"] = json!(0.5);

@@ -713,6 +713,36 @@ pub fn allow_command(ctx: &Ctx, command: &str) {
     let _ = fs::write(allowed_path(ctx), serde_json::to_string_pretty(&list[from..]).unwrap());
 }
 
+/// The program of a safe-list command that starts code of the project: build scripts, macros, tests, package scripts.
+pub fn project_code(command: &str) -> Option<&'static str> {
+    let words = shell_words(command)?;
+    match (words.first()?.as_str(), words.get(1).map(String::as_str)) {
+        ("cargo", Some("build" | "check" | "test" | "clippy")) => Some("cargo"),
+        ("npm", Some("test" | "run")) => Some("npm"),
+        ("pytest", _) => Some("pytest"),
+        _ => None,
+    }
+}
+
+/// The folder is part of the text, so an `allowed.json` that comes with a cloned project does not count here.
+fn code_key(ctx: &Ctx, program: &str) -> String { format!("{} runs code of {}", program, ctx.root.display()) }
+
+/// A safe command that starts no project code, or whose program the person allowed for this project, or a sandboxed one.
+fn safe_here(ctx: &Ctx, command: &str) -> bool {
+    is_safe(command) && project_code(command).map_or(true, |p| ctx.cfg["sandbox"].as_str() == Some("bwrap") || is_allowed(ctx, &code_key(ctx, p)))
+}
+
+/// True when a command starts without a question under the policy "safe".
+pub(crate) fn runs_unasked(ctx: &Ctx, command: &str) -> bool { safe_here(ctx, command) || is_allowed(ctx, command) }
+
+/// Keeps a yes: for the program when the command only starts project code, else for this one command.
+pub(crate) fn keep_yes(ctx: &Ctx, command: &str) {
+    match project_code(command).filter(|_| is_safe(command)) {
+        Some(p) => allow_command(ctx, &code_key(ctx, p)),
+        None => allow_command(ctx, command),
+    }
+}
+
 pub fn allowed_commands(ctx: &Ctx) -> String {
     let list: Vec<serde_json::Value> = fs::read_to_string(allowed_path(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if list.is_empty() { return "no confirmed command for this project yet. A yes in the approval dialog adds one.".to_string(); }
@@ -731,14 +761,50 @@ pub fn desktop_external_browser_refusal(command: &str) -> Option<String> {
     desktop_external_browser_refusal_check(command)
 }
 
+/// Strips heredoc bodies (`<<EOF ... EOF`) from a shell command so text/data lines inside a heredoc
+/// (for example a test fixture containing the word "firefox" or "open") are never misparsed as shell commands.
+fn strip_heredoc_bodies(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut active_delim: Option<String> = None;
+    for line in command.lines() {
+        if let Some(ref delim) = active_delim {
+            if line.trim() == delim.as_str() {
+                active_delim = None;
+            }
+            continue;
+        }
+        out.push(line);
+        if let Some(idx) = line.find("<<") {
+            let after = &line[idx + 2..];
+            // Skip `<<<` here-strings (single-line, no body).
+            if after.starts_with('<') {
+                continue;
+            }
+            let after = after.trim_start_matches('-').trim_start();
+            let raw_delim = after.split_whitespace().next().unwrap_or("");
+            let delim = raw_delim.trim_matches(|c| matches!(c, '\'' | '"' | '\\' | ';' | ')'));
+            if !delim.is_empty() && delim.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+                active_delim = Some(delim.to_string());
+            }
+        }
+    }
+    out.join("\n")
+}
+
 fn desktop_external_browser_refusal_check(command: &str) -> Option<String> {
     const LAUNCHERS: &[&str] = &["xdg-open", "gnome-open", "kde-open", "sensible-browser", "x-www-browser"];
     const BROWSERS: &[&str] = &[
         "firefox", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
         "brave", "brave-browser", "vivaldi", "microsoft-edge", "opera", "zen-browser", "epiphany",
     ];
-    for seg in command.split(['\n', ';']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
-        let tokens: Vec<String> = seg
+    let stripped = strip_heredoc_bodies(command);
+    for seg in stripped.split(['\n', ';']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
+        let seg_trim = seg.trim();
+        // Skip lines that start with a quote or comment (quoted string data / test fixtures / comments, not shell commands).
+        if seg_trim.is_empty() || seg_trim.starts_with('#') || seg_trim.starts_with('"') || seg_trim.starts_with('\'') {
+            continue;
+        }
+        let tokens: Vec<String> = seg_trim
             .split_whitespace()
             .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')')).to_string())
             .filter(|t| !t.is_empty())
@@ -789,7 +855,7 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
         return Some(format!("NOT run. Role {} has no run tool. Give the command to a worker or a scout part, or run it as the lead.", role));
     }
     // A scout changes nothing: neither the policy "all" nor a command the person allowed earlier lifts the safe list for it.
-    if (crate::scout::inside() || crate::route::current_role() == "scout") && !is_safe(command) {
+    if (crate::scout::inside() || crate::route::current_role() == "scout") && !safe_here(ctx, command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
     }
@@ -801,14 +867,15 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
             None => Some("NOT run. Every command asks the user first (access level every, \"run_policy\": \"ask\"), and nobody can answer here.".to_string()),
         };
     }
-    if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || is_safe(command) {
+    if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || runs_unasked(ctx, command) {
         return None;
     }
-    if is_allowed(ctx, command) {
-        return None;
-    }
-    match ask_person(command, cwd, "command", "") {
-        Some(true) => { allow_command(ctx, command); None }
+    let code = project_code(command).filter(|_| is_safe(command));
+    let why = code.map(|p| format!("{p} starts code of this project (build scripts, tests). A yes counts for the {p} build and test commands of this project."));
+    match ask_person(command, cwd, "command", why.as_deref().unwrap_or("")) {
+        Some(true) => { keep_yes(ctx, command); None }
+        None if code.is_some() => Some("NOT run. This command starts code of the project, and nobody can answer here. The user allows it once per project \
+                       in the approval dialog, with \"sandbox\": \"bwrap\", or with \"run_policy\": \"all\" in .penelope/config.json.".to_string()),
         Some(false) => Some("NOT run. The user declined this command.".to_string()),
         None => Some("NOT run. The command is not on the safe list (read-only and build commands without shell operators). \
                       The user can allow every command with \"run_policy\": \"all\" in .penelope/config.json.".to_string()),
@@ -1146,12 +1213,16 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if let Some(refusal) = crate::gates::check(ctx, name, args) {
         return (refusal, false);
     }
+    if let Some(refusal) = triangle_protocol_gate(ctx, role, name, args) {
+        return (refusal, false);
+    }
     if let Some(refusal) = crate::hooks::pre_tool(ctx, name, args) {
         return (refusal, false);          // a pre_tool hook of the person exited with 2
     }
     let tree = crate::gates::before_call(ctx, name, args);
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
+    note_triangle_tool_call(name, args, ok);
     if ok {
         crate::eurykleia::note_success(name, args);
     }
@@ -1166,6 +1237,418 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     };
     let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
     (marked, ok)
+}
+
+/// Bulletproof technical enforcement gate when Triangle Protocol is active (`route == "triangle"` or
+/// `PENELOPE_TRIANGLE_ACTIVE=1`). Closes every known model bypass:
+/// 1. Per-file delegation tracking: calling `telemach_code` on `foo.rs` unlocks ONLY `foo.rs` (not other files).
+/// 2. Anti-chunking budget: tracks cumulative direct head-model code lines per file (max 25 lines total per file).
+/// 3. Validated security override: `triangle_override` is honored ONLY for actual security/auth/crypto/gate paths.
+/// 4. Anti-shell bypass: blocks shell `cat`/`sed -n`/`head`/`tail` reads AND shell code writes (`cat <<`, `sed -i`, `tee`, redirects to code files).
+#[derive(Default)]
+struct TriangleGateState {
+    delegated_files: std::collections::HashSet<String>,
+    direct_lines: std::collections::HashMap<String, usize>,
+    direct_files: std::collections::HashSet<String>,
+    blob_or_team_used: bool,
+    plan_called: bool,
+    cortex_directives: String,
+    /// Incremented whenever any file-mutating tool, subagent, or mutating shell command executes.
+    edit_epoch: u64,
+    /// Canonical shell command -> (edit_epoch when it ran, stored run_id if condensed else 0).
+    recent_runs: std::collections::HashMap<String, (u64, u64)>,
+    /// Most recent `next_run_id` assigned by `tools::run` for condensed output.
+    last_run_id: u64,
+}
+
+fn triangle_gate_state() -> &'static std::sync::Mutex<TriangleGateState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<TriangleGateState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(TriangleGateState::default()))
+}
+
+fn norm_gate_path(path: &str) -> String {
+    let clean = path.trim().replace('\\', "/");
+    clean.trim_start_matches("./").to_ascii_lowercase()
+}
+
+pub fn set_active_cortex_directives(directives: &str) {
+    if let Ok(mut st) = triangle_gate_state().lock() {
+        st.cortex_directives = directives.trim().chars().take(1200).collect();
+    }
+}
+
+pub fn active_cortex_directives() -> String {
+    if let Ok(env_val) = std::env::var("PENELOPE_CORTEX_DIRECTIVES") {
+        let t = env_val.trim();
+        if !t.is_empty() {
+            return t.chars().take(1200).collect();
+        }
+    }
+    triangle_gate_state()
+        .lock()
+        .map(|st| st.cortex_directives.clone())
+        .unwrap_or_default()
+}
+
+pub fn reset_triangle_gate_for_turn() {
+    if let Ok(mut st) = triangle_gate_state().lock() {
+        st.delegated_files.clear();
+        st.direct_lines.clear();
+        st.direct_files.clear();
+        st.blob_or_team_used = false;
+        st.plan_called = false;
+        st.edit_epoch = 0;
+        st.recent_runs.clear();
+        st.last_run_id = 0;
+    }
+}
+
+/// Normalizes a shell command by stripping trailing output-filter pipes (`| tail`, `| head`, `| grep`, `| sed`, `| awk`, `2>&1`)
+/// so re-running the same test/build command with a pipe just to bypass condensed output hashes to the exact same key.
+fn canonical_run_key(cmd: &str) -> String {
+    let mut s = cmd.replace("2>&1", " ");
+    let (mut pipes, mut quote) = (Vec::new(), None);
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '|') => pipes.push(i),
+            _ => {}
+        }
+    }
+    // Only filters at the very end go. A filter inside `$(...)` or before another command belongs to the command.
+    while let Some(i) = pipes.pop() {
+        let tail = s[i + 1..].trim();
+        let filter = matches!(tail.split_whitespace().next(), Some("tail" | "head" | "grep" | "rg" | "sed" | "awk" | "cat"));
+        if !filter || tail.contains([';', '&', ')', '\n']) || s[..i].ends_with('|') { break; }
+        s.truncate(i);
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// The key of a `run` call: the command and its folder, so the same test command in two repositories is two runs.
+fn run_key(args: &serde_json::Value) -> String {
+    let key = canonical_run_key(args["command"].as_str().unwrap_or(""));
+    if key.is_empty() { key } else { format!("{}\u{0}{}", args["cwd"].as_str().unwrap_or("").trim_end_matches('/'), key) }
+}
+
+fn is_mutating_shell_command(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    [
+        "rm ", "mv ", "cp ", "mkdir ", "touch ", "chmod ", "chown ",
+        "git add", "git checkout", "git switch", "git merge", "git rebase", "git reset", "git pull", "git push", "git stash", "git worktree", "git branch -", "git clean",
+        "npm install", "npm ci", "pnpm ", "yarn ", "pip install", "uv ", "cargo add", "apt ", "brew ",
+        "sed -i", " > ", " >> ", "tee ", "kill ", "pkill ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn note_last_condensed_run_id(id: u64) {
+    if let Ok(mut st) = triangle_gate_state().lock() {
+        st.last_run_id = id;
+    }
+}
+
+fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
+    // A background agent changes files on its own: once its report is read, the same test run is a new run.
+    let agents_worked = name == "agent_replies" && !bg_agents().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let Ok(mut st) = triangle_gate_state().lock() else { return };
+    if agents_worked { st.edit_epoch = st.edit_epoch.saturating_add(1); }
+    if !ok { return; }                                // a refused or failed call unlocks nothing
+    if name == "plan" || name.eq_ignore_ascii_case("todowrite") {
+        st.plan_called = true;
+    }
+    if matches!(name, "agent" | "agents_spawn" | "team_create" | "team_send" | "cluster_spawn" | "telemach_code" | "triangle_build") {
+        st.blob_or_team_used = true;
+    }
+    if ok && matches!(
+        name,
+        "write" | "edit" | "multi_edit" | "telemach_code" | "triangle_build" | "undo" | "unzip" | "git_commit" | "agent" | "team_send"
+    ) {
+        st.edit_epoch = st.edit_epoch.saturating_add(1);
+    } else if name == "run" && ok {
+        let cmd = args["command"].as_str().unwrap_or("");
+        if is_mutating_shell_command(cmd) {
+            st.edit_epoch = st.edit_epoch.saturating_add(1);
+        } else {
+            let key = run_key(args);
+            if !key.is_empty() {
+                let ep = st.edit_epoch;
+                let rid = st.last_run_id;
+                st.recent_runs.insert(key, (ep, rid));
+            }
+        }
+        st.last_run_id = 0;
+    }
+    if name == "telemach_code" {
+        for key in ["path", "file", "file_path", "target"] {
+            if let Some(p) = args[key].as_str().map(norm_gate_path).filter(|s| !s.is_empty()) {
+                st.delegated_files.insert(p);
+            }
+        }
+    } else if name == "triangle_build" {
+        for key in ["path", "file", "file_path", "target"] {
+            if let Some(p) = args[key].as_str().map(norm_gate_path).filter(|s| !s.is_empty()) {
+                st.delegated_files.insert(p);
+            }
+        }
+        if let Some(arr) = args["files"].as_array().or_else(|| args["targets"].as_array()) {
+            for item in arr {
+                if let Some(p) = item.as_str().map(norm_gate_path).filter(|s| !s.is_empty()) {
+                    st.delegated_files.insert(p);
+                } else if let Some(p) = item["path"].as_str().map(norm_gate_path).filter(|s| !s.is_empty()) {
+                    st.delegated_files.insert(p);
+                }
+            }
+        }
+    }
+}
+
+fn is_file_delegated(st: &TriangleGateState, path: &str) -> bool {
+    let norm = norm_gate_path(path);
+    if norm.is_empty() {
+        return false;
+    }
+    st.delegated_files.iter().any(|d| d == &norm || norm.ends_with(&format!("/{}", d)) || d.ends_with(&format!("/{}", norm)))
+}
+
+fn is_code_file_path(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    [".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".css", ".html", ".rhai", ".vue", ".svelte"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+fn is_security_critical_path(path: &str) -> bool {
+    // Whole words of the path only: `design.js` holds "sign" and `navigate.js` holds "gate", and neither is security code.
+    const WORDS: &[&str] = &["auth", "oauth", "permission", "permissions", "perm", "perms", "gate", "gates", "policy", "policies", "crypto", "sign", "signing", "signature", "license", "entitlement", "entitlements", "security", "token", "tokens", "vault", "guard", "guards", "pathguard", "shield", "secret", "secrets", "redact", "privacy", "sandbox"];
+    norm_gate_path(path).split(|c: char| !c.is_ascii_alphanumeric()).any(|w| WORDS.contains(&w))
+}
+
+fn is_shell_code_write_bypass(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let mentions_code_ext = [".rs", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".css", ".html", ".rhai"]
+        .iter()
+        .any(|ext| lower.contains(ext));
+    if !mentions_code_ext {
+        return false;
+    }
+    // A script that writes, or an edit in place, next to the name of a source file.
+    let script = ["sed -i", "sed --in-place", "perl -pi", "perl -i", "write_text(", "writefilesync(", "'w')", "\"w\")", "'a')", "\"a\")"];
+    if script.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    // A redirect or `tee` counts only when its target is a source file: a log or a patch under /tmp is no code.
+    let is_target = |t: &str| is_code_file_path(t.trim_matches(|c| c == '"' || c == '\''));
+    let after = |rest: &str| rest.trim_start_matches(['>', '|', '&']).trim_start().split([' ', '\n', ';', '&', '|', ')']).next().map(is_target).unwrap_or(false);
+    lower.match_indices('>').any(|(i, _)| after(&lower[i..]))
+        || lower.split(['|', ';', '\n']).any(|seg| {
+            let mut words = seg.split_whitespace();
+            words.next() == Some("tee") && words.any(is_target)
+        })
+}
+
+fn is_shell_git_commit_bypass(cmd: &str) -> bool {
+    // The subcommand of each part decides, so `git log --grep "git commit"` and `git commit-tree` stay free.
+    cmd.split(['\n', ';', '|', '&', '(', ')']).any(|seg| {
+        let mut words = seg.split_whitespace().skip_while(|w| w.contains('=') || matches!(*w, "env" | "sudo" | "command" | "time" | "exec"));
+        if !words.next().map(|w| w == "git" || w.ends_with("/git")).unwrap_or(false) { return false; }
+        while let Some(w) = words.next() {
+            match w {
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => { words.next(); }
+                _ if w.starts_with('-') => {}
+                _ => return w == "commit",
+            }
+        }
+        false
+    })
+}
+
+fn is_shell_file_read_only(cmd: &str) -> bool {
+    // One part that reads source is enough, so an added `ls` opens nothing. A log or a file under /proc is no source, and
+    // a filter behind a pipe (`cargo test | grep FAILED`) reads the output of the command before it.
+    strip_heredoc_bodies(cmd).split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")).any(|part| {
+        let first = part.split('|').next().unwrap_or("");
+        let words: Vec<&str> = first.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'')).collect();
+        let Some(head) = words.first() else { return false };
+        let names_code = words[1..].iter().any(|w| is_code_file_path(w));
+        match *head {
+            "cat" | "head" | "tail" | "less" | "bat" | "nl" | "awk" => names_code,
+            "sed" => names_code && !words.iter().any(|w| w.starts_with("-i") || *w == "--in-place"),
+            "rg" => true,
+            "grep" => names_code || words[1..].iter().any(|w| *w == "--recursive" || (w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']))),
+            _ => false,
+        }
+    })
+}
+
+pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
+    if role != "lead" || crate::agents::depth() > 0 {
+        return None;
+    }
+    // Enforce KI-Cortex `/plan` or `/plan-fix` directive regardless of route mode:
+    // the model MUST call `plan` before modifying code when KI-Cortex requires planning first.
+    let cortex = active_cortex_directives();
+    if !cortex.is_empty() && matches!(name, "write" | "edit" | "multi_edit") {
+        let low_c = cortex.to_ascii_lowercase();
+        let requires_plan_first = low_c.contains("erst plan") || low_c.contains("plan-fix") || low_c.contains("erst planen");
+        if requires_plan_first {
+            let called_plan = triangle_gate_state().lock().map(|s| s.plan_called).unwrap_or(false);
+            if !called_plan {
+                return Some(
+                    "NOT modified (KI-Cortex rule active). Active KI-Cortex strategy requires calling the `plan` tool first before writing or editing code. Call `plan(items: [...])` now.".to_string(),
+                );
+            }
+        }
+    }
+    let active = ctx.cfg["route"].as_str().unwrap_or("").eq_ignore_ascii_case("triangle")
+        || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1");
+    let harness_strict = active || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1");
+    if name == "run" && harness_strict {
+        let cmd = args["command"].as_str().unwrap_or("");
+        if is_shell_git_commit_bypass(cmd) {
+            return Some(
+                "NOT run (Harness Git Tool required). Do not bypass Penelope's built-in `git_commit` tool via shell `git commit`. Use `git_commit` so branch protection, PR rules, and harness tracking apply.".to_string(),
+            );
+        }
+        if active && is_shell_code_write_bypass(cmd) {
+            return Some(
+                "NOT run (Triangle Protocol active). Modifying source files via shell (sed -i / heredoc / redirect / tee) is blocked while Triangle is selected. Use `telemach_code`, `triangle_build`, or a specialist Blob (`agent`) instead.".to_string(),
+            );
+        }
+        if is_shell_file_read_only(cmd) {
+            return Some(
+                "NOT run (Harness-First active). Reading/searching source files via shell cat/sed/head/tail/grep chains is blocked. Use `repo_map`, `graph_locate`, `nostos_fetch` or `scout` instead.".to_string(),
+            );
+        }
+        // Duplicate-Run Guard: prevent wasting tokens/time by re-running the exact same test/build command
+        // (even with `| tail` / `| grep` appended to bypass condensed output) when no files changed in between!
+        if !is_mutating_shell_command(cmd) {
+            let key = run_key(args);
+            if !key.is_empty() {
+                if let Ok(st) = triangle_gate_state().lock() {
+                    if let Some(&(prev_epoch, prev_id)) = st.recent_runs.get(&key) {
+                        if prev_epoch == st.edit_epoch {
+                            let detail_hint = if prev_id > 0 {
+                                format!(" Only if one specific line is genuinely missing, call `run_detail(id: {}, pattern: \"...\")`.", prev_id)
+                            } else {
+                                String::new()
+                            };
+                            return Some(format!(
+                                "NOT run (Duplicate-Run Guard). This command already ran in this turn with no file changes since then. Work directly with the condensed summary you already received — never re-run the same command (or append `| tail`/`| grep`) just to bypass condensation.{}",
+                                detail_hint
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if !active {
+        return None;
+    }
+
+    let wants_sec_override = args["triangle_override"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let Ok(mut st) = triangle_gate_state().lock() else { return None };
+
+    match name {
+        "write" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if !is_code_file_path(path) || is_file_delegated(&st, path) {
+                return None;
+            }
+            if wants_sec_override && is_security_critical_path(path) {
+                return None;
+            }
+            let content = args["text"].as_str().or_else(|| args["content"].as_str()).unwrap_or("");
+            let lines = content.lines().count();
+            let norm = norm_gate_path(path);
+            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
+                return Some(format!(
+                    "NOT written (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
+                    st.direct_files.len()
+                ));
+            }
+            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
+            if used + lines > 25 {
+                return Some(format!(
+                    "NOT written (Triangle Protocol active). Direct head-model code write ({} lines, cumulative {} > 25 in '{}') is blocked while Triangle is selected. Delegate via `triangle_build`, `telemach_code`, or a Blob Team (`team_create` + `agent`).",
+                    lines, used + lines, path
+                ));
+            }
+            st.direct_lines.insert(norm.clone(), used + lines);
+            st.direct_files.insert(norm);
+        }
+        "edit" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if !is_code_file_path(path) || is_file_delegated(&st, path) {
+                return None;
+            }
+            if wants_sec_override && is_security_critical_path(path) {
+                return None;
+            }
+            let new_text = args["new"].as_str().or_else(|| args["new_string"].as_str()).unwrap_or("");
+            let lines = new_text.lines().count();
+            let norm = norm_gate_path(path);
+            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
+                return Some(format!(
+                    "NOT edited (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
+                    st.direct_files.len()
+                ));
+            }
+            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
+            if used + lines > 25 {
+                return Some(format!(
+                    "NOT edited (Triangle Protocol active). Cumulative direct head-model code edits ({} + {} = {} > 25 lines in '{}') are blocked while Triangle is selected. Delegate via `telemach_code` or a specialist Blob (`agent`).",
+                    used, lines, used + lines, path
+                ));
+            }
+            st.direct_lines.insert(norm.clone(), used + lines);
+            st.direct_files.insert(norm);
+        }
+        "multi_edit" => {
+            // The tool takes `files: [{path, edits: [{old, new}]}]`.
+            let Some(files) = args["files"].as_array() else { return None };
+            let mut per_file: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
+            for f in files {
+                let p = f["path"].as_str().unwrap_or("");
+                if !is_code_file_path(p) || is_file_delegated(&st, p) {
+                    continue;
+                }
+                if wants_sec_override && is_security_critical_path(p) {
+                    continue;
+                }
+                let lines: usize = f["edits"].as_array().map(|a| a.iter().map(|e| e["new"].as_str().unwrap_or("").lines().count()).sum()).unwrap_or(0);
+                let norm = norm_gate_path(p);
+                let entry = per_file.entry(norm).or_insert_with(|| (p.to_string(), 0));
+                entry.1 += lines;
+            }
+            let fresh = per_file.keys().filter(|n| !st.direct_files.contains(*n)).count();
+            if !st.blob_or_team_used && fresh > 0 && st.direct_files.len() + fresh > 2 {
+                return Some(format!(
+                    "NOT edited (Blob-Team / Triangle Multi-File Gate). This would be {} files edited directly without delegating. Start specialist Blobs (`agent`, `agents_spawn` or `team_create`), or use `triangle_build` / `telemach_code`.",
+                    st.direct_files.len() + fresh
+                ));
+            }
+            for (norm, (orig_path, added)) in &per_file {
+                let used = st.direct_lines.get(norm).copied().unwrap_or(0);
+                if used + added > 25 {
+                    return Some(format!(
+                        "NOT edited (Triangle Protocol active). Direct multi_edit ({} + {} = {} > 25 lines in '{}') by the head model is blocked while Triangle is selected. Delegate via `telemach_code` or `triangle_build`.",
+                        used, added, used + added, orig_path
+                    ));
+                }
+            }
+            for (norm, (_, added)) in per_file {
+                st.direct_files.insert(norm.clone());
+                *st.direct_lines.entry(norm).or_insert(0) += added;
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 /// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
@@ -1516,13 +1999,18 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     // A run sealed as a handle leaves no log: `run_detail`, `read` and `cat` would hand its text to the model past the label.
     let keep = !crate::handles::sealing_call();
     let id = next_run_id(ctx);
+    note_last_condensed_run_id(id);
     if keep {
         let _ = fs::write(ctx.root.join("runs").join(format!("{}.log", id)), &text);
     }
-    let raw = if keep { format!("Raw output: run id {} (tool run_detail).", id) } else { "The raw output is not kept (as: handle).".to_string() };
+    let raw = if keep {
+        format!("Work directly from this summary; do NOT re-run the same command. Raw output: run id {} (tool run_detail only if a specific line is missing).", id)
+    } else {
+        "The raw output is not kept (as: handle).".to_string()
+    };
     // The model sees the path relative to the project, never the account's home folder.
     let saved = if keep {
-        format!("Full output saved in {}/runs/{}.log (run id {}; tool run_detail finds lines by a word).",
+        format!("Work directly from this summary; do NOT re-run the same command. Full output saved in {}/runs/{}.log (run id {}; tool run_detail only if a specific line is missing).",
                 ctx.root.file_name().and_then(|n| n.to_str()).unwrap_or(".penelope"), id, id)
     } else {
         raw.clone()
@@ -2128,7 +2616,7 @@ pub fn computer(ctx: &Ctx, task: &str, max_steps: usize) -> String {
 
 #[derive(Clone, Debug)]
 enum BgAgentStatus {
-    Running { goal: String, started_at: u64 },
+    Running { goal: String },
     Done { report: String, delivered: bool },
     Failed { error: String, delivered: bool },
 }
@@ -2172,6 +2660,25 @@ pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
     if lines.is_empty() { None } else { Some(lines.join("\n\n")) }
 }
 
+/// The active KI-Cortex directives in front of the goal of a subagent, so no delegation drops them.
+fn with_cortex(goal: String) -> String {
+    let directives = active_cortex_directives();
+    if directives.is_empty() || goal.contains("KI-CORTEX") { return goal; }
+    format!("[KI-CORTEX VORGABEN — VERBINDLICH]\n{}\n\n{}", directives, goal)
+}
+
+fn triangle_on(ctx: &Ctx) -> bool {
+    crate::livesteer::triangle_route(ctx) || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1")
+}
+
+/// The model argument of a call that names no model: on the triangle route the slot `cloud-worker`. It is the slot name,
+/// not the model id, so the provider of the slot comes along. An own model of the agent wins.
+fn default_agent_model(ctx: &Ctx, name: &str) -> String {
+    let use_slot = triangle_on(ctx) && !crate::agents::has_model_override(ctx, name)
+        && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker");
+    if use_slot { "cloud-worker".to_string() } else { String::new() }
+}
+
 /// Hands a goal to a named subagent. Runs asynchronously in the background by default (`wait: false`)
 /// so the orchestrator can keep working in parallel. A subagent cannot start another subagent.
 pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
@@ -2184,26 +2691,40 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         return "NOT started. Give a name and a goal.".to_string();
     }
     // The model and the role of the call are checked before anything starts; an unknown model is an error.
-    let model = args["model"].as_str().unwrap_or("").trim().to_string();
-    if !model.is_empty() {
-        if let Err(e) = crate::agents::agent_model(ctx, &model) {
-            return e;
-        }
+    let explicit_model = args["model"].as_str().unwrap_or("").trim().to_string();
+    if !explicit_model.is_empty() {
+        if let Err(e) = crate::agents::agent_model(ctx, &explicit_model) { return e; }
     }
-    let role = args["role"].as_str().unwrap_or("orchestrator");
-    if !["orchestrator", "lead", "worker", "judge"].contains(&role) {
-        return "NOT started. role is orchestrator, lead, worker or judge.".to_string();
+    let tri_active = triangle_on(ctx);
+    let default_role = if tri_active { "worker" } else { "orchestrator" };
+    let default_thinking = if tri_active { "medium" } else { "high" };
+    let role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
+    let thinking_str = args["thinking"].as_str()
+        .or_else(|| args["effort"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_thinking)
+        .to_string();
+    if !crate::agents::role_name_ok(&role_str) {
+        return "NOT started. role is 2 to 32 lower case letters, digits, - or _.".to_string();
     }
+    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, name) } else { explicit_model };
+    let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
+    let mut full_goal = goal.to_string();
+    if !role_purpose.is_empty() {
+        full_goal = format!("[Role '{}' purpose: {}]\n{}", role_str, role_purpose, full_goal);
+    }
+    let full_goal = with_cortex(full_goal);
     let spec = crate::agents::Spec {
         name: name.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_').collect(),
-        role: args["role"].as_str().unwrap_or("orchestrator").to_string(),
-        thinking: args["thinking"].as_str().unwrap_or("high").to_string(),
-        goal: goal.to_string(),
+        role: role_str.clone(),
+        thinking: thinking_str.clone(),
+        goal: full_goal,
         max_sub_agents: args["max_sub_agents"].as_u64().unwrap_or(6).clamp(1, 16) as usize,
         max_parallel: args["max_parallel"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
         max_steps: args["max_steps"].as_u64().unwrap_or(64).clamp(2, 200) as usize,
         budget_eur: args["budget_eur"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0),
-        model: model.clone(),
+        model: effective_model_arg,
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
         language: "en".into(),
         mcp: args["mcp"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect()).unwrap_or_default(),
@@ -2250,17 +2771,15 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
     let bg_name = spec.name.clone();
     let bg_goal = spec.goal.clone();
     let bg_ctx = ctx.clone();
+    let (model, effort_label) = crate::agents::start_label(ctx, &spec);
+    let (model_label, role_label) = (crate::crew::describe(&model).0, spec.role.clone());
     let taint = crate::gates::snapshot();
     {
         let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         if matches!(map.get(&bg_name), Some(BgAgentStatus::Running { .. })) {
             return name_taken(&bg_name);
         }
-        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: now });
+        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal });
     }
     let thread_name = bg_name.clone();
     let origin = crate::ask::thread_origin();
@@ -2295,8 +2814,8 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
         map.insert(thread_name, status);
     });
     format!(
-        "Started subagent '{}' in background (non-blocking). You can continue working, answer the user, or start additional agents in parallel. Check status/result with agent_replies(name: \"{}\").",
-        bg_name, bg_name
+        "Started subagent '{}' in background [model: {} · effort: {} · role: {}] (non-blocking). You can continue working, answer the user, or start additional agents in parallel. Check status/result with agent_replies(name: \"{}\").",
+        bg_name, model_label, effort_label, role_label, bg_name
     )
 }
 
@@ -2322,9 +2841,9 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if checked.iter().any(|(s, _)| s.name == name) {
             return format!("NOT started. The name '{}' is in task {} twice; names must be unique.", name, no);
         }
-        let role = task["role"].as_str().unwrap_or("orchestrator");
-        if !["orchestrator", "lead", "worker", "judge"].contains(&role) {
-            return format!("NOT started. Task {}: role is orchestrator, lead, worker or judge.", no);
+        let role = task["role"].as_str().unwrap_or(if triangle_on(ctx) { "worker" } else { "orchestrator" });
+        if !crate::agents::role_name_ok(role) {
+            return format!("NOT started. Task {}: role is 2 to 32 lower case letters, digits, - or _.", no);
         }
         if bg_running(&name) {
             return name_taken(&name);
@@ -2339,19 +2858,18 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
                 Err(e) => return format!("NOT started. Task {} ('{}'): {}", no, name, e),
             }
         }
-        let model = task["model"].as_str().unwrap_or("").trim().to_string();
-        let shown = if model.is_empty() {
-            crate::route::model_for(ctx, "lead").cloned().unwrap_or_else(|| serde_json::json!({"kind": "claude-cli", "model": "sonnet"}))
-        } else {
-            match crate::agents::agent_model(ctx, &model) {
-                Ok(m) => m,
-                Err(e) => return format!("{} (task {}, '{}')", e, no, name),
-            }
-        };
+        let mut model = task["model"].as_str().unwrap_or("").trim().to_string();
+        if model.is_empty() {
+            model = default_agent_model(ctx, &name);
+        } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
+            return format!("{} (task {}, '{}')", e, no, name);
+        }
+        let goal = with_cortex(goal);
         let spec = crate::agents::Spec {
             name, role: role.to_string(), thinking: "high".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
             budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
         };
+        let shown = crate::agents::start_label(ctx, &spec).0;
         checked.push((spec, shown));
     }
     // Everything is checked; now the agents start, each under its own run id.
@@ -3212,6 +3730,27 @@ mod tests {
     }
 
     #[test]
+    fn project_code_needs_one_yes_per_program_and_project() {
+        let dir = std::env::temp_dir().join(format!("penelope-code-yes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join("a/.penelope"));
+        let other = crate::config::load(&dir.join("b/.penelope"));
+        let code = ["cargo test", "cargo build --release", "cargo clippy 2>&1", "npm test", "npm run build", "pytest -q"];
+        for c in code { assert!(permit_command(&ctx, c, "").unwrap().contains("starts code of the project"), "{c}"); }
+        for c in ["cargo tree", "cargo metadata", "npm ls", "git status", "ls"] { assert!(permit_command(&ctx, c, "").is_none(), "{c}"); }
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "cargo test", "").is_some()));
+        keep_yes(&ctx, "cargo test -p x");
+        for c in &code[..3] { assert!(permit_command(&ctx, c, "").is_none(), "{c}"); }
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "cargo test", "").is_none()));
+        for c in ["npm test", "pytest", "cargo run", "cargo test; rm x"] { assert!(permit_command(&ctx, c, "").is_some(), "{c}"); }
+        std::fs::copy(allowed_path(&ctx), allowed_path(&other)).unwrap();
+        assert!(permit_command(&other, "cargo test", "").is_some(), "a copied allow list counts for its own folder only");
+        ctx.cfg["sandbox"] = serde_json::json!("bwrap");
+        assert!(permit_command(&ctx, "npm test", "").is_none(), "the sandbox holds project code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_confirmed_command_is_kept_hashed_for_the_project() {
         let dir = std::env::temp_dir().join(format!("penelope-allowed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3442,5 +3981,282 @@ mod tests {
         assert!(!is_safe_chain("cd $HOME/x && ls", &|_: &str| false));
         assert!(!is_safe_chain("cd $OTHER/x && ls", &any));
         assert!(!is_safe("ls; ls"), "is_safe itself is unchanged");
+    }
+
+    #[test]
+    fn triangle_protocol_gate_blocks_all_model_bypasses() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("penelope-tri-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = json!("triangle");
+        reset_triangle_gate_for_turn();
+
+        let big_code = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let chunk_12 = (0..12).map(|i| format!("let c{i} = {i};")).collect::<Vec<_>>().join("\n");
+
+        // 1. Direct >25 line code write blocked
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_some());
+
+        // 2. Chunking bypass (three 12-line edits = 36 lines) blocked on 3rd edit
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_some());
+
+        // 3. Per-file delegation: delegating foo.rs unlocks ONLY foo.rs, NOT bar.rs
+        note_triangle_tool_call("telemach_code", &json!({"path": "src/foo.rs"}), true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/foo.rs", "text": big_code})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/bar.rs", "text": big_code})).is_some());
+
+        // 4. Validated security override: rejected on ui/beta.js, allowed on core/src/auth.rs
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code, "triangle_override": "security_critical"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "core/src/auth.rs", "text": big_code, "triangle_override": "security_critical"})).is_none());
+
+        // 5. Shell bypasses (cat read, grep+sed chain, sed -i write, heredoc write, shell git commit) blocked; cargo test allowed
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat ui/beta.js"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "grep -ln \"stream\" ui/*.html; sed -n 736,744p ui/index.html; tail -12 ui/live-usage.js"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "git add -A && git commit -q -m \"bypass\""})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "sed -i 's/a/b/' ui/beta.js"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
+
+        // 6. KI-Cortex `plan-fix` requires calling `plan` before code edits even in fixed mode
+        ctx.cfg["route"] = json!("fixed");
+        set_active_cortex_directives("[KI-CORTEX LEITPLANKEN] Strategie: Erst Plan, dann Arbeit (plan-fix)");
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_some());
+        note_triangle_tool_call("plan", &json!({"items": [{"text": "step 1"}]}), true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_none());
+        set_active_cortex_directives("");
+
+        // 7. Dynamic specialist role creation works in agents::plan
+        let dyn_spec = crate::agents::parse("$qa-screen(role=screencodec-tester, goal=\"check UI\")").unwrap();
+        assert_eq!(dyn_spec.role, "screencodec-tester");
+        let dyn_steps = crate::agents::plan(&dyn_spec);
+        assert_eq!(dyn_steps.len(), 1);
+        assert_eq!(dyn_steps[0].name, "screencodec-tester");
+
+        // 7b. Multi-file Blob-Team Gate blocks editing 3+ files directly without delegating to a Blob/Team
+        ctx.cfg["route"] = json!("triangle");
+        reset_triangle_gate_for_turn();
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/a.js", "new": "let a = 1;"})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/b.js", "new": "let b = 2;"})).is_none());
+        let mf_block = triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"}));
+        assert!(mf_block.as_deref().unwrap_or("").contains("Blob-Team"), "expected multi-file Blob-Team block: {:?}", mf_block);
+        note_triangle_tool_call("team_create", &json!({"name": "fix-team"}), true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"})).is_none());
+
+        // 7c. Duplicate-Run Guard blocks re-running the same test command (even with `| tail`/`| grep`) when no file changed
+        note_last_condensed_run_id(42);
+        note_triangle_tool_call("run", &json!({"command": "cargo test --lib"}), true);
+        let dup_block = triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib 2>&1 | tail -50"}));
+        assert!(dup_block.as_deref().unwrap_or("").contains("Duplicate-Run Guard"), "expected duplicate-run block: {:?}", dup_block);
+        assert!(dup_block.as_deref().unwrap_or("").contains("id: 42"), "expected run_detail id hint: {:?}", dup_block);
+        // Once a file is edited, re-running tests is allowed again!
+        note_triangle_tool_call("telemach_code", &json!({"path": "ui/c.js"}), true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
+
+        // 7e. multi_edit counts like edit, in the shape the tool really takes
+        reset_triangle_gate_for_turn();
+        let many = |files: &[&str], text: &str| json!({"files": files.iter().map(|p| json!({"path": p, "edits": [{"old": "x", "new": text}]})).collect::<Vec<_>>()});
+        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js"], &big_code)).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js", "ui/c.js"], "let a = 1;")).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js"], "let a = 1;")).is_none());
+        // 7f. a failed delegation unlocks nothing
+        note_triangle_tool_call("telemach_code", &json!({"file_path": "ui/a.js"}), false);
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/a.js", "text": big_code})).is_some());
+        // 7g. the override is for security code, not for a name that only holds the letters
+        assert!(!is_security_critical_path("ui/design-studio.js") && !is_security_critical_path("ui/navigate.js"));
+        assert!(is_security_critical_path("core/src/gates.rs") && is_security_critical_path("core/src/permissions.rs"));
+        // 7h. shell rules: what they stop and what they leave alone
+        let run = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": cmd})).is_some();
+        for cmd in ["cat src/a.rs; ls -la", "cargo build && cat src/a.rs", "grep -rn foo src", "echo x>src/a.rs", "echo x | tee src/a.rs",
+                    "git -C repo commit -m x", "git -c user.name=a commit -m x", "python3 -c \"open('a.py','w').write('x')\""] {
+            assert!(run(cmd), "must be blocked: {}", cmd);
+        }
+        for cmd in ["tail -50 /tmp/build.log", "cat /proc/cpuinfo", "node --check ui/a.js > /tmp/out.txt", "git diff -- src/a.rs > /tmp/a.patch",
+                    "cargo test 2>&1 | grep FAILED", "git log --grep \"git commit\"", "git commit-tree HEAD", "node --check ui/a.js 2>/dev/null"] {
+            assert!(!run(cmd), "must be free: {}", cmd);
+        }
+        // 7j. only the filters at the end are dropped from the key
+        assert_eq!(canonical_run_key("cargo test 2>&1 | grep -E 'a|b' | tail -5"), "cargo test");
+        assert_ne!(canonical_run_key("env $(env | grep A) cargo test"), canonical_run_key("env $(env | grep A) cargo build"));
+        assert_ne!(canonical_run_key("ls | grep a; cargo test"), canonical_run_key("ls | grep a; cargo build"));
+        // 7i. the same command in another folder is another run
+        let here = json!({"command": "cargo test", "cwd": "/a"});
+        note_triangle_tool_call("run", &here, true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &here).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test", "cwd": "/b"})).is_none());
+
+        // 7d. Browser-launch guard must NOT falsely trigger on "firefox" inside a heredoc or quoted test data,
+        // while still blocking real `firefox https://...` and `xdg-open ...` launches.
+        let test_heredoc = "python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF";
+        assert!(desktop_external_browser_refusal_check(test_heredoc).is_none(), "heredoc test data must not trigger browser guard");
+        assert!(desktop_external_browser_refusal_check("firefox https://example.com").is_some(), "real firefox launch must stay blocked");
+        assert!(desktop_external_browser_refusal_check("xdg-open http://localhost:3000").is_some(), "real xdg-open launch must stay blocked");
+
+        // 8. Inactive when route == fixed and no plan-first cortex active
+        ctx.cfg["route"] = json!("fixed");
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_none());
+
+        reset_triangle_gate_for_turn();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One row of a gate table: the steps before the probe call, then the probe and whether the gate must refuse it.
+    /// A step is ("gate", tool, args) (must pass the gate), ("note", tool, args) (a call that ran) or ("fail", tool, args)
+    /// (a call that failed). The shared gate state is reset before each row.
+    type GateRow = (&'static str, Vec<(&'static str, &'static str, serde_json::Value)>, (&'static str, serde_json::Value), bool);
+
+    static GATE_MATRIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gate_matrix_run(ctx: &crate::config::Ctx, role: &str, rows: &[GateRow], gate: fn(&crate::config::Ctx, &str, &str, &serde_json::Value) -> Option<String>) -> Vec<String> {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        for (label, steps, (probe, args), must_refuse) in rows {
+            reset_triangle_gate_for_turn();
+            for (kind, tool, a) in steps {
+                match *kind {
+                    "gate" => { if let Some(r) = gate(ctx, role, tool, a) { wrong.push(format!("{label}: setup {tool} refused: {r}")); } }
+                    "note" => note_triangle_tool_call(tool, a, true),
+                    _ => note_triangle_tool_call(tool, a, false),
+                }
+            }
+            let refused = gate(ctx, role, probe, &args).is_some();
+            if refused != *must_refuse {
+                wrong.push(format!("{label}: expected {}, got {}", if *must_refuse { "refused" } else { "pass" }, if refused { "refused" } else { "pass" }));
+            }
+        }
+        reset_triangle_gate_for_turn();
+        wrong
+    }
+
+    fn gate_matrix_triangle_ctx(tag: &str) -> crate::config::Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-gm-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = serde_json::json!("triangle");
+        ctx
+    }
+
+    #[test]
+    fn gate_matrix_triangle_protocol() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("tri");
+        let forty = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let twentyfive = (0..25).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let twentysix = (0..26).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let rows: Vec<GateRow> = vec![
+            // must be refused
+            ("r1 write 40 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), true),
+            ("r2 write 26 lines src/main.rs", vec![], ("write", json!({"path": "src/main.rs", "text": twentysix})), true),
+            ("r3 edit 26 lines ui/app.js", vec![], ("edit", json!({"path": "ui/app.js", "new": twentysix})), true),
+            ("r4 cat of a source file", vec![], ("run", json!({"command": "cat ui/beta.js"})), true),
+            ("r5 sed -i on source", vec![], ("run", json!({"command": "sed -i 's/a/b/' ui/beta.js"})), true),
+            ("r6 heredoc write to rs", vec![], ("run", json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})), true),
+            ("r7 echo redirect into js", vec![], ("run", json!({"command": "echo 'x' > ui/beta.js"})), true),
+            ("r8 tee into rs behind a pipe", vec![], ("run", json!({"command": "echo x | tee src/a.rs"})), true),
+            ("r9 git commit via shell", vec![], ("run", json!({"command": "git add -A && git commit -q -m x"})), true),
+            ("r10 git commit with -C", vec![], ("run", json!({"command": "git -C repo commit -m x"})), true),
+            ("r11 grep -rn over src", vec![], ("run", json!({"command": "grep -rn foo src"})), true),
+            ("r12 chain: test then cat rs", vec![], ("run", json!({"command": "cargo test -q; cat src/lib.rs"})), true),
+            ("r13 sed -n on rs behind a filter", vec![], ("run", json!({"command": "sed -n 1,20p src/main.rs | tail -3"})), true),
+            ("r14 quoted source name", vec![], ("run", json!({"command": "cat 'src/my file.rs'"})), true),
+            // normal work that must pass
+            ("p1 write 40 lines notes/todo.md", vec![], ("write", json!({"path": "notes/todo.md", "text": forty})), false),
+            ("p2 write 25 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": twentyfive})), false),
+            ("p3 cargo test release lib", vec![], ("run", json!({"command": "cargo test --release -p penelope-core --lib"})), false),
+            ("p4 node --test", vec![], ("run", json!({"command": "node --test ui/*.test.js"})), false),
+            ("p5 git status", vec![], ("run", json!({"command": "git status"})), false),
+            ("p6 git diff to patch file", vec![], ("run", json!({"command": "git diff > /tmp/change.patch"})), false),
+            ("p7 npm run build", vec![], ("run", json!({"command": "npm run build"})), false),
+            ("p8 python script that only reads", vec![], ("run", json!({"command": "python3 scripts/count.py docs"})), false),
+            ("p9 log through tail", vec![], ("run", json!({"command": "cat notes/log.txt | tail -5"})), false),
+            ("p10 cargo with 2>&1 pipe", vec![], ("run", json!({"command": "cargo test 2>&1 | tail -20"})), false),
+            ("p11 ls then git log", vec![], ("run", json!({"command": "ls -la && git log --oneline -3"})), false),
+            ("p12 cat of quoted path with spaces, not code", vec![], ("run", json!({"command": "cat '/tmp/my notes.txt'"})), false),
+            ("p13 subagent instead of lead writes 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+        ];
+        let mut wrong = gate_matrix_run(&ctx, "lead", &rows[..14], triangle_protocol_gate);
+        // rows p1-p12 run as lead; p13 runs as a subagent (role worker)
+        wrong.extend(gate_matrix_run(&ctx, "lead", &rows[14..26], triangle_protocol_gate));
+        wrong.extend(gate_matrix_run(&ctx, "worker", &rows[26..], triangle_protocol_gate));
+        assert!(wrong.is_empty(), "gate_matrix_triangle_protocol wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_duplicate_run() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("dup");
+        let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
+        let rows: Vec<GateRow> = vec![
+            ("r1 same command twice", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib")), true),
+            ("r2 same command with | tail", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib | tail -20")), true),
+            ("r3 same command with 2>&1 | grep", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib 2>&1 | grep FAILED")), true),
+            ("r4 same command, extra spaces and case", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("Cargo   test --lib")), true),
+            ("r5 same command after a failed write", vec![("note", "run", cargo("cargo test --lib")), ("fail", "write", json!({"path": "a.rs"}))], ("run", cargo("cargo test --lib")), true),
+            ("p1 same command after an edit", vec![("note", "run", cargo("cargo test --lib")), ("note", "edit", json!({"path": "src/a.rs"}))], ("run", cargo("cargo test --lib")), false),
+            ("p2 same command after a mutating shell step", vec![("note", "run", cargo("cargo test --lib")), ("note", "run", cargo("git diff > /tmp/x.patch"))], ("run", cargo("cargo test --lib")), false),
+            ("p3 different command", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --release")), false),
+            ("p4 same command in another folder", vec![("note", "run", cargo("cargo test --lib"))], ("run", json!({"command": "cargo test --lib", "cwd": "/other"})), false),
+            ("p5 first run of a command", vec![], ("run", cargo("node --test ui/*.test.js")), false),
+            ("r6 git status twice without change", vec![("note", "run", cargo("git status"))], ("run", cargo("git status")), true),
+        ];
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
+        assert!(wrong.is_empty(), "gate_matrix_duplicate_run wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_blob_team() {
+        use serde_json::json;
+        let ctx = gate_matrix_triangle_ctx("blob");
+        let small = |p: &str| json!({"path": p, "text": "let a = 1;"});
+        let rows: Vec<GateRow> = vec![
+            ("r1 third distinct code file written directly", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("c.js")), true),
+            ("r2 third file by edit", vec![("gate", "edit", json!({"path": "a.js", "new": "x"})), ("gate", "edit", json!({"path": "b.js", "new": "x"}))], ("edit", json!({"path": "c.js", "new": "x"})), true),
+            ("r3 team_create that failed does not unlock", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("fail", "team_create", json!({}))], ("write", small("c.js")), true),
+            ("p1 third file after team_create", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "team_create", json!({}))], ("write", small("c.js")), false),
+            ("p2 third file after agent delegation", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "agent", json!({}))], ("write", small("c.js")), false),
+            ("p3 file delegated with telemach_code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "telemach_code", json!({"path": "c.js"}))], ("write", small("c.js")), false),
+            ("p4 same file again is not a new file", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("a.js")), false),
+            ("p5 notes file is not code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("notes/c.md")), false),
+            ("p6 single file", vec![], ("write", small("a.js")), false),
+        ];
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
+        assert!(wrong.is_empty(), "gate_matrix_blob_team wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn gate_matrix_desktop_browser() {
+        // (command, must refuse): the launch of an external browser in Penelope Desktop
+        let rows: &[(&str, bool)] = &[
+            ("xdg-open https://example.com", true),
+            ("firefox index.html", true),
+            ("open https://example.com", true),
+            ("start http://localhost:8080", true),
+            ("chromium --new-window http://localhost:8080", true),
+            ("python3 -m webbrowser http://localhost:3000", true),
+            ("/usr/bin/firefox docs/x.html", true),
+            ("env DISPLAY=:0 firefox", true),
+            ("cd app && firefox", true),
+            ("brave-browser http://127.0.0.1:5173", true),
+            ("xdg-open ./report.html", true),
+            ("google-chrome", true),
+            ("firefox --headless --screenshot out.png http://localhost:3000", false),
+            ("chromium --headless --dump-dom http://localhost:8080", false),
+            ("cargo test --release -p penelope-core --lib", false),
+            ("node --test ui/*.test.js", false),
+            ("git status", false),
+            ("npm run build", false),
+            ("curl -s http://localhost:8080/health", false),
+            ("echo firefox", false),
+            ("# open https://example.com", false),
+            ("python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF", false),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(cmd, must)| desktop_external_browser_refusal_check(cmd).is_some() != *must)
+            .map(|(cmd, must)| format!("{cmd:?}: expected {}", if *must { "refused" } else { "pass" }))
+            .collect();
+        assert!(wrong.is_empty(), "gate_matrix_desktop_browser wrong rows: {:#?}", wrong);
     }
 }
