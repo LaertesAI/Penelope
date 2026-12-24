@@ -142,11 +142,19 @@ pub(crate) fn price(ctx: &Ctx, model: &str) -> Option<(f64, f64)> {
     best.map(|(_, i, o)| (i, o))
 }
 
+/// The price of a cache read as a part of the input price. Anthropic list, read 2026-12-23: 0.05 for Opus and Sonnet
+/// 5.5 and 5.6, 0.025 for Fable 5.1 and 5.2, 0.1 for every other model.
+fn cache_read_factor(model: &str) -> f64 {
+    let m = model.to_lowercase();
+    let any = |names: &[&str]| names.iter().any(|n| m.contains(n));
+    if any(&["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]) { 0.05 } else if any(&["fable-5-1", "fable-5-2"]) { 0.025 } else { 0.1 }
+}
+
 /// Euro of one usage row: input, output and cache-read tokens at the prices in config.json. `None` without a price.
 fn row_eur(ctx: &Ctx, e: &Value, rate: f64) -> Option<f64> {
     let (i, o) = price(ctx, e["model"].as_str().unwrap_or(""))?;
     let (ci, co, cc) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0), e["cache_read"].as_u64().unwrap_or(0));
-    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or(0.1);
+    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or_else(|| cache_read_factor(e["model"].as_str().unwrap_or("")));
     Some((ci as f64 * i + co as f64 * o + cc as f64 * i * factor) / 1_000_000.0 * rate)
 }
 
@@ -330,13 +338,14 @@ fn is_local_name(ctx: &Ctx, model: &str) -> bool {
 /// tokens that were really used; a model without a price saves nothing, and no row counts below zero.
 fn saved_of(ctx: &Ctx, models: &Value) -> (f64, f64) {
     let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
-    let read_factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or(0.1).clamp(0.0, 1.0);
     let main = price(ctx, ctx.cfg["main"]["model"].as_str().unwrap_or(""));
     let (mut cache, mut routing) = (0.0, 0.0);
     for e in models.as_object().into_iter().flat_map(|m| m.values()) {
         let n = |k: &str| e[k].as_u64().unwrap_or(0) as f64;
         let model = e["model"].as_str().unwrap_or("");
         if let Some((input, _)) = price(ctx, model) {
+            // The factor of `row_eur`, so cost and saving add up to the full price.
+            let read_factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or_else(|| cache_read_factor(model)).clamp(0.0, 1.0);
             let cached_factor = if crate::llm::model_uses_half_cache_rate(&json!({"kind": "openai", "model": model})) { 0.5 } else { read_factor };
             cache += (n("cached") * (1.0 - cached_factor) + n("cache_read") * (1.0 - read_factor)) * input / 1_000_000.0 * rate;
         }
@@ -485,30 +494,30 @@ mod tests {
         let get = |ctx: &Ctx, k: &str| saved_summary(ctx)[k].as_f64().unwrap();
         let is = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} is not {want}");
         is(today_saved_eur(&ctx), 0.0);
-        // 1M cache reads of the main model: 4 USD minus 0.4 USD = 3.6 USD = 1.8 EUR. The lead saves nothing by routing.
+        // 1M cache reads of the main model: 4 USD minus 0.2 USD (factor 0.05) = 3.8 USD = 1.9 EUR. The lead saves nothing by routing.
         record_cached(&ctx, "lead", "claude-opus-5-6", 10, 10, 0, 1_000_000);
-        is(get(&ctx, "today_cache_saved_eur"), 1.8);
+        is(get(&ctx, "today_cache_saved_eur"), 1.9);
         is(get(&ctx, "today_routing_saved_eur"), 0.0);
         // A worker: 1M in and 100k out cost 6 USD on the main model and 0.35 USD here, so 5.65 USD = 2.825 EUR.
         record(&ctx, "telemach", "deepseek-chat", 1_000_000, 100_000);
         is(get(&ctx, "today_routing_saved_eur"), 2.825);
         // OpenAI bills half for a cached token: 1M at 2 USD saves 1 USD = 0.5 EUR.
         record_cached(&ctx, "lead", "gpt-9", 1_000_000, 0, 1_000_000, 0);
-        is(get(&ctx, "today_cache_saved_eur"), 2.3);
+        is(get(&ctx, "today_cache_saved_eur"), 2.4);
         for k in ["today", "month", "total"] {
-            is(get(&ctx, &format!("{k}_saved_eur")), 5.125);
+            is(get(&ctx, &format!("{k}_saved_eur")), 5.225);
         }
         // A dearer worker, an unknown model, the router and the lead on a cheap model add nothing.
         record(&ctx, "worker", "dear-1", 1_000_000, 0);
         record_cached(&ctx, "scout", "mystery-1", 1_000_000, 0, 500_000, 500_000);
         record(&ctx, "router", "deepseek-chat", 1_000_000, 0);
         record(&ctx, "lead", "deepseek-chat", 1_000_000, 0);
-        is(today_saved_eur(&ctx), 5.125);
-        assert!(summary(&ctx).ends_with(" · 5.125 EUR saved"), "{}", summary(&ctx));
-        assert!(report(&ctx).contains("saved today 5.1250 EUR (cache 2.3000, routing 2.8250)"), "{}", report(&ctx));
+        is(today_saved_eur(&ctx), 5.225);
+        assert!(summary(&ctx).ends_with(" · 5.225 EUR saved"), "{}", summary(&ctx));
+        assert!(report(&ctx).contains("saved today 5.2250 EUR (cache 2.4000, routing 2.8250)"), "{}", report(&ctx));
         // A local model costs nothing: 1M in is 4 USD = 2 EUR on the main model.
         record(&ctx, "nostos", "nostos", 1_000_000, 0);
-        is(today_saved_eur(&ctx), 7.125);
+        is(today_saved_eur(&ctx), 7.225);
         // No price for the main model: no routing figure at all.
         ctx.cfg["main"]["model"] = json!("unpriced");
         is(get(&ctx, "total_routing_saved_eur"), 0.0);
@@ -518,14 +527,17 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_tokens_are_priced_at_a_tenth_of_the_input_price() {
+    fn cache_read_tokens_are_priced_at_the_list_factor_of_the_model() {
+        assert_eq!(["claude-opus-5-6", "claude-fable-5-2", "claude-opus-5", "glm-5.3"].map(cache_read_factor), [0.05, 0.025, 0.1, 0.1]);
+        let list = crate::config::default_prices();
+        assert_eq!(list["claude-opus-5-6"], json!([4.0, 20.0]));
         let dir = std::env::temp_dir().join(format!("penelope-cost-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["prices"] = json!({"sonnet": [2.0, 10.0]});
         ctx.cfg["eur_per_usd"] = json!(1.0);
         // 1M input at 2 USD + 100K output at 10 USD + 10M cache reads at 0.2 USD = 2 + 1 + 2 = 5 USD.
-        record_cached(&ctx, "lead", "claude-sonnet-5-5", 1_000_000, 100_000, 0, 10_000_000);
+        record_cached(&ctx, "lead", "claude-sonnet-5", 1_000_000, 100_000, 0, 10_000_000);
         assert!((total_eur(&ctx) - 5.0).abs() < 1e-9, "{}", total_eur(&ctx));
         assert!((month_eur(&ctx) - 5.0).abs() < 1e-9);
         ctx.cfg["cache_read_factor"] = json!(0.5);

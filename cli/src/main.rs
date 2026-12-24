@@ -1750,6 +1750,8 @@ fn main() {
             }
         }
         "chat" => {
+            // The default agents of a new project, once. A failure never stops the start.
+            penelope_core::agents::seed_defaults(&ctx);
             let mut resume = None;
             if let Some(i) = args.iter().position(|a| a == "--resume") {
                 let key = args.get(i + 1).cloned().unwrap_or_default();
@@ -2013,7 +2015,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
         backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
-        backend::Event::Usage { .. } => {}
+        backend::Event::Usage { context, output, session } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {

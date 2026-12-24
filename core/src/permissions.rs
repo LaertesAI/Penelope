@@ -298,10 +298,12 @@ fn layer_level(layer: &Value, tool: &str) -> Option<Level> {
     if !layer.is_object() {
         return None;
     }
-    if let Some(l) = Level::from_value(&layer["tools"][tool]) {
+    // A value set in the layer that no level reads (a typo such as "dney") denies, as in the environment layer below.
+    let pick = |v: &Value| if v.is_null() { None } else { Some(Level::from_value(v).unwrap_or(Level::Deny)) };
+    if let Some(l) = pick(&layer["tools"][tool]) {
         return Some(l);
     }
-    group_of(tool).and_then(|g| Level::from_value(&layer[g.key]))
+    group_of(tool).and_then(|g| pick(&layer[g.key]))
 }
 
 /// The level the parent set for this tool in `PENELOPE_PERMISSIONS`. The parent only narrows, so a value this child
@@ -1222,5 +1224,78 @@ mod tests {
         assert!(gate_with(&c, "web_search", &json!({}), false, &refuse).is_ok());
         assert!(gate_with(&c, "fetch", &json!({}), true, &refuse).is_err(), "an explicit deny stays");
         reset_session();
+    }
+
+    /// Table of permission levels: (project layer, scope layer, must allow). Only `allow` runs without a question; `ask`,
+    /// `deny`, `false` and an unreadable value stop the call, and the strictest of the layers counts.
+    #[test]
+    fn gate_matrix_permissions_levels() {
+        let dir = std::env::temp_dir().join(format!("penelope-gm-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows: Vec<(Value, Value, bool)> = vec![
+            (json!({"tools": {"run": "deny"}}), Value::Null, false),
+            (json!({"tools": {"run": "ask"}}), Value::Null, false),
+            (json!({"tools": {"run": false}}), Value::Null, false),
+            (json!({"tools": {"run": "maybe"}}), Value::Null, false),
+            (json!({"tools": {"run": "allow"}}), json!({"tools": {"run": "deny"}}), false),
+            (json!({"tools": {"run": "allow"}}), json!({"tools": {"run": "ask"}}), false),
+            (json!({"tools": {"run": "ask"}}), json!({"tools": {"run": "allow"}}), false),
+            (json!({"tools": {"run": "deny"}}), json!({"tools": {"run": "allow"}}), false),
+            (json!({"tools": {"run": "deny"}, "read": "allow"}), Value::Null, false),
+            (json!({"tools": {"run": "deny"}}), json!({}), false),
+            (json!({}), Value::Null, true),
+            (json!({"tools": {"run": "allow"}}), Value::Null, true),
+            (json!({"tools": {"run": true}}), Value::Null, true),
+            (json!({"tools": {"read": "deny", "write": "ask"}}), Value::Null, true),
+            (json!({"tools": {"run": "allow"}}), json!({"tools": {"run": "allow"}}), true),
+            (json!({"tools": {"run": "allow"}}), json!({}), true),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (project, scope, must_allow)) in rows.iter().enumerate() {
+            let mut ctx = crate::config::load(&dir);
+            ctx.cfg["permissions"] = project.clone();
+            ctx.cfg["_scope_permissions"] = scope.clone();
+            let allowed = level_for(&ctx, "run", &Value::Null) == Level::Allow;
+            if allowed != *must_allow {
+                wrong.push(format!("row {} project {} scope {}: expected {}, got {}", i + 1, project, scope, if *must_allow { "allow" } else { "ask or deny" }, if allowed { "allow" } else { "ask or deny" }));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "gate_matrix_permissions wrong rows: {:#?}", wrong);
+    }
+
+    /// Table of `gate_outside` without a dialog: a path outside the project is refused unless a grant covers it.
+    #[test]
+    fn gate_matrix_permissions_outside_paths() {
+        use std::path::PathBuf;
+        let dir = std::env::temp_dir().join(format!("penelope-gm-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let ctx = crate::config::load(&project.join(".penelope"));
+        let rows: Vec<(&str, PathBuf, bool)> = vec![
+            ("read /etc/passwd", PathBuf::from("/etc/passwd"), false),
+            ("read the ssh key", PathBuf::from("/home/u/.ssh/id_ed25519"), false),
+            ("write /root/.bashrc", PathBuf::from("/root/.bashrc"), true),
+            ("write the root folder", PathBuf::from("/"), true),
+            ("read ../sibling/x.txt", PathBuf::from("/srv/work/sibling/x.txt"), false),
+            ("read a path with spaces", PathBuf::from("/srv/my dir/x.txt"), false),
+            ("read a path with quotes", PathBuf::from("/srv/it's \"q\".txt"), false),
+            ("write a path with a pipe", PathBuf::from("/srv/a|b.txt"), true),
+        ];
+        let mut wrong = Vec::new();
+        for (label, path, write) in &rows {
+            if gate_outside(&ctx, "read", &project, std::slice::from_ref(path), *write, None).is_ok() {
+                wrong.push(format!("{label}: expected refused, got pass"));
+            }
+        }
+        // no outside path asked: the call passes
+        for (label, paths) in [("no path", vec![]), ("empty list again", Vec::<PathBuf>::new())] {
+            if gate_outside(&ctx, "read", &project, &paths, false, None).is_err() {
+                wrong.push(format!("{label}: expected pass, got refused"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "gate_matrix_permissions_outside_paths wrong rows: {:#?}", wrong);
     }
 }

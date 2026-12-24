@@ -337,6 +337,99 @@ pub fn compact_note(ctx: &Ctx) -> String {
     format!("\nPlan on file: {}; ready: {}. Call plan with show true for the open steps.", counts(&steps), if open.is_empty() { "none".to_string() } else { open.join(",") })
 }
 
+/// The largest set of steps that share no file (greedy, in the given order).
+fn disjoint(steps: &[&Step]) -> usize {
+    let mut used: Vec<&str> = Vec::new();
+    let mut n = 0;
+    for s in steps {
+        if s.files.iter().any(|f| used.iter().any(|t| overlap(f, t))) { continue; }
+        used.extend(s.files.iter().map(String::as_str));
+        n += 1;
+    }
+    n
+}
+
+/// The host and port of an address, with the default port of the scheme. None for an empty address.
+fn socket_of(base: &str) -> Option<String> {
+    let base = base.trim();
+    let (port, rest) = match base.strip_prefix("https://") {
+        Some(r) => (443, r),
+        None => (80, base.strip_prefix("http://").unwrap_or(base)),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let has_port = match authority.rfind(']') {
+        Some(i) => authority[i..].contains(':'),
+        None => authority.contains(':'),
+    };
+    Some(if has_port { authority.to_string() } else { format!("{}:{}", authority, port) })
+}
+
+/// True when the address accepts a connection within 300 ms in total.
+fn reachable(base: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some(addr) = socket_of(base) else { return false };
+    let Ok(addrs) = addr.to_socket_addrs() else { return false };
+    let start = std::time::Instant::now();
+    for a in addrs {
+        let left = std::time::Duration::from_millis(300).saturating_sub(start.elapsed());
+        if left.is_zero() { break; }
+        if TcpStream::connect_timeout(&a, left).is_ok() { return true; }
+    }
+    false
+}
+
+/// The pre-flight of a new plan: at most five short lines of advice, from code only (no model call). It names the
+/// workflow, the team, the number of agents, the local models and the KI-Cortex directives.
+pub fn preflight(ctx: &Ctx, steps: &[Step]) -> String {
+    let mut lines = Vec::new();
+    // A goal or a check that repeats in three or more steps is a workflow.
+    let repeats = |key: fn(&Step) -> String| {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for s in steps {
+            let k = key(s);
+            if !k.is_empty() { *seen.entry(k).or_default() += 1; }
+        }
+        seen.values().any(|n| *n >= 3)
+    };
+    let repeated = repeats(|s| s.goal.trim().to_lowercase()) || repeats(|s| s.check.trim().to_lowercase());
+    lines.push(if repeated { "workflow: a goal or check repeats in 3 or more steps; advise workflow_new".to_string() } else { "workflow: not needed".to_string() });
+    // Two or more steps that can start now and share no file are a team.
+    let ready_now: Vec<&Step> = ready(steps);
+    let team = disjoint(&ready_now);
+    lines.push(if team >= 2 { format!("team: {} ready steps share no file; advise agents_spawn or team_create", team) } else { "team: one agent is enough".to_string() });
+    // The best number is the largest wave of steps without a shared file, at most the parallel limit.
+    let best = waves(steps).unwrap_or_default().iter()
+        .map(|ids| { let w: Vec<&Step> = steps.iter().filter(|s| ids.contains(&s.id)).collect(); disjoint(&w) })
+        .max().unwrap_or(1);
+    let limit = crate::agents::parallel_limit(ctx, best, false);
+    lines.push(format!("agents: best {} at once (largest wave without a shared file; limit {})", best.min(limit), limit));
+    // Local models: an address on this PC, checked for at most 300 ms.
+    let mut local: Vec<String> = Vec::new();
+    let mut stopped = false;
+    for slot in crate::agents::model_slots(ctx) {
+        let Some(m) = crate::agents::slot_model(ctx, &slot) else { continue };
+        let kind = m["kind"].as_str().unwrap_or("claude-cli");
+        let base = m["base_url"].as_str().unwrap_or("");
+        if matches!(kind, "claude-cli" | "anthropic") || !crate::agents::is_local_base(base) { continue; }
+        let up = reachable(base);
+        stopped |= !up;
+        local.push(format!("{} {} {}", slot, m["model"].as_str().unwrap_or(""), if up { "running" } else { "stopped" }));
+    }
+    lines.push(if local.is_empty() {
+        "local models: none on this PC".to_string()
+    } else if stopped {
+        format!("local models: {}; ask the person with ask_user before starting it", local.join(", "))
+    } else {
+        format!("local models: {}", local.join(", "))
+    });
+    let cortex = crate::tools::active_cortex_directives();
+    lines.push(if cortex.trim().is_empty() { "KI-Cortex: none".to_string() } else { "KI-Cortex: active".to_string() });
+    lines.join("\n")
+}
+
 /// The tool `plan`. `steps` writes the plan, `set` changes the state of steps by id, `show` lists the open steps, and
 /// `items` is the flat list of the old form.
 pub fn tool(ctx: &Ctx, a: &Value) -> String {
@@ -366,6 +459,9 @@ pub fn tool(ctx: &Ctx, a: &Value) -> String {
         }
         if !adv.is_empty() { out.push_str(&format!("fix: {}\n", adv.join("; "))); }
         out.push_str(&format!("ready:\n{}", open_text(&steps)));
+        if steps.len() >= 2 {
+            out.push_str(&format!("\n{}", preflight(ctx, &steps)));
+        }
         return out;
     }
     if let Some(sets) = a["set"].as_array().filter(|x| !x.is_empty()) {
@@ -507,6 +603,85 @@ mod tests {
         assert!(adv.contains("step e holds 3 verbs") || adv.contains("step e holds 2 verbs"), "{}", adv);
         assert!(adv.contains("step f is smaller than a tool call: merge it into e"), "{}", adv);
         assert!(adv.contains("step g names 6 files (limit 5)"), "{}", adv);
+    }
+
+    fn steps_of(v: Value) -> Vec<Step> {
+        v.as_array().unwrap().iter().map(Step::from_json).collect()
+    }
+
+    #[test]
+    fn preflight_for_one_step_gives_no_advice_on_a_set_or_show() {
+        let c = ctx("pre-one");
+        let one = steps_of(json!([{"id": "a", "goal": "read the parser", "files": ["src/p.rs"], "check": "outline printed"}]));
+        let p = preflight(&c, &one);
+        assert_eq!(p.lines().count(), 5, "{}", p);
+        assert!(p.contains("workflow: not needed") && p.contains("team: one agent is enough") && p.contains("agents: best 1"), "{}", p);
+        assert!(p.contains("local models: none on this PC") && p.contains("KI-Cortex:"), "{}", p);
+        let said = tool(&c, &json!({"steps": [{"id": "a", "goal": "read the parser", "check": "outline printed"}]}));
+        assert!(!said.contains("workflow:"), "a plan of one step gets no pre-flight: {}", said);
+        assert!(!tool(&c, &json!({"show": true})).contains("workflow:"));
+    }
+
+    #[test]
+    fn preflight_for_parallel_steps_advises_a_team_and_counts_the_wave() {
+        let c = ctx("pre-par");
+        let steps = json!([
+            {"id": "a", "goal": "map the parser", "files": ["src/p.rs"], "check": "t1"},
+            {"id": "b", "goal": "map the cli", "files": ["src/cli.rs"], "check": "t2"}
+        ]);
+        let p = preflight(&c, &steps_of(steps.clone()));
+        assert!(p.contains("team: 2 ready steps share no file; advise agents_spawn or team_create"), "{}", p);
+        assert!(p.contains("agents: best 2 at once"), "{}", p);
+        let said = tool(&c, &json!({"steps": steps}));
+        assert!(said.contains("\nworkflow: not needed") && said.contains("agents: best 2"), "{}", said);
+        // a change of state gets no pre-flight
+        let set = tool(&c, &json!({"set": [{"id": "a", "state": "done"}]}));
+        assert!(!set.contains("workflow:"), "{}", set);
+    }
+
+    #[test]
+    fn preflight_for_steps_that_share_a_file_runs_one_agent() {
+        let c = ctx("pre-shared");
+        let two = steps_of(json!([
+            {"id": "a", "goal": "change the parser", "files": ["src/x.rs"], "check": "t1"},
+            {"id": "b", "goal": "change the parser tests", "files": ["src/x.rs"], "check": "t2"}
+        ]));
+        let p = preflight(&c, &two);
+        assert!(p.contains("team: one agent is enough") && p.contains("agents: best 1 at once"), "{}", p);
+    }
+
+    #[test]
+    fn preflight_advises_a_workflow_when_a_goal_repeats_three_times() {
+        let c = ctx("pre-flow");
+        let three = steps_of(json!([
+            {"id": "a", "goal": "run the check", "files": ["a.rs"], "check": "t1"},
+            {"id": "b", "goal": "Run the check", "files": ["b.rs"], "check": "t2"},
+            {"id": "c", "goal": "run the check ", "files": ["c.rs"], "check": "t3"}
+        ]));
+        assert!(preflight(&c, &three).contains("advise workflow_new"), "{}", preflight(&c, &three));
+    }
+
+    #[test]
+    fn a_stopped_local_model_is_named_and_the_person_is_asked() {
+        let mut c = ctx("pre-stop");
+        // a port that was just free: nothing listens on it now
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        c.cfg = json!({"main": {"kind": "openai", "base_url": format!("http://127.0.0.1:{}/v1", port), "model": "qwen3:8b", "api_key_env": ""}});
+        let two = steps_of(json!([{"id": "a", "goal": "x one", "files": ["a.rs"], "check": "t"}, {"id": "b", "goal": "y two", "files": ["b.rs"], "check": "t"}]));
+        let p = preflight(&c, &two);
+        assert!(p.contains("local models: main qwen3:8b stopped; ask the person with ask_user before starting it"), "{}", p);
+    }
+
+    #[test]
+    fn a_running_local_model_is_named_without_a_question() {
+        let mut c = ctx("pre-run");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        c.cfg = json!({"main": {"kind": "openai", "base_url": format!("http://127.0.0.1:{}/v1", port), "model": "qwen3:8b", "api_key_env": ""}});
+        let two = steps_of(json!([{"id": "a", "goal": "x one", "files": ["a.rs"], "check": "t"}, {"id": "b", "goal": "y two", "files": ["b.rs"], "check": "t"}]));
+        let p = preflight(&c, &two);
+        assert!(p.contains("local models: main qwen3:8b running") && !p.contains("ask the person"), "{}", p);
+        drop(listener);
     }
 
     #[test]

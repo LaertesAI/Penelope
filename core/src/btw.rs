@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn too_long_is_refused_and_nothing_is_kept() {
-        let mut btw = Btw::default();
+        let btw = Btw::default();
         let long = "x".repeat(MAX + 1);
         assert_eq!(parse(&long), Action::TooLong(MAX + 1));
         assert_eq!(parse(&"x".repeat(MAX)), Action::Note("x".repeat(MAX)));

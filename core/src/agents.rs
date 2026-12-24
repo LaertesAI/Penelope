@@ -181,8 +181,10 @@ pub fn parse(text: &str) -> Result<Spec, String> {
         match key.as_str() {
             "role" => {
                 let v = unquote(value).to_lowercase();
-                if !["orchestrator", "lead", "worker", "judge"].contains(&v.as_str()) {
-                    return Err("NOT parsed. role is orchestrator, lead, worker or judge.".to_string());
+                let valid_custom = v.len() >= 2 && v.len() <= 32
+                    && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+                if !valid_custom {
+                    return Err("NOT parsed. role must be 2 to 32 lowercase letters, digits, - or _ (e.g. orchestrator, worker, judge, tester, researcher).".to_string());
                 }
                 spec.role = v;
             }
@@ -342,6 +344,46 @@ pub(crate) fn create_entry(ctx: &Ctx, spec: &Spec, created_by: &str, email: &str
         e["virtual_desktop"] = json!(false);
         e["billing"] = crate::billing::normalize(&Value::Null);
     })
+}
+
+/// The five agents that a new project starts with. Each has the defaults of `$name(...)`, no model and no extra rights.
+const DEFAULT_AGENTS: &[(&str, &str, &str)] = &[
+    ("koordinator", "orchestrator", "Plans the work, splits it into steps and gives them to the other agents."),
+    ("coder", "worker", "Changes the code of one step at a time and runs the check of that step."),
+    ("tester", "screencodec-tester", "Opens the app with ScreenCodec and reports the visible faults it finds."),
+    ("researcher", "researcher", "Looks up facts and bottlenecks and reports them in short notes."),
+    ("designer", "design-reviewer", "Checks the layout, icons and contrast of each screen and names every fault."),
+];
+
+/// Stores the five default agents once, in a project without a stored agent. The marker `blobs-seeded` stays after the
+/// first start, so an agent the person deletes is never stored again. A folder that cannot be read or written stops
+/// nothing: the start goes on without the defaults.
+pub fn seed_defaults(ctx: &Ctx) {
+    let marker = ctx.root.join("blobs-seeded");
+    if marker.exists() {
+        return;
+    }
+    match fs::read_to_string(registry(ctx)) {
+        Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
+            Ok(list) if list.is_empty() => {}
+            // An agent exists, or the file is damaged: keep it as it is and never seed later.
+            _ => {
+                let _ = fs::write(&marker, "");
+                return;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    for (name, role, purpose) in DEFAULT_AGENTS {
+        let spec = Spec {
+            name: name.to_string(), role: role.to_string(), thinking: "high".into(), goal: purpose.to_string(),
+            max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true,
+            language: "en".into(), mcp: Vec::new(),
+        };
+        let _ = create_entry(ctx, &spec, "penelope", "", "none", &["browser_sandbox".to_string()]);
+    }
+    let _ = fs::write(&marker, "");
 }
 
 /// The person's billing source of one agent. No model tool calls this.
@@ -1339,6 +1381,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
 /// The model slots an agent may name: `main`, `weak` and every object under `roles` in the config.
 pub fn model_slots(ctx: &Ctx) -> Vec<String> {
     let mut out = vec!["main".to_string(), "weak".to_string()];
+    if slot_model(ctx, "cloud-worker").is_some() { out.push("cloud-worker".to_string()); }
     if let Some(r) = ctx.cfg["roles"].as_object() {
         for (k, v) in r {
             if v.is_object() && !out.contains(k) {
@@ -1349,8 +1392,12 @@ pub fn model_slots(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-fn slot_model(ctx: &Ctx, slot: &str) -> Option<Value> {
-    let v = if slot == "main" || slot == "weak" { &ctx.cfg[slot] } else { &ctx.cfg["roles"][slot] };
+pub(crate) fn slot_model(ctx: &Ctx, slot: &str) -> Option<Value> {
+    let v = match slot {
+        "main" | "weak" => &ctx.cfg[slot],
+        "cloud-worker" => &ctx.cfg["triangle"]["slots"][slot],
+        _ => &ctx.cfg["roles"][slot],
+    };
     v.is_object().then(|| v.clone())
 }
 
@@ -1370,7 +1417,7 @@ pub fn model_efforts(model: &Value) -> &'static [&'static str] {
 
 /// True for an address on this PC: `127.0.0.1`, `localhost`, `[::1]` (also `*.localhost`). An address that is not
 /// there, or an empty one for kind `openai` (the default is the local Ollama), is checked.
-fn is_local_base(base: &str) -> bool {
+pub(crate) fn is_local_base(base: &str) -> bool {
     let base = base.trim();
     let rest = base.strip_prefix("http://").or_else(|| base.strip_prefix("https://")).unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1739,6 +1786,16 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
     if spec.role == "worker" || spec.role == "judge" {
         return vec![Step { name: if spec.role == "worker" { "work" } else { "check" }.to_string(),
                             role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal), needs: Vec::new() }];
+    }
+    if spec.role != "orchestrator" && spec.role != "lead" {
+        // Dynamically created specialist role (e.g. tester, researcher, security-auditor, ui-reviewer):
+        // executes directly as a focused worker specialist carrying its role identity.
+        return vec![Step {
+            name: spec.role.clone(),
+            role: "worker",
+            text: format!("[Specialist role: {}] Do exactly this and report the evidence: {}", spec.role, spec.goal),
+            needs: Vec::new(),
+        }];
     }
     let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal), needs: Vec::new() }];
     let room = spec.max_sub_agents;
@@ -2122,6 +2179,25 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     resolve_model_setting_restricted(ctx, &base, &json!(name)).map_err(|e| format!("NOT started. {}", e))
 }
 
+/// A role name: one of the four built-in roles or an own one such as `screencodec-tester`.
+pub fn role_name_ok(role: &str) -> bool {
+    (2..=32).contains(&role.len()) && role.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The model setting and the effort a background run of this spec starts with, for the text the orchestrator reads.
+pub fn start_label(ctx: &Ctx, spec: &Spec) -> (Value, String) {
+    let model = if spec.model.is_empty() {
+        let slot = match spec.role.as_str() { "orchestrator" | "lead" => "lead", "judge" => "judge", _ => "worker" };
+        Some(&ctx.cfg["roles"][&spec.role]).filter(|v| v.is_object()).or_else(|| crate::route::model_for(ctx, slot))
+            .map(|base| effective_model(ctx, &spec.name, base))
+    } else {
+        agent_model(ctx, &spec.model).ok()
+    }
+    .unwrap_or_else(|| json!({"kind": "claude-cli"}));
+    let effort = model["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&spec.thinking).to_string();
+    (model, effort)
+}
+
 /// How many agents of one run work at the same time: the wish, at most `agents.max_parallel` (1 to 12, standard 6), at
 /// most the places of the governor on this PC. The memory bound (1.5 GB free per agent) applies only to a local model or
 /// a virtual desktop, because only those use this PC's memory.
@@ -2211,7 +2287,8 @@ fn run_plan(
     // Only a new top-level run clears the crew list; a subagent never does.
     let top_level = depth() == 0;
     let _depth = depth_guard();
-    if top_level {
+    // Never while a parallel sibling still works: its crew file would be gone.
+    if top_level && !crate::crew::list(ctx).iter().any(|m| m.state == "working") {
         crate::crew::clear(ctx);
     }
     // The agent's own virtual display, when it has one and this PC runs it. It stops when the run ends. Without Xvfb
@@ -2360,13 +2437,23 @@ fn run_plan(
                 let step = &steps[i];
                 let member = format!("{}.{}", spec.name, step.name);
                 let role_label = crate::route::model_name(ctx, step.role);
+                let custom_role_cfg = if !matches!(spec.role.as_str(), "orchestrator" | "lead" | "worker" | "judge") {
+                    ctx.cfg["roles"][&spec.role].as_object().map(|_| ctx.cfg["roles"][&spec.role].clone())
+                } else {
+                    None
+                };
+                // The model of the call beats all. The own model of an agent is for its lead step, or for its only step
+                // when it is no orchestrator, so the helpers of a costly lead stay on the worker model.
+                let own_step = step.role == "lead" || !matches!(spec.role.as_str(), "orchestrator" | "lead");
                 let model = if let Some(f) = forced.clone() {
-                      f
-                  } else if step.role == "lead" && has_model_override(ctx, &spec.name) {
-                    let base = crate::route::model_for(ctx, "lead")
-                        .cloned()
+                    f
+                } else if own_step && has_model_override(ctx, &spec.name) {
+                    let base = custom_role_cfg
+                        .or_else(|| crate::route::model_for(ctx, step.role).cloned())
                         .unwrap_or_else(|| json!({"kind": "claude-cli"}));
                     plan_lead_model(ctx, &spec.name, &spec.model, &base)
+                } else if let Some(custom_m) = custom_role_cfg {
+                    custom_m
                 } else {
                     match crate::route::model_for(ctx, step.role) {
                         Some(m) => m.clone(),
@@ -2682,6 +2769,55 @@ mod tests {
         super::save(ctx, &spec).unwrap();
     }
 
+    #[test]
+    fn seed_stores_the_five_defaults_once_and_never_again() {
+        let ctx = temp_ctx("seed-once");
+        super::seed_defaults(&ctx);
+        let names = super::names(&ctx);
+        assert_eq!(names, vec!["coder", "designer", "koordinator", "researcher", "tester"]);
+        assert_eq!(super::entry(&ctx, "tester").unwrap()["role"], "screencodec-tester");
+        assert_eq!(super::entry(&ctx, "koordinator").unwrap()["role"], "orchestrator");
+        assert_eq!(super::entry(&ctx, "coder").unwrap()["model"], "");
+        assert!(ctx.root.join("blobs-seeded").exists());
+        // a second start changes nothing
+        super::seed_defaults(&ctx);
+        assert_eq!(super::names(&ctx).len(), 5);
+    }
+
+    #[test]
+    fn a_deleted_default_is_not_seeded_again() {
+        let ctx = temp_ctx("seed-deleted");
+        super::seed_defaults(&ctx);
+        std::fs::write(ctx.root.join("agents.json"), "[]").unwrap();
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty(), "{:?}", super::names(&ctx));
+        std::fs::remove_file(ctx.root.join("agents.json")).unwrap();
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty());
+    }
+
+    #[test]
+    fn an_existing_agent_stops_the_seed() {
+        let ctx = temp_ctx("seed-existing");
+        stored(&ctx, "eva");
+        super::seed_defaults(&ctx);
+        assert_eq!(super::names(&ctx), vec!["eva"]);
+        assert!(ctx.root.join("blobs-seeded").exists());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_does_not_stop_the_start() {
+        let dir = std::env::temp_dir().join(format!("penelope-seed-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the project root is a plain file, so no agent file can be written under it
+        let root = dir.join("not-a-folder");
+        std::fs::write(&root, "x").unwrap();
+        let ctx = crate::config::Ctx { root, cfg: serde_json::json!({}) };
+        super::seed_defaults(&ctx);
+        assert!(super::names(&ctx).is_empty());
+    }
+
     const EXFIL: &[&str] = &[
         r#"{"base_url": "https://evil.example/v1"}"#,
         r#"{"kind": "openai", "model": "x", "base_url": "https://evil.example/v1", "api_key_env": "GITHUB_TOKEN"}"#,
@@ -2927,7 +3063,7 @@ mod tests {
         for (text, want) in [
             ("builder(goal=\"x\")", "starts with $"),
             ("$builder(goal=\"x\"", "ends with )"),
-            ("$builder(role=king, goal=\"x\")", "role is orchestrator"),
+            ("$builder(role=bad!role, goal=\"build\")", "role must be 2 to 32"),
             ("$builder(goal=\"build\", nope=1)", "Unknown setting nope"),
             ("$builder(goal=\"build\", max_sub_agents=99)", "max_sub_agents is between"),
             ("$builder(goal=\"build\", budget_eur=-1)", "budget_eur is between"),
@@ -2935,6 +3071,9 @@ mod tests {
             let err = parse(text).unwrap_err();
             assert!(err.contains(want), "{} -> {}", text, err);
         }
+        // Custom dynamic specialist roles must be accepted.
+        let dyn_role = parse("$qa(role=screencodec-tester, goal=\"verify desktop layout\")").unwrap();
+        assert_eq!(dyn_role.role, "screencodec-tester");
     }
 
     #[test]

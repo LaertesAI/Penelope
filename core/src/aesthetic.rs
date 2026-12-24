@@ -941,6 +941,10 @@ fn parse_decl_map(body: &str) -> Vec<(String, String)> {
 
 fn parse_font_size_px(val: &str) -> Option<f64> {
     let s = val.trim().to_ascii_lowercase();
+    // The upper bound of a clamp() is the size on a desktop.
+    if let Some(max) = s.strip_prefix("clamp(").and_then(|r| r.strip_suffix(')')).and_then(|r| r.rsplit(',').next()) {
+        return parse_font_size_px(max);
+    }
     if let Some(px) = s.strip_suffix("px") {
         px.trim().parse().ok()
     } else if let Some(rem) = s.strip_suffix("rem").or_else(|| s.strip_suffix("em")) {
@@ -3088,6 +3092,7 @@ pub fn explicit_polarity(goal: &str) -> Option<&'static str> {
             "dark" | "darkmode" | "dunkel" | "dunkle" | "dunkler" | "dunkles" | "dunklen" | "dunklem" => Some("dark"),
             "lightmode" | "hell" | "helle" | "heller" | "helles" | "hellen" | "hellem" => Some("light"),
             "light" if words.get(i + 1).is_some_and(|n| SURFACE.contains(n)) => Some("light"),
+            "white" if words.get(i + 1) == Some(&"background") => Some("light"),
             _ => None,
         }
     })
@@ -3168,9 +3173,12 @@ pub fn pick_archetype_for(
         *counts.entry(*h).or_insert(0) += 1;
     }
 
+    // Dark tokens with the surfaces of a light archetype contradict each other, so a known polarity is a filter.
+    let known = ARCHETYPES.iter().any(|a| Some(a.polarity) == preferred_polarity);
     let mut candidates: Vec<(&Archetype, f64)> = ARCHETYPES
         .iter()
         .enumerate()
+        .filter(|(_, a)| !known || Some(a.polarity) == preferred_polarity)
         .map(|(idx, arch)| {
             let mut score = 100.0 - idx as f64 * 0.1;
             let used_count = *counts.get(arch.id).unwrap_or(&0) as f64;
@@ -3846,6 +3854,7 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         assert_eq!(explicit_polarity("dark mode first, light mode later"), Some("dark"));
         assert_eq!(explicit_polarity("a light touch of colour"), None);
         assert_eq!(explicit_polarity("kein dark mode"), None);
+        assert_eq!(explicit_polarity("on a white background"), Some("light"));
         assert_eq!(detect_domain("admin dashboard of a hotel"), "telemetry-dashboard");
         assert_eq!(detect_domain("landing page for a studio"), "editorial-landing");
 
@@ -3857,6 +3866,17 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         assert_eq!(hex_is_dark("#0E0E11"), Some(true));
         assert_eq!(hex_is_dark("#F7F5F0"), Some(false));
         assert_eq!(hex_is_dark("nope"), None);
+    }
+
+    #[test]
+    fn a_goal_that_asks_for_dark_wins_over_a_light_taste() {
+        let taste = TasteMemory { polarity: "light".into(), ..default_taste_memory("t") };
+        for (goal, want) in [("settings page, dark mode first", "dark"), ("Eine dunkle Übersicht", "dark"), ("a lightweight page for a bakery", "light")] {
+            let s = compile_design_spec(goal, Some(&taste), "auto");
+            let arch = ARCHETYPES.iter().find(|a| a.id == s.archetype).unwrap();
+            assert_eq!((s.spec["tokens"]["pol"].as_str(), arch.polarity), (Some(want), want), "{goal}");
+        }
+        assert_eq!(parse_font_size_px("clamp(2rem, 5vw, 4rem)"), Some(64.0));
     }
 
     #[test]
