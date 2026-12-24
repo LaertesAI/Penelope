@@ -3383,12 +3383,12 @@ pub fn compile_design_spec(
         "Signature: 1 memorable idea taken from the subject."
     };
     let brief = format!(
-        "WDS/3 {}, {pol}. Design directly in one clean pass — do not loop or over-engineer bloated CSS/JS.\n\
+        "WDS/3 {}, {pol}. Design directly in one clean pass — do not loop, no bloated CSS/JS. Write once, then stop: no browser or screenshots.\n\
 Color: bg {}; ink {}; accent {accent}; CTA {cta_bg}/{cta_fg}. APCA text 75+, CTA 60+.\n\
 Type: {} / {}; h1 {}; {}; figures tabular-nums.\n\
 Layout: {layout}\n\
 Focus: exactly 1 dominant point above the fold, never 3 equal boxes.\n\
-Craft: no cartoon or clip-art drawings (food, houses, people), chunky blocks or empty bands. Use type, 1px hairlines, tonal fields, geometric accents. {detail}\n\
+Craft: no clip-art drawings (food, houses, people), chunky blocks or empty bands. Use type, 1px hairlines, tonal fields, geometric accents. {detail}\n\
 390px: 1-line nav or toggle, no orphan word; sidebars full width under 720px, labels uncut; input, select, textarea 100%; alerts slim, above the fold.\n\
 Motion: transform/opacity, reduced-motion. No CDN, inline handlers, pills, purple-cyan.",
         arch.label, surfaces.join(" "), inks.join(" "), t.display, t.body, t.tracking, t.measure,
@@ -3812,7 +3812,7 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let bakery = compile_design_spec("Landing page for a village bakery", None, "auto");
         assert_eq!(bakery.archetype, "warm-atelier");
         assert_eq!(bakery.spec["tokens"]["pol"], "light");
-        for part in ["clip-art", "390px", "Design directly in one clean pass — do not loop", "tabular-nums", "exactly 1 dominant", "textarea 100%", "Signature:"] {
+        for part in ["clip-art", "390px", "Design directly in one clean pass — do not loop", "no browser or screenshots", "tabular-nums", "exactly 1 dominant", "textarea 100%", "Signature:"] {
             assert!(bakery.compact_text.contains(part), "{part} is missing: {}", bakery.compact_text);
         }
         assert!(compile_design_spec("energy dashboard", None, "auto").compact_text.contains("translucent fill"));
