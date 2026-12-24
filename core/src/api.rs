@@ -349,10 +349,20 @@ pub fn costs_json(ctx: &Ctx) -> Value {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"models": {}}));
+    let saved = cost::saved_summary(ctx);
     json!({
         "total_eur": cost::total_eur(ctx),
         "month_eur": cost::month_eur(ctx),
         "today_eur": cost::today_eur(ctx),
+        "today_saved_eur": saved["today_saved_eur"],
+        "month_saved_eur": saved["month_saved_eur"],
+        "total_saved_eur": saved["total_saved_eur"],
+        "today_cache_saved_eur": saved["today_cache_saved_eur"],
+        "today_routing_saved_eur": saved["today_routing_saved_eur"],
+        "month_cache_saved_eur": saved["month_cache_saved_eur"],
+        "month_routing_saved_eur": saved["month_routing_saved_eur"],
+        "total_cache_saved_eur": saved["total_cache_saved_eur"],
+        "total_routing_saved_eur": saved["total_routing_saved_eur"],
         "budget": cost::budget_summary(ctx),
         "monthly_budget_eur": ctx.cfg["monthly_budget_eur"],
         "eur_per_usd": ctx.cfg["eur_per_usd"],
@@ -892,6 +902,29 @@ mod tests {
         screen_save(&mut ctx, &json!({"desktop_input": "off"})).unwrap();
         assert_eq!(screen_state(&ctx)["desktop_input"], "off");
         screen_save(&mut ctx, &json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn costs_json_names_the_savings_of_today_month_and_total() {
+        let (mut ctx, dir) = temp_ctx("costs-saved");
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        ctx.cfg["prices"] = json!({"opus": [4.0, 20.0], "deepseek-chat": [0.25, 1.0]});
+        ctx.cfg["main"] = json!({"kind": "claude-cli", "model": "opus"});
+        assert_eq!(costs_json(&ctx)["today_saved_eur"].as_f64(), Some(0.0));
+        // An older month counts in the total only: 1M cache reads save 3.6.
+        std::fs::write(ctx.root.join("usage.json"), json!({
+            "models": {"lead|opus": {"role": "lead", "model": "opus", "calls": 1, "in": 0, "out": 0, "cache_read": 1_000_000}},
+            "months": {"2001-01": {"models": {"lead|opus": {"role": "lead", "model": "opus", "calls": 1, "in": 0, "out": 0, "cache_read": 1_000_000}}}}
+        }).to_string()).unwrap();
+        cost::record(&ctx, "worker", "deepseek-chat", 1_000_000, 0);
+        let snap = costs_json(&ctx);
+        for (key, want) in [("today_saved_eur", 3.75), ("today_routing_saved_eur", 3.75), ("today_cache_saved_eur", 0.0),
+                            ("month_saved_eur", 3.75), ("total_saved_eur", 7.35), ("total_cache_saved_eur", 3.6)] {
+            assert!((snap[key].as_f64().unwrap() - want).abs() < 1e-9, "{key}: {snap}");
+        }
+        ctx.cfg["prices"] = json!({});
+        assert_eq!(costs_json(&ctx)["total_saved_eur"].as_f64(), Some(0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

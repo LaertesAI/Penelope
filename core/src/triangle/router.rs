@@ -226,7 +226,9 @@ const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn probe_cache_key(ctx: &Ctx) -> String {
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
+        crate::triangle::backend::cross_provider_enabled(ctx),
+        ctx.cfg["prices"],
         ctx.cfg["triangle"]["slots"],
         ctx.cfg["main"],
         ctx.cfg["weak"],
@@ -772,18 +774,9 @@ pub fn expand_prompt_with_attachments(ctx: &Ctx, prompt: &str) -> String {
     }
 }
 
-/// Rough relative cost tier ($/M blended in+out) used when `config.json` has no explicit price row.
-fn estimated_model_cost_tier(ctx: &Ctx, model: &str) -> f64 {
+/// Rough relative cost tier ($/M blended in+out) used when `config.json` has no price for one of the two models.
+fn estimated_model_cost_tier(model: &str) -> f64 {
     let m = model.trim().to_ascii_lowercase();
-    if let Some(prices) = ctx.cfg["prices"].as_object() {
-        if let Some(row) = prices.get(model).or_else(|| prices.get(&m)) {
-            let inp = row["in"].as_f64().unwrap_or(0.0);
-            let out = row["out"].as_f64().unwrap_or(0.0);
-            if inp + out > 0.0 {
-                return inp + out;
-            }
-        }
-    }
     if m.contains("opus") || m.contains("fable") {
         90.0
     } else if m.contains("sonnet") || m.contains("gpt-5") && !m.contains("mini") && !m.contains("nano") {
@@ -807,8 +800,11 @@ pub fn cloud_worker_worth_routing(ctx: &Ctx, main_model: &str, worker_model: &st
     if work_m.is_empty() || main_m.eq_ignore_ascii_case(work_m) {
         return false;
     }
-    let main_cost = estimated_model_cost_tier(ctx, main_m);
-    let work_cost = estimated_model_cost_tier(ctx, work_m);
+    // Two list prices are compared as they are. The tiers are another scale, so they never meet a list price.
+    let (main_cost, work_cost) = match (crate::cost::price(ctx, main_m), crate::cost::price(ctx, work_m)) {
+        (Some((mi, mo)), Some((wi, wo))) => (mi + mo, wi + wo),
+        _ => (estimated_model_cost_tier(main_m), estimated_model_cost_tier(work_m)),
+    };
     main_cost > work_cost * 1.15
 }
 
@@ -1032,6 +1028,90 @@ mod tests {
         );
         assert_eq!(cloud_only_tool.target, TriangleDispatchTarget::NostosToolCalling);
         assert!(cloud_only_tool.using_cloud_fallback);
+    }
+
+    /// Runs `f` with one more provider signed in, on this test thread only.
+    fn with_key(provider: &'static str, f: impl FnOnce()) {
+        crate::triangle::backend::TEST_KEYS.with(|k| k.borrow_mut().push(provider));
+        f();
+        crate::triangle::backend::TEST_KEYS.with(|k| k.borrow_mut().clear());
+    }
+
+    fn opus_ctx(name: &str) -> (Ctx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-cross-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".penelope");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut ctx = crate::config::load(&root);
+        ctx.cfg["main"] = json!({"kind": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-opus-5-6", "api_key_env": "ANTHROPIC_API_KEY"});
+        ctx.cfg["weak"] = json!(null);
+        (ctx, dir)
+    }
+
+    #[test]
+    fn an_opus_head_routes_workers_to_deepseek_only_with_a_key_and_consent() {
+        let (mut ctx, dir) = opus_ctx("deepseek");
+        let models = |ctx: &Ctx| {
+            let st = probe_local_specialists_with(ctx, |_| false);
+            (st.telemach_cloud_model, st.nostos_cloud_model)
+        };
+        let haiku = ("claude-haiku-5-5".to_string(), "claude-haiku-5-5".to_string());
+        assert_eq!(models(&ctx), haiku, "no key, no other provider");
+        with_key("deepseek", || {
+            let st = probe_local_specialists_with(&ctx, |_| false);
+            assert_eq!((st.telemach_cloud_model.as_str(), st.nostos_cloud_model.as_str()), ("deepseek-chat", "deepseek-chat"));
+            assert_eq!(st.telemach_cloud_cfg["base_url"], json!("https://api.deepseek.com"));
+            assert_eq!(st.telemach_cloud_cfg["api_key_env"], json!("DEEPSEEK_API_KEY"));
+            for off in [json!(false), json!("false"), json!("off")] {
+                ctx.cfg["triangle"]["cross_provider"] = off;
+                assert_eq!(models(&ctx), haiku);
+            }
+            ctx.cfg["triangle"]["cross_provider"] = json!("auto");
+            ctx.cfg["privacy"] = json!("pii");
+            assert_eq!(models(&ctx), haiku, "the privacy mode stays on one provider");
+            ctx.cfg["privacy"] = json!("rules");
+            // The cost gate: a worker that is dearer than the main model is never taken.
+            ctx.cfg["prices"] = json!({"opus": [4.0, 20.0], "haiku": [0.1, 0.5], "deepseek-chat": [5.0, 25.0]});
+            assert_eq!(models(&ctx), haiku);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_weak_model_of_another_provider_works_when_it_has_a_key_and_saves() {
+        let (mut ctx, dir) = opus_ctx("weak");
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "https://api.groq.com/openai/v1", "model": "mimo-v2.6-flash", "api_key_env": "GROQ_API_KEY"});
+        let model = |ctx: &Ctx| probe_local_specialists_with(ctx, |_| false).telemach_cloud_model;
+        assert_eq!(model(&ctx), "claude-haiku-5-5");
+        with_key("groq", || {
+            assert_eq!(model(&ctx), "mimo-v2.6-flash");
+            // The id of a slot finds its provider; an id of the main provider stays there.
+            ctx.cfg["triangle"]["slots"]["telemach"] = json!("claude-sonnet-5-6");
+            assert_eq!(probe_local_specialists_with(&ctx, |_| false).telemach_cloud_cfg["kind"], json!("anthropic"));
+            ctx.cfg["triangle"]["slots"]["telemach"] = json!("mimo-v2.6-flash");
+            assert_eq!(probe_local_specialists_with(&ctx, |_| false).telemach_cloud_cfg["api_key_env"], json!("GROQ_API_KEY"));
+            ctx.cfg["triangle"]["slots"]["telemach"] = json!("auto");
+            ctx.cfg["prices"] = json!({"opus": [4.0, 20.0], "mimo": [9.0, 30.0]});
+            assert_eq!(model(&ctx), "claude-haiku-5-5", "a dearer weak model is no saving");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claude_head_starts_an_agent_on_another_provider_by_name() {
+        let (mut ctx, dir) = opus_ctx("agent");
+        let ask = |ctx: &Ctx| crate::agents::agent_model(ctx, "deepseek:deepseek-chat");
+        assert!(ask(&ctx).unwrap_err().contains("has no key"));
+        with_key("deepseek", || {
+            let m = ask(&ctx).unwrap();
+            assert_eq!((m["model"].as_str(), m["base_url"].as_str()), (Some("deepseek-chat"), Some("https://api.deepseek.com")));
+            ctx.cfg["triangle"]["cross_provider"] = json!(false);
+            assert!(ask(&ctx).unwrap_err().contains("cross_provider"));
+        });
+        // The id of a slot keeps the provider of the slot instead of moving to the Claude address.
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": "https://api.deepseek.com", "model": "deepseek-chat", "api_key_env": "DEEPSEEK_API_KEY"});
+        assert_eq!(crate::agents::agent_model(&ctx, "deepseek-chat").unwrap()["base_url"], json!("https://api.deepseek.com"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

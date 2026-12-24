@@ -383,6 +383,86 @@ fn apply_low_effort(cfg: &mut Value, prov_name: &str) {
     }
 }
 
+/// True when a Triangle worker may run on another provider than the main model. `triangle.cross_provider` is "auto"
+/// (default), true or false. The privacy mode (`privacy: "pii"`) keeps every text on the provider of the main model.
+pub fn cross_provider_enabled(ctx: &Ctx) -> bool {
+    let off = match &ctx.cfg["triangle"]["cross_provider"] {
+        Value::Bool(b) => !b,
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "off" | "no" | "never"),
+        _ => false,
+    };
+    !off && ctx.cfg["privacy"].as_str() != Some("pii")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Providers a test treats as signed in. The environment is shared by all test threads, this is not.
+    pub(crate) static TEST_KEYS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// True when a provider has a key now, or the Claude command its own login.
+pub(crate) fn provider_ready(p: &crate::providers::Provider) -> bool {
+    #[cfg(test)]
+    if TEST_KEYS.with(|k| k.borrow().contains(&p.name)) {
+        return true;
+    }
+    crate::providers::connected(p)
+}
+
+/// True when a request with this setting has a key now.
+fn has_credentials(cfg: &Value) -> bool {
+    match crate::providers::of(cfg) {
+        Some(p) => provider_ready(p),
+        None => !crate::providers::key(cfg).is_empty(),
+    }
+}
+
+/// The setting of a model id from a slot that belongs to another connected provider than `main_provider`: the weak
+/// model, or an entry of a provider's model list. None when the main provider knows the id, or nobody does.
+fn foreign_slot_model(ctx: &Ctx, main_provider: &str, id: &str) -> Option<Value> {
+    let roots = [ctx.root.clone(), crate::platform::penelope_home()];
+    let claude_name = |p: &str| matches!(p, "claude-cli" | "anthropic") && (id.starts_with("claude-") || matches!(id, "haiku" | "sonnet" | "opus" | "fable"));
+    if claude_name(main_provider) || crate::providers::model_known(main_provider, id, &roots) {
+        return None;
+    }
+    let weak = &ctx.cfg["weak"];
+    if weak["model"].as_str() == Some(id) && has_credentials(weak) {
+        return Some(weak.clone());
+    }
+    crate::providers::TABLE
+        .iter()
+        .filter(|p| p.name != main_provider && provider_ready(p) && (claude_name(p.name) || crate::providers::model_known(p.name, id, &roots)))
+        .find_map(|p| crate::providers::setting(p, Some(id), None, None).ok())
+}
+
+/// Fast coder models a provider is known to serve, in the order that breaks a tie. A model without a list price is not
+/// chosen on its own: nobody could say that it saves money. The person can still set it as the weak model or in a slot.
+const CHEAP_WORKERS: &[(&str, &str)] = &[
+    ("deepseek", "deepseek-chat"),
+    ("opencode", "deepseek-v4.1-flash"),
+    ("alibaba-token-plan", "qwen3.8-flash"),
+    ("alibaba-coding-plan", "qwen3.8-flash"),
+];
+
+/// The cheapest worker of the other providers that have a key, by the prices in the settings.
+fn cheapest_cloud_worker(ctx: &Ctx, main_provider: &str) -> Option<Value> {
+    let roots = [ctx.root.clone(), crate::platform::penelope_home()];
+    let mut best: Option<(f64, Value)> = None;
+    for (name, model) in CHEAP_WORKERS {
+        let Some(p) = crate::providers::get(name).filter(|p| p.name != main_provider && provider_ready(p)) else { continue };
+        // The plans of Alibaba serve different lists; the model must be in the list that was fetched.
+        if name.starts_with("alibaba") && !crate::providers::model_known(name, model, &roots) {
+            continue;
+        }
+        let Some((i, o)) = crate::cost::price(ctx, model) else { continue };
+        let Ok(cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
+        if best.as_ref().map(|(b, _)| i + o < *b).unwrap_or(true) {
+            best = Some((i + o, cfg));
+        }
+    }
+    best.map(|(_, cfg)| cfg)
+}
+
 pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
     let key = role.as_str();
     let slot_val = &ctx.cfg["triangle"]["slots"][key];
@@ -395,6 +475,14 @@ pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
     let main = &ctx.cfg["main"];
     let weak = &ctx.cfg["weak"];
     let prov_name = crate::providers::of(main).map(|p| p.name).unwrap_or("");
+    let cross = cross_provider_enabled(ctx);
+    // A worker of another provider, with the effort that provider accepts.
+    let foreign = |mut out: Value| {
+        let name = crate::providers::of(&out).map(|p| p.name).unwrap_or("");
+        apply_low_effort(&mut out, name);
+        out["slot"] = json!(role.default_slot());
+        out
+    };
     let mut cfg = if main.is_object() {
         main.clone()
     } else {
@@ -409,6 +497,12 @@ pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
             && !spec.starts_with("http://")
             && !spec.starts_with("https://")
         {
+            // The settings screen lists the models of every connected provider and stores the bare id.
+            if cross {
+                if let Some(found) = foreign_slot_model(ctx, prov_name, spec) {
+                    return foreign(found);
+                }
+            }
             cfg["model"] = json!(spec);
             apply_low_effort(&mut cfg, prov_name);
             cfg["slot"] = json!(role.default_slot());
@@ -417,6 +511,21 @@ pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
     }
 
     let weak_same = same_provider(main, weak) && has_usable_model(weak);
+    if cross {
+        let main_model = main["model"].as_str().unwrap_or("");
+        let saves = |m: &Value| crate::triangle::router::cloud_worker_worth_routing(ctx, main_model, m["model"].as_str().unwrap_or(""));
+        let weak_other = !weak_same && has_usable_model(weak) && !is_local_model_cfg(weak);
+        if weak_other && has_credentials(weak) && saves(weak) {
+            return foreign(weak.clone());
+        }
+        // A helper the person chose on an HTTP provider stays. The Claude providers have no such choice here: their
+        // worker is always Haiku, and `claude -p` starts a process for every call.
+        if !(weak_same && !matches!(prov_name, "claude-cli" | "anthropic")) {
+            if let Some(found) = cheapest_cloud_worker(ctx, prov_name).filter(saves) {
+                return foreign(found);
+            }
+        }
+    }
     match prov_name {
         "opencode" => {
             if role == TriangleRole::Telemach {
@@ -695,6 +804,17 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
         }
         let reply = crate::llm::chat(&cfg, &req.system, &history, &[])?;
         let latency_ms = started.elapsed().as_millis() as u64;
+        if !is_local {
+            let model = reply.served_model.clone().unwrap_or_else(|| cfg["model"].as_str().unwrap_or("").to_string());
+            let usage = crate::llm::Usage {
+                tokens_in: reply.tokens_in,
+                cache_read_in: reply.cache_read_in,
+                cache_write_in: reply.cache_write_in,
+                cache_read_half: crate::llm::model_uses_half_cache_rate(&cfg),
+                ..Default::default()
+            };
+            note_http_usage(&model, reply.tokens_in, usage.billed_in(), reply.tokens_out, reply.cached);
+        }
         let finish_reason = if reply.stop.trim().is_empty() {
             "stop".to_string()
         } else {
@@ -718,14 +838,27 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
 static CLAUDE_CLI_USAGE: std::sync::Mutex<std::collections::BTreeMap<String, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Usage of Triangle calls to an HTTP provider, per model: raw input, input as billed, output, cached input. A worker
+/// of another provider than the main model has its own price, so it is booked under its own name.
+static HTTP_USAGE: std::sync::Mutex<std::collections::BTreeMap<String, [u64; 4]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn note_http_usage(model: &str, raw_in: u64, billed_in: u64, output: u64, cached: u64) {
+    let mut map = HTTP_USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.entry(model.to_string()).or_insert([0; 4]);
+    for (slot, n) in e.iter_mut().zip([raw_in, billed_in, output, cached]) {
+        *slot += n;
+    }
+}
+
 /// Takes the claude command usage collected since the last call. Parallel Triangle runs in one process share it.
 pub fn take_claude_cli_usage() -> Vec<(String, [u64; 3])> {
     let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *map).into_iter().collect()
 }
 
-/// Books the claude command usage collected since the last take, each model at its own price, under `role`.
-/// Returns input (with cache writes) and output summed over the models, and the euro they cost.
+/// Books the usage of the claude command and of the HTTP providers collected since the last take, each model at its own
+/// price, under `role`. Returns input (with cache writes) and output summed over the models, and the euro they cost.
 pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64, f64) {
     let before = crate::cost::total_eur(ctx);
     let (mut cin, mut cout) = (0u64, 0u64);
@@ -734,11 +867,16 @@ pub fn book_claude_cli_usage(ctx: &Ctx, role: &str) -> (u64, u64, f64) {
         cin += i;
         cout += o;
     }
+    let http = std::mem::take(&mut *HTTP_USAGE.lock().unwrap_or_else(|e| e.into_inner()));
+    for (model, [raw, billed, out, cached]) in http {
+        crate::cost::record_cached(ctx, role, &model, billed, out, cached, 0);
+        cin += raw;
+        cout += out;
+    }
     (cin, cout, (crate::cost::total_eur(ctx) - before).max(0.0))
 }
 
-/// Books one Triangle run: the claude command calls per model, and the rest of the run's cloud tokens (slots on an
-/// HTTP provider) under `model`. Returns the cloud input and output of the run and the euro booked for it.
+/// Books one Triangle run: every call per model, and cloud tokens of the run that no call reported under `model`. Returns the cloud input and output of the run and the euro booked for it.
 pub fn book_triangle_metrics(ctx: &Ctx, role: &str, model: &str, m: &crate::triangle::metrics::TriangleMetrics) -> (u64, u64, f64) {
     let (cli_in, cli_out, cli_eur) = book_claude_cli_usage(ctx, role);
     let (m_in, m_out) = if m.cloud_in_tokens + m.cloud_out_tokens > 0 { (m.cloud_in_tokens, m.cloud_out_tokens) } else { (m.cloud_tokens_used, 0) };
@@ -1105,6 +1243,32 @@ mod tests {
         assert_eq!(decoded_frame, Some(payload));
         assert_eq!(seen_plug_header.as_deref(), Some("plug-live-42"));
         assert_eq!(seen_plug_body.as_deref(), Some("plug-live-42"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_http_worker_is_booked_once_under_its_own_price() {
+        let _lock = CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("penelope-http-book-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        ctx.cfg["prices"] = json!({"opus": [4.0, 20.0], "deepseek-chat": [0.25, 1.0]});
+        ctx.cfg["main"] = json!({"kind": "claude-cli", "model": "opus"});
+        let _ = book_claude_cli_usage(&ctx, "other");
+        let before = crate::cost::total_eur(&ctx);
+        note_http_usage("deepseek-chat", 1_000_000, 1_000_000, 0, 0);
+        let m: crate::triangle::metrics::TriangleMetrics = serde_json::from_value(json!({
+            "task_id": "t", "succeeded": true, "escalated": false, "cloud_tokens_used": 1_000_000, "local_tokens_used": 0,
+            "monolith_baseline_tokens": 0, "saved_tokens": 0, "saved_pct": 0.0, "hops": 0, "local_retries": 0, "p50_frame_us": 0.0,
+            "p99_frame_us": 0.0, "packet_loss_count": 0, "sisyphus_interventions": 0, "cascade_escalations": 0, "speculate_hits": 0,
+            "budget_regime": "", "cloud_in_tokens": 1_000_000
+        })).unwrap();
+        let (tin, _, eur) = book_triangle_metrics(&ctx, "triangle", "opus", &m);
+        assert_eq!(tin, 1_000_000);
+        assert!((eur - 0.25).abs() < 1e-9 && (crate::cost::total_eur(&ctx) - before - 0.25).abs() < 1e-9, "{eur}");
+        assert!((crate::cost::today_saved_eur(&ctx) - 3.75).abs() < 1e-9, "{}", crate::cost::saved_summary(&ctx));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
