@@ -101,8 +101,8 @@ fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
         "off" => vec!["scout"],
         "offer" => Vec::new(),
-        "web" => vec!["web_search", "fetch"],
-        _ => vec!["web_search", "fetch", "find", "grep"],
+        // One grep by the lead costs less than a scout that starts for it; long web pages stay with the scout.
+        _ => vec!["web_search", "fetch"],
     }
 }
 
@@ -217,6 +217,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "agent_send" => crate::agentchat::tool_send(ctx, a),
         "agent_replies" => {
             let filter = a["name"].as_str();
+            // Waiting here costs nothing; every empty answer costs the lead a turn over its whole context.
+            tools::wait_for_agent(filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
             let bg = tools::bg_agent_replies(filter);
             match (crate::agentchat::tool_replies(ctx, a), bg) {
                 (Ok(stored), Some(bg_txt)) => Ok(tools::guard(ctx, &format!("{bg_txt}\n\n{stored}"))),
@@ -685,6 +687,28 @@ fn infer_slot_class_and_indent(
     (found_class, indent)
 }
 
+#[allow(unused_imports)]
+use crate::triangle::swift::planned as local_coder;
+
+/// A build in one worker call (`triangle::swift`) on the cheapest fitting model of all signed-in providers. The lead may
+/// name a model; a model the person set in the slot `telemach` goes first.
+fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let build = crate::triangle::swift::from_args(a, &crate::gates::user_text());
+    let root = crate::triangle::swift::work_root(&crate::config::workspace_root(ctx), a["target_dir"].as_str().unwrap_or(""))?;
+    let named = a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "auto");
+    let first = match named {
+        Some(m) => Some(crate::agents::agent_model(ctx, m)?),
+        None => crate::workers::slot_choice(ctx, "telemach"),
+    };
+    let market = crate::workers::Market::new(ctx, crate::workers::Work::Code, first);
+    let res = crate::triangle::swift::run(ctx, &market, &root, &build);
+    crate::triangle::backend::book_claude_cli_usage(ctx, "worker");
+    let o = res?;
+    let parts = build.parts.len() as u64;
+    market.outcome(o.ok && o.calls as u64 == parts, o.seconds, o.tokens_out / parts.max(1));
+    Ok(crate::triangle::swift::report(&root, &market.used(), &o))
+}
+
 fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let file_path = a["file_path"].as_str().unwrap_or("").trim();
     let func_name = a["func_name"].as_str().unwrap_or("").trim();
@@ -693,6 +717,10 @@ fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let cwd = a["cwd"].as_str().unwrap_or("").trim();
     if file_path.is_empty() || func_name.is_empty() || signature.is_empty() || description.is_empty() {
         return Err("telemach_code requires file_path, func_name, signature and description".to_string());
+    }
+    if !local_coder(ctx) {
+        return quick_build(ctx, &json!({"task": format!("In {file_path} write `{func_name}` with the signature `{signature}`. {description}"),
+                                        "files": [file_path], "target_dir": ""}));
     }
     let (local_imports, local_extra_ctx) = extract_local_file_context(ctx, file_path, func_name, cwd);
     let specialists = crate::triangle::router::probe_local_specialists(ctx);
@@ -853,25 +881,14 @@ fn call_telemach_code(ctx: &Ctx, a: &Value) -> Result<String, String> {
 
 fn call_triangle_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let task = a["task"].as_str().unwrap_or("").trim();
+    if !local_coder(ctx) {
+        return quick_build(ctx, a);
+    }
     if task.is_empty() {
         return Err("triangle_build requires task".to_string());
     }
-    let specialists = crate::triangle::router::probe_local_specialists(ctx);
-    let worker_mode = crate::triangle::router::worker_mode_from_ctx(ctx);
-    let use_local = specialists.telemach_online
-        && matches!(
-            worker_mode,
-            crate::triangle::router::TriangleWorkerMode::Ask
-                | crate::triangle::router::TriangleWorkerMode::LocalBoth
-        );
-    let coder_mode = if use_local {
-        "lokales Telemach".to_string()
-    } else {
-        format!(
-            "Anbieter-Coder {} ({})",
-            specialists.telemach_cloud_model, specialists.provider_name
-        )
-    };
+    let coder_mode = "lokales Telemach".to_string();
+    let use_local = true;
 
     let project_root = crate::config::workspace_root(ctx);
     let work_root = if let Some(rel) = a["target_dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -896,6 +913,7 @@ fn call_triangle_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     cfg.initial_temperature = 0.0;
     cfg.micro_repair_temperature = 0.25;
     cfg.max_local_retries = 2;
+    cfg.git_checkpoints = false;          // commits belong to the lead, on its own branch
     cfg.overwrite_existing_files = a["overwrite_existing"].as_bool().unwrap_or(false);
     cfg.external_check_cmd = a["check_cmd"]
         .as_str()
@@ -1152,8 +1170,9 @@ pub fn serve(ctx: &Ctx) {
                 if let Some(user) = crate::gates::refresh_live().filter(|u| !u.is_empty()) {
                     crate::recorder::begin_turn(ctx, &user);
                 }
-                let name = msg["params"]["name"].as_str().unwrap_or("");
-                let args = &msg["params"]["arguments"];
+                // `tool_call` names a tool that is not in the list; from here on it is the call of that tool.
+                let call = crate::calibrate::unwrap_call(&crate::llm::ToolCall { id: String::new(), name: msg["params"]["name"].as_str().unwrap_or("").to_string(), args: msg["params"]["arguments"].clone() });
+                let (name, args) = (call.name.as_str(), &call.args);
                 let role = crate::route::current_role();
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {

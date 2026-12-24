@@ -44,6 +44,12 @@ pub fn streaming(cfg: &Value) -> bool {
 /// Flags that keep the child away from the Claude Code setup of the person: the user settings (hooks of other tools
 /// that run at the start and the end of every turn, enabled plugins) and the skills and commands of that setup, which
 /// Penelope offers by itself. Project and local settings still load. Config `claude.user_settings: true` loads all.
+/// The flag that carries Penelope's rules. They replace the prompt of the claude program, which describes tools that are
+/// switched off here (6,500 tokens per session). With `claude.user_settings` the program keeps its own prompt in front.
+pub fn system_flag() -> &'static str {
+    if USER_SETTINGS.load(Ordering::SeqCst) { "--append-system-prompt" } else { "--system-prompt" }
+}
+
 pub fn isolation_flags(cfg: &Value) -> Vec<String> {
     if cfg["claude"]["user_settings"].as_bool().unwrap_or_else(|| USER_SETTINGS.load(Ordering::SeqCst)) {
         return Vec::new();
@@ -94,6 +100,12 @@ pub fn scrub(cmd: &mut Command) {
     // arrives (about 2 seconds). Penelope does not show it, so the cheap local rule does the job.
     if std::env::var_os("CLAUDE_CODE_CLASSIFIER_SUMMARY").is_none() {
         cmd.env("CLAUDE_CODE_CLASSIFIER_SUMMARY", "0");
+    }
+    // Penelope brings its own rules, memory and git notes. The program's own copies cost 9,000 tokens per session.
+    if !USER_SETTINGS.load(Ordering::SeqCst) {
+        for var in ["CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"] {
+            cmd.env(var, "1");
+        }
     }           // a child of Penelope is no child of a Claude Code session
 }
 

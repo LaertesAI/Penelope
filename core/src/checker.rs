@@ -1339,9 +1339,7 @@ pub fn rule(ctx: &Ctx) -> String {
     if settings(ctx).mode == "off" {
         return String::new();
     }
-    " 12. On a code task, before the final answer: write a reproduction test from the issue text as its own file and call verify_fix \
-with its path. It must fail on the original code and pass after your fix, and the module tests must still pass. When the check fails, \
-fix the code or the test; when no test can reproduce the issue, say so in the answer.".to_string()
+    "\nFor a bug report: first write a test that shows the bug as its own file, fix the code, then call verify_fix once with the path of the test.".to_string()
 }
 
 thread_local! {

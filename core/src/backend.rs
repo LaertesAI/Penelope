@@ -267,13 +267,10 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
 /// Rule 2 of `rules`: where lookups go under the `delegate` setting. The short prompt of a model profile reuses it.
 pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
-        "off" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Use web_search to find pages and fetch to read one. Use find, grep and read to look at files.",
-        "offer" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Hand every lookup that needs more than one step to scout: research on the web, the question where something is in the \
-project. scout runs on a weaker model with its own tools and returns a short report. For a single quick lookup use web_search, fetch, find, grep or read yourself.",
-        "web" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Research on the web goes to scout: give it the full question and say what you need back. scout runs on a weaker model with \
-its own tools and returns a short report. You have no web tools of your own. For files use tree, find, grep, outline and read yourself.",
-        _ => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch, tree, outline) instead of blind shell search chains. Every other search goes to scout: research on the web, reading pages, locating files across folders. \
-Give scout the full question and say what you need back. scout runs on a weaker model with its own tools and returns a short report. You have no direct search tools of your own.",
+        "off" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Use web_search to find pages and fetch to read one.",
+        "offer" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report.",
+        _ => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Everything on the web, and a question over many files, goes to scout, a cheap model with its own search tools; \
+give it the full question. scouts asks several questions at the same time.",
     }
 }
 
@@ -291,16 +288,14 @@ Only ask with ask_user when a genuine ambiguity would cause destructive or contr
 }
 
 /// Added to the rules in plan mode. The refusals of write, edit and run come from the policy of the mode, not from this text.
-const PLAN_RULE: &str = " 13. PLAN MODE is on. You may read, search and look things up, but every file change and every command outside the read-only list \
+const PLAN_RULE: &str = "\n13. PLAN MODE is on. You may read, search and look things up, but every file change and every command outside the read-only list \
 is refused until the person approves. Explore what the task needs, then end your answer with a numbered plan: the files you will change, what changes in each, \
 the check that proves it, and the risks. Do not start the work. Keep the list of steps with plan.";
 
 /// Tools that keep their full schema automatically when Triangle mode is active, so the orchestrator can delegate
 /// immediately without hitting the direct-edit guard or wasting a turn on `tool_describe`.
 pub(crate) const TRIANGLE_CORE_TOOLS: &[&str] = &[
-    "telemach_code", "triangle_build", "agent", "agents_spawn", "agent_replies",
-    "repo_map", "git_commit", "verify_fix", "job_start", "job_read",
-    "ask_user", "run_detail", "team_create", "team_send", "scout", "scouts",
+    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail",
 ];
 
 /// Appends the MCP meta-tools required by an indexed tool list (`tool_describe`, and `tool_call` for `catalog`)
@@ -313,7 +308,7 @@ pub(crate) fn append_indexed_tools(allowed: &mut Vec<String>, list: &str) {
     if !allowed.iter().any(|t| t == &desc_tool) {
         allowed.push(desc_tool);
     }
-    if list == "catalog" {
+    if matches!(list, "catalog" | "hybrid" | "index-hybrid") {
         let call_tool = format!("mcp__penelope__{}", crate::calibrate::CALL);
         if !allowed.iter().any(|t| t == &call_tool) {
             allowed.push(call_tool);
@@ -338,21 +333,20 @@ pub(crate) fn extra_core_tools(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-/// The mandatory Triangle section, only on the triangle route. It names only the tools this mode has, and nothing that changes
-/// from turn to turn, so the cached prefix stays the same.
-fn triangle_section(ctx: &Ctx) -> String {
-    if !crate::livesteer::triangle_route(ctx) { return String::new(); }
-    let have = |names: &[&str]| names.iter().copied().filter(|n| crate::modes::allows(ctx, n)).collect::<Vec<_>>().join(", ");
-    format!("\n\n[TRIANGLE PROTOCOL ACTIVE — MANDATORY] You are the orchestrator and architect, not the hand. \
-1) Plan & split first (`plan`): break a large request into clear steps or independent subsystems BEFORE editing anything. Read files with {}; never run cat, sed or head on files. \
-2) HARD EDIT LIMIT: direct head-model code edits are blocked above 25 lines per file or 2 files (and shell write workarounds like sed -i, cat >, cp/mv, patch, python -c, node -e are blocked). NEVER waste turns attempting a large direct edit first — delegate immediately to {}. \
-3) Hierarchy & Parallel fan-out: for completely separate subsystems (e.g. Core vs Desktop), spawn subsystem sub-agents (`agents_spawn` with `role: \"orchestrator\"`) — each sub-agent also runs Triangle and spawns its own parallel workers. For independent file-disjoint task lists within a subsystem, launch all workers in ONE parallel wave (`agents_spawn` with `role: \"worker\"`, clear names like desktop-perf, console-ui), never one after another. \
-4) Worker vs Testing contract: give workers concrete task lists on disjoint files; workers do ONLY their assigned edits + fast standard gate checks (NO custom new tests or benchmark labs) and return concisely. After workers return, inspect the integrated result and route verification/testing ONCE centrally to the testing/judge model (`verify_fix` / `check`).",
-        have(&["nostos_fetch", "repo_map", "graph_locate"]), have(&["telemach_code", "triangle_build", "agents_spawn", "agent"]))
+/// Rule 4 on the triangle route: who writes the code. It names only the tools this mode has, and the workers in the order of
+/// their list price, so the cached prefix stays the same from turn to turn.
+fn build_rule(ctx: &Ctx) -> String {
+    let has = |n: &str| crate::modes::allows(ctx, n);
+    let many = if has("agents_spawn") { " agents_spawn is for long separate jobs with many steps, each on its own files; agent_replies waits for them." } else { "" };
+    if !crate::livesteer::triangle_route(ctx) || !has("triangle_build") {
+        return format!("4. More than 3 steps: keep the list with plan.{}", many);
+    }
+    format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
+one call writes the files, runs the tests and repairs them. Say what you decided (names, rules, edge cases), name the files the worker must see, and put pieces with different files into parts, they run at the same time. \
+When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan.{}{}", many, crate::workers::roster(ctx))
 }
 
 pub fn rules(ctx: &Ctx) -> String {
-    let look = look_rule(ctx);
     let home = crate::platform::home_str();
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
     let cwd = match cwd.strip_prefix(&home) {
@@ -364,39 +358,31 @@ pub fn rules(ctx: &Ctx) -> String {
 When a result says TEST LOOP STOPPED, call no more tools in that turn: answer with the failure, what you changed and what remains open.", command),
         None => String::new(),
     };
-    let rule4 = if crate::livesteer::triangle_route(ctx) {
-        "4. Call tool plan first for more than 3 steps and update it; direct edits are limited to at most 2 files and 25 lines per file (Triangle), scout for many files or the web, workers for parts with no shared file."
-    } else {
-        "4. Call tool plan first for more than 3 steps and update it; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file."
+    let edits = if ctx.cfg["edit_policy"].as_str().unwrap_or("ask") == "all" { "" } else { " A change waits for the user's yes." };
+    let commands = match ctx.cfg["run_policy"].as_str().unwrap_or("safe") {
+        "all" => "Every command runs.",
+        "ask" => "Each command asks the user first.",
+        _ => "Commands that only read, build or test run at once, also joined with && or |. Any other command asks the user.",
     };
-    format!("You work inside Penelope, a small agent harness. The working directory is {cwd}. It is the project, also when a folder \
-above it holds a repository. Paths are relative to it, and ~ stands for the home folder. Rules: \
-1. Use run for every shell command; long output is condensed by a weaker model, run_detail for raw lines. \
-{} \
-3. Read (nostos_fetch for several files) before changing code, then multi_edit across files in one call, edit for one file, write for a new file. A change waits for the user's yes.{tests} \
-{rule4} \
-5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are in context; call memory_go only for older details. \
-{screen} \
-7. {clarify} \
-8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
-9. When a fixed command would save steps next time, write a tool with tool_new; it runs through run and asks like run. For a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides. \
-Build these yourself when they fit: a repeating job becomes a factory (factory_new, least permissions, shell: allow for a hash or git, web: allow when it reads pages; never ask, a timer cannot answer); several agents in fixed steps become a workflow (workflow_new, then workflow_run); \
-a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person decides. Offer it in one sentence, or ask with ask_user when the fit is unsure. \
-10. After a change, verify with run (tests/checks); call check only if no direct test command already exited 0. Report what passed and what is still open. \
+    format!("You work inside Penelope, an agent harness. Its tools are your only way to files, commands, the web and other models, and they are ready. \
+The working directory is {cwd}. It is the project, also when a folder above it holds a repository. Paths are relative to it, and ~ stands for the home folder.\n\
+1. Few steps: send calls that do not depend on each other in one message, never repeat a call whose result you have, and stop when the task is done and its check passed. \
+A refusal starts with NOT and names the way that works; take it, the same call is refused again.\n\
+{look}\n\
+3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one.{edits}{tests}\n\
+{build}\n\
+5. run is for commands (build, test, git, programs). {commands} Long output comes back shortened with its errors; run_detail shows more of its lines. job_start keeps a server or a long job running.\n\
+{screen}\n\
+7. {clarify}\n\
+8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
+9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each.\n\
+10. After a change run the test that covers it once. Report what passed and what is still open. When a fact is missing, say so; never invent a number or a source.\n\
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
-no narration before tool calls, never echo raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer. \
-12. Git works on a branch with a pull request, and you do this yourself: never commit or push to main, never create a remote to push. git_commit makes the branch itself off main, master or a detached HEAD, named after the message; after the verified change push and open the pull request without asking, name branch and link in the answer, merge only when asked. Take a git worktree when the tree is dirty, another agent shares the repository, or a branch must run beside the live copy, and remove it afterwards. \
-When a fact is missing, say so; never invent a number or a source. \
-Harness tools (built-in over shell loops; screen as rule 6 says): \
-Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
-Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
-Triangle Protocol (MANDATORY when active in host context; always delegate via these tools): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
-Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find, grep, run, run_detail, job_start, job_read, job_stop, json_query, regex_extract, diff_handles, handle_show, attachment_read, git_diff, git_commit, pr_view, pr_create, pr_merge, verify_fix, check, clipboard, http_request, web_search, fetch, research, deep_research, plan, ask_user. \
-Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_add, team_remove, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search, sessions_list. \
-Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
-Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec & Vault: computer, screen, cursor, vault_list, vault_read, vault_note.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
-            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" }, triangle = triangle_section(ctx))
+no narration before tool calls, no raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer.\n\
+12. When the user wants a commit: git_commit makes a branch off main by itself; then push and open the pull request with pr_create, name branch and link, and merge only when asked. Never commit or push to main and never create a remote. \
+Use a git worktree when the tree is dirty with foreign changes or another agent works in it, and remove it afterwards.{plan}{check}",
+            look = look_rule(ctx), build = build_rule(ctx), screen = crate::screenstate::line(ctx), check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
 }
 
 /// What one turn of the claude command reports, read line by line.
@@ -1738,7 +1724,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if crate::calibrate::lazy_repair(&list) { format!("{}{}", system, crate::calibrate::INDEX_HINT) } else { system }
         } else { system };
         let mut flags: Vec<String> = vec!["--model".into(), ctx.cfg["main"]["model"].as_str().unwrap_or("sonnet").into(),
-            "--append-system-prompt".into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
+            crate::claudecli::system_flag().into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
             "--allowedTools".into(), allowed.join(",")];
         if let Some(level) = crate::llm::effort(&ctx.cfg["main"]) {
             flags.extend(["--effort".to_string(), level.to_string()]);

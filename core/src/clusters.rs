@@ -2047,7 +2047,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     let allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
     cmd.args(["-p", task, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
-              "--append-system-prompt", &system_prompt, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
+              crate::claudecli::system_flag(), &system_prompt, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(&model) { cmd.args(["--effort", level]); }
     // Every tool of the part runs inside the worktree of its cluster. The Claude command itself also starts there,
     // so a tool that writes without a cwd cannot reach the live tree.

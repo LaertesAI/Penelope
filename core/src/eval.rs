@@ -840,6 +840,7 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
     };
     let decision = route_prompt(ctx, prompt);
     match decision.target {
+        TriangleDispatchTarget::TelemachLtpV2 if !crate::triangle::swift::planned(ctx) => crate::triangle::finish::build(ctx, prompt, "", workdir, &chat),
         TriangleDispatchTarget::TelemachLtpV2 => {
             if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                 let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
@@ -848,6 +849,7 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                 ltp.initial_temperature = 0.0;
                 ltp.micro_repair_temperature = 0.25;
                 ltp.max_local_retries = 2;
+                ltp.git_checkpoints = false;
                 ltp.execution_mode = crate::triangle::repair::ExecutionMode::Interactive;
                 let id = format!("eval-{}-{}", task.id, now_ms());
                 let run = pipe.plan_and_run_v2(&backend, workdir, &id,

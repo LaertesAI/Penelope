@@ -825,6 +825,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 decision.target, decision.reason
             )));
             match decision.target {
+                TriangleDispatchTarget::TelemachLtpV2 if !has_override && !crate::triangle::swift::planned(&c) => {
+                    finish_note = Some(String::new());          // one worker call builds everything, `finish::build`
+                }
                 TriangleDispatchTarget::TelemachLtpV2 if !has_override && decision.active_telemach_cfg.is_some() => {
                     if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                         let mut tri_ctx = c.clone();
@@ -841,6 +844,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                         ltp_cfg.initial_temperature = 0.0;
                         ltp_cfg.micro_repair_temperature = 0.25;
                         ltp_cfg.max_local_retries = 2;
+                        ltp_cfg.git_checkpoints = false;
                         ltp_cfg.execution_mode = crate::triangle::repair::ExecutionMode::Interactive;
                         let task_id = format!("blob-{}-{}", name, now());
                         match pipe.plan_and_run_v2(
@@ -903,7 +907,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             let before_finish = crate::cost::total_eur(ctx);
             let (in_before, out_before) = crate::cost::total_in_out(ctx);
             // The worker and the review see the last visible turns of this chat, so a follow-up names its files.
+            let quick = note.is_empty();
             let note = match recent_conversation_continuity(ctx, name, &[], text) {
+                Some(past) if quick => past,
                 Some(past) => format!("{past}\n\n{note}"),
                 None => note,
             };
@@ -915,7 +921,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                     (*events.borrow_mut())(ev)
                 })
             };
-            let out = crate::triangle::finish::run(&fctx, &user_text, &note, &blob_ws_primary, &chat);
+            let out = if quick { crate::triangle::finish::build(&fctx, &user_text, &note, &blob_ws_primary, &chat) }
+                else { crate::triangle::finish::run(&fctx, &user_text, &note, &blob_ws_primary, &chat) };
             prior_eur += (crate::cost::total_eur(ctx) - before_finish).max(0.0);
             let (in_after, out_after) = crate::cost::total_in_out(ctx);
             report.tokens_in = tri_in + in_after.saturating_sub(in_before);

@@ -231,10 +231,10 @@ fn prompt(build: &Build, part: &Part, shown: &str, tree: &[String]) -> String {
 struct Reply { blocks: Vec<Block>, tokens_in: u64, tokens_out: u64 }
 
 /// One worker call. Secrets and personal data leave masked and come back restored.
-fn ask(backend: &dyn LtpInferenceBackend, shield: &UtisShield, text: &str) -> Result<Reply, String> {
+fn ask(backend: &dyn LtpInferenceBackend, shield: &UtisShield, role: TriangleRole, text: &str) -> Result<Reply, String> {
     let masked = shield.sanitize_for_cloud(&json!(text));
     let sent = backend.complete(&CompletionRequest {
-        role: TriangleRole::Telemach,
+        role,
         system: SYSTEM.to_string(),
         messages: vec![ChatMessage::user(masked.value.as_str().unwrap_or(text))],
         assistant_prefill: None,
@@ -347,7 +347,7 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     let (mut blocks, mut failed): (Vec<Block>, Vec<String>) = (Vec::new(), Vec::new());
     for group in prompts.chunks(PARALLEL) {
         let replies: Vec<Result<Reply, String>> = std::thread::scope(|s| {
-            let running: Vec<_> = group.iter().map(|p| s.spawn(|| ask(backend, &shield, p))).collect();
+            let running: Vec<_> = group.iter().map(|p| s.spawn(|| ask(backend, &shield, TriangleRole::Telemach, p))).collect();
             running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the worker call ended early".to_string()))).collect()
         });
         for r in replies {
@@ -372,7 +372,9 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
         // Each part cost one call; the calls after that are repairs.
         if out.calls >= build.parts.len() as u32 + REPAIRS { break; }
         out.calls += 1;
-        let reply = match ask(backend, &shield, &repair_prompt(root, build, &out.files, &out.trouble)) {
+        // The worker that failed twice gets help from the next stronger model, once.
+        let role = if out.calls >= build.parts.len() as u32 + REPAIRS { TriangleRole::CloudWorker } else { TriangleRole::Telemach };
+        let reply = match ask(backend, &shield, role, &repair_prompt(root, build, &out.files, &out.trouble)) {
             Ok(r) => r,
             Err(e) => { out.trouble.push_str(&format!("\nThe repair call failed: {}", e)); break; }
         };
@@ -432,6 +434,12 @@ pub fn from_args(a: &Value, request: &str) -> Build {
     }).collect();
     if all.is_empty() { all.push(Part { task, files }); }
     Build { parts: all, request: request.to_string(), check_cmd: a["check_cmd"].as_str().unwrap_or("").to_string(), overwrite: a["overwrite_existing"].as_bool().unwrap_or(false) }
+}
+
+/// True when a Telemach model on this PC does the coding. It needs small slots, so it keeps the planned pipeline.
+pub fn planned(ctx: &Ctx) -> bool {
+    use crate::triangle::router::{probe_local_specialists, worker_mode_from_ctx, TriangleWorkerMode};
+    matches!(worker_mode_from_ctx(ctx), TriangleWorkerMode::Ask | TriangleWorkerMode::LocalBoth) && probe_local_specialists(ctx).telemach_online
 }
 
 /// The folder a build works in: the project, or `target_dir` below it.

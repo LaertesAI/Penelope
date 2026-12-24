@@ -341,7 +341,6 @@ pub fn run(
     workdir: &Path,
     chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
 ) -> Result<String, String> {
-    use crate::triangle::backend::{ChatMessage, CompletionRequest, HttpOpenAiBackend, LtpInferenceBackend};
     if !weak_runs_tool_loop(&ctx.cfg["weak"]) {
         return chat(ctx, &format!("{prompt}\n\n{note}")).map(|a| format!("{a}\n\nTriangle finish: main model, the weak model is local or missing."));
     }
@@ -350,6 +349,20 @@ pub fn run(
         weak_ctx.cfg["main"] = ctx.cfg["weak"].clone();
     }
     let mut worker = |p: &str| chat(&weak_ctx, p);
+    let (res, by) = with_steps(ctx, prompt, note, workdir, chat, &mut worker);
+    res.map(|a| format!("{a}\n\nTriangle finish: {}.", label(by)))
+}
+
+/// `finish` with the review and the lead on the main model and the proof in a copy of the folder.
+fn with_steps(
+    ctx: &crate::config::Ctx,
+    prompt: &str,
+    note: &str,
+    workdir: &Path,
+    chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
+    worker: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> (Result<String, String>, Finisher) {
+    use crate::triangle::backend::{ChatMessage, CompletionRequest, HttpOpenAiBackend, LtpInferenceBackend};
     // The review runs on the main model even when the pipeline's planner slot is the weak model.
     let mut review_ctx = ctx.clone();
     review_ctx.cfg["triangle"]["slots"]["orchestrator"] = ctx.cfg["main"].clone();
@@ -378,8 +391,11 @@ pub fn run(
     let mut lead = |p: &str| chat(ctx, p);
     let snap = || snapshot(workdir);
     let mut proof = || super::proof::prove(workdir);
-    let (res, by) = finish(prompt, note, &snap, Steps { worker: &mut worker, review: &mut review, lead: &mut lead, proof: &mut proof });
-    let by = match by {
+    finish(prompt, note, &snap, Steps { worker, review: &mut review, lead: &mut lead, proof: &mut proof })
+}
+
+fn label(by: Finisher) -> &'static str {
+    match by {
         Finisher::Worker => "weak model, first review clean",
         Finisher::WorkerAfterReview => "weak model, second review clean",
         Finisher::Unreviewed => "weak model, review gave no verdict twice",
@@ -387,10 +403,38 @@ pub fn run(
         Finisher::RulesChecked => "weak model, its tests passed, caught every mutant and cover the rules of the task, no review",
         Finisher::TestsPass => "weak model, its tests passed on the second pass, no second review",
         Finisher::Lead => "main model after failed reviews or a failed worker",
-    };
-    res.map(|a| format!("{a}\n\nTriangle finish: {by}."))
+    }
 }
 
+/// A whole build from the task text: one worker call writes everything, then the same evidence as in `run` decides.
+/// Issues go back to a worker as one repair call. The main model works on the files only when that failed.
+pub fn build(
+    ctx: &crate::config::Ctx,
+    prompt: &str,
+    context: &str,
+    workdir: &Path,
+    chat: &dyn Fn(&crate::config::Ctx, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    use crate::triangle::swift::{self, Build, Part};
+    use crate::workers::{Market, Work};
+    let market = Market::new(ctx, Work::Code, crate::workers::slot_choice(ctx, "telemach"));
+    let mut files: Vec<String> = Vec::new();
+    let mut worker = |p: &str| -> Result<String, String> {
+        let again = !files.is_empty();
+        let task = if again { p.to_string() } else { format!("{prompt}\n\nWrite every file the task names, and tests that cover each rule of the task.") };
+        let build = Build { parts: vec![Part { task, files: files.clone() }], request: context.to_string(), check_cmd: String::new(), overwrite: again };
+        let res = swift::run(ctx, &market, workdir, &build);
+        crate::triangle::backend::book_claude_cli_usage(ctx, "worker");
+        let o = res?;
+        if !again { market.outcome(o.ok && o.calls == 1, o.seconds, o.tokens_out); }
+        files.extend(o.files.iter().map(|(p, _)| p.clone()));
+        files.sort();
+        files.dedup();
+        if o.ok { Ok(swift::report(workdir, &market.used(), &o)) } else { Err(o.trouble) }
+    };
+    let (res, by) = with_steps(ctx, prompt, "", workdir, chat, &mut worker);
+    res.map(|a| format!("{a}\n\nTriangle finish: {}.", label(by)))
+}
 
 #[cfg(test)]
 mod tests {

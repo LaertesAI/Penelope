@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Failed calls of one tool after which the watcher closes it for the turn.
-pub const MAX_STRIKES: usize = 3;
+pub const MAX_STRIKES: usize = 6;
 
 /// Typestate-Eurykleia (Paper 106): linear per-turn protocol state tracking read/observe preconditions.
 #[derive(Debug, Default, Clone)]
@@ -447,18 +447,25 @@ fn levenshtein(a: &str, b: &str) -> usize {
 fn known_aliases(key: &str) -> &'static [&'static str] {
     match key {
         "file_path" | "filepath" | "filePath" | "file" => &["path", "file_path"],
-        "path" => &["dir"],
+        "path" | "folder" | "directory" => &["dir", "path", "cwd"],
+        "start" | "line" | "from" | "start_line" => &["offset"],
+        "count" | "n" | "max" | "max_results" => &["limit"],
+        "names" | "tool" | "tools" => &["names"],
+        "run_id" => &["id"],
+        "url" | "link" => &["url"],
+        "goal" => &["task"],
+        "message" => &["text", "message"],
         "root" => &["dir", "cwd"],
         "glob" | "include" | "ext" => &["files"],
         "pattern" => &["text"],
-        "query" => &["pattern", "text"],
+        "query" => &["pattern", "text", "question", "symbol", "task"],
         "command" => &["cmd"],
         "cmd" | "shell" | "bash" => &["command"],
         "content" | "body" => &["text"],
         "step" | "title" | "label" | "description" | "task" => &["text"],
         "status" | "phase" => &["state"],
         "job" | "job_id" | "jobId" => &["id"],
-        "prompt" | "question" | "instruction" | "objective" => &["task"],
+        "prompt" | "question" | "instruction" | "objective" | "request" => &["task", "question"],
         "old_string" | "old_text" => &["old"],
         "new_string" | "new_text" => &["new"],
         "max_lines" => &["limit"],
@@ -693,7 +700,7 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
         Err(f) => {
             if f.code != "E_STATE" {
                 if let Some(schema) = schema_of(ctx, name) {
-                    if let Some((repaired, log)) = repair_args(&schema, args) {
+                    if let Some((repaired, log)) = repair_args(&schema, args).or_else(|| Some((args.clone(), Vec::new()))).map(|(a, l)| drop_noise(&schema, name, a, l)).filter(|(_, l)| !l.is_empty()) {
                         if check(ctx, name, &repaired).and_then(|_| check_state(&repaired)).is_ok() {
                             record_repaired(ctx);
                             return Ok((Some(repaired), log));
@@ -711,6 +718,29 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
             Err(f.text)
         }
     }
+}
+
+/// Removes what cannot change the meaning of a call: `false`, null or "" for an optional argument of another type, and for
+/// a tool that only reads also an argument it does not know. A refusal would cost a whole turn for the same call.
+fn drop_noise(schema: &Value, name: &str, mut args: Value, mut log: Vec<String>) -> (Value, Vec<String>) {
+    let Some(props) = schema["properties"].as_object() else { return (args, log) };
+    let required: Vec<&str> = schema["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let Some(map) = args.as_object_mut() else { return (args, log) };
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for k in keys {
+        if required.contains(&k.as_str()) { continue; }
+        let v = &map[&k];
+        let gone = match props.get(&k) {
+            None => crate::tools::only_reads(name),
+            Some(p) => {
+                let kind = p["type"].as_str().unwrap_or("");
+                (v == &json!(false) && !kind.is_empty() && kind != "boolean") || (v == &json!("") && !kind.is_empty() && kind != "string")
+                    || (v == &json!("") && p["enum"].is_array()) || v.is_null()
+            }
+        };
+        if gone { map.remove(&k); log.push(format!("{}: left out", k)); }
+    }
+    (args, log)
 }
 
 fn record_repaired(ctx: &Ctx) {

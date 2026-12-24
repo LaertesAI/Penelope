@@ -162,6 +162,7 @@ pub mod vault;
 pub mod vet;
 pub mod webscout;
 pub mod weak;
+pub mod workers;
 pub mod workflows;
 pub mod work;
 pub mod isolated;

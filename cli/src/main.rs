@@ -40,6 +40,7 @@ Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
 penelope setup [--here]       answer seven questions: models, who searches, privacy, policies, web search
 penelope providers            list the provider table and say per entry whether its key is set
+penelope workers [test [--strong]]   the models that do the work, cheapest fitting first; test measures them with one small task each
 penelope login laertes [--device]  sign in with the Laertes account; Penelope needs it (docs/CLOUD.md)
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
@@ -1278,6 +1279,13 @@ fn main() {
             }
         }
         "providers" => print!("{}", providers::list(&ctx)),
+        "workers" => {
+            // `test` sends one small invented task to every worker and keeps seconds and success for the choice.
+            if args.get(1).map(String::as_str) == Some("test") {
+                workers::test_all(&ctx, args.iter().any(|a| a == "--strong"), &mut |line| println!("{}", line));
+            }
+            print!("{}", workers::table(&ctx));
+        }
         "login" => {
             let target = args.get(1).map(String::as_str).unwrap_or("");
             let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();

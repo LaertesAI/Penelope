@@ -2219,7 +2219,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
                          if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
     cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
-              "--append-system-prompt", &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
+              crate::claudecli::system_flag(), &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
     }

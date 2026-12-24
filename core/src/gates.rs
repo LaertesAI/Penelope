@@ -284,7 +284,7 @@ pub fn load_session(ctx: &Ctx, id: &str) -> Option<String> {
     v["taint"].as_str().map(str::to_string)
 }
 
-fn user_text() -> String {
+pub(crate) fn user_text() -> String {
     USER.with(|u| u.borrow().clone()).unwrap_or_default()
 }
 

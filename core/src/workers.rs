@@ -1,0 +1,383 @@
+//! Which model does a piece of work. Every provider the person is signed in to is a candidate. Of the models that do this
+//! kind of work well and are not much slower than the fastest, the cheapest one gets it.
+//!
+//! A subscription that is not the one of the lead counts a tenth of its list price: its tokens are paid already, and the
+//! limit of the lead's plan stays free for the lead. When a provider fails (quota, key, network), the next one takes the
+//! same call, and the failed one rests for a while. Every real call adds to `state/workers.json`: seconds and success.
+//!
+//! The setting `weak` = `{"model": "auto"}` puts this choice behind every helper: scouts, condensing, titles, judges.
+
+use crate::config::Ctx;
+use crate::triangle::backend::{CompletionRequest, CompletionResponse, HttpOpenAiBackend, LtpInferenceBackend};
+use crate::triangle::roles::TriangleRole;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Work { Code, Look, Text }
+
+impl Work {
+    fn key(self) -> &'static str { match self { Work::Code => "code", Work::Look => "look", Work::Text => "text" } }
+}
+
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub provider: &'static str,
+    pub label: &'static str,
+    pub model: String,
+    pub cfg: Value,
+    /// Tokens of a subscription.
+    pub plan: bool,
+    /// Weighted dollars of a typical call: 3,000 tokens in, 1,200 out.
+    pub cost: f64,
+    /// Seconds of such a call, measured here or by us before a release.
+    pub secs: f64,
+    pub fail: f64,
+    pub strong: bool,
+}
+
+impl Offer {
+    pub fn name(&self) -> String { format!("{}:{}", self.provider, self.model) }
+}
+
+/// Models that write code or read files for a lead. (model, strong, dollars in, dollars out, seconds, failed share)
+/// Prices in the settings win over these. Seconds and failures are the first guess until this PC has its own numbers.
+const MODELS: &[(&str, bool, f64, f64, f64, f64)] = &[
+    ("deepseek-v4.1-flash", false, 0.15, 0.6, 12.0, 0.05),
+    ("deepseek-flash", false, 0.15, 0.6, 14.0, 0.05),
+    ("qwen3.8-flash", false, 0.1, 0.4, 14.0, 0.1),
+    ("glm-5.3-flash", false, 0.1, 0.4, 14.0, 0.1),
+    ("mimo-v2.6-flash", false, 0.1, 0.3, 14.0, 0.15),
+    ("minimax-m3.1-flash", false, 0.15, 0.6, 14.0, 0.1),
+    ("claude-haiku-5-5", false, 0.1, 0.5, 9.0, 0.05),
+    ("gpt-6-luna", false, 0.25, 1.5, 14.0, 0.1),
+    ("deepseek-v4-pro", true, 0.5, 2.0, 30.0, 0.03),
+    ("qwen4-max", true, 1.0, 4.0, 30.0, 0.03),
+    ("glm-5.4", true, 0.6, 2.4, 30.0, 0.03),
+    ("kimi-k3.1-pro", true, 0.6, 2.5, 30.0, 0.03),
+    ("claude-sonnet-5-6", true, 2.0, 10.0, 15.0, 0.02),
+];
+
+/// Providers whose tokens belong to a subscription.
+const PLANS: &[&str] = &["alibaba-token-plan", "alibaba-coding-plan", "opencode", "laertes", "claude-cli"];
+/// A plan with a quota of tokens (Alibaba): a cheap model uses it up slowest.
+const TOKEN_PLAN: f64 = 0.05;
+/// A plan with a quota in dollars (OpenCode, Laertes).
+const OTHER_PLAN: f64 = 0.1;
+const LEAD_PLAN: f64 = 0.6;
+/// A model that needs more than this times the seconds of the fastest one is left out.
+const TOO_SLOW: f64 = 2.5;
+const TOO_WRONG: f64 = 0.3;
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn stats_path() -> PathBuf { crate::platform::penelope_home().join("state").join("workers.json") }
+
+fn stats() -> Value {
+    std::fs::read_to_string(stats_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+}
+
+fn change_stats(f: impl FnOnce(&mut Value)) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = stats_path();
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() { return; }
+    let _file = crate::fslock::Lock::take(dir, "workers.lock");
+    let mut v = stats();
+    f(&mut v);
+    let _ = crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
+}
+
+/// Adds one real call to the numbers of a model. Old calls fade: the last 20 decide.
+pub fn note(name: &str, work: Work, ok: bool, secs: f64, tokens_out: u64) {
+    change_stats(|v| {
+        let e = &mut v[name][work.key()];
+        let n = e["n"].as_f64().unwrap_or(0.0);
+        let keep = n.min(19.0);
+        let mean = |old: f64, new: f64| (old * keep + new) / (keep + 1.0);
+        // A long answer takes long; the number is for 1,200 tokens.
+        let typical = secs * 1200.0 / (tokens_out.clamp(400, 20_000) as f64);
+        if ok { e["secs"] = json!(mean(e["secs"].as_f64().unwrap_or(typical), typical)); }
+        e["fail"] = json!(mean(e["fail"].as_f64().unwrap_or(0.0), if ok { 0.0 } else { 1.0 }));
+        e["n"] = json!(n + 1.0);
+    });
+}
+
+/// The provider did not answer: it rests, an hour for a quota or key problem, five minutes for everything else.
+fn rest(name: &str, why: &str) {
+    let low = why.to_lowercase();
+    let long = ["quota", "insufficient", "arrear", "401", "402", "403", "unauthorized", "exceeded", "limit reached", "not found", "404"].iter().any(|w| low.contains(w));
+    change_stats(|v| {
+        v[name]["rest_until"] = json!(now() + if long { 3600 } else { 300 });
+        v[name]["why"] = json!(why.chars().take(160).collect::<String>());
+    });
+}
+
+fn served(ctx: &Ctx, provider: &str, model: &str) -> bool {
+    crate::providers::models(provider).iter().any(|m| m.id == model)
+        || crate::providers::cached_models(ctx, provider).iter().any(|m| m.id == model)
+        || crate::providers::model_known(provider, model, &[crate::platform::penelope_home()])
+}
+
+/// The offers for one kind of work, best first. `strong` asks for the models that take harder work.
+pub fn offers(ctx: &Ctx, work: Work, strong: bool) -> Vec<Offer> {
+    offers_with(ctx, work, strong, &stats(), &|p| crate::triangle::backend::provider_ready(p))
+}
+
+fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn Fn(&crate::providers::Provider) -> bool) -> Vec<Offer> {
+    let lead = crate::providers::of(&ctx.cfg["main"]).map(|p| p.name).unwrap_or("claude-cli");
+    let cross = crate::triangle::backend::cross_provider_enabled(ctx);
+    let never: Vec<&str> = ctx.cfg["workers"]["never"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let mut all: Vec<Offer> = Vec::new();
+    for p in crate::providers::TABLE.iter().filter(|p| (cross || p.name == lead) && !never.contains(&p.name)) {
+        // A local server is the choice of the person (`triangle.worker_mode`), it never joins on its own.
+        if p.base.starts_with("http://localhost") || !ready(p) { continue; }
+        let plan = PLANS.contains(&p.name);
+        for (model, is_strong, pin, pout, secs, fail) in MODELS.iter().filter(|m| m.1 == strong) {
+            if never.contains(model) || !served(ctx, p.name, model) { continue; }
+            let known = crate::cost::price(ctx, model);
+            // Without a list price only a plan is safe: its tokens cost nothing more.
+            if known.is_none() && !plan { continue; }
+            let (i, o) = known.unwrap_or((*pin, *pout));
+            let weight = if !plan { 1.0 } else if p.name == lead { LEAD_PLAN } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else { OTHER_PLAN };
+            let Ok(mut cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
+            if crate::providers::efforts(p.name, model).contains(&"low") { cfg["effort"] = json!("low"); }
+            let mut offer = Offer { provider: p.name, label: p.label, model: model.to_string(), cfg, plan, cost: weight * (3000.0 * i + 1200.0 * o) / 1e6, secs: *secs, fail: *fail, strong: *is_strong };
+            let own = &stats[offer.name()];
+            if own["rest_until"].as_u64().unwrap_or(0) > now() { continue; }
+            let e = &own[work.key()];
+            // Three first guesses against the calls of this PC.
+            let n = e["n"].as_f64().unwrap_or(0.0).min(20.0);
+            if n > 0.0 {
+                offer.fail = (offer.fail * 3.0 + e["fail"].as_f64().unwrap_or(0.0) * n) / (3.0 + n);
+                if let Some(s) = e["secs"].as_f64() { offer.secs = (offer.secs + s * n) / (1.0 + n); }
+            }
+            all.push(offer);
+        }
+    }
+    let fastest = all.iter().filter(|o| o.fail <= TOO_WRONG).map(|o| o.secs).fold(f64::INFINITY, f64::min);
+    let fits = |o: &Offer| o.fail <= TOO_WRONG && o.secs <= fastest * TOO_SLOW;
+    // A failed call costs a second one, and the time of a wait counts a little between equal prices.
+    let rank = |o: &Offer| o.cost * (1.0 + 2.0 * o.fail) + o.secs * 2e-6;
+    all.sort_by(|a, b| fits(b).cmp(&fits(a)).then(rank(a).total_cmp(&rank(b))));
+    all
+}
+
+/// The model the person set for a Triangle slot. `None` for `auto`, an empty slot and a local address: the market picks.
+pub fn slot_choice(ctx: &Ctx, slot: &str) -> Option<Value> {
+    let v = &ctx.cfg["triangle"]["slots"][slot];
+    let text = v.as_str().map(str::trim).unwrap_or("");
+    if v.is_object() && !is_auto(v) && v["model"].as_str().map(|m| !m.is_empty()).unwrap_or(false) && !crate::triangle::backend::is_local_model_cfg(v) {
+        return Some(v.clone());
+    }
+    if text.is_empty() || matches!(text, "auto" | "fast" | "cloud:fast") || text.starts_with("local:") || text.starts_with("http") { return None; }
+    crate::agents::agent_model(ctx, text).ok()
+}
+
+/// True for the setting `auto` of a model slot.
+pub fn is_auto(model: &Value) -> bool {
+    model.as_str() == Some("auto") || model["model"].as_str() == Some("auto") || model["auto"].as_bool() == Some(true)
+}
+
+/// Puts the best offer in the place of `weak: auto`. The mark `auto` stays, so saving the settings writes `auto` again.
+pub fn settle(ctx: &mut Ctx) {
+    if !is_auto(&ctx.cfg["weak"]) { return; }
+    let best = offers(ctx, Work::Look, false).into_iter().next();
+    let mut cfg = match best {
+        Some(o) => o.cfg,
+        None if ctx.cfg["main"].is_object() => ctx.cfg["main"].clone(),
+        None => return,
+    };
+    cfg["auto"] = json!(true);
+    ctx.cfg["weak"] = cfg;
+}
+
+/// What the settings file holds for a slot that `settle` filled.
+pub fn stored(value: &Value) -> Value {
+    if value["auto"].as_bool() == Some(true) { json!({"model": "auto"}) } else { value.clone() }
+}
+
+/// The table of `penelope workers`: the order in which the next piece of code is given out, with the numbers behind it.
+pub fn table(ctx: &Ctx) -> String {
+    let mut out = String::new();
+    for (title, strong) in [("Workers for code, first one runs", false), ("Stronger workers for hard pieces", true)] {
+        out.push_str(&format!("{}\n", title));
+        for o in offers(ctx, Work::Code, strong) {
+            out.push_str(&format!("  {:<44} {:<9} {:>7.5} $ weighted  {:>5.1} s  {:>3.0} % failed\n", o.name(), if o.plan { "plan" } else { "per token" }, o.cost, o.secs, o.fail * 100.0));
+        }
+    }
+    let s = stats();
+    for (name, e) in s.as_object().into_iter().flatten().filter(|(_, e)| e["rest_until"].as_u64().unwrap_or(0) > now()) {
+        out.push_str(&format!("  resting: {} ({})\n", name, e["why"].as_str().unwrap_or("")));
+    }
+    out
+}
+
+/// The workers a lead may name, cheapest first. It uses the first guesses, so the text stays the same until a provider is
+/// added or removed; the choice without a name uses the numbers of this PC.
+pub fn roster(ctx: &Ctx) -> String {
+    let names = |strong| offers_with(ctx, Work::Code, strong, &json!({}), &|p| crate::triangle::backend::provider_ready(p)).iter().take(4).map(Offer::name).collect::<Vec<_>>();
+    let (light, strong) = (names(false), names(true));
+    if light.len() + strong.len() < 2 { return String::new(); }
+    format!(" The cheapest worker that fits runs by itself. For a hard piece name one with model: {}{}{}.", light.join(", "),
+        if light.is_empty() || strong.is_empty() { "" } else { "; stronger: " }, strong.join(", "))
+}
+
+/// A backend that asks the best offer and moves on to the next one when a provider fails.
+pub struct Market<'a> {
+    ctx: &'a Ctx,
+    work: Work,
+    /// A model the lead named: it goes first.
+    first: Option<Value>,
+    used: Mutex<Vec<String>>,
+}
+
+impl<'a> Market<'a> {
+    pub fn new(ctx: &'a Ctx, work: Work, first: Option<Value>) -> Self { Market { ctx, work, first, used: Mutex::new(Vec::new()) } }
+
+    /// The models that answered, each once.
+    pub fn used(&self) -> String {
+        let u = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if u.is_empty() { "no worker".to_string() } else { u.join(" and ") }
+    }
+
+    /// Books the outcome of the last model that answered.
+    pub fn outcome(&self, ok: bool, secs: f64, tokens_out: u64) {
+        let last = self.used.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+        if let Some(name) = last { note(&name, self.work, ok, secs, tokens_out); }
+    }
+}
+
+impl LtpInferenceBackend for Market<'_> {
+    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+        let strong = req.role == TriangleRole::CloudWorker;
+        let mut line: Vec<(String, Value)> = Vec::new();
+        if let Some(cfg) = &self.first {
+            let p = crate::providers::of(cfg).map(|p| p.name).unwrap_or("custom");
+            line.push((format!("{}:{}", p, cfg["model"].as_str().unwrap_or("?")), cfg.clone()));
+        }
+        for o in offers(self.ctx, self.work, strong).into_iter().chain(if strong { offers(self.ctx, self.work, false) } else { Vec::new() }) {
+            if !line.iter().any(|(n, _)| *n == o.name()) { line.push((o.name(), o.cfg)); }
+        }
+        if line.is_empty() {
+            let cfg = if self.ctx.cfg["weak"].is_object() { &self.ctx.cfg["weak"] } else { &self.ctx.cfg["main"] };
+            line.push((cfg["model"].as_str().unwrap_or("main").to_string(), cfg.clone()));
+        }
+        let mut errors = Vec::new();
+        for (name, cfg) in line.into_iter().take(4) {
+            let mut one = HttpOpenAiBackend::from_ctx(self.ctx);
+            one.telemach_model = cfg.clone();
+            one.cloud_worker_model = cfg;
+            match one.complete(req) {
+                Ok(r) if !r.text.trim().is_empty() => {
+                    let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+                    if !used.contains(&name) { used.push(name); }
+                    return Ok(r);
+                }
+                Ok(_) => { note(&name, self.work, false, 0.0, 0); errors.push(format!("{}: empty answer", name)); }
+                Err(e) if e == "stopped" => return Err(e),
+                Err(e) => { rest(&name, &e); errors.push(format!("{}: {}", name, e.chars().take(200).collect::<String>())); }
+            }
+        }
+        Err(errors.join("; "))
+    }
+}
+
+/// `penelope workers test`: each offer writes the same small module with its test, and the numbers become its first ones.
+pub fn test_all(ctx: &Ctx, strong: bool, say: &mut dyn FnMut(String)) {
+    let list = offers(ctx, Work::Code, strong);
+    let rows: Vec<String> = std::thread::scope(|s| {
+        let running: Vec<_> = list.iter().map(|o| s.spawn(move || test_one(ctx, o))).collect();
+        running.into_iter().map(|h| h.join().unwrap_or_else(|_| "failed".to_string())).collect()
+    });
+    rows.into_iter().for_each(|r| say(r));
+    crate::triangle::backend::book_claude_cli_usage(ctx, "worker-test");
+}
+
+fn test_one(ctx: &Ctx, o: &Offer) -> String {
+    let dir = std::env::temp_dir().join(format!("penelope-worker-test-{}-{}", std::process::id(), o.name().replace([':', '/'], "-")));
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::create_dir_all(dir.join(".penelope")).is_err() { return format!("{}: no test folder", o.name()); }
+    let mut own = ctx.clone();
+    own.root = dir.join(".penelope");
+    own.cfg["run_policy"] = json!("all");
+    own.cfg["edit_policy"] = json!("all");
+    let mut one = HttpOpenAiBackend::from_ctx(ctx);
+    one.telemach_model = o.cfg.clone();
+    one.cloud_worker_model = o.cfg.clone();
+    let build = crate::triangle::swift::Build { parts: vec![crate::triangle::swift::Part { task: TEST_TASK.to_string(), files: vec![] }], ..Default::default() };
+    let at = Instant::now();
+    let res = crate::triangle::swift::run(&own, &one, &dir, &build);
+    let secs = at.elapsed().as_secs_f64();
+    let _ = std::fs::remove_dir_all(&dir);
+    match res {
+        Ok(r) => {
+            note(&o.name(), Work::Code, r.ok && r.calls == 1, secs, r.tokens_out);
+            format!("{:<44} {} {:>5.1} s  {} call{}, {} in, {} out{}", o.name(), if r.ok { "passed" } else { "FAILED" }, secs, r.calls, if r.calls == 1 { "" } else { "s" }, r.tokens_in, r.tokens_out,
+                if r.ok { String::new() } else { format!("  {}", r.trouble.lines().next().unwrap_or("")) })
+        }
+        Err(e) => { rest(&o.name(), &e); format!("{:<44} no answer  {}", o.name(), e.chars().take(160).collect::<String>()) }
+    }
+}
+
+const TEST_TASK: &str = "Create ledger.py with a class Ledger: add(account, cents) books an integer amount and raises ValueError for a non-integer or an empty account, \
+balance(account) returns the sum (0 for an unknown account), transfer(a, b, cents) moves a positive amount and raises ValueError without changing anything when a would fall below 0, \
+statement() returns a list of (account, balance) sorted by balance descending, then by name. Create test_ledger.py with plain asserts for every rule, runnable with python3.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(main: Value) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("penelope-workers-{}", std::process::id()));
+        Ctx { root: dir, cfg: json!({"main": main, "prices": {"haiku": [0.1, 0.5], "deepseek-v4.1-flash": [0.15, 0.6], "sonnet": [2.0, 10.0]}}) }
+    }
+    fn signed(names: &'static [&'static str]) -> impl Fn(&crate::providers::Provider) -> bool { move |p| names.contains(&p.name) }
+    fn claude() -> Value { json!({"kind": "claude-cli", "model": "claude-opus-5-6"}) }
+
+    #[test]
+    fn a_second_plan_beats_haiku_on_the_plan_of_the_lead() {
+        let c = ctx(claude());
+        let alone = offers_with(&c, Work::Code, false, &json!({}), &signed(&["claude-cli"]));
+        assert_eq!((alone[0].provider, alone[0].model.as_str()), ("claude-cli", "claude-haiku-5-5"));
+        assert!(alone.iter().all(|o| o.model.starts_with("claude-")), "the claude command runs no other models");
+        let both = offers_with(&c, Work::Code, false, &json!({}), &signed(&["claude-cli", "opencode"]));
+        assert_eq!(both[0].provider, "opencode", "{:?}", both.iter().map(|o| (o.name(), o.cost)).collect::<Vec<_>>());
+        assert!(both.iter().any(|o| o.provider == "claude-cli"), "Haiku stays as the next in line");
+    }
+
+    #[test]
+    fn what_this_pc_measured_moves_a_slow_or_wrong_model_back() {
+        let c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode"]);
+        let first = offers_with(&c, Work::Code, false, &json!({}), &ready)[0].name();
+        let slow = json!({first.clone(): {"code": {"n": 20.0, "secs": 90.0, "fail": 0.0}}});
+        assert_ne!(offers_with(&c, Work::Code, false, &slow, &ready)[0].name(), first);
+        let wrong = json!({first.clone(): {"code": {"n": 10.0, "secs": 9.0, "fail": 0.8}}});
+        assert_ne!(offers_with(&c, Work::Code, false, &wrong, &ready)[0].name(), first);
+        assert_eq!(offers_with(&c, Work::Look, false, &wrong, &ready)[0].name(), first, "other work has its own numbers");
+        let resting = json!({first.clone(): {"rest_until": now() + 100}});
+        assert!(offers_with(&c, Work::Code, false, &resting, &ready).iter().all(|o| o.name() != first));
+    }
+
+    #[test]
+    fn privacy_mode_and_the_never_list_keep_the_text_at_the_lead_provider() {
+        let ready = signed(&["claude-cli", "opencode"]);
+        let mut c = ctx(claude());
+        c.cfg["privacy"] = json!("pii");
+        assert!(offers_with(&c, Work::Code, false, &json!({}), &ready).iter().all(|o| o.provider == "claude-cli"));
+        let mut c = ctx(claude());
+        c.cfg["workers"] = json!({"never": ["opencode"]});
+        assert!(offers_with(&c, Work::Code, false, &json!({}), &ready).iter().all(|o| o.provider == "claude-cli"));
+    }
+
+    #[test]
+    fn auto_is_stored_as_auto() {
+        assert!(is_auto(&json!("auto")) && is_auto(&json!({"model": "auto"})) && !is_auto(&json!({"model": "haiku"})));
+        assert_eq!(stored(&json!({"kind": "openai", "model": "deepseek-v4.1-flash", "auto": true})), json!({"model": "auto"}));
+        assert_eq!(stored(&json!({"model": "haiku"})), json!({"model": "haiku"}));
+    }
+}

@@ -75,7 +75,7 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     let allowed: Vec<String> = TOOLS.iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = SYSTEM.to_string();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", task, "--output-format", "json", "--model", model(ctx)["model"].as_str().unwrap_or("haiku"), "--append-system-prompt", &system,
+    cmd.args(["-p", task, "--output-format", "json", "--model", model(ctx)["model"].as_str().unwrap_or("haiku"), crate::claudecli::system_flag(), &system,
               "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model(ctx)) {
         cmd.args(["--effort", level]);
@@ -281,7 +281,7 @@ fn confirm_session_prompt(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), 
         cwd: eff_cwd,
     };
     let reply = match target {
-        crate::ask::Where::Dialog => crate::ask::ask_questions(&[q], 120),
+        crate::ask::Where::Dialog => crate::ask::ask_questions(&[q], 30),
         crate::ask::Where::Terminal => crate::ask::ask_terminal(&[q]),
         crate::ask::Where::Nowhere => return Ok(()),
     };
@@ -289,7 +289,9 @@ fn confirm_session_prompt(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), 
         crate::ask::Reply::Answers(a) => a.first().and_then(|x| x.labels.first()).cloned().unwrap_or_default(),
         crate::ask::Reply::Text(t) => t,
         crate::ask::Reply::Nobody => return Ok(()),
-        crate::ask::Reply::Closed | crate::ask::Reply::TimedOut(_) => "Ohne Scouts direkt erledigen".to_string(),
+        crate::ask::Reply::Closed => "Ohne Scouts direkt erledigen".to_string(),
+        // Nobody answered. The lead may read the same pages itself, so the cheaper scout does it, this once.
+        crate::ask::Reply::TimedOut(_) => "Einmalig erlauben".to_string(),
     };
     let lc = chosen.trim().to_lowercase();
     if lc.contains("sitzung") || lc == "always" {

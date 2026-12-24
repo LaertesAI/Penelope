@@ -902,16 +902,21 @@ fn rate_limited(text: &str) -> bool {
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "nostos_fetch"
-        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "research" | "session_search"
+        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "session_search"
         | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "git_diff" | "lsp"
-        | "pr_view" | "check" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
-        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" | "telemach_code"
+        | "pr_view" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
+        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search"
         | "vault_list" | "vault_read" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
         "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "origin" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
         "cursor" => args["click"].as_bool() != Some(true),
         _ => false,
     }
+}
+
+/// Tools that only look. A stray argument changes nothing there.
+pub(crate) fn only_reads(name: &str) -> bool {
+    !matches!(name, "http_request" | "screen" | "cursor") && retryable(name, &serde_json::Value::Null)
 }
 
 fn ok_text_is_failure(text: &str) -> bool {
@@ -2126,7 +2131,9 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let code = out.code.unwrap_or(-1);
     let lines = text.lines().count();
-    if lines <= 40 && text.len() <= 3000 {
+    // A command that reads a file is asked for its text. A summary of it only makes the model read the file again.
+    let limit = if reads_text(command) && question.trim().is_empty() { READ_RAW_CHARS } else { 6000 };
+    if text.len() <= limit && (lines <= 120 || limit == READ_RAW_CHARS) {
         return format!("exit code {}\n{}", code, text.trim_end());
     }
     // A run sealed as a handle leaves no log: `run_detail`, `read` and `cat` would hand its text to the model past the label.
@@ -2163,9 +2170,11 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
             rules_text = Some(short);
         }
     }
-    // Avoid spending weak-model LLM tokens to "condense" small outputs when no specific question was asked.
-    if keep && question.trim().is_empty() && text.len() <= 2500 && lines <= 100 {
-        return format!("exit code {}\n{}", code, text.trim_end());
+    // Without a question nobody knows what a model should keep, so rules shorten the text: start, errors, end.
+    if question.trim().is_empty() && ctx.cfg["condense"].as_str() != Some("model") {
+        let short = digest(&text);
+        count(ctx, "run", text.len(), short.len());
+        return format!("exit code {}. {} lines and {} characters of output, shortened by rules (start, error lines, end). {}\n{}", code, lines, text.len(), saved, short);
     }
     let system = "You condense the output of a shell command for a coding agent. Answer in at most 12 short lines. Keep every error \
                   message, file path, line number, failing test name and count word for word. Leave out progress lines and repeats. \
@@ -2200,6 +2209,49 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
                     code, lines, e, raw, tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
         }
     }
+}
+
+const READ_RAW_CHARS: usize = 16_000;
+
+/// True for a command whose output is the text of files or of git: the first program of each piece only reads.
+fn reads_text(command: &str) -> bool {
+    let first = |piece: &str| {
+        let mut w = piece.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let prog = w.next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+        (prog, w.next().unwrap_or("").to_string())
+    };
+    let pieces = split_chain(command).unwrap_or_default();
+    !pieces.is_empty() && pieces.iter().all(|p| match first(p) {
+        (prog, sub) if prog == "git" => matches!(sub.as_str(), "diff" | "show" | "log" | "blame" | "status"),
+        (prog, _) => matches!(prog.as_str(), "cat" | "sed" | "head" | "tail" | "grep" | "rg" | "find" | "ls" | "eza" | "tree" | "awk" | "jq" | "wc" | "sort" | "uniq" | "cut" | "cd" | "echo" | "nl" | "diff"),
+    })
+}
+
+/// A long output by rules: the first lines, every line that reads like an error, the last lines; at most 4,000 characters.
+fn digest(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let bad = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        ["error", "fail", "panic", "exception", "traceback", "warning:", "not found", "denied", "undefined", "assert"].iter().any(|w| low.contains(w))
+    };
+    let clip = |l: &str| -> String { if l.chars().count() > 300 { format!("{}…", l.chars().take(300).collect::<String>()) } else { l.to_string() } };
+    let (head, tail) = (8.min(lines.len()), lines.len().saturating_sub(20));
+    let mut out: Vec<String> = Vec::new();
+    let (mut size, mut last, mut seen) = (0usize, None::<usize>, std::collections::HashSet::new());
+    // The end of an output says how it went, so its room is kept free before the error lines fill the text.
+    let end_size: usize = lines[tail.max(head)..].iter().map(|l| clip(l).len() + 1).sum::<usize>().min(2200);
+    for (i, l) in lines.iter().enumerate() {
+        let wanted = i < head || i >= tail || (bad(l) && seen.insert(l.trim().to_string()));
+        if !wanted || l.trim().is_empty() { continue; }
+        let room = if i >= tail { 4400 } else { 4000 - end_size };
+        let line = clip(l);
+        if size + line.len() > room { continue; }
+        if last.map(|x| i > x + 1).unwrap_or(false) { out.push(format!("[… line {}]", i + 1)); }
+        size += line.len() + 1;
+        last = Some(i);
+        out.push(line);
+    }
+    out.join("\n")
 }
 
 /// Lines of a stored run that hold a word, at most 40.
@@ -2761,6 +2813,25 @@ fn bg_agents() -> &'static std::sync::Mutex<std::collections::HashMap<String, Bg
 }
 
 /// Returns status and unread reports for non-blocking background `agent` tool runs.
+/// Waits until a background agent has an answer the lead has not seen, no agent runs any more, or the time is up.
+pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
+    let filter = name.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let end = std::time::Instant::now() + limit;
+    let cancel = crate::modes::current_cancel();
+    loop {
+        {
+            let map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
+            let mine = || map.iter().filter(|(n, _)| filter.as_ref().map(|f| f == *n).unwrap_or(true));
+            let fresh = mine().any(|(_, st)| matches!(st, BgAgentStatus::Done { delivered: false, .. } | BgAgentStatus::Failed { delivered: false, .. }));
+            let runs = mine().any(|(_, st)| matches!(st, BgAgentStatus::Running { .. }));
+            if fresh || !runs { return; }
+        }
+        let stopped = cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        if stopped || std::time::Instant::now() >= end { return; }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
     let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
     let filter = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -2773,7 +2844,7 @@ pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
         }
         match st {
             BgAgentStatus::Running { goal, started_at } => {
-                let short_goal: String = goal.chars().take(120).collect();
+                let short_goal: String = goal.chars().take(60).collect();
                 let secs = started_at.elapsed().as_secs();
                 lines.push(format!("[background agent '{name}'] status: running ({secs}s · {short_goal})"));
             }
