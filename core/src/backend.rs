@@ -342,7 +342,8 @@ fn build_rule(ctx: &Ctx) -> String {
         return format!("4. More than 3 steps: keep the list with plan.{}", many);
     }
     format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
-one call writes the files, runs the tests and repairs them. Say what you decided (names, rules, edge cases), name the files the worker must see, and put pieces with different files into parts, they run at the same time. \
+one call writes the files, runs the tests and repairs them. The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
+Name the files the worker must see. Pieces with different files are parts and run at the same time. \
 When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan.{}{}", many, crate::workers::roster(ctx))
 }
 

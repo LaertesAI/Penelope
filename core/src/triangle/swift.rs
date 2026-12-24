@@ -39,7 +39,8 @@ the new lines
 >>>>>>> NEW
 === END ===
 An EDIT block may hold several OLD/NEW pairs. Paths are relative to the project. Write every function completely, no \
-placeholder and no TODO. Follow the style of the shown files. Change only what the task asks for.";
+placeholder and no TODO. Follow the style of the shown files. Change only what the task asks for. A test checks every rule \
+of the task with values a reader can work out in one step; leave out an expected value you would have to calculate.";
 
 /// One piece of work with the files the worker sees for it. A file may name lines: `src/a.rs:120-180`.
 #[derive(Debug, Clone, Default)]
@@ -328,8 +329,9 @@ fn repair_prompt(root: &Path, build: &Build, tasks: &str, files: &[(String, Stri
         if let Some(text) = read_inside(root, path) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
     }
     let request = if build.request.trim().is_empty() { String::new() } else { format!("What the person asked for:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)) };
-    format!("Files as they are now:\n{}\n{}The task:\n{}\n\nThe check found this:\n{}\n\nFix the cause. If the test contradicts the \
-request, fix the test. Answer with EDIT blocks for the lines that change.", p, request, tasks, trouble)
+    format!("Files as they are now:\n{}\n{}The task:\n{}\n\nThe check found this:\n{}\n\nFirst write at most 6 short lines: \
+what the task demands at the failing line, worked out by hand, and which side is wrong, the code or the test. Then EDIT blocks for the \
+lines that change. A test that contradicts the task is the side to fix.", p, request, tasks, trouble)
 }
 
 /// One part of a build on its way: the files its worker wrote and what is wrong with them.

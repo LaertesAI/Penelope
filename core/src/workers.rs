@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub enum Work { Code, Look, Text }
 
 impl Work {
-    fn key(self) -> &'static str { match self { Work::Code => "code", Work::Look => "look", Work::Text => "text" } }
+    fn key(self) -> &'static str { match self { Work::Code => "build", Work::Look => "look", Work::Text => "text" } }
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +80,11 @@ const LEAD_PLAN: f64 = 0.6;
 /// A model that needs more than this times the seconds of the fastest one is left out.
 const TOO_SLOW: f64 = 2.5;
 const TOO_WRONG: f64 = 0.3;
+/// What a failed piece costs the lead in dollars: it reads the files and repairs them itself. Measured on 24.12.2026 with
+/// Opus: 0.02 $ and 40 s more than a piece that passed. This is ten times the price of the worker call.
+const FAILED: f64 = 0.01;
+/// What one second of waiting counts against the price.
+const SECOND: f64 = 5e-5;
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
@@ -126,8 +131,11 @@ fn rest(name: &str, why: &str) {
     });
 }
 
+/// Models the token plan of Alibaba answers, each called on 24.12.2026. The model list of a new PC is still empty.
+const ON_TOKEN_PLAN: &[&str] = &["deepseek-v4.1-flash", "qwen3.8-flash", "deepseek-v4-pro", "qwen4-max", "glm-5.4"];
+
 fn served(ctx: &Ctx, provider: &str, model: &str) -> bool {
-    crate::providers::models(provider).iter().any(|m| m.id == model)
+    (provider == "alibaba-token-plan" && ON_TOKEN_PLAN.contains(&model)) || crate::providers::models(provider).iter().any(|m| m.id == model)
         || crate::providers::cached_models(ctx, provider).iter().any(|m| m.id == model)
         || crate::providers::model_known(provider, model, &[crate::platform::penelope_home()])
 }
@@ -171,8 +179,7 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
     }
     let fastest = all.iter().filter(|o| o.fail <= TOO_WRONG).map(|o| o.secs).fold(f64::INFINITY, f64::min);
     let fits = |o: &Offer| o.fail <= TOO_WRONG && o.secs <= fastest * TOO_SLOW;
-    // A failed call costs a second one, and the time of a wait counts a little between equal prices.
-    let rank = |o: &Offer| o.cost * (1.0 + 2.0 * o.fail) + o.secs * 2e-6;
+    let rank = |o: &Offer| o.cost + o.fail * FAILED + o.secs * SECOND;
     all.sort_by(|a, b| fits(b).cmp(&fits(a)).then(rank(a).total_cmp(&rank(b))));
     all
 }
@@ -225,7 +232,12 @@ pub fn settle(ctx: &mut Ctx) {
         None => return,
     };
     cfg["auto"] = json!(true);
-    if weak { ctx.cfg["weak"] = cfg.clone(); }
+    if weak {
+        // With `route: auto` the small model runs whole steps of the chat, which needs the provider of the main model.
+        let home = crate::providers::of(&ctx.cfg["main"]).map(|p| p.name);
+        let near = crate::autoroute::is_auto(ctx).then(|| offers(ctx, Work::Look, false).into_iter().find(|o| Some(o.provider) == home)).flatten();
+        ctx.cfg["weak"] = match near { Some(o) => { let mut c = o.cfg; c["auto"] = json!(true); c } None => cfg.clone() };
+    }
     if scout { ctx.cfg["scout"] = cfg.clone(); }
     for r in roles { ctx.cfg["roles"][r] = cfg.clone(); }
 }
@@ -328,19 +340,31 @@ impl LtpInferenceBackend for Market<'_> {
 }
 
 /// `penelope workers test`: each offer writes the same small module with its test, and the numbers become its first ones.
-pub fn test_all(ctx: &Ctx, strong: bool, only: &str, body: &Value, say: &mut dyn FnMut(String)) {
+/// `repair` gives each offer a finished module whose test expects a wrong number instead, the most common failure of a build.
+/// A run with its own request fields or with `repair` leaves the numbers of this PC alone.
+pub fn test_all(ctx: &Ctx, strong: bool, only: &str, body: &Value, repair: bool, say: &mut dyn FnMut(String)) {
     let mut list = offers(ctx, Work::Code, strong);
     list.retain(|o| only.is_empty() || o.name().contains(only));
     if body.is_object() { list.iter_mut().for_each(|o| o.cfg["body"] = body.clone()); }
+    let count = !body.is_object() && !repair;
     let rows: Vec<String> = std::thread::scope(|s| {
-        let running: Vec<_> = list.iter().map(|o| s.spawn(move || test_one(ctx, o))).collect();
+        let running: Vec<_> = list.iter().map(|o| s.spawn(move || test_one(ctx, o, repair, count))).collect();
         running.into_iter().map(|h| h.join().unwrap_or_else(|_| "failed".to_string())).collect()
     });
     rows.into_iter().for_each(|r| say(r));
     crate::triangle::backend::book_claude_cli_usage(ctx, "worker-test");
 }
 
-fn test_one(ctx: &Ctx, o: &Offer) -> String {
+/// Answers the first call with a finished module and a wrong expected value, every later call goes to the model.
+struct Broken { model: HttpOpenAiBackend, first: Mutex<bool> }
+impl LtpInferenceBackend for Broken {
+    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+        if !std::mem::replace(&mut *self.first.lock().unwrap_or_else(|e| e.into_inner()), false) { return self.model.complete(req); }
+        Ok(CompletionResponse { text: BROKEN.to_string(), finish_reason: "stop".into(), in_tokens: 0, out_tokens: 0, latency_ms: 0, is_local: false })
+    }
+}
+
+fn test_one(ctx: &Ctx, o: &Offer, repair: bool, count: bool) -> String {
     let dir = std::env::temp_dir().join(format!("penelope-worker-test-{}-{}", std::process::id(), o.name().replace([':', '/'], "-")));
     let _ = std::fs::remove_dir_all(&dir);
     if std::fs::create_dir_all(dir.join(".penelope")).is_err() { return format!("{}: no test folder", o.name()); }
@@ -351,20 +375,56 @@ fn test_one(ctx: &Ctx, o: &Offer) -> String {
     let mut one = HttpOpenAiBackend::from_ctx(ctx);
     one.telemach_model = o.cfg.clone();
     one.cloud_worker_model = o.cfg.clone();
-    let build = crate::triangle::swift::Build { parts: vec![crate::triangle::swift::Part { task: TEST_TASK.to_string(), files: vec![] }], ..Default::default() };
+    let build = crate::triangle::swift::Build { parts: vec![crate::triangle::swift::Part { task: if repair { BROKEN_TASK } else { TEST_TASK }.to_string(), files: vec![] }], ..Default::default() };
+    let one = Broken { model: one, first: Mutex::new(repair) };
     let at = Instant::now();
     let res = crate::triangle::swift::run(&own, &one, &dir, &build);
     let secs = at.elapsed().as_secs_f64();
     let _ = std::fs::remove_dir_all(&dir);
     match res {
         Ok(r) => {
-            note(&o.name(), Work::Code, r.ok && r.calls == 1, secs, r.tokens_out);
+            if count { note(&o.name(), Work::Code, r.ok && r.calls == 1, secs, r.tokens_out); }
             format!("{:<44} {} {:>5.1} s  {} call{}, {} in, {} out{}", o.name(), if r.ok { "passed" } else { "FAILED" }, secs, r.calls, if r.calls == 1 { "" } else { "s" }, r.tokens_in, r.tokens_out,
                 if r.ok { String::new() } else { format!("  {}", r.trouble.lines().next().unwrap_or("")) })
         }
-        Err(e) => { rest(&o.name(), &e); format!("{:<44} no answer  {}", o.name(), e.chars().take(160).collect::<String>()) }
+        Err(e) => { if count { rest(&o.name(), &e); } format!("{:<44} no answer  {}", o.name(), e.chars().take(160).collect::<String>()) }
     }
 }
+
+const BROKEN_TASK: &str = "Create matrix.py with a class Matrix(rows) for square integer matrices and determinant(), exact for integers of any size \
+with the fraction-free Bareiss algorithm, integer division and row swaps for zero pivots. Create test_matrix.py with plain asserts, runnable with python3.";
+const BROKEN: &str = "=== FILE matrix.py ===
+class Matrix:
+    def __init__(self, rows):
+        self.rows = [list(r) for r in rows]
+
+    def determinant(self):
+        m = [r[:] for r in self.rows]
+        n, sign, prev = len(m), 1, 1
+        for k in range(n - 1):
+            if m[k][k] == 0:
+                for i in range(k + 1, n):
+                    if m[i][k] != 0:
+                        m[k], m[i] = m[i], m[k]
+                        sign = -sign
+                        break
+                else:
+                    return 0
+            for i in range(k + 1, n):
+                for j in range(k + 1, n):
+                    m[i][j] = (m[i][j] * m[k][k] - m[i][k] * m[k][j]) // prev
+            prev = m[k][k]
+        return sign * m[-1][-1]
+=== END ===
+=== FILE test_matrix.py ===
+from matrix import Matrix
+
+assert Matrix([[5]]).determinant() == 5
+assert Matrix([[1, 2], [3, 4]]).determinant() == -2
+assert Matrix([[1, 2], [2, 4]]).determinant() == 0
+assert Matrix([[0, 2, 1], [1, 0, 3], [4, 5, 6]]).determinant() == 1
+print('ok')
+=== END ===";
 
 const TEST_TASK: &str = "Create ledger.py with a class Ledger: add(account, cents) books an integer amount and raises ValueError for a non-integer or an empty account, \
 balance(account) returns the sum (0 for an unknown account), transfer(a, b, cents) moves a positive amount and raises ValueError without changing anything when a would fall below 0, \
@@ -397,9 +457,9 @@ mod tests {
         let c = ctx(claude());
         let ready = signed(&["claude-cli", "opencode"]);
         let first = offers_with(&c, Work::Code, false, &json!({}), &ready)[0].name();
-        let slow = json!({first.clone(): {"code": {"n": 20.0, "secs": 90.0, "fail": 0.0}}});
+        let slow = json!({first.clone(): {"build": {"n": 20.0, "secs": 90.0, "fail": 0.0}}});
         assert_ne!(offers_with(&c, Work::Code, false, &slow, &ready)[0].name(), first);
-        let wrong = json!({first.clone(): {"code": {"n": 10.0, "secs": 9.0, "fail": 0.8}}});
+        let wrong = json!({first.clone(): {"build": {"n": 10.0, "secs": 9.0, "fail": 0.8}}});
         assert_ne!(offers_with(&c, Work::Code, false, &wrong, &ready)[0].name(), first);
         assert_eq!(offers_with(&c, Work::Look, false, &wrong, &ready)[0].name(), first, "other work has its own numbers");
         let resting = json!({first.clone(): {"rest_until": now() + 100}});
@@ -430,6 +490,38 @@ mod tests {
         settle(&mut c);
         for slot in [&c.cfg["weak"], &c.cfg["scout"], &c.cfg["roles"]["worker"]] { assert_eq!(slot["auto"], true, "{}", slot); }
         assert_eq!(c.cfg["roles"]["judge"], pinned);
+    }
+
+    #[test]
+    fn with_an_alibaba_plan_deepseek_works_first_and_the_faster_plan_does_the_hard_pieces() {
+        let c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        let light = offers_with(&c, Work::Code, false, &json!({}), &ready);
+        assert_eq!(light[0].name(), "alibaba-token-plan:deepseek-v4.1-flash", "{:?}", light.iter().map(Offer::name).collect::<Vec<_>>());
+        assert_eq!(light[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
+        let slow = json!({"alibaba-token-plan:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 45.0, "fail": 0.0}}, "opencode:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 20.0, "fail": 0.0}}});
+        let strong = offers_with(&c, Work::Code, true, &slow, &ready);
+        assert_eq!(strong[0].name(), "opencode:deepseek-v4-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
+        assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking");
+    }
+
+    #[test]
+    fn auto_can_be_chosen_and_a_choice_of_haiku_stays() {
+        let mut c = ctx(claude());
+        c.root = std::env::temp_dir().join(format!("penelope-workers-auto-{}", std::process::id()));
+        c.cfg["workers"] = json!({"never": ["opencode", "laertes", "alibaba-token-plan"]});
+        let say = |c: &mut Ctx, a: &[&str]| crate::providers::use_provider(c, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let disk = |c: &Ctx| serde_json::from_str::<Value>(&std::fs::read_to_string(c.root.join("config.json")).unwrap()).unwrap();
+        assert!(say(&mut c, &["claude-cli", "--role", "weak", "--model", "haiku"]).starts_with("set: "));
+        assert_eq!(disk(&c)["weak"]["pinned"], true);
+        settle(&mut c);
+        assert_eq!((c.cfg["weak"]["model"].as_str(), c.cfg["weak"]["auto"].is_null()), (Some("haiku"), true));
+        for role in ["weak", "judge"] { assert!(say(&mut c, &["auto", "--role", role]).contains("AUTO"), "{}", role); }
+        assert_eq!(disk(&c)["weak"], json!({"model": "auto"}));
+        assert_eq!(disk(&c)["roles"]["judge"], json!({"model": "auto"}));
+        assert_eq!(c.cfg["weak"]["auto"], true);
+        assert!(say(&mut c, &["auto"]).starts_with("NOT set"), "the main model is never automatic");
+        let _ = std::fs::remove_dir_all(&c.root);
     }
 
     #[test]
