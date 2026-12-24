@@ -2083,7 +2083,7 @@ const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 600;
 /// Default silence/stall cap (seconds) for a shell command inside a subagent/worker before killing a hung child tree.
 const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
-/// Default overall wall-clock cap (seconds) for a background subagent thread (`worker_timeout_secs`, 0 = off).
+/// Default seconds without any activity after which a background subagent ends (`worker_timeout_secs`, 0 = off).
 const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
 /// What a watched command left behind. `stopped` holds the reason when the harness killed it.
@@ -2210,6 +2210,24 @@ pub(crate) fn shared_cargo_target_for_worker(ctx: &Ctx, cwd: &str, command: &str
     Some(std::path::PathBuf::from(home).join(".cache").join("penelope").join("worker-target"))
 }
 
+/// True when the command has a pipe or sends its output into a file, outside quotes. `||` and `>&2` do neither.
+fn holds_back_output(command: &str) -> bool {
+    let (mut chars, mut quote) = (command.chars().peekable(), None);
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => { chars.next(); }
+            (None, '|') if chars.peek() == Some(&'|') => { chars.next(); }
+            (None, '|') => return true,
+            (None, '>') if chars.peek() != Some(&'&') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     let session = ctx.cfg["_session"].as_str().map(String::from);
     let cwd_owned;
@@ -2259,7 +2277,10 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
     let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
-    let idle_limit = if in_worker {
+    // A pipe or a redirect prints nothing until its end: the wall limit alone covers it.
+    let idle_limit = if holds_back_output(command) {
+        0
+    } else if in_worker {
         ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
     } else {
         ctx.cfg["run_idle_timeout_secs"].as_u64().unwrap_or(0)
@@ -3268,6 +3289,8 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
     let worker_timeout = bg_ctx.cfg["worker_timeout_secs"].as_u64().unwrap_or(DEFAULT_BG_WORKER_TIMEOUT_SECS);
     std::thread::spawn(move || {
         crate::ask::adopt_origin(origin);
+        let clock = std::sync::Arc::new(crate::agentlive::Clock::default());
+        crate::agentlive::adopt_clock(Some(clock.clone()));
         let worker_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -3275,24 +3298,24 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
             let wc = worker_cancel.clone();
             let to = timed_out.clone();
             std::thread::spawn(move || {
-                if done_rx.recv_timeout(std::time::Duration::from_secs(worker_timeout))
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    to.store(true, std::sync::atomic::Ordering::SeqCst);
-                    wc.store(true, std::sync::atomic::Ordering::SeqCst);
+                while done_rx.recv_timeout(std::time::Duration::from_millis(200)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    if clock.idle() >= std::time::Duration::from_secs(worker_timeout) {
+                        to.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wc.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
                 }
             });
         }
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
             crate::agents::with_depth(parent_depth, || {
-                match crate::agents::run_with_id(&bg_ctx, &spec, Some(&worker_cancel), Some(run_id.clone())) {
-                    Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
-                    Err(_) if timed_out.load(std::sync::atomic::Ordering::SeqCst) => BgAgentStatus::Failed {
-                        error: format!("worker timed out after {} seconds (watchdog stopped it). Narrow the scope or raise \"worker_timeout_secs\" in .penelope/config.json.", worker_timeout),
-                        delivered: false,
-                    },
-                    Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
+                let out = crate::agents::run_with_id(&bg_ctx, &spec, Some(&worker_cancel), Some(run_id.clone()));
+                // A stopped run still reports its finished steps; the note says why the rest is missing.
+                let why = timed_out.load(std::sync::atomic::Ordering::SeqCst).then(|| format!("worker timed out: nothing happened for {} seconds (watchdog stopped it). Narrow the scope or raise \"worker_timeout_secs\" in .penelope/config.json.", worker_timeout));
+                match (out, why) {
+                    (Ok(text), why) => BgAgentStatus::Done { report: guard(&bg_ctx, &why.map(|w| format!("{w}\n{text}")).unwrap_or(text)), delivered: false },
+                    (Err(e), why) => BgAgentStatus::Failed { error: why.unwrap_or(e), delivered: false },
                 }
             })
         })) {
@@ -3553,6 +3576,7 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
             .and_then(|v| v.as_array().cloned())
             .map(|a| a.iter().filter_map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)).collect())
             .unwrap_or_default(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
         _ => Vec::new(),
     };
     let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
@@ -3567,7 +3591,11 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
             .unwrap_or_default()
     };
-    let commit_staged_only = parsed_files.is_empty() || (parsed_files.len() == 1 && parsed_files[0] == "--staged");
+    // Only the word `--staged` commits what is in the index: the person may have staged files of their own.
+    if parsed_files.is_empty() {
+        return "NOT committed. Name the files to commit, or pass files: [\"--staged\"] for what is staged.".to_string();
+    }
+    let commit_staged_only = parsed_files == ["--staged"];
     let files: Vec<String> = if commit_staged_only {
         staged_now()
     } else {
@@ -4837,6 +4865,81 @@ mod tests {
         let said = replay_run(&ctx, "lead", "run", &cargo("cargo test --lib".into()));
         assert!(said.as_ref().map_or(true, |(t, ok)| !*ok && !t.contains("stored")), "{said:?}");
         reset_triangle_gate_for_turn();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_pipe_or_redirect_of_a_worker_is_not_idle() {
+        let dir = std::env::temp_dir().join(format!("penelope-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["worker_idle_timeout_secs"] = serde_json::json!(1);
+        let cwd = dir.to_string_lossy().to_string();
+        let worker = |c: &str| crate::agents::with_depth(1, || run(&ctx, c, "", &cwd));
+        for command in ["sleep 2 2>&1 | tail -20", "sleep 2 > out.log 2>&1"] {
+            assert!(worker(command).starts_with("exit code 0"), "{command}");
+        }
+        for command in ["sleep 3", "sleep 3 || true", "sleep 3 2>&1", "echo 'a|b>c' >&2; sleep 3"] {
+            assert!(worker(command).starts_with("STOPPED:"), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_files_value_does_not_commit_what_the_person_staged() {
+        let dir = std::env::temp_dir().join(format!("penelope-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").current_dir(&dir).args(args).output().unwrap().stdout).into_owned();
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.org"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.rs"), "x\n").unwrap();
+        std::fs::write(dir.join("persons.txt"), "mine\n").unwrap();
+        git(&["add", "persons.txt"]);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["edit_policy"] = serde_json::json!("all");
+        let cwd = dir.to_string_lossy().to_string();
+        let said = git_commit(&ctx, &serde_json::json!([]), "add nothing", &cwd);
+        assert!(said.starts_with("NOT committed") && said.contains("--staged"), "{said}");
+        let said = git_commit(&ctx, &serde_json::json!("a.rs"), "add a", &cwd);
+        assert!(said.starts_with("committed 1 files"), "{said}");
+        assert_eq!(git(&["show", "--name-only", "--format=", "HEAD"]).trim(), "a.rs");
+        assert_eq!(git(&["diff", "--cached", "--name-only"]).trim(), "persons.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A background agent whose stand-in for the claude command runs `script`, with `worker_timeout_secs` 1.
+    #[cfg(unix)]
+    fn background_with(name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-bg-{}-{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, format!("#!/bin/sh\n{script}\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"REPORT\",\"usage\":{{}}}}'\n")).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = serde_json::json!({"command": claude.to_string_lossy()});
+        ctx.cfg["worker_timeout_secs"] = serde_json::json!(1);
+        for role in ["lead", "worker", "judge"] { ctx.cfg["roles"][role] = serde_json::json!({"kind": "claude-cli", "model": "haiku"}); }
+        let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), goal: "say hello".into(), verify: false, max_steps: 2, ..Default::default() };
+        start_background(&ctx, spec, None);
+        wait_for_agent(Some(name), std::time::Duration::from_secs(20));
+        let said = bg_agent_replies(Some(name)).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        said
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_agent_ends_after_silence_and_not_after_its_run_time() {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());          // a running agent changes what the gate allows
+        let talking = "for i in 1 2 3 4 5 6 7 8; do sleep 0.3; printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}}'; done";
+        let said = background_with("talker", talking);
+        assert!(said.contains("status: done") && said.contains("REPORT"), "{said}");
+        let said = background_with("silent", "sleep 6");
+        assert!(said.contains("timed out"), "{said}");
     }
 
     #[test]

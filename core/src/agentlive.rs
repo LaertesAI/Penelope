@@ -23,6 +23,58 @@ pub const MAX_JOURNALS: usize = 40;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// When a background agent last did something. It counts only while one of its steps holds a place of the governor and
+/// no tool call runs: the wait in the queue is no silence, and a running tool (a child agent, a build) is work.
+#[derive(Default)]
+pub struct Clock {
+    /// Last activity, places held, tool calls running.
+    state: std::sync::Mutex<(Option<std::time::Instant>, usize, usize)>,
+}
+
+impl Clock {
+    fn change(&self, places: isize, tools: isize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *s = (Some(std::time::Instant::now()), s.1.saturating_add_signed(places), s.2.saturating_add_signed(tools));
+    }
+
+    /// How long nothing happened.
+    pub fn idle(&self) -> std::time::Duration {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match s.0 { Some(last) if s.1 > 0 && s.2 == 0 => last.elapsed(), _ => std::time::Duration::ZERO }
+    }
+}
+
+thread_local! { static CLOCK: std::cell::RefCell<Option<std::sync::Arc<Clock>>> = const { std::cell::RefCell::new(None) }; }
+
+/// The clock of the background agent this thread works for.
+pub fn clock() -> Option<std::sync::Arc<Clock>> {
+    CLOCK.with(|c| c.borrow().clone())
+}
+
+pub fn adopt_clock(clock: Option<std::sync::Arc<Clock>>) {
+    CLOCK.with(|c| *c.borrow_mut() = clock);
+}
+
+/// The model wrote something.
+pub fn beat() {
+    if let Some(c) = clock() { c.change(0, 0); }
+}
+
+/// A step of the agent holds a place until the value drops.
+pub struct Placed(Option<std::sync::Arc<Clock>>);
+
+pub fn placed() -> Placed {
+    let c = clock();
+    if let Some(c) = &c { c.change(1, 0); }
+    Placed(c)
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 { c.change(-1, 0); }
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -506,13 +558,16 @@ impl StepSink {
     }
 
     pub fn tool_start(&mut self, id: &str, name: &str, detail: &str) {
-        self.pending.insert(id.to_string(), (Instant::now(), name.to_string()));
+        let new = self.pending.insert(id.to_string(), (Instant::now(), name.to_string())).is_none();
+        if let Some(c) = clock() { c.change(0, new as isize); }
         self.line(json!({"type": "step", "id": id, "step": self.step, "role": self.role, "model": self.model,
             "tool": name, "detail": detail, "state": "running", "ms": 0, "summary": ""}));
     }
 
     pub fn tool_end(&mut self, id: &str, ok: bool, summary: &str) {
-        let (since, name) = self.pending.remove(id).unwrap_or_else(|| (self.started, String::new()));
+        let found = self.pending.remove(id);
+        if let Some(c) = clock() { c.change(0, -(found.is_some() as isize)); }
+        let (since, name) = found.unwrap_or_else(|| (self.started, String::new()));
         let short: String = summary.chars().take(240).collect();
         self.line(json!({"type": "step", "id": id, "step": self.step, "role": self.role, "model": self.model,
             "tool": name, "detail": "", "state": if ok { "done" } else { "failed" },
@@ -521,6 +576,7 @@ impl StepSink {
 
     /// Text the model wrote. Pieces are collected and written as one `text` line when the step ends.
     pub fn text_piece(&mut self, piece: &str) {
+        beat();
         if self.text.chars().count() < MAX_ENTRY_CHARS {
             self.text.push_str(piece);
         }
@@ -536,8 +592,38 @@ impl StepSink {
     }
 }
 
+/// A step that ended with a call still open (a stop, a broken stream) leaves no tool running.
+impl Drop for StepSink {
+    fn drop(&mut self) {
+        if let Some(c) = clock() { c.change(0, -(self.pending.len() as isize)); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_clock_counts_only_with_a_place_and_without_a_running_tool() {
+        use std::time::Duration;
+        let clock = std::sync::Arc::new(super::Clock::default());
+        super::adopt_clock(Some(clock.clone()));
+        let wait = || std::thread::sleep(Duration::from_millis(30));
+        wait();
+        assert_eq!(clock.idle(), Duration::ZERO, "in the queue");
+        let place = super::placed();
+        wait();
+        assert!(clock.idle() >= Duration::from_millis(30));
+        let mut sink = super::StepSink::off();
+        sink.tool_start("t", "triangle_build", "");
+        wait();
+        assert_eq!(clock.idle(), Duration::ZERO, "a running tool");
+        drop(sink);
+        wait();
+        assert!(clock.idle() > Duration::ZERO, "a sink that ends leaves no tool running");
+        drop(place);
+        assert_eq!(clock.idle(), Duration::ZERO);
+        super::adopt_clock(None);
+    }
+
     use super::*;
 
     fn fresh(tag: &str) -> (PathBuf, Ctx) {

@@ -2993,13 +2993,16 @@ fn run_plan(
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
                   let journal_w = journal.clone();
+                let clock_worker = crate::agentlive::clock();
                 scope.spawn(move || {
+                    crate::agentlive::adopt_clock(clock_worker);
                     let _outer = crate::governor::adopt(nested);
                     crate::ask::adopt_origin(origin_worker);
                     let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
                         &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));
                     let _inside = crate::governor::adopt(slot.is_some());
+                    let _placed = slot.is_some().then(crate::agentlive::placed);
                     DEPTH.with(|d| d.set(run_depth));
                     let _mcp = McpGuard::new(&servers_worker);
                     let _mcp_block = McpBlockGuard::new(&blocked_worker);
@@ -3015,7 +3018,7 @@ fn run_plan(
                               sink.borrow().step_state("running", "");
                             let on = |model: &Value, prev: &str| match model["kind"].as_str().unwrap_or("claude-cli") {
                                 kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel, &sink),
-                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| feed_sink(&sink, ev)),
+                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| { crate::agentlive::beat(); feed_sink(&sink, ev) }),
                             };
                             let first = on(&model_worker, &prev_for_step);
                             match climb(&step_ctx, step.role, &model_worker, &first) {
