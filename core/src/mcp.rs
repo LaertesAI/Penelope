@@ -1222,6 +1222,7 @@ pub fn serve(ctx: &Ctx) {
                 // Last, so the message of the person is neither recorded nor rated as output of the tool.
                 let text = crate::livesteer::decorate(ctx, name, args, text);
                 let text = crate::agentlive::with_note(ctx, crate::agentlive::process_run(), text);
+                let text = crate::agentlive::with_left_notes(ctx, &crate::agentlive::current_call(), text);
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {
