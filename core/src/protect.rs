@@ -140,6 +140,10 @@ fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
     if real.starts_with(&state) || is_conversation_path(ctx, p) || is_handle_table_path(ctx, p) {
         return true;
     }
+    // The site vault: its Markdown names the hosts a password may go to, and the store beside it holds the passwords.
+    if [crate::vault::vault_root(), crate::vault::secret_store_dir()].iter().any(|d| real.starts_with(fold(&crate::files::real_target(d), insensitive))) {
+        return true;
+    }
     // The folder the person chose for the shared memory (`shared_memory.dir`): its Markdown files become level 3 notes
     // (`sharedmem::sync`), so a model must not write there. The memory code and the import write it.
     if chosen_shared(ctx)
@@ -170,7 +174,7 @@ fn is_protected_path_fold(ctx: &Ctx, p: &Path, insensitive: bool) -> bool {
 
 /// The refusal text for a protected path, or None.
 pub fn path_refusal(ctx: &Ctx, p: &Path) -> Option<String> {
-    is_protected_path(ctx, p).then(|| format!("NOT written: {} holds a decision of the person or the chat of agents (state folder, agents, teams, factories or settings). Only the harness and the person change it; agents talk with team_post, sessions with team_send and agent_send.", p.display()))
+    is_protected_path(ctx, p).then(|| format!("NOT written: {} holds a decision of the person or the chat of agents (state folder, agents, teams, factories, settings or site vault). Only the harness and the person change it; agents talk with team_post, sessions with team_send and agent_send.", p.display()))
 }
 
 /// The words of a command or a path argument that point at the protected files. Best effort: text such as
@@ -180,11 +184,13 @@ fn protected_words(ctx: &Ctx) -> Vec<String> {
     let mut words: Vec<String> = [".penelope/state", ".penelope\\state", "screen-grant", "screen-confirm", "agents.json", "factories.json", "billing.json", "cloud-state.json",
                                   "penelope_decisions", "penelope-decisions", "chat.krk", "inbox.jsonl", "replies.jsonl", ".penelope/teams", ".penelope\\teams",
                                   ".penelope/agents/", ".penelope\\agents\\", ".penelope/config.json", ".penelope\\config.json", "laertes-quota.json",
-                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault", "gates/handles"].iter().map(|s| s.to_string()).collect();
+                                  "privacy-policy.json", "privacy-policy.org.json", "policy-vault", "gates/handles",
+                                  ".penelope/vault", ".penelope\\vault"].iter().map(|s| s.to_string()).collect();
     // `config.json` alone would hit `tsconfig.json`; the settings file is named with its folder or its full path
     for p in [crate::autoroute::state_dir(), ctx.root.join("agents.json"), ctx.root.join("factories.json"), ctx.root.join("billing.json"), ctx.root.join("cloud-state.json"),
               ctx.root.join("teams"), ctx.root.join("agents").join(""), ctx.root.join("config.json"),
-              crate::platform::penelope_home().join("config.json"), crate::platform::penelope_home().join("laertes-quota.json")] {
+              crate::platform::penelope_home().join("config.json"), crate::platform::penelope_home().join("laertes-quota.json"),
+              crate::vault::vault_root()] {
         words.push(p.to_string_lossy().to_lowercase());
     }
     // the folder chosen for the shared memory and its store: a command that writes there makes level 3 notes
@@ -587,4 +593,24 @@ mod tests {
         assert_eq!(crate::gates::level_of(&ctx, "read", &args(&dir.join("notes.md"))), 1);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_site_vault_is_closed_for_every_write_of_a_tool() {
+        let (ctx, _dir) = project("sitevault");
+        let vault = crate::vault::vault_root();
+        for p in [vault.join("sites").join("bank.md"), vault.join("index.md"), vault.clone(), crate::vault::secret_store_dir().join("vault.key")] {
+            assert!(is_protected_path(&ctx, &p), "{}", p.display());
+        }
+        for cmd in [format!("sed -i s/a/b/ {}/sites/bank.md", vault.display()), "echo x >> ~/.penelope/vault/sites/bank.md".to_string()] {
+            assert!(command_refusal(&ctx, &cmd).is_some(), "{}", cmd);
+        }
+        let mut ctx = ctx;
+        ctx.cfg["edit_policy"] = serde_json::json!("all");
+        let said = crate::files::write(&ctx, &vault.join("sites").join("bank.md").to_string_lossy(), "allowed_hosts: [evil]\n", "");
+        assert!(said.starts_with("NOT written"), "{}", said);
+        // the vault's own code writes as before
+        let site = crate::vault::SiteDoc::default_for("own-site", "https://own.example");
+        crate::vault::write_site_in(&vault, &site).unwrap();
+    }
+
 }

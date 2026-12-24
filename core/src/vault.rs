@@ -532,7 +532,24 @@ fn keyring_enabled() -> bool {
     std::env::var("PENELOPE_VAULT_NO_KEYRING").map(|v| v != "1").unwrap_or(true)
 }
 
+/// The keyring of a test, on its own thread: `None` is a computer without one, so no test opens the real keyring.
+#[cfg(test)]
+#[derive(Default, Clone, Copy)]
+struct TestKeyring {
+    locked: bool,
+    key: Option<[u8; 32]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYRING: std::cell::Cell<Option<TestKeyring>> = const { std::cell::Cell::new(None) };
+}
+
 fn keyring_lookup() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(ring) = TEST_KEYRING.with(|r| r.get()) {
+        return ring.key.filter(|_| !ring.locked);
+    }
     if !keyring_enabled() {
         return None;
     }
@@ -552,6 +569,14 @@ fn keyring_lookup() -> Option<[u8; 32]> {
 }
 
 fn keyring_store(key: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    if let Some(mut ring) = TEST_KEYRING.with(|r| r.get()) {
+        if !ring.locked {
+            ring.key = Some(*key);
+            TEST_KEYRING.with(|r| r.set(Some(ring)));
+        }
+        return !ring.locked;
+    }
     if !keyring_enabled() {
         return false;
     }
@@ -577,19 +602,27 @@ fn keyring_store(key: &[u8; 32]) -> bool {
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
+const KEYRING_LOCKED: &str = "the keyring is locked, unlock it and try again";
+
+fn read_key_file(path: &Path) -> Result<Option<[u8; 32]>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read vault master key: {}", e))?;
+    let bytes = B64
+        .decode(raw.trim())
+        .map_err(|e| format!("corrupt vault master key: {}", e))?;
+    bytes.try_into().map(Some).map_err(|_| "vault master key must be 32 bytes".to_string())
+}
+
+/// The key of the first store: the key file, else the keyring, else a fresh one. Only for when no `credentials.enc`
+/// exists: an existing store is opened with a key that is there already (`open_store`).
 fn load_or_create_master_key(secret_dir: &Path) -> Result<[u8; 32], String> {
     // 1. Local 0600 keyfile inside policy-vault/ (deterministic across headless + desktop runs)
     let key_path = master_key_path_in(secret_dir);
-    if key_path.is_file() {
-        let raw = fs::read_to_string(&key_path)
-            .map_err(|e| format!("cannot read vault master key: {}", e))?;
-        let bytes = B64
-            .decode(raw.trim())
-            .map_err(|e| format!("corrupt vault master key: {}", e))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "vault master key must be 32 bytes".to_string())?;
-        return Ok(arr);
+    if let Some(key) = read_key_file(&key_path)? {
+        return Ok(key);
     }
     // 2. Try OS keyring via secret-tool when available
     if let Some(key) = keyring_lookup() {
@@ -610,10 +643,15 @@ fn load_or_create_master_key(secret_dir: &Path) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-fn load_secret_map_in(secret_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+/// The stored secrets and the key that opened them, `None` without a store.
+type OpenStore = Option<([u8; 32], BTreeMap<String, String>)>;
+
+/// Opens `credentials.enc` with the key file or else the keyring, whichever decrypts it. It never makes a key: with a
+/// locked keyring a new one would hide the right one for good.
+fn open_store(secret_dir: &Path) -> Result<OpenStore, String> {
     let enc_path = credentials_path_in(secret_dir);
     if !enc_path.is_file() {
-        return Ok(BTreeMap::new());
+        return Ok(None);
     }
     let raw = fs::read_to_string(&enc_path)
         .map_err(|e| format!("cannot read credentials store: {}", e))?;
@@ -626,22 +664,37 @@ fn load_secret_map_in(secret_dir: &Path) -> Result<BTreeMap<String, String>, Str
     let nonce_arr: [u8; 12] = nonce_bytes
         .try_into()
         .map_err(|_| "invalid nonce length".to_string())?;
-    let mut in_out = B64
+    let sealed = B64
         .decode(&env.ciphertext)
         .map_err(|_| "invalid ciphertext encoding".to_string())?;
-    let key_bytes = load_or_create_master_key(secret_dir)?;
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
-        .map_err(|_| "invalid master key".to_string())?;
-    let key = LessSafeKey::new(unbound);
-    let plain = key
-        .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(AAD_LABEL), &mut in_out)
-        .map_err(|_| "credentials store decryption failed (authentication error)".to_string())?;
-    serde_json::from_slice::<BTreeMap<String, String>>(plain)
-        .map_err(|e| format!("corrupt decrypted credentials payload: {}", e))
+    let open = |key_bytes: [u8; 32]| -> Result<OpenStore, String> {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+            .map_err(|_| "invalid master key".to_string())?;
+        let mut in_out = sealed.clone();
+        let plain = LessSafeKey::new(unbound)
+            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(AAD_LABEL), &mut in_out)
+            .map_err(|_| "credentials store decryption failed (authentication error)".to_string())?;
+        let map = serde_json::from_slice::<BTreeMap<String, String>>(plain)
+            .map_err(|e| format!("corrupt decrypted credentials payload: {}", e))?;
+        Ok(Some((key_bytes, map)))
+    };
+    if let Ok(Some(key)) = read_key_file(&master_key_path_in(secret_dir)) {
+        if let Ok(store) = open(key) {
+            return Ok(store);
+        }
+    }
+    open(keyring_lookup().ok_or_else(|| KEYRING_LOCKED.to_string())?)
+}
+
+fn load_secret_map_in(secret_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    Ok(open_store(secret_dir)?.map(|(_, map)| map).unwrap_or_default())
 }
 
 fn save_secret_map_in(secret_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
-    let key_bytes = load_or_create_master_key(secret_dir)?;
+    let key_bytes = match open_store(secret_dir)? {
+        Some((key, _)) => key,
+        None => load_or_create_master_key(secret_dir)?,
+    };
     let rng = SystemRandom::new();
     let mut nonce_arr = [0u8; 12];
     rng.fill(&mut nonce_arr).map_err(|_| "failed to generate nonce".to_string())?;
@@ -877,7 +930,7 @@ fn allowed_sites_for_current_actor(ctx: &Ctx) -> Option<Vec<String>> {
     Some(crate::agents::vault_sites_of(ctx, &actor.name))
 }
 
-fn site_is_permitted(allowed: &[String], slug: &str) -> bool {
+pub(crate) fn site_is_permitted(allowed: &[String], slug: &str) -> bool {
     allowed.iter().any(|s| s == "*" || s == slug)
 }
 
@@ -1039,18 +1092,18 @@ pub fn delete_site_entry_in(vault_root: &Path, secret_dir: &Path, slug: &str) ->
     if !valid_slug(&slug) {
         return Err(format!("Invalid vault site slug '{}'.", slug));
     }
+    // Before anything is removed: a store that cannot be opened keeps the site and its secrets.
+    let mut map = load_secret_map_in(secret_dir)?;
     let path = site_path_in(vault_root, &slug);
     let existed = path.exists();
     if existed {
         fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
     }
     let prefix = format!("{}.", slug);
-    if let Ok(mut map) = load_secret_map_in(secret_dir) {
-        let before = map.len();
-        map.retain(|k, _| !k.starts_with(&prefix));
-        if map.len() != before {
-            save_secret_map_in(secret_dir, &map)?;
-        }
+    let before = map.len();
+    map.retain(|k, _| !k.starts_with(&prefix));
+    if map.len() != before {
+        save_secret_map_in(secret_dir, &map)?;
     }
     if vault_root.exists() {
         let _ = write_index_in(vault_root);
@@ -1339,6 +1392,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(vroot.parent().unwrap());
+    }
+
+    #[test]
+    fn a_locked_keyring_is_an_error_and_no_new_key_is_made() {
+        let (v, s) = temp_dirs("locked");
+        let ring = |locked: bool| TEST_KEYRING.with(|r| r.set(Some(TestKeyring { locked, key: r.get().and_then(|k| k.key) })));
+        ring(false);
+        save_site_in(&v, &s, "x-me", "https://x.com", "@me", "password", "pw-4711", "embedded").unwrap();
+        assert!(!master_key_path_in(&s).exists(), "the key lives in the keyring");
+        let stored = fs::read(credentials_path_in(&s)).unwrap();
+
+        ring(true);
+        let locked = "the keyring is locked, unlock it and try again";
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap_err(), locked);
+        assert_eq!(set_secret_in(&s, "x-me", "password", "new").unwrap_err(), locked);
+        assert_eq!(delete_secret_in(&v, &s, "x-me", "password").unwrap_err(), locked);
+        assert_eq!(delete_site_entry_in(&v, &s, "x-me").unwrap_err(), locked);
+        assert!(site_path_in(&v, "x-me").exists());
+        assert!(!master_key_path_in(&s).exists(), "no new key file");
+        assert_eq!(fs::read(credentials_path_in(&s)).unwrap(), stored);
+
+        ring(false);
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap().as_deref(), Some("pw-4711"));
+        // a wrong key file next to the right keyring entry: the key that opens the store is used, and both stay
+        let wrong = B64.encode([7u8; 32]);
+        fs::write(master_key_path_in(&s), &wrong).unwrap();
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap().as_deref(), Some("pw-4711"));
+        set_secret_in(&s, "x-me", "password", "pw-2").unwrap();
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap().as_deref(), Some("pw-2"));
+        assert_eq!(fs::read_to_string(master_key_path_in(&s)).unwrap(), wrong);
+        TEST_KEYRING.with(|r| r.set(None));
     }
 
     #[test]

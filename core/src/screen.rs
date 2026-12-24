@@ -1482,14 +1482,11 @@ fn matching_site_for_origin(ctx: &Ctx, actor: &Actor, origin_or_url: &str) -> Op
     let host = url::Url::parse(origin_or_url.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))?;
-    let allowed_sites = if actor.kind == "agent" && !actor.name.is_empty() {
-        crate::agents::vault_sites_of(ctx, &actor.name)
-    } else {
-        Vec::new()
-    };
+    // A Blob sees the sites it was given, the main chat of the person sees all.
+    let allowed_sites = (actor.kind == "agent" && !actor.name.is_empty()).then(|| crate::agents::vault_sites_of(ctx, &actor.name));
     let sites = crate::vault::list_sites_in(&crate::vault::vault_root()).ok()?;
     sites.into_iter().find(|doc| {
-        (allowed_sites.is_empty() || allowed_sites.iter().any(|s| s == &doc.site))
+        allowed_sites.as_ref().is_none_or(|a| crate::vault::site_is_permitted(a, &doc.site))
             && crate::vault::host_matches_allowed(&host, &doc.allowed_hosts)
     })
 }
@@ -2081,10 +2078,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let (slug, field) = crate::vault::parse_secret_ref(secret_ref)?;
             if actor.kind == "agent" && !actor.name.is_empty() {
                 let allowed_sites = crate::agents::vault_sites_of(ctx, &actor.name);
-                if !allowed_sites.is_empty() && !allowed_sites.iter().any(|s| s == &slug) {
+                if !crate::vault::site_is_permitted(&allowed_sites, &slug) {
                     return Err(format!(
                         "NOT filled. Agent '{}' is not allowed to use vault site '{}' (allowed: {}).",
-                        actor.name, slug, allowed_sites.join(", ")
+                        actor.name, slug, if allowed_sites.is_empty() { "none".to_string() } else { allowed_sites.join(", ") }
                     ));
                 }
             }
@@ -3211,6 +3208,7 @@ for line in sys.stdin:
         let mut site = crate::vault::SiteDoc::default_for("bind-site", "https://bind-test.example");
         site.account_handle = "@me".to_string();
         crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "binder", &["bind-site"]);
         let _a = crate::cursor::enter(Actor::agent("binder", None));
         let t = |args: Value| tool(&ctx, &args);
         let code_of = |said: String| -> String { said.split("Code: ").nth(1).expect(&said).chars().take(6).collect() };
@@ -3291,6 +3289,44 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_blob_without_vault_sites_fills_no_stored_login() {
+        let state = crate::cursor::test_state("no-sites");
+        reset();
+        let dir = state.dir.join("nosites");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("origin"), "https://nosite-test.example").unwrap();
+        let script = fake_page(&dir);
+        let mut ctx = env_ctx(&dir);
+        ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
+        let site = crate::vault::SiteDoc::default_for("nosite-site", "https://nosite-test.example");
+        crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "wild", &["*"]);
+        let fill = json!({"action": "fill_secret", "id": "e3", "secret_ref": "vault:nosite-site.password"});
+        {
+            let actor = Actor::agent("bare", None);
+            let _a = crate::cursor::enter(actor.clone());
+            tool(&ctx, &json!({"action": "snapshot"})).unwrap();
+            let said = tool(&ctx, &fill);
+            assert!(said.as_ref().is_err_and(|e| e.contains("not allowed to use vault site")), "{:?}", said);
+            assert!(matching_site_for_origin(&ctx, &actor, "https://nosite-test.example/x").is_none());
+        }
+        {
+            let actor = Actor::agent("wild", None);
+            let _a = crate::cursor::enter(actor.clone());
+            let said = tool(&ctx, &fill).unwrap();
+            assert!(said.contains("Confirmation required"), "{}", said);
+            assert!(matching_site_for_origin(&ctx, &actor, "https://nosite-test.example/x").is_some());
+        }
+        assert!(matching_site_for_origin(&ctx, &Actor::session("me"), "https://nosite-test.example/x").is_some(), "the main chat keeps all sites");
+        reset();
+    }
+
+    fn save_blob(ctx: &Ctx, name: &str, sites: &[&str]) {
+        let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), vault_sites: sites.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        crate::agents::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
     fn a_submitting_key_and_a_purchase_go_through_the_commit_gate() {
         let state = crate::cursor::test_state("key-gate");
         reset();
@@ -3302,6 +3338,7 @@ for line in sys.stdin:
         ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
         let site = crate::vault::SiteDoc::default_for("key-site", "https://key-test.example");
         crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "keyer", &["key-site"]);
         let _a = crate::cursor::enter(Actor::agent("keyer", None));
         let t = |args: Value| tool(&ctx, &args);
         let press = |key: &str, code: &str| t(json!({"action": "key", "key": key, "code": code}));
