@@ -1908,6 +1908,9 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                             cancel.store(true, Ordering::SeqCst);
                         }
                         append_tool_log(&log, &call.name, &args, &text, ok);
+                        if let Some(signal) = crate::graph::signal_of(&call.name, &args, &text, ok) {
+                            crate::graph::note_part_signal(ctx, &part.name, signal);
+                        }
                         checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
                                             refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
                         (text, ok)
@@ -3128,7 +3131,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     c.parts[i].state = "done".to_string();
                     c.parts[i].output = text.clone();
                     c.parts[i].error.clear();
-                    record_part_reflection(ctx, &part.name, &c.task, "done", "", &text);
+                    record_part_reflection(ctx, &part.name, &c.task);
                     c.output.push_str(&format!("\n--- {} ({}) ---\n{}\n", part.name, part.slot, text));
                     write_part_note(ctx, c, profile, &part, Some(&text), crate::notes::Status::Open);
                     memory_line(ctx, c, &part, &model, &text, "done");
@@ -3195,7 +3198,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
                     c.parts[i].state = "failed".to_string();
                     c.parts[i].error = e.clone();
                     all_ok = false;
-                    record_part_reflection(ctx, &part.name, &c.task, "failed", &e, "");
+                    record_part_reflection(ctx, &part.name, &c.task);
                     write_part_note(ctx, c, profile, &part, Some(&format!("NOT done: {}", e)), crate::notes::Status::Open);
                     memory_line(ctx, c, &part, &model, &format!("NOT done: {}", e), "failed");
                     c.error = format!("{}: {}", part.name, e);
@@ -4475,8 +4478,10 @@ fn write_prefetch_into_cluster(ctx: &Ctx, id: &str, pack: &PrefetchPack) {
     }
 }
 
-fn record_part_reflection(ctx: &Ctx, part_name: &str, task: &str, state: &str, err: &str, output: &str) {
-    crate::graph::record_outcome_reflection(ctx, part_name, task, state == "done", err, output);
+/// Learns only from the signals the harness saw in the tool loop of the part, not from its report or its state.
+fn record_part_reflection(ctx: &Ctx, part_name: &str, task: &str) {
+    let signals = crate::graph::take_part_signals(ctx, part_name);
+    crate::graph::record_outcome_reflection(ctx, part_name, task, &signals);
 }
 
 fn append_prefetch_to_memory(ctx: &Ctx, c: &Cluster) {
@@ -8679,7 +8684,7 @@ that fails before the fix, and run cargo test for the billing module before you 
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/billing.rs"), "pub fn settle_route_tariff(cost: i64) -> i64 { cost }\n").unwrap();
         for _ in 0..3 {
-            let _ = crate::graph::record_blob_reflection(&ctx, "orchestrator", "settle_route_tariff", "avoid double billing", "always check ma_route tariff");
+            let _ = crate::graph::record_blob_reflection(&ctx, "orchestrator", "settle_route_tariff", "avoid double billing", "always check ma_route tariff", crate::graph::Outcome::Passed);
         }
         let handle = spawn_prefetch(&ctx, "fix settle_route_tariff");
         let pack = handle.join().unwrap();
@@ -8697,10 +8702,11 @@ that fails before the fix, and run cargo test for the billing module before you 
         let mem = fs::read_to_string(memory_path(&ctx, &c.id)).unwrap();
         assert!(mem.contains("Prefetched Project Context") && mem.contains("settle_route_tariff") && mem.contains("always check ma_route tariff"), "{}", mem);
         for _ in 0..3 {
-            record_part_reflection(&ctx, "reviewer", "audit routes", "failed", "missing mock route", "");
+            crate::graph::note_part_signal(&ctx, "reviewer", crate::graph::Signal { what: "mock route test".to_string(), outcome: crate::graph::Outcome::Passed });
+            record_part_reflection(&ctx, "reviewer", "audit routes");
         }
         let shared = crate::graph::blob_top_k(&ctx, "coder", "mock route audit", 5);
-        assert!(shared.iter().any(|r| r.scope == "shared" && r.rule.contains("missing mock route")), "{:?}", shared);
+        assert!(shared.iter().any(|r| r.scope == "shared" && r.rule.contains("mock route test")), "{:?}", shared);
         let _ = fs::remove_dir_all(&dir);
     }
 

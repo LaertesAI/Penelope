@@ -51,6 +51,17 @@ pub struct Request {
 /// The longest preview a request carries.
 pub const PREVIEW_CHARS: usize = 4000;
 
+/// The preview of a request: a text over `PREVIEW_CHARS` characters keeps its start and says how much is left out.
+pub fn clip_preview(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= PREVIEW_CHARS {
+        return text.to_string();
+    }
+    let kept = PREVIEW_CHARS - 40;
+    let start: String = text.chars().take(kept).collect();
+    format!("{}\n[… +{}]", start, total - kept)
+}
+
 /// The `post` line of the socket: six tab fields and one JSON object, which escapes tabs and line breaks.
 fn post_line(req: &Request) -> String {
     let more = json!({"site": req.site, "account": req.account, "origin": req.origin, "preview": req.preview, "image": req.image});
@@ -398,6 +409,15 @@ mod tests {
         reset();
         post(Request { preview: "ä".repeat(PREVIEW_CHARS + 5), ..Default::default() });
         assert_eq!(pending()[0].preview.chars().count(), PREVIEW_CHARS);
+        reset();
+        for short in [String::new(), "one\ntwo".to_string(), "ä".repeat(PREVIEW_CHARS)] {
+            assert_eq!(clip_preview(&short), short);
+        }
+        let cut = clip_preview(&"ä".repeat(PREVIEW_CHARS + 1));
+        assert_eq!(cut, format!("{}\n[… +41]", "ä".repeat(PREVIEW_CHARS - 40)));
+        assert!(cut.chars().count() <= PREVIEW_CHARS);
+        post(Request { preview: cut.clone(), ..Default::default() });
+        assert_eq!(pending()[0].preview, cut, "post keeps the mark");
         reset();
     }
 

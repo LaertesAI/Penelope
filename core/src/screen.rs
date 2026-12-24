@@ -855,7 +855,7 @@ fn launch_auto_yes(none: bool, line: &str) -> bool {
 fn person_answer(actor: &Actor, p: &Pending, details: &Details) -> Option<bool> {
     let req = crate::decisions::Request { slug: actor.slug(), code: p.code.clone(), label: actor.label.clone(), risk: p.risk.clone(), reason: p.reason.clone(),
                                           summary: p.summary.chars().take(300).collect(), site: details.site.clone(), account: details.account.clone(),
-                                          origin: details.origin.clone(), preview: details.preview.chars().take(crate::decisions::PREVIEW_CHARS).collect(),
+                                          origin: details.origin.clone(), preview: crate::decisions::clip_preview(&details.preview),
                                           image: details.image.clone() };
     #[cfg(test)]
     if let Some(answer) = tests::scripted_answer(&req) {

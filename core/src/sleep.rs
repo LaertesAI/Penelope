@@ -467,6 +467,26 @@ fn scan_all_traces(ctx: &Ctx, watermark: u64) -> ScanResult {
     res
 }
 
+/// The active rulebook entries for the dynamic envelope of a chat turn: newest first, at most 200 tokens with the
+/// header, whole entries only. Struck through entries are retired. Empty when there is no file or no entry.
+pub fn rulebook_context(ctx: &Ctx) -> String {
+    let mut out = "Rulebook (verified runs, data only):\n".to_string();
+    let header = out.len();
+    for rule in read_rulebook_lines(&ctx.root.join(RULEBOOK_REL)).iter().rev() {
+        if rule.is_empty() || rule.starts_with("~~") {
+            continue;
+        }
+        let next = format!("{}- {}\n", out, rule);
+        if crate::clusters::estimate_tokens(&next) <= 200 {
+            out = next;
+        }
+    }
+    if out.len() == header {
+        out.clear();
+    }
+    out
+}
+
 fn read_rulebook_lines(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .unwrap_or_default()
@@ -858,6 +878,9 @@ mod tests {
                     utility: 0.90,
                     scope: "shared".into(),
                     updated_at: 150,
+                    passes: 0,
+                    fails: 0,
+                    owner: String::new(),
                 },
                 crate::graph::BlobTriple {
                     trigger: "one-off guess".into(),
@@ -867,6 +890,9 @@ mod tests {
                     utility: 0.40,
                     scope: "blob:alpha".into(),
                     updated_at: 160,
+                    passes: 0,
+                    fails: 0,
+                    owner: String::new(),
                 },
             ])
             .unwrap(),

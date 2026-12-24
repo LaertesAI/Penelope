@@ -1961,7 +1961,7 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
         steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
     }
     if spec.verify && room >= 2 {
-        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", spec.goal), needs: vec!["work".to_string()] });
+        steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["work".to_string()] });
     }
     steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
@@ -2183,11 +2183,7 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     env
 }
 
-pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
-    claude_task_live(ctx, spec, step, model, previous, None, &mut |_| {})
-}
-
-/// `claude_task` as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
+/// One step of a claude command as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
@@ -2278,6 +2274,16 @@ pub(crate) fn refusal(summary: &str) -> bool {
 /// One task on one role, without a plan. The tool role uses this to drive the computer: the lead hands a task to a
 /// smaller model, that model calls `screen`, `cursor` or a plugin MCP tool and returns a short report.
 pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<String, String> {
+    free_task_cancel(ctx, role, task, max_steps, None).map(|d| d.text)
+}
+
+/// The order of the judge step, of a plan run and of a chat turn of an agent with `verify`.
+pub(crate) fn check_text(goal: &str) -> String {
+    format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", goal)
+}
+
+/// `free_task` with a stop flag; returns the token counts too.
+pub(crate) fn free_task_cancel(ctx: &Ctx, role: &str, task: &str, max_steps: usize, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
     if task.trim().is_empty() {
         return Err("NOT run. The task is empty.".to_string());
     }
@@ -2292,11 +2298,10 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
                       max_sub_agents: 1, max_parallel: 1, max_steps: max_steps.clamp(1, 20), budget_eur: 0.0, model: String::new(),
                       verify: false, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
     let step = Step { name: "task".to_string(), role: role_static, text: task.to_string(), needs: Vec::new() };
-    let done = match model["kind"].as_str().unwrap_or("claude-cli") {
-        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
-        _ => claude_task(ctx, &spec, &step, &model, ""),
-    }?;
-    Ok(done.text)
+    match model["kind"].as_str().unwrap_or("claude-cli") {
+        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", cancel, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
+        _ => claude_task_live(ctx, &spec, &step, &model, "", cancel, &mut |_| {}),
+    }
 }
 
 /// The model an agent call names: a slot (`main`, `weak`, a role) or a model id that a configured slot or the provider

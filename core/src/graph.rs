@@ -2062,23 +2062,31 @@ pub mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn blob_reflections_isolate_namespaces_and_auto_promote_to_shared() {
-        let dir = std::env::temp_dir().join(format!("penelope-blob-graph-{}", std::process::id()));
+    fn blob_ctx(name: &str) -> (PathBuf, Ctx) {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ctx = crate::config::load(&dir.join(".penelope"));
+        (dir, ctx)
+    }
 
-        let t1 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
+    fn rec(ctx: &Ctx, outcome: Outcome) -> BlobTriple {
+        record_blob_reflection(ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check", outcome).unwrap()
+    }
+
+    #[test]
+    fn blob_reflections_isolate_namespaces_and_auto_promote_to_shared() {
+        let (dir, ctx) = blob_ctx("graph");
+        let t1 = rec(&ctx, Outcome::Passed);
         assert_eq!(t1.scope, "blob:reviewer");
         assert_eq!(t1.uses, 1);
         assert!(blob_top_k(&ctx, "coder", "cargo fixture", 5).is_empty(), "unpromoted node stays isolated");
         assert_eq!(blob_top_k(&ctx, "reviewer", "cargo fixture", 5).len(), 1);
 
-        let _ = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
-        let t3 = record_blob_reflection(&ctx, "reviewer", "cargo test fail", "missing fixture", "run fixture check").unwrap();
-        assert_eq!(t3.uses, 3);
+        rec(&ctx, Outcome::Passed);
+        let t3 = rec(&ctx, Outcome::Passed);
+        assert_eq!(t3.passes, 3);
         assert!(t3.utility >= 0.80, "utility {}", t3.utility);
-        assert_eq!(t3.scope, "shared", "repeated confirmed triple auto-promotes to shared");
+        assert_eq!(t3.scope, "shared", "three real passes promote");
 
         let shared_for_coder = blob_top_k(&ctx, "coder", "cargo fixture", 5);
         assert_eq!(shared_for_coder.len(), 1);
@@ -2086,6 +2094,75 @@ pub mod tests {
 
         let g = Graph::build(&ctx);
         assert!(g.nodes.iter().any(|n| n.id.starts_with("blob:") && n.text.contains("run fixture check")));
+
+        let down = rec(&ctx, Outcome::Failed);
+        assert_eq!(down.scope, "blob:reviewer", "a later failure demotes");
+        assert!(blob_top_k(&ctx, "coder", "cargo fixture", 5).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_and_unknown_outcomes_never_promote() {
+        for outcome in [Outcome::Failed, Outcome::Unknown] {
+            let (dir, ctx) = blob_ctx(&format!("never-{:?}", outcome));
+            let first = rec(&ctx, outcome);
+            rec(&ctx, outcome);
+            let third = rec(&ctx, outcome);
+            assert_eq!(third.scope, "blob:reviewer");
+            assert!(third.utility <= first.utility, "{}", third.utility);
+            assert!(blob_top_k(&ctx, "coder", "cargo fixture", 5).is_empty());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn signals_come_from_the_harness_and_never_from_words() {
+        let run = |c: &str, o: &str| signal_of("run", &json!({"command": c}), o, true).map(|s| s.outcome);
+        assert_eq!(run("cargo test -p x < /dev/null", "exit code 0\nok"), Some(Outcome::Passed));
+        assert_eq!(run("cd a && env -u PENELOPE_HOME cargo test 2>&1", "exit code 101. 9 lines"), Some(Outcome::Failed));
+        assert_eq!(run("echo all tests pass", "exit code 0\nall tests pass"), None);
+        assert_eq!(run("cargo test | tail -5", "exit code 0\n"), None);
+        assert_eq!(run("cargo test", "NOT called. refused"), None);
+        assert_eq!(signal_of("read", &json!({}), "all tests pass", true), None);
+        let edit = "done\ntest_command `cargo test`: tests FAILED on attempt 1 of 3.\nexit code 101.";
+        assert_eq!(signal_of("edit", &json!({}), edit, true).unwrap().outcome, Outcome::Failed);
+        assert_eq!(signal_of("check", &json!({"claim": "c"}), "PASS — fixed rules: found no word", true), None);
+        assert_eq!(signal_of("pr_merge", &json!({}), "merged 12 (squash)", true).unwrap().outcome, Outcome::Passed);
+
+        // An answer saying "all tests pass" without a test run brings no signal: Unknown, nothing stored.
+        let (dir, ctx) = blob_ctx("words");
+        record_outcome_reflection(&ctx, "ann", "fix it", &[]);
+        assert!(load_blob_reflections(&ctx).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_top_k_keeps_a_minimum_score_and_a_token_cap() {
+        let (dir, ctx) = blob_ctx("cap");
+        for _ in 0..1 {
+            record_blob_reflection(&ctx, "ann", "weak node", "unknown", "nothing", Outcome::Unknown).unwrap();
+        }
+        assert!(blob_top_k(&ctx, "ann", "zzz", 5).is_empty(), "below the minimum");
+        for i in 0..50 {
+            let long = "word ".repeat(30);
+            record_blob_reflection(&ctx, "ann", &format!("{} {}", i, long), &long, &long[..60], Outcome::Passed).unwrap();
+        }
+        let got = blob_top_k(&ctx, "ann", "word", 20);
+        let mut text = "Learned reflections (Master Graph):\n".to_string();
+        for t in &got {
+            text.push_str(&format!("- [{}] {}: {} -> {}\n", t.scope, t.trigger, t.cause, t.rule));
+        }
+        assert!(!got.is_empty() && crate::clusters::estimate_tokens(&text) <= 260, "{}", text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_store_file_loads_and_its_promoted_nodes_wait_for_a_signal() {
+        let (dir, ctx) = blob_ctx("old");
+        fs::create_dir_all(ctx.root.join("memory")).unwrap();
+        fs::write(blob_reflections_path(&ctx), r#"[{"trigger":"cargo old","cause":"c","rule":"r","uses":5,"utility":1.0,"scope":"shared","updated_at":1}]"#).unwrap();
+        assert_eq!(load_blob_reflections(&ctx).len(), 1);
+        assert!(blob_top_k(&ctx, "coder", "cargo old", 5).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -2100,6 +2177,144 @@ pub struct BlobTriple {
     pub utility: f64,
     pub scope: String,
     pub updated_at: u64,
+    /// Real passes and fails the harness saw. A file of an older build has none.
+    #[serde(default)]
+    pub passes: u32,
+    #[serde(default)]
+    pub fails: u32,
+    /// The blob that wrote the node first, so a demoted shared node goes back to it.
+    #[serde(default)]
+    pub owner: String,
+}
+
+/// How a piece of work ended. `Passed` and `Failed` come only from signals the harness observed itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Unknown,
+}
+
+/// One observed signal: what was checked (command, merge, check) and how it ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    pub what: String,
+    pub outcome: Outcome,
+}
+
+/// True when the exit code of this shell line is the exit code of a test run. A pipe, `;`, `||` or a background `&`
+/// can hide a failing test, so such a line is no signal.
+fn is_test_command(command: &str) -> bool {
+    let c = command.trim().replace("2>&1", "").replace("&&", "\u{1}");
+    if c.contains(['|', ';', '\n', '&', '`']) || c.contains("$(") || c.contains("--no-run") || c.contains("--help") {
+        return false;
+    }
+    c.split('\u{1}').any(|part| {
+        let w: Vec<&str> = part.split_whitespace().skip_while(|w| w.contains('=') || matches!(*w, "env" | "timeout" | "-u") || w.parse::<u32>().is_ok() || w.starts_with("PENELOPE_") || w.starts_with("LAERTES_")).collect();
+        match (w.first().copied(), w.get(1).copied(), w.get(2).copied()) {
+            (Some("cargo"), Some("test" | "nextest"), _) => true,
+            (Some("node"), Some("--test"), _) => true,
+            (Some("npm" | "pnpm" | "yarn"), Some("test"), _) => true,
+            (Some("npm" | "pnpm" | "yarn"), Some("run"), Some(t)) => t.starts_with("test"),
+            (Some("go" | "make"), Some("test"), _) => true,
+            (Some("make"), Some("check"), _) => true,
+            (Some("pytest"), _, _) => true,
+            (Some("python" | "python3"), Some("-m"), Some("pytest" | "unittest")) => true,
+            _ => false,
+        }
+    })
+}
+
+fn short(text: &str, n: usize) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect()
+}
+
+/// The real signal of one finished tool call, or None. It reads only what the harness wrote into the result (exit code,
+/// test note after an edit, merge line, check verdict), never words of the answer of a model.
+pub fn signal_of(tool: &str, args: &serde_json::Value, output: &str, ok: bool) -> Option<Signal> {
+    let tool = crate::backend::short_name(tool);
+    let out = output.trim_start();
+    let (what, passed) = match tool.as_str() {
+        "run" => {
+            let command = args["command"].as_str()?;
+            if !is_test_command(command) {
+                return None;
+            }
+            let code: i32 = out.strip_prefix("exit code ")?.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse().ok()?;
+            // Not started, not found, not executable or killed: no statement about the work.
+            if code < 0 || code >= 126 {
+                return None;
+            }
+            (format!("`{}`", short(command, 120)), code == 0)
+        }
+        "write" | "edit" | "multi_edit" => {
+            let rest = &output[output.rfind("\ntest_command `")? + "\ntest_command `".len()..];
+            let (head, tail) = rest.split_once('\n')?;
+            let (command, verdict) = head.rsplit_once("`: ")?;
+            if !tail.starts_with("exit code ") {
+                return None;
+            }
+            let passed = if verdict.starts_with("tests passed") {
+                true
+            } else if verdict.starts_with("tests FAILED") {
+                false
+            } else {
+                return None;
+            };
+            (format!("`{}`", short(command, 120)), passed)
+        }
+        "pr_merge" if ok && out.starts_with("merged ") => ("pull request merge".to_string(), true),
+        "verify_fix" => {
+            let what = format!("verify_fix `{}`", short(args["test"].as_str().or(args["command"].as_str()).unwrap_or(""), 100));
+            if out.starts_with("CHECK PASSED") {
+                (what, true)
+            } else if out.starts_with("CHECK FAILED") && !out.starts_with("CHECK FAILED: env_error") {
+                (what, false)
+            } else {
+                return None;
+            }
+        }
+        "check" => {
+            // Without a judge the tool answers by fixed word rules: that is no verdict.
+            if out.contains("fixed rules") {
+                return None;
+            }
+            let what = format!("check: {}", short(args["claim"].as_str().unwrap_or(""), 100));
+            if out.starts_with("PASS") {
+                (what, true)
+            } else if out.starts_with("FAIL") {
+                (what, false)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(Signal { what, outcome: if passed { Outcome::Passed } else { Outcome::Failed } })
+}
+
+/// Signals of cluster parts that run in their own threads, until the part is reflected on.
+static PART_SIGNALS: std::sync::Mutex<Vec<(PathBuf, String, Signal)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_part_signal(ctx: &Ctx, part: &str, signal: Signal) {
+    let mut list = PART_SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() >= 1000 {
+        list.remove(0);
+    }
+    list.push((ctx.root.clone(), part.to_string(), signal));
+}
+
+pub fn take_part_signals(ctx: &Ctx, part: &str) -> Vec<Signal> {
+    let mut list = PART_SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = Vec::new();
+    list.retain(|(root, p, s)| {
+        let mine = *root == ctx.root && p == part;
+        if mine {
+            taken.push(s.clone());
+        }
+        !mine
+    });
+    taken
 }
 
 fn blob_reflections_path(ctx: &Ctx) -> PathBuf {
@@ -2122,9 +2337,10 @@ fn save_blob_reflections(ctx: &Ctx, list: &[BlobTriple]) -> Result<(), String> {
         .map_err(|e| format!("cannot save blob reflections: {}", e))
 }
 
-/// Records and deduplicates one Blob self-reflection triple `(trigger, cause, rule)`.
-/// Confirmed rules (`uses >= 3 && utility >= 0.80`) automatically promote from `blob:<name>` to `shared`.
-pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str, rule: &str) -> Result<BlobTriple, String> {
+/// Records and deduplicates one Blob self-reflection triple `(trigger, cause, rule)`. Only a `Passed` outcome raises the
+/// utility, `Failed` lowers it, `Unknown` leaves it. A node with 3 real passes and utility >= 0.80 goes from
+/// `blob:<name>` to `shared`; a fail that pushes it below 0.80 takes it back.
+pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str, rule: &str, outcome: Outcome) -> Result<BlobTriple, String> {
     let b = blob.trim().trim_start_matches('$').to_lowercase();
     let tr = trigger.trim();
     let ca = cause.trim();
@@ -2134,75 +2350,91 @@ pub fn record_blob_reflection(ctx: &Ctx, blob: &str, trigger: &str, cause: &str,
     }
     let _lock = crate::fslock::Lock::take(&ctx.root, "blob-reflections.lock")?;
     let mut all = load_blob_reflections(ctx);
-    let ts = now();
     let own_scope = format!("blob:{}", b);
     let idx = all.iter().position(|x| {
         (x.scope == own_scope || x.scope == "shared")
             && x.trigger.eq_ignore_ascii_case(tr)
             && x.rule.eq_ignore_ascii_case(ru)
     });
-    let updated = if let Some(i) = idx {
-        let entry = &mut all[i];
-        entry.uses = entry.uses.saturating_add(1);
-        entry.utility = (entry.utility * 0.85 + 0.35).min(1.0);
-        if !ca.is_empty() {
-            entry.cause = ca.to_string();
+    let i = match idx {
+        Some(i) => i,
+        None => {
+            all.push(BlobTriple {
+                trigger: tr.to_string(),
+                cause: String::new(),
+                rule: ru.to_string(),
+                uses: 0,
+                utility: match outcome { Outcome::Passed => 0.60, Outcome::Failed => 0.60, Outcome::Unknown => 0.50 },
+                scope: own_scope,
+                updated_at: 0,
+                passes: 0,
+                fails: 0,
+                owner: b.clone(),
+            });
+            all.len() - 1
         }
-        entry.updated_at = ts;
-        if entry.uses >= 3 && entry.utility >= 0.80 {
-            entry.scope = "shared".to_string();
-        }
-        entry.clone()
-    } else {
-        let item = BlobTriple {
-            trigger: tr.to_string(),
-            cause: ca.to_string(),
-            rule: ru.to_string(),
-            uses: 1,
-            utility: 0.60,
-            scope: own_scope,
-            updated_at: ts,
-        };
-        all.push(item.clone());
-        item
     };
+    let entry = &mut all[i];
+    let fresh = idx.is_none();
+    entry.uses = entry.uses.saturating_add(1);
+    match outcome {
+        Outcome::Passed => {
+            entry.passes = entry.passes.saturating_add(1);
+            if !fresh {
+                entry.utility = (entry.utility * 0.85 + 0.35).min(1.0);
+            }
+        }
+        Outcome::Failed => {
+            entry.fails = entry.fails.saturating_add(1);
+            entry.utility *= 0.5;
+        }
+        Outcome::Unknown => {}
+    }
+    if !ca.is_empty() {
+        entry.cause = ca.to_string();
+    }
+    entry.updated_at = now();
+    if outcome == Outcome::Passed && entry.passes >= 3 && entry.utility >= 0.80 {
+        entry.scope = "shared".to_string();
+    } else if outcome == Outcome::Failed && entry.scope == "shared" && entry.utility < 0.80 {
+        entry.scope = format!("blob:{}", if entry.owner.is_empty() { &b } else { &entry.owner });
+    }
+    let updated = entry.clone();
     save_blob_reflections(ctx, &all)?;
     Ok(updated)
 }
 
-/// Shared outcome-to-triple helper for post-turn (`agentchat`) and post-part (`clusters`) reflection (§8.2).
-pub fn record_outcome_reflection(ctx: &Ctx, blob: &str, task: &str, ok: bool, failure_detail: &str, output: &str) {
-    let trigger: String = task
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(120)
-        .collect();
+/// Shared outcome-to-triple helper for post-turn (`agentchat`) and post-part (`clusters`) reflection (§8.2). It stores
+/// what was checked and how it ended. Without a signal there is nothing to learn and nothing is stored.
+pub fn record_outcome_reflection(ctx: &Ctx, blob: &str, task: &str, signals: &[Signal]) {
+    let trigger = short(task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 120);
     if trigger.is_empty() {
         return;
     }
-    let fail = failure_detail.trim();
-    let (cause, rule) = if !ok || !fail.is_empty() {
-        if fail == "stopped" {
-            return;
-        }
-        let c: String = crate::backend::first_line(if fail.is_empty() { "step failed" } else { fail }).chars().take(160).collect();
-        let r: String = format!("verify preconditions before retrying: {}", c).chars().take(180).collect();
-        (c, r)
-    } else {
-        let line: String = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect();
-        if line.len() < 16 {
-            return;
-        }
-        ("completed cleanly".to_string(), line)
-    };
-    let _ = record_blob_reflection(ctx, blob, &trigger, &cause, &rule);
+    // The last result of the same check counts: a test that failed and passes after the fix passed.
+    let mut last: Vec<&Signal> = Vec::new();
+    for s in signals.iter().filter(|s| s.outcome != Outcome::Unknown) {
+        last.retain(|x| x.what != s.what);
+        last.push(s);
+    }
+    for s in last {
+        let cause = if s.outcome == Outcome::Passed { "passed" } else { "failed" };
+        let _ = record_blob_reflection(ctx, blob, &trigger, cause, &s.what, s.outcome);
+    }
+}
+
+/// Below this score (time-decayed utility plus 0.25 per query word) a node is not worth prompt space.
+const BLOB_MIN_SCORE: f64 = 0.75;
+/// Upper bound of the whole reflection block a prompt gets, header included.
+const BLOB_MAX_TOKENS: usize = 260;
+
+/// A promoted node of an older build never saw a real signal: it stays hidden until it has one.
+fn unproven_shared(t: &BlobTriple) -> bool {
+    t.scope == "shared" && t.passes == 0
 }
 
 /// Returns up to `k` highest-scoring Blob reflection triples visible to `blob` (its namespace plus `shared`),
-/// weighted by time-decayed utility and query token overlap.
+/// weighted by time-decayed utility and query token overlap. Only whole entries that fit the token cap come back.
 pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTriple> {
     let b = blob.trim().trim_start_matches('$').to_lowercase();
     let own_scope = format!("blob:{}", b);
@@ -2214,7 +2446,7 @@ pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTripl
         .collect();
     let mut scored: Vec<(f64, BlobTriple)> = load_blob_reflections(ctx)
         .into_iter()
-        .filter(|t| t.scope == own_scope || t.scope == "shared")
+        .filter(|t| (t.scope == own_scope || t.scope == "shared") && !unproven_shared(t))
         .map(|t| {
             let age_days = ts.saturating_sub(t.updated_at) as f64 / (DAY as f64);
             let decayed = t.utility * 0.99_f64.powf(age_days.max(0.0));
@@ -2223,9 +2455,23 @@ pub fn blob_top_k(ctx: &Ctx, blob: &str, query: &str, k: usize) -> Vec<BlobTripl
             let score = decayed + 0.25 * hits;
             (score, t)
         })
+        .filter(|(score, _)| *score >= BLOB_MIN_SCORE)
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.into_iter().take(k.clamp(1, 20)).map(|(_, t)| t).collect()
+    // The longest form a caller writes; the text is measured as one piece so rounding cannot add up.
+    let mut text = "Learned reflections (Master Graph):\n".to_string();
+    let mut out = Vec::new();
+    for (_, t) in scored {
+        if out.len() >= k.clamp(1, 20) {
+            break;
+        }
+        let next = format!("{}- [{}] {}: {} -> {}\n", text, t.scope, t.trigger, t.cause, t.rule);
+        if crate::clusters::estimate_tokens(&next) <= BLOB_MAX_TOKENS {
+            text = next;
+            out.push(t);
+        }
+    }
+    out
 }
 
 fn blob_nodes(ctx: &Ctx) -> Vec<Node> {
@@ -2234,7 +2480,7 @@ fn blob_nodes(ctx: &Ctx) -> Vec<Node> {
         .into_iter()
         .enumerate()
         .map(|(i, t)| {
-            let shared = t.scope == "shared";
+            let shared = t.scope == "shared" && !unproven_shared(&t);
             Node {
                 id: format!("blob:{}:{}", t.scope, i + 1),
                 title: t.trigger.clone(),
