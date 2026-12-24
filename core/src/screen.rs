@@ -1478,17 +1478,14 @@ pub fn append_browser_audit(
     }
 }
 
-fn matching_site_for_origin(ctx: &Ctx, actor: &Actor, origin_or_url: &str) -> Option<crate::vault::SiteDoc> {
+/// The vault site of a page. Its rules only forbid or ask, so they hold for every actor, also for a Blob that may not
+/// fill the login of this site (`fill_secret` checks that).
+fn matching_site_for_origin(origin_or_url: &str) -> Option<crate::vault::SiteDoc> {
     let host = url::Url::parse(origin_or_url.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))?;
-    // A Blob sees the sites it was given, the main chat of the person sees all.
-    let allowed_sites = (actor.kind == "agent" && !actor.name.is_empty()).then(|| crate::agents::vault_sites_of(ctx, &actor.name));
     let sites = crate::vault::list_sites_in(&crate::vault::vault_root()).ok()?;
-    sites.into_iter().find(|doc| {
-        allowed_sites.as_ref().is_none_or(|a| crate::vault::site_is_permitted(a, &doc.site))
-            && crate::vault::host_matches_allowed(&host, &doc.allowed_hosts)
-    })
+    sites.into_iter().find(|doc| crate::vault::host_matches_allowed(&host, &doc.allowed_hosts))
 }
 
 /// Parses `@x,y` coordinates emitted in ScreenCodec's confirmation reply (e.g. `clicked button1 @420,315 ...`).
@@ -1979,7 +1976,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if is_commit_click || unlabeled || bound {
                 let origin_check = current_address(ctx);
                 let site_doc = if !origin_check.is_empty() {
-                    matching_site_for_origin(ctx, actor, &origin_check)
+                    matching_site_for_origin(&origin_check)
                 } else {
                     None
                 };
@@ -2168,7 +2165,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let mut committed = None;
             if submit.is_some() || bound {
                 let origin = current_address(ctx);
-                let site = if origin.is_empty() { None } else { matching_site_for_origin(ctx, actor, &origin) };
+                let site = if origin.is_empty() { None } else { matching_site_for_origin(&origin) };
                 let draft = draft_of(actor);
                 let drafted = !draft.texts.is_empty() || !draft.uploads.is_empty();
                 let is_commit = submit.map(|(_, modified)| (site.is_some() || actor.autonomous) && (modified || drafted)).unwrap_or(false);
@@ -3308,16 +3305,24 @@ for line in sys.stdin:
             tool(&ctx, &json!({"action": "snapshot"})).unwrap();
             let said = tool(&ctx, &fill);
             assert!(said.as_ref().is_err_and(|e| e.contains("not allowed to use vault site")), "{:?}", said);
-            assert!(matching_site_for_origin(&ctx, &actor, "https://nosite-test.example/x").is_none());
         }
         {
             let actor = Actor::agent("wild", None);
             let _a = crate::cursor::enter(actor.clone());
             let said = tool(&ctx, &fill).unwrap();
             assert!(said.contains("Confirmation required"), "{}", said);
-            assert!(matching_site_for_origin(&ctx, &actor, "https://nosite-test.example/x").is_some());
         }
-        assert!(matching_site_for_origin(&ctx, &Actor::session("me"), "https://nosite-test.example/x").is_some(), "the main chat keeps all sites");
+        {
+            // The rules of the site hold for the Blob that may not fill its login.
+            let mut site = site;
+            site.policies.insert("bulk_engage".into(), "deny".into());
+            crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+            let actor = Actor::agent("bare", None);
+            let commit = Commit { action: "click", id: "e1", label: "Follow all", target: "Follow all", what: "click".into(), bulk: true, publish: false };
+            let page = "https://nosite-test.example/x";
+            let said = commit_gate(&ctx, &actor, "", &commit, "Follow all", page, matching_site_for_origin(page).as_ref(), true);
+            assert!(said.is_err_and(|e| e.contains("denies bulk engagement")));
+        }
         reset();
     }
 
