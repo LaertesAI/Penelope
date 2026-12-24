@@ -990,9 +990,149 @@ pub fn cli_add_in(
     Ok((md_path, sref))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The sites for the desktop window: rows without any secret value, save and delete
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn site_row(doc: &SiteDoc) -> Value {
+    json!({
+        "site": doc.site,
+        "display_name": doc.display_name,
+        "base_url": doc.base_url,
+        "account_handle": doc.account_handle,
+        "browser_mode": doc.browser_mode,
+        "allowed_hosts": doc.allowed_hosts,
+        "fields": doc.secrets.keys().collect::<Vec<_>>(),
+        "policies": doc.policies,
+    })
+}
+
+pub fn site_rows_in(vault_root: &Path) -> Vec<Value> {
+    list_sites_in(vault_root).unwrap_or_default().iter().map(site_row).collect()
+}
+
+/// One row per site: site, display_name, base_url, account_handle, browser_mode, allowed_hosts, the names of the stored
+/// secrets (`fields`) and policies. Never a secret value.
+pub fn site_rows() -> Vec<Value> {
+    site_rows_in(&vault_root())
+}
+
+fn check_base_url(base_url: &str) -> Result<url::Url, String> {
+    let refused = || "NOT saved. The address has to be https://... (http only for localhost or 127.0.0.1), without a user name or password in it.".to_string();
+    let u = url::Url::parse(base_url).map_err(|_| refused())?;
+    let host = u.host_str().filter(|h| !h.is_empty()).ok_or_else(refused)?;
+    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1"));
+    if !scheme_ok || !u.username().is_empty() || u.password().is_some() {
+        return Err(refused());
+    }
+    Ok(u)
+}
+
+/// Adds or edits a site. An empty value leaves what is stored; an empty `secret` stores no secret.
+pub fn save_site_in(
+    vault_root: &Path,
+    secret_dir: &Path,
+    slug: &str,
+    base_url: &str,
+    username: &str,
+    field: &str,
+    secret: &str,
+    browser_mode: &str,
+) -> Result<Value, String> {
+    let (slug, base_url, username, field) = (slug.trim(), base_url.trim(), username.trim(), field.trim());
+    if !valid_slug(slug) {
+        return Err(format!("NOT saved. Invalid site slug '{}'.", slug));
+    }
+    if (!field.is_empty() || !secret.is_empty()) && !valid_field(field) {
+        return Err(format!("NOT saved. Invalid secret field '{}'.", field));
+    }
+    if !matches!(browser_mode, "" | "embedded" | "attach") {
+        return Err("NOT saved. browser_mode is embedded or attach.".to_string());
+    }
+    if username.chars().any(char::is_control) {
+        return Err("NOT saved. The user name has control characters.".to_string());
+    }
+    let url = if base_url.is_empty() { None } else { Some(check_base_url(base_url)?) };
+    let mut doc = if site_path_in(vault_root, slug).exists() {
+        read_site_in(vault_root, slug)?
+    } else if url.is_some() {
+        SiteDoc::default_for(slug, base_url)
+    } else {
+        return Err("NOT saved. A new site needs its address.".to_string());
+    };
+    if let Some(u) = url {
+        doc.base_url = base_url.to_string();
+        let host = u.host_str().unwrap_or("").to_lowercase();
+        if !doc.allowed_hosts.contains(&host) {
+            doc.allowed_hosts.push(host);
+        }
+    }
+    if !browser_mode.is_empty() {
+        doc.browser_mode = browser_mode.to_string();
+    }
+    if !username.is_empty() {
+        doc.account_handle = username.to_string();
+    }
+    write_site_in(vault_root, &doc)?;
+    if !secret.is_empty() {
+        let user = Some(username).filter(|u| !u.is_empty());
+        cli_add_in(vault_root, secret_dir, slug, None, field, secret, None, None, user)?;
+    }
+    Ok(site_row(&read_site_in(vault_root, slug)?))
+}
+
+pub fn save_site(slug: &str, base_url: &str, username: &str, field: &str, secret: &str, browser_mode: &str) -> Result<Value, String> {
+    save_site_in(&vault_root(), &secret_store_dir(), slug, base_url, username, field, secret, browser_mode)
+}
+
+pub fn delete_secret_in(vault_root: &Path, secret_dir: &Path, slug: &str, field: &str) -> Result<(), String> {
+    if !valid_slug(slug) || !valid_field(field) {
+        return Err("NOT deleted. Invalid site slug or field.".to_string());
+    }
+    let (slug, field) = (slug.trim(), field.trim());
+    let mut map = load_secret_map_in(secret_dir)?;
+    let stored = map.remove(&format!("{}.{}", slug, field)).is_some();
+    if stored {
+        save_secret_map_in(secret_dir, &map)?;
+    }
+    let mut doc = read_site_in(vault_root, slug)?;
+    if doc.secrets.remove(field).is_some() {
+        write_site_in(vault_root, &doc)?;
+    } else if !stored {
+        return Err(format!("NOT deleted. Site '{}' has no secret '{}'.", slug, field));
+    }
+    Ok(())
+}
+
+pub fn delete_secret(slug: &str, field: &str) -> Result<(), String> {
+    delete_secret_in(&vault_root(), &secret_store_dir(), slug, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_rows_hold_no_secret_and_a_bad_address_or_slug_is_refused() {
+        let (v, s) = temp_dirs("rows");
+        let secret = "sehr-geheim-4711";
+        let row = save_site_in(&v, &s, "x-me", "https://x.com", "@me", "password", secret, "embedded").unwrap();
+        assert_eq!((row["account_handle"].as_str(), row["base_url"].as_str()), (Some("@me"), Some("https://x.com")));
+        let rows = serde_json::to_string(&site_rows_in(&v)).unwrap();
+        assert!(rows.contains("password") && !rows.contains(secret), "{}", rows);
+        // an edit without a secret keeps the stored one
+        save_site_in(&v, &s, "x-me", "", "", "", "", "attach").unwrap();
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap().as_deref(), Some(secret));
+        for bad in ["http://evil", "ftp://x.com", "https://u:p@x.com", "http://localhost.evil.com"] {
+            assert!(save_site_in(&v, &s, "other", bad, "", "", "", "").is_err(), "{}", bad);
+        }
+        assert!(save_site_in(&v, &s, "local", "http://127.0.0.1:8080", "", "", "", "").is_ok());
+        assert!(save_site_in(&v, &s, "../evil", "https://x.com", "", "", "", "").is_err());
+        assert!(save_site_in(&v, &s, "x-me", "", "", "../f", "a", "").is_err());
+        delete_secret_in(&v, &s, "x-me", "password").unwrap();
+        assert_eq!(get_secret_in(&s, "x-me", "password").unwrap(), None);
+        assert!(delete_secret_in(&v, &s, "x-me", "password").is_err());
+    }
 
     fn temp_dirs(tag: &str) -> (PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!(

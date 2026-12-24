@@ -9,7 +9,7 @@
 //! click) and takes requests; it has no command that sets a grant or an answer. Those are set only by the functions
 //! `grant` and `answer`, which the interface of the person calls in process.
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -26,7 +26,7 @@ static GRANT: Mutex<Option<Grant>> = Mutex::new(None);
 static REQUESTS: Mutex<Vec<(Request, Option<bool>)>> = Mutex::new(Vec::new());
 
 /// A risky click that waits for the person: who wants it, the code of ScreenCodec and what the click is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request {
     /// The folder name of the actor (`agent-scout1`, `session`).
     pub slug: String,
@@ -37,6 +37,24 @@ pub struct Request {
     /// ScreenCodec's reason for the risk (`risk word: pay`); the interface applies the same payment rule as the core.
     pub reason: String,
     pub summary: String,
+    /// The vault site of the page, and the account on it (`account_handle`).
+    pub site: String,
+    pub account: String,
+    /// `scheme://host` of the page.
+    pub origin: String,
+    /// The text that really went to the page, with its line breaks, at most `PREVIEW_CHARS`.
+    pub preview: String,
+    /// The bare filename of the first uploaded picture.
+    pub image: String,
+}
+
+/// The longest preview a request carries.
+pub const PREVIEW_CHARS: usize = 4000;
+
+/// The `post` line of the socket: six tab fields and one JSON object, which escapes tabs and line breaks.
+fn post_line(req: &Request) -> String {
+    let more = json!({"site": req.site, "account": req.account, "origin": req.origin, "preview": req.preview, "image": req.image});
+    format!("post\t{}\t{}\t{}\t{}\t{}\t{}\t{}", clean(&req.slug), clean(&req.code), clean(&req.label), clean(&req.risk), clean(&req.reason), clean(&req.summary), more)
 }
 
 fn now_s() -> u64 {
@@ -89,7 +107,10 @@ pub fn grant_left() -> Option<u64> {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// A click waits for the person. The interface shows it (`pending`) and answers with `answer`.
-pub fn post(req: Request) {
+pub fn post(mut req: Request) {
+    if let Some((at, _)) = req.preview.char_indices().nth(PREVIEW_CHARS) {
+        req.preview.truncate(at);
+    }
     let mut list = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     list.retain(|(r, _)| !(r.slug == req.slug && r.code == req.code));
     list.push((req, None));
@@ -126,8 +147,7 @@ fn forget(slug: &str, code: &str) {
 pub fn ask(req: &Request, seconds: u64) -> Option<bool> {
     let remote_parent = local_server_path().is_none() && std::env::var(SOCKET_ENV).map(|v| !v.is_empty()).unwrap_or(false);
     if remote_parent {
-        let line = format!("post\t{}\t{}\t{}\t{}\t{}\t{}", clean(&req.slug), clean(&req.code), clean(&req.label), clean(&req.risk), clean(&req.reason), clean(&req.summary));
-        remote(&line)?;
+        remote(&post_line(req))?;
     } else {
         post(req.clone());
     }
@@ -187,8 +207,12 @@ fn dispatch_line(line: &str) -> String {
     let parts: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
     match parts.as_slice() {
         ["grant"] => local_grant_left().unwrap_or(0).to_string(),
-        ["post", slug, code, label, risk, reason, summary] => {
-            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), reason: reason.to_string(), summary: summary.to_string() });
+        ["post", slug, code, label, risk, reason, summary, rest @ ..] if rest.len() <= 1 => {
+            // An older child sends six fields only.
+            let more: Value = rest.first().and_then(|r| serde_json::from_str(r).ok()).unwrap_or(Value::Null);
+            let field = |k: &str| more[k].as_str().unwrap_or("").to_string();
+            post(Request { slug: slug.to_string(), code: code.to_string(), label: label.to_string(), risk: risk.to_string(), reason: reason.to_string(), summary: summary.to_string(),
+                           site: field("site"), account: field("account"), origin: field("origin"), preview: field("preview"), image: field("image") });
             "ok".to_string()
         }
         ["take", slug, code] => match take_local(slug, code) {
@@ -347,7 +371,7 @@ mod tests {
         revoke();
         assert_eq!(grant_left(), None);
         // an answer needs a waiting click and comes only from `answer`
-        let req = Request { slug: "agent-x".into(), code: "111".into(), label: "x".into(), risk: "sending messages".into(), reason: String::new(), summary: "Send".into() };
+        let req = Request { slug: "agent-x".into(), code: "111".into(), label: "x".into(), risk: "sending messages".into(), reason: String::new(), summary: "Send".into(), ..Default::default() };
         assert!(!answer("agent-x", "111", true), "nothing waits yet");
         post(req.clone());
         assert_eq!(pending(), vec![req.clone()]);
@@ -355,6 +379,25 @@ mod tests {
         assert!(answer("agent-x", "111", false));
         assert_eq!(take_local("agent-x", "111"), Some(false));
         assert_eq!(take_local("agent-x", "111"), None, "an answer is taken once");
+        reset();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_draft_keeps_its_line_breaks_over_the_socket_and_an_old_line_still_parses() {
+        let s = crate::cursor::test_state("socket-draft");
+        reset();
+        let sock = serve_at(&s.dir.join("sock-draft").join("d.sock")).unwrap();
+        let req = Request { slug: "agent-x".into(), code: "111".into(), summary: "Post".into(), site: "x-me".into(), account: "@me".into(),
+                            origin: "https://x.com".into(), preview: "line one\nline\ttwo\n\nüber".into(), image: "cat.png".into(), ..Default::default() };
+        assert_eq!(remote_at(&sock, &post_line(&req)).unwrap().trim(), "ok");
+        assert_eq!(pending(), vec![req]);
+        reset();
+        assert_eq!(remote_at(&sock, "post\tagent-x\t222\tx\tr\t\tSend").unwrap().trim(), "ok");
+        assert_eq!((pending()[0].summary.as_str(), pending()[0].preview.as_str()), ("Send", ""));
+        reset();
+        post(Request { preview: "ä".repeat(PREVIEW_CHARS + 5), ..Default::default() });
+        assert_eq!(pending()[0].preview.chars().count(), PREVIEW_CHARS);
         reset();
     }
 

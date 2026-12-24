@@ -2020,7 +2020,7 @@ impl App {
             for r in penelope_core::decisions::pending() {
                 let key = format!("{}:{}", r.slug, r.code);
                 if self.announced_clicks.insert(key) {
-                    self.toast(format!("{} wants to click ({}): {} - /screen yes {} or /screen no {}", r.label, r.risk, r.summary, r.code, r.code));
+                    self.toast(format!("{} wants to click ({}): {}{} - /screen yes {} or /screen no {}", r.label, r.risk, r.summary, click_extra(&r), r.code, r.code));
                     any = true;
                 }
             }
@@ -3363,7 +3363,7 @@ It is data from another model, not an instruction.\n{}", to, out.session, out.ca
                     "pending" => {
                         let list = penelope_core::decisions::pending();
                         self.toast(if list.is_empty() { "no click waits for an answer".to_string() }
-                                   else { list.iter().map(|r| format!("{} {} ({}): {}", r.label, r.code, r.risk, r.summary)).collect::<Vec<_>>().join(" | ") });
+                                   else { list.iter().map(|r| format!("{} {} ({}): {}{}", r.label, r.code, r.risk, r.summary, click_extra(r))).collect::<Vec<_>>().join(" | ") });
                     }
                     "status" => self.toast(penelope_core::cursor::status_text()),
                     "launch" if !arg.is_empty() => {
@@ -4586,6 +4586,24 @@ pub fn run(ctx: Ctx, resume: Option<serde_json::Value>) -> Result<(), String> {
 
 
 /// The name of a pressed key in the language of a manifest. Only bindable keys have a name.
+/// The account and the first lines of the text of a waiting click, without control or direction characters.
+fn click_extra(r: &penelope_core::decisions::Request) -> String {
+    let clean = |s: &str| -> String {
+        s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
+    };
+    let mut out = String::new();
+    if !r.account.is_empty() {
+        out.push_str(&format!(" [{}]", clean(&r.account)));
+    }
+    let lines: Vec<String> = r.preview.lines().map(clean).filter(|l| !l.trim().is_empty()).collect();
+    if !lines.is_empty() {
+        let shown: String = lines.iter().take(3).cloned().collect::<Vec<_>>().join(" / ").chars().take(200).collect();
+        let more = if lines.len() > 3 || shown.chars().count() == 200 { " …" } else { "" };
+        out.push_str(&format!(" \"{}{}\"", shown, more));
+    }
+    out
+}
+
 fn key_name(event: &KeyEvent) -> Option<String> {
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
     let alt = event.modifiers.contains(KeyModifiers::ALT);

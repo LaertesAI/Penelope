@@ -295,7 +295,7 @@ Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find,
 Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
 Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
 Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+ScreenCodec & Vault: computer, screen, cursor, vault_list, vault_read, vault_note.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" }, triangle = triangle_section(ctx))
 }
 
@@ -304,6 +304,10 @@ ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = c
 struct Parse {
     result: Option<Value>,
     seen: String,
+    session_id: Option<String>,
+    step_in: u64,
+    step_cached: u64,
+    step_out: u64,
     step_max: u64,
     screen_used: bool,
     /// Calls of a ScreenCodec tool (the name starts with mcp__screencodec__).
@@ -376,20 +380,31 @@ impl Parse {
         if matches!(v["type"].as_str(), Some("assistant" | "stream_event" | "user")) {
             self.started = true;
         }
+        if let Some(sid) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+            self.session_id = Some(sid.to_string());
+        }
         match v["type"].as_str().unwrap_or("") {
             "assistant" => {
                 self.step_max = self.step_max.max(crate::autoroute::step_context(&v["message"]["usage"]));
                 if let Some(u) = v["message"]["usage"].as_object().filter(|u| !u.is_empty()) {
-                      let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
-                      if mid.is_empty() || !self.usage_ids.contains(&mid) {
-                          if !mid.is_empty() { self.usage_ids.push(mid); }
-                          let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                          let (input, output) = (n("input_tokens"), n("output_tokens"));
-                          let context = input + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                          self.session_tokens += input + n("cache_creation_input_tokens") + output;
-                          on(Event::Usage { context, output, session: self.session_tokens });
-                      }
-                  }
+                    let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
+                    if mid.is_empty() || !self.usage_ids.contains(&mid) {
+                        if !mid.is_empty() { self.usage_ids.push(mid); }
+                        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        let (input, cache_create, cache_read, output) = (
+                            n("input_tokens"),
+                            n("cache_creation_input_tokens"),
+                            n("cache_read_input_tokens"),
+                            n("output_tokens"),
+                        );
+                        self.step_in = self.step_in.saturating_add(input + cache_create);
+                        self.step_cached = self.step_cached.saturating_add(cache_read);
+                        self.step_out = self.step_out.saturating_add(output);
+                        let context = input + cache_read + cache_create;
+                        self.session_tokens += input + cache_create + output;
+                        on(Event::Usage { context, output, session: self.session_tokens });
+                    }
+                }
                 if self.mid_compact_limit > 0 && self.step_max >= self.mid_compact_limit {
                     self.mid_compact_hit = true;
                 }
@@ -638,7 +653,10 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         || std::env::var_os("PENELOPE_ASK_DIR").is_some()
         || ctx.cfg["screencodec"]["confirm"].as_bool() == Some(true)
         || !crate::decisions::pending().is_empty();
-    let direct_screen_ok = desktop == "off" && desktop_input == "off" && !interactive_confirm;
+    // An agent with vault sites must pass the commit gate of the `screen` tool, which raw ScreenCodec tools skip.
+    let turn = crate::cursor::current();
+    let vault_agent = turn.kind == "agent" && !crate::agents::vault_sites_of(ctx, &turn.name).is_empty();
+    let direct_screen_ok = desktop == "off" && desktop_input == "off" && !interactive_confirm && !vault_agent;
     if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen") && direct_screen_ok) {
         let args: Vec<String> = ctx.cfg["screencodec"]["args"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
         let actor = crate::cursor::current();
@@ -665,6 +683,9 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
             "PENELOPE_STATE_DIR": state_dir.to_string_lossy(),
             "PENELOPE_ACTOR": actor_json,
         });
+        if crate::screen::wants_visible_browser(ctx, &actor) {
+            env["SDL_MCP_SHOW"] = json!("1");
+        }
         if let Some(display) = &actor.display {
             let xdg = state_dir.join("virtual-xdg");
             let _ = std::fs::create_dir_all(&xdg);
@@ -1617,8 +1638,34 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         self.screen_used |= parse.screen_used;
         self.screen_missing = parse.screen_calls > 0 && !has_screen && note.is_empty();
-        result?;
+        if let Some(sid) = parse.session_id.as_ref() {
+            self.session = Some(sid.clone());
+        }
+        let record_partial_usage = |this: &mut Self, p: &Parse| {
+            if p.step_in > 0 || p.step_cached > 0 || p.step_out > 0 {
+                this.input_tokens += p.step_in;
+                this.cached_tokens += p.step_cached;
+                this.output_tokens += p.step_out;
+                if p.step_max > 0 {
+                    this.context_tokens = p.step_max;
+                }
+                crate::cost::record_cached(
+                    ctx,
+                    "lead",
+                    ctx.cfg["main"]["model"].as_str().unwrap_or(""),
+                    p.step_in,
+                    p.step_out,
+                    0,
+                    p.step_cached,
+                );
+            }
+        };
+        if let Err(e) = result {
+            record_partial_usage(self, &parse);
+            return Err(e);
+        }
         if self.cancel.load(Ordering::SeqCst) {
+            record_partial_usage(self, &parse);
             return Err("stopped".to_string());
         }
         // Mid-turn Auto-Compact at >= 80%: pause cleanly, summarize completed steps & files, drop context, and seamlessly continue!
@@ -1670,14 +1717,18 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let cont_note = "\n\n(Penelope automatically paused and compacted the conversation at 80% context to prevent context rot. The summary above contains everything already completed, decisions made, and files modified. Continue seamlessly with the remaining work without repeating finished steps.)";
             return self.claude_attempt_inner(ctx, user, stable, carried_ctx.trim(), on, cont_note, mid_compacts + 1);
         }
-        let v = parse.result.take().ok_or_else(|| {
-            let tail: String = parse.seen.chars().take(200).collect();
-            if tail.is_empty() {
-                "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
-            } else {
-                format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+        let v = match parse.result.take() {
+            Some(v) => v,
+            None => {
+                record_partial_usage(self, &parse);
+                let tail: String = parse.seen.chars().take(200).collect();
+                return Err(if tail.is_empty() {
+                    "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
+                } else {
+                    format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+                });
             }
-        })?;
+        };
         if let Some(s) = v["session_id"].as_str() {
             crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
             self.session = Some(s.to_string());
@@ -2156,14 +2207,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
+            let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
             if matches!(&out, Err(e) if e == "stopped") {
                 // The person stopped the turn: the request and the tool rounds that finished stay, so "continue" has
                 // something to continue. The files the tools changed are changed either way.
                 if let Some(kept) = stopped_turn(&mut partial, &kind) {
                     self.history.extend(kept);
-                    if let Some(id) = &self.session {
-                        crate::sessions::save_history(ctx, id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
-                    }
+                    crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
                     return out;
                 }
             }
@@ -4100,6 +4150,14 @@ done
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);
         assert!(servers.get("screencodec").is_some(), "without a policy file the server attaches as before");
+        std::fs::create_dir_all(&ctx.root).unwrap();
+        std::fs::write(ctx.root.join("agents.json"), r#"[{"name":"vaulted","vault_sites":["x"]},{"name":"plain"}]"#).unwrap();
+        for (name, direct) in [("vaulted", false), ("plain", true)] {
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent(name, None));
+            let (mut servers, mut allowed) = (json!({}), Vec::new());
+            extra_servers(&ctx, &mut servers, &mut allowed, true);
+            assert_eq!(servers.get("screencodec").is_some(), direct, "{}: {}", name, servers);
+        }
         with_policy(&mut ctx, &dir, company_rules());
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);
@@ -4140,5 +4198,32 @@ done
             .collect();
         assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "tools not sorted: {:?}", tool_names);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_parse_captures_session_id_and_step_tokens_before_stop() {
+        let mut p = Parse::default();
+        let mut seen = Vec::new();
+        p.feed(&json!({"type": "system", "subtype": "init", "session_id": "sess-abc-123", "mcp_servers": []}), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "session_id": "sess-abc-123",
+            "message": {
+                "usage": {"input_tokens": 1200, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 5000, "output_tokens": 420},
+                "content": [{"type": "text", "text": "working"}]
+            }
+        }), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 800, "cache_read_input_tokens": 6000, "output_tokens": 180},
+                "content": []
+            }
+        }), &mut |e| seen.push(e));
+        assert_eq!(p.session_id.as_deref(), Some("sess-abc-123"));
+        assert_eq!(p.step_in, 2300);
+        assert_eq!(p.step_cached, 11000);
+        assert_eq!(p.step_out, 600);
+        assert!(p.step_max >= 6500);
     }
 }

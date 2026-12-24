@@ -112,9 +112,9 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
         "worker" => &["read", "write", "edit", "multi_edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "memory_go", "memory_find", "memory_lookup",
                       "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "regex_extract", "diff_handles", "handle_show", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done", "skill",
-                      "team_read", "team_post", "agent_note", "agent_create", "agent_set_model", "mesh_request"],
+                      "team_read", "team_post", "agent_note", "agent_create", "agent_set_model", "mesh_request", "vault_list", "vault_read", "vault_note"],
         "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note", "agent_set_model", "mesh_request"],
-        "tool" => &["screen", "cursor", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree", "graph_locate", "nostos_fetch"],
+        "tool" => &["screen", "cursor", "vault_list", "vault_read", "vault_note", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree", "graph_locate", "nostos_fetch"],
         _ => &[],
     };
     // Every role that reads results may read an attachment of a result.

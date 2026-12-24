@@ -807,6 +807,7 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
                 name: "eval".into(), role: "orchestrator".into(), thinking: "high".into(), goal: prompt,
                 max_sub_agents: 2, max_parallel: 1, max_steps: task.max_steps.min(12), budget_eur: 0.0,
                 model: String::new(), verify: true, language: "en".into(), mcp: Vec::new(),
+                ..crate::agents::Spec::default()
             };
             crate::agents::run(ctx, &spec)
         }

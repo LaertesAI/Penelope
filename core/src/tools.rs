@@ -905,9 +905,10 @@ pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
         | "attachment_read" | "run_detail" | "fetch" | "web_search" | "research" | "session_search"
         | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "git_diff" | "lsp"
         | "pr_view" | "check" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
-        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" | "telemach_code" => true,
+        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" | "telemach_code"
+        | "vault_list" | "vault_read" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
-        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
+        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "origin" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
         "cursor" => args["click"].as_bool() != Some(true),
         _ => false,
     }
@@ -2728,6 +2729,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
         language: "en".into(),
         mcp: args["mcp"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect()).unwrap_or_default(),
+        ..crate::agents::Spec::default()
     };
     if spec.name.is_empty() {
         return "NOT started. The name is lower case letters, digits, - or _.".to_string();
@@ -2868,6 +2870,7 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         let spec = crate::agents::Spec {
             name, role: role.to_string(), thinking: "high".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
             budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
+            ..Default::default()
         };
         let shown = crate::agents::start_label(ctx, &spec).0;
         checked.push((spec, shown));

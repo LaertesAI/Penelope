@@ -1194,9 +1194,9 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // the display and without the release the old rule stays: a person must say yes. `launch`, `confirm` and the
         // capture keep the class `desktop` in every case.
         "screen" => match args["action"].as_str().unwrap_or("") {
-            "snapshot" | "tools" => None,
+            "snapshot" | "tools" | "origin" | "wait_human" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
-            "click" | "type" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
+            "click" | "type" | "insert_text" | "upload" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
             action => Some(Risk { class: "desktop", what: format!("screen {}", action) }),
         },
         "cursor" => (args["click"].as_bool() == Some(true) && crate::cursor::input_allowed(ctx, "").is_err())

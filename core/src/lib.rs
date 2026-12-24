@@ -158,6 +158,7 @@ pub mod tools;
 pub mod toolscan;
 pub mod toolsearch;
 pub mod triangle;
+pub mod vault;
 pub mod vet;
 pub mod webscout;
 pub mod weak;
