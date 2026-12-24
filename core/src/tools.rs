@@ -1428,6 +1428,46 @@ fn is_security_critical_path(path: &str) -> bool {
 }
 
 fn is_shell_code_write_bypass(cmd: &str) -> bool {
+    // `cp`/`mv`/`install` overwriting a source code file (destination is the last non-flag token),
+    // or `patch` / `git apply` mutating the working tree (read-only `--check`/`--stat` stay free).
+    let mutates_via_fs_or_patch = strip_heredoc_bodies(cmd)
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+        .any(|part| {
+            let seg = part.split('|').next().unwrap_or("");
+            let words: Vec<&str> = seg
+                .split_whitespace()
+                .skip_while(|w| w.contains('=') || matches!(*w, "env" | "command" | "time"))
+                .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+                .collect();
+            let Some(&head) = words.first() else { return false };
+            match head {
+                "cp" | "mv" | "install" => words[1..]
+                    .iter()
+                    .rev()
+                    .find(|w| !w.starts_with('-'))
+                    .is_some_and(|dst| is_code_file_path(dst)),
+                "patch" => !words[1..].iter().any(|w| matches!(*w, "--dry-run" | "-C" | "--check")),
+                "git" => {
+                    let mut iter = words[1..].iter().copied();
+                    let mut sub = None;
+                    while let Some(w) = iter.next() {
+                        match w {
+                            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => { iter.next(); }
+                            _ if w.starts_with('-') => {}
+                            _ => { sub = Some(w); break; }
+                        }
+                    }
+                    sub == Some("apply")
+                        && !words[1..].iter().any(|w| matches!(*w, "--check" | "--stat" | "--numstat" | "--summary"))
+                }
+                _ => false,
+            }
+        });
+    if mutates_via_fs_or_patch {
+        return true;
+    }
     let lower = cmd.to_ascii_lowercase();
     let mentions_code_ext = [".rs", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".css", ".html", ".rhai"]
         .iter()
@@ -1436,7 +1476,14 @@ fn is_shell_code_write_bypass(cmd: &str) -> bool {
         return false;
     }
     // A script that writes, or an edit in place, next to the name of a source file.
-    let script = ["sed -i", "sed --in-place", "perl -pi", "perl -i", "write_text(", "writefilesync(", "'w')", "\"w\")", "'a')", "\"a\")"];
+    let script = [
+        "sed -i", "sed --in-place", "perl -pi", "perl -i", "ruby -i", "awk -i",
+        "write_text(", "write_bytes(", "writefilesync(", "writefile(",
+        "'w')", "\"w\")", ", 'w'", ", \"w\"", ",'w'", ",\"w\"",
+        "'wt'", "\"wt\"", "'wb'", "\"wb\"", "'w+'", "\"w+\"", "'r+'", "\"r+\"",
+        "'a')", "\"a\")", ", 'a'", ", \"a\"", "mode='w", "mode=\"w",
+        "truncate ",
+    ];
     if script.iter().any(|s| lower.contains(s)) {
         return true;
     }
@@ -1448,6 +1495,33 @@ fn is_shell_code_write_bypass(cmd: &str) -> bool {
             let mut words = seg.split_whitespace();
             words.next() == Some("tee") && words.any(is_target)
         })
+}
+
+/// True when a shell command sleeps for >= 15 seconds (classic LLM polling loop like `sleep 225; ps ...` that
+/// burns wall-clock time and extra turns instead of using `agent_replies` / `job_read`).
+fn is_shell_sleep_polling(cmd: &str) -> bool {
+    strip_heredoc_bodies(cmd).split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")).any(|part| {
+        let seg = part.split('|').next().unwrap_or("");
+        let mut words = seg
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') || matches!(*w, "env" | "command" | "time"));
+        if words.next() != Some("sleep") {
+            return false;
+        }
+        let Some(arg) = words.next() else { return false };
+        let arg = arg.trim_matches(|c| c == '"' || c == '\'');
+        if let Some(n) = arg.strip_suffix('m').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 60.0 >= 15.0;
+        }
+        if let Some(n) = arg.strip_suffix('h').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 3600.0 >= 15.0;
+        }
+        if let Some(n) = arg.strip_suffix('d').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 86400.0 >= 15.0;
+        }
+        let secs = arg.strip_suffix('s').unwrap_or(arg).parse::<f64>().unwrap_or(0.0);
+        secs >= 15.0
+    })
 }
 
 fn is_shell_git_commit_bypass(cmd: &str) -> bool {
@@ -1485,7 +1559,9 @@ fn is_shell_file_read_only(cmd: &str) -> bool {
 }
 
 pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
-    if role != "lead" || crate::agents::depth() > 0 {
+    // Applies to both the top-level lead (depth 0) and subsystem orchestrator sub-agents (depth 1, role == "lead").
+    // Execution workers (role == "worker" or depth >= 2) edit their assigned files freely.
+    if role != "lead" || crate::agents::depth() > 1 {
         return None;
     }
     // Enforce KI-Cortex `/plan` or `/plan-fix` directive regardless of route mode:
@@ -1506,7 +1582,7 @@ pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_js
     let active = ctx.cfg["route"].as_str().unwrap_or("").eq_ignore_ascii_case("triangle")
         || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1");
     let harness_strict = active || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1");
-    if name == "run" && harness_strict {
+    if matches!(name, "run" | "job_start") && harness_strict {
         let cmd = args["command"].as_str().unwrap_or("");
         if is_shell_git_commit_bypass(cmd) {
             return Some(
@@ -1515,7 +1591,7 @@ pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_js
         }
         if active && is_shell_code_write_bypass(cmd) {
             return Some(
-                "NOT run (Triangle Protocol active). Modifying source files via shell (sed -i / heredoc / redirect / tee) is blocked while Triangle is selected. Use `telemach_code`, `triangle_build`, or a specialist Blob (`agent`) instead.".to_string(),
+                "NOT run (Triangle Protocol active). Modifying source files via shell (sed -i / heredoc / redirect / tee / cp / mv / patch / git apply) is blocked while Triangle is selected. Use `telemach_code`, `triangle_build`, or a specialist Blob (`agent`) instead.".to_string(),
             );
         }
         if is_shell_file_read_only(cmd) {
@@ -1523,9 +1599,14 @@ pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_js
                 "NOT run (Harness-First active). Reading/searching source files via shell cat/sed/head/tail/grep chains is blocked. Use `repo_map`, `graph_locate`, `nostos_fetch` or `scout` instead.".to_string(),
             );
         }
+        if is_shell_sleep_polling(cmd) {
+            return Some(
+                "NOT run (Anti-Sleep-Polling Guard). Do not waste minutes and turns with shell `sleep >= 15s` polling. Call `agent_replies` / `job_read` directly or continue independent work.".to_string(),
+            );
+        }
         // Duplicate-Run Guard: prevent wasting tokens/time by re-running the exact same test/build command
         // (even with `| tail` / `| grep` appended to bypass condensed output) when no files changed in between!
-        if !is_mutating_shell_command(cmd) {
+        if name == "run" && !is_mutating_shell_command(cmd) {
             let key = run_key(args);
             if !key.is_empty() {
                 if let Ok(st) = triangle_gate_state().lock() {
@@ -1857,6 +1938,12 @@ impl BoundedStream {
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
+/// Default wall-clock cap (seconds) for a shell command inside a subagent/worker when `run_timeout_secs` is unset.
+const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 600;
+/// Default silence/stall cap (seconds) for a shell command inside a subagent/worker before killing a hung child tree.
+const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
+/// Default overall wall-clock cap (seconds) for a background subagent thread (`worker_timeout_secs`, 0 = off).
+const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
 /// What a watched command left behind. `stopped` holds the reason when the harness killed it.
 pub struct Ran {
@@ -1869,8 +1956,21 @@ pub struct Ran {
 /// Runs a command to its end like `Command::output`, but watches it: a set cancel flag (the stop of the turn) or a
 /// run time above `timeout_secs` (0 means none) kills the command and every process it started. The output read until
 /// then comes back. The command starts in its own process group, so the kill reaches the children.
-pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<Ran, String> {
+pub fn run_watched(cmd: Command, timeout_secs: u64, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<Ran, String> {
+    run_watched_with_idle(cmd, timeout_secs, 0, cancel)
+}
+
+/// Like `run_watched`, plus an optional silence watchdog (`idle_timeout_secs > 0`): if neither stdout nor stderr
+/// emits a single byte for `idle_timeout_secs`, the hung process tree is killed cleanly. Active builds keep printing
+/// and are never interrupted.
+pub fn run_watched_with_idle(
+    mut cmd: Command,
+    timeout_secs: u64,
+    idle_timeout_secs: u64,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Ran, String> {
     use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
@@ -1879,7 +1979,9 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let pump = |pipe: Option<Box<dyn Read + Send>>| {
+    let started = std::time::Instant::now();
+    let last_output_ms = Arc::new(AtomicU64::new(0));
+    let pump = |pipe: Option<Box<dyn Read + Send>>, last_ms: Arc<AtomicU64>| {
         let buf = Arc::new(Mutex::new(BoundedStream::new()));
         let sink = buf.clone();
         let handle = std::thread::spawn(move || {
@@ -1887,14 +1989,14 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
             let mut chunk = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 { break; }
+                last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
             }
         });
         (buf, handle)
     };
-    let (out_buf, out_thread) = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let (err_buf, err_thread) = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let started = std::time::Instant::now();
+    let (out_buf, out_thread) = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), last_output_ms.clone());
+    let (err_buf, err_thread) = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), last_output_ms.clone());
     let (mut code, mut stopped) = (None, None);
     loop {
         match child.try_wait() {
@@ -1902,10 +2004,14 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
-        let why = if cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+        let elapsed = started.elapsed();
+        let idle_ms = (elapsed.as_millis() as u64).saturating_sub(last_output_ms.load(Ordering::Relaxed));
+        let why = if cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             Some("the turn was stopped.".to_string())
-        } else if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
+        } else if timeout_secs > 0 && elapsed.as_secs() >= timeout_secs {
             Some(format!("the command ran longer than {} seconds. To allow more, set \"run_timeout_secs\" in .penelope/config.json to a higher number of seconds (0 turns the limit off).", timeout_secs))
+        } else if idle_timeout_secs > 0 && idle_ms >= idle_timeout_secs.saturating_mul(1000) {
+            Some(format!("the command produced no output for {} seconds (stalled process killed). Raise \"worker_idle_timeout_secs\" in .penelope/config.json if a silent step needs longer.", idle_timeout_secs))
         } else {
             None
         };
@@ -1928,6 +2034,34 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         std::mem::replace(&mut *guard, BoundedStream::new()).into_bytes()
     };
     Ok(Ran { code, stdout: take(&out_buf), stderr: take(&err_buf), stopped })
+}
+
+/// Shared `CARGO_TARGET_DIR` for worker/subagent `cargo` runs so fresh git worktrees reuse compiled dependencies
+/// instead of cold-building 400+ crates from scratch (4-6 min per worker).
+pub(crate) fn shared_cargo_target_for_worker(ctx: &Ctx, cwd: &str, command: &str) -> Option<std::path::PathBuf> {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        return None;
+    }
+    let low = command.to_ascii_lowercase();
+    let uses_cargo = low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|w| w == "cargo");
+    if !uses_cargo {
+        return None;
+    }
+    let project = crate::git::project_dir(ctx);
+    let cwd_path = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    // Prefer an existing warm target directory matching the crate layout (e.g. src-tauri/target or project/target).
+    if cwd_path.file_name().and_then(|n| n.to_str()) == Some("src-tauri") {
+        let tauri_target = project.join("src-tauri").join("target");
+        if tauri_target.is_dir() {
+            return Some(tauri_target);
+        }
+    }
+    let proj_target = project.join("target");
+    if proj_target.is_dir() {
+        return Some(proj_target);
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(std::path::PathBuf::from(home).join(".cache").join("penelope").join("worker-target"))
 }
 
 pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
@@ -1970,8 +2104,21 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         cmd.current_dir(cwd);
     }
     crate::permissions::own_shell(ctx, &mut cmd);
-    let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
-    let out = match run_watched(cmd, limit, crate::modes::current_cancel()) {
+    let in_worker = crate::agents::depth() > 0;
+    if in_worker && !sandbox {
+        if let Some(target_dir) = shared_cargo_target_for_worker(ctx, cwd, command) {
+            let _ = fs::create_dir_all(&target_dir);
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
+    }
+    let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
+    let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
+    let idle_limit = if in_worker {
+        ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
+    } else {
+        ctx.cfg["run_idle_timeout_secs"].as_u64().unwrap_or(0)
+    };
+    let out = match run_watched_with_idle(cmd, limit, idle_limit, crate::modes::current_cancel()) {
         Ok(o) => o,
         Err(e) => return format!("the command could not start: {}", e),
     };
@@ -2617,7 +2764,7 @@ pub fn computer(ctx: &Ctx, task: &str, max_steps: usize) -> String {
 
 #[derive(Clone, Debug)]
 enum BgAgentStatus {
-    Running { goal: String },
+    Running { goal: String, started_at: std::time::Instant },
     Done { report: String, delivered: bool },
     Failed { error: String, delivered: bool },
 }
@@ -2640,9 +2787,10 @@ pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
             }
         }
         match st {
-            BgAgentStatus::Running { goal, .. } => {
+            BgAgentStatus::Running { goal, started_at } => {
                 let short_goal: String = goal.chars().take(120).collect();
-                lines.push(format!("[background agent '{name}'] status: running ({short_goal})"));
+                let secs = started_at.elapsed().as_secs();
+                lines.push(format!("[background agent '{name}'] status: running ({secs}s · {short_goal})"));
             }
             BgAgentStatus::Done { report, delivered } => {
                 if !*delivered || filter.is_some() {
@@ -2680,11 +2828,21 @@ fn default_agent_model(ctx: &Ctx, name: &str) -> String {
     if use_slot { "cloud-worker".to_string() } else { String::new() }
 }
 
+/// True when the current caller may spawn subagents/workers:
+/// - Depth 0 (top-level lead): may spawn subsystem sub-agents (`role: "orchestrator"`) or parallel workers.
+/// - Depth 1 with `role == "lead"` (a Triangle subsystem sub-agent): may spawn parallel workers (Depth 2).
+/// - Workers or Depth >= 2: cannot spawn further subagents (prevents runaway recursion & token burn).
+pub(crate) fn can_spawn_subagents() -> bool {
+    let d = crate::agents::depth();
+    d == 0 || (d == 1 && crate::route::current_role() == "lead")
+}
+
 /// Hands a goal to a named subagent. Runs asynchronously in the background by default (`wait: false`)
-/// so the orchestrator can keep working in parallel. A subagent cannot start another subagent.
+/// so the orchestrator can keep working in parallel. Top-level leads may spawn subsystem orchestrators or
+/// workers; a depth-1 orchestrator sub-agent may spawn depth-2 workers (capped at depth 2).
 pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
-    if crate::agents::depth() > 0 {
-        return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
+    if !can_spawn_subagents() {
+        return "NOT started. A worker (or depth-2 agent) cannot spawn further subagents. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
     let name = args["name"].as_str().unwrap_or("");
     let goal = args["goal"].as_str().unwrap_or("");
@@ -2697,9 +2855,13 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         if let Err(e) = crate::agents::agent_model(ctx, &explicit_model) { return e; }
     }
     let tri_active = triangle_on(ctx);
-    let default_role = if tri_active { "worker" } else { "orchestrator" };
+    let default_role = if tri_active || crate::agents::depth() >= 1 { "worker" } else { "orchestrator" };
     let default_thinking = if tri_active { "medium" } else { "high" };
-    let role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
+    let mut role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
+    // Depth-1 subsystem sub-agents always spawn execution workers at Depth 2 (no depth-3 chains).
+    if crate::agents::depth() >= 1 && matches!(role_str.as_str(), "orchestrator" | "lead") {
+        role_str = "worker".to_string();
+    }
     let thinking_str = args["thinking"].as_str()
         .or_else(|| args["effort"].as_str())
         .map(str::trim)
@@ -2781,18 +2943,41 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
         if matches!(map.get(&bg_name), Some(BgAgentStatus::Running { .. })) {
             return name_taken(&bg_name);
         }
-        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal });
+        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: std::time::Instant::now() });
     }
     let thread_name = bg_name.clone();
     let origin = crate::ask::thread_origin();
+    let parent_depth = crate::agents::depth();
+    let worker_timeout = bg_ctx.cfg["worker_timeout_secs"].as_u64().unwrap_or(DEFAULT_BG_WORKER_TIMEOUT_SECS);
     std::thread::spawn(move || {
         crate::ask::adopt_origin(origin);
+        let worker_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        if worker_timeout > 0 {
+            let wc = worker_cancel.clone();
+            let to = timed_out.clone();
+            std::thread::spawn(move || {
+                if done_rx.recv_timeout(std::time::Duration::from_secs(worker_timeout))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    to.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wc.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
-            match crate::agents::run_with_id(&bg_ctx, &spec, None, Some(run_id.clone())) {
-                Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
-                Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
-            }
+            crate::agents::with_depth(parent_depth, || {
+                match crate::agents::run_with_id(&bg_ctx, &spec, Some(&worker_cancel), Some(run_id.clone())) {
+                    Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
+                    Err(_) if timed_out.load(std::sync::atomic::Ordering::SeqCst) => BgAgentStatus::Failed {
+                        error: format!("worker timed out after {} seconds (watchdog stopped it). Narrow the scope or raise \"worker_timeout_secs\" in .penelope/config.json.", worker_timeout),
+                        delivered: false,
+                    },
+                    Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
+                }
+            })
         })) {
             Ok(status) => status,
             Err(payload) => {
@@ -2809,6 +2994,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
                 }
             }
         };
+        let _ = done_tx.send(());
         if let BgAgentStatus::Failed { error, .. } = &status {
             crate::agentlive::close_failed(&bg_ctx, &thread_name, &run_id, &spec.goal, error);
         }
@@ -2824,15 +3010,23 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
 /// Starts up to 12 named subagents at once, each in the background (`wait: false`). Every task is checked first: names,
 /// roles, goals, models. When one is wrong, none starts. The answer names each run id and the model that really runs.
 pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
-    if crate::agents::depth() > 0 {
-        return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
+    if !can_spawn_subagents() {
+        return "NOT started. A worker (or depth-2 agent) cannot spawn further subagents. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
-    let Some(tasks) = args["tasks"].as_array() else {
+    let parsed_tasks: Option<Vec<serde_json::Value>> = match &args["tasks"] {
+        serde_json::Value::Array(a) => Some(a.clone()),
+        serde_json::Value::String(s) if s.trim().starts_with('[') => {
+            serde_json::from_str::<serde_json::Value>(s.trim()).ok().and_then(|v| v.as_array().cloned())
+        }
+        _ => None,
+    };
+    let Some(tasks) = parsed_tasks else {
         return "NOT started. Give tasks: an array of 1 to 12 objects with name, goal and optional role and model.".to_string();
     };
     if tasks.is_empty() || tasks.len() > 12 {
         return format!("NOT started. tasks holds 1 to 12 entries, got {}.", tasks.len());
     }
+    let caller_depth = crate::agents::depth();
     let mut checked: Vec<(crate::agents::Spec, serde_json::Value)> = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
         let no = i + 1;
@@ -2843,7 +3037,10 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if checked.iter().any(|(s, _)| s.name == name) {
             return format!("NOT started. The name '{}' is in task {} twice; names must be unique.", name, no);
         }
-        let role = task["role"].as_str().unwrap_or(if triangle_on(ctx) { "worker" } else { "orchestrator" });
+        let mut role = task["role"].as_str().unwrap_or(if triangle_on(ctx) || caller_depth >= 1 { "worker" } else { "orchestrator" });
+        if caller_depth >= 1 && matches!(role, "orchestrator" | "lead") {
+            role = "worker";
+        }
         if !crate::agents::role_name_ok(role) {
             return format!("NOT started. Task {}: role is 2 to 32 lower case letters, digits, - or _.", no);
         }
@@ -3015,16 +3212,41 @@ fn branch_for_commit(dir: &std::path::Path, message: &str) -> Result<String, Str
 }
 
 pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str) -> String {
-    let files: Vec<String> = files.as_array().map(|a| a.iter().filter_map(|f| f.as_str().filter(|f| !f.trim().is_empty()).map(str::to_string)).collect()).unwrap_or_default();
-    if files.is_empty() || files.len() > 40 {
-        return "NOT committed. Name 1 to 40 files to stage.".to_string();
+    let parsed_files: Vec<String> = match files {
+        serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)).collect(),
+        serde_json::Value::String(s) if s.trim().starts_with('[') => serde_json::from_str::<serde_json::Value>(s.trim())
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    let staged_now = || -> Vec<String> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let commit_staged_only = parsed_files.is_empty() || (parsed_files.len() == 1 && parsed_files[0] == "--staged");
+    let files: Vec<String> = if commit_staged_only {
+        staged_now()
+    } else {
+        parsed_files
+    };
+    if files.is_empty() || files.len() > 200 {
+        return "NOT committed. Name 1 to 200 files to stage (or stage files first and pass `files: [\"--staged\"]`).".to_string();
     }
     let message = message.trim();
     let subject = message.lines().next().unwrap_or("").trim();
     if subject.len() < 3 || subject.len() > 200 || message.len() > 4000 {
         return "NOT committed. The first line must be 3 to 200 characters (total <= 4000).".to_string();
     }
-    let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
     let shown = files.iter().map(|f| format!("  {}", f)).collect::<Vec<_>>().join("\n");
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
         return "NOT committed. The mode is safe: a commit is a change. Switch with /mode auto.".to_string();
@@ -3041,21 +3263,25 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
         Ok(b) => b,
         Err(e) => return format!("NOT committed. main stays untouched and no branch could be created: {}", e),
     };
-    let mut add = Command::new("git");
-    add.arg("-C").arg(&dir).args(["add", "--"]).args(&files);
-    let add = match add.output() {
-        Ok(o) => o,
-        Err(e) => return format!("NOT committed. git could not start: {}", e),
-    };
-    if !add.status.success() {
-        return format!("NOT committed. git add failed: {}", guard(ctx, &String::from_utf8_lossy(&add.stderr)).trim().chars().take(300).collect::<String>());
+    if !commit_staged_only {
+        let mut add = Command::new("git");
+        add.arg("-C").arg(&dir).args(["add", "-A", "--"]).args(&files);
+        let add = match add.output() {
+            Ok(o) => o,
+            Err(e) => return format!("NOT committed. git could not start: {}", e),
+        };
+        if !add.status.success() {
+            return format!("NOT committed. git add failed: {}", guard(ctx, &String::from_utf8_lossy(&add.stderr)).trim().chars().take(300).collect::<String>());
+        }
     }
     let mut commit = Command::new("git");
     commit.arg("-C").arg(&dir).args(["commit", "-m", message]);
     if let Some(line) = crate::git::trailer(&ctx.cfg) {
         commit.args(["-m", &line]);          // the co-author line of Penelope (config git.coauthor), as the hosts read it
     }
-    commit.arg("--").args(&files);
+    if !commit_staged_only {
+        commit.arg("--").args(&files);
+    }
     let out = match commit.output() {
         Ok(o) => o,
         Err(e) => return format!("NOT committed. git could not start: {}", e),
@@ -3064,13 +3290,20 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
     if !out.status.success() {
         return format!("NOT committed. {}", text.lines().map(str::trim).filter(|l| !l.is_empty()).take(6).collect::<Vec<_>>().join(" | ").chars().take(400).collect::<String>());
     }
+    let leftover = staged_now();
+    let leftover_note = if leftover.is_empty() {
+        String::new()
+    } else {
+        format!("\nNote: {} other staged file(s) remain in the index (commit with files: [\"--staged\"] if intended): {}",
+            leftover.len(), leftover.iter().take(10).cloned().collect::<Vec<_>>().join(", "))
+    };
     let hash = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--short", "HEAD"]).output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let said_branch = if branch.is_empty() { String::new() } else { format!(" on the new branch {} (main untouched). Next: push the branch and open the pull request.", branch) };
     if hash.is_empty() {
-        format!("committed {} files{}. Not pushed.\n{}", files.len(), said_branch, shown)
+        format!("committed {} files{}. Not pushed.\n{}{}", files.len(), said_branch, shown, leftover_note)
     } else {
-        format!("committed {} files as {}{}. Not pushed.\n{}", files.len(), hash, said_branch, shown)
+        format!("committed {} files as {}{}. Not pushed.\n{}{}", files.len(), hash, said_branch, shown, leftover_note)
     }
 }
 
@@ -3245,7 +3478,56 @@ mod tests {
         assert!(String::from_utf8_lossy(&log.stdout).contains("first commit"));
         assert!(git_commit(&ctx, &serde_json::json!([]), "empty", &dir.to_string_lossy()).starts_with("NOT committed"));
         assert!(git_commit(&ctx, &serde_json::json!(["a.txt"]), "", &dir.to_string_lossy()).starts_with("NOT committed"));
+        // Staged deletion + leftover index reporting + `--staged` commit
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        fs::write(dir.join("c.txt"), "three\n").unwrap();
+        git(&["add", "b.txt", "c.txt"]).unwrap();
+        let partial = git_commit(&ctx, &serde_json::json!(["b.txt"]), "add b only", &dir.to_string_lossy());
+        assert!(partial.starts_with("committed 1 files as "), "{partial}");
+        assert!(partial.contains("other staged file(s) remain in the index") && partial.contains("c.txt"), "{partial}");
+        let staged = git_commit(&ctx, &serde_json::json!(["--staged"]), "commit remaining staged", &dir.to_string_lossy());
+        assert!(staged.starts_with("committed 1 files as "), "{staged}");
+        assert!(!staged.contains("remain in the index"), "{staged}");
+        fs::remove_file(dir.join("b.txt")).unwrap();
+        let deleted = git_commit(&ctx, &serde_json::json!(["b.txt"]), "delete b cleanly", &dir.to_string_lossy());
+        assert!(deleted.starts_with("committed 1 files as "), "{deleted}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_idle_watchdog_kills_silent_hung_command_and_shared_cargo_target_resolves() {
+        let ran = run_watched_with_idle(crate::platform::shell("sleep 10"), 30, 1, None).unwrap();
+        assert!(ran.stopped.as_deref().unwrap_or("").contains("no output for 1 seconds"), "{:?}", ran.stopped);
+        let dir = std::env::temp_dir().join(format!("penelope-worker-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            let resolved = shared_cargo_target_for_worker(&ctx, "/tmp/wt", "cargo test --lib");
+            assert_eq!(resolved, Some(dir.join("target")));
+            assert_eq!(shared_cargo_target_for_worker(&ctx, "/tmp/wt", "node --test"), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_hierarchy_allows_depth1_orchestrator_to_spawn_workers_but_caps_at_depth2() {
+        assert!(can_spawn_subagents(), "depth 0 lead can spawn");
+        crate::agents::with_depth(1, || {
+            crate::route::with_role("lead", || {
+                assert!(can_spawn_subagents(), "depth 1 subsystem orchestrator (lead) can spawn parallel workers");
+            });
+            crate::route::with_role("worker", || {
+                assert!(!can_spawn_subagents(), "depth 1 worker cannot spawn further subagents");
+            });
+        });
+        crate::agents::with_depth(2, || {
+            crate::route::with_role("lead", || {
+                assert!(!can_spawn_subagents(), "depth 2 is hard-capped");
+            });
+        });
     }
 
     #[test]
@@ -4072,12 +4354,17 @@ mod tests {
         assert!(is_security_critical_path("core/src/gates.rs") && is_security_critical_path("core/src/permissions.rs"));
         // 7h. shell rules: what they stop and what they leave alone
         let run = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": cmd})).is_some();
+        let job = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "job_start", &json!({"command": cmd})).is_some();
         for cmd in ["cat src/a.rs; ls -la", "cargo build && cat src/a.rs", "grep -rn foo src", "echo x>src/a.rs", "echo x | tee src/a.rs",
-                    "git -C repo commit -m x", "git -c user.name=a commit -m x", "python3 -c \"open('a.py','w').write('x')\""] {
-            assert!(run(cmd), "must be blocked: {}", cmd);
+                    "git -C repo commit -m x", "git -c user.name=a commit -m x", "python3 -c \"open('a.py','w').write('x')\"",
+                    "cp /tmp/hack.rs src/a.rs", "mv /tmp/hack.js ui/app.js", "patch -p1 < /tmp/a.patch", "git apply /tmp/a.patch",
+                    "sleep 225; ps -eo pid,args", "sleep 30 && echo done", "sleep 2m"] {
+            assert!(run(cmd), "run must be blocked: {}", cmd);
+            assert!(job(cmd), "job_start must be blocked: {}", cmd);
         }
         for cmd in ["tail -50 /tmp/build.log", "cat /proc/cpuinfo", "node --check ui/a.js > /tmp/out.txt", "git diff -- src/a.rs > /tmp/a.patch",
-                    "cargo test 2>&1 | grep FAILED", "git log --grep \"git commit\"", "git commit-tree HEAD", "node --check ui/a.js 2>/dev/null"] {
+                    "cargo test 2>&1 | grep FAILED", "git log --grep \"git commit\"", "git commit-tree HEAD", "node --check ui/a.js 2>/dev/null",
+                    "cp src/a.rs /tmp/a.rs.bak", "git apply --check /tmp/a.patch", "patch --dry-run -p1 < /tmp/a.patch", "sleep 2 && curl http://127.0.0.1:8080"] {
             assert!(!run(cmd), "must be free: {}", cmd);
         }
         // 7j. only the filters at the end are dropped from the key

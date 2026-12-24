@@ -61,10 +61,27 @@ impl Drop for McpGuard {
 
 pub(crate) struct DepthGuard;
 
-/// Counts one open agent run on this thread until the guard drops. A subagent cannot start another subagent.
+/// Counts one open agent run on this thread until the guard drops.
 pub(crate) fn depth_guard() -> DepthGuard {
     DEPTH.with(|d| d.set(d.get() + 1));
     DepthGuard
+}
+
+/// Runs `f` with the caller's nesting depth inherited on a worker thread (so Depth 1 -> Depth 2 stays bounded).
+pub fn with_depth<T>(parent_depth: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = DEPTH.with(|d| {
+        let old = d.get();
+        d.set(parent_depth);
+        old
+    });
+    let _restore = Restore(prev);
+    f()
 }
 
 /// The guard that limits the MCP servers of a run to `list`. An empty list allows every server.
@@ -1942,8 +1959,13 @@ pub fn waves(steps: &[Step], max_parallel: usize) -> Vec<Vec<usize>> {
 /// always writes the plan and the report.
 pub fn plan(spec: &Spec) -> Vec<Step> {
     if spec.role == "worker" || spec.role == "judge" {
+        let text = if spec.role == "worker" {
+            format!("Execute ONLY your assigned task list on the specified files. Do NOT write new tests or build custom test harnesses/benchmarks unless explicitly requested. Run only fast standard gate checks (syntax/compile or existing targeted module test, never full-suite reruns) and report changed files + concise evidence: {}", spec.goal)
+        } else {
+            format!("Verify the integrated changes against the goal using the project's tests/checks. Answer PASS or FAIL with concrete evidence: {}", spec.goal)
+        };
         return vec![Step { name: if spec.role == "worker" { "work" } else { "check" }.to_string(),
-                            role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal), needs: Vec::new() }];
+                            role: if spec.role == "worker" { "worker" } else { "judge" }, text, needs: Vec::new() }];
     }
     if spec.role != "orchestrator" && spec.role != "lead" {
         // Dynamically created specialist role (e.g. tester, researcher, security-auditor, ui-reviewer):
@@ -1951,19 +1973,19 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
         return vec![Step {
             name: spec.role.clone(),
             role: "worker",
-            text: format!("[Specialist role: {}] Do exactly this and report the evidence: {}", spec.role, spec.goal),
+            text: format!("[Specialist role: {}] Execute ONLY this focused task list (no unsolicited test suites or benchmarks) and report concise evidence: {}", spec.role, spec.goal),
             needs: Vec::new(),
         }];
     }
-    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal), needs: Vec::new() }];
+    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect this subsystem and break it into file-disjoint task lists. Do NOT write large code edits yourself — delegate implementation to parallel workers (agents_spawn with role=\"worker\") in one wave, each with its concrete task list (standard gate check only, no custom new tests). Goal: {}", spec.goal), needs: Vec::new() }];
     let room = spec.max_sub_agents;
     if room >= 1 {
-        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
+        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Execute ONLY the assigned task list for this goal. Do NOT write new tests or custom benchmarks unless explicitly asked; run only the fast standard gate check (compile/syntax or existing targeted check) and report changed files + output. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
     }
     if spec.verify && room >= 2 {
         steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["work".to_string()] });
     }
-    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
+    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Inspect the integrated result and judge verdict, then report concisely what changed, which files were touched, what passed and what remains open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
         let report = steps.pop().unwrap();
         steps.truncate(spec.max_steps.saturating_sub(1));
@@ -2279,7 +2301,7 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
 
 /// The order of the judge step, of a plan run and of a chat turn of an agent with `verify`.
 pub(crate) fn check_text(goal: &str) -> String {
-    format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", goal)
+    format!("Testing/Judge pass: verify the workers' integrated changes against the goal and the project's tests/checks. Answer PASS or FAIL with concrete evidence. Goal: {}", goal)
 }
 
 /// `free_task` with a stop flag; returns the token counts too.
@@ -3603,16 +3625,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A subagent cannot start agents, and the parallel width follows the setting and the governor, never above 12.
+    /// A worker at depth 2 cannot start agents, and the parallel width follows the setting and the governor, never above 12.
     #[test]
     fn a_subagent_cannot_spawn_and_the_width_stays_within_the_setting() {
         let mock = par_mock(1);
         let (dir, mut ctx) = par_ctx("width", mock.addr);
-        {
-            let _inside = super::depth_guard();
+        super::with_depth(2, || {
             let refused = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "x1", "goal": "look at it"}]}));
             assert!(refused.starts_with("NOT started") && refused.contains("subagent"), "{refused}");
-        }
+        });
         let places = crate::governor::limits(&ctx.cfg).agents.max(1);
         assert_eq!(super::parallel_limit(&ctx, 6, false), 6.min(places));
         assert_eq!(super::parallel_limit(&ctx, 40, false), 6.min(places), "the standard cap is 6");

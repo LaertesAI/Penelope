@@ -203,6 +203,17 @@ pub fn euro_for(ctx: &Ctx, model: &str, tokens_in: u64, tokens_out: u64) -> Opti
     Some((tokens_in as f64 * i + tokens_out as f64 * o) / 1_000_000.0 * rate)
 }
 
+/// The euro one call or turn costs including prompt-cache reads, using the same pricing and `cache_read_factor`
+/// as `row_eur`. Returns `0.0` when `model` has no price configured.
+pub fn euro_for_cached(ctx: &Ctx, model: &str, uncached_in: u64, out: u64, cache_read: u64) -> f64 {
+    let Some((i, o)) = price(ctx, model) else {
+        return 0.0;
+    };
+    let rate = ctx.cfg["eur_per_usd"].as_f64().unwrap_or(0.92);
+    let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or_else(|| cache_read_factor(model));
+    (uncached_in as f64 * i + out as f64 * o + cache_read as f64 * i * factor) / 1_000_000.0 * rate
+}
+
 /// The hard limit of one whole session in euro. 0 means no limit.
 pub fn session_budget(ctx: &Ctx) -> f64 {
     ctx.cfg["session_budget_eur"].as_f64().unwrap_or(0.0).max(0.0)

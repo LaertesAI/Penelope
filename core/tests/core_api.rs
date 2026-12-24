@@ -245,7 +245,7 @@ fn the_panel_settings_read_with_defaults_and_save_to_the_config_a_desktop_shares
     let first = api::panel_json(&ctx);
     assert_eq!((first["open"].clone(), first["side"].clone(), first["width"].clone()), (json!(true), json!("right"), json!(34)));
     assert_eq!(first["order"].as_array().unwrap().len(), 9);
-    assert_eq!(first["sections"]["subagents"], true);
+    assert_eq!((first["sections"]["plan"].clone(), first["sections"]["subagents"].clone()), (json!(true), json!(false)));
     assert_eq!(first["collapsed"], json!([]));
     api::panel_save(&mut ctx, &json!({"side": "left", "collapsed": ["plan", "memory"], "sections": {"routed": false}})).unwrap();
     let saved = api::panel_json(&api::load(&dir));
