@@ -378,6 +378,15 @@ fn race(work: Work, line: Vec<(String, Value, f64)>, wait: fn(f64) -> Duration, 
     }
 }
 
+/// The call of one model as the threads of a race run it.
+fn billed(ctx: &Ctx, ask: impl Fn(Value) -> Result<CompletionResponse, String> + Send + Sync + 'static) -> Arc<dyn Fn(Value) -> Result<CompletionResponse, String> + Send + Sync> {
+    let to = crate::triangle::backend::BillTo { ctx: ctx.clone(), role: "worker", run: crate::ask::origin() };
+    Arc::new(move |cfg| {
+        crate::triangle::backend::bill_this_thread(to.clone());
+        ask(cfg)
+    })
+}
+
 impl LtpInferenceBackend for Market<'_> {
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
         let strong = req.role == TriangleRole::CloudWorker;
@@ -395,7 +404,7 @@ impl LtpInferenceBackend for Market<'_> {
         }
         line.truncate(4);
         let (ctx, sent) = (self.ctx.clone(), req.clone());
-        let (name, r) = race(self.work, line, patience, self.stop.as_deref(), Arc::new(move |cfg| call(&ctx, cfg, &sent)))?;
+        let (name, r) = race(self.work, line, patience, self.stop.as_deref(), billed(self.ctx, move |cfg| call(&ctx, cfg, &sent)))?;
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         if !used.contains(&name) { used.push(name); }
         Ok(r)
@@ -517,6 +526,37 @@ mod tests {
 
     fn said(text: &str) -> Result<CompletionResponse, String> {
         Ok(CompletionResponse { text: text.into(), finish_reason: "stop".into(), in_tokens: 1, out_tokens: 1, latency_ms: 1, is_local: false })
+    }
+
+    #[test]
+    fn the_late_model_of_a_race_is_booked_to_its_own_build() {
+        let _lock = crate::triangle::backend::CLI_USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let project = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!("penelope-race-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Ctx { root: dir, cfg: json!({}) }
+        };
+        let (one, two) = (project("one"), project("two"));
+        let (done, late_done) = std::sync::mpsc::channel();
+        let done = Mutex::new(done);
+        let ask = billed(&one, move |cfg| {
+            let slow = cfg == json!("slow");
+            std::thread::sleep(Duration::from_millis(if slow { 400 } else { 50 }));
+            crate::triangle::backend::note_claude_cli_usage(if slow { "late-model" } else { "fast-model" }, 100, 10, 0);
+            if slow { let _ = done.lock().unwrap().send(()); }
+            said("x")
+        });
+        let line = vec![("slow".to_string(), json!("slow"), 1.0), ("fast".to_string(), json!("fast"), 1.0)];
+        race(Work::Code, line, |_| Duration::from_millis(10), None, ask).unwrap();
+        crate::triangle::backend::book_claude_cli_usage(&one, "worker");
+        late_done.recv_timeout(Duration::from_secs(5)).unwrap();
+        crate::triangle::backend::book_claude_cli_usage(&two, "worker");
+        let booked = |ctx: &Ctx| std::fs::read_to_string(ctx.root.join("usage.json")).unwrap_or_default();
+        let first: Value = serde_json::from_str(&booked(&one)).unwrap();
+        let calls = |model: &str| first["models"].as_object().unwrap().values().filter(|r| r["model"] == model).map(|r| r["calls"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!((calls("fast-model"), calls("late-model")), (1, 1), "{}", first);
+        assert!(!booked(&two).contains("-model"), "{}", booked(&two));
     }
 
     #[test]
