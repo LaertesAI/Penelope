@@ -396,9 +396,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_draft_keeps_its_line_breaks_over_the_socket_and_an_old_line_still_parses() {
-        let s = crate::cursor::test_state("socket-draft");
+        let s = crate::cursor::test_state("draft");
         reset();
-        let sock = serve_at(&s.dir.join("sock-draft").join("d.sock")).unwrap();
+        let sock = serve_at(&s.dir.join("sd").join("d.sock")).unwrap();
         let req = Request { slug: "agent-x".into(), code: "111".into(), summary: "Post".into(), site: "x-me".into(), account: "@me".into(),
                             origin: "https://x.com".into(), preview: "line one\nline\ttwo\n\nüber".into(), image: "cat.png".into(), ..Default::default() };
         assert_eq!(remote_at(&sock, &post_line(&req)).unwrap().trim(), "ok");
