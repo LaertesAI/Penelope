@@ -231,6 +231,8 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "agent_set_model" => crate::agentchat::tool_set_model(ctx, a),
         "agent_note" => crate::agentchat::tool_note(ctx, a),
         "team_create" => crate::teams::tool_create(ctx, a),
+        "team_add" => crate::teams::tool_add(ctx, a),
+        "team_remove" => crate::teams::tool_remove(ctx, a),
         "mesh_request" => crate::agentchat::tool_mesh_request(ctx, a),
         "team_post" => crate::teams::tool_post(ctx, a),
         "team_read" => crate::teams::tool_read(ctx, a).map(|t| tools::guard(ctx, &t)),
@@ -336,6 +338,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "workflow_new" => Ok(crate::workflows::new_tool(ctx, a)),
         "workflow_run" => Ok(crate::workflows::run_tool(ctx, a)),
         "session_search" => Ok(tools::session_search(ctx, &s("query"), n("limit"))),
+        "sessions_list" => Ok(tools::sessions_list(ctx, n("limit"))),
         "http_request" => Ok(tools::http_request(ctx, a)),
         "json_query" if a["handle"].as_str().is_some_and(|h| !h.is_empty()) => crate::handles::json_query(ctx, &s("handle"), &s("pointer")),
         "json_query" if s("path").is_empty() => Err("json_query needs a path or a handle".to_string()),
@@ -1067,9 +1070,90 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
     }
 }
 
+fn parse_env_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return list.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+    }
+    trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// Hydrates per-Blob security boundaries (`PENELOPE_MCP_ALLOW`, `PENELOPE_MCP_BLOCK`,
+/// `PENELOPE_BLOB_WORKSPACE`, `PENELOPE_BLOB_EXTRA_DIRS`, `PENELOPE_BLOB_ACTOR`) on MCP child startup
+/// so Claude-CLI Blobs cannot bypass folder confinement, connector allow/blocklists, or Vault actor checks.
+struct BlobEnvGuards {
+    _mcp_allow: Option<crate::agents::McpGuard>,
+    _mcp_block: Option<crate::agents::McpBlockGuard>,
+    _blob_scope: Option<crate::files::BlobScopeGuard>,
+    _actor: Option<crate::cursor::ActorGuard>,
+}
+
+fn hydrate_blob_env() -> BlobEnvGuards {
+    let mcp_allow = std::env::var("PENELOPE_MCP_ALLOW")
+        .ok()
+        .map(|raw| {
+            std::env::remove_var("PENELOPE_MCP_ALLOW");
+            parse_env_list(&raw)
+        })
+        .filter(|list| !list.is_empty())
+        .map(|list| crate::agents::mcp_guard(&list));
+    let mcp_block = std::env::var("PENELOPE_MCP_BLOCK")
+        .ok()
+        .map(|raw| {
+            std::env::remove_var("PENELOPE_MCP_BLOCK");
+            parse_env_list(&raw)
+        })
+        .filter(|list| !list.is_empty())
+        .map(|list| crate::agents::mcp_block_guard(&list));
+    let blob_actor_name = std::env::var("PENELOPE_BLOB_ACTOR")
+        .ok()
+        .map(|raw| {
+            std::env::remove_var("PENELOPE_BLOB_ACTOR");
+            raw.trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let actor = blob_actor_name.as_ref().map(|name| {
+        let display = crate::cursor::current().display;
+        crate::cursor::enter(crate::cursor::Actor::agent(name, display))
+    });
+    let blob_ws = std::env::var("PENELOPE_BLOB_WORKSPACE")
+        .ok()
+        .map(|raw| {
+            std::env::remove_var("PENELOPE_BLOB_WORKSPACE");
+            raw.trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let blob_extras: Vec<std::path::PathBuf> = std::env::var("PENELOPE_BLOB_EXTRA_DIRS")
+        .ok()
+        .map(|raw| {
+            std::env::remove_var("PENELOPE_BLOB_EXTRA_DIRS");
+            parse_env_list(&raw).into_iter().map(std::path::PathBuf::from).collect()
+        })
+        .unwrap_or_default();
+    let blob_scope = blob_ws.map(|ws| {
+        let who = blob_actor_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("blob");
+        crate::files::enter_blob_scope(who, std::path::Path::new(&ws), &blob_extras)
+    });
+    BlobEnvGuards {
+        _mcp_allow: mcp_allow,
+        _mcp_block: mcp_block,
+        _blob_scope: blob_scope,
+        _actor: actor,
+    }
+}
+
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
     crate::livesteer::claim();
+    let _blob_guards = hydrate_blob_env();
     // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
     if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
         if !path.trim().is_empty() {

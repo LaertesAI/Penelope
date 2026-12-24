@@ -1186,7 +1186,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             (!reads).then(|| Risk { class: "mcp_action", what: format!("{} on {}", tool, arg(args, "server")) })
         }
         "skill_new" | "tool_new" | "cluster_profile" | "plugin_new" | "mod_new" | "factory_new" | "app_new" | "agent_create"
-            | "agent_configure" | "agent_set_model" | "team_create" | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if n.is_empty() { arg(args, "target") } else { n } }) }),
+            | "agent_configure" | "agent_set_model" | "team_create" | "team_add" | "team_remove" | "mcp_install" | "plugin_install" | "workflow_new" => Some(Risk { class: "install", what: format!("{} {}", name, { let n = arg(args, "name"); if !n.is_empty() { n } else if !arg(args, "team").is_empty() { arg(args, "team") } else { arg(args, "target") } }) }),
         // The decision for input on a screen: the click, typing, key and scroll actions on the agent's own virtual display,
         // or under the person's release of the cursor, are no TaintedSink. Outside text can steer the model, but not the
         // gate that matters on a screen: ScreenCodec asks for a code on every risky click (payment, transfer, messages),
@@ -1312,7 +1312,7 @@ pub fn level_of(ctx: &Ctx, name: &str, args: &Value) -> u8 {
         }
         // The text of a handle enters the context here, at the integrity the handle carries; a refused handle shows nothing.
         "handle_show" => crate::handles::shown_level(ctx, args),
-        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "computer" | "agent" | "agents_spawn" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
+        "web_search" | "research" | "deep_research" | "skill" | "session_search" | "sessions_list" | "computer" | "agent" | "agents_spawn" | "hand_off" | "cluster_ask" | "cluster_dump" | "cluster_status" | "cluster_tail"
         | "mcp_servers" => 0,
         // Messages of teams and answers of agents are model output: outside text for whoever reads them.
         "team_read" | "agent_replies" => 0,

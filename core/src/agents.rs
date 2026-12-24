@@ -22,6 +22,8 @@ thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The MCP servers a run may call. None means every server the plugins allow.
     static MCP_ALLOW: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// MCP servers explicitly blocked for this run. Blocklist ALWAYS wins over allowlist.
+    static MCP_BLOCK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs a block with a list of MCP servers. The list is passed from the lead to the worker and the judge of a run.
@@ -32,13 +34,34 @@ pub fn with_mcp_scope<T>(list: &[String], f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// True when the current run may call this MCP server. An empty scope allows every server the plugins allow.
+/// Runs a block with an explicit MCP server blocklist (always overrides allowlist).
+pub fn with_mcp_block<T>(list: &[String], f: impl FnOnce() -> T) -> T {
+    let before = MCP_BLOCK.with(|m| m.replace(if list.is_empty() { None } else { Some(list.to_vec()) }));
+    let out = f();
+    MCP_BLOCK.with(|m| *m.borrow_mut() = before);
+    out
+}
+
+/// True when `server` is explicitly blocked on this thread.
+pub fn mcp_is_blocked(server: &str) -> bool {
+    MCP_BLOCK.with(|m| m.borrow().as_ref().map(|list| list.iter().any(|s| s == server)).unwrap_or(false))
+}
+
+/// True when the current run may call this MCP server. Blocklist ALWAYS wins over allowlist;
+/// an empty allowlist allows every non-blocked server the plugins allow.
 pub fn mcp_allowed(server: &str) -> bool {
+    if mcp_is_blocked(server) {
+        return false;
+    }
     MCP_ALLOW.with(|m| m.borrow().as_ref().map(|list| list.iter().any(|s| s == server)).unwrap_or(true))
 }
 
 pub fn mcp_scope() -> Option<Vec<String>> {
     MCP_ALLOW.with(|m| m.borrow().clone())
+}
+
+pub fn mcp_blocked_list() -> Option<Vec<String>> {
+    MCP_BLOCK.with(|m| m.borrow().clone())
 }
 
 pub fn depth() -> usize {
@@ -56,6 +79,20 @@ impl Drop for McpGuard {
     fn drop(&mut self) {
         let before = self.0.take();
         MCP_ALLOW.with(|m| *m.borrow_mut() = before);
+    }
+}
+
+pub(crate) struct McpBlockGuard(Option<Vec<String>>);
+impl McpBlockGuard {
+    fn new(list: &[String]) -> McpBlockGuard {
+        let before = MCP_BLOCK.with(|m| m.replace(if list.is_empty() { None } else { Some(list.to_vec()) }));
+        McpBlockGuard(before)
+    }
+}
+impl Drop for McpBlockGuard {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        MCP_BLOCK.with(|m| *m.borrow_mut() = before);
     }
 }
 
@@ -87,6 +124,11 @@ pub fn with_depth<T>(parent_depth: usize, f: impl FnOnce() -> T) -> T {
 /// The guard that limits the MCP servers of a run to `list`. An empty list allows every server.
 pub(crate) fn mcp_guard(list: &[String]) -> McpGuard {
     McpGuard::new(list)
+}
+
+/// The guard that explicitly blocks MCP servers in `list` (always overrides `mcp_guard`).
+pub(crate) fn mcp_block_guard(list: &[String]) -> McpBlockGuard {
+    McpBlockGuard::new(list)
 }
 
 /// The virtual display of an agent that has one and runs on this PC, with its name and a note when Xvfb is missing.
@@ -130,9 +172,11 @@ pub struct Spec {
     pub language: String,
     /// MCP servers of plugins that this run may call. Empty means every server the plugins allow.
     pub mcp: Vec<String>,
+    /// MCP servers explicitly blocked for this run (blocklist ALWAYS wins over allowlist).
+    pub mcp_blocked: Vec<String>,
     /// Explicit per-agent tool allowlist honored on both person and inbox/background turns.
     pub tools: Vec<String>,
-    /// Allowlist of Site-Vault slugs this agent may read/drive (empty = unrestricted for non-scoped agents).
+    /// Allowlist of Site-Vault slugs this agent may read/drive (empty = fail-closed deny for agents).
     pub vault_sites: Vec<String>,
     /// Browser mode: "embedded" (default) or "attach".
     pub browser_mode: String,
@@ -156,6 +200,7 @@ impl Default for Spec {
             verify: true,
             language: "en".into(),
             mcp: Vec::new(),
+            mcp_blocked: Vec::new(),
             tools: Vec::new(),
             vault_sites: Vec::new(),
             browser_mode: "embedded".into(),
@@ -163,7 +208,7 @@ impl Default for Spec {
     }
 }
 
-const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "budget_period", "model", "verify", "language", "mcp", "tools", "vault_sites", "browser_mode"];
+const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "budget_period", "model", "verify", "language", "mcp", "mcp_blocked", "tools", "vault_sites", "browser_mode"];
 
 fn split_args(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -273,6 +318,15 @@ pub fn parse(text: &str) -> Result<Spec, String> {
                     }
                 }
                 spec.mcp = list;
+            }
+            "mcp_blocked" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                for name in &list {
+                    if name.len() > 60 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+                        return Err(format!("NOT parsed. {} is no MCP server name.", name));
+                    }
+                }
+                spec.mcp_blocked = list;
             }
             "tools" => {
                 let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
@@ -485,6 +539,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
                         "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
                         "budget_period": if spec.budget_period.is_empty() { "lifetime" } else { spec.budget_period.as_str() },
                         "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
+                        "mcp_blocked": spec.mcp_blocked,
                         "browser_mode": if spec.browser_mode.is_empty() { "embedded" } else { spec.browser_mode.as_str() },
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
@@ -689,7 +744,7 @@ pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
 /// The keys an agent file may hold. Everything the person switches on later (`user_desktop`, `allow` for mail, a hosted
 /// machine, apps beyond the browser sandbox) is refused in a file, because a file can come from anywhere.
 const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "language", "max_steps", "max_sub_agents", "max_parallel", "budget_eur",
-                             "budget_period", "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort",
+                             "budget_period", "verify", "mcp", "mcp_blocked", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort",
                              "tools", "vault_sites", "browser_mode", "browser_profile"];
 
 /// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
@@ -1348,6 +1403,84 @@ pub fn set_policy(
     Ok(rows_json(ctx))
 }
 
+/// Updates an agent's per-Blob MCP allowlist and blocklist (blocklist always wins over allowlist).
+pub fn set_mcp_policy(ctx: &Ctx, name: &str, allow: &[String], blocked: &[String]) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let clean_allow: Vec<String> = allow.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(64).collect();
+    let clean_blocked: Vec<String> = blocked.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(64).collect();
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["mcp"] = json!(clean_allow);
+        entry["mcp_blocked"] = json!(clean_blocked);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Updates an agent's explicit Site-Vault slug allowlist (`[]` = fail-closed deny, `["*"]` = all sites).
+pub fn set_vault_sites(ctx: &Ctx, name: &str, sites: &[String]) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let mut clean_sites: Vec<String> = Vec::new();
+    for raw in sites {
+        let s = raw.trim().to_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        if s != "*" && !crate::vault::valid_slug(&s) {
+            return Err(format!("invalid vault site slug '{}'", s));
+        }
+        if !clean_sites.contains(&s) {
+            clean_sites.push(s);
+        }
+    }
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["vault_sites"] = json!(clean_sites);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Updates an agent's email and/or mail_access without altering execution_host or allowed_apps.
+pub fn set_mail_config(ctx: &Ctx, name: &str, email: Option<&str>, mail_access: Option<&str>) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let clean_email = if let Some(raw) = email {
+        let e = raw.trim();
+        if !e.is_empty() && (!e.contains('@') || e.len() > 120) {
+            return Err("Ungültige Standard-E-Mail-Adresse.".to_string());
+        }
+        Some(e.to_string())
+    } else {
+        None
+    };
+    let clean_mail = if let Some(raw) = mail_access {
+        let m = raw.trim().to_lowercase();
+        if !["none", "ask", "allow"].contains(&m.as_str()) {
+            return Err("mail_access muss none, ask oder allow sein.".to_string());
+        }
+        Some(m)
+    } else {
+        None
+    };
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        if let Some(ref e) = clean_email {
+            entry["email"] = json!(e);
+        }
+        if let Some(ref m) = clean_mail {
+            entry["mail_access"] = json!(m);
+        }
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
 /// Returns whether `app_name` may be launched directly by `name` without user confirmation.
 pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bool, String> {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -1476,6 +1609,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "verify": a["verify"].as_bool().unwrap_or(true),
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
+            "mcp_blocked": a["mcp_blocked"].as_array().cloned().unwrap_or_default(),
+            "vault_sites": a["vault_sites"].as_array().cloned().unwrap_or_default(),
             "archived": is_archived,
             "virtual_desktop": a["virtual_desktop"].as_bool().unwrap_or(false),
             "desktop_dir": if a["virtual_desktop"].as_bool().unwrap_or(false) {
@@ -1812,6 +1947,7 @@ pub fn load(ctx: &Ctx, name: &str) -> Option<Spec> {
         verify: a["verify"].as_bool().unwrap_or(true),
         language: a["language"].as_str().unwrap_or("en").to_string(),
         mcp: a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        mcp_blocked: a["mcp_blocked"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
         tools: a["tools"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
         vault_sites: a["vault_sites"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
         browser_mode: a["browser_mode"].as_str().filter(|s| matches!(*s, "embedded" | "attach")).unwrap_or("embedded").to_string(),
@@ -1825,11 +1961,13 @@ pub fn list(ctx: &Ctx) -> String {
     }
     let fmt = |a: &Value| {
         let mcp = a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
-        format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{})\n",
+        let mcp_blocked = a["mcp_blocked"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{}{})\n",
                 a["name"].as_str().unwrap_or("?"), a["role"].as_str().unwrap_or("?"), a["thinking"].as_str().unwrap_or("?"),
                 a["max_sub_agents"].as_u64().unwrap_or(0), a["max_parallel"].as_u64().unwrap_or(0), a["budget_eur"].as_f64().unwrap_or(0.0),
                 if a["verify"].as_bool().unwrap_or(true) { ", verify=true" } else { ", verify=false" },
-                if mcp.is_empty() { String::new() } else { format!(", mcp={}", mcp) })
+                if mcp.is_empty() { String::new() } else { format!(", mcp={}", mcp) },
+                if mcp_blocked.is_empty() { String::new() } else { format!(", mcp_blocked={}", mcp_blocked) })
     };
     let active: Vec<&Value> = all.iter().filter(|a| !a["archived"].as_bool().unwrap_or(false)).collect();
     let archived: Vec<&Value> = all.iter().filter(|a| a["archived"].as_bool().unwrap_or(false)).collect();
@@ -2159,6 +2297,35 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if crate::route::screen_granted() {
         env["PENELOPE_SCREEN"] = json!("1");
     }
+    if crate::route::web_search_granted() {
+        env["PENELOPE_WEB_SEARCH"] = json!("1");
+    }
+    if crate::route::web_visit_granted() {
+        env["PENELOPE_WEB_VISIT"] = json!("1");
+    }
+    if let Some(allow) = mcp_scope().filter(|l| !l.is_empty()) {
+        if let Ok(s) = serde_json::to_string(&allow) {
+            env["PENELOPE_MCP_ALLOW"] = json!(s);
+        }
+    }
+    if let Some(block) = mcp_blocked_list().filter(|l| !l.is_empty()) {
+        if let Ok(s) = serde_json::to_string(&block) {
+            env["PENELOPE_MCP_BLOCK"] = json!(s);
+        }
+    }
+    if let Some(scope) = crate::files::active_blob_scope() {
+        env["PENELOPE_BLOB_WORKSPACE"] = json!(scope.primary.to_string_lossy().to_string());
+        if !scope.extra.is_empty() {
+            let extras: Vec<String> = scope.extra.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            if let Ok(s) = serde_json::to_string(&extras) {
+                env["PENELOPE_BLOB_EXTRA_DIRS"] = json!(s);
+            }
+        }
+    }
+    let actor = crate::cursor::current();
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        env["PENELOPE_BLOB_ACTOR"] = json!(actor.name);
+    }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
         env["PENELOPE_TASK_CWD"] = json!(task_cwd);
@@ -2437,7 +2604,9 @@ fn run_plan(
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display.clone()));
     let servers = spec.mcp.clone();
+    let blocked_servers = spec.mcp_blocked.clone();
     let _mcp = McpGuard::new(&servers);
+    let _mcp_block = McpBlockGuard::new(&blocked_servers);
     let mut out = format!("${} · role {} · thinking {} · goal: {}\n{} steps, at most {} sub agents, {} in parallel, {} steps per task.{}{}\n",
                           spec.name, spec.role, spec.thinking, spec.goal, steps.len(), spec.max_sub_agents, spec.max_parallel, spec.max_steps,
                           routing.map(|r| format!(" {}", r)).unwrap_or_default(),
@@ -2646,6 +2815,7 @@ fn run_plan(
                 let origin_worker = crate::ask::thread_origin();
                 let task_cwd_worker = task_cwd.clone();
                 let servers_worker = servers.clone();
+                let blocked_worker = blocked_servers.clone();
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
                   let journal_w = journal.clone();
@@ -2658,6 +2828,7 @@ fn run_plan(
                     let _inside = crate::governor::adopt(slot.is_some());
                     let _depth = depth_guard();
                     let _mcp = McpGuard::new(&servers_worker);
+                    let _mcp_block = McpBlockGuard::new(&blocked_worker);
                     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
                       let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal_w.clone(), &step.name, step.role, &model_worker));
@@ -3999,6 +4170,38 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let (small, big) = (seen[0].body["tools"].to_string().len(), seen[2].body["tools"].to_string().len());
         println!("worker step tool bytes: index-hybrid {}, full {} ({:.1} % less)", small, big, 100.0 * (1.0 - small as f64 / big as f64));
         assert!(small * 10 < big * 6, "the index list is at least 40 % smaller than the full schemas: {} vs {}", small, big);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_env_propagates_blob_confinement_connector_lists_and_actor() {
+        let dir = std::env::temp_dir().join(format!("penelope-claude-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let extra = dir.join("extra");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        let mut spec = Spec { name: "confined".into(), role: "worker".into(), ..Default::default() };
+        spec.mcp = vec!["github".into(), "slack".into()];
+        spec.mcp_blocked = vec!["slack".into()];
+        save(&ctx, &spec).unwrap();
+        let loaded = load(&ctx, "confined").unwrap();
+        assert_eq!(loaded.mcp, vec!["github".to_string(), "slack".to_string()]);
+        assert_eq!(loaded.mcp_blocked, vec!["slack".to_string()]);
+
+        let _actor = crate::cursor::enter(crate::cursor::Actor::agent("confined", None));
+        let _allow = mcp_guard(&loaded.mcp);
+        let _block = mcp_block_guard(&loaded.mcp_blocked);
+        let _scope = crate::files::enter_blob_scope("confined", &ws, &[extra.clone()]);
+
+        let env = claude_env(&ctx, "worker");
+        assert_eq!(env["PENELOPE_BLOB_ACTOR"], "confined");
+        assert!(env["PENELOPE_MCP_ALLOW"].as_str().unwrap_or("").contains("github"));
+        assert!(env["PENELOPE_MCP_BLOCK"].as_str().unwrap_or("").contains("slack"));
+        assert!(!env["PENELOPE_BLOB_WORKSPACE"].as_str().unwrap_or("").is_empty());
+        assert!(env["PENELOPE_BLOB_EXTRA_DIRS"].as_str().unwrap_or("").contains("extra"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

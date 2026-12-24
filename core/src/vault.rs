@@ -873,21 +873,21 @@ fn allowed_sites_for_current_actor(ctx: &Ctx) -> Option<Vec<String>> {
     if actor.kind != "agent" || actor.name.is_empty() {
         return None;
     }
-    let list = crate::agents::vault_sites_of(ctx, &actor.name);
-    if list.is_empty() {
-        None
-    } else {
-        Some(list)
-    }
+    // Fail-closed for agents: an empty `vault_sites` list denies all sites unless a slug or `"*"` is granted.
+    Some(crate::agents::vault_sites_of(ctx, &actor.name))
+}
+
+fn site_is_permitted(allowed: &[String], slug: &str) -> bool {
+    allowed.iter().any(|s| s == "*" || s == slug)
 }
 
 fn check_site_scope(ctx: &Ctx, slug: &str) -> Result<(), String> {
     if let Some(allowed) = allowed_sites_for_current_actor(ctx) {
-        if !allowed.iter().any(|s| s == slug) {
+        if !site_is_permitted(&allowed, slug) {
             return Err(format!(
                 "NOT allowed. Agent is not permitted to access vault site '{}' (allowed: {}).",
                 slug,
-                allowed.join(", ")
+                if allowed.is_empty() { "none".to_string() } else { allowed.join(", ") }
             ));
         }
     }
@@ -899,7 +899,7 @@ pub fn tool_list(ctx: &Ctx, _args: &Value) -> Result<String, String> {
     let scope = allowed_sites_for_current_actor(ctx);
     let sites: Vec<SiteDoc> = list_sites_in(&root)?
         .into_iter()
-        .filter(|s| scope.as_ref().map(|a| a.iter().any(|x| x == &s.site)).unwrap_or(true))
+        .filter(|s| scope.as_ref().map(|a| site_is_permitted(a, &s.site)).unwrap_or(true))
         .collect();
     if sites.is_empty() {
         return Ok("No sites in vault. Add one with `penelope vault add <slug>`.".to_string());
@@ -941,6 +941,145 @@ pub fn tool_note(ctx: &Ctx, args: &Value) -> Result<String, String> {
     }
     check_site_scope(ctx, slug)?;
     append_note_in(ctx, &vault_root(), slug, note)
+}
+
+// ---------------------------------------------------------------------------
+// Desktop CRUD API (Metadata Only — NEVER Returns Plaintext Secrets)
+// ---------------------------------------------------------------------------
+
+fn site_entry_json(s: &SiteDoc) -> Value {
+    json!({
+        "slug": s.site,
+        "title": s.display_name,
+        "base_url": s.base_url,
+        "allowed_hosts": s.allowed_hosts,
+        "fields": s.secrets.keys().cloned().collect::<Vec<String>>(),
+        "notes": s.body,
+        "browser_mode": s.browser_mode,
+        "browser_profile": s.browser_profile,
+    })
+}
+
+pub fn list_site_entries_in(vault_root: &Path) -> Vec<Value> {
+    list_sites_in(vault_root)
+        .unwrap_or_default()
+        .iter()
+        .map(site_entry_json)
+        .collect()
+}
+
+pub fn upsert_site_entry_in(
+    vault_root: &Path,
+    secret_dir: &Path,
+    slug: &str,
+    title: &str,
+    allowed_hosts: &[String],
+    secrets: &[(String, String)],
+    notes: &str,
+) -> Result<Value, String> {
+    let slug = slug.trim().to_lowercase();
+    if !valid_slug(&slug) {
+        return Err(format!("Invalid vault site slug '{}'.", slug));
+    }
+    let clean_hosts: Vec<String> = allowed_hosts
+        .iter()
+        .filter_map(|raw| {
+            let t = raw.trim().to_lowercase();
+            if t.is_empty() {
+                return None;
+            }
+            if t.contains("://") {
+                url::Url::parse(&t).ok().and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            } else {
+                Some(t.trim_end_matches('/').to_string())
+            }
+        })
+        .fold(Vec::new(), |mut acc, h| {
+            if !h.is_empty() && !acc.contains(&h) {
+                acc.push(h);
+            }
+            acc
+        });
+    let existing = read_site_in(vault_root, &slug).ok();
+    let existed = existing.is_some();
+    let default_base = clean_hosts
+        .first()
+        .map(|h| format!("https://{}", h))
+        .unwrap_or_default();
+    let mut doc = existing.unwrap_or_else(|| SiteDoc::default_for(&slug, &default_base));
+    if !title.trim().is_empty() {
+        doc.display_name = title.trim().to_string();
+    }
+    if !clean_hosts.is_empty() {
+        doc.allowed_hosts = clean_hosts.clone();
+        if doc.base_url.is_empty() {
+            doc.base_url = format!("https://{}", clean_hosts[0]);
+            doc.login_url = format!("{}/login", doc.base_url.trim_end_matches('/'));
+        }
+    }
+    if existed || !notes.trim().is_empty() {
+        doc.body = notes.to_string();
+    }
+    for (raw_field, val) in secrets {
+        let field = raw_field.trim().to_lowercase();
+        if !valid_field(&field) {
+            return Err(format!("Invalid secret field name '{}'.", raw_field));
+        }
+        if !val.is_empty() {
+            let vref = set_secret_in(secret_dir, &slug, &field, val)?;
+            doc.secrets.insert(field, vref);
+        }
+    }
+    write_site_in(vault_root, &doc)?;
+    Ok(site_entry_json(&doc))
+}
+
+pub fn delete_site_entry_in(vault_root: &Path, secret_dir: &Path, slug: &str) -> Result<bool, String> {
+    let slug = slug.trim().to_lowercase();
+    if !valid_slug(&slug) {
+        return Err(format!("Invalid vault site slug '{}'.", slug));
+    }
+    let path = site_path_in(vault_root, &slug);
+    let existed = path.exists();
+    if existed {
+        fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
+    }
+    let prefix = format!("{}.", slug);
+    if let Ok(mut map) = load_secret_map_in(secret_dir) {
+        let before = map.len();
+        map.retain(|k, _| !k.starts_with(&prefix));
+        if map.len() != before {
+            save_secret_map_in(secret_dir, &map)?;
+        }
+    }
+    if vault_root.exists() {
+        let _ = write_index_in(vault_root);
+    }
+    Ok(existed)
+}
+
+/// Lists all Site-Vault entries as metadata JSON (`slug`, `title`, `allowed_hosts`, `fields`, `notes`).
+/// NEVER returns plaintext secrets.
+pub fn list_site_entries(_ctx: &Ctx) -> Vec<serde_json::Value> {
+    list_site_entries_in(&vault_root())
+}
+
+/// Creates or updates a Site-Vault entry and encrypts any provided `(field, plaintext)` secrets.
+/// Returns metadata only (NEVER plaintext secrets).
+pub fn upsert_site_entry(
+    _ctx: &Ctx,
+    slug: &str,
+    title: &str,
+    allowed_hosts: &[String],
+    secrets: &[(String, String)],
+    notes: &str,
+) -> Result<serde_json::Value, String> {
+    upsert_site_entry_in(&vault_root(), &secret_store_dir(), slug, title, allowed_hosts, secrets, notes)
+}
+
+/// Deletes a Site-Vault entry and scrubs its encrypted credentials. Returns `true` if it existed.
+pub fn delete_site_entry(_ctx: &Ctx, slug: &str) -> Result<bool, String> {
+    delete_site_entry_in(&vault_root(), &secret_store_dir(), slug)
 }
 
 /// CLI helper: adds/updates a site + stores one encrypted secret field.
@@ -1135,6 +1274,95 @@ mod tests {
         );
         let md = fs::read_to_string(site_path_in(&vroot, "github-demo")).unwrap();
         assert!(!md.contains("SuperSecretGH_42"));
+        let _ = fs::remove_dir_all(vroot.parent().unwrap());
+    }
+
+    #[test]
+    fn agent_vault_sites_is_fail_closed_and_wildcard_or_explicit_slug_unlocks() {
+        let dir = std::env::temp_dir().join(format!("penelope-vault-fc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        // Store three agents: empty vault_sites, explicit slug, and wildcard "*"
+        let mut empty_spec = crate::agents::Spec { name: "zero".into(), role: "worker".into(), ..Default::default() };
+        empty_spec.vault_sites = vec![];
+        crate::agents::save(&ctx, &empty_spec).unwrap();
+
+        let mut scoped_spec = crate::agents::Spec { name: "scoped".into(), role: "worker".into(), ..Default::default() };
+        scoped_spec.vault_sites = vec!["github".into()];
+        crate::agents::save(&ctx, &scoped_spec).unwrap();
+
+        let mut wild_spec = crate::agents::Spec { name: "wild".into(), role: "worker".into(), ..Default::default() };
+        wild_spec.vault_sites = vec!["*".into()];
+        crate::agents::save(&ctx, &wild_spec).unwrap();
+
+        // Non-agent (main lead / human) stays unrestricted
+        assert!(check_site_scope(&ctx, "github").is_ok());
+
+        // Agent with empty vault_sites is FAIL-CLOSED
+        {
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent("zero", None));
+            let err = check_site_scope(&ctx, "github").unwrap_err();
+            assert!(err.contains("NOT allowed"), "{}", err);
+        }
+
+        // Agent with explicit slug may access only that slug
+        {
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent("scoped", None));
+            assert!(check_site_scope(&ctx, "github").is_ok());
+            assert!(check_site_scope(&ctx, "stripe").is_err());
+        }
+
+        // Agent with wildcard "*" may access any slug
+        {
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent("wild", None));
+            assert!(check_site_scope(&ctx, "github").is_ok());
+            assert!(check_site_scope(&ctx, "stripe").is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_crud_api_lists_upserts_deletes_and_never_leaks_plaintext_secrets() {
+        let (vroot, sdir) = temp_dirs("desktop-crud");
+        let secret_pw = "UltraSecretVaultPass_9988!";
+        let created = upsert_site_entry_in(
+            &vroot,
+            &sdir,
+            "acme-portal",
+            "ACME Portal",
+            &["https://portal.acme.example/login".to_string(), "api.acme.example".to_string()],
+            &[("username".to_string(), "alice@acme.example".to_string()), ("password".to_string(), secret_pw.to_string())],
+            "Login via SSO button first.",
+        )
+        .unwrap();
+        let created_json = serde_json::to_string(&created).unwrap();
+        assert!(!created_json.contains(secret_pw), "upsert returned plaintext secret: {}", created_json);
+        assert_eq!(created["slug"], "acme-portal");
+        assert_eq!(created["title"], "ACME Portal");
+        assert_eq!(created["allowed_hosts"], json!(["portal.acme.example", "api.acme.example"]));
+        assert_eq!(created["fields"], json!(["password", "username"]));
+        assert_eq!(created["notes"], "Login via SSO button first.");
+
+        // Secret is actually encrypted and resolvable for allowed host
+        assert_eq!(
+            resolve_secret_for_origin_in(&vroot, &sdir, "acme-portal", "password", "https://portal.acme.example/app").unwrap(),
+            secret_pw
+        );
+
+        // List returns metadata only, zero plaintext secrets
+        let listed = list_site_entries_in(&vroot);
+        assert_eq!(listed.len(), 1);
+        let listed_str = serde_json::to_string(&listed).unwrap();
+        assert!(!listed_str.contains(secret_pw), "list leaked plaintext secret!");
+
+        // Delete removes both site playbook and encrypted secrets
+        assert!(delete_site_entry_in(&vroot, &sdir, "acme-portal").unwrap());
+        assert!(!delete_site_entry_in(&vroot, &sdir, "acme-portal").unwrap());
+        assert!(list_site_entries_in(&vroot).is_empty());
+        assert_eq!(get_secret_in(&sdir, "acme-portal", "password").unwrap(), None);
+
         let _ = fs::remove_dir_all(vroot.parent().unwrap());
     }
 }

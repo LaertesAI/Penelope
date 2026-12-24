@@ -37,6 +37,8 @@ thread_local! {
     static WEB_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Explicit per-Blob web visit (`fetch`) grant for `worker` agents.
     static WEB_VISIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Explicit per-Blob interactive person-turn grant for `ask_user` on `worker`/`tool` roles.
+    static ASK_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The two tools of the computer. A worker or a judge has them only while the agent has a virtual desktop or lists
@@ -77,6 +79,20 @@ pub fn web_visit_granted() -> bool {
     WEB_VISIT.with(|s| s.get()) || std::env::var("PENELOPE_WEB_VISIT").map(|v| v == "1").unwrap_or(false)
 }
 
+/// Runs `f` with the interactive person-turn `ask_user` grant enabled/disabled for `worker`/`tool` Blobs.
+pub fn with_ask_person<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = ASK_PERSON.with(|s| s.replace(on));
+    let out = f();
+    ASK_PERSON.with(|s| s.set(prev));
+    out
+}
+
+/// True when this interactive Blob turn may call `ask_user` (explicit `_ask_person` or `PENELOPE_PERSON_TURN=1`).
+pub fn ask_person_granted() -> bool {
+    ASK_PERSON.with(|s| s.get())
+        || std::env::var(crate::ask::PERSON_ENV).map(|v| v == "1").unwrap_or(false)
+}
+
 /// Runs a block of tool calls under one role on this thread. The env var stays the fallback for the MCP server process.
 pub fn with_role<T>(role: &str, f: impl FnOnce() -> T) -> T {
     let before = ACTIVE.with(|r| r.replace(Some(role.to_string())));
@@ -109,11 +125,11 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         "lead" => return all,
         // A scout changes nothing outside its own reading: no screen action that clicks or types, no HTTP method
         // beyond GET, no MCP call.
-        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "json_query", "regex_extract", "diff_handles", "handle_show"],
+        "scout" => &["web_search", "research", "fetch", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "run", "run_detail", "memory_go", "memory_find", "memory_lookup", "board_read", "session_search", "sessions_list", "json_query", "regex_extract", "diff_handles", "handle_show"],
         "worker" => &["read", "write", "edit", "multi_edit", "unzip", "undo", "pr_create", "pr_view", "run", "run_detail", "job_start", "job_read", "job_stop", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "memory_go", "memory_find", "memory_lookup",
                       "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim", "json_query", "regex_extract", "diff_handles", "handle_show", "git_diff", "mcp_servers", "mcp_call", "cluster_spawn", "cluster_ask", "verify_fix", "task_list", "task_done", "skill",
-                      "team_read", "team_post", "agent_note", "agent_create", "agent_set_model", "mesh_request", "vault_list", "vault_read", "vault_note"],
-        "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note", "agent_set_model", "mesh_request"],
+                      "team_read", "team_post", "agent_note", "agent_create", "agent_set_model", "mesh_request", "vault_list", "vault_read", "vault_note", "session_search", "sessions_list"],
+        "judge" => &["read", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "lsp", "run", "run_detail", "json_query", "regex_extract", "diff_handles", "git_diff", "cluster_ask", "board_read", "board_send", "board_claim", "team_read", "team_post", "agent_note", "agent_set_model", "mesh_request", "session_search", "sessions_list"],
         "tool" => &["screen", "cursor", "vault_list", "vault_read", "vault_note", "mcp_servers", "mcp_call", "brief_check", "brief_put", "read", "outline", "tree", "graph_locate", "nostos_fetch"],
         _ => &[],
     };
@@ -130,6 +146,9 @@ pub fn allowed_for(role: &str) -> Vec<&'static str> {
         if web_visit_granted() {
             tools.push("fetch");
         }
+    }
+    if matches!(role, "worker" | "tool") && ask_person_granted() {
+        tools.push("ask_user");
     }
     tools
 }
@@ -194,6 +213,10 @@ fn fits(kind: &str, v: &Value) -> bool {
 
 /// Checks one value against one schema. `path` is the argument name shown in the refusal.
 pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    check_for("", schema, value, path)
+}
+
+fn check_for(tool: &str, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     if let Some(list) = schema["enum"].as_array() {
         if !list.iter().any(|v| v == value) {
             let options = list.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
@@ -208,7 +231,7 @@ pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Str
         "array" => {
             if let Some(items) = schema.get("items") {
                 for (i, item) in value.as_array().cloned().unwrap_or_default().iter().enumerate() {
-                    check(items, item, &format!("{}[{}]", path, i))?;
+                    check_for(tool, items, item, &format!("{}[{}]", path, i))?;
                 }
             }
         }
@@ -216,15 +239,17 @@ pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Str
             if let Some(props) = schema["properties"].as_object() {
                 if let Some(obj) = value.as_object() {
                     for key in schema["required"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str()) {
+                        let allow_empty = (key == "new" && matches!(tool, "edit" | "multi_edit"))
+                            || (key == "text" && tool == "write");
                         match obj.get(key) {
                             None | Some(Value::Null) => return Err(format!("argument {}.{} is required", path, key)),
-                            Some(Value::String(s)) if s.is_empty() => return Err(format!("argument {}.{} is required and empty", path, key)),
+                            Some(Value::String(s)) if s.is_empty() && !allow_empty => return Err(format!("argument {}.{} is required and empty", path, key)),
                             _ => {}
                         }
                     }
                     for (key, sub) in props {
                         if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
-                            check(sub, v, &format!("{}.{}", path, key))?;
+                            check_for(tool, sub, v, &format!("{}.{}", path, key))?;
                         }
                     }
                 }
@@ -249,7 +274,7 @@ pub fn validate(ctx: &Ctx, name: &str, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err(format!("NOT called. tool {}: the arguments must be a JSON object, got {}", name, type_name(args)));
     }
-    check(&schema, args, "argument").map_err(|e| {
+    check_for(name, &schema, args, "argument").map_err(|e| {
         // `argument argument.command` reads badly; flatten the first label.
         let e = e.replacen("argument argument.", "argument ", 1);
         format!("NOT called. tool {}: {}", name, e)

@@ -581,6 +581,36 @@ pub fn tool_create(ctx: &Ctx, a: &Value) -> Result<String, String> {
     Ok(format!("Created team {} with {} member(s): {}.", team, members.len(), members.join(", ")))
 }
 
+/// `team_add`: adds an existing stored agent to an existing team (lead/session only).
+pub fn tool_add(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    if actor.kind == "agent" {
+        return Err("NOT called. An agent cannot modify team membership. Use a session or orchestrator.".to_string());
+    }
+    let team = sarg(a, "team").if_empty_then(|| sarg(a, "name")).to_lowercase();
+    let agent = sarg(a, "agent").if_empty_then(|| sarg(a, "member")).trim_start_matches('$').to_lowercase();
+    if team.is_empty() || agent.is_empty() {
+        return Err("NOT done. team and agent are required.".to_string());
+    }
+    add_member(ctx, &team, &agent)?;
+    Ok(format!("Added ${} to team {}. Members: {}.", agent, team, members(ctx, &team).join(", ")))
+}
+
+/// `team_remove`: removes an agent from an existing team (lead/session only; team keeps at least 2 members).
+pub fn tool_remove(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    let actor = crate::cursor::current();
+    if actor.kind == "agent" {
+        return Err("NOT called. An agent cannot modify team membership. Use a session or orchestrator.".to_string());
+    }
+    let team = sarg(a, "team").if_empty_then(|| sarg(a, "name")).to_lowercase();
+    let agent = sarg(a, "agent").if_empty_then(|| sarg(a, "member")).trim_start_matches('$').to_lowercase();
+    if team.is_empty() || agent.is_empty() {
+        return Err("NOT done. team and agent are required.".to_string());
+    }
+    remove_member(ctx, &team, &agent)?;
+    Ok(format!("Removed ${} from team {}. Members: {}.", agent, team, members(ctx, &team).join(", ")))
+}
+
 trait StrIfEmpty {
     fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
 }
