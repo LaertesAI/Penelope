@@ -602,7 +602,8 @@ impl Default for LtpV2Config {
             micro_repair_temperature: 0.35,
             include_file_header: true,
             one_hop_token_cap: 1_500,
-            git_checkpoints: true,
+            // A commit on the branch of the person is theirs to order. Four of these stood on a research branch.
+            git_checkpoints: false,
             monolith_baseline_tokens: MONOLITH_BASELINE_TOKENS,
             overwrite_existing_files: true,
             external_check_cmd: None,

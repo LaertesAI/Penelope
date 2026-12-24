@@ -2139,8 +2139,10 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     let code = out.code.unwrap_or(-1);
     let lines = text.lines().count();
     // A command that reads a file is asked for its text. A summary of it only makes the model read the file again.
-    let limit = if reads_text(command) && question.trim().is_empty() { READ_RAW_CHARS } else { 6000 };
-    if text.len() <= limit && (lines <= 120 || limit == READ_RAW_CHARS) {
+    let known = || crate::condense::extract(&text).is_some();
+    let limit = if question.trim().is_empty() && (reads_text(command) || (names_a_file(command) && !known())) { READ_RAW_CHARS } else { 6000 };
+    // A small output of no known format stays whole: cutting 4,000 characters to 3,000 made the lead read three files again.
+    if text.len() <= limit && (lines <= 120 || limit == READ_RAW_CHARS || !known()) {
         return format!("exit code {}\n{}", code, text.trim_end());
     }
     // A run sealed as a handle leaves no log: `run_detail`, `read` and `cat` would hand its text to the model past the label.
@@ -2231,6 +2233,20 @@ fn reads_text(command: &str) -> bool {
     !pieces.is_empty() && pieces.iter().all(|p| match first(p) {
         (prog, sub) if prog == "git" => matches!(sub.as_str(), "diff" | "show" | "log" | "blame" | "status"),
         (prog, _) => matches!(prog.as_str(), "cat" | "sed" | "head" | "tail" | "grep" | "rg" | "find" | "ls" | "eza" | "tree" | "awk" | "jq" | "wc" | "sort" | "uniq" | "cut" | "cd" | "echo" | "nl" | "diff"),
+    })
+}
+
+/// `run the tests; cat the files`: a command that names a file wants its text, whatever ran before.
+fn names_a_file(command: &str) -> bool {
+    split_chain(command).unwrap_or_default().iter().any(|p| {
+        let mut w = p.split_whitespace();
+        let prog = w.next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+        let rest: Vec<&str> = w.collect();
+        match prog.as_str() {
+            "cat" | "nl" | "sed" => rest.iter().any(|a| !a.starts_with('-') && !a.starts_with(['>', '<', '2', '\'', '"'])),
+            "git" => matches!(rest.first().copied(), Some("diff" | "show")) && !rest.contains(&"--stat"),
+            _ => false,
+        }
     })
 }
 
@@ -3497,6 +3513,13 @@ mod tests {
         assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
         let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
         assert!(!text.contains("could not start"), "{}", text);
+    }
+
+    #[test]
+    fn a_command_that_shows_files_gives_their_text_after_other_steps() {
+        assert!(names_a_file("for t in tests/*.py; do python3 $t; done; git status --short; cat geo/*.py money/*.py"));
+        assert!(names_a_file("cargo build && sed -n 1,80p src/lib.rs") && names_a_file("make; git diff src"));
+        assert!(!names_a_file("cargo test 2>&1 | cat") && !names_a_file("git diff --stat; make") && !names_a_file("npm test"));
     }
 
     #[test]
