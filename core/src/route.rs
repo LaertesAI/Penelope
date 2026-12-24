@@ -218,7 +218,8 @@ pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Str
                     for key in schema["required"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str()) {
                         match obj.get(key) {
                             None | Some(Value::Null) => return Err(format!("argument {}.{} is required", path, key)),
-                            Some(Value::String(s)) if s.is_empty() => return Err(format!("argument {}.{} is required and empty", path, key)),
+                            Some(Value::String(s)) if s.is_empty() && !crate::eurykleia::may_be_empty(path.trim_start_matches("tool ").split('.').next().unwrap_or(""), key) =>
+                                return Err(format!("argument {}.{} is required and empty", path, key)),
                             _ => {}
                         }
                     }

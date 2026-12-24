@@ -196,7 +196,7 @@ pub fn check_schema(label: &str, schema: &Value, args: &Value) -> Result<(), Fai
 }
 
 /// An empty file and a deleted passage are normal work: `write` takes an empty text, `edit` an empty `new`.
-fn may_be_empty(tool: &str, key: &str) -> bool {
+pub(crate) fn may_be_empty(tool: &str, key: &str) -> bool {
     matches!((tool, key), ("write", "text") | ("edit" | "multi_edit", "new"))
 }
 

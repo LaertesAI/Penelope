@@ -1993,9 +1993,9 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
     }
     // One turn that hands out, checks and reports. Its history stays in one conversation, so it is read from the cache; the
     // earlier plan, work and report steps started three conversations over the same files.
-    let mut steps = vec![Step { name: "lead".to_string(), role: "lead", text: format!("You run this part of the job. Read what you need, decide names, rules and borders, and split the work into tasks with separate files. \
-Hand them out in one call: triangle_build with parts for new files and tests, agents_spawn (role worker) for longer changes, and wait with agent_replies. A small rest you do yourself. \
-Then run the check of the project once and report: changed files, what passed, what stays open. Goal: {}", spec.goal), needs: Vec::new() }];
+    let mut steps = vec![Step { name: "lead".to_string(), role: "lead", text: format!("You run this part of the job. Look only at what you need to decide names, rules and borders; often that is nothing. Split the work into tasks with separate files. \
+Hand them out in one call: triangle_build with one part per module and its test, all new files included (also __init__.py), and a check_cmd that runs every new test; agents_spawn (role worker) only for long changes, then wait with agent_replies. A small rest you do yourself. \
+Once triangle_build says the check passed, the part is done: report at once, without reading or testing the files again. Otherwise run the check once. Report changed files, what passed, what stays open. Goal: {}", spec.goal), needs: Vec::new() }];
     if spec.verify && spec.max_sub_agents >= 2 {
         steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["lead".to_string()] });
     }
@@ -2088,7 +2088,7 @@ struct Evidence { passed: bool }
 impl Evidence {
     fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
         match tool {
-            "triangle_build" => self.passed = ok && text.contains("Checked: every file parses and `"),
+            "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
             "run" => {
                 let low = args.to_lowercase();
@@ -2214,6 +2214,21 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new(), proven: evidence.passed })
 }
 
+const GOAL_ENV: &str = "PENELOPE_AGENT_GOAL";
+
+/// What the workers of a build read about the request: the person's message, and below an agent also the order it got.
+/// Without the order a worker saw only its own line: it did not know the class another one writes.
+pub(crate) fn request_text(ctx: &Ctx) -> String {
+    let person = crate::gates::user_text();
+    let goal = ctx.cfg["_goal"].as_str().map(str::to_string).or_else(|| std::env::var(GOAL_ENV).ok()).unwrap_or_default();
+    match (person.trim(), goal.trim()) {
+        (p, "") => p.to_string(),
+        ("", g) => g.to_string(),
+        (p, g) if p.contains(g) => p.to_string(),
+        (p, g) => format!("{}\n\nThe order for this part:\n{}", p, g),
+    }
+}
+
 /// The project folder for the text of a step. Without it a model guesses a folder and its commands do not start.
 fn folder_line(ctx: &Ctx) -> String {
     format!("The project folder is {}. Every tool works there: give paths relative to it and leave cwd out, unless the goal names another folder. ", crate::git::project_dir(ctx).display())
@@ -2247,6 +2262,7 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
     }
+    if let Some(goal) = ctx.cfg["_goal"].as_str() { env[GOAL_ENV] = json!(goal.chars().take(8000).collect::<String>()); }
     if let Some(run) = ctx.cfg["_run_id"].as_str() {
         env[crate::agentlive::NOTE_ENV] = json!(run);
     }
@@ -2777,6 +2793,7 @@ fn run_plan(
                 }
 
                 let mut step_ctx = ctx.clone();
+                step_ctx.cfg["_goal"] = json!(spec.goal);
                 step_ctx.cfg["_run_id"] = journal.as_ref().map(|j| json!(j.run_id())).unwrap_or(Value::Null);
                 let member_worker = member.clone();
                 let model_worker = model.clone();
@@ -3079,7 +3096,7 @@ mod tests {
         assert!(e.passed, "looking changes nothing");
         e.note("edit", "{}", true, "done");
         assert!(!e.passed, "a change needs a new check");
-        e.note("triangle_build", "{}", true, "Built by x in 1 call, 5 s.\nChecked: every file parses and `pytest` passed. The files are done; more.");
+        e.note("triangle_build", "{}", true, "Built by x in 1 call, 5 s, check passed.\nmore");
         assert!(e.passed);
         e.note("run", r#"{"command":"pytest"}"#, true, "exit code 1\nfailed");
         assert!(!e.passed);

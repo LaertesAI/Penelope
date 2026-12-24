@@ -693,8 +693,12 @@ use crate::triangle::swift::planned as local_coder;
 /// A build in one worker call (`triangle::swift`) on the cheapest fitting model of all signed-in providers. The lead may
 /// name a model; a model the person set in the slot `telemach` goes first.
 fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
-    let build = crate::triangle::swift::from_args(a, &crate::gates::user_text());
-    let root = crate::triangle::swift::work_root(&crate::config::workspace_root(ctx), a["target_dir"].as_str().unwrap_or(""))?;
+    let build = crate::triangle::swift::from_args(a, &crate::agents::request_text(ctx));
+    // A package folder is no working folder: with `geo` and a file `geo/point.py` the files belong to the project.
+    let below = a["target_dir"].as_str().map(|d| d.trim().trim_matches('/')).filter(|d| !d.is_empty()).unwrap_or("");
+    let named_below = |t: &str| t.split_whitespace().any(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '.').starts_with(&format!("{}/", below)));
+    let below = if build.parts.iter().any(|p| named_below(&p.task) || p.files.iter().any(|f| named_below(f))) { "" } else { below };
+    let root = crate::triangle::swift::work_root(&crate::config::workspace_root(ctx), below)?;
     let named = a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "auto");
     let first = match named {
         Some(m) => Some(crate::agents::agent_model(ctx, m)?),
@@ -704,8 +708,7 @@ fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let res = crate::triangle::swift::run(ctx, &market, &root, &build);
     crate::triangle::backend::book_claude_cli_usage(ctx, "worker");
     let o = res?;
-    let parts = build.parts.len() as u64;
-    market.outcome(o.ok && o.calls as u64 == parts, o.seconds, o.tokens_out / parts.max(1));
+    market.outcome(crate::workers::wrong_share(&o, build.parts.len()));
     Ok(crate::triangle::swift::report(&root, &market.used(), &o))
 }
 

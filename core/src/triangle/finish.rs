@@ -426,7 +426,7 @@ pub fn build(
         let res = swift::run(ctx, &market, workdir, &build);
         crate::triangle::backend::book_claude_cli_usage(ctx, "worker");
         let o = res?;
-        if !again { market.outcome(o.ok && o.calls == 1, o.seconds, o.tokens_out); }
+        if !again { market.outcome(crate::workers::wrong_share(&o, 1)); }
         files.extend(o.files.iter().map(|(p, _)| p.clone()));
         files.sort();
         files.dedup();

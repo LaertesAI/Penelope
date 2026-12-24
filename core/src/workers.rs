@@ -12,14 +12,15 @@ use crate::triangle::backend::{CompletionRequest, CompletionResponse, HttpOpenAi
 use crate::triangle::roles::TriangleRole;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Work { Code, Look, Text }
 
 impl Work {
-    fn key(self) -> &'static str { match self { Work::Code => "build", Work::Look => "look", Work::Text => "text" } }
+    fn key(self) -> &'static str { match self { Work::Code => "parts", Work::Look => "look", Work::Text => "text" } }
 }
 
 #[derive(Clone, Debug)]
@@ -59,20 +60,22 @@ pub fn quiet(provider: &str, model: &str) -> Option<Value> {
 
 /// Models that write code or read files for a lead. (model, strong, dollars in, dollars out, seconds, failed share)
 /// Prices in the settings win over these. Seconds and failures are the first guess until this PC has its own numbers.
+/// The strong ones on 24.12.2026, each repairing a wrong test twice, all 16 right: kimi-k3.1-pro 4 to 5 s,
+/// claude-sonnet-5-6 5 to 6 s, qwen4-max 7 to 10 s, deepseek-v4-pro 7 to 41 s, glm-5.4 17 to 74 s.
 const MODELS: &[(&str, bool, f64, f64, f64, f64)] = &[
-    ("deepseek-v4.1-flash", false, 0.15, 0.6, 8.0, 0.04),
-    ("deepseek-flash", false, 0.15, 0.6, 9.0, 0.05),
-    ("qwen3.8-flash", false, 0.1, 0.4, 14.0, 0.1),
-    ("glm-5.3-flash", false, 0.1, 0.4, 8.0, 0.1),
+    ("deepseek-v4.1-flash", false, 0.15, 0.6, 6.0, 0.03),
+    ("deepseek-flash", false, 0.15, 0.6, 7.0, 0.05),
+    ("qwen3.8-flash", false, 0.1, 0.4, 14.0, 0.2),
+    ("glm-5.3-flash", false, 0.1, 0.4, 10.0, 0.25),
     ("mimo-v2.6-flash", false, 0.1, 0.3, 25.0, 0.15),
     ("minimax-m3.1-flash", false, 0.15, 0.6, 14.0, 0.2),
     ("claude-haiku-5-5", false, 0.1, 0.5, 9.0, 0.05),
-    ("gpt-6-luna", false, 0.25, 1.5, 14.0, 0.1),
-    ("deepseek-v4-pro", true, 0.5, 2.0, 30.0, 0.03),
-    ("qwen4-max", true, 1.0, 4.0, 30.0, 0.03),
-    ("glm-5.4", true, 0.6, 2.4, 30.0, 0.03),
-    ("kimi-k3.1-pro", true, 0.6, 2.5, 30.0, 0.03),
-    ("claude-sonnet-5-6", true, 2.0, 10.0, 15.0, 0.02),
+    ("gpt-6-luna", false, 0.25, 1.5, 14.0, 0.25),
+    ("deepseek-v4-pro", true, 0.5, 2.0, 45.0, 0.03),
+    ("qwen4-max", true, 1.0, 4.0, 18.0, 0.03),
+    ("glm-5.4", true, 0.6, 2.4, 60.0, 0.03),
+    ("kimi-k3.1-pro", true, 0.6, 2.5, 10.0, 0.03),
+    ("claude-sonnet-5-6", true, 2.0, 10.0, 12.0, 0.02),
 ];
 
 /// Providers whose tokens belong to a subscription.
@@ -86,10 +89,10 @@ const LEAD_PLAN: f64 = 0.6;
 const TOO_SLOW: f64 = 2.5;
 const TOO_WRONG: f64 = 0.3;
 /// What a failed piece costs the lead in dollars: it reads the files and repairs them itself. Measured on 24.12.2026 with
-/// Opus: 0.02 $ and 40 s more than a piece that passed. This is ten times the price of the worker call.
-const FAILED: f64 = 0.01;
+/// Opus: 0.02 $ and 40 s more than a piece that passed.
+const FAILED: f64 = 0.02;
 /// What one second of waiting counts against the price.
-const SECOND: f64 = 5e-5;
+const SECOND: f64 = 1e-4;
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
@@ -111,19 +114,33 @@ fn change_stats(f: impl FnOnce(&mut Value)) {
     let _ = crate::fslock::write_atomic(&path, serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
 }
 
-/// Adds one real call to the numbers of a model. Old calls fade: the last 20 decide.
-pub fn note(name: &str, work: Work, ok: bool, secs: f64, tokens_out: u64) {
+/// Guesses count as this many calls, so one bad call moves a model back a little and a few in a row move it out.
+const GUESSES: f64 = 6.0;
+
+fn learn(name: &str, key: &str, field: &str, count: &str, value: f64) {
     change_stats(|v| {
-        let e = &mut v[name][work.key()];
-        let n = e["n"].as_f64().unwrap_or(0.0);
+        let e = &mut v[name][key];
+        let n = e[count].as_f64().unwrap_or(0.0);
+        // Old calls fade: the last 20 decide.
         let keep = n.min(19.0);
-        let mean = |old: f64, new: f64| (old * keep + new) / (keep + 1.0);
-        // A long answer takes long; the number is for 1,200 tokens.
-        let typical = secs * 1200.0 / (tokens_out.clamp(400, 20_000) as f64);
-        if ok { e["secs"] = json!(mean(e["secs"].as_f64().unwrap_or(typical), typical)); }
-        e["fail"] = json!(mean(e["fail"].as_f64().unwrap_or(0.0), if ok { 0.0 } else { 1.0 }));
-        e["n"] = json!(n + 1.0);
+        e[field] = json!((e[field].as_f64().unwrap_or(value) * keep + value) / (keep + 1.0));
+        e[count] = json!(n + 1.0);
     });
+}
+
+/// The seconds one call took. A long answer takes long, so the number is for an answer of 4,200 characters; hidden
+/// thinking counts as time, because the lead waits for it.
+fn pace(name: &str, work: Work, secs: f64, chars: usize) {
+    learn(name, work.key(), "secs", "calls", (secs * 4200.0 / (chars.clamp(2000, 40_000) as f64)).min(120.0));
+}
+
+/// The share of a model's work that was of no use: 0 for all right, 1 for nothing usable.
+pub fn note(name: &str, work: Work, wrong: f64) { learn(name, work.key(), "fail", "n", wrong.clamp(0.0, 1.0)); }
+
+/// The share for a build: a part that stayed wrong counts whole, a part that one more call repaired a tenth.
+pub fn wrong_share(o: &crate::triangle::swift::Outcome, parts: usize) -> f64 {
+    let left = if o.ok { 0 } else { o.wrong.max(1) };
+    (left as f64 + 0.1 * o.repaired.saturating_sub(left) as f64) / parts.max(1) as f64
 }
 
 /// The provider did not answer: it rests, an hour for a quota or key problem, five minutes for everything else.
@@ -173,12 +190,10 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
             let own = &stats[offer.name()];
             if own["rest_until"].as_u64().unwrap_or(0) > now() { continue; }
             let e = &own[work.key()];
-            // Three first guesses against the calls of this PC.
-            let n = e["n"].as_f64().unwrap_or(0.0).min(20.0);
-            if n > 0.0 {
-                offer.fail = (offer.fail * 3.0 + e["fail"].as_f64().unwrap_or(0.0) * n) / (3.0 + n);
-                if let Some(s) = e["secs"].as_f64() { offer.secs = (offer.secs + s * n) / (1.0 + n); }
-            }
+            // The first guesses against the calls of this PC.
+            let (n, calls) = (e["n"].as_f64().unwrap_or(0.0).min(20.0), e["calls"].as_f64().unwrap_or(0.0).min(20.0));
+            offer.fail = (offer.fail * GUESSES + e["fail"].as_f64().unwrap_or(0.0) * n) / (GUESSES + n);
+            if let Some(s) = e["secs"].as_f64().filter(|_| calls > 0.0) { offer.secs = (offer.secs * 3.0 + s * calls) / (3.0 + calls); }
             all.push(offer);
         }
     }
@@ -199,7 +214,11 @@ pub fn agent_offer(ctx: &Ctx, role: &str) -> String {
     let slot = if lead { "lead" } else if role == "judge" { "judge" } else { "worker" };
     let set = |r: &str| ctx.cfg["roles"][r]["model"].is_string() && !is_auto(&ctx.cfg["roles"][r]);
     if !is_auto(&ctx.cfg["weak"]) || set(slot) || set(role) { return String::new(); }
-    offers(ctx, Work::Code, lead).first().map(Offer::name).unwrap_or_default()
+    // The lead of a part splits it and hands it out in one call. Measured 24.12.2026 on a package with three modules and
+    // their tests: deepseek-v4.1-flash without hidden thinking 24, 27 and 35 s, deepseek-v4-pro 66 and 78 s, all right.
+    // A strong model leads when every light one failed too often here, or when the call names it.
+    offers(ctx, Work::Code, false).into_iter().find(|o| !lead || o.fail <= TOO_WRONG).map(|o| o.name())
+        .or_else(|| offers(ctx, Work::Code, true).first().map(Offer::name)).unwrap_or_default()
 }
 
 /// The model the person set for a Triangle slot. `None` for `auto`, an empty slot and a local address: the market picks.
@@ -285,10 +304,12 @@ pub struct Market<'a> {
     /// A model the lead named: it goes first.
     first: Option<Value>,
     used: Mutex<Vec<String>>,
+    /// The stop flag of the turn: the calls run on threads of their own, which do not know it.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> Market<'a> {
-    pub fn new(ctx: &'a Ctx, work: Work, first: Option<Value>) -> Self { Market { ctx, work, first, used: Mutex::new(Vec::new()) } }
+    pub fn new(ctx: &'a Ctx, work: Work, first: Option<Value>) -> Self { Market { ctx, work, first, used: Mutex::new(Vec::new()), stop: crate::modes::current_cancel() } }
 
     /// The models that answered, each once.
     pub fn used(&self) -> String {
@@ -296,51 +317,88 @@ impl<'a> Market<'a> {
         if u.is_empty() { "no worker".to_string() } else { u.join(" and ") }
     }
 
-    /// Books the outcome of the last model that answered.
-    pub fn outcome(&self, ok: bool, secs: f64, tokens_out: u64) {
-        let last = self.used.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
-        if let Some(name) = last { note(&name, self.work, ok, secs, tokens_out); }
+    /// Books the outcome of the model that answered first.
+    pub fn outcome(&self, wrong: f64) {
+        let first = self.used.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+        if let Some(name) = first { note(&name, self.work, wrong); }
+    }
+}
+
+/// One call to one model.
+fn call(ctx: &Ctx, cfg: Value, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+    let mut one = HttpOpenAiBackend::from_ctx(ctx);
+    one.telemach_model = cfg.clone();
+    one.cloud_worker_model = cfg;
+    let mut answer = one.complete(req);
+    // A provider that does not know the switch says so with a 400: the same call goes out without it.
+    if matches!(&answer, Err(e) if e.contains("400") && (e.contains("thinking") || e.contains("reasoning"))) && one.telemach_model["body"].is_object() {
+        for m in [&mut one.telemach_model, &mut one.cloud_worker_model] { m["body"] = Value::Null; }
+        answer = one.complete(req);
+    }
+    answer
+}
+
+/// How long a call may take before the next model gets the same work: twice its usual time and 8 seconds, for a long
+/// request more. One call in ten took ten times as long as the others, and the whole build waited for it.
+fn patience(secs: f64) -> Duration { Duration::from_secs_f64((secs * 2.0 + 8.0).clamp(15.0, 45.0)) }
+
+/// Asks the models of `line` for the same work: the first one alone, the next one when a model fails or is late. The
+/// first answer wins. At most two run at the same time.
+fn race(work: Work, line: Vec<(String, Value, f64)>, wait: fn(f64) -> Duration, stop: Option<&AtomicBool>, ask: Arc<dyn Fn(Value) -> Result<CompletionResponse, String> + Send + Sync>) -> Result<(String, CompletionResponse), String> {
+    let (tx, rx) = std::sync::mpsc::channel::<(String, f64, Result<CompletionResponse, String>)>();
+    let mut open = line.into_iter();
+    let (mut running, mut errors) = (Vec::<(String, Instant)>::new(), Vec::new());
+    let mut late = Instant::now();
+    loop {
+        if running.is_empty() || (running.len() < 2 && Instant::now() >= late) {
+            match open.next() {
+                Some((name, cfg, secs)) => {
+                    let (tx, ask, who) = (tx.clone(), ask.clone(), name.clone());
+                    std::thread::spawn(move || { let t = Instant::now(); let r = ask(cfg); let _ = tx.send((who, t.elapsed().as_secs_f64(), r)); });
+                    running.push((name, Instant::now()));
+                    late = Instant::now() + wait(secs);
+                }
+                None if running.is_empty() => return Err(errors.join("; ")),
+                None => late = Instant::now() + Duration::from_secs(3600),
+            }
+        }
+        if stop.map(|s| s.load(Ordering::SeqCst)).unwrap_or(false) { return Err("stopped".to_string()); }
+        let Ok((name, secs, answer)) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+        running.retain(|(n, _)| *n != name);
+        match answer {
+            Ok(r) if !r.text.trim().is_empty() => {
+                pace(&name, work, secs, r.text.len());
+                for (slow, since) in &running { pace(slow, work, since.elapsed().as_secs_f64(), 4200); }
+                return Ok((name, r));
+            }
+            Ok(_) => { note(&name, work, 1.0); errors.push(format!("{}: empty answer", name)); }
+            Err(e) if e == "stopped" => return Err(e),
+            Err(e) => { rest(&name, &e); errors.push(format!("{}: {}", name, e.chars().take(200).collect::<String>())); }
+        }
     }
 }
 
 impl LtpInferenceBackend for Market<'_> {
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
         let strong = req.role == TriangleRole::CloudWorker;
-        let mut line: Vec<(String, Value)> = Vec::new();
+        let mut line: Vec<(String, Value, f64)> = Vec::new();
         if let Some(cfg) = &self.first {
             let p = crate::providers::of(cfg).map(|p| p.name).unwrap_or("custom");
-            line.push((format!("{}:{}", p, cfg["model"].as_str().unwrap_or("?")), cfg.clone()));
+            line.push((format!("{}:{}", p, cfg["model"].as_str().unwrap_or("?")), cfg.clone(), 20.0));
         }
         for o in offers(self.ctx, self.work, strong).into_iter().chain(if strong { offers(self.ctx, self.work, false) } else { Vec::new() }) {
-            if !line.iter().any(|(n, _)| *n == o.name()) { line.push((o.name(), o.cfg)); }
+            if !line.iter().any(|(n, _, _)| *n == o.name()) { line.push((o.name(), o.cfg, o.secs)); }
         }
         if line.is_empty() {
             let cfg = if self.ctx.cfg["weak"].is_object() { &self.ctx.cfg["weak"] } else { &self.ctx.cfg["main"] };
-            line.push((cfg["model"].as_str().unwrap_or("main").to_string(), cfg.clone()));
+            line.push((cfg["model"].as_str().unwrap_or("main").to_string(), cfg.clone(), 20.0));
         }
-        let mut errors = Vec::new();
-        for (name, cfg) in line.into_iter().take(4) {
-            let mut one = HttpOpenAiBackend::from_ctx(self.ctx);
-            one.telemach_model = cfg.clone();
-            one.cloud_worker_model = cfg;
-            let mut answer = one.complete(req);
-            // A provider that does not know the switch says so with a 400: the same call goes out without it.
-            if matches!(&answer, Err(e) if e.contains("400") && (e.contains("thinking") || e.contains("reasoning"))) && one.telemach_model["body"].is_object() {
-                for m in [&mut one.telemach_model, &mut one.cloud_worker_model] { m["body"] = Value::Null; }
-                answer = one.complete(req);
-            }
-            match answer {
-                Ok(r) if !r.text.trim().is_empty() => {
-                    let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-                    if !used.contains(&name) { used.push(name); }
-                    return Ok(r);
-                }
-                Ok(_) => { note(&name, self.work, false, 0.0, 0); errors.push(format!("{}: empty answer", name)); }
-                Err(e) if e == "stopped" => return Err(e),
-                Err(e) => { rest(&name, &e); errors.push(format!("{}: {}", name, e.chars().take(200).collect::<String>())); }
-            }
-        }
-        Err(errors.join("; "))
+        line.truncate(4);
+        let (ctx, sent) = (self.ctx.clone(), req.clone());
+        let (name, r) = race(self.work, line, patience, self.stop.as_deref(), Arc::new(move |cfg| call(&ctx, cfg, &sent)))?;
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if !used.contains(&name) { used.push(name); }
+        Ok(r)
     }
 }
 
@@ -388,7 +446,7 @@ fn test_one(ctx: &Ctx, o: &Offer, repair: bool, count: bool) -> String {
     let _ = std::fs::remove_dir_all(&dir);
     match res {
         Ok(r) => {
-            if count { note(&o.name(), Work::Code, r.ok && r.calls == 1, secs, r.tokens_out); }
+            if count { note(&o.name(), Work::Code, wrong_share(&r, 1)); }
             format!("{:<44} {} {:>5.1} s  {} call{}, {} in, {} out{}", o.name(), if r.ok { "passed" } else { "FAILED" }, secs, r.calls, if r.calls == 1 { "" } else { "s" }, r.tokens_in, r.tokens_out,
                 if r.ok { String::new() } else { format!("  {}", r.trouble.lines().next().unwrap_or("")) })
         }
@@ -457,14 +515,50 @@ mod tests {
         assert!(both.iter().any(|o| o.provider == "claude-cli"), "Haiku stays as the next in line");
     }
 
+    fn said(text: &str) -> Result<CompletionResponse, String> {
+        Ok(CompletionResponse { text: text.into(), finish_reason: "stop".into(), in_tokens: 1, out_tokens: 1, latency_ms: 1, is_local: false })
+    }
+
+    #[test]
+    fn a_failed_call_goes_on_at_once_and_a_late_one_gets_company() {
+        let line = |names: &[&str]| names.iter().map(|n| (n.to_string(), json!({"model": n}), 1.0)).collect::<Vec<_>>();
+        let ask = |f: fn(&str) -> Result<CompletionResponse, String>| -> Arc<dyn Fn(Value) -> Result<CompletionResponse, String> + Send + Sync> { Arc::new(move |c: Value| f(c["model"].as_str().unwrap())) };
+        let at = Instant::now();
+        let (name, r) = race(Work::Code, line(&["p:down", "p:up"]), patience, None, ask(|m| if m == "p:down" { Err("quota exceeded".into()) } else { said("ok") })).unwrap();
+        assert_eq!((name.as_str(), r.text.as_str()), ("p:up", "ok"));
+        assert!(at.elapsed().as_secs() < 5, "a failure waits for nothing");
+        let all = race(Work::Code, line(&["p:a", "p:b"]), patience, None, ask(|m| Err(format!("{} is off", m)))).unwrap_err();
+        assert!(all.contains("p:a is off") && all.contains("p:b is off"), "{}", all);
+        let at = Instant::now();
+        let slow = race(Work::Code, line(&["p:slow", "p:fast"]), |_| Duration::from_millis(200), None, ask(|m| { if m == "p:slow" { std::thread::sleep(Duration::from_secs(4)); } said(m) })).unwrap();
+        assert!(slow.0 == "p:fast" && at.elapsed().as_secs() < 3, "the late one does not hold the build up");
+        let stop = AtomicBool::new(true);
+        assert_eq!(race(Work::Code, line(&["p:a"]), patience, Some(&stop), ask(|_| { std::thread::sleep(Duration::from_secs(3)); said("x") })).unwrap_err(), "stopped");
+        assert_eq!((patience(5.0), patience(1.0), patience(60.0)), (Duration::from_secs(18), Duration::from_secs(15), Duration::from_secs(45)));
+        let numbers = stats();
+        assert!(numbers["p:down"]["rest_until"].as_u64().unwrap() > now() && numbers["p:up"]["parts"]["calls"] == json!(1.0), "{}", numbers);
+    }
+
+    #[test]
+    fn one_bad_call_does_not_throw_a_good_model_out() {
+        let c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode", "alibaba-token-plan"]);
+        let first = offers_with(&c, Work::Code, false, &json!({}), &ready)[0].name();
+        assert_eq!(first, "alibaba-token-plan:deepseek-v4.1-flash");
+        let two = json!({first.clone(): {"parts": {"n": 3.0, "fail": 0.67, "calls": 3.0, "secs": 7.0}}});
+        let o = offers_with(&c, Work::Code, false, &two, &ready);
+        assert!(o.iter().find(|o| o.name() == first).unwrap().fail < TOO_WRONG);
+        assert!(offers_with(&c, Work::Code, true, &json!({}), &ready)[0].name().contains("kimi"), "the strong one that repairs fastest");
+    }
+
     #[test]
     fn what_this_pc_measured_moves_a_slow_or_wrong_model_back() {
         let c = ctx(claude());
         let ready = signed(&["claude-cli", "opencode"]);
         let first = offers_with(&c, Work::Code, false, &json!({}), &ready)[0].name();
-        let slow = json!({first.clone(): {"build": {"n": 20.0, "secs": 90.0, "fail": 0.0}}});
+        let slow = json!({first.clone(): {"parts": {"calls": 20.0, "secs": 90.0, "fail": 0.0}}});
         assert_ne!(offers_with(&c, Work::Code, false, &slow, &ready)[0].name(), first);
-        let wrong = json!({first.clone(): {"build": {"n": 10.0, "secs": 9.0, "fail": 0.8}}});
+        let wrong = json!({first.clone(): {"parts": {"n": 10.0, "calls": 10.0, "secs": 9.0, "fail": 0.8}}});
         assert_ne!(offers_with(&c, Work::Code, false, &wrong, &ready)[0].name(), first);
         assert_eq!(offers_with(&c, Work::Look, false, &wrong, &ready)[0].name(), first, "other work has its own numbers");
         let resting = json!({first.clone(): {"rest_until": now() + 100}});
@@ -506,7 +600,7 @@ mod tests {
         assert_eq!(light[0].cfg["body"], json!({"thinking": {"type": "disabled"}}));
         let slow = json!({"alibaba-token-plan:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 45.0, "fail": 0.0}}, "opencode:deepseek-v4-pro": {"build": {"n": 20.0, "secs": 20.0, "fail": 0.0}}});
         let strong = offers_with(&c, Work::Code, true, &slow, &ready);
-        assert_eq!(strong[0].name(), "opencode:deepseek-v4-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
+        assert_eq!(strong[0].name(), "opencode:kimi-k3.1-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
         assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking");
     }
 

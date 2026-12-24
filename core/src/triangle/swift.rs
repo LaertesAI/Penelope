@@ -82,6 +82,9 @@ pub struct Outcome {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub seconds: f64,
+    /// Parts that were wrong after the first answer, and at the end.
+    pub repaired: usize,
+    pub wrong: usize,
 }
 
 /// A path of the answer as a path below the project: relative, no `..`, no hidden folder.
@@ -225,7 +228,13 @@ fn prompt(build: &Build, part: &Part, shown: &str, tree: &[String]) -> String {
         p.push_str(&format!("What the person asked for, word for word:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)));
     }
     p.push_str(&format!("Your task:\n{}\n", part.task.trim()));
-    if build.parts.len() > 1 { p.push_str("Other workers do the rest of the request. Do only your task.\n"); }
+    if build.parts.len() > 1 {
+        // Each worker knows what the others write, so a rectangle takes the point class of the part next to it.
+        p.push_str("Do only your task. Other workers write these parts at the same time; import from them and take their types, never write their files:\n");
+        for other in build.parts.iter().filter(|o| !std::ptr::eq(*o, part)).take(12) {
+            p.push_str(&format!("- {}{}\n", cut(other.task.trim(), 400), if other.files.is_empty() { String::new() } else { format!(" ({})", other.files.join(", ")) }));
+        }
+    }
     p
 }
 
@@ -401,7 +410,16 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
                 }
             }
         }
+        let wrong = if whole.is_empty() { pieces.iter().filter(|p| p.lost || !p.trouble.is_empty()).count() } else { pieces.len() };
+        if round == 0 { out.repaired = wrong; }
+        out.wrong = wrong;
         out.trouble = pieces.iter().map(|p| p.trouble.as_str()).chain([whole.as_str()]).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        if let Some(log) = std::env::var_os("PENELOPE_BUILD_LOG").filter(|_| !out.trouble.is_empty()) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = writeln!(f, "{}", json!({"round": round, "parts": pieces.len(), "wrong": wrong, "trouble": cut(&out.trouble, 1500), "root": root.to_string_lossy()}));
+            }
+        }
         if out.trouble.is_empty() {
             out.ok = lost.is_empty();
             out.check = checked.join(" && ");
@@ -442,7 +460,8 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
 
 /// The answer the lead reads: files with their signatures, what was checked, and what is open.
 pub fn report(root: &Path, worker: &str, o: &Outcome) -> String {
-    let mut t = format!("{} by {} in {} call{}, {:.0} s.\n", if o.ok { "Built" } else { "NOT finished" }, worker, o.calls, if o.calls == 1 { "" } else { "s" }, o.seconds);
+    let passed = if o.ok && !o.check.is_empty() && !o.check.starts_with("[not run]") { ", check passed" } else { "" };
+    let mut t = format!("{} by {} in {} call{}, {:.0} s{}.\n", if o.ok { "Built" } else { "NOT finished" }, worker, o.calls, if o.calls == 1 { "" } else { "s" }, o.seconds, passed);
     for (path, what) in &o.files {
         let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
         let names = if is_test_path(path) { Vec::new() } else { crate::triangle::dag::extract_public_exports(&text, path.rsplit('.').next().unwrap_or("")) };
