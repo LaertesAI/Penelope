@@ -205,7 +205,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
     }
     let cwd = args["cwd"].as_str().unwrap_or("");
-    let said = crate::tools::run(ctx, &command, &format!("forged tool {}: {}", name, t["description"].as_str().unwrap_or("")), cwd);
+    let said = crate::tools::run(ctx, &command, "", cwd);
     // The counter of the forged tool lives next to the counters of the built-in tools.
     crate::tools::count(ctx, name, 0, 0);
     Ok(said)

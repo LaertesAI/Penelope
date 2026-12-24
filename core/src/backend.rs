@@ -10,6 +10,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// What happens inside one turn, reported while it runs.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -52,11 +56,27 @@ pub enum Event {
           #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String>,
           /// The model and the provider of a helper; empty when the call does not name them.
           model: String, provider: String,
+          /// The journal of the helper (`agentlive::read`), once it is known. Empty while the call has not come back.
+          #[serde(default, skip_serializing_if = "String::is_empty")] run_id: String,
           /// The role and the name of an `agent` call, from its input; empty when unknown.
           role: String, agent_name: String },
     /// The tokens of one assistant message: `context` is input + cache read + cache creation, `output` the output tokens,
     /// `session` the tokens of this turn so far (input + cache creation + output of each message). A message id counts once.
-    Usage { context: u64, output: u64, session: u64 },
+    Usage {
+        context: u64,
+        output: u64,
+        session: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        input: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        cached: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_in: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_cached: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_out: u64,
+    },
     /// The whole result of a shell tool call (`run`, `job_start`, `job_read`, `run_detail`), at most 20,000 characters,
     /// right after its `ToolEnd`. An interface shows the command with its output under it.
     ToolOutput { id: String, text: String },
@@ -120,6 +140,7 @@ fn run_kind(tool: &str) -> Option<&'static str> {
         "hand_off" => Some("hand_off"),
         "cluster_start" | "cluster_spawn" => Some("cluster"),
         "workflow_run" => Some("workflow"),
+        "triangle_build" => Some("triangle"),
         _ => None,
     }
 }
@@ -154,15 +175,39 @@ pub(crate) fn short_name(name: &str) -> String {
     }
 }
 
+/// Extracts an array from a tool input field, accepting both a JSON array and a stringified JSON array
+/// (which models frequently emit for nested fields like `agents_spawn.tasks` or `plan.steps`).
+fn json_array_field(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') {
+                serde_json::from_str::<Value>(trimmed).ok()?.as_array().cloned()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The one argument of a tool call a person wants to read: the command, the address, the query.
 /// Always masked via `privacy::mask` so secrets in commands/URLs never leak into UI events or logs.
 pub(crate) fn tool_detail(input: &Value) -> String {
-    let raw = if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
+    let raw = if let Some(items) = json_array_field(&input["items"]) {          // the plan: how far it is and the step in work
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
         format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default())
-    } else if let Some(tasks) = input["tasks"].as_array().filter(|t| t.iter().any(|t| t["goal"].is_string())) {          // several agents: their names
-        tasks.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ")
+    } else if let Some(steps) = json_array_field(&input["steps"]).filter(|a| !a.is_empty()) {
+        let first = steps.first().and_then(|s| s["goal"].as_str().or_else(|| s["text"].as_str()).or_else(|| s["id"].as_str())).unwrap_or("").trim();
+        if first.is_empty() { format!("{} steps", steps.len()) } else { format!("{} steps · {}", steps.len(), first) }
+    } else if let Some(set) = json_array_field(&input["set"]).filter(|a| !a.is_empty()) {
+        format!("update {} steps", set.len())
+    } else if input["show"].as_bool() == Some(true) {
+        "show plan".to_string()
+    } else if let Some(tasks) = json_array_field(&input["tasks"]).filter(|t| t.iter().any(|t| t["goal"].is_string() || t["name"].is_string() || t["task"].is_string())) {          // several agents: their names
+        tasks.iter().filter_map(|t| t["name"].as_str().or_else(|| t["goal"].as_str()).or_else(|| t["task"].as_str())).collect::<Vec<_>>().join(", ")
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -197,17 +242,25 @@ pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
         if text.is_empty() || is_status_word(&text) { String::new() } else { text }
     };
     let name = field("name");
-    let title = if name.is_empty() { field("goal") } else { name.clone() };
+    let title = if !name.is_empty() {
+        name.clone()
+    } else {
+        let g = field("goal");
+        if !g.is_empty() { g } else {
+            let t = field("task");
+            if !t.is_empty() { t } else { field("prompt") }
+        }
+    };
     Event::Run { id: id.to_string(), kind: "agent".to_string(), title: crate::privacy::mask(&title).0.chars().take(160).collect(), phase: "running".to_string(),
                  done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
-                 model: field("model"), provider: field("provider"), role: field("role"), agent_name: name }
+                 model: field("model"), provider: field("provider"), role: field("role"), agent_name: name, run_id: String::new() }
 }
 
 /// The start cards of a call that starts agents: one for `agent`, one per task for `agents_spawn` (`<call id>:<n>`).
 pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Event> {
     match tool {
         "agent" => vec![agent_start_card(id, input)],
-        "agents_spawn" => input["tasks"].as_array().map(|tasks| tasks.iter().take(12).enumerate()
+        "agents_spawn" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(12).enumerate()
             .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -217,13 +270,10 @@ pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Even
 /// Rule 2 of `rules`: where lookups go under the `delegate` setting. The short prompt of a model profile reuses it.
 pub fn look_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
-        "off" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Use web_search to find pages and fetch to read one. Use find, grep and read to look at files.",
-        "offer" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Hand every lookup that needs more than one step to scout: research on the web, the question where something is in the \
-project. scout runs on a weaker model with its own tools and returns a short report. For a single quick lookup use web_search, fetch, find, grep or read yourself.",
-        "web" => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch) instead of blind shell ls/find/grep chains. Research on the web goes to scout: give it the full question and say what you need back. scout runs on a weaker model with \
-its own tools and returns a short report. You have no web tools of your own. For files use tree, find, grep, outline and read yourself.",
-        _ => "2. Orient first with the Project Graph (repo_map, graph_locate, nostos_fetch, tree, outline) instead of blind shell search chains. Every other search goes to scout: research on the web, reading pages, locating files across folders. \
-Give scout the full question and say what you need back. scout runs on a weaker model with its own tools and returns a short report. You have no direct search tools of your own.",
+        "off" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Use web_search to find pages and fetch to read one.",
+        "offer" => "2. Find code with graph_locate (a name) or grep (a text), and files with find. For one page use web_search or fetch; a question that needs several searches or many files goes to scout or scouts, cheap models that return a short report.",
+        _ => "2. Find code with graph_locate (a name) or grep (a text), and files with find. Everything on the web, and a question over many files, goes to scout, a cheap model with its own search tools; \
+give it the full question. scouts asks several questions at the same time.",
     }
 }
 
@@ -241,62 +291,107 @@ Only ask with ask_user when a genuine ambiguity would cause destructive or contr
 }
 
 /// Added to the rules in plan mode. The refusals of write, edit and run come from the policy of the mode, not from this text.
-const PLAN_RULE: &str = " 13. PLAN MODE is on. You may read, search and look things up, but every file change and every command outside the read-only list \
+const PLAN_RULE: &str = "\n13. PLAN MODE is on. You may read, search and look things up, but every file change and every command outside the read-only list \
 is refused until the person approves. Explore what the task needs, then end your answer with a numbered plan: the files you will change, what changes in each, \
 the check that proves it, and the risks. Do not start the work. Keep the list of steps with plan.";
 
-/// The mandatory Triangle section, only on the triangle route. It names only the tools this mode has, and nothing that changes
-/// from turn to turn, so the cached prefix stays the same.
-fn triangle_section(ctx: &Ctx) -> String {
-    if !crate::livesteer::triangle_route(ctx) { return String::new(); }
-    let have = |names: &[&str]| names.iter().copied().filter(|n| crate::modes::allows(ctx, n)).collect::<Vec<_>>().join(", ");
-    format!("\n\n[TRIANGLE PROTOCOL ACTIVE — MANDATORY] You are the orchestrator and architect, not the hand. Read files with {}; never run cat, sed or head on files. \
-Give file edits to {} (existing files: telemach_code; new modules: triangle_build). \
-Parallel fan-out: when the plan has several independent parts, start all of them at once in one wave with clear names (for example desktop-perf, console-ui), never one after another.",
-        have(&["nostos_fetch", "repo_map", "graph_locate"]), have(&["telemach_code", "triangle_build", "agent"]))
+/// Tools that keep their full schema automatically when Triangle mode is active, so the orchestrator can delegate
+/// immediately without hitting the direct-edit guard or wasting a turn on `tool_describe`.
+pub(crate) const TRIANGLE_CORE_TOOLS: &[&str] = &[
+    "triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail",
+];
+
+/// Appends the MCP meta-tools required by an indexed tool list (`tool_describe`, and `tool_call` for `catalog`)
+/// to Claude CLI's `--allowedTools` list without duplicates.
+pub(crate) fn append_indexed_tools(allowed: &mut Vec<String>, list: &str) {
+    if !crate::calibrate::indexed_list(list) {
+        return;
+    }
+    let desc_tool = format!("mcp__penelope__{}", crate::calibrate::DESCRIBE);
+    if !allowed.iter().any(|t| t == &desc_tool) {
+        allowed.push(desc_tool);
+    }
+    if matches!(list, "catalog" | "hybrid" | "index-hybrid") {
+        let call_tool = format!("mcp__penelope__{}", crate::calibrate::CALL);
+        if !allowed.iter().any(|t| t == &call_tool) {
+            allowed.push(call_tool);
+        }
+    }
+}
+
+/// Extra `core_tools` names for `PENELOPE_CORE_TOOLS` / `calibrate::shape_tools`: user-configured `main.core_tools`
+/// plus Triangle delegation tools whenever the Triangle route is active.
+pub(crate) fn extra_core_tools(ctx: &Ctx) -> Vec<String> {
+    let mut out: Vec<String> = ctx.cfg["main"]["core_tools"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if crate::livesteer::triangle_route(ctx) {
+        for name in TRIANGLE_CORE_TOOLS {
+            if !out.iter().any(|x| x == name) {
+                out.push((*name).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Rule 4 on the triangle route: who writes the code. It names only the tools this mode has, and the workers in the order of
+/// their list price, so the cached prefix stays the same from turn to turn.
+fn build_rule(ctx: &Ctx) -> String {
+    let has = |n: &str| crate::modes::allows(ctx, n);
+    let many = if has("agents_spawn") { " agents_spawn is for long separate jobs with many steps, each on its own files; agent_replies waits for them." } else { "" };
+    if !crate::livesteer::triangle_route(ctx) || !has("triangle_build") {
+        return format!("4. More than 3 steps: keep the list with plan, sent along with the next call.{}", many);
+    }
+    format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
+one call writes the files, runs the tests and repairs them. The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
+Name the files the worker must see. Pieces with different files are parts and run at the same time. \
+When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan, sent along with the next call.{}{}", many, crate::workers::roster(ctx))
+}
+
+/// The folder of the project as the model reads it, `~` for the home folder.
+pub fn working_folder() -> String {
+    let home = crate::platform::home_str();
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    match cwd.strip_prefix(&home) {
+        Some(rest) if home.len() > 1 => format!("~{}", rest),
+        _ => cwd,
+    }
 }
 
 pub fn rules(ctx: &Ctx) -> String {
-    let look = look_rule(ctx);
-    let home = crate::platform::home_str();
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let cwd = match cwd.strip_prefix(&home) {
-        Some(rest) if home.len() > 1 => format!("~{}", rest),
-        _ => cwd,
-    };
     let tests = match ctx.cfg["test_command"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
         Some(command) => format!(" After a successful write or edit, Penelope runs `{}` and appends the last 20 lines to the tool result. \
 When a result says TEST LOOP STOPPED, call no more tools in that turn: answer with the failure, what you changed and what remains open.", command),
         None => String::new(),
     };
-    format!("You work inside Penelope, a small agent harness. The working directory is {cwd}. It is the project, also when a folder \
-above it holds a repository. Paths are relative to it, and ~ stands for the home folder. Rules: \
-1. Use run for every shell command; long output is condensed by a weaker model, run_detail for raw lines. \
-{} \
-3. Read (nostos_fetch for several files) before changing code, then multi_edit across files in one call, edit for one file, write for a new file. A change waits for the user's yes.{tests} \
-4. Call tool plan first for more than 3 steps and update it; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file. \
-5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are in context; call memory_go only for older details. \
-{screen} \
-7. {clarify} \
-8. A rule that binds every later session goes to the shared memory: memory_note with scope global. A fact of this project stays in the project. \
-9. When a fixed command would save steps next time, write a tool with tool_new; it runs through run and asks like run. For a plugin, a mod, a factory or an app use plugin_new, mod_new, factory_new or app_new; the person decides. \
-Build these yourself when they fit: a repeating job becomes a factory (factory_new, least permissions, shell: allow for a hash or git, web: allow when it reads pages; never ask, a timer cannot answer); several agents in fixed steps become a workflow (workflow_new, then workflow_run); \
-a capability no connected tool has: tool_search, then mcp_install with the best match. A plugin (skills, commands, MCP servers) comes from a GitHub link or a name with plugin_install; the person decides. Offer it in one sentence, or ask with ask_user when the fit is unsure. \
-10. After a change, verify with run (tests/checks); call check only if no direct test command already exited 0. Report what passed and what is still open. \
+    let edits = if ctx.cfg["edit_policy"].as_str().unwrap_or("ask") == "all" { "" } else { " A change waits for the user's yes." };
+    let commands = match ctx.cfg["run_policy"].as_str().unwrap_or("safe") {
+        "all" => "Every command runs.",
+        "ask" => "Each command asks the user first.",
+        _ => "Commands that only read, build or test run at once, also joined with && or |. Any other command asks the user.",
+    };
+    format!("You work inside Penelope, an agent harness. Its tools are your only way to files, commands, the web and other models, and they are ready. \
+The working directory is the project, also when a folder above it holds a repository. Paths are relative to it, and ~ stands for the home folder.\n\
+1. Few steps: send calls that do not depend on each other in one message, never repeat a call whose result you have, and stop when the task is done and its check passed. \
+A refusal starts with NOT and names the way that works; take it, the same call is refused again.\n\
+{look}\n\
+3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one. \
+Give the check of a change in its `then` (test, syntax check, git diff): change and result are one step.{edits}{tests}\n\
+{build}\n\
+5. run is for commands (build, test, git, programs). {commands} Long output comes back shortened with its errors; run_detail shows more of its lines. job_start keeps a server or a long job running.\n\
+{screen}\n\
+7. {clarify}\n\
+8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
+9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each.\n\
+10. A change is checked once, by the test that covers it. Report what passed and what is still open. When a fact is missing, say so; never invent a number or a source.\n\
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
-no narration before tool calls, never echo raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer. \
-12. Git works on a branch with a pull request, and you do this yourself: never commit or push to main, never create a remote to push. git_commit makes the branch itself off main, master or a detached HEAD, named after the message; after the verified change push and open the pull request without asking, name branch and link in the answer, merge only when asked. Take a git worktree when the tree is dirty, another agent shares the repository, or a branch must run beside the live copy, and remove it afterwards. \
-When a fact is missing, say so; never invent a number or a source. \
-Harness tools (built-in over shell loops; screen as rule 6 says): \
-Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgraphs), tree, outline, lsp. \
-Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
-Triangle Protocol (MANDATORY when active in host context; always delegate via these tools): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
-Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find, grep, run, run_detail, job_start, job_read, job_stop, json_query, regex_extract, diff_handles, handle_show, attachment_read, git_diff, git_commit, pr_view, pr_create, pr_merge, verify_fix, check, clipboard, http_request, web_search, fetch, research, deep_research, plan, ask_user. \
-Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
-Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
-Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
-            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" }, triangle = triangle_section(ctx))
+no narration before tool calls, no raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer.\n\
+12. When the user wants a commit: git_commit makes a branch off main by itself; then push and open the pull request with pr_create, name branch and link, and merge only when asked. Never commit or push to main and never create a remote. \
+Use a git worktree when the tree is dirty with foreign changes or another agent works in it, and remove it afterwards.{plan}{check}",
+            look = look_rule(ctx), build = build_rule(ctx), screen = crate::screenstate::line(ctx), check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+            plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" })
 }
 
 /// What one turn of the claude command reports, read line by line.
@@ -304,6 +399,10 @@ ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = c
 struct Parse {
     result: Option<Value>,
     seen: String,
+    session_id: Option<String>,
+    step_in: u64,
+    step_cached: u64,
+    step_out: u64,
     step_max: u64,
     screen_used: bool,
     /// Calls of a ScreenCodec tool (the name starts with mcp__screencodec__).
@@ -321,6 +420,8 @@ struct Parse {
     names: Vec<(String, String)>,
     /// Normalized checklist items for pending `plan` tool calls, keyed by tool call id.
     plans: Vec<(String, Vec<Value>)>,
+    /// Project `.penelope` directory used to read live `plan.json` after `plan` (`steps`/`set`/`items`) completes.
+    plan_root: Option<std::path::PathBuf>,
     /// The state of Penelope's own MCP server in the `init` line of this turn, as the claude command reports it.
     penelope_tools: Option<String>,
     /// The message ids whose usage is counted already: one message comes once per content block.
@@ -376,20 +477,41 @@ impl Parse {
         if matches!(v["type"].as_str(), Some("assistant" | "stream_event" | "user")) {
             self.started = true;
         }
+        if let Some(sid) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+            self.session_id = Some(sid.to_string());
+        }
         match v["type"].as_str().unwrap_or("") {
             "assistant" => {
                 self.step_max = self.step_max.max(crate::autoroute::step_context(&v["message"]["usage"]));
                 if let Some(u) = v["message"]["usage"].as_object().filter(|u| !u.is_empty()) {
-                      let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
-                      if mid.is_empty() || !self.usage_ids.contains(&mid) {
-                          if !mid.is_empty() { self.usage_ids.push(mid); }
-                          let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                          let (input, output) = (n("input_tokens"), n("output_tokens"));
-                          let context = input + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                          self.session_tokens += input + n("cache_creation_input_tokens") + output;
-                          on(Event::Usage { context, output, session: self.session_tokens });
-                      }
-                  }
+                    let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
+                    if mid.is_empty() || !self.usage_ids.contains(&mid) {
+                        if !mid.is_empty() { self.usage_ids.push(mid); }
+                        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        let (input, cache_create, cache_read, output) = (
+                            n("input_tokens"),
+                            n("cache_creation_input_tokens"),
+                            n("cache_read_input_tokens"),
+                            n("output_tokens"),
+                        );
+                        let step_in = input + cache_create;
+                        self.step_in = self.step_in.saturating_add(step_in);
+                        self.step_cached = self.step_cached.saturating_add(cache_read);
+                        self.step_out = self.step_out.saturating_add(output);
+                        let context = input + cache_read + cache_create;
+                        self.session_tokens += step_in + output;
+                        on(Event::Usage {
+                            context,
+                            output,
+                            session: self.session_tokens,
+                            input: step_in,
+                            cached: cache_read,
+                            turn_in: self.step_in,
+                            turn_cached: self.step_cached,
+                            turn_out: self.step_out,
+                        });
+                    }
+                }
                 if self.mid_compact_limit > 0 && self.step_max >= self.mid_compact_limit {
                     self.mid_compact_hit = true;
                 }
@@ -414,7 +536,27 @@ impl Parse {
                             }
                             self.names.push((id.clone(), name.clone()));
                             if name == "plan" {
-                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&c["input"]["items"])));
+                                let fallback = if let Some(steps) = json_array_field(&c["input"]["steps"]).filter(|a| !a.is_empty()) {
+                                    let mapped: Vec<Value> = steps.iter().map(|s| {
+                                        let id_s = s["id"].as_str().unwrap_or("").trim();
+                                        let goal_s = s["goal"].as_str().or_else(|| s["text"].as_str()).unwrap_or("").trim();
+                                        let text = if !id_s.is_empty() && !goal_s.is_empty() {
+                                            format!("{id_s}: {goal_s}")
+                                        } else if !goal_s.is_empty() {
+                                            goal_s.to_string()
+                                        } else {
+                                            id_s.to_string()
+                                        };
+                                        let st = s["state"].as_str().unwrap_or("pending");
+                                        json!({"text": text, "state": st})
+                                    }).collect();
+                                    crate::tools::normalize_plan_items(&Value::Array(mapped))
+                                } else if let Some(items) = json_array_field(&c["input"]["items"]) {
+                                    crate::tools::normalize_plan_items(&Value::Array(items))
+                                } else {
+                                    crate::tools::normalize_plan_items(&c["input"]["items"])
+                                };
+                                self.plans.push((id.clone(), fallback));
                             } else if name.eq_ignore_ascii_case("todowrite") {
                                 if let Some(todos) = c["input"]["todos"].as_array() {
                                     let mapped: Vec<Value> = todos.iter().map(|it| {
@@ -430,11 +572,6 @@ impl Parse {
                                     }).collect();
                                     self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(mapped))));
                                 }
-                            }
-                            if name == "TodoWrite" {
-                                // the checklist of the claude command: content and status become text and state
-                                let items: Vec<Value> = c["input"]["todos"].as_array().map(|a| a.iter().map(|t| json!({"text": t["content"], "state": t["status"]})).collect()).unwrap_or_default();
-                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(items))));
                             }
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
@@ -473,7 +610,13 @@ impl Parse {
                         let shell = self.names.iter().any(|(nid, n)| *nid == id && OUTPUT_TOOLS.contains(&n.as_str()));
                         let plan_items = self.plans.iter().position(|(pid, _)| *pid == id).map(|i| self.plans.remove(i).1);
                         on(Event::ToolEnd { id: id.clone(), ok, summary: crate::policy::restore(&first_line(&text)), path, added, removed, diff });
-                        if let (true, Some(items)) = (ok, plan_items) {
+                        if let (true, Some(fallback_items)) = (ok, plan_items) {
+                            let live_items = self.plan_root.as_deref()
+                                .and_then(|root| std::fs::read_to_string(root.join("plan.json")).ok())
+                                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                                .map(|v| crate::tools::normalize_plan_items(&v))
+                                .unwrap_or_default();
+                            let items = if !live_items.is_empty() { live_items } else { fallback_items };
                             on(Event::Plan(items));
                         }
                         if shell {
@@ -532,6 +675,10 @@ pub(crate) struct ClaudeStream(Parse);
 impl ClaudeStream {
     pub(crate) fn feed(&mut self, v: &Value, on: &mut dyn FnMut(Event)) {
         self.0.feed(v, on)
+    }
+    /// The tokens of the messages so far, in the shape of the `usage` of a `result` line.
+    pub(crate) fn usage_so_far(&self) -> Value {
+        json!({"input_tokens": self.0.step_in, "output_tokens": self.0.step_out, "cache_read_input_tokens": self.0.step_cached})
     }
     /// The final `result` line, once the run sent it.
     pub(crate) fn result(&self) -> Option<&Value> {
@@ -638,7 +785,10 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         || std::env::var_os("PENELOPE_ASK_DIR").is_some()
         || ctx.cfg["screencodec"]["confirm"].as_bool() == Some(true)
         || !crate::decisions::pending().is_empty();
-    let direct_screen_ok = desktop == "off" && desktop_input == "off" && !interactive_confirm;
+    // An agent with vault sites must pass the commit gate of the `screen` tool, which raw ScreenCodec tools skip.
+    let turn = crate::cursor::current();
+    let vault_agent = turn.kind == "agent" && !crate::agents::vault_sites_of(ctx, &turn.name).is_empty();
+    let direct_screen_ok = desktop == "off" && desktop_input == "off" && !interactive_confirm && !vault_agent;
     if let Some(sc) = sc_cmd.filter(|_| wants_screen && open("screen") && direct_screen_ok) {
         let args: Vec<String> = ctx.cfg["screencodec"]["args"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
         let actor = crate::cursor::current();
@@ -665,6 +815,9 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
             "PENELOPE_STATE_DIR": state_dir.to_string_lossy(),
             "PENELOPE_ACTOR": actor_json,
         });
+        if crate::screen::wants_visible_browser(ctx, &actor) {
+            env["SDL_MCP_SHOW"] = json!("1");
+        }
         if let Some(display) = &actor.display {
             let xdg = state_dir.join("virtual-xdg");
             let _ = std::fs::create_dir_all(&xdg);
@@ -1089,13 +1242,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // judge at the end must use this name, or it reads `turn-<new id>`, which does not exist.
         let turn_session = self.session.clone();
         if isolated {
-            match crate::isolated::ensure(ctx, turn_session.as_deref()) {
-                Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
-                Err(e) => return Err(e),
-            }
+            // The answer names the worktree when the turn changed something; a line per turn would only fill the chat.
+            crate::isolated::ensure(ctx, turn_session.as_deref())?;
         }
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
-        crate::tools::begin_turn();
+        crate::tools::begin_turn_of(ctx, self.session.as_deref());
         crate::recorder::begin_turn(ctx, user);
         crate::gates::set_session(self.gate_taint.clone());
         self.cancel.store(false, Ordering::SeqCst);
@@ -1126,8 +1277,17 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let mut dynamic = String::new();
         // The date goes into every envelope, never into the stable system prompt: the prefix stays the same from day to day.
-        dynamic.push_str(&format!("Today is {} (UTC).\n\n", today_utc()));
+        dynamic.push_str(&format!("Today is {} (UTC).", today_utc()));
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
+        // The folder stood in the first lines of the rules, so every project wrote all of them into the cache again. The
+        // claude command caches the system part as one piece: there the folder goes with the first message. Over an API it
+        // stands at the end of the rules, and a cache that matches the longest equal beginning still finds them.
+        if !is_claude_cli {
+            stable.push_str(&format!("\n\nThe working directory is {}.", working_folder()));
+        } else if self.session.is_none() {
+            dynamic.push_str(&format!(" The working directory is {}.", working_folder()));
+        }
+        dynamic.push_str("\n\n");
         // The memory lines come first: in API mode the initial digest is pinned into `stable` so `system` stays
         // byte-identical across turns; any mid-session change flows into the trailing user-message envelope.
         let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
@@ -1175,7 +1335,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::policy::check_labeled(ctx, memory, "the notes from the memory map")?;
         if !memory.is_empty() {
-            dynamic.push_str(&format!("Notes from the memory map for this request:\n{}\n\n", memory));
+            dynamic.push_str(&format!("Notes for this request:\n{}\n\n", memory));
         }
         crate::policy::check_labeled(ctx, &hook_note, "the output of a user_prompt hook")?;
         if !hook_note.is_empty() {
@@ -1209,9 +1369,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             } else {
                 ctx.root.parent().unwrap_or(&ctx.root)
             };
-            if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 750) {
+            crate::repomap::refresh_soon(ctx, std::time::Duration::from_millis(150));
+            if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 450) {
                 dynamic.push_str(&format!(
-                    "Relevant repository context (PPR + churn submodular pack):\n{}\n\n",
+                    "Files of the project that fit this request, with line numbers:\n{}\n\n",
                     packed.text
                 ));
             }
@@ -1284,7 +1445,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
                         runs.push((id.clone(), kind, detail.clone(), crate::cost::spent_here(ctx)));
-                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }); }
+                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }); }
                     }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {
@@ -1296,20 +1457,26 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     for n in 1..=12 {
                         let Some(Event::Run { id, title, model, provider, role, agent_name, .. }) = agent_starts.remove(&format!("{}:{}", id, n)) else { break };
                         let phase = if *ok { format!("Started subagent '{}' in background", agent_name) } else { summary.clone() };
-                        on(Event::Run { id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
+                        let run_id = crate::agentlive::call_values(ctx, id.rsplit_once(':').map(|(c, _)| c).unwrap_or(&id), "run").into_iter().nth(n - 1).unwrap_or_default();
+                        on(Event::Run { id, run_id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
                                         state: if *ok { "done" } else { "failed" }.to_string(), targets: Vec::new(), model, provider, role, agent_name });
                     }
                     if let Some(i) = runs.iter().position(|r| r.0 == *id) {
                         let (id, kind, title, before) = runs.remove(i);
                         let tool = ids.iter().position(|x| *x == id).map(|j| trace[j].0.clone()).unwrap_or_default();
-                        let targets = run_targets(&tool, &title, summary);
+                        let journals = crate::agentlive::call_values(ctx, &id, "run");
+                        let mut targets = run_targets(&tool, &title, summary);
+                        if tool == "hand_off" {
+                            targets = crate::agentlive::call_values(ctx, &id, "session");
+                        }
+                        let run_id = journals.first().cloned().unwrap_or_default();
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
                         let (title, model, provider, role, agent_name) = match agent_starts.remove(&id) {
                             Some(Event::Run { title, model, provider, role, agent_name, .. }) => (title, model, provider, role, agent_name),
                             _ => (title, String::new(), String::new(), String::new(), String::new()),
                         };
                         let title = if is_status_word(&title) { String::new() } else { title };
-                        on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
+                        on(Event::Run { id, run_id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
                                         eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets, model, provider, role, agent_name });
                     }
                 }
@@ -1363,7 +1530,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         .collect();
                     match crate::isolated::judge(&ctx.cfg["weak"], &diff, &evidence) {
                         Ok(verdict) => {
-                            on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
                             if let Ok(answer) = &out {
                                 out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
                                     answer, crate::isolated::turn_name(turn_session.as_deref()),
@@ -1476,7 +1642,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let (before, after) = (self.context_tokens, crate::compact::estimate_tokens(&shorter));
                 on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} Nachrichten komprimiert ({} → {} Tokens); neue Session setzt nahtlos fort", seeded.len(), before, after), path: None, added: None, removed: None, diff: None });
                 on(compact_event(ctx, Some(&id), &summary, before, after));
-                on(Event::Usage { context: after, output: 0, session: 0 });
+                on(Event::Usage { context: after, output: 0, session: 0, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
                 self.history = shorter;
                 self.history_kind = "openai".to_string();
                 self.stream = None;                  // the long-lived process holds the old session
@@ -1575,14 +1741,16 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
         let list = claude_tool_list(&ctx.cfg["main"], allowed.len());
         let system = if crate::calibrate::indexed_list(&list) {
+            append_indexed_tools(&mut allowed, &list);
             servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
-            if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
-                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","));
+            let core = extra_core_tools(ctx);
+            if !core.is_empty() {
+                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.join(","));
             }
             if crate::calibrate::lazy_repair(&list) { format!("{}{}", system, crate::calibrate::INDEX_HINT) } else { system }
         } else { system };
         let mut flags: Vec<String> = vec!["--model".into(), ctx.cfg["main"]["model"].as_str().unwrap_or("sonnet").into(),
-            "--append-system-prompt".into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
+            crate::claudecli::system_flag().into(), system, "--strict-mcp-config".into(), "--tools".into(), String::new(),
             "--allowedTools".into(), allowed.join(",")];
         if let Some(level) = crate::llm::effort(&ctx.cfg["main"]) {
             flags.extend(["--effort".to_string(), level.to_string()]);
@@ -1598,7 +1766,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         };
         let mut retried = false;
         let (result, mut parse) = loop {
-            let mut parse = Parse { stream_mode: stream, mid_compact_limit: mid_limit, ..Parse::default() };
+            let mut parse = Parse { stream_mode: stream, mid_compact_limit: mid_limit, plan_root: Some(ctx.root.clone()), ..Parse::default() };
             let result = if stream {
                 self.run_stream(ctx, (user, dynamic, note), servers.clone(), flags.clone(), &mut parse, on)
             } else {
@@ -1617,8 +1785,34 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         self.screen_used |= parse.screen_used;
         self.screen_missing = parse.screen_calls > 0 && !has_screen && note.is_empty();
-        result?;
+        if let Some(sid) = parse.session_id.as_ref() {
+            self.session = Some(sid.clone());
+        }
+        let record_partial_usage = |this: &mut Self, p: &Parse| {
+            if p.step_in > 0 || p.step_cached > 0 || p.step_out > 0 {
+                this.input_tokens += p.step_in;
+                this.cached_tokens += p.step_cached;
+                this.output_tokens += p.step_out;
+                if p.step_max > 0 {
+                    this.context_tokens = p.step_max;
+                }
+                crate::cost::record_cached(
+                    ctx,
+                    "lead",
+                    ctx.cfg["main"]["model"].as_str().unwrap_or(""),
+                    p.step_in,
+                    p.step_out,
+                    0,
+                    p.step_cached,
+                );
+            }
+        };
+        if let Err(e) = result {
+            record_partial_usage(self, &parse);
+            return Err(e);
+        }
         if self.cancel.load(Ordering::SeqCst) {
+            record_partial_usage(self, &parse);
             return Err("stopped".to_string());
         }
         // Mid-turn Auto-Compact at >= 80%: pause cleanly, summarize completed steps & files, drop context, and seamlessly continue!
@@ -1659,7 +1853,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 path: None, added: None, removed: None, diff: None,
             });
             on(compact_event(ctx, old_sid.as_deref(), &summary, before, after));
-            on(Event::Usage { context: after, output: 0, session: 0 });
+            on(Event::Usage { context: after, output: 0, session: 0, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
             self.session = None;
             self.stream = None;
             self.context_tokens = after;
@@ -1670,21 +1864,23 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let cont_note = "\n\n(Penelope automatically paused and compacted the conversation at 80% context to prevent context rot. The summary above contains everything already completed, decisions made, and files modified. Continue seamlessly with the remaining work without repeating finished steps.)";
             return self.claude_attempt_inner(ctx, user, stable, carried_ctx.trim(), on, cont_note, mid_compacts + 1);
         }
-        let v = parse.result.take().ok_or_else(|| {
-            let tail: String = parse.seen.chars().take(200).collect();
-            if tail.is_empty() {
-                "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
-            } else {
-                format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+        let v = match parse.result.take() {
+            Some(v) => v,
+            None => {
+                record_partial_usage(self, &parse);
+                let tail: String = parse.seen.chars().take(200).collect();
+                return Err(if tail.is_empty() {
+                    "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
+                } else {
+                    format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+                });
             }
-        })?;
+        };
         if let Some(s) = v["session_id"].as_str() {
             crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
             self.session = Some(s.to_string());
         }
-        let tin = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-        let tcached = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-        let tout = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        let (tin, tout, tcached) = crate::cost::record_claude(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), &v["usage"]);
         self.input_tokens += tin;
         self.cached_tokens += tcached;
         self.output_tokens += tout;
@@ -1692,7 +1888,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
             (tin + tcached) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, tcached);
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }
@@ -1917,7 +2112,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             full.retain(|t| !hidden_screen.iter().any(|h| Some(h.as_str()) == t["name"].as_str()));
         }
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
-        let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        let mut shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        if shaped_model["core_only"].as_array().is_none() {
+            let extra = extra_core_tools(ctx);
+            if !extra.is_empty() {
+                shaped_model["core_tools"] = json!(extra);
+            }
+        }
         let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
         let system = system.as_str();
         // The system prompt and the tool schemas are part of every request, so they count toward the compaction threshold.
@@ -2025,10 +2226,48 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let last_call_sig = std::cell::RefCell::new(String::new());
         let repeat_calls = std::cell::Cell::new(0usize);
         let screen_called = std::cell::Cell::new(false);
+        let emitted_usage = std::cell::Cell::new((0u64, 0u64, 0u64));
+        let pending_usage: std::cell::RefCell<Option<Event>> = std::cell::RefCell::new(None);
+        let flush_pending_usage = || {
+            if let Some(ev) = pending_usage.borrow_mut().take() {
+                (*events.borrow_mut())(ev);
+            }
+        };
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
-            &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
-            &mut || stop.as_mut().and_then(|s| s.after_round()),
+            &mut |u| {
+                let totals = (u.tokens_in, u.cached, u.tokens_out);
+                if totals != emitted_usage.get() && (u.tokens_in > 0 || u.tokens_out > 0) {
+                    emitted_usage.set(totals);
+                    let step_context = u.last_in;
+                    let step_cached = u.last_cached;
+                    let step_input = step_context.saturating_sub(step_cached);
+                    let step_output = u.last_out;
+                    let turn_in = u.tokens_in.saturating_sub(u.cached);
+                    let turn_cached = u.cached;
+                    let turn_out = u.tokens_out;
+                    let session = turn_in.saturating_add(turn_out);
+                    *pending_usage.borrow_mut() = Some(Event::Usage {
+                        context: step_context,
+                        output: step_output,
+                        session,
+                        input: step_input,
+                        cached: step_cached,
+                        turn_in,
+                        turn_cached,
+                        turn_out,
+                    });
+                }
+                crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base)
+            },          // the budgets stop the loop inside the call that crosses them
+            &mut || {
+                flush_pending_usage();
+                stop.as_mut().and_then(|s| s.after_round())
+            },
             &mut |call| {
+                let _call = crate::agentlive::call_begin(ctx, &call.id);
+                // `tool_call` names the tool it stands for: from here on it is that call, with its rights and its card.
+                let unwrapped;
+                let call = if call.name == crate::calibrate::CALL { unwrapped = crate::calibrate::unwrap_call(call); &unwrapped } else { call };
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -2116,7 +2355,22 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             Some(&mut |piece| match piece {
                 crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
-                crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
+                crate::llm::Piece::Usage { tokens_in, tokens_out, .. } => {
+                    let (prev_in, prev_cached, prev_out) = emitted_usage.get();
+                    let turn_in = prev_in.saturating_sub(prev_cached).saturating_add(tokens_in);
+                    let turn_out = prev_out.saturating_add(tokens_out);
+                    let session = turn_in.saturating_add(turn_out);
+                    (*events.borrow_mut())(Event::Usage {
+                        context: tokens_in,
+                        output: tokens_out,
+                        session,
+                        input: tokens_in,
+                        cached: 0,
+                        turn_in,
+                        turn_cached: prev_cached,
+                        turn_out,
+                    });
+                }
             }),
             &mut || {
                 let raw = steer_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
@@ -2145,6 +2399,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let (Ok(answer), true) = (&out, drawn.get()) {
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
+        flush_pending_usage();
         self.history = history;
         self.read_cache = read_cache.into_inner();
         self.screen_used |= screen_called.get();
@@ -2156,14 +2411,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
+            let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
             if matches!(&out, Err(e) if e == "stopped") {
                 // The person stopped the turn: the request and the tool rounds that finished stay, so "continue" has
                 // something to continue. The files the tools changed are changed either way.
                 if let Some(kept) = stopped_turn(&mut partial, &kind) {
                     self.history.extend(kept);
-                    if let Some(id) = &self.session {
-                        crate::sessions::save_history(ctx, id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
-                    }
+                    crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
                     return out;
                 }
             }
@@ -2183,7 +2437,7 @@ mod tests {
         assert_eq!(run_targets("cluster_start", "fix it", "2 clusters started: c-12ab, c-34cd"), vec!["c-12ab".to_string(), "c-34cd".to_string()]);
         assert_eq!(run_targets("workflow_run", "review-src args", "workflow review-src started as process 9"), vec!["review-src".to_string()]);
         assert!(run_targets("scout", "x", "found 3").is_empty());
-        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }).unwrap();
+        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }).unwrap();
         assert!(v["data"].get("targets").is_none(), "an empty list is left out: {}", v);
     }
 
@@ -2200,13 +2454,19 @@ mod tests {
         let m2 = json!({"type": "assistant", "message": {"id": "msg_2", "content": [], "usage": {"input_tokens": 20, "cache_read_input_tokens": 200, "output_tokens": 9}}});
         parse.feed(&m2, &mut on);
         let usage: Vec<(u64, u64, u64)> = events.iter().filter_map(|e| match e {
-            Event::Usage { context, output, session } => Some((*context, *output, *session)),
+            Event::Usage { context, output, session, .. } => Some((*context, *output, *session)),
             _ => None,
         }).collect();
         assert_eq!(usage, vec![(115, 7, 22), (220, 9, 51)], "{:?}", usage);
-        let v = crate::api::event_json(&Event::Usage { context: 115, output: 7, session: 15 });
+        let live: Vec<(u64, u64, u64, u64, u64)> = events.iter().filter_map(|e| match e {
+            Event::Usage { input, cached, turn_in, turn_cached, turn_out, .. } => Some((*input, *cached, *turn_in, *turn_cached, *turn_out)),
+            _ => None,
+        }).collect();
+        assert_eq!(live, vec![(15, 100, 15, 100, 7), (20, 200, 35, 300, 16)], "{:?}", live);
+        let v = crate::api::event_json(&Event::Usage { context: 115, output: 7, session: 15, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
         assert_eq!(v["type"], "usage");
         assert_eq!(v["data"]["context"], 115);
+        assert!(v["data"].get("input").is_none() && v["data"].get("cached").is_none() && v["data"].get("turn_in").is_none());
     }
 
     #[test]
@@ -2300,13 +2560,13 @@ mod tests {
         let mut ctx = crate::config::load(&dir);
         ctx.cfg["route"] = json!("fixed");
         let fixed = rules(&ctx);
-        assert!(!fixed.contains("[TRIANGLE PROTOCOL ACTIVE"), "no section on the fixed route");
-        assert!(fixed.contains("Call tool plan first for more than 3 steps"), "rule 4 names the plan tool");
+        assert!(!fixed.contains("TRIANGLE"), "no section on the fixed route");
+        assert!(fixed.contains("More than 3 steps: keep the list with plan"), "rule 4 names the plan tool");
         ctx.cfg.as_object_mut().unwrap().remove("route");
         assert_eq!(rules(&ctx), fixed, "without the route the prompt is byte-equal");
         ctx.cfg["route"] = json!("triangle");
         let tri = rules(&ctx);
-        for name in ["[TRIANGLE PROTOCOL ACTIVE — MANDATORY]", "nostos_fetch", "telemach_code", "triangle_build", "Parallel fan-out"] {
+        for name in ["4. TRIANGLE:", "nostos_fetch", "triangle_build", "agents_spawn", "agent_replies", "at the same time"] {
             assert!(tri.contains(name), "{} missing from the triangle section", name);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -2565,7 +2825,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; play; done
         chat.turn_with(&ctx, "Third request please answer", "", &mut |_| {}).unwrap();
         let last = spawns(&dir).pop().unwrap();
         assert!(last.contains("-p [Messages from other sessions") && last.contains("- from api-other: second note") && last.contains("[The person's request]\nThird request"), "{}", last);
-        assert!(!last.contains("--append-system-prompt [Messages") && !last.split("--append-system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
+        assert!(!last.contains("--system-prompt [Messages") && !last.split("--system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2854,6 +3114,8 @@ done
         let rules = rules(&ctx);
         println!("MEASURE rules(): {} bytes", rules.len());
         assert!(!rules.contains("Today is") && !rules.contains(&today), "{}", rules);
+        let folder = working_folder();
+        assert!(folder.len() > 1 && !rules.contains(&folder), "the rules are the same in every project: {}", rules);
         assert!(rules.contains("11. Answer briefly and plainly") && !rules.contains("12. Write plainly"), "rules 11 and 12 are one rule");
         let mut chat = ctx_chat_in_mode(&ctx, "chat");
         assert!(!chat.contains("Today is"), "{}", chat);
@@ -2872,22 +3134,27 @@ done
     }
 
     #[test]
-    fn harness_rules_cover_all_spec_tools_and_stay_compact() {
+    fn harness_rules_name_only_tools_that_exist_and_stay_compact() {
         let dir = std::env::temp_dir().join(format!("penelope-rules-parity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ctx = crate::config::load(&dir);
-        let text = rules(&ctx);
-        assert!(text.len() < 6000, "rules() too large for cached prefix: {} bytes", text.len());
-        let tokens: std::collections::HashSet<&str> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|w| !w.is_empty())
-            .collect();
-        let missing: Vec<&str> = crate::spec::TOOLS
-            .iter()
-            .map(|t| t.name)
-            .filter(|name| !tokens.contains(name))
-            .collect();
-        assert!(missing.is_empty(), "spec::TOOLS missing from backend::rules() system prompt: {:?}", missing);
+        let mut ctx = crate::config::load(&dir);
+        for route in ["fixed", "triangle"] {
+            ctx.cfg["route"] = json!(route);
+            let text = rules(&ctx);
+            assert!(text.len() < 5200, "rules() too large for the cached prefix: {} bytes", text.len());
+            // A word with an underscore is a tool name; a name the harness does not know would end in a failed call.
+            let known = |w: &str| crate::spec::TOOLS.iter().any(|t| t.name == w);
+            let unknown: Vec<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !known(w)).collect();
+            assert!(unknown.is_empty(), "the rules name tools that do not exist: {:?}", unknown);
+        }
+        // Every tool stays reachable: in the list with a schema or a sentence, or by name in the catalog of tool_describe.
+        let specs = crate::spec::list();
+        let (tools, _) = crate::calibrate::shape_tools(&json!({"tool_list": "index-hybrid"}), specs, String::new());
+        let catalog = tools.iter().find(|t| t["name"] == crate::calibrate::DESCRIBE).unwrap()["description"].as_str().unwrap().to_string();
+        for t in crate::spec::TOOLS {
+            assert!(tools.iter().any(|s| s["name"] == t.name) || catalog.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == t.name), "{} is not reachable", t.name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2919,6 +3186,24 @@ done
         c.turn_with(&ctx, "Now rename the function in parser.rs", "", &mut |_| {}).unwrap();
         let after = seen.lock().unwrap()[3].body["tools"].to_string();
         assert_eq!(after, later, "the tool list does not change back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tool_call_proxy_runs_the_tool_it_names_and_shows_that_tool() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": crate::calibrate::CALL, "arguments": "{\"name\": \"tree\", \"arguments\": {}}"}},
+                {"id": "c2", "type": "function", "function": {"name": crate::calibrate::CALL, "arguments": "{\"name\": \"no_such_tool\"}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("done", 20)]);
+        let (ctx, dir) = api_ctx("proxy-lead", &address);
+        let mut names = Vec::new();
+        Chat::new().turn_with(&ctx, "Show the folder", "", &mut |e| if let Event::ToolStart { name, .. } = e { names.push(name); }).unwrap();
+        let sent = seen.lock().unwrap()[1].body["messages"].to_string();
+        assert!(!sent.contains("unknown tool tool_call") && !sent.contains("unknown tool tree"), "{}", sent);
+        assert!(sent.contains("unknown tool no_such_tool"), "a name outside the list stays refused: {}", sent);
+        assert!(names.iter().any(|n| n == "tree") && !names.iter().any(|n| n == crate::calibrate::CALL), "{:?}", names);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3051,11 +3336,11 @@ done
     fn the_factory_guidance_tells_the_model_to_grant_shell_and_web_and_to_avoid_ask() {
         let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-rules-{}", std::process::id())).join(".penelope"));
         let tool = crate::spec::TOOLS.iter().find(|t| t.name == "factory_new").unwrap();
-        for text in [tool.description.to_string(), tool.schema.to_string(), rules(&ctx)] {
+        for text in [tool.description.to_string(), tool.schema.to_string()] {
             assert!(text.contains("shell") && text.contains("web: allow") || text.contains("web allow"), "{}", text);
         }
         assert!(tool.description.contains("shell: allow") && tool.description.contains("Avoid ask"), "{}", tool.description);
-        assert!(rules(&ctx).contains("shell: allow") && rules(&ctx).contains("never ask"));
+        assert!(rules(&ctx).contains("use factory_new"), "the rules name the tool, its description carries the guidance");
     }
 
     #[test]
@@ -3109,6 +3394,8 @@ done
     }
 
     fn names(events: &[String]) -> String {
+        // live usage events arrive between the others; the order checks look at the rest
+        let events: Vec<&str> = events.iter().filter(|e| !e.starts_with("usage ")).map(String::as_str).collect();
         events.join(" | ")
     }
 
@@ -3171,7 +3458,7 @@ done
         let mut events = Vec::new();
         let answer = chat.turn_with(&ctx, "What does note.txt say?", "", &mut collect(&mut events)).unwrap();
         assert_eq!(answer, "The note says hello.");
-        assert!(names(&events).starts_with("start read note.txt | end true ") && events[1].contains("lines 1 to 1 of 1"), "{}", names(&events));
+        assert!(names(&events).starts_with("start read note.txt | end true ") && names(&events).contains("lines 1 to 1 of 1"), "{}", names(&events));
         assert_eq!((chat.input_tokens, chat.output_tokens, chat.turns), (250, 28, 1));
         {
             let seen = seen.lock().unwrap();
@@ -3446,6 +3733,26 @@ done
             assert!(!String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains(KEY), "{} holds the key", path.display());
         }
         assert!(std::fs::read_to_string(ctx.root.join("config.json")).unwrap().contains("\"api_key_env\": \"PENELOPE_TEST_KEY_STORE\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_card_names_the_journal_of_its_call_and_a_hand_off_names_its_session() {
+        assert_eq!(run_kind("triangle_build"), Some("triangle"));
+        let (address, _) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_s", "type": "function", "function": {"name": "scout", "arguments": "{\"task\": \"count the files\"}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("There are two files: a and b. Checked with tree.", 20),
+            answer("done", 30),
+        ]);
+        let (mut ctx, dir) = api_ctx("runid", &address);
+        ctx.cfg["scout"] = json!({"confirm": false});
+        let mut chat = Chat::new();
+        let mut cards: Vec<Event> = Vec::new();
+        chat.turn_with(&ctx, "count the files with a scout", "", &mut |e| if matches!(e, Event::Run { .. }) { cards.push(e) }).unwrap();
+        let Some(Event::Run { run_id, .. }) = cards.last() else { panic!("{:?}", cards) };
+        assert!(run_id.starts_with("scout-"), "{:?}", cards);
+        assert_eq!(crate::agentlive::read(&ctx, run_id)["state"], json!("done"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3783,7 +4090,8 @@ done
         assert!(last.duration_since(first) >= std::time::Duration::from_millis(200), "the deltas came as one lump");
         // the finished text follows the last delta, so a screen replaces its pieces by it
         let at = events.iter().rposition(|(e, _)| matches!(e, Event::Delta(_))).unwrap();
-        assert!(matches!(&events[at + 1].0, Event::Text(t) if t == "Two files here."), "{:?}", events.get(at + 1).map(|e| &e.0));
+        let next = events[at + 1..].iter().map(|e| &e.0).find(|e| !matches!(e, Event::Usage { .. }));
+        assert!(matches!(next, Some(Event::Text(t)) if t == "Two files here."), "{:?}", next);
         assert_eq!((chat.input_tokens, chat.output_tokens), (21, 3));
         assert_eq!(seen.lock().unwrap()[0].body["stream"], json!(true));
         // the stored history holds the finished answer
@@ -4100,6 +4408,14 @@ done
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);
         assert!(servers.get("screencodec").is_some(), "without a policy file the server attaches as before");
+        std::fs::create_dir_all(&ctx.root).unwrap();
+        std::fs::write(ctx.root.join("agents.json"), r#"[{"name":"vaulted","vault_sites":["x"]},{"name":"plain"}]"#).unwrap();
+        for (name, direct) in [("vaulted", false), ("plain", true)] {
+            let _a = crate::cursor::enter(crate::cursor::Actor::agent(name, None));
+            let (mut servers, mut allowed) = (json!({}), Vec::new());
+            extra_servers(&ctx, &mut servers, &mut allowed, true);
+            assert_eq!(servers.get("screencodec").is_some(), direct, "{}: {}", name, servers);
+        }
         with_policy(&mut ctx, &dir, company_rules());
         let (mut servers, mut allowed) = (json!({}), Vec::new());
         extra_servers(&ctx, &mut servers, &mut allowed, true);
@@ -4139,6 +4455,169 @@ done
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "tools not sorted: {:?}", tool_names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_parse_captures_session_id_and_step_tokens_before_stop() {
+        let mut p = Parse::default();
+        let mut seen = Vec::new();
+        p.feed(&json!({"type": "system", "subtype": "init", "session_id": "sess-abc-123", "mcp_servers": []}), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "session_id": "sess-abc-123",
+            "message": {
+                "usage": {"input_tokens": 1200, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 5000, "output_tokens": 420},
+                "content": [{"type": "text", "text": "working"}]
+            }
+        }), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 800, "cache_read_input_tokens": 6000, "output_tokens": 180},
+                "content": []
+            }
+        }), &mut |e| seen.push(e));
+        assert_eq!(p.session_id.as_deref(), Some("sess-abc-123"));
+        assert_eq!(p.step_in, 2300);
+        assert_eq!(p.step_cached, 11000);
+        assert_eq!(p.step_out, 600);
+        assert!(p.step_max >= 6500);
+    }
+
+    #[test]
+    fn indexed_list_adds_tool_describe_and_catalog_adds_tool_call_to_allowed_tools() {
+        let mut allowed = vec!["mcp__penelope__run".to_string()];
+        append_indexed_tools(&mut allowed, "full");
+        assert_eq!(allowed, vec!["mcp__penelope__run"]);
+
+        append_indexed_tools(&mut allowed, "index-hybrid");
+        assert!(allowed.contains(&"mcp__penelope__tool_describe".to_string()));
+        assert!(allowed.contains(&"mcp__penelope__tool_call".to_string()), "the default list names rare tools only in the catalog");
+        let len_before = allowed.len();
+        append_indexed_tools(&mut allowed, "hybrid");
+        assert_eq!(allowed.len(), len_before, "no duplicate tool_describe");
+
+        append_indexed_tools(&mut allowed, "catalog");
+        assert!(allowed.contains(&"mcp__penelope__tool_describe".to_string()));
+        assert!(allowed.contains(&"mcp__penelope__tool_call".to_string()));
+    }
+
+    #[test]
+    fn claude_plan_steps_and_set_emit_live_plan_events() {
+        let dir = std::env::temp_dir().join(format!("penelope-plan-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parse = Parse { plan_root: Some(dir.clone()), ..Parse::default() };
+        let mut events = Vec::new();
+        let mut on = |e: Event| events.push(e);
+
+        let steps_input = json!({
+            "steps": [
+                {"id": "S1", "goal": "Fix tool_describe", "state": "doing"},
+                {"id": "S2", "goal": "Render plan card", "state": "pending"}
+            ]
+        });
+        assert_eq!(tool_detail(&steps_input), "2 steps · Fix tool_describe");
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "p1", "name": "mcp__penelope__plan", "input": steps_input}]}}), &mut on);
+        // Simulate MCP tool writing live plan.json before returning tool_result
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(&json!([
+            {"text": "S1: Fix tool_describe", "state": "doing"},
+            {"text": "S2: Render plan card", "state": "pending"}
+        ])).unwrap()).unwrap();
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "plan stored"}]}}), &mut on);
+
+        // Now a `set` update that relies entirely on live plan.json
+        let set_input = json!({"set": [{"id": "S1", "state": "done"}]});
+        assert_eq!(tool_detail(&set_input), "update 1 steps");
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "tool_use", "id": "p2", "name": "mcp__penelope__plan", "input": set_input}]}}), &mut on);
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(&json!([
+            {"text": "S1: Fix tool_describe", "state": "done"},
+            {"text": "S2: Render plan card", "state": "doing"}
+        ])).unwrap()).unwrap();
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p2", "content": "updated"}]}}), &mut on);
+
+        let plans: Vec<Vec<Value>> = events.into_iter().filter_map(|e| match e { Event::Plan(items) => Some(items), _ => None }).collect();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0][0]["text"], "S1: Fix tool_describe");
+        assert_eq!(plans[0][0]["state"], "doing");
+        assert_eq!(plans[1][0]["state"], "done");
+        assert_eq!(plans[1][1]["state"], "doing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_spawn_parses_stringified_tasks_json_into_run_cards_and_detail() {
+        let tasks_str = r#"[{"name": "css-layer-tools", "role": "worker", "model": "claude-sonnet-5-6", "goal": "Fix CSS"}, {"name": "tui-panel", "role": "worker", "goal": "Fix TUI"}]"#;
+        let input = json!({"tasks": tasks_str});
+        assert_eq!(tool_detail(&input), "css-layer-tools, tui-panel");
+        let cards = agent_start_cards("agents_spawn", "sp1", &input);
+        assert_eq!(cards.len(), 2);
+        match &cards[0] {
+            Event::Run { id, kind, agent_name, role, model, state, .. } => {
+                assert_eq!(id, "sp1:1");
+                assert_eq!(kind, "agent");
+                assert_eq!(agent_name, "css-layer-tools");
+                assert_eq!(role, "worker");
+                assert_eq!(model, "claude-sonnet-5-6");
+                assert_eq!(state, "running");
+            }
+            other => panic!("expected Run event, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn triangle_core_tools_include_delegation_schemas() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = json!("fixed");
+        assert!(extra_core_tools(&ctx).is_empty());
+        ctx.cfg["route"] = json!("triangle");
+        let core = extra_core_tools(&ctx);
+        for name in ["triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail"] {
+            assert!(core.iter().any(|c| c == name), "missing {} in {:?}", name, core);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_usage_live_fields_and_backwards_compat_and_http_streaming() {
+        // Backwards-compat: when the 5 new fields are 0, they are omitted from serialized JSON.
+        let legacy = Event::Usage { context: 100, output: 10, session: 110, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 };
+        let lv = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(lv, json!({"type": "usage", "data": {"context": 100, "output": 10, "session": 110}}));
+
+        // Non-zero live fields are serialized accurately.
+        let live = Event::Usage { context: 500, output: 25, session: 175, input: 150, cached: 350, turn_in: 150, turn_cached: 350, turn_out: 25 };
+        let jv = serde_json::to_value(&live).unwrap();
+        assert_eq!(jv["data"]["input"], 150);
+        assert_eq!(jv["data"]["cached"], 350);
+        assert_eq!(jv["data"]["turn_in"], 150);
+        assert_eq!(jv["data"]["turn_cached"], 350);
+        assert_eq!(jv["data"]["turn_out"], 25);
+
+        // HTTP API streaming path emits live Event::Usage after each round with cached & turn totals.
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (addr, _seen) = crate::llm::fake::serve(vec![(200, sse.to_string())]);
+        let dir = std::env::temp_dir().join(format!("penelope-http-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["main"] = json!({"kind": "openai", "model": "gpt-test", "base_url": addr, "api_key_env": ""});
+        let mut chat = Chat::new();
+        let mut events: Vec<Event> = Vec::new();
+        let ans = chat.turn_api(&ctx, "hello", "", "", &mut |e| events.push(e)).unwrap();
+        assert_eq!(ans, "hi");
+        let usages: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::Usage { context, output, session, input, cached, turn_in, turn_cached, turn_out } =>
+                Some((*context, *output, *session, *input, *cached, *turn_in, *turn_cached, *turn_out)),
+            _ => None,
+        }).collect();
+        assert_eq!(usages, vec![(400, 30, 130, 100, 300, 100, 300, 30)], "got {:?}", usages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

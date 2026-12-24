@@ -807,6 +807,7 @@ fn run_one(ctx: &Ctx, setup: &str, task: &Task, workdir: &Path) -> Result<String
                 name: "eval".into(), role: "orchestrator".into(), thinking: "high".into(), goal: prompt,
                 max_sub_agents: 2, max_parallel: 1, max_steps: task.max_steps.min(12), budget_eur: 0.0,
                 model: String::new(), verify: true, language: "en".into(), mcp: Vec::new(),
+                ..crate::agents::Spec::default()
             };
             crate::agents::run(ctx, &spec)
         }
@@ -839,6 +840,7 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
     };
     let decision = route_prompt(ctx, prompt);
     match decision.target {
+        TriangleDispatchTarget::TelemachLtpV2 if !crate::triangle::swift::planned(ctx) => crate::triangle::finish::build(ctx, prompt, "", workdir, &chat),
         TriangleDispatchTarget::TelemachLtpV2 => {
             if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                 let backend = crate::triangle::backend::HttpOpenAiBackend::from_ctx(ctx);
@@ -847,6 +849,7 @@ fn run_triangle(ctx: &Ctx, task: &Task, workdir: &Path, prompt: &str) -> Result<
                 ltp.initial_temperature = 0.0;
                 ltp.micro_repair_temperature = 0.25;
                 ltp.max_local_retries = 2;
+                ltp.git_checkpoints = false;
                 ltp.execution_mode = crate::triangle::repair::ExecutionMode::Interactive;
                 let id = format!("eval-{}-{}", task.id, now_ms());
                 let run = pipe.plan_and_run_v2(&backend, workdir, &id,
@@ -1415,15 +1418,13 @@ mod tests {
     }
 
     #[test]
-    fn subagents_run_one_worker_and_one_judge_on_the_same_strong_model() {
+    fn subagents_run_one_lead_and_one_judge_on_the_same_strong_model() {
         let (mut ctx, d) = ctx("subagents");
         let repo = repo(&d);
         let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
-            reply("plan: read the README", 10, 1),
-            reply("worker read the README", 20, 2),
-            reply("PASS the worker read it", 30, 3),
-            reply("report done", 40, 4),
+            reply("the README names the project", 40, 4),
+            reply("PASS the README says it", 60, 6),
         ]);
         endpoint(&mut ctx, &address, "main");
         ctx.cfg["prices"] = json!({"test-model": [1.0, 2.0]});
@@ -1432,9 +1433,9 @@ mod tests {
         assert_eq!((result.passed(), result.tokens(), result.tasks[0].passed), (1, (100, 10), true));
         assert!(result.tasks[0].eur > 0.0, "{:?}", result.tasks[0]);
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 2);
         let systems: Vec<String> = seen.iter().map(|s| s.body["messages"][0]["content"].as_str().unwrap_or("").to_string()).collect();
-        assert!(systems.iter().any(|s| s.contains("worker of a Penelope agent run")) && systems.iter().any(|s| s.contains("judge of a Penelope agent run")), "{:?}", systems);
+        assert!(systems.iter().any(|s| s.contains("lead of a Penelope agent run")) && systems.iter().any(|s| s.contains("judge of a Penelope agent run")), "{:?}", systems);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1868,10 +1869,7 @@ mod tests {
         let file = tasks(&d, &repo, if cfg!(windows) { "if not exist README.md exit 1" } else { "test -f README.md" }, "Say what the project is.");
         let (address, seen) = crate::llm::fake::serve(vec![
             tool_call("agent", json!({"name": "helper", "goal": "Read README.md and report what it says.", "verify": false, "max_steps": 3, "wait": true}), 100, 10),
-            reply("no plan in JSON", 10, 1),             // the router, which is the main model in this setup; its answer is no plan, so the fixed plan runs
-            reply("plan: read the README", 10, 1),
-            reply("worker read the README", 20, 2),
-            reply("report: the README names the task repo", 30, 3),
+            reply("worker read the README", 30, 3),
             reply("the project is the task repo", 40, 4),
         ]);
         endpoint(&mut ctx, &address, "main");
@@ -1883,8 +1881,7 @@ mod tests {
         let result = run_setup(&ctx, file.to_str().unwrap(), "agent-subagents", &parsed).unwrap();
         let t = &result.tasks[0];
         assert_eq!((t.passed, t.subagents, t.clusters, t.parts), (true, Some(1), Some(0), Some(0)), "{:?}", t);
-        // Every call is in the usage delta, the subagent steps included; without a router call: 100 + 10 + 10 + 20 + 30 in,
-        // 10 + 1 + 1 + 2 + 3 out.
+        // One task is one worker turn; it and both calls of the lead are in the usage delta: 100 + 30 + 40 in, 10 + 3 + 4 out.
         assert_eq!((t.tokens_in, t.tokens_out), (170, 17), "{:?}", t);
         assert!(t.eur > 0.0);
         assert_eq!(result.model, "main-model");

@@ -610,7 +610,7 @@ mod tests {
         let root = dir.join(".penelope");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("config.json"), r#"{"main": {"kind": "claude-cli", "model": "sonnet", "effort": "high"},
-            "weak": {"kind": "claude-cli", "model": "haiku", "effort": "low"}}"#).unwrap();
+            "weak": {"kind": "claude-cli", "model": "haiku", "effort": "low", "pinned": true}}"#).unwrap();
         let ctx = penelope_core::config::load(&root);
 
         let st: Value = serde_json::from_str(&run(&ctx, &["status".into(), "--json".into()]).unwrap()).unwrap();

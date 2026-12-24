@@ -124,7 +124,7 @@ fn run(e: &Env, backend: Option<&Backend>, extra: &[(&str, &str)], stdin: Option
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penelope"));
     cmd.args(["--root", e.root.to_str().unwrap()]).args(args)
         .env("HOME", &e.home).env("XDG_CONFIG_HOME", e.home.join(".config")).env("PATH", path)
-        .env_remove("LAERTES_API_KEY").env_remove("LAERTES_AGENT_TOKEN").env_remove("LAERTES_API")
+        .env_remove("LAERTES_API_KEY").env_remove("LAERTES_AGENT_TOKEN").env_remove("LAERTES_API").env_remove("PENELOPE_HOME")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env("LC_ALL", "C");          // the texts follow the locale of the person; the expected words here are English
     cmd.env("LAERTES_SERVER_ENABLED", "1");          // the cloud commands answer "not active yet" while the switch is off

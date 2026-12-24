@@ -65,6 +65,8 @@ fn is_key_name(word: &str) -> bool {
     if !current.is_empty() {
         parts.push(current);
     }
+    // `alibaba-token-plan:deepseek-v4.1-flash` names a model.
+    if crate::providers::TABLE.iter().any(|p| p.name == w) { return false; }
     let known = |p: &str| KEY_NAMES.contains(&p);
     parts.iter().any(|p| known(p)) || parts.windows(2).any(|pair| known(&format!("{}{}", pair[0], pair[1])))
 }
@@ -156,6 +158,11 @@ fn word(w: &str, wait: &mut Wait, hits: &mut usize) -> String {
         *wait = Wait::Nothing;
         *hits += 1;
         return "[masked:key]".to_string();
+    }
+    // A file or folder named like a key, as in `rm cache/sk-...`.
+    if w.contains('/') && w.split('/').any(known_key) {
+        *wait = Wait::Nothing;
+        return w.split('/').map(|part| if known_key(part) { *hits += 1; "[masked:key]" } else { part }).collect::<Vec<_>>().join("/");
     }
     if *wait == Wait::Value || *wait == Wait::ProseValue {
         if w == "Bearer" || w == "Basic" || w == "=" || w == ":" {
@@ -319,6 +326,13 @@ mod tests {
     use super::{mask, mask_pii};
 
     #[test]
+    fn a_key_inside_a_path_is_masked() {
+        let key = format!("sk-ant-api03-{}", "Zq7".repeat(14));
+        assert_eq!(mask(&format!("rm -rf build-cache/{key}/x now")), ("rm -rf build-cache/[masked:key]/x now".to_string(), 1));
+        assert_eq!(mask("rm -rf build-cache/last").1, 0);
+    }
+
+    #[test]
     fn a_key_inside_a_url_is_masked() {
         for (url, kind) in [("https://e.example/c?api_key=0123456789abcdef", "secret"), ("https://e.example/c?k=AKIAIOSFODNN7EXAMPLE", "key"),
                             ("http://e.example/a/ghp_0123456789abcdefghijABCDEFGHIJ/b", "key"), ("https://e.example/?x=1&token=s3cr3tvalue#top", "secret"),
@@ -392,7 +406,7 @@ mod tests {
 
     #[test]
     fn leaves_plain_text_alone() {
-        for plain in ["tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
+        for plain in ["Built by alibaba-token-plan:deepseek-v4.1-flash in 1 call", "tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
                       "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42",
                       "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend",
                       "Token: Minitron", "(je Token): MMLU", "Secret: keins", "the token expired: yesterday"] {

@@ -1,0 +1,29 @@
+{
+  "name": "web-pilot",
+  "description": "Bedient Webseiten ueber ScreenCodec (eingebauter oder verbundener Browser), nutzt Site-Playbooks aus dem Markdown-Vault und bereitet Posts/Aktionen bis zur Freigabe vor.",
+  "role": "lead",
+  "thinking": "medium",
+  "goal": "Fuehre Web-Aufgaben streng anhand des jeweiligen Site-Playbooks aus dem Vault (vault_read) aus. Pruefe zuerst, ob eine aktive Browser-Session besteht. Bei Login, 2FA oder CAPTCHA halte mit waiting_for_human an oder frage vor fill_secret um Freigabe. Bereite Posts, Profil-Updates und Formulare vollstaendig vor (inkl. Bild-Upload aus uploads/), stoppe vor jedem oeffentlichen Veroeffentlichen/Absenden fuer die Nutzer-Freigabe und protokolliere alle ausgefuehrten URLs im Audit-Log. Kein Massen-Followen, Massen-Liken oder automatisiertes Spam-Kommentieren.",
+  "max_steps": 25,
+  "budget_eur": 1.0,
+  "budget_period": "daily",
+  "verify": false,
+  "language": "de",
+  "virtual_desktop": true,
+  "browser_mode": "embedded",
+  "browser_profile": "x-renelaertes",
+  "allowed_apps": ["browser_sandbox"],
+  "tools": [
+    "screen",
+    "cursor",
+    "vault_list",
+    "vault_read",
+    "vault_note",
+    "read",
+    "agent_note"
+  ],
+  "vault_sites": [
+    "x-renelaertes"
+  ],
+  "mail_access": "none"
+}

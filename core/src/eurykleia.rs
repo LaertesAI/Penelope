@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Failed calls of one tool after which the watcher closes it for the turn.
-pub const MAX_STRIKES: usize = 3;
+pub const MAX_STRIKES: usize = 6;
 
 /// Typestate-Eurykleia (Paper 106): linear per-turn protocol state tracking read/observe preconditions.
 #[derive(Debug, Default, Clone)]
@@ -195,13 +195,18 @@ pub fn check_schema(label: &str, schema: &Value, args: &Value) -> Result<(), Fai
     Ok(())
 }
 
+/// An empty file and a deleted passage are normal work: `write` takes an empty text, `edit` an empty `new`.
+pub(crate) fn may_be_empty(tool: &str, key: &str) -> bool {
+    matches!((tool, key), ("write", "text") | ("edit" | "multi_edit", "new"))
+}
+
 fn walk(pass: Pass, label: &str, schema: &Value, value: &Value, path: &str) -> Result<(), Fail> {
     let kind = schema["type"].as_str().unwrap_or("");
     match pass {
         Pass::Type if !kind.is_empty() && !fits(kind, value) => {
             return Err(fail("E_TYPE", path, format!("expected {}, got {}.", kind, type_name(value))));
         }
-        Pass::Fmt => value_format(schema, value, path)?,
+        Pass::Fmt => value_format(label, schema, value, path)?,
         _ => {}
     }
     match value {
@@ -211,7 +216,7 @@ fn walk(pass: Pass, label: &str, schema: &Value, value: &Value, path: &str) -> R
                 for key in schema["required"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
                     match obj.get(key) {
                         None | Some(Value::Null) => return Err(fail("E_REQ", &join(path, key), format!("required by {}.", label))),
-                        Some(Value::String(s)) if s.is_empty() => return Err(fail("E_REQ", &join(path, key), format!("required by {}, got an empty string.", label))),
+                        Some(Value::String(s)) if s.is_empty() && !may_be_empty(label, key) => return Err(fail("E_REQ", &join(path, key), format!("required by {}, got an empty string.", label))),
                         _ => {}
                     }
                 }
@@ -274,14 +279,22 @@ fn hint_of(schema: &Value) -> Option<Hint> {
         Some(Hint::City)
     } else if d.contains("email address") || d.contains("e-mail address") {
         Some(Hint::Email)
-    } else if d.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "url" || w == "uri") {
+    } else if !d.contains("path or url")
+        && !d.contains("url or path")
+        && !d.contains("file or url")
+        && !d.contains("url or file")
+        && !d.contains("path or uri")
+        && !d.contains("file or uri")
+        && !d.contains("attachment")
+        && d.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "url" || w == "uri")
+    {
         Some(Hint::Url)
     } else {
         None
     }
 }
 
-fn value_format(schema: &Value, value: &Value, path: &str) -> Result<(), Fail> {
+fn value_format(label: &str, schema: &Value, value: &Value, path: &str) -> Result<(), Fail> {
     if let Some(list) = schema["enum"].as_array() {
         if !list.iter().any(|v| v == value) {
             let options = list.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect::<Vec<_>>().join(", ");
@@ -301,7 +314,12 @@ fn value_format(schema: &Value, value: &Value, path: &str) -> Result<(), Fail> {
         }
     }
     if let Some(s) = value.as_str().filter(|s| !s.is_empty()) {
-        let (ok, want) = match hint_of(schema) {
+        let hint = if label == "attachment_read" && path == "uri" {
+            None
+        } else {
+            hint_of(schema)
+        };
+        let (ok, want) = match hint {
             Some(Hint::Date) => (is_date(s), "a date as YYYY-MM-DD"),
             Some(Hint::DateTime) => (is_datetime(s), "an ISO date-time such as 2026-03-01T09:30:00Z"),
             Some(Hint::City) => (is_city(s), "\"City, State\" or \"City, Country\""),
@@ -447,18 +465,29 @@ fn levenshtein(a: &str, b: &str) -> usize {
 fn known_aliases(key: &str) -> &'static [&'static str] {
     match key {
         "file_path" | "filepath" | "filePath" | "file" => &["path", "file_path"],
-        "path" => &["dir"],
+        "path" | "folder" | "directory" => &["dir", "path", "cwd"],
+        "start" | "line" | "from" | "start_line" => &["offset"],
+        "count" | "n" | "max" | "max_results" => &["limit"],
+        "names" | "tool" | "tools" => &["names"],
+        "run_id" => &["id"],
+        "url" | "link" => &["url"],
+        "goal" => &["task"],
+        "message" => &["text", "message"],
         "root" => &["dir", "cwd"],
         "glob" | "include" | "ext" => &["files"],
         "pattern" => &["text"],
-        "query" => &["pattern", "text"],
+        "query" => &["pattern", "text", "question", "symbol", "task"],
         "command" => &["cmd"],
         "cmd" | "shell" | "bash" => &["command"],
         "content" | "body" => &["text"],
-        "step" | "title" | "label" | "description" | "task" => &["text"],
+        "step" | "title" | "label" | "description" => &["text"],
+        "task" => &["goal", "text"],
         "status" | "phase" => &["state"],
         "job" | "job_id" | "jobId" => &["id"],
-        "prompt" | "question" | "instruction" | "objective" => &["task"],
+        "prompt" | "question" | "instruction" | "objective" | "request" => &["goal", "task", "question"],
+        "effort" => &["thinking"],
+        "purpose" => &["role_purpose"],
+        "cwd" => &["worktree"],
         "old_string" | "old_text" => &["old"],
         "new_string" | "new_text" => &["new"],
         "max_lines" => &["limit"],
@@ -480,28 +509,116 @@ pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)>
     if log.is_empty() { None } else { Some((out, log)) }
 }
 
+/// Strips optional markdown ```json ... ``` fences around a JSON string.
+fn strip_json_fence(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+        let body = after_lang.trim_end();
+        let body = body.strip_suffix("```").unwrap_or(body);
+        body.trim()
+    } else {
+        t
+    }
+}
+
+/// Single-pass sanitizer for malformed JSON strings produced by LLMs on array/object fields:
+/// escapes literal `\n`, `\r`, `\t` inside JSON string literals and drops trailing commas before `]` or `}`.
+fn sanitize_json_once(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                out.push(c);
+                escaped = true;
+            } else if c == '"' {
+                out.push(c);
+                in_str = false;
+            } else if c == '\n' {
+                out.push_str("\\n");
+            } else if c == '\r' {
+                out.push_str("\\r");
+            } else if c == '\t' {
+                out.push_str("\\t");
+            } else if (c as u32) < 0x20 {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' {
+            out.push(c);
+            in_str = true;
+        } else if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], ']' | '}') {
+                // Drop trailing comma before closing bracket/brace.
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Tolerantly parses a JSON-encoded array or object string (strictly single-pass, ONLY used on array/object schema fields).
+fn parse_tolerant_json(raw: &str, expect_array: bool) -> Option<Value> {
+    let open = if expect_array { '[' } else { '{' };
+    let try_parse = |candidate: &str| -> Option<Value> {
+        let trimmed = strip_json_fence(candidate);
+        if !trimmed.starts_with(open) {
+            return None;
+        }
+        let parsed = serde_json::from_str::<Value>(trimmed)
+            .or_else(|_| serde_json::from_str::<Value>(&sanitize_json_once(trimmed)))
+            .ok()?;
+        match (&parsed, expect_array) {
+            (Value::Array(_), true) | (Value::Object(_), false) => Some(parsed),
+            _ => None,
+        }
+    };
+    let stripped = strip_json_fence(raw);
+    if let Some(v) = try_parse(stripped) {
+        return Some(v);
+    }
+    // Single-pass unwrap of double-stringified JSON such as `"\"[...]\""`.
+    if stripped.starts_with('"') {
+        if let Ok(Value::String(inner)) = serde_json::from_str::<Value>(stripped) {
+            return try_parse(&inner);
+        }
+    }
+    None
+}
+
 fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<String>) {
     let kind = schema["type"].as_str().unwrap_or("");
     match kind {
         "array" => {
             if let Some(s) = value.as_str() {
-                let trimmed = s.trim();
-                if trimmed.starts_with('[') {
-                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
-                        log.push(format!("{}: string->array ({} items)", path, items.len()));
-                        *value = Value::Array(items);
-                    }
+                if let Some(Value::Array(items)) = parse_tolerant_json(s, true) {
+                    log.push(format!("{}: string->array ({} items)", path, items.len()));
+                    *value = Value::Array(items);
                 }
             }
         }
         "object" => {
             if let Some(s) = value.as_str() {
-                let trimmed = s.trim();
-                if trimmed.starts_with('{') {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                        log.push(format!("{}: string->object ({} keys)", path, map.len()));
-                        *value = Value::Object(map);
-                    }
+                if let Some(Value::Object(map)) = parse_tolerant_json(s, false) {
+                    log.push(format!("{}: string->object ({} keys)", path, map.len()));
+                    *value = Value::Object(map);
                 }
             }
         }
@@ -666,6 +783,55 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
     }
 }
 
+/// Walks `schema` down to the object schema enclosing `arg_path` (e.g. `items[0].foo` -> `properties.items.items`).
+fn enclosing_schema<'a>(schema: &'a Value, arg_path: &str) -> &'a Value {
+    let Some((parent, _leaf)) = arg_path.rsplit_once('.') else {
+        return schema;
+    };
+    let mut cur = schema;
+    for seg in parent.split('.') {
+        let base = seg.split('[').next().unwrap_or(seg);
+        if let Some(prop) = cur["properties"].get(base) {
+            cur = prop;
+            if seg.contains('[') {
+                if let Some(items) = cur.get("items").filter(|i| i.is_object()) {
+                    cur = items;
+                }
+            }
+        } else {
+            return schema;
+        }
+    }
+    cur
+}
+
+/// Appends a compact 1-line hint of valid keys on `E_EXTRA` or required keys on `E_REQ`.
+fn enrich_fail(schema: &Value, f: &Fail) -> String {
+    let sub = enclosing_schema(schema, &f.arg);
+    match f.code {
+        "E_EXTRA" => {
+            if let Some(props) = sub["properties"].as_object() {
+                let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                if !keys.is_empty() {
+                    return format!("{} Valid keys: {}.", f.text, keys.join(", "));
+                }
+            }
+            f.text.clone()
+        }
+        "E_REQ" => {
+            if let Some(req) = sub["required"].as_array() {
+                let keys: Vec<&str> = req.iter().filter_map(|v| v.as_str()).collect();
+                if !keys.is_empty() {
+                    return format!("{} Required: {}.", f.text, keys.join(", "));
+                }
+            }
+            f.text.clone()
+        }
+        _ => f.text.clone(),
+    }
+}
+
 /// Gate + deterministic zero-roundtrip repair + optional linear typestate check.
 /// Returns `Ok((Some(repaired), log))` when arguments were losslessly repaired, `Ok((None, vec![]))`
 /// when arguments passed as-is, or `Err(refusal)` when the call must not run.
@@ -690,13 +856,19 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
             record(ctx, None);
             Ok((None, Vec::new()))
         }
-        Err(f) => {
+        Err(mut f) => {
+            let schema = schema_of(ctx, name);
             if f.code != "E_STATE" {
-                if let Some(schema) = schema_of(ctx, name) {
-                    if let Some((repaired, log)) = repair_args(&schema, args) {
-                        if check(ctx, name, &repaired).and_then(|_| check_state(&repaired)).is_ok() {
-                            record_repaired(ctx);
-                            return Ok((Some(repaired), log));
+                if let Some(ref schema) = schema {
+                    if let Some((repaired, log)) = repair_args(schema, args).or_else(|| Some((args.clone(), Vec::new()))).map(|(a, l)| drop_noise(schema, name, a, l)).filter(|(_, l)| !l.is_empty()) {
+                        match check(ctx, name, &repaired).and_then(|_| check_state(&repaired)) {
+                            Ok(()) => {
+                                record_repaired(ctx);
+                                return Ok((Some(repaired), log));
+                            }
+                            Err(post) => {
+                                f = post;
+                            }
                         }
                     }
                 }
@@ -708,9 +880,36 @@ pub fn guard_and_repair(ctx: &Ctx, name: &str, args: &Value) -> Result<(Option<V
                 crate::autoroute::note_strikes(ctx);
                 return Err(strikes_text(name, Some(&f)));
             }
-            Err(f.text)
+            let text = match schema.as_ref() {
+                Some(s) => enrich_fail(s, &f),
+                None => f.text,
+            };
+            Err(text)
         }
     }
+}
+
+/// Removes what cannot change the meaning of a call: `false`, null or "" for an optional argument of another type, and for
+/// a tool that only reads also an argument it does not know. A refusal would cost a whole turn for the same call.
+fn drop_noise(schema: &Value, name: &str, mut args: Value, mut log: Vec<String>) -> (Value, Vec<String>) {
+    let Some(props) = schema["properties"].as_object() else { return (args, log) };
+    let required: Vec<&str> = schema["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let Some(map) = args.as_object_mut() else { return (args, log) };
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for k in keys {
+        if required.contains(&k.as_str()) { continue; }
+        let v = &map[&k];
+        let gone = match props.get(&k) {
+            None => crate::tools::only_reads(name),
+            Some(p) => {
+                let kind = p["type"].as_str().unwrap_or("");
+                (v == &json!(false) && !kind.is_empty() && kind != "boolean") || (v == &json!("") && !kind.is_empty() && kind != "string")
+                    || (v == &json!("") && p["enum"].is_array()) || v.is_null()
+            }
+        };
+        if gone { map.remove(&k); log.push(format!("{}: left out", k)); }
+    }
+    (args, log)
 }
 
 fn record_repaired(ctx: &Ctx) {
@@ -824,6 +1023,9 @@ mod tests {
         let c = ctx("req");
         let f = check(&c, "read", &json!({})).unwrap_err();
         assert_eq!(f.text, "NOT run. E_REQ path: required by read.");
+        assert!(check(&c, "write", &json!({"path": "pkg/__init__.py", "text": ""})).is_ok(), "an empty file");
+        assert!(check(&c, "edit", &json!({"path": "a", "edits": [{"old": "x", "new": ""}]})).is_ok(), "a deleted passage");
+        assert_eq!(code(check(&c, "write", &json!({"path": "", "text": "x"}))), "E_REQ path");
         assert_eq!(code(check(&c, "edit", &json!({"path": "a", "edits": [{"old": "x"}]}))), "E_REQ edits[0].new");
     }
 
@@ -900,12 +1102,12 @@ mod tests {
     }
 
     #[test]
-    fn three_failed_calls_close_the_tool_for_the_turn() {
+    fn too_many_failed_calls_close_the_tool_for_the_turn() {
         let c = ctx("strikes");
         begin_turn();
-        let a = guard(&c, "read", &json!({})).unwrap();
-        let b = guard(&c, "read", &json!({})).unwrap();
-        assert!(a.starts_with("NOT run. E_REQ path") && b.starts_with("NOT run. E_REQ path"));
+        for _ in 1..MAX_STRIKES {
+            assert!(guard(&c, "read", &json!({})).unwrap().starts_with("NOT run. E_REQ path"));
+        }
         let third = guard(&c, "read", &json!({})).unwrap();
         assert!(third.starts_with("NOT run. E_STRIKES read:") && third.contains("stops this tool for the turn"), "{}", third);
         // Now even a valid call is stopped, other tools are not, and a new turn opens the tool again.
@@ -1108,5 +1310,69 @@ mod tests {
         // 4. scout with {"prompt": "Find auth.rs"} -> {"task": "Find auth.rs"}
         let (rep_scout, _) = guard_and_repair(&c, "scout", &json!({"prompt": "Find auth.rs"})).unwrap();
         assert_eq!(rep_scout.expect("scout prompt->task should be repaired"), json!({"task": "Find auth.rs"}));
+    }
+
+    #[test]
+    fn allows_empty_string_deletions_tolerant_json_post_repair_errors_and_url_non_false_positive() {
+        let c = ctx("ergo");
+        begin_turn();
+
+        // 1. Empty string allowed for `edit.new`, `multi_edit.*.new`, and `write.text`
+        assert!(check(&c, "edit", &json!({"path": "a.rs", "old": "dead_code", "new": ""})).is_ok());
+        assert!(check(&c, "edit", &json!({"path": "a.rs", "edits": [{"old": "dead", "new": ""}]})).is_ok());
+        assert!(check(&c, "multi_edit", &json!({"files": [{"path": "a.rs", "edits": [{"old": "x", "new": ""}]}]})).is_ok());
+        assert!(check(&c, "write", &json!({"path": "empty.txt", "text": ""})).is_ok());
+        // Other required fields still reject empty strings
+        assert_eq!(code(check(&c, "read", &json!({"path": ""}))), "E_REQ path");
+
+        // 2. Tolerant JSON unwrapping on array/object schema fields (fences, trailing commas, control chars, double-stringified)
+        let (rep_fenced, _) = guard_and_repair(
+            &c,
+            "plan",
+            &json!({"items": "```json\n[\n  {\"text\": \"Line1\nLine2\", \"state\": \"pending\",},\n]\n```"}),
+        )
+        .unwrap();
+        let fixed = rep_fenced.expect("fenced JSON with trailing comma and newline should unwrap");
+        assert_eq!(fixed["items"][0]["text"], json!("Line1\nLine2"));
+
+        let double_encoded = serde_json::to_string("[{\"text\":\"Step A\",\"state\":\"done\"}]").unwrap();
+        let (rep_double, _) = guard_and_repair(&c, "plan", &json!({"items": double_encoded})).unwrap();
+        assert_eq!(rep_double.expect("double-stringified array should unwrap")["items"][0]["text"], json!("Step A"));
+
+        // Literal code strings in `write.text` must NEVER be mutated
+        let code_str = "```json\n[1, 2,]\n```";
+        assert!(guard_and_repair(&c, "write", &json!({"path": "a.md", "text": code_str})).unwrap().0.is_none());
+
+        // 3. Post-repair error is returned (not stale pre-repair error) with compact 1-line valid/required key hints
+        begin_turn();
+        let err = guard_and_repair(&c, "plan", &json!({"items": "[{\"bogus\": \"x\"}]"})).unwrap_err();
+        assert!(err.contains("items[0]"), "expected post-repair inner error, got: {}", err);
+        assert!(err.contains("Required:") || err.contains("Valid keys:"), "expected hint in error: {}", err);
+
+        begin_turn();
+        let extra_err = guard_and_repair(&c, "run", &json!({"command": "ls", "nonsense": 1})).unwrap_err();
+        assert!(extra_err.contains("E_EXTRA nonsense") && extra_err.contains("Valid keys:") && extra_err.contains("command"), "{}", extra_err);
+        // A tool that only reads runs without the argument it does not know: a refusal would cost a whole turn.
+        begin_turn();
+        assert_eq!(guard_and_repair(&c, "read", &json!({"path": "a.rs", "nonsense": 1})).unwrap().0, Some(json!({"path": "a.rs"})));
+
+        // 4. URL check does not false-positive on `attachment_read.uri` or "path or url" descriptions
+        assert!(check(&c, "attachment_read", &json!({"uri": "att-local-123"})).is_ok());
+        let path_or_url_schema = json!({
+            "type": "object",
+            "required": ["src"],
+            "properties": {"src": {"type": "string", "description": "Local file path or URL to inspect."}}
+        });
+        assert!(check_schema("inspect", &path_or_url_schema, &json!({"src": "/tmp/file.png"})).is_ok());
+
+        // 5. Agent aliases: prompt->goal, effort->thinking, purpose->role_purpose, cwd->worktree
+        begin_turn();
+        let (rep_agent, _) = guard_and_repair(&c, "agent", &json!({"name": "w1", "prompt": "fix it", "effort": "low", "purpose": "backend"})).unwrap();
+        let fa = rep_agent.expect("agent aliases should repair");
+        assert_eq!(fa["goal"], json!("fix it"));
+        let (rep_spawn, _) = guard_and_repair(&c, "agents_spawn", &json!({"tasks": [{"name": "w1", "task": "do it", "cwd": "sub"}]})).unwrap();
+        let fs = rep_spawn.expect("agents_spawn aliases should repair");
+        assert_eq!(fs["tasks"][0]["goal"], json!("do it"));
+        assert_eq!(fs["tasks"][0]["worktree"], json!("sub"));
     }
 }

@@ -383,10 +383,11 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
     if name.as_str() == "laertes" && !crate::cloud::server_enabled() {
         return crate::cloud::NOT_ACTIVE.to_string();
     }
+    let role = flag("--role").unwrap_or("main");
+    if name.as_str() == "auto" { return use_auto(ctx, role); }
     let Some(p) = get(name) else {
         return format!("NOT set. No provider {} in the table. penelope providers lists the {} names.", name, TABLE.len());
     };
-    let role = flag("--role").unwrap_or("main");
     let slot = match role {
         "main" | "lead" => "main".to_string(),
         "weak" | "condenser" => "weak".to_string(),
@@ -398,6 +399,8 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
+    // A Haiku without this mark is the old default and counts as AUTO (`workers::settle`).
+    if slot != "main" && p.kind == "claude-cli" { value["pinned"] = json!(true); }
     if is_gateway(&value) {
         value["headers"] = json!({"X-Laertes-Role": role});          // the usage page of the account groups by it
     }
@@ -432,6 +435,24 @@ pub fn use_provider(ctx: &mut Ctx, args: &[String]) -> String {
     format!("set: {} model {} on {} ({}, {}). Key: {}{}.{}", role, chosen, p.name, p.kind,
             value["base_url"].as_str().unwrap_or("the claude command"), state_of(p),
             if p.key_env.is_empty() { String::new() } else { format!(" in {}", p.key_env) }, warning)
+}
+
+/// `provider use auto --role weak`: Penelope takes the cheapest connected model that fits, for each piece of work.
+fn use_auto(ctx: &mut Ctx, role: &str) -> String {
+    let slot = match role {
+        "main" | "lead" => return "NOT set. The main model is your choice; auto is for weak, scout and the roles.".to_string(),
+        "weak" | "condenser" => vec!["weak"],
+        "scout" => vec!["scout"],
+        r if crate::route::role_names().contains(&r) => vec!["roles", r],
+        _ => return format!("NOT set. The role is weak, scout or one of: {}.", crate::route::role_names().join(", ")),
+    };
+    if slot[0] == "roles" && !ctx.cfg["roles"].is_object() { ctx.cfg["roles"] = json!({}); }
+    let place = if slot.len() == 2 { &mut ctx.cfg["roles"][slot[1]] } else { &mut ctx.cfg[slot[0]] };
+    *place = json!({"model": "auto"});
+    crate::workers::settle(ctx);
+    if let Err(e) = crate::config::save_paths(ctx, &[&slot]) { return format!("NOT set. cannot write config.json: {}", e); }
+    let now = if slot.len() == 2 { &ctx.cfg["roles"][slot[1]] } else { &ctx.cfg[slot[0]] };
+    format!("set: {} is AUTO, the cheapest connected model that fits. Now: {}.", role, now["model"].as_str().unwrap_or("the main model"))
 }
 
 /// One exact model name, its display name and the effort levels the provider accepts.

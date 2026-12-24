@@ -797,6 +797,18 @@ pub fn seal_handle(ctx: &Ctx, label: &str, value: &str, i: u8, c: u8) -> Result<
     make(ctx, "seal", label, i, c.max(2), value, Scan::No).map(|(h, _)| table_ctx(ctx).lock().unwrap_or_else(|e| e.into_inner()).token(&h))
 }
 
+/// Seals every credential stored in the encrypted Site-Vault (`~/.penelope/policy-vault/credentials.enc`)
+/// into this session's `HandleTable` at confidentiality C=3 so any accidental leak is detected/masked.
+pub fn seal_vault(ctx: &Ctx) -> usize {
+    let mut count = 0usize;
+    for val in crate::vault::all_secret_values() {
+        if seal(ctx, &val, 3, 3) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// The values of the config key `sealed`: a list of strings (C=2) or of `{"value": "...", "c": 2|3}`.
 fn config_values(ctx: &Ctx) -> Vec<(String, u8)> {
     ctx.cfg["sealed"].as_array().into_iter().flatten().filter_map(|e| match e {
@@ -811,7 +823,12 @@ fn config_values(ctx: &Ctx) -> Vec<(String, u8)> {
 /// while the session has neither a table nor a source.
 fn prepare(ctx: &Ctx) -> Option<Shared> {
     let wanted = config_values(ctx);
-    let vault = crate::policy::vault_values();
+    let mut vault = crate::policy::vault_values();
+    for secret in crate::vault::all_secret_values() {
+        if !vault.contains(&secret) {
+            vault.push(secret);
+        }
+    }
     let have = existing(ctx);
     if have.is_none() && wanted.is_empty() && vault.is_empty() {
         return None;
@@ -1679,11 +1696,14 @@ mod tests {
         let line = crate::mcp::call_raw(&c, "run", &args).unwrap();
         assert!(line.starts_with("$h1:"), "{}", line);
         assert!(files_below(&c.root.join("runs")).is_empty(), "the log of a sealed run is on the disk");
-        assert!(!on_disk(&d, "\n77\n"), "the raw output is on the disk");
+        // The text lies only in the store of the handles, which is closed for the tools of a model (`protect::STORE_DIRS`).
+        let open: Vec<PathBuf> = files_below(&d).into_iter().filter(|f| !f.starts_with(d.join(".penelope/gates/handles")) && !f.starts_with(d.join(".penelope/attachments")))
+            .filter(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains("\n77\n")).unwrap_or(false)).collect();
+        assert!(open.is_empty(), "the raw output is on the disk: {:?}", open);
         let detail = crate::mcp::call_raw(&c, "run_detail", &json!({"id": 1, "pattern": "77"})).unwrap();
         assert!(detail.contains("no stored run"), "{}", detail);
         // A plain run keeps its log.
-        let plain = crate::mcp::call_raw(&c, "run", &json!({"command": "seq 1 120", "cwd": cwd})).unwrap();
+        let plain = crate::mcp::call_raw(&c, "run", &json!({"command": "seq 1 5000", "cwd": cwd})).unwrap();
         assert!(plain.contains("run id 1"), "{}", plain);
         assert_eq!(files_below(&c.root.join("runs")).len(), 1);
         done(&c, &d);

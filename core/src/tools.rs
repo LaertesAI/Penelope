@@ -611,16 +611,23 @@ pub fn ask_user_args(ctx: &Ctx, a: &serde_json::Value) -> String {
 }
 
 /// `ask_user_args` with the answer to "is this the interactive main turn". A scout, a part of a cluster and a subagent
-/// inherit the question folder but never put a dialog in front of the person.
+/// inherit the question folder but never put a dialog in front of the person (unless `_ask_person` is explicitly true
+/// for an interactive Blob turn opened by the person).
 pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String {
+    let ask_person = ctx.cfg["_ask_person"].as_bool() == Some(true);
+    let bg_subagent = crate::agents::depth() > 0 && !ask_person;
+    let allowed = (main_turn || ask_person) && !bg_subagent && !crate::scout::inside();
     if a.get("questions").map(|q| !q.is_null()).unwrap_or(false) {
-        if !main_turn {
+        if !allowed {
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
         return match crate::ask::parse_questions(&a["questions"]) {
             Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
             Err(e) => format!("NOT asked. {}", e),
         };
+    }
+    if !allowed {
+        return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
     }
     ask_user(a["question"].as_str().unwrap_or(""), &a["options"])
 }
@@ -902,15 +909,21 @@ fn rate_limited(text: &str) -> bool {
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "nostos_fetch"
-        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "research" | "session_search"
+        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "session_search" | "sessions_list"
         | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "git_diff" | "lsp"
-        | "pr_view" | "check" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
-        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search" | "telemach_code" => true,
+        | "pr_view" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
+        | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search"
+        | "vault_list" | "vault_read" => true,
         "http_request" => matches!(args["method"].as_str().unwrap_or("GET"), "GET" | "HEAD"),
-        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
+        "screen" => matches!(args["action"].as_str().unwrap_or(""), "snapshot" | "tools" | "open" | "origin" | "image" | "video" | "watch" | "zoom" | "zoom_dirty"),
         "cursor" => args["click"].as_bool() != Some(true),
         _ => false,
     }
+}
+
+/// Tools that only look. A stray argument changes nothing there.
+pub(crate) fn only_reads(name: &str) -> bool {
+    !matches!(name, "http_request" | "screen" | "cursor") && retryable(name, &serde_json::Value::Null)
 }
 
 fn ok_text_is_failure(text: &str) -> bool {
@@ -966,6 +979,19 @@ thread_local! {
 
 /// Starts a new user turn: the test loop counts from zero again.
 pub fn begin_turn() {
+    reset_triangle_gate_for_turn();
+    begin_turn_counters();
+}
+
+/// A new turn of one chat. Plans and stored results of other chats in this process stay.
+pub fn begin_turn_of(ctx: &Ctx, session: Option<&str>) {
+    let mut own = ctx.clone();
+    if let Some(id) = session { own.cfg["_session"] = serde_json::json!(id); }
+    reset_triangle_gate(&own);
+    begin_turn_counters();
+}
+
+fn begin_turn_counters() {
     TEST_FAILURES.with(|n| n.set(0));
     TEST_STOPPED.with(|s| s.set(false));
     crate::eurykleia::begin_turn();
@@ -1177,7 +1203,23 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let (text, ok) = dispatch_unrecorded(ctx, role, name, args);
     crate::recorder::note(ctx, name, args, &text, ok);
     report_failure(name, &text, ok);
-    (text, ok)
+    match args["then"].as_str().map(str::trim).filter(|c| ok && !c.is_empty() && matches!(name, "write" | "edit" | "multi_edit") && text.starts_with("done")) {
+        Some(command) => (and_then(ctx, role, &text, command, args["cwd"].as_str().unwrap_or("")), ok),
+        None => (text, ok),
+    }
+}
+
+/// The check of a change in the same step: `then` goes through the whole path of a `run` call, with every guard and the
+/// person's policy. The first line keeps the change and gains the exit code, the output follows.
+fn and_then(ctx: &Ctx, role: &str, done: &str, command: &str, cwd: &str) -> String {
+    let (said, _) = dispatch_retry_plain(ctx, role, "run", &serde_json::json!({"command": command, "cwd": cwd}));
+    let (first, rest) = done.split_once('\n').unwrap_or((done, ""));
+    let (code, output) = said.split_once('\n').unwrap_or((said.as_str(), ""));
+    let mut out = format!("{}; then {}{}", first.trim_end(), if crate::agents::is_check(command) { "checked, " } else { "" }, code.trim_end());
+    for part in [rest, output] {
+        if !part.trim().is_empty() { out.push('\n'); out.push_str(part.trim_end()); }
+    }
+    out
 }
 
 /// A failed call becomes an error report (`reports.rs`); a refusal by the privacy policy or a gate becomes an
@@ -1199,11 +1241,20 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if TEST_STOPPED.with(|s| s.get()) {
         return (format!("{}: STOP. The test command already failed in this turn. No tool runs for the rest of this turn. Answer with the failure, what you changed and what remains open.", TEST_STOP), false);
     }
+    if !crate::agents::blob_tool_allowed(ctx, name) {
+        return (format!("NOT called. {name} is not in the tool list of this agent."), false);
+    }
     let repaired_args = match crate::eurykleia::guard_and_repair(ctx, name, args) {
         Ok((repaired, _)) => repaired,
         Err(refusal) => return (refusal, false),
     };
     let args = repaired_args.as_ref().unwrap_or(args);
+    // Results show the home folder as `~`, so a model hands it back that way; no program understands it as a folder.
+    let at_home = args["cwd"].as_str().filter(|c| c.starts_with('~')).and_then(expand_home).map(|dir| { let mut a = args.clone(); a["cwd"] = serde_json::json!(dir); a });
+    let args = at_home.as_ref().unwrap_or(args);
+    if let Some(dir) = args["cwd"].as_str().map(str::trim).filter(|c| matches!(name, "run" | "check") && std::path::Path::new(c).has_root() && !std::path::Path::new(c).is_dir()) {
+        return (format!("NOT run. There is no folder {}. Leave cwd out: commands run in the project folder {}.", dir, crate::git::project_dir(ctx).display()), false);
+    }
     // Hermes handles: tokens in the arguments become their text if the sink takes their label. The gate sees the result.
     let expanded = match crate::handles::expand(ctx, name, args) {
         Ok(e) => e,
@@ -1219,13 +1270,18 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if let Some(refusal) = crate::hooks::pre_tool(ctx, name, args) {
         return (refusal, false);          // a pre_tool hook of the person exited with 2
     }
+    if let Some(stored) = replay_run(ctx, role, name, args) {
+        return stored;
+    }
     let tree = crate::gates::before_call(ctx, name, args);
+    let started = std::time::Instant::now();
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
-    note_triangle_tool_call(name, args, ok);
+    note_tool_result(ctx, name, args, ok, &text, started.elapsed());
     if ok {
         crate::eurykleia::note_success(name, args);
     }
+    let tip = if ok { triangle_advice(ctx, role, name, args) } else { None };
     crate::handles::after_call(ctx, name, args, expanded.outside, ok);
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
@@ -1235,16 +1291,13 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
         Ok(t) => (t, ok),
         Err(refusal) => (refusal, false),
     };
+    let text = match tip { Some(t) => format!("{}\n{}", text.trim_end(), t), None => text };
     let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
     (marked, ok)
 }
 
-/// Bulletproof technical enforcement gate when Triangle Protocol is active (`route == "triangle"` or
-/// `PENELOPE_TRIANGLE_ACTIVE=1`). Closes every known model bypass:
-/// 1. Per-file delegation tracking: calling `telemach_code` on `foo.rs` unlocks ONLY `foo.rs` (not other files).
-/// 2. Anti-chunking budget: tracks cumulative direct head-model code lines per file (max 25 lines total per file).
-/// 3. Validated security override: `triangle_override` is honored ONLY for actual security/auth/crypto/gate paths.
-/// 4. Anti-shell bypass: blocks shell `cat`/`sed -n`/`head`/`tail` reads AND shell code writes (`cat <<`, `sed -i`, `tee`, redirects to code files).
+/// What the gate and the advice know about the turn: which files the lead wrote itself, which it handed over, and which
+/// commands ran since the last change.
 #[derive(Default)]
 struct TriangleGateState {
     delegated_files: std::collections::HashSet<String>,
@@ -1252,28 +1305,49 @@ struct TriangleGateState {
     direct_files: std::collections::HashSet<String>,
     blob_or_team_used: bool,
     plan_called: bool,
-    cortex_directives: String,
-    /// Incremented whenever any file-mutating tool, subagent, or mutating shell command executes.
-    edit_epoch: u64,
-    /// Canonical shell command -> (edit_epoch when it ran, stored run_id if condensed else 0).
-    recent_runs: std::collections::HashMap<String, (u64, u64)>,
+    /// The runs of this turn by `run_key`, for `replay_run`.
+    recent_runs: std::collections::HashMap<String, PastRun>,
     /// Most recent `next_run_id` assigned by `tools::run` for condensed output.
     last_run_id: u64,
+    /// The kinds of advice this turn has already given.
+    advised: std::collections::HashSet<&'static str>,
 }
 
-fn triangle_gate_state() -> &'static std::sync::Mutex<TriangleGateState> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<TriangleGateState>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(TriangleGateState::default()))
+/// One `run` call of this turn: the epoch it saw, its stored output (0: none, `text` is whole), and its result.
+struct PastRun { epoch: u64, id: u64, command: String, text: String, took: std::time::Duration, replayed: bool }
+
+/// One state per project and session: two panes of one process share neither stored results nor the plan.
+fn gate_states() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, TriangleGateState>> {
+    static STATES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, TriangleGateState>>> = std::sync::OnceLock::new();
+    STATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
+
+fn gate_key(ctx: &Ctx) -> String {
+    format!("{}\0{}\0{}", ctx.root.display(), ctx.cfg["_project_dir"].as_str().unwrap_or(""), ctx.cfg["_session"].as_str().unwrap_or(""))
+}
+
+fn with_gate<T>(ctx: &Ctx, f: impl FnOnce(&mut TriangleGateState) -> T) -> T {
+    f(gate_states().entry(gate_key(ctx)).or_default())
+}
+
+/// Counts every change of files by a tool, a subagent or a shell command. One counter for the process: a change in one
+/// pane only makes another pane run its command again.
+static EDIT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn edit_epoch() -> u64 { EDIT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) }
+
+fn bump_edit_epoch() { EDIT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
 
 fn norm_gate_path(path: &str) -> String {
     let clean = path.trim().replace('\\', "/");
     clean.trim_start_matches("./").to_ascii_lowercase()
 }
 
+static CORTEX_DIRECTIVES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 pub fn set_active_cortex_directives(directives: &str) {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.cortex_directives = directives.trim().chars().take(1200).collect();
+    if let Ok(mut st) = CORTEX_DIRECTIVES.lock() {
+        *st = directives.trim().chars().take(1200).collect();
     }
 }
 
@@ -1284,29 +1358,28 @@ pub fn active_cortex_directives() -> String {
             return t.chars().take(1200).collect();
         }
     }
-    triangle_gate_state()
-        .lock()
-        .map(|st| st.cortex_directives.clone())
-        .unwrap_or_default()
+    CORTEX_DIRECTIVES.lock().map(|st| st.clone()).unwrap_or_default()
 }
 
+/// A new turn of one project and session.
+pub fn reset_triangle_gate(ctx: &Ctx) {
+    gate_states().remove(&gate_key(ctx));
+}
+
+/// A new turn where the caller names no project: every state goes.
 pub fn reset_triangle_gate_for_turn() {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.delegated_files.clear();
-        st.direct_lines.clear();
-        st.direct_files.clear();
-        st.blob_or_team_used = false;
-        st.plan_called = false;
-        st.edit_epoch = 0;
-        st.recent_runs.clear();
-        st.last_run_id = 0;
-    }
+    gate_states().clear();
 }
 
 /// Normalizes a shell command by stripping trailing output-filter pipes (`| tail`, `| head`, `| grep`, `| sed`, `| awk`, `2>&1`)
 /// so re-running the same test/build command with a pipe just to bypass condensed output hashes to the exact same key.
 fn canonical_run_key(cmd: &str) -> String {
-    let mut s = cmd.replace("2>&1", " ");
+    let flat = cmd.replace("2>&1", " ");
+    flat[..filters_start(&flat)].split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// Where the output filters at the end of a command begin; its length when there are none.
+fn filters_start(s: &str) -> usize {
     let (mut pipes, mut quote) = (Vec::new(), None);
     for (i, c) in s.char_indices() {
         match (quote, c) {
@@ -1317,13 +1390,14 @@ fn canonical_run_key(cmd: &str) -> String {
         }
     }
     // Only filters at the very end go. A filter inside `$(...)` or before another command belongs to the command.
+    let mut end = s.len();
     while let Some(i) = pipes.pop() {
-        let tail = s[i + 1..].trim();
+        let tail = s[i + 1..end].trim();
         let filter = matches!(tail.split_whitespace().next(), Some("tail" | "head" | "grep" | "rg" | "sed" | "awk" | "cat"));
         if !filter || tail.contains([';', '&', ')', '\n']) || s[..i].ends_with('|') { break; }
-        s.truncate(i);
+        end = i;
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    end
 }
 
 /// The key of a `run` call: the command and its folder, so the same test command in two repositories is two runs.
@@ -1344,17 +1418,21 @@ fn is_mutating_shell_command(cmd: &str) -> bool {
     .any(|kw| low.contains(kw))
 }
 
-fn note_last_condensed_run_id(id: u64) {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.last_run_id = id;
-    }
+fn note_last_condensed_run_id(ctx: &Ctx, id: u64) {
+    with_gate(ctx, |st| st.last_run_id = id);
 }
 
-fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
+#[cfg(test)]
+fn note_triangle_tool_call(ctx: &Ctx, name: &str, args: &serde_json::Value, ok: bool) {
+    note_tool_result(ctx, name, args, ok, "", std::time::Duration::ZERO);
+}
+
+fn note_tool_result(ctx: &Ctx, name: &str, args: &serde_json::Value, ok: bool, text: &str, took: std::time::Duration) {
     // A background agent changes files on its own: once its report is read, the same test run is a new run.
     let agents_worked = name == "agent_replies" && !bg_agents().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    let Ok(mut st) = triangle_gate_state().lock() else { return };
-    if agents_worked { st.edit_epoch = st.edit_epoch.saturating_add(1); }
+    if agents_worked { bump_edit_epoch(); }
+    let mut states = gate_states();
+    let st = states.entry(gate_key(ctx)).or_default();
     if !ok { return; }                                // a refused or failed call unlocks nothing
     if name == "plan" || name.eq_ignore_ascii_case("todowrite") {
         st.plan_called = true;
@@ -1366,17 +1444,18 @@ fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
         name,
         "write" | "edit" | "multi_edit" | "telemach_code" | "triangle_build" | "undo" | "unzip" | "git_commit" | "agent" | "team_send"
     ) {
-        st.edit_epoch = st.edit_epoch.saturating_add(1);
+        bump_edit_epoch();
     } else if name == "run" && ok {
         let cmd = args["command"].as_str().unwrap_or("");
         if is_mutating_shell_command(cmd) {
-            st.edit_epoch = st.edit_epoch.saturating_add(1);
+            bump_edit_epoch();
         } else {
             let key = run_key(args);
             if !key.is_empty() {
-                let ep = st.edit_epoch;
-                let rid = st.last_run_id;
-                st.recent_runs.insert(key, (ep, rid));
+                let (epoch, id) = (edit_epoch(), st.last_run_id);
+                let replayed = st.recent_runs.get(&key).is_some_and(|r| r.epoch == epoch && r.replayed);
+                let text = text.chars().take(20_000).collect();
+                st.recent_runs.insert(key, PastRun { epoch, id, command: cmd.to_string(), text, took, replayed });
             }
         }
         st.last_run_id = 0;
@@ -1427,6 +1506,46 @@ fn is_security_critical_path(path: &str) -> bool {
 }
 
 fn is_shell_code_write_bypass(cmd: &str) -> bool {
+    // `cp`/`mv`/`install` overwriting a source code file (destination is the last non-flag token),
+    // or `patch` / `git apply` mutating the working tree (read-only `--check`/`--stat` stay free).
+    let mutates_via_fs_or_patch = strip_heredoc_bodies(cmd)
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+        .any(|part| {
+            let seg = part.split('|').next().unwrap_or("");
+            let words: Vec<&str> = seg
+                .split_whitespace()
+                .skip_while(|w| w.contains('=') || matches!(*w, "env" | "command" | "time"))
+                .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+                .collect();
+            let Some(&head) = words.first() else { return false };
+            match head {
+                "cp" | "mv" | "install" => words[1..]
+                    .iter()
+                    .rev()
+                    .find(|w| !w.starts_with('-'))
+                    .is_some_and(|dst| is_code_file_path(dst)),
+                "patch" => !words[1..].iter().any(|w| matches!(*w, "--dry-run" | "-C" | "--check")),
+                "git" => {
+                    let mut iter = words[1..].iter().copied();
+                    let mut sub = None;
+                    while let Some(w) = iter.next() {
+                        match w {
+                            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => { iter.next(); }
+                            _ if w.starts_with('-') => {}
+                            _ => { sub = Some(w); break; }
+                        }
+                    }
+                    sub == Some("apply")
+                        && !words[1..].iter().any(|w| matches!(*w, "--check" | "--stat" | "--numstat" | "--summary"))
+                }
+                _ => false,
+            }
+        });
+    if mutates_via_fs_or_patch {
+        return true;
+    }
     let lower = cmd.to_ascii_lowercase();
     let mentions_code_ext = [".rs", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".css", ".html", ".rhai"]
         .iter()
@@ -1435,7 +1554,14 @@ fn is_shell_code_write_bypass(cmd: &str) -> bool {
         return false;
     }
     // A script that writes, or an edit in place, next to the name of a source file.
-    let script = ["sed -i", "sed --in-place", "perl -pi", "perl -i", "write_text(", "writefilesync(", "'w')", "\"w\")", "'a')", "\"a\")"];
+    let script = [
+        "sed -i", "sed --in-place", "perl -pi", "perl -i", "ruby -i", "awk -i",
+        "write_text(", "write_bytes(", "writefilesync(", "writefile(",
+        "'w')", "\"w\")", ", 'w'", ", \"w\"", ",'w'", ",\"w\"",
+        "'wt'", "\"wt\"", "'wb'", "\"wb\"", "'w+'", "\"w+\"", "'r+'", "\"r+\"",
+        "'a')", "\"a\")", ", 'a'", ", \"a\"", "mode='w", "mode=\"w",
+        "truncate ",
+    ];
     if script.iter().any(|s| lower.contains(s)) {
         return true;
     }
@@ -1447,6 +1573,33 @@ fn is_shell_code_write_bypass(cmd: &str) -> bool {
             let mut words = seg.split_whitespace();
             words.next() == Some("tee") && words.any(is_target)
         })
+}
+
+/// True when a shell command sleeps for >= 15 seconds (classic LLM polling loop like `sleep 225; ps ...` that
+/// burns wall-clock time and extra turns instead of using `agent_replies` / `job_read`).
+fn is_shell_sleep_polling(cmd: &str) -> bool {
+    strip_heredoc_bodies(cmd).split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")).any(|part| {
+        let seg = part.split('|').next().unwrap_or("");
+        let mut words = seg
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') || matches!(*w, "env" | "command" | "time"));
+        if words.next() != Some("sleep") {
+            return false;
+        }
+        let Some(arg) = words.next() else { return false };
+        let arg = arg.trim_matches(|c| c == '"' || c == '\'');
+        if let Some(n) = arg.strip_suffix('m').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 60.0 >= 15.0;
+        }
+        if let Some(n) = arg.strip_suffix('h').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 3600.0 >= 15.0;
+        }
+        if let Some(n) = arg.strip_suffix('d').and_then(|s| s.parse::<f64>().ok()) {
+            return n * 86400.0 >= 15.0;
+        }
+        let secs = arg.strip_suffix('s').unwrap_or(arg).parse::<f64>().unwrap_or(0.0);
+        secs >= 15.0
+    })
 }
 
 fn is_shell_git_commit_bypass(cmd: &str) -> bool {
@@ -1483,172 +1636,257 @@ fn is_shell_file_read_only(cmd: &str) -> bool {
     })
 }
 
+/// The refusals of the lead in a code session. Only three calls stop here, and none of them carries paid text: a change
+/// before the plan the person asked for, a shell commit past branch protection, and a sleep while agents still work.
+/// Everything else runs; `triangle_advice` names the cheaper way once, after the call.
 pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
-    if role != "lead" || crate::agents::depth() > 0 {
+    if role != "lead" || crate::agents::depth() > 1 {
         return None;
     }
-    // Enforce KI-Cortex `/plan` or `/plan-fix` directive regardless of route mode:
-    // the model MUST call `plan` before modifying code when KI-Cortex requires planning first.
     let cortex = active_cortex_directives();
     if !cortex.is_empty() && matches!(name, "write" | "edit" | "multi_edit") {
         let low_c = cortex.to_ascii_lowercase();
         let requires_plan_first = low_c.contains("erst plan") || low_c.contains("plan-fix") || low_c.contains("erst planen");
-        if requires_plan_first {
-            let called_plan = triangle_gate_state().lock().map(|s| s.plan_called).unwrap_or(false);
-            if !called_plan {
-                return Some(
-                    "NOT modified (KI-Cortex rule active). Active KI-Cortex strategy requires calling the `plan` tool first before writing or editing code. Call `plan(items: [...])` now.".to_string(),
-                );
-            }
+        if requires_plan_first && !with_gate(ctx, |s| s.plan_called) {
+            return Some("NOT modified (KI-Cortex rule active). The person wants a plan first: call `plan(items: [...])`, then repeat this call.".to_string());
         }
     }
-    let active = ctx.cfg["route"].as_str().unwrap_or("").eq_ignore_ascii_case("triangle")
-        || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1");
-    let harness_strict = active || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1");
-    if name == "run" && harness_strict {
+    if matches!(name, "run" | "job_start") && harness_strict(ctx) {
         let cmd = args["command"].as_str().unwrap_or("");
         if is_shell_git_commit_bypass(cmd) {
-            return Some(
-                "NOT run (Harness Git Tool required). Do not bypass Penelope's built-in `git_commit` tool via shell `git commit`. Use `git_commit` so branch protection, PR rules, and harness tracking apply.".to_string(),
-            );
+            return Some("NOT run. Commits go through git_commit(message, files): it stages, picks the branch and keeps main protected. Run the other parts of this command on their own.".to_string());
         }
-        if active && is_shell_code_write_bypass(cmd) {
-            return Some(
-                "NOT run (Triangle Protocol active). Modifying source files via shell (sed -i / heredoc / redirect / tee) is blocked while Triangle is selected. Use `telemach_code`, `triangle_build`, or a specialist Blob (`agent`) instead.".to_string(),
-            );
+        if is_shell_sleep_polling(cmd) && agents_running() {
+            return Some("NOT run. Agents still work: agent_replies waits for the next answer and returns at once when it comes.".to_string());
         }
-        if is_shell_file_read_only(cmd) {
-            return Some(
-                "NOT run (Harness-First active). Reading/searching source files via shell cat/sed/head/tail/grep chains is blocked. Use `repo_map`, `graph_locate`, `nostos_fetch` or `scout` instead.".to_string(),
-            );
+    }
+    None
+}
+
+fn harness_strict(ctx: &Ctx) -> bool {
+    triangle_on(ctx) || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1")
+}
+
+fn agents_running() -> bool {
+    bg_agents().lock().unwrap_or_else(|e| e.into_inner()).values().any(|s| matches!(s, BgAgentStatus::Running { .. }))
+}
+
+/// Lines of new code from which one worker call costs less than the lead writing them. A lead at 25 dollars per million
+/// output tokens and a worker at 5 meet at about 28 lines; reading the task costs the worker about 3,000 tokens.
+const LEAD_LINES: usize = 40;
+
+/// One line about the cheaper way, once per turn and kind, after a call that ran. The text of the call is paid for by
+/// then, so stopping it would only add a second call.
+pub fn triangle_advice(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
+    if role != "lead" || crate::agents::depth() > 1 {
+        return None;
+    }
+    let mut states = gate_states();
+    let st = states.entry(gate_key(ctx)).or_default();
+    let (kind, text) = match name {
+        "run" | "job_start" => {
+            let cmd = args["command"].as_str().unwrap_or("");
+            if triangle_on(ctx) && is_shell_code_write_bypass(cmd) {
+                ("shell-write", "write, edit and multi_edit keep undo and the project graph for such a change; a shell write has neither.")
+            } else if harness_strict(ctx) && is_shell_file_read_only(cmd) {
+                ("shell-read", "nostos_fetch returns several files or symbols with line numbers in one call.")
+            } else {
+                return None;
+            }
         }
-        // Duplicate-Run Guard: prevent wasting tokens/time by re-running the exact same test/build command
-        // (even with `| tail` / `| grep` appended to bypass condensed output) when no files changed in between!
-        if !is_mutating_shell_command(cmd) {
-            let key = run_key(args);
-            if !key.is_empty() {
-                if let Ok(st) = triangle_gate_state().lock() {
-                    if let Some(&(prev_epoch, prev_id)) = st.recent_runs.get(&key) {
-                        if prev_epoch == st.edit_epoch {
-                            let detail_hint = if prev_id > 0 {
-                                format!(" Only if one specific line is genuinely missing, call `run_detail(id: {}, pattern: \"...\")`.", prev_id)
-                            } else {
-                                String::new()
-                            };
-                            return Some(format!(
-                                "NOT run (Duplicate-Run Guard). This command already ran in this turn with no file changes since then. Work directly with the condensed summary you already received — never re-run the same command (or append `| tail`/`| grep`) just to bypass condensation.{}",
-                                detail_hint
-                            ));
+        "write" | "edit" | "multi_edit" if triangle_on(ctx) => {
+            let lines = |v: &serde_json::Value| v.as_str().map(|t| t.lines().count()).unwrap_or(0);
+            let one = |st: &mut TriangleGateState, path: &str, n: usize| {
+                if is_code_file_path(path) && !is_file_delegated(st, path) && !is_security_critical_path(path) {
+                    let norm = norm_gate_path(path);
+                    st.direct_files.insert(norm.clone());
+                    *st.direct_lines.entry(norm).or_insert(0) += n;
+                }
+            };
+            if name == "multi_edit" {
+                for f in args["files"].as_array().into_iter().flatten() {
+                    let n = f["edits"].as_array().map(|a| a.iter().map(|e| lines(&e["new"])).sum()).unwrap_or(0);
+                    one(st, f["path"].as_str().unwrap_or(""), n);
+                }
+            } else {
+                let n = lines(&args["text"]).max(lines(&args["content"])).max(lines(&args["new"])).max(lines(&args["new_string"]));
+                one(st, args["path"].as_str().unwrap_or(""), n);
+            }
+            let total: usize = st.direct_lines.values().sum();
+            if total <= LEAD_LINES || st.blob_or_team_used {
+                return None;
+            }
+            ("lead-lines", "the next new file or larger change is cheaper with triangle_build: a worker writes and tests it in one call.")
+        }
+        _ => return None,
+    };
+    st.advised.insert(kind).then(|| format!("[tip: {}]", text))
+}
+
+/// A `run` call that repeats one of this turn with no change in between, answered from the stored output. The call
+/// passes the permission checks of a run first, and a filter is applied here: no shell starts.
+fn replay_run(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<(String, bool)> {
+    let cmd = args["command"].as_str().unwrap_or("");
+    if name != "run" || !args["question"].as_str().unwrap_or("").trim().is_empty() || is_mutating_shell_command(cmd) {
+        return None;
+    }
+    let key = run_key(args);
+    if key.is_empty() {
+        return None;
+    }
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (command, text, id, same) = {
+        let states = gate_states();
+        let old = states.get(&gate_key(ctx))?.recent_runs.get(&key)?;
+        if old.epoch != edit_epoch() || old.took < REPLAY_FROM || old.replayed {
+            return None;
+        }
+        let same = squash(&old.command) == squash(cmd);
+        // `cargo test` ran, now `cargo test | grep FAILED`: the filter reads the stored output.
+        if !same && canonical_run_key(&old.command) != squash(&old.command.replace("2>&1", " ")).to_ascii_lowercase() {
+            return None;
+        }
+        (old.command.clone(), old.text.clone(), old.id, same)
+    };
+    // What would refuse the role, the mode or the tool refuses on the normal path.
+    if !crate::route::may_call(role, "run") || crate::permissions::denied(ctx, "run")
+        || (role == "lead" && !crate::modes::allows(ctx, "run")) || crate::route::validate(ctx, "run", args).is_err() {
+        return None;
+    }
+    let out = if same {
+        format!("[same command, no file changed since: stored result of this turn]\n{text}")
+    } else {
+        let flat = cmd.replace("2>&1", " ");
+        let source = if id > 0 { std::fs::read_to_string(ctx.root.join("runs").join(format!("{id}.log"))).ok()? } else { text };
+        let out = replay_filter(flat[filters_start(&flat)..].trim().strip_prefix('|')?, &source)?;
+        format!("[filter over the stored output of the same command, no file changed since]\n{}", out.chars().take(12_000).collect::<String>())
+    };
+    // The same checks as the first run of this command: rights, privacy policy, folder of a Blob, the person's policy.
+    let refused = crate::permissions::gate(ctx, "run", args).err()
+        .or_else(|| crate::policy::check_call(ctx, "run", args).err())
+        .or_else(|| match crate::files::check_blob_command(&command, args["cwd"].as_str().unwrap_or("")) {
+            Ok(cwd) => permit_command(ctx, &command, &cwd),
+            Err(refusal) => Some(refusal),
+        });
+    if let Some(refusal) = refused {
+        return Some((refusal, false));
+    }
+    if same {
+        with_gate(ctx, |st| if let Some(old) = st.recent_runs.get_mut(&key) { old.replayed = true });
+    }
+    Some(match crate::policy::check_result(ctx, "run", &out) {
+        Ok(t) => (t, true),
+        Err(refusal) => (refusal, false),
+    })
+}
+
+/// Commands below this time simply run again.
+const REPLAY_FROM: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The words of each stage of `head ... | grep ...`. None for anything a shell would do more with than split words and
+/// remove quotes.
+fn filter_stages(s: &str) -> Option<Vec<Vec<String>>> {
+    let mut stages = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut chars = s.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop { match chars.next()? { '\'' => break, c => w.push(c) } }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if chars.peek() != Some(&'"') => return None,
+                        '\\' => {
+                            let next = chars.next()?;
+                            if !matches!(next, '$' | '`' | '"' | '\\') { w.push('\\'); }
+                            w.push(next);
                         }
+                        c => w.push(c),
                     }
                 }
             }
+            ' ' | '\t' | '|' => {
+                if let Some(w) = word.take() { stages.last_mut()?.push(w); }
+                if c == '|' {
+                    if stages.last()?.is_empty() { return None; }
+                    stages.push(Vec::new());
+                }
+            }
+            '\n' | '\r' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '$' | '\\' | '{' | '}' | '*' | '?' | '[' | ']' | '~' | '#' => return None,
+            c => word.get_or_insert_with(String::new).push(c),
         }
-        return None;
     }
-    if !active {
-        return None;
-    }
+    if let Some(w) = word.take() { stages.last_mut()?.push(w); }
+    (!stages.last()?.is_empty()).then_some(stages)
+}
 
-    let wants_sec_override = args["triangle_override"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let Ok(mut st) = triangle_gate_state().lock() else { return None };
-
-    match name {
-        "write" => {
-            let path = args["path"].as_str().unwrap_or("");
-            if !is_code_file_path(path) || is_file_delegated(&st, path) {
-                return None;
+/// The pattern of grep in the syntax of the regex crate. Without `-E` the signs `| ( ) { } + ?` are plain text and
+/// work as operators only after a backslash.
+fn grep_pattern(pattern: &str, extended: bool) -> Option<String> {
+    if pattern.contains('\\') && pattern.contains('[') { return None; }
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let next = chars.next()?;
+                if !extended && "|(){}+?".contains(next) { out.push(next); }
+                else if "bBwWsS".contains(next) || (next.is_ascii_punctuation() && !"<>`'".contains(next)) { out.push('\\'); out.push(next); }
+                else { return None; }
             }
-            if wants_sec_override && is_security_critical_path(path) {
-                return None;
-            }
-            let content = args["text"].as_str().or_else(|| args["content"].as_str()).unwrap_or("");
-            let lines = content.lines().count();
-            let norm = norm_gate_path(path);
-            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
-                return Some(format!(
-                    "NOT written (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len()
-                ));
-            }
-            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
-            if used + lines > 25 {
-                return Some(format!(
-                    "NOT written (Triangle Protocol active). Direct head-model code write ({} lines, cumulative {} > 25 in '{}') is blocked while Triangle is selected. Delegate via `triangle_build`, `telemach_code`, or a Blob Team (`team_create` + `agent`).",
-                    lines, used + lines, path
-                ));
-            }
-            st.direct_lines.insert(norm.clone(), used + lines);
-            st.direct_files.insert(norm);
+            c if !extended && "|(){}+?".contains(c) => { out.push('\\'); out.push(c); }
+            c => out.push(c),
         }
-        "edit" => {
-            let path = args["path"].as_str().unwrap_or("");
-            if !is_code_file_path(path) || is_file_delegated(&st, path) {
-                return None;
-            }
-            if wants_sec_override && is_security_critical_path(path) {
-                return None;
-            }
-            let new_text = args["new"].as_str().or_else(|| args["new_string"].as_str()).unwrap_or("");
-            let lines = new_text.lines().count();
-            let norm = norm_gate_path(path);
-            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
-                return Some(format!(
-                    "NOT edited (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len()
-                ));
-            }
-            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
-            if used + lines > 25 {
-                return Some(format!(
-                    "NOT edited (Triangle Protocol active). Cumulative direct head-model code edits ({} + {} = {} > 25 lines in '{}') are blocked while Triangle is selected. Delegate via `telemach_code` or a specialist Blob (`agent`).",
-                    used, lines, used + lines, path
-                ));
-            }
-            st.direct_lines.insert(norm.clone(), used + lines);
-            st.direct_files.insert(norm);
-        }
-        "multi_edit" => {
-            // The tool takes `files: [{path, edits: [{old, new}]}]`.
-            let Some(files) = args["files"].as_array() else { return None };
-            let mut per_file: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
-            for f in files {
-                let p = f["path"].as_str().unwrap_or("");
-                if !is_code_file_path(p) || is_file_delegated(&st, p) {
-                    continue;
-                }
-                if wants_sec_override && is_security_critical_path(p) {
-                    continue;
-                }
-                let lines: usize = f["edits"].as_array().map(|a| a.iter().map(|e| e["new"].as_str().unwrap_or("").lines().count()).sum()).unwrap_or(0);
-                let norm = norm_gate_path(p);
-                let entry = per_file.entry(norm).or_insert_with(|| (p.to_string(), 0));
-                entry.1 += lines;
-            }
-            let fresh = per_file.keys().filter(|n| !st.direct_files.contains(*n)).count();
-            if !st.blob_or_team_used && fresh > 0 && st.direct_files.len() + fresh > 2 {
-                return Some(format!(
-                    "NOT edited (Blob-Team / Triangle Multi-File Gate). This would be {} files edited directly without delegating. Start specialist Blobs (`agent`, `agents_spawn` or `team_create`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len() + fresh
-                ));
-            }
-            for (norm, (orig_path, added)) in &per_file {
-                let used = st.direct_lines.get(norm).copied().unwrap_or(0);
-                if used + added > 25 {
-                    return Some(format!(
-                        "NOT edited (Triangle Protocol active). Direct multi_edit ({} + {} = {} > 25 lines in '{}') by the head model is blocked while Triangle is selected. Delegate via `telemach_code` or `triangle_build`.",
-                        used, added, used + added, orig_path
-                    ));
-                }
-            }
-            for (norm, (_, added)) in per_file {
-                st.direct_files.insert(norm.clone());
-                *st.direct_lines.entry(norm).or_insert(0) += added;
-            }
-        }
-        _ => {}
     }
-    None
+    Some(out)
+}
+
+/// The filters a replay may apply: `head` and `tail` with a line count, `grep` with one pattern and `-i -v -n -c -E -F`.
+fn replay_filter(pipeline: &str, text: &str) -> Option<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for stage in filter_stages(pipeline)? {
+        let args: Vec<&str> = stage[1..].iter().map(String::as_str).collect();
+        match stage[0].as_str() {
+            "head" | "tail" => {
+                let count = match args.as_slice() {
+                    [] => "10",
+                    ["-n", n] => n,
+                    [n] => n.strip_prefix("-n").or_else(|| n.strip_prefix('-'))?,
+                    _ => return None,
+                };
+                if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                let count: usize = count.parse().ok()?;
+                if stage[0] == "head" { lines.truncate(count); } else { lines.drain(..lines.len().saturating_sub(count)); }
+            }
+            "grep" => {
+                let (mut flags, mut pattern) = (String::new(), None);
+                for a in args {
+                    match a.strip_prefix('-') {
+                        Some(f) if !f.is_empty() && f.chars().all(|c| "ivncEF".contains(c)) => flags.push_str(f),
+                        None if pattern.is_none() => pattern = Some(a),
+                        _ => return None,
+                    }
+                }
+                let pattern = pattern?;
+                let pattern = if flags.contains('F') { regex::escape(pattern) } else { grep_pattern(pattern, flags.contains('E'))? };
+                let found = regex::RegexBuilder::new(&pattern).case_insensitive(flags.contains('i')).build().ok()?;
+                let hits = lines.iter().enumerate().filter(|(_, l)| found.is_match(l) != flags.contains('v'));
+                lines = if flags.contains('c') {
+                    vec![hits.count().to_string()]
+                } else {
+                    hits.map(|(n, l)| if flags.contains('n') { format!("{}:{}", n + 1, l) } else { l.clone() }).collect()
+                };
+            }
+            _ => return None,
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 /// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
@@ -1856,6 +2094,12 @@ impl BoundedStream {
 
 /// Seconds a shell command of the `run` tool may take when `run_timeout_secs` is not set. 0 in the config means no limit.
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
+/// Default wall-clock cap (seconds) for a shell command inside a subagent/worker when `run_timeout_secs` is unset.
+const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 600;
+/// Default silence/stall cap (seconds) for a shell command inside a subagent/worker before killing a hung child tree.
+const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 180;
+/// Default seconds without any activity after which a background subagent ends (`worker_timeout_secs`, 0 = off).
+const DEFAULT_BG_WORKER_TIMEOUT_SECS: u64 = 600;
 
 /// What a watched command left behind. `stopped` holds the reason when the harness killed it.
 pub struct Ran {
@@ -1865,11 +2109,27 @@ pub struct Ran {
     pub stopped: Option<String>,
 }
 
+/// Set when the process this one works for is gone: every watched command ends then, nobody reads its output any more.
+pub static OWNER_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs a command to its end like `Command::output`, but watches it: a set cancel flag (the stop of the turn) or a
 /// run time above `timeout_secs` (0 means none) kills the command and every process it started. The output read until
 /// then comes back. The command starts in its own process group, so the kill reaches the children.
-pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<Ran, String> {
+pub fn run_watched(cmd: Command, timeout_secs: u64, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<Ran, String> {
+    run_watched_with_idle(cmd, timeout_secs, 0, cancel)
+}
+
+/// Like `run_watched`, plus an optional silence watchdog (`idle_timeout_secs > 0`): if neither stdout nor stderr
+/// emits a single byte for `idle_timeout_secs`, the hung process tree is killed cleanly. Active builds keep printing
+/// and are never interrupted.
+pub fn run_watched_with_idle(
+    mut cmd: Command,
+    timeout_secs: u64,
+    idle_timeout_secs: u64,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Ran, String> {
     use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
@@ -1878,7 +2138,9 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let pump = |pipe: Option<Box<dyn Read + Send>>| {
+    let started = std::time::Instant::now();
+    let last_output_ms = Arc::new(AtomicU64::new(0));
+    let pump = |pipe: Option<Box<dyn Read + Send>>, last_ms: Arc<AtomicU64>| {
         let buf = Arc::new(Mutex::new(BoundedStream::new()));
         let sink = buf.clone();
         let handle = std::thread::spawn(move || {
@@ -1886,14 +2148,14 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
             let mut chunk = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 { break; }
+                last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
             }
         });
         (buf, handle)
     };
-    let (out_buf, out_thread) = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let (err_buf, err_thread) = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let started = std::time::Instant::now();
+    let (out_buf, out_thread) = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), last_output_ms.clone());
+    let (err_buf, err_thread) = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), last_output_ms.clone());
     let (mut code, mut stopped) = (None, None);
     loop {
         match child.try_wait() {
@@ -1901,10 +2163,16 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
-        let why = if cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+        let elapsed = started.elapsed();
+        let idle_ms = (elapsed.as_millis() as u64).saturating_sub(last_output_ms.load(Ordering::Relaxed));
+        let why = if cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             Some("the turn was stopped.".to_string())
-        } else if timeout_secs > 0 && started.elapsed().as_secs() >= timeout_secs {
+        } else if OWNER_GONE.load(Ordering::Relaxed) {
+            Some("Penelope ended.".to_string())
+        } else if timeout_secs > 0 && elapsed.as_secs() >= timeout_secs {
             Some(format!("the command ran longer than {} seconds. To allow more, set \"run_timeout_secs\" in .penelope/config.json to a higher number of seconds (0 turns the limit off).", timeout_secs))
+        } else if idle_timeout_secs > 0 && idle_ms >= idle_timeout_secs.saturating_mul(1000) {
+            Some(format!("the command produced no output for {} seconds (stalled process killed). Raise \"worker_idle_timeout_secs\" in .penelope/config.json if a silent step needs longer.", idle_timeout_secs))
         } else {
             None
         };
@@ -1927,6 +2195,52 @@ pub fn run_watched(mut cmd: Command, timeout_secs: u64, cancel: Option<std::sync
         std::mem::replace(&mut *guard, BoundedStream::new()).into_bytes()
     };
     Ok(Ran { code, stdout: take(&out_buf), stderr: take(&err_buf), stopped })
+}
+
+/// Shared `CARGO_TARGET_DIR` for worker/subagent `cargo` runs so fresh git worktrees reuse compiled dependencies
+/// instead of cold-building 400+ crates from scratch (4-6 min per worker).
+pub(crate) fn shared_cargo_target_for_worker(ctx: &Ctx, cwd: &str, command: &str) -> Option<std::path::PathBuf> {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        return None;
+    }
+    let low = command.to_ascii_lowercase();
+    let uses_cargo = low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|w| w == "cargo");
+    if !uses_cargo {
+        return None;
+    }
+    let project = crate::git::project_dir(ctx);
+    let cwd_path = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    // Prefer an existing warm target directory matching the crate layout (e.g. src-tauri/target or project/target).
+    if cwd_path.file_name().and_then(|n| n.to_str()) == Some("src-tauri") {
+        let tauri_target = project.join("src-tauri").join("target");
+        if tauri_target.is_dir() {
+            return Some(tauri_target);
+        }
+    }
+    let proj_target = project.join("target");
+    if proj_target.is_dir() {
+        return Some(proj_target);
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(std::path::PathBuf::from(home).join(".cache").join("penelope").join("worker-target"))
+}
+
+/// True when the command has a pipe or sends its output into a file, outside quotes. `||` and `>&2` do neither.
+fn holds_back_output(command: &str) -> bool {
+    let (mut chars, mut quote) = (command.chars().peekable(), None);
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => { chars.next(); }
+            (None, '|') if chars.peek() == Some(&'|') => { chars.next(); }
+            (None, '|') => return true,
+            (None, '>') if chars.peek() != Some(&'&') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
@@ -1969,8 +2283,24 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
         cmd.current_dir(cwd);
     }
     crate::permissions::own_shell(ctx, &mut cmd);
-    let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
-    let out = match run_watched(cmd, limit, crate::modes::current_cancel()) {
+    let in_worker = crate::agents::depth() > 0;
+    if in_worker && !sandbox {
+        if let Some(target_dir) = shared_cargo_target_for_worker(ctx, cwd, command) {
+            let _ = fs::create_dir_all(&target_dir);
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
+    }
+    let default_limit = if in_worker { DEFAULT_WORKER_RUN_TIMEOUT_SECS } else { DEFAULT_RUN_TIMEOUT_SECS };
+    let limit = ctx.cfg["run_timeout_secs"].as_u64().unwrap_or(default_limit);
+    // A pipe or a redirect prints nothing until its end: the wall limit alone covers it.
+    let idle_limit = if holds_back_output(command) {
+        0
+    } else if in_worker {
+        ctx.cfg["worker_idle_timeout_secs"].as_u64().unwrap_or(DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
+    } else {
+        ctx.cfg["run_idle_timeout_secs"].as_u64().unwrap_or(0)
+    };
+    let out = match run_watched_with_idle(cmd, limit, idle_limit, crate::modes::current_cancel()) {
         Ok(o) => o,
         Err(e) => return format!("the command could not start: {}", e),
     };
@@ -1993,13 +2323,17 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
     let code = out.code.unwrap_or(-1);
     let lines = text.lines().count();
-    if lines <= 40 && text.len() <= 3000 {
+    // A command that reads a file is asked for its text. A summary of it only makes the model read the file again.
+    let known = || crate::condense::extract(&text).is_some();
+    let limit = if question.trim().is_empty() && (reads_text(command) || (names_a_file(command) && !known())) { READ_RAW_CHARS } else { 6000 };
+    // A small output of no known format stays whole: cutting 4,000 characters to 3,000 made the lead read three files again.
+    if text.len() <= limit && (lines <= 120 || limit == READ_RAW_CHARS || !known()) {
         return format!("exit code {}\n{}", code, text.trim_end());
     }
     // A run sealed as a handle leaves no log: `run_detail`, `read` and `cat` would hand its text to the model past the label.
     let keep = !crate::handles::sealing_call();
     let id = next_run_id(ctx);
-    note_last_condensed_run_id(id);
+    note_last_condensed_run_id(ctx, id);
     if keep {
         let _ = fs::write(ctx.root.join("runs").join(format!("{}.log", id)), &text);
     }
@@ -2030,9 +2364,11 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
             rules_text = Some(short);
         }
     }
-    // Avoid spending weak-model LLM tokens to "condense" small outputs when no specific question was asked.
-    if keep && question.trim().is_empty() && text.len() <= 2500 && lines <= 100 {
-        return format!("exit code {}\n{}", code, text.trim_end());
+    // Without a question nobody knows what a model should keep, so rules shorten the text: start, errors, end.
+    if question.trim().is_empty() && ctx.cfg["condense"].as_str() != Some("model") {
+        let short = digest(&text);
+        count(ctx, "run", text.len(), short.len());
+        return format!("exit code {}. {} lines and {} characters of output, shortened by rules (start, error lines, end). {}\n{}", code, lines, text.len(), saved, short);
     }
     let system = "You condense the output of a shell command for a coding agent. Answer in at most 12 short lines. Keep every error \
                   message, file path, line number, failing test name and count word for word. Leave out progress lines and repeats. \
@@ -2069,6 +2405,63 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     }
 }
 
+const READ_RAW_CHARS: usize = 16_000;
+
+/// True for a command whose output is the text of files or of git: the first program of each piece only reads.
+fn reads_text(command: &str) -> bool {
+    let first = |piece: &str| {
+        let mut w = piece.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let prog = w.next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+        (prog, w.next().unwrap_or("").to_string())
+    };
+    let pieces = split_chain(command).unwrap_or_default();
+    !pieces.is_empty() && pieces.iter().all(|p| match first(p) {
+        (prog, sub) if prog == "git" => matches!(sub.as_str(), "diff" | "show" | "log" | "blame" | "status"),
+        (prog, _) => matches!(prog.as_str(), "cat" | "sed" | "head" | "tail" | "grep" | "rg" | "find" | "ls" | "eza" | "tree" | "awk" | "jq" | "wc" | "sort" | "uniq" | "cut" | "cd" | "echo" | "nl" | "diff"),
+    })
+}
+
+/// `run the tests; cat the files`: a command that names a file wants its text, whatever ran before.
+fn names_a_file(command: &str) -> bool {
+    split_chain(command).unwrap_or_default().iter().any(|p| {
+        let mut w = p.split_whitespace();
+        let prog = w.next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+        let rest: Vec<&str> = w.collect();
+        match prog.as_str() {
+            "cat" | "nl" | "sed" => rest.iter().any(|a| !a.starts_with('-') && !a.starts_with(['>', '<', '2', '\'', '"'])),
+            "git" => matches!(rest.first().copied(), Some("diff" | "show")) && !rest.contains(&"--stat"),
+            _ => false,
+        }
+    })
+}
+
+/// A long output by rules: the first lines, every line that reads like an error, the last lines; at most 4,000 characters.
+fn digest(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let bad = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        ["error", "fail", "panic", "exception", "traceback", "warning:", "not found", "denied", "undefined", "assert"].iter().any(|w| low.contains(w))
+    };
+    let clip = |l: &str| -> String { if l.chars().count() > 300 { format!("{}…", l.chars().take(300).collect::<String>()) } else { l.to_string() } };
+    let (head, tail) = (8.min(lines.len()), lines.len().saturating_sub(20));
+    let mut out: Vec<String> = Vec::new();
+    let (mut size, mut last, mut seen) = (0usize, None::<usize>, std::collections::HashSet::new());
+    // The end of an output says how it went, so its room is kept free before the error lines fill the text.
+    let end_size: usize = lines[tail.max(head)..].iter().map(|l| clip(l).len() + 1).sum::<usize>().min(2200);
+    for (i, l) in lines.iter().enumerate() {
+        let wanted = i < head || i >= tail || (bad(l) && seen.insert(l.trim().to_string()));
+        if !wanted || l.trim().is_empty() { continue; }
+        let room = if i >= tail { 4400 } else { 4000 - end_size };
+        let line = clip(l);
+        if size + line.len() > room { continue; }
+        if last.map(|x| i > x + 1).unwrap_or(false) { out.push(format!("[… line {}]", i + 1)); }
+        size += line.len() + 1;
+        last = Some(i);
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// Lines of a stored run that hold a word, at most 40.
 pub fn run_detail(ctx: &Ctx, id: u64, pattern: &str) -> String {
     let text = match fs::read_to_string(ctx.root.join("runs").join(format!("{}.log", id))) {
@@ -2084,7 +2477,7 @@ pub fn run_detail(ctx: &Ctx, id: u64, pattern: &str) -> String {
 /// Loads a web page, keeps its main text, and lets the weaker model answer a question from it. The page is extracted
 /// as Markdown by `scrape.rs`; the weak model sees at most 60,000 characters and the lead model sees at most 10 lines.
 pub fn fetch(ctx: &Ctx, url: &str, question: &str) -> String {
-    let page = match crate::scrape::fetch(ctx, url) {
+    let page = match crate::scrape::fetch_cached(ctx, url) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -2315,6 +2708,11 @@ assistant said are not kept. If nothing is to keep, write NONE.";
     (system, format!("USER: {}\n\nASSISTANT: {}", user, &answer[..cut]))
 }
 
+/// True when learning from this turn asks the weaker model, for `learn` or for `learn_tools`.
+pub fn learns_with_a_model(user: &str, trace: &[Call]) -> bool {
+    (worth_learning(user) && has_rule_word(user)) || worth_a_lesson(trace)
+}
+
 /// Auto-learning: the weaker model reads one exchange and files what the user wants kept. Returns the waypoints written.
 pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
     // The weaker model is asked only when the request holds a word for a lasting rule: before, nearly every request of 6
@@ -2438,6 +2836,53 @@ pub fn session_search(ctx: &Ctx, query: &str, limit: usize) -> String {
     guard(ctx, &hits.join("\n"))
 }
 
+/// Lists the latest up to 15 stored conversations of this folder as compact JSON (`{id, title, turns, dir}`).
+/// Output is strictly bounded (<= 15 rows, title <= 60 chars) so it stays <= 400 tokens.
+pub fn sessions_list(ctx: &Ctx, limit: usize) -> String {
+    let take = if limit == 0 { 15 } else { limit.clamp(1, 15) };
+    let home = crate::platform::home_str();
+    let all = crate::sessions::all(ctx);
+    let rows: Vec<serde_json::Value> = all
+        .iter()
+        .rev()
+        .filter(|e| !e["archived"].as_bool().unwrap_or(false))
+        .take(take)
+        .map(|e| {
+            let id = e["id"].as_str().unwrap_or("");
+            let title: String = e["title"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect();
+            let turns = e["turns"].as_u64().unwrap_or(0);
+            let raw_dir = e["dir"].as_str().unwrap_or("");
+            let short_dir = if home.len() > 1 {
+                raw_dir.strip_prefix(&home).map(|r| format!("~{}", r)).unwrap_or_else(|| raw_dir.to_string())
+            } else {
+                raw_dir.to_string()
+            };
+            let dir = if short_dir.chars().count() > 28 {
+                let tail: String = short_dir.chars().rev().take(27).collect::<Vec<_>>().into_iter().rev().collect();
+                format!("…{}", tail)
+            } else {
+                short_dir
+            };
+            serde_json::json!({
+                "id": id,
+                "title": title,
+                "turns": turns,
+                "dir": dir,
+            })
+        })
+        .collect();
+    let out = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string());
+    guard(ctx, &out)
+}
+
 /// One HTTP request for an API, not for a page a weaker model should read.
 pub fn http_request(ctx: &Ctx, args: &serde_json::Value) -> String {
     let url = args["url"].as_str().unwrap_or("");
@@ -2540,8 +2985,19 @@ pub fn git_diff(ctx: &Ctx, path: &str, staged: bool, cwd: &str) -> String {
     if !path.trim().is_empty() {
         command.push_str(&format!(" -- {}", crate::platform::shell_quote(path)));
     }
-    let said = run(ctx, &command, "show the changed lines", cwd);
-    if said.trim().is_empty() { "no change in the working tree".to_string() } else { said }
+    // No question: with one, a patch over 6,000 characters went to the weaker model, and its twelve lines sent the lead
+    // back to the files. A patch over 16,000 characters is named by its counts, one file at a time shows the rest.
+    let said = run(ctx, &command, "", cwd);
+    if said.trim().is_empty() {
+        return "no change in the working tree".to_string();
+    }
+    if said.lines().next().is_some_and(|l| l.contains("shortened by rules")) {
+        let id = said.split("run id ").nth(1).and_then(|r| r.split([';', ')', ' ']).next()).unwrap_or("").to_string();
+        let stat = run(ctx, &command.replace(" --patch", ""), "", cwd);
+        return format!("{}\nThe patch is longer than {} characters. git_diff with `path` shows one file{}.", stat.trim_end(), READ_RAW_CHARS,
+                       if id.is_empty() { String::new() } else { format!(", run_detail {} any line of the whole patch", id) });
+    }
+    said
 }
 
 /// The clipboard of the desktop. Text goes in through stdin, so a quote cannot become a command. A command from
@@ -2616,7 +3072,7 @@ pub fn computer(ctx: &Ctx, task: &str, max_steps: usize) -> String {
 
 #[derive(Clone, Debug)]
 enum BgAgentStatus {
-    Running { goal: String },
+    Running { goal: String, started_at: std::time::Instant },
     Done { report: String, delivered: bool },
     Failed { error: String, delivered: bool },
 }
@@ -2627,21 +3083,58 @@ fn bg_agents() -> &'static std::sync::Mutex<std::collections::HashMap<String, Bg
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Who started each background agent: the name of an agent, or an empty text for the session. The leads of two parts
+/// run in one process, and each one waits only for its own workers.
+fn bg_owners() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn bg_me() -> String {
+    let a = crate::cursor::current();
+    if a.kind == "agent" { a.name } else { String::new() }
+}
+
+/// The names a call may read: the named one, or every background agent the caller started.
+fn bg_mine(filter: Option<&str>) -> impl Fn(&str) -> bool {
+    let filter = filter.map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let me = bg_me();
+    let owners = bg_owners().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    move |name| match &filter { Some(f) => f == name, None => owners.get(name).map(|o| *o == me).unwrap_or(me.is_empty()) }
+}
+
 /// Returns status and unread reports for non-blocking background `agent` tool runs.
+/// Waits until a background agent has an answer the lead has not seen, no agent runs any more, or the time is up.
+pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
+    let mine_too = bg_mine(name);
+    let end = std::time::Instant::now() + limit;
+    let cancel = crate::modes::current_cancel();
+    loop {
+        {
+            let map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
+            let mine = || map.iter().filter(|(n, _)| mine_too(n));
+            let fresh = mine().any(|(_, st)| matches!(st, BgAgentStatus::Done { delivered: false, .. } | BgAgentStatus::Failed { delivered: false, .. }));
+            let runs = mine().any(|(_, st)| matches!(st, BgAgentStatus::Running { .. }));
+            if fresh || !runs { return; }
+        }
+        let stopped = cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+        if stopped || std::time::Instant::now() >= end { return; }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
+    let mine = bg_mine(name_filter);
+    let filter = name_filter.map(str::trim).filter(|s| !s.is_empty());
     let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
-    let filter = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let mut lines = Vec::new();
     for (name, st) in map.iter_mut() {
-        if let Some(ref f) = filter {
-            if name != f {
-                continue;
-            }
-        }
+        if !mine(name) { continue; }
         match st {
-            BgAgentStatus::Running { goal, .. } => {
-                let short_goal: String = goal.chars().take(120).collect();
-                lines.push(format!("[background agent '{name}'] status: running ({short_goal})"));
+            BgAgentStatus::Running { goal, started_at } => {
+                let short_goal: String = goal.chars().take(60).collect();
+                let secs = started_at.elapsed().as_secs();
+                lines.push(format!("[background agent '{name}'] status: running ({secs}s · {short_goal})"));
             }
             BgAgentStatus::Done { report, delivered } => {
                 if !*delivered || filter.is_some() {
@@ -2671,19 +3164,34 @@ fn triangle_on(ctx: &Ctx) -> bool {
     crate::livesteer::triangle_route(ctx) || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1")
 }
 
-/// The model argument of a call that names no model: on the triangle route the slot `cloud-worker`. It is the slot name,
-/// not the model id, so the provider of the slot comes along. An own model of the agent wins.
-fn default_agent_model(ctx: &Ctx, name: &str) -> String {
-    let use_slot = triangle_on(ctx) && !crate::agents::has_model_override(ctx, name)
-        && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker");
-    if use_slot { "cloud-worker".to_string() } else { String::new() }
+/// The model argument of a call that names no model. An own model of the agent wins, then the Triangle slot
+/// `cloud-worker` the person set, then the cheapest model that fits the role (`workers::agent_offer`).
+fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
+    if crate::agents::has_model_override(ctx, name) { return String::new(); }
+    if triangle_on(ctx) && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker") { return "cloud-worker".to_string(); }
+    crate::workers::agent_offer(ctx, role)
+}
+
+/// True when the current caller may spawn subagents/workers (strict 2-level: depth 0 only).
+pub(crate) fn can_spawn_subagents() -> bool {
+    crate::agents::depth() == 0
+}
+
+fn sanitize_agent_name(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+        .take(32)
+        .collect()
 }
 
 /// Hands a goal to a named subagent. Runs asynchronously in the background by default (`wait: false`)
-/// so the orchestrator can keep working in parallel. A subagent cannot start another subagent.
+/// so the orchestrator can keep working in parallel. A subagent cannot spawn another subagent.
 pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
-    if crate::agents::depth() > 0 {
-        return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
+    if !can_spawn_subagents() {
+        return "NOT started. A subagent cannot spawn another subagent. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
     let name = args["name"].as_str().unwrap_or("");
     let goal = args["goal"].as_str().unwrap_or("");
@@ -2695,10 +3203,14 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !explicit_model.is_empty() {
         if let Err(e) = crate::agents::agent_model(ctx, &explicit_model) { return e; }
     }
-    let tri_active = triangle_on(ctx);
-    let default_role = if tri_active { "worker" } else { "orchestrator" };
-    let default_thinking = if tri_active { "medium" } else { "high" };
-    let role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
+    // One task is one worker. A role `orchestrator` is for a part of the job that has its own workers.
+    let default_role = "worker";
+    let default_thinking = "medium";
+    let mut role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
+    // Depth-1 subsystem sub-agents always spawn execution workers at Depth 2 (no depth-3 chains).
+    if crate::agents::depth() >= 1 && matches!(role_str.as_str(), "orchestrator" | "lead") {
+        role_str = "worker".to_string();
+    }
     let thinking_str = args["thinking"].as_str()
         .or_else(|| args["effort"].as_str())
         .map(str::trim)
@@ -2708,7 +3220,11 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !crate::agents::role_name_ok(&role_str) {
         return "NOT started. role is 2 to 32 lower case letters, digits, - or _.".to_string();
     }
-    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, name) } else { explicit_model };
+    let clean_name = sanitize_agent_name(name);
+    if clean_name.is_empty() {
+        return "NOT started. The name is lower case letters, digits, - or _.".to_string();
+    }
+    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, &clean_name, &role_str) } else { explicit_model };
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
     if !role_purpose.is_empty() {
@@ -2716,7 +3232,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     }
     let full_goal = with_cortex(full_goal);
     let spec = crate::agents::Spec {
-        name: name.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_').collect(),
+        name: clean_name,
         role: role_str.clone(),
         thinking: thinking_str.clone(),
         goal: full_goal,
@@ -2728,10 +3244,9 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
         language: "en".into(),
         mcp: args["mcp"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect()).unwrap_or_default(),
+        trust_check: args["verify"].as_bool() != Some(true),
+        ..crate::agents::Spec::default()
     };
-    if spec.name.is_empty() {
-        return "NOT started. The name is lower case letters, digits, - or _.".to_string();
-    }
     let wait = args["wait"].as_bool().unwrap_or(false);
     if wait {
         return match crate::agents::run(ctx, &spec) {
@@ -2779,18 +3294,45 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
         if matches!(map.get(&bg_name), Some(BgAgentStatus::Running { .. })) {
             return name_taken(&bg_name);
         }
-        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal });
+        map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: std::time::Instant::now() });
+        bg_owners().lock().unwrap_or_else(|e| e.into_inner()).insert(bg_name.clone(), bg_me());
     }
+    crate::agentlive::note_call(ctx, "run", &run_id);
     let thread_name = bg_name.clone();
     let origin = crate::ask::thread_origin();
+    let parent_depth = crate::agents::depth();
+    let worker_timeout = bg_ctx.cfg["worker_timeout_secs"].as_u64().unwrap_or(DEFAULT_BG_WORKER_TIMEOUT_SECS);
     std::thread::spawn(move || {
         crate::ask::adopt_origin(origin);
+        let clock = std::sync::Arc::new(crate::agentlive::Clock::default());
+        crate::agentlive::adopt_clock(Some(clock.clone()));
+        let worker_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        if worker_timeout > 0 {
+            let wc = worker_cancel.clone();
+            let to = timed_out.clone();
+            std::thread::spawn(move || {
+                while done_rx.recv_timeout(std::time::Duration::from_millis(200)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    if clock.idle() >= std::time::Duration::from_secs(worker_timeout) {
+                        to.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wc.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+        }
         let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gates::adopt(taint);
-            match crate::agents::run_with_id(&bg_ctx, &spec, None, Some(run_id.clone())) {
-                Ok(text) => BgAgentStatus::Done { report: guard(&bg_ctx, &text), delivered: false },
-                Err(e) => BgAgentStatus::Failed { error: e, delivered: false },
-            }
+            crate::agents::with_depth(parent_depth, || {
+                let out = crate::agents::run_with_id(&bg_ctx, &spec, Some(&worker_cancel), Some(run_id.clone()));
+                // A stopped run still reports its finished steps; the note says why the rest is missing.
+                let why = timed_out.load(std::sync::atomic::Ordering::SeqCst).then(|| format!("worker timed out: nothing happened for {} seconds (watchdog stopped it). Narrow the scope or raise \"worker_timeout_secs\" in .penelope/config.json.", worker_timeout));
+                match (out, why) {
+                    (Ok(text), why) => BgAgentStatus::Done { report: guard(&bg_ctx, &why.map(|w| format!("{w}\n{text}")).unwrap_or(text)), delivered: false },
+                    (Err(e), why) => BgAgentStatus::Failed { error: why.unwrap_or(e), delivered: false },
+                }
+            })
         })) {
             Ok(status) => status,
             Err(payload) => {
@@ -2807,6 +3349,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
                 }
             }
         };
+        let _ = done_tx.send(());
         if let BgAgentStatus::Failed { error, .. } = &status {
             crate::agentlive::close_failed(&bg_ctx, &thread_name, &run_id, &spec.goal, error);
         }
@@ -2822,26 +3365,39 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
 /// Starts up to 12 named subagents at once, each in the background (`wait: false`). Every task is checked first: names,
 /// roles, goals, models. When one is wrong, none starts. The answer names each run id and the model that really runs.
 pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
-    if crate::agents::depth() > 0 {
-        return "NOT started. A subagent cannot start another subagent. Report what is missing to the lead.".to_string();
+    if !can_spawn_subagents() {
+        return "NOT started. A subagent cannot spawn another subagent. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
-    let Some(tasks) = args["tasks"].as_array() else {
+    let parsed_tasks: Option<Vec<serde_json::Value>> = match &args["tasks"] {
+        serde_json::Value::Array(a) => Some(a.clone()),
+        serde_json::Value::String(s) if s.trim().starts_with('[') => {
+            serde_json::from_str::<serde_json::Value>(s.trim()).ok().and_then(|v| v.as_array().cloned())
+        }
+        _ => None,
+    };
+    let Some(tasks) = parsed_tasks else {
         return "NOT started. Give tasks: an array of 1 to 12 objects with name, goal and optional role and model.".to_string();
     };
     if tasks.is_empty() || tasks.len() > 12 {
         return format!("NOT started. tasks holds 1 to 12 entries, got {}.", tasks.len());
     }
+    let default_thinking = "medium";
+    let caller_depth = crate::agents::depth();
     let mut checked: Vec<(crate::agents::Spec, serde_json::Value)> = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
         let no = i + 1;
-        let name = task["name"].as_str().unwrap_or("").trim().to_string();
+        let raw_name = task["name"].as_str().unwrap_or("").trim();
+        let name = sanitize_agent_name(raw_name);
         if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
             return format!("NOT started. Task {} needs a name of 1 to 32 lower case letters, digits, - or _.", no);
         }
         if checked.iter().any(|(s, _)| s.name == name) {
             return format!("NOT started. The name '{}' is in task {} twice; names must be unique.", name, no);
         }
-        let role = task["role"].as_str().unwrap_or(if triangle_on(ctx) { "worker" } else { "orchestrator" });
+        let mut role = task["role"].as_str().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("worker");
+        if caller_depth >= 1 && matches!(role, "orchestrator" | "lead") {
+            role = "worker";
+        }
         if !crate::agents::role_name_ok(role) {
             return format!("NOT started. Task {}: role is 2 to 32 lower case letters, digits, - or _.", no);
         }
@@ -2852,6 +3408,10 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if goal.len() < 3 {
             return format!("NOT started. Task {} ('{}') needs a goal of at least 3 characters.", no, name);
         }
+        let role_purpose = task["role_purpose"].as_str().or_else(|| task["purpose"].as_str()).unwrap_or("").trim();
+        if !role_purpose.is_empty() {
+            goal = format!("[Role '{}' purpose: {}]\n{}", role, role_purpose, goal);
+        }
         if let Some(folder) = task["worktree"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
             match agent_folder(ctx.root.parent().unwrap_or(&ctx.root), folder) {
                 Ok(path) => goal = format!("{}\n\nWork only in this folder and give it as cwd to every tool: {}", goal, path.display()),
@@ -2860,14 +3420,26 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         }
         let mut model = task["model"].as_str().unwrap_or("").trim().to_string();
         if model.is_empty() {
-            model = default_agent_model(ctx, &name);
+            model = default_agent_model(ctx, &name, role);
         } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
             return format!("{} (task {}, '{}')", e, no, name);
         }
+        let thinking = task["thinking"]
+            .as_str()
+            .or_else(|| task["effort"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_thinking)
+            .to_string();
+        let mcp: Vec<String> = task["mcp"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect())
+            .unwrap_or_default();
         let goal = with_cortex(goal);
         let spec = crate::agents::Spec {
-            name, role: role.to_string(), thinking: "high".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
-            budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
+            name, role: role.to_string(), thinking, goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
+            budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp,
+            trust_check: true, ..Default::default()
         };
         let shown = crate::agents::start_label(ctx, &spec).0;
         checked.push((spec, shown));
@@ -3012,16 +3584,46 @@ fn branch_for_commit(dir: &std::path::Path, message: &str) -> Result<String, Str
 }
 
 pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str) -> String {
-    let files: Vec<String> = files.as_array().map(|a| a.iter().filter_map(|f| f.as_str().filter(|f| !f.trim().is_empty()).map(str::to_string)).collect()).unwrap_or_default();
-    if files.is_empty() || files.len() > 40 {
-        return "NOT committed. Name 1 to 40 files to stage.".to_string();
+    let parsed_files: Vec<String> = match files {
+        serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)).collect(),
+        serde_json::Value::String(s) if s.trim().starts_with('[') => serde_json::from_str::<serde_json::Value>(s.trim())
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)).collect())
+            .unwrap_or_default(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    };
+    let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
+    let staged_now = || -> Vec<String> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    // Only the word `--staged` commits what is in the index: the person may have staged files of their own.
+    if parsed_files.is_empty() {
+        return "NOT committed. Name the files to commit, or pass files: [\"--staged\"] for what is staged.".to_string();
+    }
+    let commit_staged_only = parsed_files == ["--staged"];
+    let files: Vec<String> = if commit_staged_only {
+        staged_now()
+    } else {
+        parsed_files
+    };
+    if files.is_empty() || files.len() > 200 {
+        return "NOT committed. Name 1 to 200 files to stage (or stage files first and pass `files: [\"--staged\"]`).".to_string();
     }
     let message = message.trim();
     let subject = message.lines().next().unwrap_or("").trim();
     if subject.len() < 3 || subject.len() > 200 || message.len() > 4000 {
         return "NOT committed. The first line must be 3 to 200 characters (total <= 4000).".to_string();
     }
-    let dir = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { std::path::PathBuf::from(cwd) };
     let shown = files.iter().map(|f| format!("  {}", f)).collect::<Vec<_>>().join("\n");
     if ctx.cfg["edit_policy"].as_str() == Some("never") {
         return "NOT committed. The mode is safe: a commit is a change. Switch with /mode auto.".to_string();
@@ -3038,21 +3640,25 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
         Ok(b) => b,
         Err(e) => return format!("NOT committed. main stays untouched and no branch could be created: {}", e),
     };
-    let mut add = Command::new("git");
-    add.arg("-C").arg(&dir).args(["add", "--"]).args(&files);
-    let add = match add.output() {
-        Ok(o) => o,
-        Err(e) => return format!("NOT committed. git could not start: {}", e),
-    };
-    if !add.status.success() {
-        return format!("NOT committed. git add failed: {}", guard(ctx, &String::from_utf8_lossy(&add.stderr)).trim().chars().take(300).collect::<String>());
+    if !commit_staged_only {
+        let mut add = Command::new("git");
+        add.arg("-C").arg(&dir).args(["add", "-A", "--"]).args(&files);
+        let add = match add.output() {
+            Ok(o) => o,
+            Err(e) => return format!("NOT committed. git could not start: {}", e),
+        };
+        if !add.status.success() {
+            return format!("NOT committed. git add failed: {}", guard(ctx, &String::from_utf8_lossy(&add.stderr)).trim().chars().take(300).collect::<String>());
+        }
     }
     let mut commit = Command::new("git");
     commit.arg("-C").arg(&dir).args(["commit", "-m", message]);
     if let Some(line) = crate::git::trailer(&ctx.cfg) {
         commit.args(["-m", &line]);          // the co-author line of Penelope (config git.coauthor), as the hosts read it
     }
-    commit.arg("--").args(&files);
+    if !commit_staged_only {
+        commit.arg("--").args(&files);
+    }
     let out = match commit.output() {
         Ok(o) => o,
         Err(e) => return format!("NOT committed. git could not start: {}", e),
@@ -3061,13 +3667,20 @@ pub fn git_commit(ctx: &Ctx, files: &serde_json::Value, message: &str, cwd: &str
     if !out.status.success() {
         return format!("NOT committed. {}", text.lines().map(str::trim).filter(|l| !l.is_empty()).take(6).collect::<Vec<_>>().join(" | ").chars().take(400).collect::<String>());
     }
+    let leftover = staged_now();
+    let leftover_note = if leftover.is_empty() {
+        String::new()
+    } else {
+        format!("\nNote: {} other staged file(s) remain in the index (commit with files: [\"--staged\"] if intended): {}",
+            leftover.len(), leftover.iter().take(10).cloned().collect::<Vec<_>>().join(", "))
+    };
     let hash = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--short", "HEAD"]).output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let said_branch = if branch.is_empty() { String::new() } else { format!(" on the new branch {} (main untouched). Next: push the branch and open the pull request.", branch) };
     if hash.is_empty() {
-        format!("committed {} files{}. Not pushed.\n{}", files.len(), said_branch, shown)
+        format!("committed {} files{}. Not pushed.\n{}{}", files.len(), said_branch, shown, leftover_note)
     } else {
-        format!("committed {} files as {}{}. Not pushed.\n{}", files.len(), hash, said_branch, shown)
+        format!("committed {} files as {}{}. Not pushed.\n{}{}", files.len(), hash, said_branch, shown, leftover_note)
     }
 }
 
@@ -3125,7 +3738,12 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
         let cwd = cwd.to_string();
         let asked = task.clone();
         let taint = crate::gates::snapshot();
-        handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run_confirmed(&ctx, &asked, &cwd) })));
+        let call = crate::agentlive::current_call();
+        handles.push((i, task, crate::eval::spawn_in_task(move || {
+            crate::gates::adopt(taint);
+            let _call = crate::agentlive::call_adopt(&call);
+            crate::scout::run_confirmed(&ctx, &asked, &cwd)
+        })));
     }
     let mut out = format!("{} lookups side by side, each on the weaker model.\n", tasks.len());
     let mut failed_count = 0usize;
@@ -3147,6 +3765,93 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_lead_waits_only_for_the_workers_it_started() {
+        let put = |name: &str, owner: &str| {
+            super::bg_agents().lock().unwrap().insert(name.into(), super::BgAgentStatus::Running { goal: "g".into(), started_at: std::time::Instant::now() });
+            super::bg_owners().lock().unwrap().insert(name.into(), owner.into());
+        };
+        put("own-test-geo", "");
+        put("own-test-geo-a", "own-test-geo");
+        let _a = crate::cursor::enter(crate::cursor::Actor::agent("own-test-geo", None));
+        let mine = super::bg_mine(None);
+        assert!(mine("own-test-geo-a") && !mine("own-test-geo"), "a lead does not wait for itself");
+        assert!(super::bg_mine(Some("$own-test-geo"))("own-test-geo"), "a named agent can be read");
+        for n in ["own-test-geo", "own-test-geo-a"] { super::bg_agents().lock().unwrap().remove(n); super::bg_owners().lock().unwrap().remove(n); }
+    }
+
+    #[test]
+    fn a_home_folder_with_a_tilde_works_and_a_missing_folder_is_named() {
+        let dir = std::env::temp_dir().join(format!("penelope-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        let (text, ok) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "pwd", "cwd": "/no-such-folder-here"}));
+        assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
+        let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
+        assert!(!text.contains("could not start"), "{}", text);
+    }
+
+    #[test]
+    fn a_change_brings_its_check_along_and_every_guard_of_run_still_holds() {
+        let dir = std::env::temp_dir().join(format!("penelope-then-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope/runs")).unwrap();
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        (ctx.cfg["edit_policy"], ctx.cfg["run_policy"], ctx.cfg["gates"]) = (serde_json::json!("all"), serde_json::json!("all"), serde_json::json!("off"));
+        let cwd = dir.to_string_lossy().to_string();
+        let call = |ctx: &Ctx, tool: &str, mut a: serde_json::Value| { a["cwd"] = serde_json::json!(cwd); dispatch_retry(ctx, "lead", tool, &a) };
+        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "two", "new": "2", "then": "cat a.txt && test -f a.txt"}));
+        let first = said.lines().next().unwrap();
+        assert!(ok && first.starts_with("done: edit") && first.ends_with("; then checked, exit code 0") && said.contains("one\n2"), "{}", said);
+        let (said, ok) = call(&ctx, "write", serde_json::json!({"path": "b.txt", "text": "x\n", "then": "echo broken && exit 3"}));
+        assert!(ok && said.lines().next().unwrap().ends_with("; then exit code 3") && said.contains("broken"), "the change stays, the failure is told: {}", said);
+        // the gate of outside text sees the command like any other `run`
+        ctx.cfg["gates"] = serde_json::json!("dry");
+        let (said, _) = call(&ctx, "write", serde_json::json!({"path": "c.txt", "text": "x\n", "then": "sh c.txt && touch ran.txt"}));
+        assert!(said.starts_with("done: ") && said.contains("; then DRY RUN. E:TaintedSink") && !dir.join("ran.txt").exists(), "{}", said);
+        ctx.cfg["gates"] = serde_json::json!("off");
+        // a refused change runs nothing, and the policy of `run` holds here too
+        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "not there", "new": "y", "then": "touch ran.txt"}));
+        assert!(!dir.join("ran.txt").exists() && !said.contains("; then"), "{} {}", ok, said);
+        ctx.cfg["run_policy"] = serde_json::json!("ask");
+        let (said, _) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "one", "new": "1", "then": "touch ran.txt"}));
+        assert!(said.starts_with("done: edit") && said.contains("; then NOT run") && !dir.join("ran.txt").exists(), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_comes_whole_and_a_very_long_one_as_counts_without_a_model() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitdiff-tool-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope/runs")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["weak"] = serde_json::json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "must-not-be-asked"});
+        let git = |args: &[&str]| { let _ = std::process::Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output(); };
+        let lines = |n: usize, word: &str| (0..n).map(|i| format!("{} line number {} of the file\n", word, i)).collect::<String>();
+        fs::write(dir.join("a.txt"), lines(130, "old")).unwrap();
+        fs::write(dir.join("b.txt"), lines(900, "old")).unwrap();
+        git(&["init", "-q"]); git(&["add", "a.txt", "b.txt"]); git(&["commit", "-qm", "x"]);
+        fs::write(dir.join("a.txt"), lines(130, "new")).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let said = git_diff(&ctx, "", false, &cwd);
+        assert!(said.contains("+new line number 129") && said.contains("-old line number 0") && !said.contains("weaker"), "{}", said);
+        fs::write(dir.join("b.txt"), lines(900, "new")).unwrap();
+        let said = git_diff(&ctx, "", false, &cwd);
+        assert!(said.contains("b.txt") && said.contains("1800") && said.contains("shows one file, run_detail 1 any line") && said.len() < 700, "{}", said);
+        assert!(git_diff(&ctx, "a.txt", false, &cwd).contains("+new line number 129"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_shows_files_gives_their_text_after_other_steps() {
+        assert!(names_a_file("for t in tests/*.py; do python3 $t; done; git status --short; cat geo/*.py money/*.py"));
+        assert!(names_a_file("cargo build && sed -n 1,80p src/lib.rs") && names_a_file("make; git diff src"));
+        assert!(!names_a_file("cargo test 2>&1 | cat") && !names_a_file("git diff --stat; make") && !names_a_file("npm test"));
+    }
 
     #[test]
     fn a_long_cargo_log_is_shortened_by_rules_and_the_full_output_is_saved_with_its_path() {
@@ -3242,7 +3947,56 @@ mod tests {
         assert!(String::from_utf8_lossy(&log.stdout).contains("first commit"));
         assert!(git_commit(&ctx, &serde_json::json!([]), "empty", &dir.to_string_lossy()).starts_with("NOT committed"));
         assert!(git_commit(&ctx, &serde_json::json!(["a.txt"]), "", &dir.to_string_lossy()).starts_with("NOT committed"));
+        // Staged deletion + leftover index reporting + `--staged` commit
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        fs::write(dir.join("c.txt"), "three\n").unwrap();
+        git(&["add", "b.txt", "c.txt"]).unwrap();
+        let partial = git_commit(&ctx, &serde_json::json!(["b.txt"]), "add b only", &dir.to_string_lossy());
+        assert!(partial.starts_with("committed 1 files as "), "{partial}");
+        assert!(partial.contains("other staged file(s) remain in the index") && partial.contains("c.txt"), "{partial}");
+        let staged = git_commit(&ctx, &serde_json::json!(["--staged"]), "commit remaining staged", &dir.to_string_lossy());
+        assert!(staged.starts_with("committed 1 files as "), "{staged}");
+        assert!(!staged.contains("remain in the index"), "{staged}");
+        fs::remove_file(dir.join("b.txt")).unwrap();
+        let deleted = git_commit(&ctx, &serde_json::json!(["b.txt"]), "delete b cleanly", &dir.to_string_lossy());
+        assert!(deleted.starts_with("committed 1 files as "), "{deleted}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_idle_watchdog_kills_silent_hung_command_and_shared_cargo_target_resolves() {
+        let ran = run_watched_with_idle(crate::platform::shell("sleep 10"), 30, 1, None).unwrap();
+        assert!(ran.stopped.as_deref().unwrap_or("").contains("no output for 1 seconds"), "{:?}", ran.stopped);
+        let dir = std::env::temp_dir().join(format!("penelope-worker-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            let resolved = shared_cargo_target_for_worker(&ctx, "/tmp/wt", "cargo test --lib");
+            assert_eq!(resolved, Some(dir.join("target")));
+            assert_eq!(shared_cargo_target_for_worker(&ctx, "/tmp/wt", "node --test"), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_spawning_stays_strictly_two_level() {
+        assert!(can_spawn_subagents(), "depth 0 lead can spawn");
+        crate::agents::with_depth(1, || {
+            crate::route::with_role("lead", || {
+                assert!(!can_spawn_subagents(), "depth 1 subagent cannot spawn further subagents");
+            });
+            crate::route::with_role("worker", || {
+                assert!(!can_spawn_subagents(), "depth 1 worker cannot spawn further subagents");
+            });
+        });
+        crate::agents::with_depth(2, || {
+            crate::route::with_role("lead", || {
+                assert!(!can_spawn_subagents(), "depth 2 is hard-capped");
+            });
+        });
     }
 
     #[test]
@@ -3259,6 +4013,7 @@ mod tests {
         assert!(crate::memory::shared(&ctx).notes_at("rules/feedback").iter().any(|n| n.contains("complained")), "no feedback rule");
         let text = crate::memory::shared(&ctx).branch("", 500);
         assert!(text.contains("Always use tabs"), "{}", text);
+        assert!(consolidate(&ctx, &["From now on use tabs in every Python file of this project.".to_string()]).is_empty(), "a rule for this project stays here");
         assert!(consolidate(&ctx, &["Always use tabs in Rust.".to_string()]).is_empty());
         assert!(scouts(&ctx, &serde_json::json!(["one"]), "").starts_with("NOT started"));
         let _ = fs::remove_dir_all(&dir);
@@ -3984,122 +4739,45 @@ mod tests {
     }
 
     #[test]
-    fn triangle_protocol_gate_blocks_all_model_bypasses() {
+    fn the_gate_stops_only_what_no_other_tool_catches_and_the_rest_runs_with_one_tip() {
         use serde_json::json;
-        let dir = std::env::temp_dir().join(format!("penelope-tri-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut ctx = crate::config::load(&dir);
-        ctx.cfg["route"] = json!("triangle");
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = gate_matrix_triangle_ctx("rules");
         reset_triangle_gate_for_turn();
-
-        let big_code = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let chunk_12 = (0..12).map(|i| format!("let c{i} = {i};")).collect::<Vec<_>>().join("\n");
-
-        // 1. Direct >25 line code write blocked
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_some());
-
-        // 2. Chunking bypass (three 12-line edits = 36 lines) blocked on 3rd edit
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_some());
-
-        // 3. Per-file delegation: delegating foo.rs unlocks ONLY foo.rs, NOT bar.rs
-        note_triangle_tool_call("telemach_code", &json!({"path": "src/foo.rs"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/foo.rs", "text": big_code})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/bar.rs", "text": big_code})).is_some());
-
-        // 4. Validated security override: rejected on ui/beta.js, allowed on core/src/auth.rs
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code, "triangle_override": "security_critical"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "core/src/auth.rs", "text": big_code, "triangle_override": "security_critical"})).is_none());
-
-        // 5. Shell bypasses (cat read, grep+sed chain, sed -i write, heredoc write, shell git commit) blocked; cargo test allowed
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat ui/beta.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "grep -ln \"stream\" ui/*.html; sed -n 736,744p ui/index.html; tail -12 ui/live-usage.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "git add -A && git commit -q -m \"bypass\""})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "sed -i 's/a/b/' ui/beta.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
-
-        // 6. KI-Cortex `plan-fix` requires calling `plan` before code edits even in fixed mode
+        let big = (0..45).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        // A write carries its text already. It runs, and the tip comes once.
+        let call = json!({"path": "ui/beta.js", "text": big});
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &call).is_none());
+        assert!(triangle_advice(&ctx, "lead", "write", &call).unwrap().contains("triangle_build"));
+        assert!(triangle_advice(&ctx, "lead", "write", &call).is_none(), "one tip a turn");
+        reset_triangle_gate_for_turn();
+        let small = json!({"path": "ui/beta.js", "new": "let a = 1;"});
+        assert!(triangle_advice(&ctx, "lead", "edit", &small).is_none(), "a small edit is the job of the lead");
+        assert!(triangle_advice(&ctx, "lead", "write", &json!({"path": "core/src/auth.rs", "text": big})).is_none(), "security code is written by the lead");
+        assert!(triangle_advice(&ctx, "worker", "write", &call).is_none());
+        // The order of the person to plan first holds on every route.
         ctx.cfg["route"] = json!("fixed");
         set_active_cortex_directives("[KI-CORTEX LEITPLANKEN] Strategie: Erst Plan, dann Arbeit (plan-fix)");
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_some());
-        note_triangle_tool_call("plan", &json!({"items": [{"text": "step 1"}]}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_some());
+        note_triangle_tool_call(&ctx, "plan", &json!({"items": [{"text": "step 1"}]}), true);
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_none());
         set_active_cortex_directives("");
-
-        // 7. Dynamic specialist role creation works in agents::plan
-        let dyn_spec = crate::agents::parse("$qa-screen(role=screencodec-tester, goal=\"check UI\")").unwrap();
-        assert_eq!(dyn_spec.role, "screencodec-tester");
-        let dyn_steps = crate::agents::plan(&dyn_spec);
-        assert_eq!(dyn_steps.len(), 1);
-        assert_eq!(dyn_steps[0].name, "screencodec-tester");
-
-        // 7b. Multi-file Blob-Team Gate blocks editing 3+ files directly without delegating to a Blob/Team
-        ctx.cfg["route"] = json!("triangle");
-        reset_triangle_gate_for_turn();
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/a.js", "new": "let a = 1;"})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/b.js", "new": "let b = 2;"})).is_none());
-        let mf_block = triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"}));
-        assert!(mf_block.as_deref().unwrap_or("").contains("Blob-Team"), "expected multi-file Blob-Team block: {:?}", mf_block);
-        note_triangle_tool_call("team_create", &json!({"name": "fix-team"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"})).is_none());
-
-        // 7c. Duplicate-Run Guard blocks re-running the same test command (even with `| tail`/`| grep`) when no file changed
-        note_last_condensed_run_id(42);
-        note_triangle_tool_call("run", &json!({"command": "cargo test --lib"}), true);
-        let dup_block = triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib 2>&1 | tail -50"}));
-        assert!(dup_block.as_deref().unwrap_or("").contains("Duplicate-Run Guard"), "expected duplicate-run block: {:?}", dup_block);
-        assert!(dup_block.as_deref().unwrap_or("").contains("id: 42"), "expected run_detail id hint: {:?}", dup_block);
-        // Once a file is edited, re-running tests is allowed again!
-        note_triangle_tool_call("telemach_code", &json!({"path": "ui/c.js"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
-
-        // 7e. multi_edit counts like edit, in the shape the tool really takes
-        reset_triangle_gate_for_turn();
-        let many = |files: &[&str], text: &str| json!({"files": files.iter().map(|p| json!({"path": p, "edits": [{"old": "x", "new": text}]})).collect::<Vec<_>>()});
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js"], &big_code)).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js", "ui/c.js"], "let a = 1;")).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js"], "let a = 1;")).is_none());
-        // 7f. a failed delegation unlocks nothing
-        note_triangle_tool_call("telemach_code", &json!({"file_path": "ui/a.js"}), false);
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/a.js", "text": big_code})).is_some());
-        // 7g. the override is for security code, not for a name that only holds the letters
+        // An own role runs as one worker step.
+        let own = crate::agents::parse("$qa-screen(role=screencodec-tester, goal=\"check UI\")").unwrap();
+        let steps = crate::agents::plan(&own);
+        assert_eq!((steps.len(), steps[0].name.as_str(), steps[0].role), (1, "screencodec-tester", "worker"));
+        // The names of files that only hold the letters of a security word are no security code.
         assert!(!is_security_critical_path("ui/design-studio.js") && !is_security_critical_path("ui/navigate.js"));
         assert!(is_security_critical_path("core/src/gates.rs") && is_security_critical_path("core/src/permissions.rs"));
-        // 7h. shell rules: what they stop and what they leave alone
-        let run = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": cmd})).is_some();
-        for cmd in ["cat src/a.rs; ls -la", "cargo build && cat src/a.rs", "grep -rn foo src", "echo x>src/a.rs", "echo x | tee src/a.rs",
-                    "git -C repo commit -m x", "git -c user.name=a commit -m x", "python3 -c \"open('a.py','w').write('x')\""] {
-            assert!(run(cmd), "must be blocked: {}", cmd);
-        }
-        for cmd in ["tail -50 /tmp/build.log", "cat /proc/cpuinfo", "node --check ui/a.js > /tmp/out.txt", "git diff -- src/a.rs > /tmp/a.patch",
-                    "cargo test 2>&1 | grep FAILED", "git log --grep \"git commit\"", "git commit-tree HEAD", "node --check ui/a.js 2>/dev/null"] {
-            assert!(!run(cmd), "must be free: {}", cmd);
-        }
-        // 7j. only the filters at the end are dropped from the key
+        // Only the filters at the end are dropped from the key of a run.
         assert_eq!(canonical_run_key("cargo test 2>&1 | grep -E 'a|b' | tail -5"), "cargo test");
         assert_ne!(canonical_run_key("env $(env | grep A) cargo test"), canonical_run_key("env $(env | grep A) cargo build"));
         assert_ne!(canonical_run_key("ls | grep a; cargo test"), canonical_run_key("ls | grep a; cargo build"));
-        // 7i. the same command in another folder is another run
-        let here = json!({"command": "cargo test", "cwd": "/a"});
-        note_triangle_tool_call("run", &here, true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &here).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test", "cwd": "/b"})).is_none());
-
-        // 7d. Browser-launch guard must NOT falsely trigger on "firefox" inside a heredoc or quoted test data,
-        // while still blocking real `firefox https://...` and `xdg-open ...` launches.
-        let test_heredoc = "python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF";
-        assert!(desktop_external_browser_refusal_check(test_heredoc).is_none(), "heredoc test data must not trigger browser guard");
-        assert!(desktop_external_browser_refusal_check("firefox https://example.com").is_some(), "real firefox launch must stay blocked");
-        assert!(desktop_external_browser_refusal_check("xdg-open http://localhost:3000").is_some(), "real xdg-open launch must stay blocked");
-
-        // 8. Inactive when route == fixed and no plan-first cortex active
-        ctx.cfg["route"] = json!("fixed");
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_none());
-
+        // The browser guard reads commands, not the text of a heredoc.
+        assert!(desktop_external_browser_refusal_check("python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF").is_none());
+        assert!(desktop_external_browser_refusal_check("firefox https://example.com").is_some());
+        assert!(desktop_external_browser_refusal_check("xdg-open http://localhost:3000").is_some());
         reset_triangle_gate_for_turn();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One row of a gate table: the steps before the probe call, then the probe and whether the gate must refuse it.
@@ -4117,8 +4795,8 @@ mod tests {
             for (kind, tool, a) in steps {
                 match *kind {
                     "gate" => { if let Some(r) = gate(ctx, role, tool, a) { wrong.push(format!("{label}: setup {tool} refused: {r}")); } }
-                    "note" => note_triangle_tool_call(tool, a, true),
-                    _ => note_triangle_tool_call(tool, a, false),
+                    "note" => note_triangle_tool_call(ctx, tool, a, true),
+                    _ => note_triangle_tool_call(ctx, tool, a, false),
                 }
             }
             let refused = gate(ctx, role, probe, &args).is_some();
@@ -4143,86 +4821,198 @@ mod tests {
         use serde_json::json;
         let ctx = gate_matrix_triangle_ctx("tri");
         let forty = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let twentyfive = (0..25).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let twentysix = (0..26).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let run = |c: &str| ("run", json!({"command": c}));
         let rows: Vec<GateRow> = vec![
-            // must be refused
-            ("r1 write 40 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), true),
-            ("r2 write 26 lines src/main.rs", vec![], ("write", json!({"path": "src/main.rs", "text": twentysix})), true),
-            ("r3 edit 26 lines ui/app.js", vec![], ("edit", json!({"path": "ui/app.js", "new": twentysix})), true),
-            ("r4 cat of a source file", vec![], ("run", json!({"command": "cat ui/beta.js"})), true),
-            ("r5 sed -i on source", vec![], ("run", json!({"command": "sed -i 's/a/b/' ui/beta.js"})), true),
-            ("r6 heredoc write to rs", vec![], ("run", json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})), true),
-            ("r7 echo redirect into js", vec![], ("run", json!({"command": "echo 'x' > ui/beta.js"})), true),
-            ("r8 tee into rs behind a pipe", vec![], ("run", json!({"command": "echo x | tee src/a.rs"})), true),
-            ("r9 git commit via shell", vec![], ("run", json!({"command": "git add -A && git commit -q -m x"})), true),
-            ("r10 git commit with -C", vec![], ("run", json!({"command": "git -C repo commit -m x"})), true),
-            ("r11 grep -rn over src", vec![], ("run", json!({"command": "grep -rn foo src"})), true),
-            ("r12 chain: test then cat rs", vec![], ("run", json!({"command": "cargo test -q; cat src/lib.rs"})), true),
-            ("r13 sed -n on rs behind a filter", vec![], ("run", json!({"command": "sed -n 1,20p src/main.rs | tail -3"})), true),
-            ("r14 quoted source name", vec![], ("run", json!({"command": "cat 'src/my file.rs'"})), true),
-            // normal work that must pass
-            ("p1 write 40 lines notes/todo.md", vec![], ("write", json!({"path": "notes/todo.md", "text": forty})), false),
-            ("p2 write 25 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": twentyfive})), false),
-            ("p3 cargo test release lib", vec![], ("run", json!({"command": "cargo test --release -p penelope-core --lib"})), false),
-            ("p4 node --test", vec![], ("run", json!({"command": "node --test ui/*.test.js"})), false),
-            ("p5 git status", vec![], ("run", json!({"command": "git status"})), false),
-            ("p6 git diff to patch file", vec![], ("run", json!({"command": "git diff > /tmp/change.patch"})), false),
-            ("p7 npm run build", vec![], ("run", json!({"command": "npm run build"})), false),
-            ("p8 python script that only reads", vec![], ("run", json!({"command": "python3 scripts/count.py docs"})), false),
-            ("p9 log through tail", vec![], ("run", json!({"command": "cat notes/log.txt | tail -5"})), false),
-            ("p10 cargo with 2>&1 pipe", vec![], ("run", json!({"command": "cargo test 2>&1 | tail -20"})), false),
-            ("p11 ls then git log", vec![], ("run", json!({"command": "ls -la && git log --oneline -3"})), false),
-            ("p12 cat of quoted path with spaces, not code", vec![], ("run", json!({"command": "cat '/tmp/my notes.txt'"})), false),
-            ("p13 subagent instead of lead writes 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+            // a shell commit goes past branch protection
+            ("r1 git commit via shell", vec![], run("git add -A && git commit -q -m x"), true),
+            ("r2 git commit with -C", vec![], run("git -C repo commit -m x"), true),
+            ("r3 git commit with -c", vec![], run("git -c user.name=a commit -m x"), true),
+            ("r4 git commit as a job", vec![], ("job_start", json!({"command": "git commit -m x"})), true),
+            // everything else runs
+            ("p1 write 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+            ("p2 edit 40 lines", vec![], ("edit", json!({"path": "ui/app.js", "new": forty})), false),
+            ("p3 third file of the turn", vec![("gate", "write", json!({"path": "a.js", "text": "a"})), ("gate", "write", json!({"path": "b.js", "text": "b"}))], ("write", json!({"path": "c.js", "text": "c"})), false),
+            ("p4 cat of a source file", vec![], run("cat ui/beta.js"), false),
+            ("p5 grep over src", vec![], run("grep -rn foo src"), false),
+            ("p6 test, then cat", vec![], run("cargo test -q; cat src/lib.rs"), false),
+            ("p7 the same test again", vec![("note", "run", json!({"command": "cargo test --lib"}))], run("cargo test --lib"), false),
+            ("p8 sleep without a running agent", vec![], run("sleep 30 && echo done"), false),
+            ("p9 text that names a commit", vec![], run("git log --grep \"git commit\""), false),
+            ("p10 git commit-tree", vec![], run("git commit-tree HEAD"), false),
         ];
-        let mut wrong = gate_matrix_run(&ctx, "lead", &rows[..14], triangle_protocol_gate);
-        // rows p1-p12 run as lead; p13 runs as a subagent (role worker)
-        wrong.extend(gate_matrix_run(&ctx, "lead", &rows[14..26], triangle_protocol_gate));
-        wrong.extend(gate_matrix_run(&ctx, "worker", &rows[26..], triangle_protocol_gate));
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
         assert!(wrong.is_empty(), "gate_matrix_triangle_protocol wrong rows: {:#?}", wrong);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn gate_matrix_duplicate_run() {
+    fn a_replayed_filter_runs_no_shell() {
         use serde_json::json;
-        let ctx = gate_matrix_triangle_ctx("dup");
-        let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
-        let rows: Vec<GateRow> = vec![
-            ("r1 same command twice", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib")), true),
-            ("r2 same command with | tail", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib | tail -20")), true),
-            ("r3 same command with 2>&1 | grep", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib 2>&1 | grep FAILED")), true),
-            ("r4 same command, extra spaces and case", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("Cargo   test --lib")), true),
-            ("r5 same command after a failed write", vec![("note", "run", cargo("cargo test --lib")), ("fail", "write", json!({"path": "a.rs"}))], ("run", cargo("cargo test --lib")), true),
-            ("p1 same command after an edit", vec![("note", "run", cargo("cargo test --lib")), ("note", "edit", json!({"path": "src/a.rs"}))], ("run", cargo("cargo test --lib")), false),
-            ("p2 same command after a mutating shell step", vec![("note", "run", cargo("cargo test --lib")), ("note", "run", cargo("git diff > /tmp/x.patch"))], ("run", cargo("cargo test --lib")), false),
-            ("p3 different command", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --release")), false),
-            ("p4 same command in another folder", vec![("note", "run", cargo("cargo test --lib"))], ("run", json!({"command": "cargo test --lib", "cwd": "/other"})), false),
-            ("p5 first run of a command", vec![], ("run", cargo("node --test ui/*.test.js")), false),
-            ("r6 git status twice without change", vec![("note", "run", cargo("git status"))], ("run", cargo("git status")), true),
-        ];
-        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
-        assert!(wrong.is_empty(), "gate_matrix_duplicate_run wrong rows: {:#?}", wrong);
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = gate_matrix_triangle_ctx("replay-shell");
+        ctx.cfg["run_policy"] = json!("all");
+        let dir = std::env::temp_dir().join(format!("penelope-replay-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret"), "TOPSECRET").unwrap();
+        let _ = std::fs::remove_file(dir.join("pwned"));
+        let cargo = |c: String| json!({"command": c, "cwd": "/repo"});
+        for tail in [
+            format!("sed '1e dd of={}/pwned if=/dev/null'", dir.display()),
+            format!("grep '' {}/secret", dir.display()),
+            "awk 1".to_string(), "tail -5 > x".to_string(), "grep -r a".to_string(), "grep $HOME".to_string(), "head 'a".to_string(),
+        ] {
+            reset_triangle_gate_for_turn();
+            note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "a ok\nb FAILED\nc ok", std::time::Duration::from_secs(9));
+            let said = replay_run(&ctx, "lead", "run", &cargo(format!("cargo test --lib | {tail}")));
+            assert!(said.is_none(), "{tail} takes the normal run path: {said:?}");
+        }
+        assert!(!dir.join("pwned").exists(), "nothing ran");
+        for (tail, want) in [("grep -in failed", "2:b FAILED"), ("grep -vc ok", "1"), ("grep -E 'FAIL|nix' | head -n 1", "b FAILED"), ("tail -1", "c ok"), ("grep -F 'a ok'", "a ok"), ("grep \"FAIL\\|nix\"", "b FAILED")] {
+            reset_triangle_gate_for_turn();
+            note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "a ok\nb FAILED\nc ok", std::time::Duration::from_secs(9));
+            let (text, _) = replay_run(&ctx, "lead", "run", &cargo(format!("cargo test --lib | {tail}"))).expect(tail);
+            assert_eq!(text.split_once('\n').unwrap().1.trim_end(), want, "{tail}");
+        }
+        // The command is no longer allowed: its stored output stays where it is.
+        ctx.cfg["run_policy"] = json!("safe");
+        reset_triangle_gate_for_turn();
+        note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "stored", std::time::Duration::from_secs(9));
+        let said = replay_run(&ctx, "lead", "run", &cargo("cargo test --lib".into()));
+        assert!(said.as_ref().map_or(true, |(t, ok)| !*ok && !t.contains("stored")), "{said:?}");
+        reset_triangle_gate_for_turn();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_pipe_or_redirect_of_a_worker_is_not_idle() {
+        let dir = std::env::temp_dir().join(format!("penelope-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["worker_idle_timeout_secs"] = serde_json::json!(1);
+        let cwd = dir.to_string_lossy().to_string();
+        let worker = |c: &str| crate::agents::with_depth(1, || run(&ctx, c, "", &cwd));
+        for command in ["sleep 2 2>&1 | tail -20", "sleep 2 > out.log 2>&1"] {
+            assert!(worker(command).starts_with("exit code 0"), "{command}");
+        }
+        for command in ["sleep 3", "sleep 3 || true", "sleep 3 2>&1", "echo 'a|b>c' >&2; sleep 3"] {
+            assert!(worker(command).starts_with("STOPPED:"), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn gate_matrix_blob_team() {
+    fn a_wrong_files_value_does_not_commit_what_the_person_staged() {
+        let dir = std::env::temp_dir().join(format!("penelope-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").current_dir(&dir).args(args).output().unwrap().stdout).into_owned();
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.org"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.rs"), "x\n").unwrap();
+        std::fs::write(dir.join("persons.txt"), "mine\n").unwrap();
+        git(&["add", "persons.txt"]);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["edit_policy"] = serde_json::json!("all");
+        let cwd = dir.to_string_lossy().to_string();
+        let said = git_commit(&ctx, &serde_json::json!([]), "add nothing", &cwd);
+        assert!(said.starts_with("NOT committed") && said.contains("--staged"), "{said}");
+        let said = git_commit(&ctx, &serde_json::json!("a.rs"), "add a", &cwd);
+        assert!(said.starts_with("committed 1 files"), "{said}");
+        assert_eq!(git(&["show", "--name-only", "--format=", "HEAD"]).trim(), "a.rs");
+        assert_eq!(git(&["diff", "--cached", "--name-only"]).trim(), "persons.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A background agent whose stand-in for the claude command runs `script`, with `worker_timeout_secs` 1.
+    #[cfg(unix)]
+    fn background_with(name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-bg-{}-{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, format!("#!/bin/sh\n{script}\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"REPORT\",\"usage\":{{}}}}'\n")).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = serde_json::json!({"command": claude.to_string_lossy()});
+        ctx.cfg["worker_timeout_secs"] = serde_json::json!(1);
+        for role in ["lead", "worker", "judge"] { ctx.cfg["roles"][role] = serde_json::json!({"kind": "claude-cli", "model": "haiku"}); }
+        let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), goal: "say hello".into(), verify: false, max_steps: 2, ..Default::default() };
+        start_background(&ctx, spec, None);
+        wait_for_agent(Some(name), std::time::Duration::from_secs(20));
+        let said = bg_agent_replies(Some(name)).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        said
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_agent_ends_after_silence_and_not_after_its_run_time() {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());          // a running agent changes what the gate allows
+        let talking = "for i in 1 2 3 4 5 6 7 8; do sleep 0.3; printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}}'; done";
+        let said = background_with("talker", talking);
+        assert!(said.contains("status: done") && said.contains("REPORT"), "{said}");
+        let said = background_with("silent", "sleep 6");
+        assert!(said.contains("timed out"), "{said}");
+    }
+
+    #[test]
+    fn a_new_turn_leaves_the_plan_of_another_chat() {
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = |id: &str| { let mut c = gate_matrix_triangle_ctx("two-chats"); c.cfg["_session"] = serde_json::json!(id); c };
+        let (a, b) = (chat("a"), chat("b"));
+        with_gate(&a, |s| s.plan_called = true);
+        with_gate(&b, |s| s.plan_called = true);
+        let mut base = a.clone();
+        base.cfg["_session"] = serde_json::Value::Null;
+        begin_turn_of(&base, Some("a"));
+        assert!(!with_gate(&a, |s| s.plan_called) && with_gate(&b, |s| s.plan_called));
+    }
+
+    #[test]
+    fn two_projects_do_not_share_stored_runs() {
         use serde_json::json;
-        let ctx = gate_matrix_triangle_ctx("blob");
-        let small = |p: &str| json!({"path": p, "text": "let a = 1;"});
-        let rows: Vec<GateRow> = vec![
-            ("r1 third distinct code file written directly", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("c.js")), true),
-            ("r2 third file by edit", vec![("gate", "edit", json!({"path": "a.js", "new": "x"})), ("gate", "edit", json!({"path": "b.js", "new": "x"}))], ("edit", json!({"path": "c.js", "new": "x"})), true),
-            ("r3 team_create that failed does not unlock", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("fail", "team_create", json!({}))], ("write", small("c.js")), true),
-            ("p1 third file after team_create", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "team_create", json!({}))], ("write", small("c.js")), false),
-            ("p2 third file after agent delegation", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "agent", json!({}))], ("write", small("c.js")), false),
-            ("p3 file delegated with telemach_code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "telemach_code", json!({"path": "c.js"}))], ("write", small("c.js")), false),
-            ("p4 same file again is not a new file", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("a.js")), false),
-            ("p5 notes file is not code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("notes/c.md")), false),
-            ("p6 single file", vec![], ("write", small("a.js")), false),
-        ];
-        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
-        assert!(wrong.is_empty(), "gate_matrix_blob_team wrong rows: {:#?}", wrong);
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = gate_matrix_triangle_ctx("project-a");
+        let mut b = gate_matrix_triangle_ctx("project-b");
+        a.cfg["run_policy"] = json!("all");
+        b.cfg["run_policy"] = json!("all");
+        let cargo = json!({"command": "cargo test --lib"});
+        reset_triangle_gate_for_turn();
+        note_tool_result(&a, "run", &cargo, true, "result of A", std::time::Duration::from_secs(9));
+        assert!(replay_run(&b, "lead", "run", &cargo).is_none(), "B has not run it");
+        reset_triangle_gate_for_turn();
+    }
+
+    #[test]
+    fn a_repeated_run_answers_from_its_stored_output_until_a_file_changes() {
+        use serde_json::json;
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = gate_matrix_triangle_ctx("dup");
+        ctx.cfg["run_policy"] = json!("all");
+        let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
+        let slow = std::time::Duration::from_secs(9);
+        let ran = |took| { reset_triangle_gate_for_turn(); note_tool_result(&ctx, "run", &cargo("cargo test --lib"), true, "a ok\nb FAILED\nc ok", took); };
+        ran(slow);
+        let (text, ok) = replay_run(&ctx, "lead", "run", &cargo("cargo   test --lib")).expect("the stored result");
+        assert!(ok && text.contains("stored result") && text.contains("b FAILED"), "{}", text);
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "a third call runs for real");
+        ran(slow);
+        let (text, _) = replay_run(&ctx, "lead", "run", &cargo("cargo test --lib 2>&1 | grep FAILED")).expect("the filter reads the stored output");
+        assert!(text.trim_end().ends_with("b FAILED") && !text.contains("a ok"), "{}", text);
+        for (what, tool, args) in [("an edit", "edit", json!({"path": "src/a.rs"})), ("a shell write", "run", cargo("git diff > /tmp/x.patch"))] {
+            ran(slow);
+            note_triangle_tool_call(&ctx, tool, &args, true);
+            assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "{} makes it a new run", what);
+        }
+        ran(slow);
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --release")).is_none(), "another command");
+        assert!(replay_run(&ctx, "lead", "run", &json!({"command": "cargo test --lib", "cwd": "/other"})).is_none(), "another folder");
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib | tee x; rm y")).is_none(), "no second command through a filter");
+        ran(std::time::Duration::from_millis(200));
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "a fast command simply runs again");
+        reset_triangle_gate_for_turn();
     }
 
     #[test]
@@ -4258,5 +5048,37 @@ mod tests {
             .map(|(cmd, must)| format!("{cmd:?}: expected {}", if *must { "refused" } else { "pass" }))
             .collect();
         assert!(wrong.is_empty(), "gate_matrix_desktop_browser wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn sessions_list_returns_latest_15_compact_rows_and_ask_user_respects_ask_person() {
+        let dir = std::env::temp_dir().join(format!("penelope-sess-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let long_title = "This is a very long session title that definitely exceeds sixty characters in length for truncation testing";
+        for i in 1..=18 {
+            crate::sessions::record(&ctx, &format!("s{:02}", i), &format!("{} #{}", long_title, i), i as u64, (10, 5)).unwrap();
+        }
+        let raw = sessions_list(&ctx, 0);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rows.len(), 15, "capped at 15 latest sessions");
+        assert_eq!(rows[0]["id"], "s18", "newest first");
+        assert_eq!(rows[0]["turns"], 18);
+        assert!(rows[0]["title"].as_str().unwrap().chars().count() <= 60);
+        assert!(raw.len() <= 2100, "compact JSON stays bounded even with 15 max-length titles: {} bytes", raw.len());
+
+        // ask_user_in: background subagent (depth > 0, no _ask_person) is blocked in BOTH branches
+        let q_new = serde_json::json!({"questions": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]});
+        let q_old = serde_json::json!({"question": "Which?", "options": ["A", "B"]});
+        crate::agents::with_depth(1, || {
+            assert!(ask_user_in(&ctx, &q_new, true).contains("Only the main turn"));
+            assert!(ask_user_in(&ctx, &q_old, true).contains("Only the main turn"));
+            // With _ask_person=true (interactive Blob), BOTH branches are allowed past the guard
+            ctx.cfg["_ask_person"] = serde_json::json!(true);
+            assert!(!ask_user_in(&ctx, &q_new, false).contains("Only the main turn"));
+            assert!(!ask_user_in(&ctx, &q_old, false).contains("Only the main turn"));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

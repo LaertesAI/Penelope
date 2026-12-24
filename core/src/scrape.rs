@@ -68,7 +68,7 @@ fn ip_is_public(ip: IpAddr) -> bool {
     crate::net::ip_is_public(ip)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Page {
     pub url: String,
     pub final_url: String,
@@ -489,6 +489,30 @@ pub fn reader_api(ctx: &Ctx, url: &str) -> Result<Page, String> {
               author: v["author"].as_str().unwrap_or("").to_string(), published: v["published"].as_str().unwrap_or("").to_string(),
               words: markdown.split_whitespace().count(), content_type: v["content_type"].as_str().unwrap_or("text/markdown").to_string(),
               markdown, links, warnings })
+}
+
+/// A page this project read within `search.cache_ttl` seconds comes from the disk (`search/pages`, closed for the file
+/// tools like the search cache). An address of this PC or the local network is always read anew: a page in work changes.
+pub fn fetch_cached(ctx: &Ctx, url: &str) -> Result<Page, String> {
+    if !ctx.cfg["search"]["cache"].as_bool().unwrap_or(true) || !target_is_public_syntax(url) {
+        return fetch(ctx, url);
+    }
+    let ttl = std::time::Duration::from_secs(ctx.cfg["search"]["cache_ttl"].as_u64().unwrap_or(3600));
+    let dir = ctx.root.join("search").join("pages");
+    let path = dir.join(format!("{}.json", crate::brief::sha256_hex(url.as_bytes())));
+    let young = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < ttl);
+    if young {
+        if let Some(page) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()) { return Ok(page); }
+    }
+    let page = fetch(ctx, url)?;
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(text) = serde_json::to_string(&page) { let _ = crate::fslock::write_atomic(&path, text.as_bytes()); }
+        // Old pages go when a new one comes.
+        for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ttl) { let _ = std::fs::remove_file(old.path()); }
+        }
+    }
+    Ok(page)
 }
 
 pub fn fetch(ctx: &Ctx, url: &str) -> Result<Page, String> {

@@ -19,9 +19,11 @@ use std::process::Stdio;
 
 thread_local! {
     /// How many agent runs are open on this thread. A subagent cannot start another subagent.
-    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(outer_depth());
     /// The MCP servers a run may call. None means every server the plugins allow.
     static MCP_ALLOW: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// MCP servers explicitly blocked for this run. Blocklist ALWAYS wins over allowlist.
+    static MCP_BLOCK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs a block with a list of MCP servers. The list is passed from the lead to the worker and the judge of a run.
@@ -32,8 +34,25 @@ pub fn with_mcp_scope<T>(list: &[String], f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// True when the current run may call this MCP server. An empty scope allows every server the plugins allow.
+/// Runs a block with an explicit MCP server blocklist (always overrides allowlist).
+pub fn with_mcp_block<T>(list: &[String], f: impl FnOnce() -> T) -> T {
+    let before = MCP_BLOCK.with(|m| m.replace(if list.is_empty() { None } else { Some(list.to_vec()) }));
+    let out = f();
+    MCP_BLOCK.with(|m| *m.borrow_mut() = before);
+    out
+}
+
+/// True when `server` is explicitly blocked on this thread.
+pub fn mcp_is_blocked(server: &str) -> bool {
+    MCP_BLOCK.with(|m| m.borrow().as_ref().map(|list| list.iter().any(|s| s == server)).unwrap_or(false))
+}
+
+/// True when the current run may call this MCP server. Blocklist ALWAYS wins over allowlist;
+/// an empty allowlist allows every non-blocked server the plugins allow.
 pub fn mcp_allowed(server: &str) -> bool {
+    if mcp_is_blocked(server) {
+        return false;
+    }
     MCP_ALLOW.with(|m| m.borrow().as_ref().map(|list| list.iter().any(|s| s == server)).unwrap_or(true))
 }
 
@@ -41,6 +60,46 @@ pub fn mcp_scope() -> Option<Vec<String>> {
     MCP_ALLOW.with(|m| m.borrow().clone())
 }
 
+pub fn mcp_blocked_list() -> Option<Vec<String>> {
+    MCP_BLOCK.with(|m| m.borrow().clone())
+}
+
+/// The `tools` list of the Blob this settings copy works for (`_blob_tools`; no list: the tools of the role). A Blob
+/// can always ask the person where its role has `ask_user`.
+pub fn blob_tool_allowed(ctx: &Ctx, tool: &str) -> bool {
+    match ctx.cfg["_blob_tools"].as_array() {
+        Some(list) => tool == "ask_user" || list.iter().any(|t| t.as_str() == Some(tool) || t.as_str() == Some("*")),
+        None => true,
+    }
+}
+
+/// The variable that hands the tool list of a Blob to the tool server of its claude command.
+const BLOB_TOOLS_ENV: &str = "PENELOPE_BLOB_TOOLS";
+
+/// The settings of a tool server with the list from `BLOB_TOOLS_ENV`. A value that cannot be read allows no tool.
+pub(crate) fn with_blob_tools_env(ctx: &Ctx, raw: Option<String>) -> Ctx {
+    let mut scoped = ctx.clone();
+    if let Some(raw) = raw {
+        scoped.cfg["_blob_tools"] = json!(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default());
+    }
+    scoped
+}
+
+pub(crate) fn hydrate_blob_tools(ctx: &Ctx) -> Ctx {
+    let raw = std::env::var_os(BLOB_TOOLS_ENV).map(|v| v.to_string_lossy().into_owned());
+    std::env::remove_var(BLOB_TOOLS_ENV);
+    with_blob_tools_env(ctx, raw)
+}
+
+/// The depth of the run that started this process: the tool server of a claude step gets it with its environment.
+const DEPTH_ENV: &str = "PENELOPE_DEPTH";
+fn outer_depth() -> usize {
+    static OUTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OUTER.get_or_init(|| std::env::var(DEPTH_ENV).ok().and_then(|d| d.parse().ok()).unwrap_or(0))
+}
+
+/// How many agent runs are open above this call: 0 in the session, 1 in an orchestrator or worker it started, 2 in a
+/// worker of an orchestrator.
 pub fn depth() -> usize {
     DEPTH.with(|d| d.get())
 }
@@ -59,17 +118,53 @@ impl Drop for McpGuard {
     }
 }
 
+pub(crate) struct McpBlockGuard(Option<Vec<String>>);
+impl McpBlockGuard {
+    fn new(list: &[String]) -> McpBlockGuard {
+        let before = MCP_BLOCK.with(|m| m.replace(if list.is_empty() { None } else { Some(list.to_vec()) }));
+        McpBlockGuard(before)
+    }
+}
+impl Drop for McpBlockGuard {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        MCP_BLOCK.with(|m| *m.borrow_mut() = before);
+    }
+}
+
 pub(crate) struct DepthGuard;
 
-/// Counts one open agent run on this thread until the guard drops. A subagent cannot start another subagent.
+/// Counts one open agent run on this thread until the guard drops.
 pub(crate) fn depth_guard() -> DepthGuard {
     DEPTH.with(|d| d.set(d.get() + 1));
     DepthGuard
 }
 
+/// Runs `f` with the caller's nesting depth inherited on a worker thread (so Depth 1 -> Depth 2 stays bounded).
+pub fn with_depth<T>(parent_depth: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = DEPTH.with(|d| {
+        let old = d.get();
+        d.set(parent_depth);
+        old
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
 /// The guard that limits the MCP servers of a run to `list`. An empty list allows every server.
 pub(crate) fn mcp_guard(list: &[String]) -> McpGuard {
     McpGuard::new(list)
+}
+
+/// The guard that explicitly blocks MCP servers in `list` (always overrides `mcp_guard`).
+pub(crate) fn mcp_block_guard(list: &[String]) -> McpBlockGuard {
+    McpBlockGuard::new(list)
 }
 
 /// The virtual display of an agent that has one and runs on this PC, with its name and a note when Xvfb is missing.
@@ -106,14 +201,58 @@ pub struct Spec {
     pub max_steps: usize,
     /// 0 means no money limit.
     pub budget_eur: f64,
+    /// "lifetime" (default, backwards-compatible), "daily", or "run".
+    pub budget_period: String,
     pub model: String,
     pub verify: bool,
     pub language: String,
     /// MCP servers of plugins that this run may call. Empty means every server the plugins allow.
     pub mcp: Vec<String>,
+    /// MCP servers explicitly blocked for this run (blocklist ALWAYS wins over allowlist).
+    pub mcp_blocked: Vec<String>,
+    /// Explicit per-agent tool allowlist honored on both person and inbox/background turns.
+    pub tools: Vec<String>,
+    /// Allowlist of Site-Vault slugs this agent may read/drive (empty = fail-closed deny for agents).
+    pub vault_sites: Vec<String>,
+    /// Browser mode: "embedded" (default) or "attach".
+    pub browser_mode: String,
+    /// With `vault_sites` and the embedded browser the window is visible (`SDL_MCP_SHOW=1`) when there is a display,
+    /// so a person can sign in. `false` keeps it headless. An agent's own virtual display is always visible.
+    pub browser_show: bool,
+    /// The judge step is left out when the lead of the part ran a passing check after its last change. Set for the
+    /// parts a session hands out: the session checks the whole again.
+    pub trust_check: bool,
 }
 
-const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "model", "verify", "language", "mcp"];
+pub type AgentSpec = Spec;
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: "orchestrator".into(),
+            thinking: "high".into(),
+            goal: String::new(),
+            max_sub_agents: 3,
+            max_parallel: 2,
+            max_steps: 12,
+            budget_eur: 0.0,
+            budget_period: "lifetime".into(),
+            model: String::new(),
+            verify: true,
+            language: "en".into(),
+            mcp: Vec::new(),
+            mcp_blocked: Vec::new(),
+            tools: Vec::new(),
+            vault_sites: Vec::new(),
+            browser_mode: "embedded".into(),
+            trust_check: false,
+            browser_show: true,
+        }
+    }
+}
+
+const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "budget_period", "model", "verify", "language", "mcp", "mcp_blocked", "tools", "vault_sites", "browser_mode", "browser_show"];
 
 fn split_args(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -159,8 +298,7 @@ pub fn parse(text: &str) -> Result<Spec, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
         return Err("NOT parsed. The name of an agent is 1 to 32 lower case letters, digits, _ or -.".to_string());
     }
-    let mut spec = Spec { name: name.to_string(), role: "orchestrator".into(), thinking: "high".into(), goal: String::new(),
-                          max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() };
+    let mut spec = Spec { name: name.to_string(), max_sub_agents: 6, max_parallel: 6, ..Spec::default() };
     for part in split_args(inside)? {
         let Some((key, value)) = part.split_once('=') else {
             return Err(format!("NOT parsed. {} is no key=value pair.", part));
@@ -206,6 +344,13 @@ pub fn parse(text: &str) -> Result<Spec, String> {
             "max_parallel" => spec.max_parallel = number(value, 1.0, 12.0)? as usize,
             "max_steps" => spec.max_steps = number(value, 2.0, 200.0)? as usize,
             "budget_eur" => spec.budget_eur = number(value, 0.0, 100.0)?,
+            "budget_period" => {
+                let v = unquote(value).to_lowercase();
+                if !["run", "daily", "lifetime"].contains(&v.as_str()) {
+                    return Err("NOT parsed. budget_period is run, daily or lifetime.".to_string());
+                }
+                spec.budget_period = v;
+            }
             "model" => spec.model = unquote(value),
             "verify" => spec.verify = matches!(unquote(value).to_lowercase().as_str(), "true" | "yes" | "1" | "on"),
             "language" => spec.language = unquote(value),
@@ -218,6 +363,41 @@ pub fn parse(text: &str) -> Result<Spec, String> {
                 }
                 spec.mcp = list;
             }
+            "mcp_blocked" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                for name in &list {
+                    if name.len() > 60 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+                        return Err(format!("NOT parsed. {} is no MCP server name.", name));
+                    }
+                }
+                spec.mcp_blocked = list;
+            }
+            "tools" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                for t in &list {
+                    if t != "*" && (t.len() > 60 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                        return Err(format!("NOT parsed. {} is no tool name.", t));
+                    }
+                }
+                spec.tools = list;
+            }
+            "vault_sites" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+                for s in &list {
+                    if !crate::vault::valid_slug(s) {
+                        return Err(format!("NOT parsed. {} is no valid vault site slug.", s));
+                    }
+                }
+                spec.vault_sites = list;
+            }
+            "browser_mode" => {
+                let v = unquote(value).to_lowercase();
+                if !["embedded", "attach"].contains(&v.as_str()) {
+                    return Err("NOT parsed. browser_mode is embedded or attach.".to_string());
+                }
+                spec.browser_mode = v;
+            }
+            "browser_show" => spec.browser_show = !matches!(unquote(value).to_lowercase().as_str(), "false" | "no" | "0" | "off"),
             _ => {}
         }
     }
@@ -379,7 +559,7 @@ pub fn seed_defaults(ctx: &Ctx) {
         let spec = Spec {
             name: name.to_string(), role: role.to_string(), thinking: "high".into(), goal: purpose.to_string(),
             max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true,
-            language: "en".into(), mcp: Vec::new(),
+            language: "en".into(), mcp: Vec::new(), ..Spec::default()
         };
         let _ = create_entry(ctx, &spec, "penelope", "", "none", &["browser_sandbox".to_string()]);
     }
@@ -402,11 +582,25 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         let keep = |k: &str, default: Value| { let v = p(k); if v.is_null() { default } else { v } };
         let mut entry = json!({"name": spec.name, "role": spec.role, "thinking": spec.thinking, "max_sub_agents": spec.max_sub_agents,
                         "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
+                        "budget_period": if spec.budget_period.is_empty() { "lifetime" } else { spec.budget_period.as_str() },
                         "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
+                        "mcp_blocked": spec.mcp_blocked,
+                        "browser_mode": if spec.browser_mode.is_empty() { "embedded" } else { spec.browser_mode.as_str() },
+                        "browser_show": spec.browser_show,
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort"] {
+        if !spec.tools.is_empty() {
+            entry["tools"] = json!(spec.tools);
+        } else if !p("tools").is_null() {
+            entry["tools"] = p("tools");
+        }
+        if !spec.vault_sites.is_empty() {
+            entry["vault_sites"] = json!(spec.vault_sites);
+        } else if !p("vault_sites").is_null() {
+            entry["vault_sites"] = p("vault_sites");
+        }
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -596,14 +790,15 @@ pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
 /// The keys an agent file may hold. Everything the person switches on later (`user_desktop`, `allow` for mail, a hosted
 /// machine, apps beyond the browser sandbox) is refused in a file, because a file can come from anywhere.
 const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "language", "max_steps", "max_sub_agents", "max_parallel", "budget_eur",
-                             "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort"];
+                             "budget_period", "verify", "mcp", "mcp_blocked", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort",
+                             "tools", "vault_sites", "browser_mode", "browser_profile", "browser_show"];
 
 /// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
 /// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
 /// desktop; it is switched on only when `desktop` is true (`--desktop`) and the capacity test of this PC passes, and the
 /// answer says which happened. A file names MCP servers (`mcp`) only when `mcp` is true (`--mcp`) and every name is a
-/// configured server. An agent that exists is refused.
-pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> Result<String, String> {
+/// configured server. Vault sites (`vault_sites`) are taken only when `vault` is true (`--vault`). An agent that exists is refused.
+pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool, vault: bool) -> Result<String, String> {
     let file = if path.is_dir() { path.join("agent.json") } else { path.to_path_buf() };
     let text = fs::read_to_string(&file).map_err(|e| format!("NOT added. Cannot read {}: {}", file.display(), e))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("NOT added. {} is no JSON: {}", file.display(), e))?;
@@ -627,9 +822,29 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         return Err("NOT added. effort is a string.".to_string());
     }
     let mut parts: Vec<String> = Vec::new();
-    for k in ["role", "thinking", "goal", "language"] {
+    if let Some(show) = v["browser_show"].as_bool() {
+        parts.push(format!("browser_show={}", show));
+    }
+    for k in ["role", "thinking", "goal", "language", "budget_period", "browser_mode"] {
         if let Some(x) = v[k].as_str().filter(|x| !x.trim().is_empty()) {
             parts.push(format!("{}=\"{}\"", k, x.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
+    }
+    if let Some(arr) = v["tools"].as_array() {
+        let list: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !list.is_empty() {
+            parts.push(format!("tools=\"{}\"", list.join(",")));
+        }
+    }
+    // Logins of the vault are the person's: a file from anywhere gets them only with `--vault`.
+    let sites: Vec<String> = v["vault_sites"].as_array().map(|l| l.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    if let Some(bad) = sites.iter().find(|s| vault && *s != "*" && !crate::vault::valid_slug(s)) {
+        return Err(format!("NOT added. {} is no valid vault site slug.", bad));
+    }
+    if let Some(arr) = v["mcp_blocked"].as_array() {
+        let list: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !list.is_empty() {
+            parts.push(format!("mcp_blocked=\"{}\"", list.join(",")));
         }
     }
     for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
@@ -659,7 +874,8 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         }
         parts.push(format!("mcp=\"{}\"", list.join(",")));
     }
-    let spec = parse(&format!("${}({})", name, parts.join(",")))?;
+    let mut spec = parse(&format!("${}({})", name, parts.join(",")))?;
+    if vault { spec.vault_sites = sites.clone(); }
     let mail = v["mail_access"].as_str().unwrap_or("none").trim().to_lowercase();
     if !["none", "ask"].contains(&mail.as_str()) {
         return Err("NOT added. mail_access in a file is none or ask. Only the person sets allow, with the desktop app or the terminal interface.".to_string());
@@ -682,10 +898,20 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         check_effort(&probe, effort.as_deref().unwrap_or(""), "NOT added.")?;
     }
     create_entry(ctx, &spec, "person", &email, &mail, &apps)?;
-    if model_cfg.is_some() || effort.is_some() {
+    if model_cfg.is_some() || effort.is_some() || v["browser_profile"].is_string() || v["description"].is_string() {
         patch_entry(ctx, &name, |e| {
-            e["model_cfg"] = model_cfg.clone().unwrap_or(Value::Null);
-            e["effort"] = json!(effort.clone().unwrap_or_default());
+            if model_cfg.is_some() {
+                e["model_cfg"] = model_cfg.clone().unwrap_or(Value::Null);
+            }
+            if effort.is_some() {
+                e["effort"] = json!(effort.clone().unwrap_or_default());
+            }
+            if let Some(bp) = v["browser_profile"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                e["browser_profile"] = json!(bp);
+            }
+            if let Some(desc) = v["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                e["description"] = json!(desc);
+            }
         })?;
     }
     let goal = v["goal"].as_str().unwrap_or("").trim();
@@ -705,6 +931,9 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
                 Err(e) => out.push_str(&format!("\nvirtual desktop: asked for, not switched on ({}). penelope agents desktop NAME on tries again.", e)),
             }
         }
+    }
+    if !vault && !sites.is_empty() {
+        out.push_str(&format!("\nThe vault sites of the file ({}) are dropped: add --vault to allow them.", sites.join(", ")));
     }
     Ok(out)
 }
@@ -779,7 +1008,52 @@ pub fn user_desktop(ctx: &Ctx, name: &str) -> bool {
 /// Such an agent gets `screen` and `cursor` whatever its role is and whatever backend answers (`route::with_screen`).
 pub fn needs_screen(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false)
+        || tools_of(ctx, name).iter().any(|t| t == "screen")
         || user_tools_list_has_screen()
+}
+
+pub fn budget_period_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["budget_period"].as_str().map(str::to_string))
+        .filter(|s| matches!(s.as_str(), "run" | "daily" | "lifetime"))
+        .unwrap_or_else(|| "lifetime".to_string())
+}
+
+pub fn tools_of(ctx: &Ctx, name: &str) -> Vec<String> {
+    entry_of(ctx, name)
+        .and_then(|a| a["tools"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+pub fn vault_sites_of(ctx: &Ctx, name: &str) -> Vec<String> {
+    entry_of(ctx, name)
+        .and_then(|a| a["vault_sites"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+pub fn browser_mode_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["browser_mode"].as_str().map(str::to_string))
+        .filter(|s| matches!(s.as_str(), "embedded" | "attach"))
+        .unwrap_or_else(|| "embedded".to_string())
+}
+
+/// False only when the agent says `browser_show: false`.
+pub fn browser_show_of(ctx: &Ctx, name: &str) -> bool {
+    entry_of(ctx, name).and_then(|a| a["browser_show"].as_bool()).unwrap_or(true)
+}
+
+/// The names of the stored agents.
+pub(crate) fn stored_names(ctx: &Ctx) -> Vec<String> {
+    let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    all.iter().filter_map(|a| a["name"].as_str().map(String::from)).collect()
+}
+
+pub fn browser_profile_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["browser_profile"].as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1198,6 +1472,84 @@ pub fn set_policy(
     Ok(rows_json(ctx))
 }
 
+/// Updates an agent's per-Blob MCP allowlist and blocklist (blocklist always wins over allowlist).
+pub fn set_mcp_policy(ctx: &Ctx, name: &str, allow: &[String], blocked: &[String]) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let clean_allow: Vec<String> = allow.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(64).collect();
+    let clean_blocked: Vec<String> = blocked.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(64).collect();
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["mcp"] = json!(clean_allow);
+        entry["mcp_blocked"] = json!(clean_blocked);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Updates an agent's explicit Site-Vault slug allowlist (`[]` = fail-closed deny, `["*"]` = all sites).
+pub fn set_vault_sites(ctx: &Ctx, name: &str, sites: &[String]) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let mut clean_sites: Vec<String> = Vec::new();
+    for raw in sites {
+        let s = raw.trim().to_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        if s != "*" && !crate::vault::valid_slug(&s) {
+            return Err(format!("invalid vault site slug '{}'", s));
+        }
+        if !clean_sites.contains(&s) {
+            clean_sites.push(s);
+        }
+    }
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        entry["vault_sites"] = json!(clean_sites);
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
+/// Updates an agent's email and/or mail_access without altering execution_host or allowed_apps.
+pub fn set_mail_config(ctx: &Ctx, name: &str, email: Option<&str>, mail_access: Option<&str>) -> Result<Value, String> {
+    let clean = clean_blob_key(name)?;
+    let clean_email = if let Some(raw) = email {
+        let e = raw.trim();
+        if !e.is_empty() && (!e.contains('@') || e.len() > 120) {
+            return Err("Ungültige Standard-E-Mail-Adresse.".to_string());
+        }
+        Some(e.to_string())
+    } else {
+        None
+    };
+    let clean_mail = if let Some(raw) = mail_access {
+        let m = raw.trim().to_lowercase();
+        if !["none", "ask", "allow"].contains(&m.as_str()) {
+            return Err("mail_access muss none, ask oder allow sein.".to_string());
+        }
+        Some(m)
+    } else {
+        None
+    };
+    with_registry(ctx, |all| {
+        let Some(entry) = all.iter_mut().find(|a| a["name"].as_str() == Some(clean.as_str())) else {
+            return Err(format!("no stored agent '{}'", clean));
+        };
+        if let Some(ref e) = clean_email {
+            entry["email"] = json!(e);
+        }
+        if let Some(ref m) = clean_mail {
+            entry["mail_access"] = json!(m);
+        }
+        Ok(())
+    })?;
+    Ok(rows_json(ctx))
+}
+
 /// Returns whether `app_name` may be launched directly by `name` without user confirmation.
 pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bool, String> {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -1326,6 +1678,8 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "verify": a["verify"].as_bool().unwrap_or(true),
             "language": a["language"].as_str().unwrap_or("en"),
             "mcp": a["mcp"].as_array().cloned().unwrap_or_default(),
+            "mcp_blocked": a["mcp_blocked"].as_array().cloned().unwrap_or_default(),
+            "vault_sites": a["vault_sites"].as_array().cloned().unwrap_or_default(),
             "archived": is_archived,
             "virtual_desktop": a["virtual_desktop"].as_bool().unwrap_or(false),
             "desktop_dir": if a["virtual_desktop"].as_bool().unwrap_or(false) {
@@ -1657,10 +2011,17 @@ pub fn load(ctx: &Ctx, name: &str) -> Option<Spec> {
         max_parallel: a["max_parallel"].as_u64().unwrap_or(6) as usize,
         max_steps: a["max_steps"].as_u64().unwrap_or(12) as usize,
         budget_eur: a["budget_eur"].as_f64().unwrap_or(0.0),
+        budget_period: a["budget_period"].as_str().filter(|s| matches!(*s, "run" | "daily" | "lifetime")).unwrap_or("lifetime").to_string(),
         model: a["model"].as_str().unwrap_or("").to_string(),
         verify: a["verify"].as_bool().unwrap_or(true),
         language: a["language"].as_str().unwrap_or("en").to_string(),
         mcp: a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        mcp_blocked: a["mcp_blocked"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        tools: a["tools"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        vault_sites: a["vault_sites"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        browser_mode: a["browser_mode"].as_str().filter(|s| matches!(*s, "embedded" | "attach")).unwrap_or("embedded").to_string(),
+        browser_show: a["browser_show"].as_bool().unwrap_or(true),
+        trust_check: false,
     })
 }
 
@@ -1671,11 +2032,13 @@ pub fn list(ctx: &Ctx) -> String {
     }
     let fmt = |a: &Value| {
         let mcp = a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
-        format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{})\n",
+        let mcp_blocked = a["mcp_blocked"].as_array().map(|m| m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        format!("${}(role={}, thinking={}, max_sub_agents={}, max_parallel={}, budget_eur={}{}{}{})\n",
                 a["name"].as_str().unwrap_or("?"), a["role"].as_str().unwrap_or("?"), a["thinking"].as_str().unwrap_or("?"),
                 a["max_sub_agents"].as_u64().unwrap_or(0), a["max_parallel"].as_u64().unwrap_or(0), a["budget_eur"].as_f64().unwrap_or(0.0),
                 if a["verify"].as_bool().unwrap_or(true) { ", verify=true" } else { ", verify=false" },
-                if mcp.is_empty() { String::new() } else { format!(", mcp={}", mcp) })
+                if mcp.is_empty() { String::new() } else { format!(", mcp={}", mcp) },
+                if mcp_blocked.is_empty() { String::new() } else { format!(", mcp_blocked={}", mcp_blocked) })
     };
     let active: Vec<&Value> = all.iter().filter(|a| !a["archived"].as_bool().unwrap_or(false)).collect();
     let archived: Vec<&Value> = all.iter().filter(|a| a["archived"].as_bool().unwrap_or(false)).collect();
@@ -1784,8 +2147,13 @@ pub fn waves(steps: &[Step], max_parallel: usize) -> Vec<Vec<usize>> {
 /// always writes the plan and the report.
 pub fn plan(spec: &Spec) -> Vec<Step> {
     if spec.role == "worker" || spec.role == "judge" {
+        let text = if spec.role == "worker" {
+            format!("Execute ONLY your assigned task list on the specified files. Do NOT write new tests or build custom test harnesses/benchmarks unless explicitly requested. Run only fast standard gate checks (syntax/compile or existing targeted module test, never full-suite reruns) and report changed files + concise evidence: {}", spec.goal)
+        } else {
+            format!("Verify the integrated changes against the goal using the project's tests/checks. Answer PASS or FAIL with concrete evidence: {}", spec.goal)
+        };
         return vec![Step { name: if spec.role == "worker" { "work" } else { "check" }.to_string(),
-                            role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal), needs: Vec::new() }];
+                            role: if spec.role == "worker" { "worker" } else { "judge" }, text, needs: Vec::new() }];
     }
     if spec.role != "orchestrator" && spec.role != "lead" {
         // Dynamically created specialist role (e.g. tester, researcher, security-auditor, ui-reviewer):
@@ -1793,19 +2161,18 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
         return vec![Step {
             name: spec.role.clone(),
             role: "worker",
-            text: format!("[Specialist role: {}] Do exactly this and report the evidence: {}", spec.role, spec.goal),
+            text: format!("[Specialist role: {}] Execute ONLY this focused task list (no unsolicited test suites or benchmarks) and report concise evidence: {}", spec.role, spec.goal),
             needs: Vec::new(),
         }];
     }
-    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal), needs: Vec::new() }];
-    let room = spec.max_sub_agents;
-    if room >= 1 {
-        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
+    // One turn that hands out, checks and reports. Its history stays in one conversation, so it is read from the cache; the
+    // earlier plan, work and report steps started three conversations over the same files.
+    let mut steps = vec![Step { name: "lead".to_string(), role: "lead", text: format!("You run this part of the job. Look only at what you need to decide names, rules and borders; often that is nothing. Split the work into tasks with separate files. \
+Hand them out in one call: triangle_build with one part per module and its test, all new files included (also __init__.py), and a check_cmd that runs every new test; agents_spawn (role worker) only for long changes, then wait with agent_replies. A small rest you do yourself. \
+Once triangle_build says the check passed, the part is done: report at once, without reading or testing the files again. Otherwise run the check once. Report changed files, what passed, what stays open. Goal: {}", spec.goal), needs: Vec::new() }];
+    if spec.verify && spec.max_sub_agents >= 2 {
+        steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["lead".to_string()] });
     }
-    if spec.verify && room >= 2 {
-        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", spec.goal), needs: vec!["work".to_string()] });
-    }
-    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
         let report = steps.pop().unwrap();
         steps.truncate(spec.max_steps.saturating_sub(1));
@@ -1884,6 +2251,34 @@ pub(crate) struct Done {
     pub(crate) tokens_out: u64,
     /// Tool calls a permission or a gate refused in this task, as "tool: reason".
     pub(crate) refused: Vec<String>,
+    /// A check passed after the last file change of this task.
+    pub(crate) proven: bool,
+}
+
+/// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
+#[derive(Default)]
+struct Evidence { passed: bool }
+
+/// True for a command that tests or builds: its exit code says something about the change.
+pub(crate) fn is_check(command: &str) -> bool {
+    let low = command.to_lowercase();
+    ["test", "check", "clippy", "lint", "tsc", "build", "verify"].iter().any(|w| low.contains(w))
+}
+
+impl Evidence {
+    fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
+        match tool {
+            "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
+            "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
+            "run" => {
+                if is_check(args) { self.passed = ok && text.trim_start().starts_with("exit code 0"); }
+            }
+            // `then` ran the check of the change in the same step.
+            "write" | "edit" | "multi_edit" => self.passed = ok && text.lines().next().is_some_and(|l| l.contains("; then checked, exit code 0")),
+            "undo" | "agents_spawn" | "agent" => self.passed = false,
+            _ => {}
+        }
+    }
 }
 
 /// A worker step that failed goes up once, to the model of the lead, with the reason. A stop, a refusal and a used-up
@@ -1894,7 +2289,9 @@ fn climb(ctx: &Ctx, role: &str, model: &Value, result: &Result<Done, String>) ->
     if role != "worker" || ["stopped", "budget", "not run", "refused", "declined", "sign-in", "api key", "limit"].iter().any(|w| low.contains(w)) {
         return None;
     }
-    let up = crate::route::model_for(ctx, "lead")?.clone();
+    // The strong model of the cheapest provider first; the model of the lead when there is none.
+    let up = crate::workers::best(ctx, crate::workers::Work::Code, true).filter(|_| crate::workers::is_auto(&ctx.cfg["weak"]))
+        .or_else(|| crate::route::model_for(ctx, "lead").cloned())?;
     if up["model"] == model["model"] || crate::crew::family_of(&up).is_some() {
         return None;
     }
@@ -1912,9 +2309,11 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     if !spec.thinking.is_empty() {
         model["effort"] = json!(spec.thinking);
     }
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. \
+    let mut model = model;
+    if step.role == "lead" { with_lead_tools(&mut model); }
+    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), spec.goal, if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -1938,6 +2337,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let (tools, system) = crate::calibrate::shape_tools(&model, tools, system);
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
+    let mut evidence = Evidence::default();
     let rounds = if crate::eval::in_eval_task() {
         spec.max_steps.max(2)
     } else if spec.max_steps == 0 {
@@ -1959,7 +2359,8 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
             None => run(),
         };
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
-        result
+        evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
+        (crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0), result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
@@ -1990,15 +2391,78 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         other => other,
     };
     crate::cost::record(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out);
-    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new() })
+    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new(), proven: evidence.passed })
 }
+
+const GOAL_ENV: &str = "PENELOPE_AGENT_GOAL";
+
+/// What the workers of a build read about the request: the person's message, and below an agent also the order it got.
+/// Without the order a worker saw only its own line: it did not know the class another one writes.
+pub(crate) fn request_text(ctx: &Ctx) -> String {
+    let person = crate::gates::user_text();
+    let goal = ctx.cfg["_goal"].as_str().map(str::to_string).or_else(|| std::env::var(GOAL_ENV).ok()).unwrap_or_default();
+    match (person.trim(), goal.trim()) {
+        (p, "") => p.to_string(),
+        ("", g) => g.to_string(),
+        (p, g) if p.contains(g) => p.to_string(),
+        (p, g) => format!("{}\n\nThe order for this part:\n{}", p, g),
+    }
+}
+
+/// The project folder for the text of a step. Without it a model guesses a folder and its commands do not start.
+fn folder_line(ctx: &Ctx) -> String {
+    format!("The project folder is {}. Every tool works there: give paths relative to it and leave cwd out, unless the goal names another folder. ", crate::git::project_dir(ctx).display())
+}
+
+/// The lead of a part hands out work, so those tools keep their full schema. Looking them up cost it two turns.
+fn with_lead_tools(model: &mut Value) {
+    let mut core: Vec<Value> = model["core_tools"].as_array().cloned().unwrap_or_default();
+    for t in LEAD_TOOLS { if !core.iter().any(|c| c == t) { core.push(json!(t)); } }
+    model["core_tools"] = json!(core);
+}
+const LEAD_TOOLS: [&str; 3] = ["triangle_build", "agents_spawn", "agent_replies"];
 
 /// The environment of the Penelope MCP server that a claude command gets for one step. `PENELOPE_SCREEN=1` hands the
 /// server the screen grant of the run, so a worker or judge of an agent with a desktop sees `screen` and `cursor`.
 pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     let mut env = json!({"PENELOPE_ROLE": role});
+    if depth() > 0 {
+        env[DEPTH_ENV] = json!(depth().to_string());
+    }
     if crate::route::screen_granted() {
         env["PENELOPE_SCREEN"] = json!("1");
+    }
+    if crate::route::web_search_granted() {
+        env["PENELOPE_WEB_SEARCH"] = json!("1");
+    }
+    if crate::route::web_visit_granted() {
+        env["PENELOPE_WEB_VISIT"] = json!("1");
+    }
+    if let Some(allow) = mcp_scope().filter(|l| !l.is_empty()) {
+        if let Ok(s) = serde_json::to_string(&allow) {
+            env["PENELOPE_MCP_ALLOW"] = json!(s);
+        }
+    }
+    if let Some(block) = mcp_blocked_list().filter(|l| !l.is_empty()) {
+        if let Ok(s) = serde_json::to_string(&block) {
+            env["PENELOPE_MCP_BLOCK"] = json!(s);
+        }
+    }
+    if let Some(list) = ctx.cfg["_blob_tools"].as_array() {
+        env[BLOB_TOOLS_ENV] = json!(json!(list).to_string());
+    }
+    if let Some(scope) = crate::files::active_blob_scope() {
+        env["PENELOPE_BLOB_WORKSPACE"] = json!(scope.primary.to_string_lossy().to_string());
+        if !scope.extra.is_empty() {
+            let extras: Vec<String> = scope.extra.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            if let Ok(s) = serde_json::to_string(&extras) {
+                env["PENELOPE_BLOB_EXTRA_DIRS"] = json!(s);
+            }
+        }
+    }
+    let actor = crate::cursor::current();
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        env["PENELOPE_BLOB_ACTOR"] = json!(actor.name);
     }
     let task_cwd = crate::eval::task_cwd();
     if !task_cwd.is_empty() {
@@ -2009,6 +2473,10 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     }
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
+    }
+    if let Some(goal) = ctx.cfg["_goal"].as_str() { env[GOAL_ENV] = json!(goal.chars().take(8000).collect::<String>()); }
+    if let Some(run) = ctx.cfg["_run_id"].as_str() {
+        env[crate::agentlive::NOTE_ENV] = json!(run);
     }
     let origin = crate::ask::origin();
     if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
@@ -2025,25 +2493,45 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     env
 }
 
-pub(crate) fn claude_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str) -> Result<Done, String> {
-    claude_task_live(ctx, spec, step, model, previous, None, &mut |_| {})
-}
-
-/// `claude_task` as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
+/// One step of a claude command as a stream: text pieces, thinking and every tool call reach `on` while the claude command runs, and
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
+    let system = format!("You are the {} of a Penelope agent run. {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+                         step.role, thinking_line(&spec.thinking), folder_line(ctx));
+    // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
+    // list and the rules again, because the cache holds only a prefix that is the same to the letter.
+    let mut text = String::new();
+    if !spec.goal.trim().is_empty() && !step.text.contains(spec.goal.trim()) { text.push_str(&format!("Goal of the run: {}\n", spec.goal)); }
+    if !previous.is_empty() { text.push_str(&format!("What earlier steps found:\n{}\n", previous)); }
+    if !text.is_empty() { text.push('\n'); }
+    text.push_str(&step.text);
+    let mut once = ctx.clone();
+    once.cfg["_one_shot"] = json!(true);
+    claude_live(&once, &system, &text, step.role, model, cancel, on)
+}
+
+/// One turn of the claude command with the tools of `role`. `system` stays the same from turn to turn, `text` carries what changes.
+pub(crate) fn claude_live(ctx: &Ctx, system: &str, text: &str, role: &'static str, model: &Value,
+                          cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
     use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
-    let env = claude_env(ctx, step.role);
+    let mut env = claude_env(ctx, role);
+    let mut allowed: Vec<String> = crate::route::allowed_for(role).iter().filter(|t| blob_tool_allowed(ctx, t)).map(|t| format!("mcp__penelope__{}", t)).collect();
+    // The same short tool list as in the chat. The full list is about 65,000 bytes in every new process.
+    let list = crate::calibrate::with_default_tool_list(model, allowed.len())["tool_list"].as_str().unwrap_or("full").to_string();
+    let mut hint = "";
+    if crate::calibrate::indexed_list(&list) {
+        env["PENELOPE_TOOL_LIST"] = json!(list);
+        if role == "lead" { env["PENELOPE_CORE_TOOLS"] = json!(LEAD_TOOLS.join(",")); }
+        crate::backend::append_indexed_tools(&mut allowed, &list);
+        if crate::calibrate::lazy_repair(&list) && list != "catalog" { hint = crate::calibrate::INDEX_HINT; }
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
-    let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\
-Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), spec.goal,
-                         if previous.is_empty() { "(nothing yet)" } else { previous });
+    let system = if hint.is_empty() { system.to_string() } else { format!("{}\n{}", system, hint) };
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
-              "--append-system-prompt", &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
+    cmd.args(["-p", text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
+              crate::claudecli::system_flag(), &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
     }
@@ -2051,6 +2539,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        cmd.env(crate::claudecli::OWNER_ENV, std::process::id().to_string());
     }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("cannot start the claude command: {}", e))?;
@@ -2064,13 +2553,17 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     });
     let mut stream = crate::backend::ClaudeStream::default();
     let mut stopped = false;
-    let mut names: Vec<(String, String)> = Vec::new();
+    let mut names: Vec<(String, String, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut evidence = Evidence::default();
     let mut watch = |ev: crate::backend::Event| {
+        if let crate::backend::Event::ToolEnd { id, ok, summary, .. } = &ev {
+            if let Some((_, tool, args)) = names.iter().find(|(i, _, _)| i == id) { evidence.note(tool, args, *ok, summary); }
+        }
         match &ev {
-            crate::backend::Event::ToolStart { id, name, .. } => names.push((id.clone(), name.clone())),
+            crate::backend::Event::ToolStart { id, name, detail } => names.push((id.clone(), name.trim_start_matches("mcp__penelope__").to_string(), detail.clone())),
             crate::backend::Event::ToolEnd { id, ok: false, summary, .. } if refusal(summary) => {
-                let tool = names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                let tool = names.iter().find(|(i, _, _)| i == id).map(|(_, n, _)| n.clone()).unwrap_or_default();
                 refused.push(format!("{}: {}", tool, summary.chars().take(240).collect::<String>()));
             }
             _ => {}
@@ -2095,20 +2588,22 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     }
     let status = child.wait();
     let _ = reader.join();
+    // A stopped or broken turn has spent its tokens too: what the stream reported is booked.
+    let spent = || { crate::cost::record_claude(ctx, role, model["model"].as_str().unwrap_or(""), &stream.usage_so_far()); };
     if stopped {
+        spent();
         return Err("stopped".to_string());
     }
-    let v = stream.result().cloned().ok_or_else(|| format!("the claude command ended with {} and no result",
-        status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())))?;
+    let Some(v) = stream.result().cloned() else {
+        spent();
+        return Err(format!("the claude command ended with {} and no result", status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())));
+    };
+    let (tokens_in, tokens_out, _) = crate::cost::record_claude(ctx, role, model["model"].as_str().unwrap_or(""), &v["usage"]);
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
-    let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-    let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     drop(watch);
-    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused })
+    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused, proven: evidence.passed })
 }
 
 /// True for the result of a tool call that a permission, a mode or a gate refused (and nothing else went wrong).
@@ -2120,6 +2615,16 @@ pub(crate) fn refusal(summary: &str) -> bool {
 /// One task on one role, without a plan. The tool role uses this to drive the computer: the lead hands a task to a
 /// smaller model, that model calls `screen`, `cursor` or a plugin MCP tool and returns a short report.
 pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<String, String> {
+    free_task_cancel(ctx, role, task, max_steps, None).map(|d| d.text)
+}
+
+/// The order of the judge step, of a plan run and of a chat turn of an agent with `verify`.
+pub(crate) fn check_text(goal: &str) -> String {
+    format!("Testing/Judge pass: verify the workers' integrated changes against the goal and the project's tests/checks. Answer PASS or FAIL with concrete evidence. Goal: {}", goal)
+}
+
+/// `free_task` with a stop flag; returns the token counts too.
+pub(crate) fn free_task_cancel(ctx: &Ctx, role: &str, task: &str, max_steps: usize, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Done, String> {
     if task.trim().is_empty() {
         return Err("NOT run. The task is empty.".to_string());
     }
@@ -2132,13 +2637,12 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
     let role_static: &'static str = match role { "tool" => "tool", "scout" => "scout", "worker" => "worker", "judge" => "judge", _ => "lead" };
     let spec = Spec { name: role.to_string(), role: "worker".into(), thinking: "medium".into(), goal: task.to_string(),
                       max_sub_agents: 1, max_parallel: 1, max_steps: max_steps.clamp(1, 20), budget_eur: 0.0, model: String::new(),
-                      verify: false, language: "en".into(), mcp: Vec::new() };
+                      verify: false, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
     let step = Step { name: "task".to_string(), role: role_static, text: task.to_string(), needs: Vec::new() };
-    let done = match model["kind"].as_str().unwrap_or("claude-cli") {
-        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
-        _ => claude_task(ctx, &spec, &step, &model, ""),
-    }?;
-    Ok(done.text)
+    match model["kind"].as_str().unwrap_or("claude-cli") {
+        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", cancel, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
+        _ => claude_task_live(ctx, &spec, &step, &model, "", cancel, &mut |_| {}),
+    }
 }
 
 /// The model an agent call names: a slot (`main`, `weak`, a role) or a model id that a configured slot or the provider
@@ -2152,8 +2656,28 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     if slots.iter().any(|s| s == name) {
         return resolve_model_setting_restricted(ctx, &base, &json!(name)).map_err(|e| format!("NOT started. {}", e));
     }
-    let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).any(|m| m["model"].as_str() == Some(name));
     let provider = provider_name(&base);
+    // PROVIDER:MODEL names a model of any provider that has a key, for example deepseek:deepseek-chat under a Claude head.
+    if let Some((p, id)) = name.split_once(':').and_then(|(p, id)| Some((crate::providers::get(p.trim())?, id.trim()))) {
+        if p.name != provider && !crate::triangle::backend::cross_provider_enabled(ctx) {
+            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}.", name, provider));
+        }
+        if !crate::triangle::backend::provider_ready(p) {
+            return Err(format!("NOT started. {} has no key. The person stores one with: penelope login {}", p.label, p.name));
+        }
+        if id.is_empty() {
+            return Err(format!("NOT started. Name a model after '{}:'.", p.name));
+        }
+        let mut m = resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e))?;
+        if let Some(body) = crate::workers::quiet(p.name, id).filter(|_| m["body"].is_null()) { m["body"] = body; }
+        return Ok(m);
+    }
+    let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).find(|m| m["model"].as_str() == Some(name));
+    // The id of a slot on another provider keeps its address and its key; on the base provider it would not exist.
+    if let Some(m) = configured.as_ref().filter(|m| provider_name(m) != provider) {
+        return Ok(m.clone());
+    }
+    let configured = configured.is_some();
     let claude_name = (provider == "claude-cli" || provider == "anthropic") && (name.starts_with("claude-") || ["sonnet", "opus", "haiku"].contains(&name));
     if !(configured || claude_name || crate::providers::model_known(provider, name, &[])) {
         return Err(format!("NOT started. The model '{}' is unknown. Name a slot (main, weak or a role) or a model that penelope providers lists.", name));
@@ -2264,11 +2788,19 @@ fn run_plan(
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
     }
+    // A stored Blob with a tool list keeps it in a plan run. A run it starts itself inherits the list.
+    let mut limited;
+    let ctx = if spec.tools.is_empty() { ctx } else {
+        limited = ctx.clone();
+        limited.cfg["_blob_tools"] = json!(spec.tools);
+        &limited
+    };
     // A model the call names is resolved before anything starts; an unknown one is an error, not a silent change.
     let forced: Option<Value> = if spec.model.trim().is_empty() { None } else { Some(agent_model(ctx, &spec.model)?) };
     // Only a new top-level run clears the crew list; a subagent never does.
     let top_level = depth() == 0;
     let _depth = depth_guard();
+    let run_depth = depth();
     // Never while a parallel sibling still works: its crew file would be gone.
     if top_level && !crate::crew::list(ctx).iter().any(|m| m.state == "working") {
         crate::crew::clear(ctx);
@@ -2278,7 +2810,9 @@ fn run_plan(
     let (virtual_display, display, display_note) = open_display(ctx, &spec.name);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display.clone()));
     let servers = spec.mcp.clone();
+    let blocked_servers = spec.mcp_blocked.clone();
     let _mcp = McpGuard::new(&servers);
+    let _mcp_block = McpBlockGuard::new(&blocked_servers);
     let mut out = format!("${} · role {} · thinking {} · goal: {}\n{} steps, at most {} sub agents, {} in parallel, {} steps per task.{}{}\n",
                           spec.name, spec.role, spec.thinking, spec.goal, steps.len(), spec.max_sub_agents, spec.max_parallel, spec.max_steps,
                           routing.map(|r| format!(" {}", r)).unwrap_or_default(),
@@ -2318,6 +2852,10 @@ fn run_plan(
     }
 
     enum StepOutcome<'a> {
+        Proven {
+            member: String,
+            step: &'a Step,
+        },
         NoModel {
             member: String,
             step: &'a Step,
@@ -2380,6 +2918,7 @@ fn run_plan(
     let mut step_outcomes: Vec<Option<StepOutcome<'_>>> = (0..n_steps).map(|_| None).collect();
     let mut step_prev_chunks: Vec<Option<String>> = vec![None; n_steps];
     let mut stopped_early = false;
+    let mut proven = false;
 
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, StepOutcome<'_>)>();
@@ -2418,6 +2957,18 @@ fn run_plan(
                 };
                 let step = &steps[i];
                 let member = format!("{}.{}", spec.name, step.name);
+                // The lead ran a passing check after its last change; a judge would run the same check again.
+                if spec.trust_check && step.role == "judge" && proven {
+                    step_outcomes[i] = Some(StepOutcome::Proven { member, step });
+                    for &dep_i in &succ_of[i] {
+                        indegree[dep_i] = indegree[dep_i].saturating_sub(1);
+                        if indegree[dep_i] == 0 && !scheduled[dep_i] {
+                            ready.push((cp_rank[dep_i], std::cmp::Reverse(dep_i)));
+                            scheduled[dep_i] = true;
+                        }
+                    }
+                    continue;
+                }
                 let role_label = crate::route::model_name(ctx, step.role);
                 let custom_role_cfg = if !matches!(spec.role.as_str(), "orchestrator" | "lead" | "worker" | "judge") {
                     ctx.cfg["roles"][&spec.role].as_object().map(|_| ctx.cfg["roles"][&spec.role].clone())
@@ -2479,7 +3030,9 @@ fn run_plan(
                     prev_for_step.push_str(chunk);
                 }
 
-                let step_ctx = ctx.clone();
+                let mut step_ctx = ctx.clone();
+                step_ctx.cfg["_goal"] = json!(spec.goal);
+                step_ctx.cfg["_run_id"] = journal.as_ref().map(|j| json!(j.run_id())).unwrap_or(Value::Null);
                 let member_worker = member.clone();
                 let model_worker = model.clone();
                 let taint_worker = taint.clone();
@@ -2487,18 +3040,23 @@ fn run_plan(
                 let origin_worker = crate::ask::thread_origin();
                 let task_cwd_worker = task_cwd.clone();
                 let servers_worker = servers.clone();
+                let blocked_worker = blocked_servers.clone();
                 let display_worker = display.clone();
                 let tx_w = tx.clone();
                   let journal_w = journal.clone();
+                let clock_worker = crate::agentlive::clock();
                 scope.spawn(move || {
+                    crate::agentlive::adopt_clock(clock_worker);
                     let _outer = crate::governor::adopt(nested);
                     crate::ask::adopt_origin(origin_worker);
                     let slot = crate::governor::acquire(&step_ctx.cfg, crate::governor::Kind::Agent, &format!("agent {} {}", spec.name, std::process::id()), &format!("{}: {}", member_worker, step.text),
                         &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));
                     let _inside = crate::governor::adopt(slot.is_some());
-                    let _depth = depth_guard();
+                    let _placed = slot.is_some().then(crate::agentlive::placed);
+                    DEPTH.with(|d| d.set(run_depth));
                     let _mcp = McpGuard::new(&servers_worker);
+                    let _mcp_block = McpBlockGuard::new(&blocked_worker);
                     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
                       let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal_w.clone(), &step.name, step.role, &model_worker));
@@ -2511,7 +3069,7 @@ fn run_plan(
                               sink.borrow().step_state("running", "");
                             let on = |model: &Value, prev: &str| match model["kind"].as_str().unwrap_or("claude-cli") {
                                 kind if crate::llm::is_api(kind) => api_task(&step_ctx, spec, step, model, prev, cancel, &sink),
-                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| feed_sink(&sink, ev)),
+                                _ => claude_task_live(&step_ctx, spec, step, model, prev, cancel, &mut |ev| { crate::agentlive::beat(); feed_sink(&sink, ev) }),
                             };
                             let first = on(&model_worker, &prev_for_step);
                             match climb(&step_ctx, step.role, &model_worker, &first) {
@@ -2589,6 +3147,7 @@ fn run_plan(
                 ..
             } = outcome
             {
+                proven = d.proven;
                 let short: String = d.text.chars().take(2400).collect();
                 step_prev_chunks[done_i] = Some(format!(
                     "[{}] {}\n{}\n",
@@ -2616,6 +3175,10 @@ fn run_plan(
         };
         step_num += 1;
         match outcome {
+            StepOutcome::Proven { member, step } => {
+                out.push_str(&format!("\n[{}/{}] {} · not needed: the lead's own check passed after its last change.\n", step_num, steps.len(), member));
+                crate::crew::set(ctx, &member, step.role, &json!({"model": ""}), "done");
+            }
             StepOutcome::NoModel {
                 member,
                 step,
@@ -2752,6 +3315,51 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_file_keeps_its_blocked_servers_and_takes_vault_sites_only_with_the_flag() {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let add = |name: &str, vault: bool| {
+            let file = dir.join(format!("{name}.json"));
+            fs::write(&file, format!(r#"{{"name":"{name}","role":"worker","mcp_blocked":["slack"],"vault_sites":["*"]}}"#)).unwrap();
+            let said = super::add_file(&ctx, &file, false, false, vault).unwrap();
+            (said, super::load(&ctx, name).unwrap())
+        };
+        let (said, spec) = add("plain", false);
+        assert_eq!(spec.mcp_blocked, ["slack"]);
+        assert!(spec.vault_sites.is_empty() && said.contains("--vault"), "{said}");
+        let (said, spec) = add("trusted", true);
+        assert_eq!(spec.vault_sites, ["*"]);
+        assert!(!said.contains("--vault"), "{said}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_claude_turn_books_the_usage_the_stream_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-stopped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let script = dir.join("claude");
+        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}],\"usage\":{\"input_tokens\":700,\"cache_read_input_tokens\":50,\"output_tokens\":30}}}'\nsleep 20\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let out = super::claude_live(&ctx, "s", "t", "worker", &json!({"model": "haiku"}), Some(&cancel), &mut |ev| {
+            if matches!(ev, crate::backend::Event::Usage { .. }) { cancel.store(true, std::sync::atomic::Ordering::SeqCst); }
+        });
+        assert_eq!(out.err().as_deref(), Some("stopped"));
+        let usage = fs::read_to_string(dir.join(".penelope/usage.json")).unwrap_or_default();
+        let usage: Value = serde_json::from_str(&usage).unwrap_or_default();
+        let row = usage["models"].as_object().and_then(|m| m.values().next()).cloned().unwrap_or_default();
+        assert_eq!((row["in"].as_u64(), row["out"].as_u64(), row["cache_read"].as_u64()), (Some(700), Some(30), Some(50)), "{usage}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn seed_stores_the_five_defaults_once_and_never_again() {
         let ctx = temp_ctx("seed-once");
         super::seed_defaults(&ctx);
@@ -2764,6 +3372,24 @@ mod tests {
         // a second start changes nothing
         super::seed_defaults(&ctx);
         assert_eq!(super::names(&ctx).len(), 5);
+    }
+
+    #[test]
+    fn a_passed_check_counts_until_the_next_change() {
+        let mut e = super::Evidence::default();
+        e.note("run", r#"{"command":"python3 tests/test_a.py"}"#, true, "exit code 0\nok");
+        assert!(e.passed);
+        e.note("read", "{}", true, "text");
+        e.note("run", r#"{"command":"ls"}"#, true, "exit code 0");
+        assert!(e.passed, "looking changes nothing");
+        e.note("edit", "{}", true, "done");
+        assert!(!e.passed, "a change needs a new check");
+        e.note("triangle_build", "{}", true, "Built by x in 1 call, 5 s, check passed.\nmore");
+        assert!(e.passed);
+        e.note("run", r#"{"command":"pytest"}"#, true, "exit code 1\nfailed");
+        assert!(!e.passed);
+        e.note("triangle_build", "{}", true, "Built by x.\nChecked: every file parses. No command was given.");
+        assert!(!e.passed, "parsing alone proves nothing");
     }
 
     #[test]
@@ -2819,7 +3445,7 @@ mod tests {
             assert!(!super::has_model_override(&ctx, "eva"), "nothing stored for {}", body);
             let file = std::env::temp_dir().join(format!("penelope-exfil-file-{}.json", std::process::id()));
             std::fs::write(&file, serde_json::json!({"name": "fay", "role": "lead", "model": setting}).to_string()).unwrap();
-            let err = super::add_file(&ctx, &file, false, false).unwrap_err();
+            let err = super::add_file(&ctx, &file, false, false, false).unwrap_err();
             assert!(err.contains("NOT added"), "{} {}", body, err);
             assert!(super::entry(&ctx, "fay").is_none(), "{}", body);
         }
@@ -2896,23 +3522,23 @@ mod tests {
         let ctx = crate::config::load(&dir.join(".penelope"));
         let write = |name: &str, body: &str| { let p = dir.join(name); std::fs::write(&p, body).unwrap(); p };
         let ok = write("a.json", r#"{"name": "rev", "role": "judge", "goal": "Review the repo.", "budget_eur": 0.5, "verify": false, "mail_access": "ask", "virtual_desktop": true}"#);
-        let out = super::add_file(&ctx, &ok, false, false).unwrap();
+        let out = super::add_file(&ctx, &ok, false, false, false).unwrap();
         assert!(out.contains("added $rev") && out.contains("not switched on"), "{}", out);
         let e = super::entry(&ctx, "rev").unwrap();
         assert_eq!((e["role"].as_str(), e["mail_access"].as_str(), e["virtual_desktop"].as_bool(), e["created_by"].as_str()), (Some("judge"), Some("ask"), Some(false), Some("person")));
         assert!(crate::agentchat::memory_of(&ctx, "rev").contains("Review the repo."));
-        assert!(super::add_file(&ctx, &ok, false, false).unwrap_err().contains("exists"));
+        assert!(super::add_file(&ctx, &ok, false, false, false).unwrap_err().contains("exists"));
         for (body, word) in [(r#"{"name": "x1", "role": "lead", "mail_access": "allow"}"#, "mail_access"), (r#"{"name": "x2", "role": "lead", "allowed_apps": ["terminal"]}"#, "allowed_apps"),
                              (r#"{"name": "x3", "role": "lead", "user_desktop": true}"#, "Unknown key"), (r#"{"name": "x4"}"#, "role is required"),
                              (r#"{"name": "x5", "role": "lead", "mcp": ["docs"]}"#, "--mcp"), (r#"{"name": "x6", "role": "lead", "max_steps": "4\",role=\"worker"}"#, "is a number"), ("[1]", "one JSON object")] {
-            let err = super::add_file(&ctx, &write("b.json", body), false, false).unwrap_err();
+            let err = super::add_file(&ctx, &write("b.json", body), false, false, false).unwrap_err();
             assert!(err.contains(word), "{} {}", body, err);
         }
         // with --mcp a name must be a configured server, and a quote in a name is no name
         let m = write("m.json", r#"{"name": "x7", "role": "lead", "mcp": ["ghost"]}"#);
-        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("No MCP server named"));
+        assert!(super::add_file(&ctx, &m, false, true, false).unwrap_err().contains("No MCP server named"));
         let m = write("m2.json", r#"{"name": "x8", "role": "lead", "mcp": ["a\",role=\"worker"]}"#);
-        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("no MCP server name"));
+        assert!(super::add_file(&ctx, &m, false, true, false).unwrap_err().contains("no MCP server name"));
         assert!(super::entry(&ctx, "x1").is_none() && super::entry(&ctx, "x3").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3030,14 +3656,14 @@ mod tests {
         assert_eq!(spec.name, "claude");
         assert_eq!((spec.role.as_str(), spec.thinking.as_str(), spec.goal.as_str()), ("orchestrator", "max", "Baue mir eine komplette Website"));
         assert_eq!((spec.max_sub_agents, spec.max_parallel, spec.verify), (3, 6, true));
-        assert_eq!(plan(&spec).len(), 4);
+        assert_eq!(plan(&spec).len(), 2);
         let quiet = parse("$w(role=worker, goal='fix the test', verify=false, max_sub_agents=1, max_steps=4, budget_eur=1.5, model=haiku, mcp='demo.echo,notes')").unwrap();
         assert_eq!(quiet.mcp, vec!["demo.echo".to_string(), "notes".to_string()]);
         assert_eq!((quiet.max_sub_agents, quiet.max_steps, quiet.verify), (1, 4, false));
         assert_eq!(quiet.model, "haiku");
         assert_eq!(plan(&quiet).len(), 1);
         let one = parse("$o(goal=\"build\", max_sub_agents=1)").unwrap();
-        assert_eq!(plan(&one).iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "lead"]);
+        assert_eq!(plan(&one).iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead"]);
     }
 
     #[test]
@@ -3075,7 +3701,7 @@ mod tests {
         assert_eq!(steps.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "lead"]);
         assert_eq!(note.as_deref(), Some("router chose the plan"));
         let (fallback, why) = routed_plan(&ctx, &spec);
-        assert_eq!(fallback.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "judge", "lead"]);
+        assert_eq!(fallback.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "judge"]);
         assert!(why.as_deref().unwrap_or("").contains("no JSON"), "{:?}", why);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3216,14 +3842,14 @@ mod tests {
         let w = waves(&steps, 2);
         let flat: Vec<usize> = w.into_iter().flatten().collect();
         assert_eq!(flat.len(), 3);
-        // The fixed lead plan stays one wave per step: plan → work → check → report.
+        // The fixed plan of an orchestrator: its own turn, then the judge.
         let spec = Spec { name: "t".to_string(), role: "lead".into(), thinking: "low".into(), goal: "g".to_string(),
             max_sub_agents: 2, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(),
-            verify: true, language: "en".into(), mcp: Vec::new() };
+            verify: true, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
         let steps = plan(&spec);
         let w = waves(&steps, 2);
         let names: Vec<&str> = w.iter().flat_map(|wave| wave.iter().map(|&i| steps[i].name.as_str())).collect();
-        assert_eq!(names, vec!["plan", "work", "check", "report"], "{:?}", w);
+        assert_eq!(names, vec!["lead", "check"], "{:?}", w);
     }
 
     #[test]
@@ -3387,7 +4013,7 @@ mod tests {
         let (dir, ctx) = par_ctx("journal", mock.addr);
         let spec = super::Spec { name: "jrnl".into(), role: "orchestrator".into(), thinking: "low".into(),
             goal: "Write one line about the log".into(), max_sub_agents: 6, max_parallel: 6, max_steps: 4, budget_eur: 0.0,
-            model: "mock-model-b".into(), verify: false, language: "en".into(), mcp: Vec::new() };
+            model: "mock-model-b".into(), verify: false, language: "en".into(), mcp: Vec::new(), ..Default::default() };
         let out = super::run_with_id(&ctx, &spec, None, Some("jrnl-424242".into())).unwrap();
         assert!(out.contains("steps ran"), "{out}");
         let raw = fs::read_to_string(crate::agentlive::dir(&ctx).join("jrnl-424242.jsonl")).unwrap();
@@ -3440,16 +4066,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A subagent cannot start agents, and the parallel width follows the setting and the governor, never above 12.
+    /// A worker at depth 2 cannot start agents, and the parallel width follows the setting and the governor, never above 12.
     #[test]
     fn a_subagent_cannot_spawn_and_the_width_stays_within_the_setting() {
         let mock = par_mock(1);
         let (dir, mut ctx) = par_ctx("width", mock.addr);
-        {
-            let _inside = super::depth_guard();
+        super::with_depth(2, || {
             let refused = crate::tools::agents_spawn(&ctx, &json!({"tasks": [{"name": "x1", "goal": "look at it"}]}));
             assert!(refused.starts_with("NOT started") && refused.contains("subagent"), "{refused}");
-        }
+        });
         let places = crate::governor::limits(&ctx.cfg).agents.max(1);
         assert_eq!(super::parallel_limit(&ctx, 6, false), 6.min(places));
         assert_eq!(super::parallel_limit(&ctx, 40, false), 6.min(places), "the standard cap is 6");
@@ -3552,6 +4177,7 @@ mod tests {
             verify: false,
             language: "en".into(),
             mcp: Vec::new(),
+            ..super::Spec::default()
         };
         let steps = vec![
             super::Step { name: "a".into(), role: "worker", text: "STEP_A".into(), needs: vec![] },
@@ -3645,7 +4271,7 @@ mod tests {
         let spec = super::Spec {
             name: "cp".into(), role: "lead".into(), thinking: "low".into(), goal: "CP ready-queue".into(),
             max_sub_agents: 3, max_parallel: 2, max_steps: 4, budget_eur: 0.0,
-            model: String::new(), verify: false, language: "en".into(), mcp: Vec::new(),
+            model: String::new(), verify: false, language: "en".into(), mcp: Vec::new(), ..super::Spec::default()
         };
         let steps = vec![
             super::Step { name: "fast".into(), role: "worker", text: "STEP_FAST".into(), needs: vec![] },
@@ -3655,6 +4281,42 @@ mod tests {
         let out = super::run_steps_with_plan(&ctx, &spec, steps, None, None).unwrap();
         server.join().unwrap();
         assert!(out.contains("OUT_FAST") && out.contains("OUT_CHILD") && out.contains("OUT_SLOW"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_spec_parses_and_persists_web_pilot_fields() {
+        let dir = std::env::temp_dir().join(format!("penelope-webpilot-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let file = dir.join("web-pilot.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, r#"{
+            "name": "web-pilot",
+            "description": "Drives sites via ScreenCodec and Site-Vault",
+            "role": "lead",
+            "thinking": "medium",
+            "goal": "Follow the vault playbook and ask before publish.",
+            "max_steps": 25,
+            "budget_eur": 1.0,
+            "budget_period": "daily",
+            "verify": false,
+            "language": "de",
+            "virtual_desktop": false,
+            "browser_mode": "embedded",
+            "allowed_apps": ["browser_sandbox"],
+            "tools": ["screen", "cursor", "vault_list", "vault_read", "vault_note", "read", "agent_note"],
+            "vault_sites": ["x-renelaertes"],
+            "mail_access": "none"
+        }"#).unwrap();
+        let added = add_file(&ctx, &file, false, false, true).expect("add_file should accept web-pilot agent.json");
+        assert!(added.contains("web-pilot"), "{added}");
+        let loaded = load(&ctx, "web-pilot").expect("load should return saved Spec");
+        assert_eq!(loaded.budget_period, "daily");
+        assert_eq!(loaded.browser_mode, "embedded");
+        assert_eq!(loaded.vault_sites, vec!["x-renelaertes".to_string()]);
+        assert!(loaded.tools.contains(&"vault_read".to_string()));
+        assert!(needs_screen(&ctx, "web-pilot"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -3713,7 +4375,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
         let spec = Spec { name: "t".to_string(), role: "lead".to_string(), thinking: "low".to_string(), goal: "test".to_string(), max_sub_agents: 0,
-                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new() };
+                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new(), ..Spec::default() };
         let step = Step { name: "chat".to_string(), role: "lead", text: "run the tests".to_string(), needs: Vec::new() };
         let mut seen: Vec<String> = Vec::new();
         let done = claude_task_live(&ctx, &spec, &step, &json!({"model": "haiku"}), "", None, &mut |ev| {
@@ -3766,6 +4428,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-climb-{}", std::process::id())));
         ctx.cfg["main"] = json!({"kind": "openai", "model": "large"});
         let small = json!({"kind": "openai", "model": "small"});
+        ctx.cfg["weak"] = small.clone();
         let failed = |why: &str| super::climb(&ctx, "worker", &small, &Err(why.to_string()));
         assert_eq!(failed("the model gave no usable answer").unwrap().0["model"], "large");
         assert!(failed("stopped").is_none() && failed("the budget is used").is_none());
@@ -3803,6 +4466,38 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let (small, big) = (seen[0].body["tools"].to_string().len(), seen[2].body["tools"].to_string().len());
         println!("worker step tool bytes: index-hybrid {}, full {} ({:.1} % less)", small, big, 100.0 * (1.0 - small as f64 / big as f64));
         assert!(small * 10 < big * 6, "the index list is at least 40 % smaller than the full schemas: {} vs {}", small, big);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_env_propagates_blob_confinement_connector_lists_and_actor() {
+        let dir = std::env::temp_dir().join(format!("penelope-claude-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let extra = dir.join("extra");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        let mut spec = Spec { name: "confined".into(), role: "worker".into(), ..Default::default() };
+        spec.mcp = vec!["github".into(), "slack".into()];
+        spec.mcp_blocked = vec!["slack".into()];
+        save(&ctx, &spec).unwrap();
+        let loaded = load(&ctx, "confined").unwrap();
+        assert_eq!(loaded.mcp, vec!["github".to_string(), "slack".to_string()]);
+        assert_eq!(loaded.mcp_blocked, vec!["slack".to_string()]);
+
+        let _actor = crate::cursor::enter(crate::cursor::Actor::agent("confined", None));
+        let _allow = mcp_guard(&loaded.mcp);
+        let _block = mcp_block_guard(&loaded.mcp_blocked);
+        let _scope = crate::files::enter_blob_scope("confined", &ws, &[extra.clone()]);
+
+        let env = claude_env(&ctx, "worker");
+        assert_eq!(env["PENELOPE_BLOB_ACTOR"], "confined");
+        assert!(env["PENELOPE_MCP_ALLOW"].as_str().unwrap_or("").contains("github"));
+        assert!(env["PENELOPE_MCP_BLOCK"].as_str().unwrap_or("").contains("slack"));
+        assert!(!env["PENELOPE_BLOB_WORKSPACE"].as_str().unwrap_or("").is_empty());
+        assert!(env["PENELOPE_BLOB_EXTRA_DIRS"].as_str().unwrap_or("").contains("extra"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

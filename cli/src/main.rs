@@ -40,6 +40,7 @@ Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
 penelope setup [--here]       answer seven questions: models, who searches, privacy, policies, web search
 penelope providers            list the provider table and say per entry whether its key is set
+penelope workers [test [--strong] [--repair] [--only NAME] [--body JSON]]   the models that do the work, cheapest fitting first; test measures them with one small task each
 penelope login laertes [--device]  sign in with the Laertes account; Penelope needs it (docs/CLOUD.md)
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
@@ -146,7 +147,7 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
                               run a workflow script; `workflow list` names them, `workflow runs` lists the runs,
                               `workflow status ID` shows one run, `workflow stop ID` ends it
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
-penelope provider use NAME [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
+penelope provider use NAME|auto [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json (NAME laertes needs laertes_server.enabled)
 penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
@@ -163,10 +164,11 @@ penelope task resume [--list] continue the cards and clusters that were running 
 penelope sessions search WORDS  ranked search over the stored conversations (the index is rebuilt after each turn)
 penelope agents chat NAME \"TEXT\"
                               one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory
-penelope agents add FILE|DIR [--desktop] [--mcp]
-                              store an agent from a JSON file (a folder reads agent.json); --desktop asks for its virtual desktop, --mcp lets it name MCP servers
-penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]
-                              create and store a new agent (roles: orchestrator, lead, worker, judge; thinking: max, high, medium, low)
+penelope agents add FILE|DIR [--desktop] [--mcp] [--vault]
+                              store an agent from a JSON file (a folder reads agent.json); --desktop asks for its virtual desktop, --mcp lets it name MCP servers, --vault lets it name logins of the vault
+penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]
+                              create and store a new agent (roles: orchestrator, lead, worker, judge; thinking: max, high, medium, low);
+                              it works in DIR, without --folder in a folder of its own below .penelope/blobs
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
 penelope teams new NAME --members a,b
@@ -992,16 +994,29 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "agents" if args.get(1).map(String::as_str) == Some("resume") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("").trim_start_matches('$');
+            if name.is_empty() { loom::warn("usage: penelope agents resume NAME [\"TEXT\"]"); std::process::exit(2); }
+            if let Err(e) = penelope_core::agentchat::resume_after_human(&ctx, name) {
+                loom::warn(&e);
+                if args.get(3).is_none() { std::process::exit(2); }
+            }
+            let msg = args.get(3).map(String::as_str).unwrap_or(penelope_core::agentchat::RESUME_TEXT);
+            match penelope_core::agentchat::send_message_report(&ctx, name, msg, None, &mut |_| {}) {
+                Ok(r) => println!("{}", r.text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "agents" if args.get(1).map(String::as_str) == Some("new") => match agents_new_cli(&ctx, &args[2..]) {
             Ok(text) => println!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
         "agents" if args.get(1).map(String::as_str) == Some("add") => {
             let Some(file) = args.get(2).filter(|a| !a.starts_with("--")) else {
-                loom::warn("usage: penelope agents add FILE|DIR [--desktop] [--mcp]");
+                loom::warn("usage: penelope agents add FILE|DIR [--desktop] [--mcp] [--vault]");
                 std::process::exit(2);
             };
-            match agents::add_file(&ctx, std::path::Path::new(file), args.iter().any(|a| a == "--desktop"), args.iter().any(|a| a == "--mcp")) {
+            match agents::add_file(&ctx, std::path::Path::new(file), args.iter().any(|a| a == "--desktop"), args.iter().any(|a| a == "--mcp"), args.iter().any(|a| a == "--vault")) {
                 Ok(text) => println!("{}", text),
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
@@ -1089,7 +1104,7 @@ fn main() {
             let spec = match agents::parse(text.trim()) {
                 Ok(spec) => spec,
                 Err(_) => agents::Spec { name: "orchestrator".into(), role: "orchestrator".into(), thinking: "high".into(), goal: text.trim().to_string(),
-                                         max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new() },
+                                         max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(), ..agents::Spec::default() },
             };
             if let Err(e) = agents::save(&ctx, &spec) {
                 loom::warn(&e);
@@ -1107,6 +1122,103 @@ fn main() {
                 }
             } else {
                 print!("{}", brain::ascii(&ctx));
+            }
+        }
+        "vault" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            let vroot = penelope_core::vault::vault_root();
+            let sdir = penelope_core::vault::secret_store_dir();
+            match sub {
+                "list" => match penelope_core::vault::list_sites_in(&vroot) {
+                    Ok(sites) if sites.is_empty() => println!("no sites in vault ({}). Add one with: penelope vault add <slug>", vroot.display()),
+                    Ok(sites) => {
+                        for s in sites {
+                            println!(
+                                "{:<20} {:<26} mode={:<8} profile={:<18} hosts={}",
+                                s.site,
+                                s.base_url,
+                                s.browser_mode,
+                                s.browser_profile,
+                                s.allowed_hosts.join(",")
+                            );
+                        }
+                    }
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                },
+                "show" => {
+                    let slug = args.get(2).map(String::as_str).unwrap_or("");
+                    if slug.is_empty() {
+                        loom::warn("usage: penelope vault show <slug>");
+                        std::process::exit(2);
+                    }
+                    match penelope_core::vault::read_site_in(&vroot, slug).and_then(|d| penelope_core::vault::render_site_markdown(&d)) {
+                        Ok(md) => print!("{}", md),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "add" => {
+                    let slug = args.get(2).map(String::as_str).unwrap_or("");
+                    if slug.is_empty() || slug.starts_with('-') {
+                        loom::warn("usage: penelope vault add <slug> [--url URL] [--username USER] [--field password|totp|...] [--profile NAME] [--mode embedded|attach]");
+                        std::process::exit(2);
+                    }
+                    let mut base_url: Option<String> = None;
+                    let mut username: Option<String> = None;
+                    let mut field = "password".to_string();
+                    let mut profile: Option<String> = None;
+                    let mut mode: Option<String> = None;
+                    let mut i = 3usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--url" if i + 1 < args.len() => { base_url = Some(args[i + 1].clone()); i += 2; }
+                            "--username" if i + 1 < args.len() => { username = Some(args[i + 1].clone()); i += 2; }
+                            "--field" if i + 1 < args.len() => { field = args[i + 1].clone(); i += 2; }
+                            "--profile" if i + 1 < args.len() => { profile = Some(args[i + 1].clone()); i += 2; }
+                            "--mode" if i + 1 < args.len() => { mode = Some(args[i + 1].clone()); i += 2; }
+                            other => { loom::warn(&format!("vault add: unknown flag '{}'", other)); std::process::exit(2); }
+                        }
+                    }
+                    let tty = std::io::stdin().is_terminal();
+                    if tty {
+                        eprint!("Enter secret for vault:{}.{} (hidden): ", slug, field);
+                        let _ = std::io::stderr().flush();
+                        #[cfg(unix)]
+                        let _ = std::process::Command::new("stty").arg("-echo").status();
+                    }
+                    let mut secret = String::new();
+                    let read_res = std::io::stdin().read_line(&mut secret);
+                    if tty {
+                        #[cfg(unix)]
+                        let _ = std::process::Command::new("stty").arg("echo").status();
+                        eprintln!();
+                    }
+                    if let Err(e) = read_res {
+                        loom::warn(&format!("failed reading secret: {}", e));
+                        std::process::exit(2);
+                    }
+                    let secret_trimmed = secret.trim_end_matches(&['\r', '\n'][..]);
+                    match penelope_core::vault::cli_add_in(
+                        &vroot,
+                        &sdir,
+                        slug,
+                        base_url.as_deref(),
+                        &field,
+                        secret_trimmed,
+                        mode.as_deref(),
+                        profile.as_deref(),
+                        username.as_deref(),
+                    ) {
+                        Ok((md_path, sref)) => {
+                            println!("stored encrypted secret as {} (0600 credentials.enc)", sref);
+                            println!("site playbook updated: {}", md_path.display());
+                        }
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                other => {
+                    loom::warn(&format!("vault: unknown subcommand '{}'. Use: list, show <slug>, add <slug>", other));
+                    std::process::exit(2);
+                }
             }
         }
         "cost" => print!("{}", cost::report(&ctx)),
@@ -1168,6 +1280,15 @@ fn main() {
             }
         }
         "providers" => print!("{}", providers::list(&ctx)),
+        "workers" => {
+            // `test` sends one small invented task to every worker and keeps seconds and success for the choice.
+            if args.get(1).map(String::as_str) == Some("test") {
+                let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+                let body = serde_json::from_str(&value("--body")).unwrap_or(serde_json::Value::Null);
+                workers::test_all(&ctx, args.iter().any(|a| a == "--strong"), &value("--only"), &body, args.iter().any(|a| a == "--repair"), &mut |line| println!("{}", line));
+            }
+            print!("{}", workers::table(&ctx));
+        }
         "login" => {
             let target = args.get(1).map(String::as_str).unwrap_or("");
             let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1548,6 +1669,9 @@ fn main() {
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
+            if key.is_none() {
+                ctx.cfg["_one_shot"] = serde_json::json!(true);          // one question from a script: a cache for minutes is enough
+            }
             ask::mark_terminal();   // a plugin install asks y/N here; the tools run in a child that has no terminal of its own
             let mut chat = match key {
                 Some(key) => match sessions::pick(&ctx, &key) {
@@ -1566,6 +1690,8 @@ fn main() {
             let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer_opts(&ctx, &mut chat, &text, quiet) };
             if !ok { std::process::exit(1); }
         }
+        // Hidden: what `ask` leaves for later (`learn_later`).
+        "learn-turn" if args.len() == 2 => learn_turn(&ctx, &args[1]),
         // Hidden: N turns in one chat the way the TUI runs them, one line with the wall time of each. For timing runs.
         "bench-turns" if args.len() >= 3 => {
             let mut chat = backend::Chat::new();
@@ -2015,7 +2141,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
         backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
-        backend::Event::Usage { context, output, session } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
+        backend::Event::Usage { context, output, session, .. } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
     });
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
@@ -2211,7 +2337,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
             if !chat.trace.is_empty() {
                 note(&format!("tool calls of this turn: {}, {} of them failed or refused", chat.trace.len(), chat.trace.iter().filter(|c| tools::in_trouble(c)).count()));
             }
-            if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) {
+            if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) && !(ctx.cfg["_one_shot"].as_bool() == Some(true) && learn_later(ctx, text, &a, &chat.trace)) {
                 let _t = timing::span("post-turn: learn (weak model)");
                 for id in tools::learn(ctx, text, &a) {
                     note(&format!("learned: {}", id));
@@ -2228,6 +2354,46 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
         }
         Err(e) => { screen.abort(&mut std::io::stdout()); loom::warn(&e); false }
     }
+}
+
+/// `penelope ask` hands what is to be learned to a process of its own: the answer is out, and the weaker model took 3.8
+/// seconds (median) after it. False when no model is needed or nothing was started, then the caller learns itself.
+fn learn_later(ctx: &config::Ctx, request: &str, answer: &str, trace: &[tools::Call]) -> bool {
+    if !tools::learns_with_a_model(request, trace) {
+        return false;
+    }
+    let Ok(exe) = platform::self_exe() else { return false };
+    let file = ctx.root.join(format!("learn-{}.json", std::process::id()));
+    if std::fs::write(&file, serde_json::json!({"request": request, "answer": answer, "trace": trace}).to_string()).is_err() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("learn-turn").arg(&file).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    if cmd.spawn().is_err() {
+        let _ = std::fs::remove_file(&file);
+        return false;
+    }
+    true
+}
+
+/// The other end of `learn_later`: reads the file, removes it and learns. The notes land in the memory of the project.
+fn learn_turn(ctx: &config::Ctx, file: &str) {
+    let path = std::path::Path::new(file);
+    let ours = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("learn-") && n.ends_with(".json"));
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    if !ours { return; }
+    let _ = std::fs::remove_file(path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let request = v["request"].as_str().unwrap_or("");
+    let trace: Vec<tools::Call> = serde_json::from_value(v["trace"].clone()).unwrap_or_default();
+    tools::learn(ctx, request, v["answer"].as_str().unwrap_or(""));
+    tools::learn_tools(ctx, request, &trace);
+    tools::consolidate(ctx, &[request.to_string()]);
 }
 
 fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {
@@ -2417,7 +2583,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         "orchestrate" if !rest.is_empty() => {
             let spec = agents::parse(rest).unwrap_or_else(|_| agents::Spec { name: "orchestrator".into(), role: "orchestrator".into(),
                 thinking: "high".into(), goal: rest.to_string(), max_sub_agents: 3, max_parallel: 2, max_steps: 12,
-                budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() });
+                budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new(), ..agents::Spec::default() });
             let _ = agents::save(ctx, &spec);
             match agents::run(ctx, &spec) {
                 Ok(text) => println!("{}", text),
@@ -2669,7 +2835,7 @@ fn format_agents_table(ctx: &config::Ctx) -> String {
     out
 }
 
-/// Parses `penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]`
+/// Parses `penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]`
 /// and stores the validated agent in `.penelope/agents.json` (plus standing goal in its `memory.md`).
 fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
     let mut name: Option<String> = None;
@@ -2677,11 +2843,12 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
     let mut thinking = "high".to_string();
     let mut model = String::new();
     let mut goal = String::new();
+    let mut folder = String::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--role" | "--thinking" | "--model" | "--goal" => {
+            "--role" | "--thinking" | "--model" | "--goal" | "--folder" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(format!("missing value for {}", a));
                 };
@@ -2690,12 +2857,13 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
                     "--thinking" => thinking = val.clone(),
                     "--model" => model = val.clone(),
                     "--goal" => goal = val.clone(),
+                    "--folder" => folder = val.clone(),
                     _ => {}
                 }
                 i += 2;
             }
             "--help" | "-h" => {
-                return Err("usage: penelope agents new NAME [--role orchestrator|lead|worker|judge] [--thinking max|high|medium|low] [--model MODEL] [--goal TEXT]".to_string());
+                return Err("usage: penelope agents new NAME [--role orchestrator|lead|worker|judge] [--thinking max|high|medium|low] [--model MODEL] [--folder DIR] [--goal TEXT]".to_string());
             }
             flag if flag.starts_with("--") => {
                 return Err(format!("unknown flag '{}' for `penelope agents new`", flag));
@@ -2705,12 +2873,12 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
                 i += 1;
             }
             extra => {
-                return Err(format!("unexpected argument '{}' (usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT])", extra));
+                return Err(format!("unexpected argument '{}' (usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT])", extra));
             }
         }
     }
     let Some(name) = name.filter(|n| !n.is_empty()) else {
-        return Err("usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]".to_string());
+        return Err("usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]".to_string());
     };
     if agents::entry(ctx, &name).is_some() {
         return Err(format!("NOT created. An agent named ${} exists.", name));
@@ -2727,7 +2895,13 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
         parts.push(format!("goal=\"{}\"", esc(goal.trim())));
     }
     let spec = agents::parse(&format!("${}({})", name, parts.join(",")))?;
+    if !folder.trim().is_empty() && !penelope_core::files::resolve(folder.trim(), "").is_dir() {
+        return Err(format!("NOT created. {} is no folder.", folder.trim()));
+    }
     agents::save(ctx, &spec)?;
+    if !folder.trim().is_empty() {
+        agents::set_workspace(ctx, &spec.name, &folder, None)?;
+    }
     if !spec.goal.is_empty() {
         let dir = penelope_core::agentchat::agent_dir(ctx, &spec.name);
         let _ = std::fs::create_dir_all(&dir);
@@ -2761,7 +2935,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits", "temp",
+    "brain", "vault", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits", "temp",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "bot", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
     "triangle", "thalamos", "design", "doctor", "status", "help", "version",
@@ -3020,6 +3194,7 @@ mod reports_tests {
     fn under_the_desktop_the_cli_never_asks_and_reads_the_stored_answer() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = home("desktop");
+        let before = std::env::var_os("PENELOPE_HOME");
         std::env::set_var("PENELOPE_HOME", &dir);
         std::env::remove_var("PENELOPE_REPORTS");
         std::env::set_var("PENELOPE_DESKTOP", "1");
@@ -3032,7 +3207,7 @@ mod reports_tests {
         std::fs::write(dir.join("config.json"), r#"{"reports": "on"}"#).unwrap();
         assert_eq!(reports::mode(&ctx), reports::Mode::On, "the answer of the Desktop is read");
         std::env::remove_var("PENELOPE_DESKTOP");
-        std::env::remove_var("PENELOPE_HOME");
+        match before { Some(v) => std::env::set_var("PENELOPE_HOME", v), None => std::env::remove_var("PENELOPE_HOME") } // else the next test works in the real folder
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3040,6 +3215,7 @@ mod reports_tests {
     fn the_command_toggles_shows_and_off_deletes_the_queue() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = home("cmd");
+        let before = std::env::var_os("PENELOPE_HOME");
         std::env::set_var("PENELOPE_HOME", &dir);
         std::env::remove_var("PENELOPE_REPORTS");
         let mut ctx = ctx_in(&dir);
@@ -3056,7 +3232,7 @@ mod reports_tests {
         assert_eq!(reports::mode(&ctx), reports::Mode::On);
         assert!(reports::cli(&mut ctx, &["bogus".to_string()]).is_err());
         assert!(HELP.contains("penelope reports on|off|status|show"));
-        std::env::remove_var("PENELOPE_HOME");
+        match before { Some(v) => std::env::set_var("PENELOPE_HOME", v), None => std::env::remove_var("PENELOPE_HOME") } // else the next test works in the real folder
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3088,6 +3264,11 @@ mod reports_tests {
         let mem = std::fs::read_to_string(penelope_core::agentchat::agent_dir(&ctx, "lumi").join("memory.md")).unwrap();
         assert!(mem.contains("Standing goal: Review codebase cleanly"), "{}", mem);
         assert!(agents_new_cli(&ctx, &["lumi".into()]).unwrap_err().contains("exists"));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(agents_new_cli(&ctx, &["nia".into(), "--folder".into(), work.join("gone").display().to_string()]).unwrap_err().contains("is no folder"));
+        agents_new_cli(&ctx, &["nia".into(), "--folder".into(), work.display().to_string()]).unwrap();
+        assert!(agents::entry(&ctx, "nia").unwrap()["workspace_dir"].as_str().unwrap().ends_with("work"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

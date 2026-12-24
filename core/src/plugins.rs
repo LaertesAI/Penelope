@@ -2549,35 +2549,50 @@ pub fn skill_index_compact(ctx: &Ctx) -> String {
 /// Up to this many plugin skills the index names them all; above it, one line with the count stands for them.
 const PLUGIN_NAMES_MAX: usize = 40;
 
-/// The skills (learned + plugins) whose name or description share words with the request, best first.
-pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String {
-    let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(String::from).collect();
-    if words.is_empty() {
-        return String::new();
-    }
+/// The skills (learned + plugins) that fit the request, best first. A word counts by how rare it is among the skills:
+/// with 661 of them `make`, `build` or `file` stand in every tenth description and say nothing. A skill is named only
+/// when a rare word meets its name, or two rare words meet its description; a wrong hint costs a call and its tokens.
+pub fn skill_matches(ctx: &Ctx, request: &str, max: usize) -> String { skills_near(ctx, request, max, 1.5) }
+
+/// `least` is the score a skill needs. A guessed name gets every skill that shares a word with it.
+fn skills_near(ctx: &Ctx, request: &str, max: usize, least: f64) -> String {
+    let split = |t: &str| -> Vec<String> {
+        t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(String::from).collect()
+    };
+    let mut words = split(request);
+    words.sort();
+    words.dedup();
+    if words.is_empty() || max == 0 { return String::new(); }
+    // name, words of the name, words of the description, line
+    let mut all: Vec<(Vec<String>, Vec<String>, String)> = crate::skills::list(ctx).into_iter()
+        .map(|(n, d)| (split(&n), split(&d), format!("- {}: {} (learned)\n", n, d.chars().take(90).collect::<String>()))).collect();
     let reg = active(ctx);
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    for (name, description) in crate::skills::list(ctx) {
-        let hay = format!("{} {}", name, description).to_lowercase();
-        let score: usize = words.iter().map(|w| if name.to_lowercase().contains(w.as_str()) { 3 } else if hay.contains(w.as_str()) { 1 } else { 0 }).sum();
-        if score > 0 {
-            scored.push((score + 1, format!("- {}: {} (learned)\n", name, description.chars().take(90).collect::<String>())));
+    for p in reg["plugins"].as_array().into_iter().flatten() {
+        for s in p["skills"].as_array().into_iter().flatten() {
+            let (n, d) = (s["name"].as_str().unwrap_or("?"), s["description"].as_str().unwrap_or(""));
+            all.push((split(n), split(d), format!("- {}: {}\n", n, d.chars().take(90).collect::<String>())));
         }
     }
-    for p in reg["plugins"].as_array().unwrap() {
-        for s in p["skills"].as_array().unwrap() {
-            let name = s["name"].as_str().unwrap_or("?");
-            let description = s["description"].as_str().unwrap_or("");
-            let hay = format!("{} {}", name, description).to_lowercase();
-            let score: usize = words.iter().map(|w| if name.to_lowercase().contains(w.as_str()) { 3 } else if hay.contains(w.as_str()) { 1 } else { 0 }).sum();
-            if score > 0 {
-                scored.push((score, format!("- {}: {}\n", name, description.chars().take(90).collect::<String>())));
-            }
-        }
-    }
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    scored.into_iter().take(max).map(|(_, line)| line).collect()
+    // `forms` meets `form`, `tabelle` meets `tabellen`: the longer one goes on at most 2 characters, from 4 on.
+    let same = |a: &str, b: &str| a == b || (a.len().min(b.len()) >= 4 && a.len().abs_diff(b.len()) <= 2 && (a.starts_with(b) || b.starts_with(a)));
+    let has = |list: &[String], w: &str| list.iter().any(|x| same(x, w));
+    let total = all.len().max(1) as f64;
+    // 1 for a word in one skill only, 0 for a word in a tenth of them or more.
+    let rare = |w: &str| -> f64 {
+        let n = all.iter().filter(|(name, text, _)| has(name, w) || has(text, w)).count() as f64;
+        if n == 0.0 || (COMMON.contains(&w) && least > 0.0) { 0.0 } else if total < 20.0 { 1.0 } else { ((total / 10.0 / n).ln() / (total / 10.0).ln()).clamp(if least > 0.0 { 0.0 } else { 0.01 }, 1.0) }
+    };
+    let weight: Vec<(String, f64)> = words.into_iter().map(|w| { let r = rare(&w); (w, r) }).filter(|(_, r)| *r > 0.0).collect();
+    let mut scored: Vec<(f64, &String)> = all.iter().filter_map(|(name, text, line)| {
+        let score: f64 = weight.iter().map(|(w, r)| if has(name, w) { 3.0 * r } else if w.chars().count() > 3 && has(text, w) { *r } else { 0.0 }).sum();
+        (score > 0.0 && score >= least).then_some((score, line))
+    }).collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(max).map(|(_, line)| line.as_str()).collect()
 }
+
+/// Words that say nothing about a skill.
+const COMMON: &[&str] = &["the", "and", "for", "you", "can", "all", "one", "not", "but", "how", "why", "der", "die", "das", "und", "mit", "für", "ein", "ist", "was", "wie", "mir", "den", "dem", "des", "von", "auf", "aus", "bei", "new", "neu", "use", "add", "get", "set", "run", "this", "that", "with", "from", "into", "when", "what", "make", "please", "build", "file", "files", "write", "user", "eine", "einen", "bitte", "nicht", "oder", "wenn", "auch", "mach", "alle", "code", "test", "tests"];
 
 /// Installed plugins that are currently disabled (`allow == false`) yet match keywords in the request.
 pub fn disabled_matches(ctx: &Ctx, request: &str, max: usize) -> Vec<Entry> {
@@ -2632,7 +2647,7 @@ pub fn skill_body(ctx: &Ctx, name: &str) -> String {
             }
         }
     }
-    let near = skill_matches(ctx, &name.replace(['-', '_', ':'], " "), 8);
+    let near = skills_near(ctx, &name.replace(['-', '_', ':'], " "), 8, 0.0);
     if near.is_empty() { format!("no skill named {}", name) } else { format!("no skill named {}. Skills that come close:\n{}", name, near) }
 }
 
@@ -3086,6 +3101,7 @@ mod tests {
         let index = skill_index_compact(&ctx);
         assert!(index.contains(&format!("{} skills of plugins are installed", PLUGIN_NAMES_MAX + 2)) && !index.contains("extra-07") && !index.contains("pdf-forms"), "{}", index);
         assert!(index.len() < 200, "{} chars", index.len());
+        assert_eq!(skill_matches(&ctx, "Write the extra file, build it and make the skill better", 5), "", "words of every second skill name none");
         let near = skill_matches(&ctx, "please fill the PDF form for me", 5);
         assert!(near.contains("pdf-forms: Fill in") && !near.contains("canvas-art"), "{}", near);
         assert!(skill_body(&ctx, "pdf form").contains("Skills that come close") && skill_body(&ctx, "pdf form").contains("pdf-forms"));

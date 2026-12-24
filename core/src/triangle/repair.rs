@@ -130,7 +130,7 @@ pub struct SlotLocalOutcome {
 }
 
 /// Resolves a project-local Python interpreter (`.venv/bin/python`, `venv/bin/python`, etc.)
-/// before falling back to system `python3`.
+/// before falling back to the Python of the system.
 pub fn resolve_python_bin(work_root: &Path) -> String {
     let mut cur = Some(work_root.to_path_buf());
     for _ in 0..4 {
@@ -150,7 +150,7 @@ pub fn resolve_python_bin(work_root: &Path) -> String {
         }
         cur = dir.parent().map(Path::to_path_buf);
     }
-    "python3".to_string()
+    crate::platform::PYTHON.to_string()
 }
 
 fn django_bootstrap_prefix(work_root: &Path) -> String {

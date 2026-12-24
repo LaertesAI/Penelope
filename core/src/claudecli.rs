@@ -44,6 +44,12 @@ pub fn streaming(cfg: &Value) -> bool {
 /// Flags that keep the child away from the Claude Code setup of the person: the user settings (hooks of other tools
 /// that run at the start and the end of every turn, enabled plugins) and the skills and commands of that setup, which
 /// Penelope offers by itself. Project and local settings still load. Config `claude.user_settings: true` loads all.
+/// The flag that carries Penelope's rules. They replace the prompt of the claude program, which describes tools that are
+/// switched off here (6,500 tokens per session). With `claude.user_settings` the program keeps its own prompt in front.
+pub fn system_flag() -> &'static str {
+    if USER_SETTINGS.load(Ordering::SeqCst) { "--append-system-prompt" } else { "--system-prompt" }
+}
+
 pub fn isolation_flags(cfg: &Value) -> Vec<String> {
     if cfg["claude"]["user_settings"].as_bool().unwrap_or_else(|| USER_SETTINGS.load(Ordering::SeqCst)) {
         return Vec::new();
@@ -68,7 +74,19 @@ pub fn command(cfg: &Value) -> Command {
 pub fn print_command(cfg: &Value) -> Command {
     let mut cmd = command(cfg);
     cmd.args(isolation_flags(cfg));
+    if cfg["_one_shot"].as_bool() == Some(true) {
+        keep_for_minutes(&mut cmd);
+    }
     cmd
+}
+
+/// A run that nobody comes back to: `penelope ask`, a scout, an agent step. The claude command keeps its cache for an hour
+/// and pays twice the input price for every write; five minutes cost 1.25 times. A chat keeps the hour, because the
+/// person often answers later than five minutes. A choice in the person's environment stays.
+pub fn keep_for_minutes(cmd: &mut Command) {
+    if ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"].iter().all(|v| std::env::var_os(v).is_none()) {
+        cmd.env("FORCE_PROMPT_CACHING_5M", "1");
+    }
 }
 
 /// 128 random bits as hex, from the keys the standard library seeds per process and the clock. For a secret that two
@@ -94,6 +112,12 @@ pub fn scrub(cmd: &mut Command) {
     // arrives (about 2 seconds). Penelope does not show it, so the cheap local rule does the job.
     if std::env::var_os("CLAUDE_CODE_CLASSIFIER_SUMMARY").is_none() {
         cmd.env("CLAUDE_CODE_CLASSIFIER_SUMMARY", "0");
+    }
+    // Penelope brings its own rules, memory and git notes. The program's own copies cost 9,000 tokens per session.
+    if !USER_SETTINGS.load(Ordering::SeqCst) {
+        for var in ["CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"] {
+            cmd.env(var, "1");
+        }
     }           // a child of Penelope is no child of a Claude Code session
 }
 
@@ -138,6 +162,7 @@ impl Stream {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);                 // the MCP servers of the process share the group and leave with it
+            cmd.env(OWNER_ENV, std::process::id().to_string());
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| format!("cannot start the claude command: {}. Install Claude Code or switch to an API key with 'penelope setup' or '/providers'.", e))?;
@@ -240,6 +265,28 @@ pub fn list_models(cfg: &Value, wait: Duration) -> Result<Vec<Value>, String> {
     }
 }
 
+/// The process that reads the answers. Its MCP server ends the group when that process is gone (`mcp::serve`): a killed
+/// window would otherwise leave a claude command that works and spends for nobody.
+pub const OWNER_ENV: &str = "PENELOPE_OWNER_PID";
+
+/// Run by the MCP server: ends the group it shares with its claude command once the owner is gone.
+pub fn watch_owner() {
+    let Some(owner) = std::env::var(OWNER_ENV).ok().and_then(|p| p.trim().parse::<u64>().ok()) else { return };
+    std::env::remove_var(OWNER_ENV);             // the claude commands this server starts have an owner of their own
+    if !crate::platform::process_alive(owner, "penelope") { return; }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if !crate::platform::process_alive(owner, "penelope") {
+            // A command of the run tool has a process group of its own: its watcher ends it within half a second.
+            crate::tools::OWNER_GONE.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(500));
+            #[cfg(unix)]
+            { let _ = Command::new("kill").args(["-TERM", "0"]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+            std::process::exit(0);
+        }
+    });
+}
+
 /// Ends a whole process group: the claude command and the MCP servers it started.
 fn kill_group(pid: u32) {
     #[cfg(unix)]
@@ -275,6 +322,14 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_nobody_comes_back_to_keeps_its_cache_for_minutes_and_a_chat_for_an_hour() {
+        let short = |cfg: Value| print_command(&cfg).get_envs().any(|(k, v)| k == "FORCE_PROMPT_CACHING_5M" && v.is_some());
+        let chosen = ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"].iter().any(|v| std::env::var_os(v).is_some());
+        assert_eq!(short(json!({"_one_shot": true})), !chosen);
+        assert!(!short(json!({})) && !short(Value::Null), "a chat keeps the hour");
+    }
 
     #[test]
     fn the_key_variables_are_removed_from_the_child() {

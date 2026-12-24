@@ -1299,11 +1299,13 @@ dependencies = [
 name = "penelope-core"
 version = "0.13.5"
 dependencies = [
+ "base64",
  "flate2",
  "jsonschema",
  "laertes-pii",
  "regex",
  "rhai",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

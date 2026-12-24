@@ -64,6 +64,7 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     }
     let origin = crate::ask::origin();
     if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
+    if let Some(run) = ctx.cfg["_run_id"].as_str() { env[crate::agentlive::NOTE_ENV] = json!(run); }
     // The permissions, mode and session of the caller travel to the MCP child, so a factory's narrowing holds there.
     for (k, v) in crate::modes::env_for(ctx) {
         env[k] = json!(v);
@@ -75,7 +76,8 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     let allowed: Vec<String> = TOOLS.iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = SYSTEM.to_string();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", task, "--output-format", "json", "--model", model(ctx)["model"].as_str().unwrap_or("haiku"), "--append-system-prompt", &system,
+    crate::claudecli::keep_for_minutes(&mut cmd);
+    cmd.args(["-p", task, "--output-format", "json", "--model", model(ctx)["model"].as_str().unwrap_or("haiku"), crate::claudecli::system_flag(), &system,
               "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model(ctx)) {
         cmd.args(["--effort", level]);
@@ -207,12 +209,37 @@ fn session_grant_key(ctx: &Ctx) -> String {
     format!("{}::{}", ctx.root.to_string_lossy(), sess)
 }
 
-/// Asks once per session whether Penelope's Scouts may run the requested research/lookup tasks.
-/// Preserves silent headless tests and background evals where no interactive channel is available.
+fn task_wants_web(task: &str) -> bool {
+    let low = task.to_ascii_lowercase();
+    if low.contains("no web") || low.contains("ohne web") {
+        return false;
+    }
+    ["http://", "https://", "www.", "web_search", "website", "internet", "online ", "duckduckgo", "google"]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
+/// Asks once per session before external/web scout research (or when `scout.confirm` is explicitly `true`).
+/// Strictly local read-only lookups inside the active project run without blocking on a modal dialog so
+/// Penelope keeps using cheap scouts instead of falling back to expensive main-model reads.
 pub fn confirm_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
+    let force_confirm = ctx.cfg["scout"]["confirm"].as_bool() == Some(true);
+    let any_web = tasks.iter().any(|t| task_wants_web(t));
+    if inside() || ctx.cfg["scout"]["confirm"].as_bool() == Some(false) || (!force_confirm && !any_web) {
+        return Ok(());
+    }
+    confirm_session_prompt(ctx, tasks, cwd)
+}
+
+/// Always confirms once per session for web scouts (unless `scout.confirm == false`).
+pub fn confirm_web_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
     if inside() || ctx.cfg["scout"]["confirm"].as_bool() == Some(false) {
         return Ok(());
     }
+    confirm_session_prompt(ctx, tasks, cwd)
+}
+
+fn confirm_session_prompt(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
     let key = session_grant_key(ctx);
     {
         let grants = SCOUT_SESSION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,7 +283,7 @@ pub fn confirm_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), Str
         cwd: eff_cwd,
     };
     let reply = match target {
-        crate::ask::Where::Dialog => crate::ask::ask_questions(&[q], 120),
+        crate::ask::Where::Dialog => crate::ask::ask_questions(&[q], 30),
         crate::ask::Where::Terminal => crate::ask::ask_terminal(&[q]),
         crate::ask::Where::Nowhere => return Ok(()),
     };
@@ -264,7 +291,9 @@ pub fn confirm_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), Str
         crate::ask::Reply::Answers(a) => a.first().and_then(|x| x.labels.first()).cloned().unwrap_or_default(),
         crate::ask::Reply::Text(t) => t,
         crate::ask::Reply::Nobody => return Ok(()),
-        crate::ask::Reply::Closed | crate::ask::Reply::TimedOut(_) => "Ohne Scouts direkt erledigen".to_string(),
+        crate::ask::Reply::Closed => "Ohne Scouts direkt erledigen".to_string(),
+        // Nobody answered. The lead may read the same pages itself, so the cheaper scout does it, this once.
+        crate::ask::Reply::TimedOut(_) => "Einmalig erlauben".to_string(),
     };
     let lc = chosen.trim().to_lowercase();
     if lc.contains("sitzung") || lc == "always" {
@@ -373,7 +402,8 @@ struct Spent {
 ///
 /// `seed` is what an earlier attempt found. It goes into the first message, so a model that takes over does not read the
 /// same files again.
-fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize, seed: &str) -> (Result<Report, String>, Spent) {
+fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps: usize, seed: &str,
+                  sink: &std::cell::RefCell<crate::agentlive::StepSink>) -> (Result<Report, String>, Spent) {
     let eff_cwd = resolve_scout_cwd(ctx, cwd);
     let mut prompt_task = if eff_cwd.is_empty() {
         task.to_string()
@@ -444,7 +474,9 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
                             failed_calls.borrow_mut().push((call.name.clone(), msg.clone()));
                             return (msg, false);
                         }
+                        sink.borrow_mut().tool_start(&call.id, &call.name, &args.to_string().chars().take(200).collect::<String>());
                         let res = crate::tools::dispatch_retry(ctx, "scout", &call.name, &args);
+                        sink.borrow_mut().tool_end(&call.id, res.1, &res.0);
                         total_tool_chars.set(total_tool_chars.get().saturating_add(res.0.len()));
                         if res.1 {
                             if !res.0.trim().is_empty() {
@@ -453,9 +485,9 @@ fn api_with_model(ctx: &Ctx, model_cfg: &Value, task: &str, cwd: &str, max_steps
                         } else {
                             failed_calls.borrow_mut().push((call.name.clone(), res.0.clone()));
                         }
-                        res
+                        (crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), res.0), res.1)
                     },
-                    &mut |_| {},
+                    &mut |piece: &str| sink.borrow_mut().text_piece(piece),
                 )
             })
         };
@@ -595,8 +627,18 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     let start = std::time::Instant::now();
     let mut used_model_name = primary["model"].as_str().unwrap_or("?").to_string();
     let primary_is_api = crate::llm::is_api(primary["kind"].as_str().unwrap_or("claude-cli"));
+    // The journal of this lookup, so the person can watch it and send it a note (agentlive).
+    let journal = crate::agentlive::Journal::start(ctx, "scout", None, json!({
+        "role": "scout", "model": primary["model"].as_str().unwrap_or(""), "provider": crate::agentlive::provider_of(primary),
+        "goal": task, "folder": resolve_scout_cwd(ctx, cwd)
+    }));
+    let mut watched = ctx.clone();
+    watched.cfg["_run_id"] = journal.as_ref().map(|j| json!(j.run_id())).unwrap_or(Value::Null);
+    let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal.clone(), "scout", "scout", primary));
+    let before = crate::cost::total_eur(ctx);
+    let ctx = &watched;
     let (mut result, spent) = if primary_is_api {
-        api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "")
+        api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "", &sink)
     } else {
         (claude(ctx, &task, cwd), Spent::default())
     };
@@ -611,7 +653,8 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
         // The main model starts with the digest of what the weaker scout read. The tokens of the weaker attempt were booked
         // nowhere before: only the report that is kept was.
         let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
-        let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest);
+        sink.borrow_mut().set_model(&ctx.cfg["main"]);
+        let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
         match escalated {
             Ok(r_main) => {
                 crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
@@ -631,6 +674,10 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
         Ok(r) => {
             crate::delegate::note_scout(ctx, &task, !crate::delegate::classify(&task, &r.text).is_some());
             crate::cost::record(ctx, "scout", &used_model_name, r.tokens_in, r.tokens_out);
+            if let Some(j) = &journal {
+                sink.borrow_mut().usage(r.tokens_in, r.tokens_out);
+                j.done("done", &crate::tools::guard(ctx, &r.text), (crate::cost::total_eur(ctx) - before).max(0.0));
+            }
             bump_stats(ctx, |e| {
                 *e = json!({"tasks": e["tasks"].as_u64().unwrap_or(0) + 1, "failed": e["failed"].as_u64().unwrap_or(0),
                             "steps": e["steps"].as_u64().unwrap_or(0) + r.steps,
@@ -641,6 +688,9 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
                     cut_lines(&crate::tools::guard(ctx, &r.text), REPORT_LINES))
         }
         Err(e) => {
+            if let Some(j) = &journal {
+                j.done("failed", &e, (crate::cost::total_eur(ctx) - before).max(0.0));
+            }
             crate::delegate::note_scout(ctx, &task, false);
             bump_stats(ctx, |s| s["failed"] = json!(s["failed"].as_u64().unwrap_or(0) + 1));
             format!("the scout failed: {}", e)
@@ -765,6 +815,46 @@ mod tests {
         assert_eq!(weak_seen.lock().unwrap().len(), 2, "cliffhanger triggered continuation pass");
         assert!(confirm_session(&ctx, &["Test".to_string()], "").is_ok());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scout_writes_its_journal_under_the_call_and_reads_a_note_before_its_next_step() {
+        let dir = std::env::temp_dir().join(format!("penelope-scout-journal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        fs::write(dir.join("README.md"), "# Demo").unwrap();
+        let (addr, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"README.md\"}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "README.md: one line, # Demo (1 file checked)."}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5}}).to_string()),
+        ]);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["weak"] = json!({"kind": "openai", "base_url": format!("{}/v1", addr), "model": "weak-scout", "api_key_env": ""});
+        // The note is there before the first step: it goes along with the result of the first tool call.
+        let _call = crate::agentlive::call_begin(&ctx, "call_s1");
+        let watched = ctx.clone();
+        let steerer = std::thread::spawn(move || {
+            for _ in 0..500 {
+                if crate::agentlive::steer(&watched, "call_s1", "also name the license").is_ok() { return true; }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            false
+        });
+        let report = run_confirmed(&ctx, "Check README.md", "");
+        let steered = steerer.join().unwrap();
+        assert!(report.contains("# Demo"), "{report}");
+        let live = crate::agentlive::read(&ctx, "call_s1");
+        assert_eq!((live["agent"].as_str(), live["state"].as_str()), (Some("scout"), Some("done")), "{live}");
+        assert!(live["steps"].as_array().unwrap().iter().any(|s| s["tool"] == json!("read")), "{live}");
+        if steered {
+            let second = seen.lock().unwrap()[1].body.to_string();
+            let run = live["run_id"].as_str().unwrap();
+            let left = crate::agentlive::dir(&ctx).join(format!("{run}.note")).is_file();
+            assert!(left || second.contains("also name the license"), "{second}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

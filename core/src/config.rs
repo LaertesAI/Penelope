@@ -351,7 +351,8 @@ fn load_in(root: &Path, home: &Path) -> Ctx {
     }
     settle_policies(&mut cfg, std::env::var("PENELOPE_RUN_POLICY").ok().as_deref(), std::env::var("PENELOPE_EDIT_POLICY").ok().as_deref());
     crate::i18n::configure(&cfg);
-    let ctx = Ctx { root: root.to_path_buf(), cfg };
+    let mut ctx = Ctx { root: root.to_path_buf(), cfg };
+    crate::workers::settle(&mut ctx);
     crate::policy::configure(&ctx);
     crate::reports::configure(&ctx);
     ctx
@@ -398,7 +399,7 @@ pub fn save_paths(ctx: &Ctx, paths: &[&[&str]]) -> Result<(), String> {
         if !reachable { continue; }
         let leaf = p[p.len() - 1];
         if let Some(obj) = at.as_object_mut() {
-            if found { obj.insert(leaf.to_string(), from.clone()); } else { obj.remove(leaf); }
+            if found { obj.insert(leaf.to_string(), crate::workers::stored(from)); } else { obj.remove(leaf); }
         }
     }
     if let Some(obj) = disk.as_object_mut() {
@@ -586,7 +587,7 @@ mod state_dir_tests {
         assert!(!seed_from(&home.join("config.json"), &project), "an existing project config stays");
         let ctx = load(&project);
         assert_eq!(ctx.cfg["main"]["model"], "deepseek-v4.1-flash");
-        assert_eq!(ctx.cfg["weak"]["model"], "haiku", "defaults fill what the home file leaves out");
+        assert_eq!(ctx.cfg["weak"]["auto"], true, "the small model picks itself until the person names one: {}", ctx.cfg["weak"]);
         assert!(!seed_from(&base.join("missing.json"), &base.join("other/.penelope")));
         let _ = fs::remove_dir_all(&base);
     }

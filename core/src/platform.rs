@@ -31,6 +31,8 @@ pub fn home_str() -> String {
 pub fn penelope_home() -> PathBuf {
     match std::env::var("PENELOPE_HOME") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        // A test never works in the real folder: tests of this crate drop the variable, and others then wrote there.
+        _ if cfg!(test) => std::env::temp_dir().join(format!("penelope-testhome-{}", std::process::id())).join(".penelope"),
         _ => home().join(".penelope"),
     }
 }
@@ -115,6 +117,9 @@ pub fn slash_path(rel: &std::path::Path) -> String {
     let text = rel.to_string_lossy();
     if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
 }
+
+/// The name of the Python command: the installer for Windows brings `python`, Linux and macOS have `python3`.
+pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 /// One word for the line of `shell`: single quotes for sh, double quotes for cmd.
 ///

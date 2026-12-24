@@ -220,8 +220,10 @@ fn input_box(f: &mut Frame, app: &App, x: u16, bottom: u16, w: u16, top_limit: u
     let meta = bottom - 1;
     let mut cx = x + 2;
     if !app.ui.hidden("composer.meta") {
-        for (text, style) in [(app.ui.label("composer.meta", "Penelope").to_string(), bold(CLAY).bg(col(NIGHT))), (format!("  {}", main), on(PAPER, NIGHT)),
-                              (format!(" {}", kind), on(DIM, NIGHT)), (format!("  ·  weaker {}", weak), on(DIM, NIGHT))] {
+        // the footer names the main model; the box does it only when a mod hides the footer
+        let footer_gone = app.ui.hidden("footer");
+        for (text, style) in [(app.ui.label("composer.meta", "Penelope").to_string(), bold(CLAY).bg(col(NIGHT))), (if footer_gone { format!("  {}", main) } else { String::new() }, on(PAPER, NIGHT)),
+                              (if footer_gone { format!(" {}", kind) } else { String::new() }, on(DIM, NIGHT)), (format!("  ·  weaker {}", weak), on(DIM, NIGHT))] {
             put(f, rect, cx, meta, &text, style);
             cx += width(&text) as u16;
         }
@@ -280,24 +282,15 @@ fn hints(f: &mut Frame, app: &App, area: Rect) {
         };
         put(f, area, area.x + 2, area.y, &text, fg(colour));
         used = width(&text) + 4;
-    } else if let Some(since) = app.busy {
-        let working = app.mood() == Mood::Working;
-        let est_tok = app.live_chars / 4;
-        let tok_part = if est_tok > 0 { format!(" · ~{} tok", num(est_tok)) } else { String::new() };
-        let text = format!(
-            "{} {} {}s{}",
-            spinner(app),
-            if working { "a tool runs" } else { "Penelope thinks" },
-            since.elapsed().as_secs(),
-            tok_part
-        );
-        put(f, area, area.x + 2, area.y, &text, fg(SEA));
-        put(f, area, area.x + 4 + width(&text) as u16, area.y, "esc stops", fg(DIM));
-        used = width(&text) + 15;
-    } else if app.learning {
-        let text = format!("{} the weaker model looks for rules to keep", spinner(app));
+    } else if let Some(since) = app.busy.filter(|_| !loom_shown(app) || app.scroll > 0) {
+        // the loom is out of sight: a still line stands in for it
+        let text = format!("{}s{} · esc stops", since.elapsed().as_secs(), live_tokens(app));
         put(f, area, area.x + 2, area.y, &text, fg(DIM));
         used = width(&text) + 4;
+    } else if app.learning && app.busy.is_none() {
+        let text = "the weaker model looks for rules to keep";
+        put(f, area, area.x + 2, area.y, text, fg(DIM));
+        used = width(text) + 4;
     }
     if app.ui.hidden("hints") {
         return;
@@ -596,13 +589,26 @@ fn transcript(app: &App, w: usize) -> Vec<Line<'static>> {
             out.extend(render_item(app, idx, item, w));
         }
     }
-    if let Some(since) = app.busy.filter(|_| !app.streaming && !app.ui.hidden("transcript.loom")) {
+    if let Some(since) = app.busy.filter(|_| loom_shown(app)) {
         if !out.is_empty() && !app.ui.compact() {
             out.push(Line::default());
         }
         out.extend(loom(app, w, since.elapsed().as_secs()));
     }
     out
+}
+
+/// True while the transcript ends with the loom, the one moving sign of a busy turn.
+fn loom_shown(app: &App) -> bool {
+    app.busy.is_some() && !app.streaming && !app.ui.hidden("transcript.loom")
+}
+
+/// ` · ~120 tok` for the text of the running turn so far, empty before the first of it.
+fn live_tokens(app: &App) -> String {
+    match app.live_chars / 4 {
+        0 => String::new(),
+        n => format!(" · ~{} tok", num(n)),
+    }
 }
 
 /// What the loom says while the model works, one phase every three seconds.
@@ -668,7 +674,11 @@ pub fn loom(app: &App, w: usize, secs: u64) -> Vec<Line<'static>> {
         Look::Error => "a thread broke".to_string(),
         Look::Thinking => LOOM_PHASES[(secs / 3) as usize % LOOM_PHASES.len()].to_string(),
     };
-    let label = format!("  {} · {}s", phase, secs);
+    let mut label = format!("  {} · {}s{}", phase, secs, live_tokens(app));
+    // the hint goes first when the weave would get narrower than 12
+    if width(&label) + width(" · esc stops") + 2 + 12 <= w {
+        label.push_str(" · esc stops");
+    }
     let loom_w = w.saturating_sub(width(&label) + 2).max(12);
     let params = weave::Params { look, tick: app.tick, width: loom_w, steps: finished_steps(app), reduced: weave::reduced(&app.ctx.cfg), ascii: weave::ascii(&app.ctx.cfg) };
     let rows = weave::frame(&params);
@@ -715,9 +725,8 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
         y += ph + gap;
     }
     if !app.ui.hidden("sidebar.header") {
-        let state = if app.busy.is_some() { format!("{} {}", mood.name(), spinner(app)) } else { mood.name().to_string() };
         let name = app.ui.label("sidebar.header", "Penelope");
-        let rest = format!("{} {}", mood.face(), state);
+        let rest = format!("{} {}", mood.face(), mood.name());
         let total = width(name) + 1 + width(&rest);
         let left = area.x + (area.width.saturating_sub(total as u16)) / 2;
         put(f, inner, left, y, name, bold(PAPER).bg(col(NIGHT)));
@@ -739,7 +748,7 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
             "plugins" => ("EYES AND PLUGINS", plugin_rows(app)),
             _ => continue,
         };
-        if *id == "plan" && rows.is_empty() {
+        if rows.is_empty() {
             continue;
         }
         let collapsed = app.panel.is_collapsed(id);
@@ -864,9 +873,6 @@ fn is_subagent_call(name: &str) -> bool {
 
 fn cluster_rows(app: &App) -> Vec<Row> {
     let live: Vec<&super::runs::RunCard> = app.side.run_rows.iter().filter(|c| c.state == "running" && super::runs::is_background(&c.kind)).take(6).collect();
-    if live.is_empty() {
-        return vec![(String::new(), "none working".to_string(), DIM)];
-    }
     live.iter().map(|c| {
         let parts = if c.total > 0 { format!(" {}/{}", c.done, c.total) } else { String::new() };
         (String::new(), format!("{} {} · {}{} · {:.2} EUR", super::runs::icon(&c.kind), clip(&c.title, 24), c.phase, parts, c.eur), CLAY)
@@ -874,9 +880,6 @@ fn cluster_rows(app: &App) -> Vec<Row> {
 }
 
 fn session_rows(app: &App) -> Vec<Row> {
-    if app.side.session_rows.is_empty() {
-        return vec![(String::new(), "none stored yet".to_string(), DIM)];
-    }
     app.side.session_rows.iter().map(|(id, title)| {
         let current = app.session_id.as_deref() == Some(id.as_str());
         (String::new(), format!("{} {}", if current { "●" } else { "○" }, if title.is_empty() { "untitled" } else { title.as_str() }), if current { CLAY } else { PAPER })
@@ -902,12 +905,8 @@ fn token_rows(app: &App) -> Vec<Row> {
     };
     let last = (app.tokens.0.saturating_sub(app.turn_base.0), app.tokens.1.saturating_sub(app.turn_base.1));
     vec![
-        ("tokens".into(), format!("{} in · {} out", num(app.tokens.0), num(app.tokens.1)), PAPER),
-        ("turns".into(), format!("{} · {} tool calls", app.turns, app.tool_calls), PAPER),
-        ("session".into(), euro(app.tokens.0, app.tokens.1), SEA),
+        ("session".into(), format!("{} · {}", num(app.tokens.0 + app.tokens.1), euro(app.tokens.0, app.tokens.1)), SEA),
         ("last turn".into(), format!("{} · {}", num(last.0 + last.1), euro(last.0, last.1)), SEA),
-        ("folder".into(), app.side.cost.clone(), SEA),
-        ("mode".into(), format!("{} · {}", app.mode, penelope_core::mode::current(&app.ctx)), SEA),
     ]
 }
 
@@ -948,13 +947,16 @@ fn routed_rows(app: &App) -> Vec<Row> {
 }
 
 fn plugin_rows(app: &App) -> Vec<Row> {
-    vec![
+    let mut rows = vec![
         ("screen".into(), if app.side.screencodec { "● ScreenCodec".into() } else { "○ not installed".into() }, if app.side.screencodec { SEA } else { DIM }),
         ("cursor".into(), if app.side.cursor { "● own cursor".into() } else { "○ no cursor command".into() }, if app.side.cursor { SEA } else { DIM }),
         ("plugins".into(), format!("{}", app.side.plugins), PAPER),
-        ("clusters".into(), if app.side.clusters > 0 { format!("{} working", app.side.clusters) } else { "none working".to_string() }, if app.side.clusters > 0 { CLAY } else { DIM }),
         ("access".into(), penelope_core::access::current(&app.ctx.cfg).to_string(), PAPER),
-    ]
+    ];
+    if app.side.clusters > 0 {
+        rows.insert(3, ("clusters".into(), format!("{} working", app.side.clusters), CLAY));
+    }
+    rows
 }
 
 /// A dialog in the middle of `area`. Returns the inner rectangle below the title row.

@@ -73,7 +73,7 @@ impl Net for Live<'_> {
     }
 
     fn read(&self, url: &str, focus: &str) -> Option<(String, String)> {
-        let page = crate::scrape::fetch(self.ctx, url).ok()?;
+        let page = crate::scrape::fetch_cached(self.ctx, url).ok()?;
         let text = crate::deepresearch::select_text(&page.markdown, focus, PAGE_CHARS);
         Some((crate::tools::guard(self.ctx, &text), page.published))
     }
@@ -316,7 +316,7 @@ pub fn run(ctx: &Ctx, question: &str) -> String {
     if let Some(family) = crate::crew::family_of(&model) {
         return format!("the scout model is {} 1, a Laertes family in training. Choose a hosted model: penelope provider use NAME --role scout.", family);
     }
-    if let Err(refusal) = crate::scout::confirm_session(ctx, &[question.to_string()], "") { return refusal; }
+    if let Err(refusal) = crate::scout::confirm_web_session(ctx, &[question.to_string()], "") { return refusal; }
     let net = Live { ctx, model };
     let block = pipeline(&net, question);
     crate::tools::guard(ctx, &block)

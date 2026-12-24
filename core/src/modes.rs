@@ -48,27 +48,27 @@ pub fn what(name: &str) -> &'static str {
 
 const CHAT_TOOLS: &[&str] = &[
     "memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read",
-    "agent_create", "agent_configure", "team_create", "hand_off", "session_message", "mesh_request", "workflow_run",
+    "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run",
 ];
 
 const WORK_TOOLS: &[&str] = &[
     "read", "write", "edit", "unzip", "undo", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read",
-    "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search",
+    "web_search", "fetch", "research", "deep_research", "http_request", "scout", "scouts", "tool_search", "session_search", "sessions_list",
     "run", "run_detail", "plan", "ask_user", "skill", "clipboard", "mcp_servers", "mcp_call", "brief_check", "brief_put",
     "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message", "mcp_install", "plugin_install",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done", "screen", "cursor",
-    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "mesh_request", "workflow_run",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request", "workflow_run",
 ];
 
 const AGENTS_TOOLS: &[&str] = &[
     "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump", "cluster_respawn", "cluster_profile", "cluster_steer", "cluster_resume", "cluster_tail",
-    "agent", "agents_spawn", "scout", "scouts", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read", "session_search", "tool_search",
+    "agent", "agents_spawn", "scout", "scouts", "read", "find", "grep", "tree", "outline", "repo_map", "graph_locate", "nostos_fetch", "json_query", "regex_extract", "diff_handles", "handle_show", "attachment_read", "session_search", "sessions_list", "tool_search",
     "run_detail", "plan", "ask_user", "mcp_servers", "memory_go", "memory_note", "memory_forget", "memory_find", "memory_lookup", "memory_map", "hand_off", "session_message",
     "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install", "skill_new", "skill",
     "board_write", "board_read", "board_pin", "board_resolve", "board_send", "board_claim",
     "task_add", "task_list", "task_done",
-    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "mesh_request",
+    "agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "agent_set_model", "team_create", "team_add", "team_remove", "mesh_request",
 ];
 
 fn default_tools(name: &str) -> Vec<String> {
@@ -197,7 +197,7 @@ pub fn effective(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
     // Default edit_policy to "worktree" for code mode inside git repos unless explicitly overridden (P1.2).
     if out.cfg["edit_policy"].as_str() == Some("ask")
         && out.cfg["modes"][name]["edit_policy"].as_str() == Some("worktree")
-        && crate::isolated::project_dir(ctx).is_ok()
+        && crate::isolated::possible(ctx)
     {
         out.cfg["edit_policy"] = json!("worktree");
     }
@@ -272,20 +272,13 @@ pub fn env_for(ctx: &Ctx) -> Vec<(&'static str, String)> {
 /// What a mode adds to the system prompt.
 fn part(name: &str) -> &'static str {
     match name {
-        "work" => "Mode work: you handle tasks with documents, files, the web, deep research and attachments. Read before you change a file. \
-Use repo_map, graph_locate and nostos_fetch before shell searches, and memory_find/memory_map for stored knowledge. \
-Use research for a question and deep_research for a report with citations. Keep long results as attachments and read ranges of them. \
-Never use screen or screenshots for git or plain file tasks. \
-You do not edit a repository on your own: for code changes, tests or a pull request give the task to mode code with hand_off, and for a larger job to mode agents.",
-        "agents" => "Mode agents: you run clusters, factories and workflows. Use repo_map, graph_locate and memory_find before shell searches. \
-Before you create one, state the goal, the done criterion, the abort rule, \
-the budget and the rights; Penelope asks the person for every field that is still open and for a final yes. Report with the cluster ids. \
-For a change inside one repository without a plan give the task to mode code with hand_off.",
-        "code" => "Mode code: you work in a repository. Start with repo_map or graph_locate (<2 ms) and batch reads with nostos_fetch; never run blind ls/grep/find shell chains or inspect .penelope/ manually. \
-Read before you change a file, make small edits, run the tests after a change and hand the claim \
-and the command output to check. When Triangle is active, route function slots to telemach_code and multi-file builds to triangle_build. \
-Never use screen or screenshots for git or plain file tasks. Cost mode routing may run a turn on the weaker model. For a research report or documents give the task to mode work with hand_off, \
-for a long multi-part job to mode agents.",
+        "work" => "Mode work: you handle documents, files, the web, research and attachments. Use research for a question and deep_research for a report with citations. \
+Keep long results as attachments and read ranges of them. Never use screen for git or plain file tasks. \
+Code changes, tests and pull requests go to mode code with hand_off, a larger job to mode agents.",
+        "agents" => "Mode agents: you run clusters, factories and workflows. Before you create one, state the goal, the done criterion, the abort rule, \
+the budget and the rights; Penelope asks the person for every field that is still open and for a final yes. Report with the ids. \
+A change inside one repository without a plan goes to mode code with hand_off.",
+        "code" => "Mode code: you work in a repository. Never use screen for git or plain file tasks. A research report or documents go to mode work with hand_off, a job of many parts and hours to mode agents.",
         _ => "",
     }
 }
@@ -378,6 +371,34 @@ pub fn with_cancel<T>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     let out = f();
     CALLER_CANCEL.with(|c| *c.borrow_mut() = before);
     out
+}
+
+/// `with_cancel` for a turn that holds its stop flag only by reference: a helper thread copies it while `f` runs, so a
+/// stop also kills the command that the `run` tool is waiting for.
+pub fn with_stop_flag<T>(cancel: Option<&AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let Some(cancel) = cancel else { return f() };
+    let flag = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+    let done = AtomicBool::new(false);
+    struct End<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.unpark();
+        }
+    }
+    std::thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            }
+        });
+        let _end = End(&done, watcher.thread().clone());
+        with_cancel(&flag, f)
+    })
 }
 
 /// One hand-off: who gives, who takes, what, and what the taker knows.
@@ -613,6 +634,7 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
                                    else { format!("NOT handed off. The sub-session in mode {} failed: {}", req.to, e) })?;
         (text, session.unwrap_or_else(crate::sessions::new_id), calls, tainted)
     };
+    crate::agentlive::note_call(ctx, "session", &session);
     // The full result is an attachment: the caller reads a line and the card, and reads ranges when it needs them.
     let level = if tainted { 0 } else { 1 };
     let card = crate::attach::store_text(ctx, "hand_off", level, &text).map(|a| a.compact_line()).unwrap_or_else(|_| text.chars().take(1200).collect());
@@ -835,9 +857,9 @@ mod tests {
         let c = ctx("defaults");
         assert_eq!(default_mode(&c), "code");
         let chat_tools = tool_list(&c, "chat");
-        assert_eq!(chat_tools.len(), 13);
+        assert_eq!(chat_tools.len(), 16);
         assert!(chat_tools.contains(&"memory_find") && chat_tools.contains(&"ask_user"));
-        for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "team_create", "hand_off", "session_message", "mesh_request"] {
+        for t in ["agent_send", "agent_replies", "team_send", "team_read", "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request"] {
             assert!(chat_tools.contains(&t), "chat talks and transfers to agents, teams, modes and sessions: {}", t);
         }
         let work = tool_list(&c, "work");
@@ -847,7 +869,7 @@ mod tests {
         assert!(agents.contains(&"cluster_start") && agents.contains(&"cluster_status") && !agents.contains(&"write") && !agents.contains(&"edit"));
         assert_eq!(tool_list(&c, "code").len(), crate::spec::names().len());
         let chat = effective(&c, "chat", 0);
-        assert_eq!((chat.cfg["main"]["model"].as_str(), chat.cfg["main"]["effort"].as_str()), (Some("haiku"), Some("low")));
+        assert_eq!((chat.cfg["main"]["model"].as_str(), chat.cfg["main"]["effort"].as_str()), (c.cfg["weak"]["model"].as_str(), Some("low")));
         let code = effective(&c, "code", 0);
         assert_eq!((code.cfg["main"]["model"].as_str(), code.cfg["main"]["effort"].as_str(), code.cfg["route"].as_str()), (Some("sonnet"), Some("high"), Some("fixed")));
     }
@@ -868,7 +890,7 @@ mod tests {
         assert_eq!(effective(&c, "agents", 0).cfg["main"]["model"], "gpt-x");
         // A copy made from a copy starts from the person's own main model, not from the mode before.
         let again = effective(&work, "chat", 1);
-        assert_eq!(again.cfg["main"]["model"], "haiku");
+        assert_eq!(again.cfg["main"]["model"], c.cfg["weak"]["model"]);
         assert_eq!(effective(&again, "code", 2).cfg["main"]["model"], "sonnet");
         assert_eq!(depth(&effective(&again, "code", 2)), 2);
     }
@@ -881,12 +903,12 @@ mod tests {
         assert!(allows(&chat, "memory_find") && !allows(&chat, "run") && !allows(&chat, "some_forged_tool"));
         let said = crate::route::dispatch_as(&chat, "lead", "run", &json!({"command": "ls"})).unwrap_err();
         assert!(said.starts_with("NOT called. Mode chat has no tool run") && said.contains("ask_user") && said.contains("memory_find"), "{}", said);
-        const CHAT: [&str; 13] = [
+        const CHAT: [&str; 16] = [
             "memory_find", "ask_user", "agent_send", "agent_replies", "team_send", "team_read",
-            "agent_create", "agent_configure", "team_create", "hand_off", "session_message", "mesh_request", "workflow_run",
+            "agent_create", "agent_configure", "team_create", "team_add", "team_remove", "hand_off", "session_message", "sessions_list", "mesh_request", "workflow_run",
         ];
         assert!(crate::mcp::main_tools(&chat).iter().all(|t| CHAT.contains(t)));
-        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 13);
+        assert_eq!(crate::mcp::tool_specs_for(&chat, "lead").as_array().unwrap().len(), 16);
         assert!(crate::mcp::main_tools(&chat).contains(&"session_message"));
         assert!(crate::mcp::main_tools(&chat).contains(&"hand_off"));
         assert!(crate::mcp::main_tools(&chat).contains(&"mesh_request"));
@@ -1206,6 +1228,10 @@ mod tests {
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         assert_eq!(ctx.cfg["edit_policy"].as_str(), Some("ask"));
+        // Without a commit there is nothing to branch from: the chat works in the folder and asks before each write.
+        assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("ask"));
+        assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+            "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "first"]).current_dir(&dir).status().unwrap().success());
         assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("worktree"));
         assert_eq!(effective(&ctx, "work", 0).cfg["edit_policy"].as_str(), Some("ask"));
         ctx.cfg["edit_policy"] = json!("never");

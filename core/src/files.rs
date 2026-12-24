@@ -2683,6 +2683,7 @@ mod tests {
             verify: true,
             language: "de".to_string(),
             mcp: Vec::new(),
+            ..crate::agents::Spec::default()
         };
         crate::agents::save(&ctx, &spec).unwrap();
 

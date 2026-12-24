@@ -47,6 +47,17 @@ pub const DESCRIBE: &str = "tool_describe";
 /// judged on. The hybrid list keeps full schemas for the tools below; the config `main.core_tools` (a list of names) adds more.
 pub const CORE_TOOLS: &[&str] = &["run", "read", "write", "edit", "multi_edit", "check", "memory_go", "plan", "grep", "find", "graph_locate", "nostos_fetch"];
 
+/// Tools that 25,000 recorded calls of the lead used less than ten times, or only in one kind of session. The default list
+/// names them in one line of `tool_describe` and `tool_call` runs them: about 10 bytes a tool instead of 180.
+pub const RARE_TOOLS: &[&str] = &[
+    "plugin_new", "mod_new", "app_new", "skill_new", "tool_new", "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install",
+    "mcp_servers", "mcp_call", "tool_search", "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump",
+    "cluster_respawn", "cluster_steer", "cluster_resume", "cluster_tail", "cluster_profile", "board_write", "board_read", "board_pin", "board_resolve",
+    "board_send", "board_claim", "vault_list", "vault_read", "vault_note", "task_add", "task_list", "task_done", "team_create", "team_post", "team_read", "team_send", "agent", "agent_create", "agent_configure", "agent_set_model", "agent_note", "mesh_request",
+    "session_message", "brief_check", "brief_put", "clipboard", "http_request", "json_query", "regex_extract", "diff_handles",
+    "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list",
+];
+
 /// The proxy of the list `catalog`: runs a tool that the list names only in the catalog of `tool_describe`.
 pub const CALL: &str = "tool_call";
 
@@ -267,14 +278,13 @@ pub fn rules_for(ctx: &Ctx) -> String {
     if ctx.cfg["main"]["prompt"].as_str() != Some("short") {
         return crate::backend::rules(ctx);
     }
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    format!("You work inside Penelope, an agent harness. The working directory is {}; paths are relative to it.\n\
+    format!("You work inside Penelope, an agent harness. Paths are relative to the working directory.\n\
 1. Use run for shell commands.\n\
 {}\n\
 3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 4. After a change, run the check that proves it.\n\
-5. Always prefer built-in harness tools (repo_map, graph_locate, nostos_fetch, memory_find, memory_map, telemach_code, triangle_build) over blind shell loops.\n\
-6. Answer in one or two sentences.{}", cwd, crate::backend::look_rule(ctx), crate::checker::rule(ctx))
+5. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build) over shell loops.\n\
+6. Answer in one or two sentences.{}", crate::backend::look_rule(ctx), crate::checker::rule(ctx))
 }
 
 /// The spec of `tool_describe`.
@@ -362,10 +372,18 @@ pub fn shape_tools(model: &Value, tools: Vec<Value>, system: String) -> (Vec<Val
         }
         "index-hybrid" | "hybrid" => {
             let core = core_names(model);
-            let mut shaped: Vec<Value> = tools.iter().map(|t| {
-                if core.iter().any(|c| Some(c.as_str()) == t["name"].as_str()) { t.clone() } else { crate::mitos::index_entry(t) }
-            }).collect();
-            shaped.push(describe_spec());
+            let name_of = |t: &Value| t["name"].as_str().unwrap_or("").to_string();
+            let (rare, listed): (Vec<Value>, Vec<Value>) = tools.into_iter()
+                .partition(|t| { let n = name_of(t); RARE_TOOLS.contains(&n.as_str()) && !core.contains(&n) });
+            let mut shaped: Vec<Value> = listed.iter().map(|t| if core.contains(&name_of(t)) { t.clone() } else { crate::mitos::index_entry(t) }).collect();
+            if rare.is_empty() {
+                shaped.push(describe_spec());
+            } else {
+                let mut names: Vec<String> = rare.iter().map(name_of).collect();
+                names.sort();
+                shaped.push(catalog_describe_spec(&names));
+                shaped.push(call_spec());
+            }
             shaped
         }
         "index" | "index-lazy" => {
@@ -1359,7 +1377,9 @@ mod tests {
         }
         let (extra_core, _) = shape_tools(&json!({"tool_list": "hybrid", "core_tools": ["fetch"]}), specs.clone(), "rules".into());
         assert!(extra_core.iter().find(|t| t["name"] == "fetch").unwrap()["inputSchema"]["properties"].is_object());
-        assert_eq!(hybrid.len(), n + 1);
+        let rare = specs.iter().filter(|t| RARE_TOOLS.contains(&t["name"].as_str().unwrap())).count();
+        assert_eq!(rare, RARE_TOOLS.len(), "a rare tool that does not exist");
+        assert_eq!(hybrid.len(), n - rare + 2, "the rare tools are named in tool_describe, and tool_call runs them");
         let read = hybrid.iter().find(|t| t["name"] == "read").unwrap();
         assert!(read["inputSchema"]["properties"].is_object(), "core tools keep full schemas");
         let screen = hybrid.iter().find(|t| t["name"] == "screen").unwrap();

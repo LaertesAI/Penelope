@@ -114,6 +114,7 @@ fn ask_claude_cli_with_cancel(model: &Value, system: &str, user: &str, cancel: O
         return Err("stopped".to_string());
     }
     let mut cmd = crate::claudecli::print_command(&Value::Null);
+    cmd.env("DISABLE_PROMPT_CACHING", "1");          // one question, one answer: nobody reads a cache of it
     // The system text goes in as the system prompt, not as the first user words: the default prompt of the claude command
     // talks about tools and MCP servers, and a model that has none of them then reports Penelope's tools as
     // disconnected. The notice tells it that this call has no tools and needs none.

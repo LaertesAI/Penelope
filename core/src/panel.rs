@@ -8,7 +8,10 @@
 use serde_json::{json, Value};
 
 /// The sections of the panel, in their default order.
-pub const SECTIONS: &[&str] = &["subagents", "clusters", "sessions", "context", "tokens", "plan", "memory", "routed", "plugins"];
+pub const SECTIONS: &[&str] = &["context", "tokens", "plan", "subagents", "clusters", "sessions", "memory", "routed", "plugins"];
+
+/// The sections a config shows when it does not name them; the others stay one `/panel show ID` away.
+pub const DEFAULT_SHOWN: &[&str] = &["context", "tokens", "plan"];
 
 pub const MIN_WIDTH: u64 = 24;
 pub const MAX_WIDTH: u64 = 60;
@@ -18,7 +21,7 @@ pub const DEFAULT_WIDTH: u64 = 34;
 pub fn default_json() -> Value {
     json!({
         "open": true, "side": "right", "width": DEFAULT_WIDTH,
-        "sections": SECTIONS.iter().map(|s| (s.to_string(), json!(true))).collect::<serde_json::Map<String, Value>>(),
+        "sections": SECTIONS.iter().map(|s| (s.to_string(), json!(DEFAULT_SHOWN.contains(s)))).collect::<serde_json::Map<String, Value>>(),
         "collapsed": [], "order": SECTIONS,
     })
 }
@@ -69,7 +72,7 @@ pub fn read(cfg: &Value) -> Panel {
         open: p["open"].as_bool().unwrap_or(true),
         left: p["side"].as_str() == Some("left"),
         width: p["width"].as_u64().filter(|w| (MIN_WIDTH..=MAX_WIDTH).contains(w)).unwrap_or(DEFAULT_WIDTH) as u16,
-        sections: SECTIONS.iter().map(|s| (s.to_string(), p["sections"][*s].as_bool().unwrap_or(true))).collect(),
+        sections: SECTIONS.iter().map(|s| (s.to_string(), p["sections"][*s].as_bool().unwrap_or(DEFAULT_SHOWN.contains(s)))).collect(),
         collapsed: ids(&p["collapsed"]),
         order,
     }
@@ -193,7 +196,9 @@ mod tests {
         let p = read(&cfg);
         assert_eq!((p.open, p.left, p.width), (true, false, 34));
         assert_eq!(p.order.len(), SECTIONS.len());
-        assert!(p.sections.iter().all(|(_, on)| *on) && p.collapsed.is_empty());
+        let shown: Vec<&str> = p.sections.iter().filter(|(_, on)| *on).map(|(s, _)| s.as_str()).collect();
+        assert_eq!(shown, DEFAULT_SHOWN);
+        assert!(p.collapsed.is_empty());
     }
 
     #[test]
