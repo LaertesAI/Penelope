@@ -315,7 +315,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Create a new team combining existing stored agents so tasks can be coordinated across multiple Blobs.",
         schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Team name (letters, digits, ., _, -)."},"members":{"type":"array","items":{"type":"string"},"description":"Member agent names."}},"required":["name","members"]}"# },
     Tool { name: "team_add",
-        description: "Add a stored Blob to a team.",
+        description: "Add a stored Blob to a team that exists.",
         schema: r#"{"type":"object","properties":{"team":{"type":"string"},"agent":{"type":"string"}},"required":["team","agent"]}"# },
     Tool { name: "team_remove",
         description: "Take a Blob out of a team. Two members stay at least.",
