@@ -2149,7 +2149,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
             None => run(),
         };
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
-        result
+        (crate::agentlive::with_note(ctx, ctx.cfg["_run_id"].as_str().unwrap_or(""), result.0), result.1)
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
     let out = match out {
         Err(e) if e.starts_with("stopped after ") && !cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) => {
@@ -2202,6 +2202,9 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     }
     if let Ok(dir) = std::env::var("PENELOPE_APPROVE_DIR") {
         env["PENELOPE_APPROVE_DIR"] = json!(dir);
+    }
+    if let Some(run) = ctx.cfg["_run_id"].as_str() {
+        env[crate::agentlive::NOTE_ENV] = json!(run);
     }
     let origin = crate::ask::origin();
     if !origin.is_empty() { env[crate::ask::ORIGIN_ENV] = json!(origin); }
@@ -2696,7 +2699,8 @@ fn run_plan(
                     prev_for_step.push_str(chunk);
                 }
 
-                let step_ctx = ctx.clone();
+                let mut step_ctx = ctx.clone();
+                step_ctx.cfg["_run_id"] = journal.as_ref().map(|j| json!(j.run_id())).unwrap_or(Value::Null);
                 let member_worker = member.clone();
                 let model_worker = model.clone();
                 let taint_worker = taint.clone();

@@ -606,6 +606,7 @@ pub fn run(ctx: &Ctx, req: &Request, cancel: Option<Arc<AtomicBool>>) -> Result<
                                    else { format!("NOT handed off. The sub-session in mode {} failed: {}", req.to, e) })?;
         (text, session.unwrap_or_else(crate::sessions::new_id), calls, tainted)
     };
+    crate::agentlive::note_call(ctx, "session", &session);
     // The full result is an attachment: the caller reads a line and the card, and reads ranges when it needs them.
     let level = if tainted { 0 } else { 1 };
     let card = crate::attach::store_text(ctx, "hand_off", level, &text).map(|a| a.compact_line()).unwrap_or_else(|_| text.chars().take(1200).collect());

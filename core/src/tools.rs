@@ -3002,6 +3002,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
         }
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: std::time::Instant::now() });
     }
+    crate::agentlive::note_call(ctx, "run", &run_id);
     let thread_name = bg_name.clone();
     let origin = crate::ask::thread_origin();
     let parent_depth = crate::agents::depth();
@@ -3418,7 +3419,12 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
         let cwd = cwd.to_string();
         let asked = task.clone();
         let taint = crate::gates::snapshot();
-        handles.push((i, task, crate::eval::spawn_in_task(move || { crate::gates::adopt(taint); crate::scout::run_confirmed(&ctx, &asked, &cwd) })));
+        let call = crate::agentlive::current_call();
+        handles.push((i, task, crate::eval::spawn_in_task(move || {
+            crate::gates::adopt(taint);
+            let _call = crate::agentlive::call_adopt(&call);
+            crate::scout::run_confirmed(&ctx, &asked, &cwd)
+        })));
     }
     let mut out = format!("{} lookups side by side, each on the weaker model.\n", tasks.len());
     let mut failed_count = 0usize;

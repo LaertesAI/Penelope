@@ -56,6 +56,8 @@ pub enum Event {
           #[serde(default, skip_serializing_if = "Vec::is_empty")] targets: Vec<String>,
           /// The model and the provider of a helper; empty when the call does not name them.
           model: String, provider: String,
+          /// The journal of the helper (`agentlive::read`), once it is known. Empty while the call has not come back.
+          #[serde(default, skip_serializing_if = "String::is_empty")] run_id: String,
           /// The role and the name of an `agent` call, from its input; empty when unknown.
           role: String, agent_name: String },
     /// The tokens of one assistant message: `context` is input + cache read + cache creation, `output` the output tokens,
@@ -138,6 +140,7 @@ fn run_kind(tool: &str) -> Option<&'static str> {
         "hand_off" => Some("hand_off"),
         "cluster_start" | "cluster_spawn" => Some("cluster"),
         "workflow_run" => Some("workflow"),
+        "triangle_build" => Some("triangle"),
         _ => None,
     }
 }
@@ -250,7 +253,7 @@ pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
     };
     Event::Run { id: id.to_string(), kind: "agent".to_string(), title: crate::privacy::mask(&title).0.chars().take(160).collect(), phase: "running".to_string(),
                  done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
-                 model: field("model"), provider: field("provider"), role: field("role"), agent_name: name }
+                 model: field("model"), provider: field("provider"), role: field("role"), agent_name: name, run_id: String::new() }
 }
 
 /// The start cards of a call that starts agents: one for `agent`, one per task for `agents_spawn` (`<call id>:<n>`).
@@ -1425,7 +1428,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     ids.push(id.clone());
                     if let Some(kind) = run_kind(name) {
                         runs.push((id.clone(), kind, detail.clone(), crate::cost::spent_here(ctx)));
-                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }); }
+                        if kind != "agent" { on(Event::Run { id: id.clone(), kind: kind.to_string(), title: detail.clone(), phase: "running".to_string(), done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }); }
                     }
                 }
                 Event::ToolEnd { id, ok, summary, .. } => {
@@ -1437,20 +1440,26 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     for n in 1..=12 {
                         let Some(Event::Run { id, title, model, provider, role, agent_name, .. }) = agent_starts.remove(&format!("{}:{}", id, n)) else { break };
                         let phase = if *ok { format!("Started subagent '{}' in background", agent_name) } else { summary.clone() };
-                        on(Event::Run { id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
+                        let run_id = crate::agentlive::call_values(ctx, id.rsplit_once(':').map(|(c, _)| c).unwrap_or(&id), "run").into_iter().nth(n - 1).unwrap_or_default();
+                        on(Event::Run { id, run_id, kind: "agent".to_string(), title, phase, done: u32::from(*ok), total: 1, eur: 0.0,
                                         state: if *ok { "done" } else { "failed" }.to_string(), targets: Vec::new(), model, provider, role, agent_name });
                     }
                     if let Some(i) = runs.iter().position(|r| r.0 == *id) {
                         let (id, kind, title, before) = runs.remove(i);
                         let tool = ids.iter().position(|x| *x == id).map(|j| trace[j].0.clone()).unwrap_or_default();
-                        let targets = run_targets(&tool, &title, summary);
+                        let journals = crate::agentlive::call_values(ctx, &id, "run");
+                        let mut targets = run_targets(&tool, &title, summary);
+                        if tool == "hand_off" {
+                            targets = crate::agentlive::call_values(ctx, &id, "session");
+                        }
+                        let run_id = journals.first().cloned().unwrap_or_default();
                         let state = if *ok { "done" } else if stop_flag.load(Ordering::SeqCst) { "stopped" } else { "failed" };
                         let (title, model, provider, role, agent_name) = match agent_starts.remove(&id) {
                             Some(Event::Run { title, model, provider, role, agent_name, .. }) => (title, model, provider, role, agent_name),
                             _ => (title, String::new(), String::new(), String::new(), String::new()),
                         };
                         let title = if is_status_word(&title) { String::new() } else { title };
-                        on(Event::Run { id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
+                        on(Event::Run { id, run_id, kind: kind.to_string(), title, phase: summary.clone(), done: u32::from(*ok), total: 1,
                                         eur: (crate::cost::spent_here(ctx) - before).max(0.0), state: state.to_string(), targets, model, provider, role, agent_name });
                     }
                 }
@@ -2233,6 +2242,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             },          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
             &mut |call| {
+                let _call = crate::agentlive::call_begin(ctx, &call.id);
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -2401,7 +2411,7 @@ mod tests {
         assert_eq!(run_targets("cluster_start", "fix it", "2 clusters started: c-12ab, c-34cd"), vec!["c-12ab".to_string(), "c-34cd".to_string()]);
         assert_eq!(run_targets("workflow_run", "review-src args", "workflow review-src started as process 9"), vec!["review-src".to_string()]);
         assert!(run_targets("scout", "x", "found 3").is_empty());
-        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() }).unwrap();
+        let v = serde_json::to_value(Event::Run { id: "1".into(), kind: "scout".into(), title: "t".into(), phase: "p".into(), done: 0, total: 1, eur: 0.0, state: "running".into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() }).unwrap();
         assert!(v["data"].get("targets").is_none(), "an empty list is left out: {}", v);
     }
 
@@ -3677,6 +3687,26 @@ done
             assert!(!String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains(KEY), "{} holds the key", path.display());
         }
         assert!(std::fs::read_to_string(ctx.root.join("config.json")).unwrap().contains("\"api_key_env\": \"PENELOPE_TEST_KEY_STORE\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_card_names_the_journal_of_its_call_and_a_hand_off_names_its_session() {
+        assert_eq!(run_kind("triangle_build"), Some("triangle"));
+        let (address, _) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_s", "type": "function", "function": {"name": "scout", "arguments": "{\"task\": \"count the files\"}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("There are two files: a and b. Checked with tree.", 20),
+            answer("done", 30),
+        ]);
+        let (mut ctx, dir) = api_ctx("runid", &address);
+        ctx.cfg["scout"] = json!({"confirm": false});
+        let mut chat = Chat::new();
+        let mut cards: Vec<Event> = Vec::new();
+        chat.turn_with(&ctx, "count the files with a scout", "", &mut |e| if matches!(e, Event::Run { .. }) { cards.push(e) }).unwrap();
+        let Some(Event::Run { run_id, .. }) = cards.last() else { panic!("{:?}", cards) };
+        assert!(run_id.starts_with("scout-"), "{:?}", cards);
+        assert_eq!(crate::agentlive::read(&ctx, run_id)["state"], json!("done"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1032,6 +1032,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let executed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let exec_tool = |call: &crate::llm::ToolCall, lazy: &mut Option<crate::tools::Lazy>| {
+            let _call = crate::agentlive::call_begin(ctx, &call.id);
             drawn.set(false);
             let typed;
             let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };

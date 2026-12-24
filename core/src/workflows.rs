@@ -96,6 +96,8 @@ struct EventSink {
     budget_eur: f64,
     budget_tokens: u64,
     planned_agents: usize,
+    /// The folder of the run. Agents that work right now have one file each in `running/`.
+    dir: PathBuf,
     cb: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
@@ -112,6 +114,7 @@ impl EventSink {
         phases: &[String],
         extra: Value,
     ) {
+        mark_running(&self.dir, event, &extra);
         let Some(cb) = &self.cb else { return };
         let phase_rows: Vec<Value> = phases
             .iter()
@@ -157,6 +160,36 @@ impl EventSink {
         }
         cb(payload);
     }
+}
+
+/// Writes `running/KEY.json` while an agent of a run works, so an interface that reads the run folder can list it.
+fn mark_running(dir: &Path, event: &str, extra: &Value) {
+    let key: String = extra["key"].as_str().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(64).collect();
+    if key.is_empty() || dir.as_os_str().is_empty() {
+        return;
+    }
+    let path = dir.join("running").join(format!("{}.json", key));
+    match event {
+        "step_start" => {
+            let _ = fs::create_dir_all(dir.join("running"));
+            let (prompt, _) = crate::privacy::mask(extra["prompt"].as_str().unwrap_or(""));
+            let row = json!({"key": key, "label": extra["label"], "phase": extra["phase"], "prompt": prompt});
+            let _ = fs::write(path, row.to_string());
+        }
+        "step_complete" | "step_failed" => {
+            let _ = fs::remove_file(path);
+        }
+        _ => {}
+    }
+}
+
+/// The agents a run works on right now: `{key, label, phase, prompt}`. The caller asks only for a run that is alive.
+pub fn running_agents(dir: &Path) -> Vec<Value> {
+    let mut rows: Vec<(std::time::SystemTime, Value)> = fs::read_dir(dir.join("running")).into_iter().flatten().flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok()?)))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1["key"].as_str().cmp(&b.1["key"].as_str())));
+    rows.into_iter().map(|(_, v)| v).collect()
 }
 
 fn now_unix_secs() -> u64 {
@@ -949,6 +982,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
     // A stop marker from an earlier run is stale. A new run of the same id starts clean.
     let _ = fs::remove_file(dir.join("stop"));
     let _mark = RunMark::start(&dir);
+    let _ = fs::remove_dir_all(dir.join("running"));
     let resume = load_resume(&dir);
     let started = now_unix_secs();
     let planned_agents = count_agents(&script);
@@ -959,6 +993,7 @@ fn run_script(ctx: &Ctx, path: &Path, options: RunOptions, depth: usize) -> Resu
         budget_eur: options.budget_eur,
         budget_tokens: options.budget_tokens,
         planned_agents,
+        dir: dir.clone(),
         cb: options.on_event.clone(),
     };
     let state = Rc::new(RefCell::new(State {
@@ -1588,7 +1623,7 @@ mod tests {
             phases: Vec::new(),
             events: EventSink {
                 id: "bare".to_string(), name: "bare".to_string(), started: 0,
-                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None,
+                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None, dir: PathBuf::new(),
             },
         }))
     }
@@ -2018,7 +2053,7 @@ mod tests {
             phases: Vec::new(),
             events: EventSink {
                 id: "stop-check".to_string(), name: "stop-check".to_string(), started: 0,
-                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None,
+                budget_eur: 0.0, budget_tokens: 0, planned_agents: 0, cb: None, dir: PathBuf::new(),
             },
         };
         assert!(!stopped(&state));
@@ -2260,5 +2295,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn a_working_agent_of_a_run_is_marked_until_it_ends() {
+        let dir = std::env::temp_dir().join(format!("penelope-wf-running-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        mark_running(&dir, "step_start", &json!({"key": "ab12", "label": "build", "phase": "Work", "prompt": "do it"}));
+        assert_eq!(running_agents(&dir)[0]["label"], json!("build"));
+        mark_running(&dir, "step_waiting", &json!({"key": "ab12"}));
+        assert_eq!(running_agents(&dir).len(), 1);
+        mark_running(&dir, "step_complete", &json!({"key": "ab12"}));
+        assert!(running_agents(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
