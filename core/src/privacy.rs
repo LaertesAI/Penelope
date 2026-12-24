@@ -159,6 +159,11 @@ fn word(w: &str, wait: &mut Wait, hits: &mut usize) -> String {
         *hits += 1;
         return "[masked:key]".to_string();
     }
+    // A file or folder named like a key, as in `rm cache/sk-...`.
+    if w.contains('/') && w.split('/').any(known_key) {
+        *wait = Wait::Nothing;
+        return w.split('/').map(|part| if known_key(part) { *hits += 1; "[masked:key]" } else { part }).collect::<Vec<_>>().join("/");
+    }
     if *wait == Wait::Value || *wait == Wait::ProseValue {
         if w == "Bearer" || w == "Basic" || w == "=" || w == ":" {
             return w.to_string();
@@ -319,6 +324,13 @@ pub fn note_failure(ctx: &crate::config::Ctx, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::{mask, mask_pii};
+
+    #[test]
+    fn a_key_inside_a_path_is_masked() {
+        let key = format!("sk-ant-api03-{}", "Zq7".repeat(14));
+        assert_eq!(mask(&format!("rm -rf build-cache/{key}/x now")), ("rm -rf build-cache/[masked:key]/x now".to_string(), 1));
+        assert_eq!(mask("rm -rf build-cache/last").1, 0);
+    }
 
     #[test]
     fn a_key_inside_a_url_is_masked() {
