@@ -265,7 +265,7 @@ fn lead_result(ctx: &Ctx, name: &str, args: &Value, text: String) -> String {
             let due = n.last_hint.map_or(true, |last| n.raw_total - last >= HINT_EVERY);
             if n.streak >= HINT_STREAK && due {
                 n.last_hint = Some(n.raw_total);
-                out = format!("{}\n\n[Triangle Hinweis] Triangle Protocol ist aktiv: lies Dateien mit nostos_fetch und delegiere Änderungen an telemach_code oder triangle_build.", out);
+                out = format!("{}\n\n[Triangle Hinweis] read, grep and nostos_fetch show the same with fewer tokens than cat or sed. A larger new file goes to triangle_build.", out);
             }
         }
     }
