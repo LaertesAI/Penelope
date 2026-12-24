@@ -1478,20 +1478,14 @@ pub fn append_browser_audit(
     }
 }
 
-fn matching_site_for_origin(ctx: &Ctx, actor: &Actor, origin_or_url: &str) -> Option<crate::vault::SiteDoc> {
+/// The vault site of a page. Its rules only forbid or ask, so they hold for every actor, also for a Blob that may not
+/// fill the login of this site (`fill_secret` checks that).
+fn matching_site_for_origin(origin_or_url: &str) -> Option<crate::vault::SiteDoc> {
     let host = url::Url::parse(origin_or_url.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))?;
-    let allowed_sites = if actor.kind == "agent" && !actor.name.is_empty() {
-        crate::agents::vault_sites_of(ctx, &actor.name)
-    } else {
-        Vec::new()
-    };
     let sites = crate::vault::list_sites_in(&crate::vault::vault_root()).ok()?;
-    sites.into_iter().find(|doc| {
-        (allowed_sites.is_empty() || allowed_sites.iter().any(|s| s == &doc.site))
-            && crate::vault::host_matches_allowed(&host, &doc.allowed_hosts)
-    })
+    sites.into_iter().find(|doc| crate::vault::host_matches_allowed(&host, &doc.allowed_hosts))
 }
 
 /// Parses `@x,y` coordinates emitted in ScreenCodec's confirmation reply (e.g. `clicked button1 @420,315 ...`).
@@ -1982,7 +1976,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if is_commit_click || unlabeled || bound {
                 let origin_check = current_address(ctx);
                 let site_doc = if !origin_check.is_empty() {
-                    matching_site_for_origin(ctx, actor, &origin_check)
+                    matching_site_for_origin(&origin_check)
                 } else {
                     None
                 };
@@ -2081,10 +2075,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let (slug, field) = crate::vault::parse_secret_ref(secret_ref)?;
             if actor.kind == "agent" && !actor.name.is_empty() {
                 let allowed_sites = crate::agents::vault_sites_of(ctx, &actor.name);
-                if !allowed_sites.is_empty() && !allowed_sites.iter().any(|s| s == &slug) {
+                if !crate::vault::site_is_permitted(&allowed_sites, &slug) {
                     return Err(format!(
                         "NOT filled. Agent '{}' is not allowed to use vault site '{}' (allowed: {}).",
-                        actor.name, slug, allowed_sites.join(", ")
+                        actor.name, slug, if allowed_sites.is_empty() { "none".to_string() } else { allowed_sites.join(", ") }
                     ));
                 }
             }
@@ -2171,7 +2165,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let mut committed = None;
             if submit.is_some() || bound {
                 let origin = current_address(ctx);
-                let site = if origin.is_empty() { None } else { matching_site_for_origin(ctx, actor, &origin) };
+                let site = if origin.is_empty() { None } else { matching_site_for_origin(&origin) };
                 let draft = draft_of(actor);
                 let drafted = !draft.texts.is_empty() || !draft.uploads.is_empty();
                 let is_commit = submit.map(|(_, modified)| (site.is_some() || actor.autonomous) && (modified || drafted)).unwrap_or(false);
@@ -3211,6 +3205,7 @@ for line in sys.stdin:
         let mut site = crate::vault::SiteDoc::default_for("bind-site", "https://bind-test.example");
         site.account_handle = "@me".to_string();
         crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "binder", &["bind-site"]);
         let _a = crate::cursor::enter(Actor::agent("binder", None));
         let t = |args: Value| tool(&ctx, &args);
         let code_of = |said: String| -> String { said.split("Code: ").nth(1).expect(&said).chars().take(6).collect() };
@@ -3291,6 +3286,52 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_blob_without_vault_sites_fills_no_stored_login() {
+        let state = crate::cursor::test_state("no-sites");
+        reset();
+        let dir = state.dir.join("nosites");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("origin"), "https://nosite-test.example").unwrap();
+        let script = fake_page(&dir);
+        let mut ctx = env_ctx(&dir);
+        ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
+        let site = crate::vault::SiteDoc::default_for("nosite-site", "https://nosite-test.example");
+        crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "wild", &["*"]);
+        let fill = json!({"action": "fill_secret", "id": "e3", "secret_ref": "vault:nosite-site.password"});
+        {
+            let actor = Actor::agent("bare", None);
+            let _a = crate::cursor::enter(actor.clone());
+            tool(&ctx, &json!({"action": "snapshot"})).unwrap();
+            let said = tool(&ctx, &fill);
+            assert!(said.as_ref().is_err_and(|e| e.contains("not allowed to use vault site")), "{:?}", said);
+        }
+        {
+            let actor = Actor::agent("wild", None);
+            let _a = crate::cursor::enter(actor.clone());
+            let said = tool(&ctx, &fill).unwrap();
+            assert!(said.contains("Confirmation required"), "{}", said);
+        }
+        {
+            // The rules of the site hold for the Blob that may not fill its login.
+            let mut site = site;
+            site.policies.insert("bulk_engage".into(), "deny".into());
+            crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+            let actor = Actor::agent("bare", None);
+            let commit = Commit { action: "click", id: "e1", label: "Follow all", target: "Follow all", what: "click".into(), bulk: true, publish: false };
+            let page = "https://nosite-test.example/x";
+            let said = commit_gate(&ctx, &actor, "", &commit, "Follow all", page, matching_site_for_origin(page).as_ref(), true);
+            assert!(said.is_err_and(|e| e.contains("denies bulk engagement")));
+        }
+        reset();
+    }
+
+    fn save_blob(ctx: &Ctx, name: &str, sites: &[&str]) {
+        let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), vault_sites: sites.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        crate::agents::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
     fn a_submitting_key_and_a_purchase_go_through_the_commit_gate() {
         let state = crate::cursor::test_state("key-gate");
         reset();
@@ -3302,6 +3343,7 @@ for line in sys.stdin:
         ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
         let site = crate::vault::SiteDoc::default_for("key-site", "https://key-test.example");
         crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        save_blob(&ctx, "keyer", &["key-site"]);
         let _a = crate::cursor::enter(Actor::agent("keyer", None));
         let t = |args: Value| tool(&ctx, &args);
         let press = |key: &str, code: &str| t(json!({"action": "key", "key": key, "code": code}));

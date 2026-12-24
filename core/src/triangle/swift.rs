@@ -82,6 +82,8 @@ pub struct Outcome {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub seconds: f64,
+    /// Files that a path rule kept out of the worker prompts.
+    pub withheld: Vec<String>,
     /// Parts that were wrong after the first answer, and at the end.
     pub repaired: usize,
     pub wrong: usize,
@@ -169,7 +171,21 @@ fn with_lines(raw: &str) -> (&str, Option<(usize, usize)>) {
     (raw, None)
 }
 
-fn read_inside(root: &Path, rel: &str) -> Option<String> {
+/// True when the privacy policy or the protected paths refuse this file: it goes into no worker prompt.
+pub(crate) fn withheld(ctx: &Ctx, path: &Path) -> bool {
+    let real = crate::files::real_target(path);
+    crate::policy::is_path_blocked(ctx, path) || crate::policy::is_path_blocked(ctx, &real) || crate::protect::is_protected_path(ctx, &real)
+}
+
+/// `safe_rel` for reading: a hidden folder may be named, so that the refusal of its file is reported.
+fn read_inside(ctx: &Ctx, root: &Path, rel: &str, kept_out: &mut Vec<String>) -> Option<String> {
+    let rel = rel.trim().trim_start_matches("./");
+    if rel.is_empty() || !Path::new(rel).components().all(|c| matches!(c, Component::Normal(_))) { return None; }
+    let path = root.join(rel);
+    if path.is_file() && withheld(ctx, &path) {
+        if !kept_out.iter().any(|k| k == rel) { kept_out.push(rel.to_string()); }
+        return None;
+    }
     let rel = safe_rel(rel)?;
     let real = root.join(rel).canonicalize().ok()?;
     if !real.starts_with(root.canonicalize().ok()?) || !real.is_file() { return None; }
@@ -177,11 +193,11 @@ fn read_inside(root: &Path, rel: &str) -> Option<String> {
 }
 
 /// Words of a text that name an existing file of the project.
-fn named_files(root: &Path, text: &str) -> Vec<String> {
+fn named_files(ctx: &Ctx, root: &Path, text: &str, kept_out: &mut Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '`')).trim_end_matches('.');
-        if w.contains('.') && !out.iter().any(|o| o == w) && read_inside(root, w).is_some() { out.push(w.to_string()); }
+        if w.contains('.') && !out.iter().any(|o| o == w) && read_inside(ctx, root, w, kept_out).is_some() { out.push(w.to_string()); }
     }
     out
 }
@@ -193,9 +209,11 @@ fn is_test_path(path: &str) -> bool {
 
 /// The files a worker sees: the named ones, then one short test of the project when the task asks for a test and none
 /// is shown yet, so the new test follows the style of the others.
-fn context(root: &Path, build: &Build, part: &Part, tree: &[String]) -> String {
+fn context(ctx: &Ctx, root: &Path, build: &Build, part: &Part, tree: &[String], kept_out: &mut Vec<String>) -> String {
     let mut names = part.files.clone();
-    for n in named_files(root, &part.task).into_iter().chain(named_files(root, &build.request)) {
+    let mut found = named_files(ctx, root, &part.task, kept_out);
+    found.extend(named_files(ctx, root, &build.request, kept_out));
+    for n in found {
         if !names.iter().any(|x| with_lines(x).0 == n) { names.push(n); }
     }
     let wants_test = part.task.to_ascii_lowercase().contains("test") || build.request.to_ascii_lowercase().contains("test");
@@ -207,7 +225,7 @@ fn context(root: &Path, build: &Build, part: &Part, tree: &[String]) -> String {
     let mut out = String::new();
     for name in names {
         let (path, lines) = with_lines(&name);
-        let Some(text) = read_inside(root, path) else { continue };
+        let Some(text) = read_inside(ctx, root, path, kept_out) else { continue };
         let shown = match lines {
             Some((a, b)) => text.lines().skip(a - 1).take(b + 1 - a).collect::<Vec<_>>().join("\n"),
             None if text.chars().count() > FILE_CHARS => format!("{}\n[the file goes on]", cut(&text, FILE_CHARS)),
@@ -332,10 +350,10 @@ fn check(ctx: &Ctx, root: &Path, command: &str, syntax_only: bool, files: &[(Str
     Err(format!("`{}` failed:\n{}", cmd, tail.into_iter().rev().collect::<String>()))
 }
 
-fn repair_prompt(root: &Path, build: &Build, tasks: &str, files: &[(String, String)], trouble: &str) -> String {
+fn repair_prompt(ctx: &Ctx, root: &Path, build: &Build, tasks: &str, files: &[(String, String)], trouble: &str) -> String {
     let mut p = String::new();
     for (path, _) in files {
-        if let Some(text) = read_inside(root, path) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
+        if let Some(text) = read_inside(ctx, root, path, &mut Vec::new()) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
     }
     let request = if build.request.trim().is_empty() { String::new() } else { format!("What the person asked for:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)) };
     format!("Files as they are now:\n{}\n{}The task:\n{}\n\nThe check found this:\n{}\n\nFirst write at most 6 short lines: \
@@ -363,12 +381,13 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     if build.parts.is_empty() || build.parts.iter().any(|p| p.task.trim().is_empty()) {
         return Err("triangle_build needs a task".to_string());
     }
+    let root = &build_root(ctx, root)?;
     let started = Instant::now();
     let shield = UtisShield::new();
     let mut tree = crate::files::workspace_files(&root.to_string_lossy(), 60);
     tree.retain(|p| !p.starts_with('.'));
-    let prompts: Vec<String> = build.parts.iter().map(|p| prompt(build, p, &context(root, build, p, &tree), &tree)).collect();
     let mut out = Outcome::default();
+    let prompts: Vec<String> = build.parts.iter().map(|p| prompt(build, p, &context(ctx, root, build, p, &tree, &mut out.withheld), &tree)).collect();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut lost = Vec::new();
     for r in ask_all(backend, &shield, TriangleRole::Telemach, &prompts) {
@@ -430,10 +449,10 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
         let role = if round + 1 == REPAIRS { TriangleRole::CloudWorker } else { TriangleRole::Telemach };
         let open: Vec<usize> = (0..pieces.len()).filter(|&i| !pieces[i].trouble.is_empty()).collect();
         let texts: Vec<String> = if whole.is_empty() {
-            open.iter().map(|&i| repair_prompt(root, build, build.parts[i].task.trim(), &pieces[i].files, &pieces[i].trouble)).collect()
+            open.iter().map(|&i| repair_prompt(ctx, root, build, build.parts[i].task.trim(), &pieces[i].files, &pieces[i].trouble)).collect()
         } else {
             let tasks = build.parts.iter().map(|t| t.task.trim()).collect::<Vec<_>>().join("\n");
-            vec![repair_prompt(root, build, &tasks, &all, &whole)]
+            vec![repair_prompt(ctx, root, build, &tasks, &all, &whole)]
         };
         let mut moved = false;
         for (n, reply) in ask_all(backend, &shield, role, &texts).into_iter().enumerate() {
@@ -458,6 +477,14 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     Ok(out)
 }
 
+/// The folder a build reads, writes and checks: with `edit_policy: "worktree"` the same folder in the turn worktree.
+pub fn build_root(ctx: &Ctx, root: &Path) -> Result<PathBuf, String> {
+    if !crate::isolated::active(ctx) { return Ok(root.to_path_buf()); }
+    let dir = PathBuf::from(crate::isolated::redirect_cwd(ctx, ctx.cfg["_session"].as_str(), &root.to_string_lossy())?);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    Ok(dir)
+}
+
 /// The answer the lead reads: files with their signatures, what was checked, and what is open.
 pub fn report(root: &Path, worker: &str, o: &Outcome) -> String {
     let passed = if o.ok && !o.check.is_empty() && !o.check.starts_with("[not run]") { ", check passed" } else { "" };
@@ -468,6 +495,7 @@ pub fn report(root: &Path, worker: &str, o: &Outcome) -> String {
         let names = if names.is_empty() { String::new() } else { format!(": {}", cut(&names.join("; "), 700)) };
         t.push_str(&format!("{} ({}){}\n", path, what, names));
     }
+    if !o.withheld.is_empty() { t.push_str(&format!("Not read, a path rule keeps it from models: {}\n", o.withheld.join(", "))); }
     if o.ok {
         t.push_str(&match o.check.as_str() {
             "" => "Checked: every file parses. No test ran.".to_string(),
@@ -664,11 +692,46 @@ mod tests {
 
     #[test]
     fn a_secret_in_a_shown_file_never_reaches_the_worker() {
-        let (dir, ctx) = project("secret");
+        let (dir, ctx) = project("withheld");
         let key = format!("sk-ant-{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6");
         std::fs::write(dir.join("conf.py"), format!("KEY = '{}'\n", key)).unwrap();
         let fake = Fake::new(&["=== FILE x.py ===\nx = 1\n=== END ==="]);
         run(&ctx, &fake, &dir, &build("read conf.py and write x.py")).unwrap();
         assert!(!fake.seen.lock().unwrap()[0].contains(&key));
     }
+
+    #[test]
+    fn a_build_in_worktree_mode_checks_the_copy_it_wrote() {
+        let (dir, mut ctx) = project("worktree");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{:?}", args);
+        std::fs::write(dir.join("calc.py"), "def f():\n    return 1\n").unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.email", "t@example.org"], &["config", "user.name", "T"], &["add", "calc.py"], &["commit", "-q", "-m", "a"]] { git(args); }
+        ctx.cfg["edit_policy"] = json!("worktree");
+        ctx.cfg["_session"] = json!("sess-b");
+        let tree = crate::isolated::ensure(&ctx, Some("sess-b")).unwrap();
+        let broken = "=== EDIT calc.py ===\n<<<<<<< OLD\n    return 1\n=======\n    return (\n>>>>>>> NEW\n=== END ===";
+        let fake = Fake::new(&[broken]);
+        let o = run(&ctx, &fake, &dir, &build("change f")).unwrap();
+        assert!(std::fs::read_to_string(tree.join("calc.py")).unwrap().contains("return ("), "written into the copy");
+        assert!(std::fs::read_to_string(dir.join("calc.py")).unwrap().contains("return 1"), "the live tree is untouched");
+        assert!(!o.ok && o.trouble.contains("calc.py does not parse"), "{:?}", o);
+    }
+
+    #[test]
+    fn a_blocked_file_is_not_read_into_a_worker_prompt() {
+        let (dir, ctx) = project("secret");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join(".env"), "MARKER_VALUE=zebra-4711\n").unwrap();
+        std::fs::write(dir.join(".penelope").join("agents.json"), "[\"zebra-4712\"]\n").unwrap();
+        std::fs::write(dir.join("app.py"), "A = 1\n").unwrap();
+        let fake = Fake::new(&["=== FILE b.py ===\nB = 1\n=== END ==="]);
+        let mut wanted = build("Read config/.env and .penelope/agents.json and app.py, then write b.py");
+        wanted.parts[0].files = vec!["config/.env:1-1".into()];
+        let o = run(&ctx, &fake, &dir, &wanted).unwrap();
+        let sent = fake.seen.lock().unwrap().join("\n");
+        assert!(sent.contains("A = 1") && !sent.contains("zebra-471"), "{}", sent);
+        let said = report(&dir, "w", &o);
+        assert_eq!(said.lines().filter(|l| l.contains("config/.env") && l.contains(".penelope/agents.json")).count(), 1, "{}", said);
+    }
+
 }

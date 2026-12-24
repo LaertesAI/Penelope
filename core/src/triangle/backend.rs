@@ -843,7 +843,34 @@ static CLAUDE_CLI_USAGE: std::sync::Mutex<std::collections::BTreeMap<String, [u6
 static HTTP_USAGE: std::sync::Mutex<std::collections::BTreeMap<String, [u64; 4]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The build the calls of a thread belong to: its project, role and run.
+#[derive(Clone)]
+pub(crate) struct BillTo {
+    pub ctx: Ctx,
+    pub role: &'static str,
+    pub run: String,
+}
+
+thread_local! {
+    static BILL_TO: std::cell::RefCell<Option<BillTo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For the thread of one racing model. Its usage is booked the moment it arrives, also when the build is over by then.
+pub(crate) fn bill_this_thread(to: BillTo) {
+    BILL_TO.with(|b| *b.borrow_mut() = Some(to));
+}
+
+/// True when this thread names its build and the usage is booked there.
+fn booked_at_once(model: &str, input: u64, output: u64, cached: u64, cache_read: u64) -> bool {
+    let Some(to) = BILL_TO.with(|b| b.borrow().clone()) else { return false };
+    crate::ask::with_origin(&to.run, || crate::cost::record_cached(&to.ctx, to.role, model, input, output, cached, cache_read));
+    true
+}
+
 pub(crate) fn note_http_usage(model: &str, raw_in: u64, billed_in: u64, output: u64, cached: u64) {
+    if booked_at_once(model, billed_in, output, cached, 0) {
+        return;
+    }
     let mut map = HTTP_USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(model.to_string()).or_insert([0; 4]);
     for (slot, n) in e.iter_mut().zip([raw_in, billed_in, output, cached]) {
@@ -892,6 +919,9 @@ pub fn book_triangle_metrics(ctx: &Ctx, role: &str, model: &str, m: &crate::tria
 pub(crate) static CLI_USAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn note_claude_cli_usage(model: &str, input: u64, output: u64, cache_read: u64) {
+    if booked_at_once(model, input, output, 0, cache_read) {
+        return;
+    }
     let mut map = CLAUDE_CLI_USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(model.to_string()).or_insert([0; 3]);
     e[0] += input;
