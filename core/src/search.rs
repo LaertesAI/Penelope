@@ -11,7 +11,7 @@ use crate::config::Ctx;
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// The search APIs that take a key, and the variable each one uses. `penelope login tavily` stores the same key in the
 /// Secret Service; the search reads the environment first and the store second.
@@ -700,32 +700,18 @@ fn fetch_all(ctx: &Ctx, query: &str, opts: &Options) -> (Vec<Hit>, Vec<String>, 
     let fanout = ctx.cfg["search"]["fanout"].as_bool().unwrap_or(false);
     let mut errors = Vec::new();
     if fanout && names.len() > 1 {
-        let shared = Arc::new(Mutex::new(Vec::new()));
-        let mut threads = Vec::new();
+        let (tx, rx) = std::sync::mpsc::channel();
         for name in names.iter().cloned() {
-            let ctx = ctx.clone();
-            let query = query.to_string();
-            let opts = opts.clone();
-            let shared = shared.clone();
-            let label = name.clone();
-            threads.push((label, std::thread::spawn(move || {
-                let mut cfg = ctx.cfg["search"].clone();
-                cfg["_recency"] = serde_json::json!(opts.recency);
-                let mut c = ctx.clone(); c.cfg["search"] = cfg;
-                match engine(&c, &name, &query, &opts) {
-                    Ok(hits) => shared.lock().unwrap().extend(hits),
-                    Err(e) => shared.lock().unwrap().push(Hit { engine: format!("error:{}", name), snippet: e, ..Default::default() }),
-                }
-            })));
+            let (ctx, query, opts, tx) = (ctx.clone(), query.to_string(), opts.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let mut c = ctx;
+                c.cfg["search"]["_recency"] = serde_json::json!(opts.recency);
+                let found = engine(&c, &name, &query, &opts);
+                let _ = tx.send((name, found));
+            });
         }
-        for (_, t) in threads { let _ = t.join(); }
-        let all = Arc::try_unwrap(shared).map(|m| m.into_inner().unwrap()).unwrap_or_default();
-        let mut hits = Vec::new();
-        for h in all {
-            if h.engine.starts_with("error:") { errors.push(format!("{}: {}", h.engine.trim_start_matches("error:"), h.snippet)); }
-            else { hits.push(h); }
-        }
-        (hits, names, errors)
+        drop(tx);
+        gather(rx, names.len(), opts.limit, std::time::Duration::from_millis(1500))
     } else {
         for name in &names {
             let mut cfg = ctx.cfg["search"].clone();
@@ -739,6 +725,23 @@ fn fetch_all(ctx: &Ctx, query: &str, opts: &Options) -> (Vec<Hit>, Vec<String>, 
         }
         (Vec::new(), names, errors)
     }
+}
+
+/// Collects the answers of the engines. Once `enough` hits are here, the others get `grace` more: one engine that hangs
+/// held every search up to its limit of 20 seconds. The second value names the engines that gave hits.
+fn gather(rx: std::sync::mpsc::Receiver<(String, Result<Vec<Hit>, String>)>, engines: usize, enough: usize, grace: std::time::Duration) -> (Vec<Hit>, Vec<String>, Vec<String>) {
+    let (mut hits, mut answered, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    let mut until = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    for _ in 0..engines {
+        let Ok((name, found)) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) else { break };
+        match found {
+            Ok(list) if list.is_empty() => errors.push(format!("{}: no results", name)),
+            Ok(list) => { hits.extend(list); answered.push(name); }
+            Err(e) => errors.push(format!("{}: {}", name, e)),
+        }
+        if hits.len() >= enough.max(1) { until = until.min(std::time::Instant::now() + grace); }
+    }
+    (hits, answered, errors)
 }
 
 /// A server-side reranker. The contract is one JSON object: `{query, documents:[{id,title,snippet}], top_k}` in,
@@ -918,6 +921,19 @@ mod tests {
         let fallback = rerank(&c2, "rust", vec![Hit { title: "a".into(), url: "https://a.example".into(), ..Default::default() }], 1);
         assert_eq!(fallback[0].url, "https://a.example");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_engine_that_hangs_does_not_hold_the_search_up() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slow = tx.clone();
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(5)); let _ = slow.send(("slow".to_string(), Ok(vec![Hit::default()]))); });
+        tx.send(("off".to_string(), Err("refuses".to_string()))).unwrap();
+        tx.send(("fast".to_string(), Ok(vec![Hit::default(), Hit::default()]))).unwrap();
+        let at = std::time::Instant::now();
+        let (hits, answered, errors) = gather(rx, 3, 2, std::time::Duration::from_millis(200));
+        assert!(at.elapsed().as_secs() < 3 && hits.len() == 2);
+        assert_eq!((answered, errors), (vec!["fast".to_string()], vec!["off: refuses".to_string()]));
     }
 
     #[test]

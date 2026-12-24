@@ -1319,7 +1319,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         crate::policy::check_labeled(ctx, memory, "the notes from the memory map")?;
         if !memory.is_empty() {
-            dynamic.push_str(&format!("Notes from the memory map for this request:\n{}\n\n", memory));
+            dynamic.push_str(&format!("Notes for this request:\n{}\n\n", memory));
         }
         crate::policy::check_labeled(ctx, &hook_note, "the output of a user_prompt hook")?;
         if !hook_note.is_empty() {
