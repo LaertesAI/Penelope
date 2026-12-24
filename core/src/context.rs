@@ -727,6 +727,9 @@ pub fn is_trivial_query(query: &str) -> bool {
     TRIVIAL_ACKS.contains(&normalized.as_str())
 }
 
+/// A file below this share of the best score is only loosely tied to the request and stays out.
+const FAR_FROM_REQUEST: f64 = 0.15;
+
 /// Ranks files with Personalized PageRank + Thalamos Merkle churn weights and packs the densest
 /// submodular context snippet that fits inside `token_budget`.
 /// Skips injection on trivial acknowledgments or when there is zero query match and no explicit path/symbol reference.
@@ -740,7 +743,8 @@ pub fn pack_query_context_with_graph(
         return None;
     }
     let (seed, has_match) = graph.seed_scores_for_query(query);
-    if !has_match && !has_path_or_symbol_ref(query) {
+    // Without a word of the request in the graph the ranking is the same for every request, so it says nothing.
+    if !has_match {
         return None;
     }
     let ranked = graph.personalized_pagerank_from_seed(&seed, has_match);
@@ -749,7 +753,8 @@ pub fn pack_query_context_with_graph(
     }
 
     let mut candidates = Vec::new();
-    for (path, ppr_score) in ranked.into_iter().take(32) {
+    let top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
+    for (path, ppr_score) in ranked.into_iter().take(32).take_while(|(_, s)| *s >= top * FAR_FROM_REQUEST) {
         let norm_path = path.replace('\\', "/");
         let churn_score = churn
             .get(&norm_path)
@@ -759,11 +764,7 @@ pub fn pack_query_context_with_graph(
             .clamp(0.0, 1.0);
         let base_value = ppr_score * (1.0 + 0.5 * churn_score);
         let syms = graph.top_symbols(&path, 4);
-        let mut snippet = if churn_score > 0.0 {
-            format!("- {} (ppr={:.3}, churn={:.2})", path, ppr_score, churn_score)
-        } else {
-            format!("- {} (ppr={:.3})", path, ppr_score)
-        };
+        let mut snippet = format!("- {}", path);
         if !syms.is_empty() {
             let sym_line: Vec<String> = syms
                 .into_iter()
@@ -1034,7 +1035,7 @@ mod tests {
             .expect("saved index + thalamos churn should produce packed context");
         assert!(!packed.selected_paths.is_empty());
         assert_eq!(packed.selected_paths[0], "src/hot_auth.rs", "{packed:?}");
-        assert!(packed.text.contains("churn="), "{}", packed.text);
+        assert!(packed.text.contains("verify_new_v2"), "{}", packed.text);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1068,7 +1069,7 @@ mod tests {
             .expect("graph match must inject context");
         assert!(matched.selected_paths.contains(&"src/router.rs".to_string()));
 
-        // Explicit path or symbol reference keeps injection even if not yet indexed.
+        // A path whose words match the graph injects its neighbours; a symbol nobody knows injects nothing.
         let path_ref = pack_query_context(&ctx, &dir, "create src/new_handler.rs", 750)
             .expect("explicit path ref must keep context injection");
         assert!(!path_ref.selected_paths.is_empty());
@@ -1077,9 +1078,7 @@ mod tests {
             .expect("explicit symbol ref must inject context");
         assert!(sym_ref.selected_paths.contains(&"src/auth.rs".to_string()));
 
-        let camel_ref = pack_query_context(&ctx, &dir, "inspect FileGraph", 750)
-            .expect("CamelCase symbol ref must keep context injection");
-        assert!(!camel_ref.selected_paths.is_empty());
+        assert!(pack_query_context(&ctx, &dir, "inspect FileGraph", 750).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

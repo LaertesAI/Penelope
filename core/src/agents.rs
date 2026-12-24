@@ -19,7 +19,7 @@ use std::process::Stdio;
 
 thread_local! {
     /// How many agent runs are open on this thread. A subagent cannot start another subagent.
-    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(outer_depth());
     /// The MCP servers a run may call. None means every server the plugins allow.
     static MCP_ALLOW: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
@@ -41,6 +41,15 @@ pub fn mcp_scope() -> Option<Vec<String>> {
     MCP_ALLOW.with(|m| m.borrow().clone())
 }
 
+/// The depth of the run that started this process: the tool server of a claude step gets it with its environment.
+const DEPTH_ENV: &str = "PENELOPE_DEPTH";
+fn outer_depth() -> usize {
+    static OUTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OUTER.get_or_init(|| std::env::var(DEPTH_ENV).ok().and_then(|d| d.parse().ok()).unwrap_or(0))
+}
+
+/// How many agent runs are open above this call: 0 in the session, 1 in an orchestrator or worker it started, 2 in a
+/// worker of an orchestrator.
 pub fn depth() -> usize {
     DEPTH.with(|d| d.get())
 }
@@ -1977,15 +1986,14 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
             needs: Vec::new(),
         }];
     }
-    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect this subsystem and break it into file-disjoint task lists. Do NOT write large code edits yourself — delegate implementation to parallel workers (agents_spawn with role=\"worker\") in one wave, each with its concrete task list (standard gate check only, no custom new tests). Goal: {}", spec.goal), needs: Vec::new() }];
-    let room = spec.max_sub_agents;
-    if room >= 1 {
-        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Execute ONLY the assigned task list for this goal. Do NOT write new tests or custom benchmarks unless explicitly asked; run only the fast standard gate check (compile/syntax or existing targeted check) and report changed files + output. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
+    // One turn that hands out, checks and reports. Its history stays in one conversation, so it is read from the cache; the
+    // earlier plan, work and report steps started three conversations over the same files.
+    let mut steps = vec![Step { name: "lead".to_string(), role: "lead", text: format!("You run this part of the job. Read what you need, decide names, rules and borders, and split the work into tasks with separate files. \
+Hand them out in one call: triangle_build with parts for new files and tests, agents_spawn (role worker) for longer changes, and wait with agent_replies. A small rest you do yourself. \
+Then run the check of the project once and report: changed files, what passed, what stays open. Goal: {}", spec.goal), needs: Vec::new() }];
+    if spec.verify && spec.max_sub_agents >= 2 {
+        steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["lead".to_string()] });
     }
-    if spec.verify && room >= 2 {
-        steps.push(Step { name: "check".to_string(), role: "judge", text: check_text(&spec.goal), needs: vec!["work".to_string()] });
-    }
-    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Inspect the integrated result and judge verdict, then report concisely what changed, which files were touched, what passed and what remains open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
         let report = steps.pop().unwrap();
         steps.truncate(spec.max_steps.saturating_sub(1));
@@ -2074,7 +2082,9 @@ fn climb(ctx: &Ctx, role: &str, model: &Value, result: &Result<Done, String>) ->
     if role != "worker" || ["stopped", "budget", "not run", "refused", "declined", "sign-in", "api key", "limit"].iter().any(|w| low.contains(w)) {
         return None;
     }
-    let up = crate::route::model_for(ctx, "lead")?.clone();
+    // The strong model of the cheapest provider first; the model of the lead when there is none.
+    let up = crate::workers::best(ctx, crate::workers::Work::Code, true).filter(|_| crate::workers::is_auto(&ctx.cfg["weak"]))
+        .or_else(|| crate::route::model_for(ctx, "lead").cloned())?;
     if up["model"] == model["model"] || crate::crew::family_of(&up).is_some() {
         return None;
     }
@@ -2177,6 +2187,9 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
 /// server the screen grant of the run, so a worker or judge of an agent with a desktop sees `screen` and `cursor`.
 pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
     let mut env = json!({"PENELOPE_ROLE": role});
+    if depth() > 0 {
+        env[DEPTH_ENV] = json!(depth().to_string());
+    }
     if crate::route::screen_granted() {
         env["PENELOPE_SCREEN"] = json!("1");
     }
@@ -2472,6 +2485,7 @@ fn run_plan(
     // Only a new top-level run clears the crew list; a subagent never does.
     let top_level = depth() == 0;
     let _depth = depth_guard();
+    let run_depth = depth();
     // Never while a parallel sibling still works: its crew file would be gone.
     if top_level && !crate::crew::list(ctx).iter().any(|m| m.state == "working") {
         crate::crew::clear(ctx);
@@ -2700,7 +2714,7 @@ fn run_plan(
                         &|| cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false),
                         &mut |place| crate::crew::set(&step_ctx, &member_worker, step.role, &model_worker, &format!("waiting, number {} in the queue", place)));
                     let _inside = crate::governor::adopt(slot.is_some());
-                    let _depth = depth_guard();
+                    DEPTH.with(|d| d.set(run_depth));
                     let _mcp = McpGuard::new(&servers_worker);
                     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(&spec.name, display_worker));
                     crate::gates::adopt(taint_worker);
@@ -3233,14 +3247,14 @@ mod tests {
         assert_eq!(spec.name, "claude");
         assert_eq!((spec.role.as_str(), spec.thinking.as_str(), spec.goal.as_str()), ("orchestrator", "max", "Baue mir eine komplette Website"));
         assert_eq!((spec.max_sub_agents, spec.max_parallel, spec.verify), (3, 6, true));
-        assert_eq!(plan(&spec).len(), 4);
+        assert_eq!(plan(&spec).len(), 2);
         let quiet = parse("$w(role=worker, goal='fix the test', verify=false, max_sub_agents=1, max_steps=4, budget_eur=1.5, model=haiku, mcp='demo.echo,notes')").unwrap();
         assert_eq!(quiet.mcp, vec!["demo.echo".to_string(), "notes".to_string()]);
         assert_eq!((quiet.max_sub_agents, quiet.max_steps, quiet.verify), (1, 4, false));
         assert_eq!(quiet.model, "haiku");
         assert_eq!(plan(&quiet).len(), 1);
         let one = parse("$o(goal=\"build\", max_sub_agents=1)").unwrap();
-        assert_eq!(plan(&one).iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "lead"]);
+        assert_eq!(plan(&one).iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead"]);
     }
 
     #[test]
@@ -3278,7 +3292,7 @@ mod tests {
         assert_eq!(steps.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "lead"]);
         assert_eq!(note.as_deref(), Some("router chose the plan"));
         let (fallback, why) = routed_plan(&ctx, &spec);
-        assert_eq!(fallback.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "worker", "judge", "lead"]);
+        assert_eq!(fallback.iter().map(|s| s.role).collect::<Vec<_>>(), vec!["lead", "judge"]);
         assert!(why.as_deref().unwrap_or("").contains("no JSON"), "{:?}", why);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3419,14 +3433,14 @@ mod tests {
         let w = waves(&steps, 2);
         let flat: Vec<usize> = w.into_iter().flatten().collect();
         assert_eq!(flat.len(), 3);
-        // The fixed lead plan stays one wave per step: plan → work → check → report.
+        // The fixed plan of an orchestrator: its own turn, then the judge.
         let spec = Spec { name: "t".to_string(), role: "lead".into(), thinking: "low".into(), goal: "g".to_string(),
             max_sub_agents: 2, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(),
             verify: true, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
         let steps = plan(&spec);
         let w = waves(&steps, 2);
         let names: Vec<&str> = w.iter().flat_map(|wave| wave.iter().map(|&i| steps[i].name.as_str())).collect();
-        assert_eq!(names, vec!["plan", "work", "check", "report"], "{:?}", w);
+        assert_eq!(names, vec!["lead", "check"], "{:?}", w);
     }
 
     #[test]
@@ -4005,6 +4019,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let mut ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-climb-{}", std::process::id())));
         ctx.cfg["main"] = json!({"kind": "openai", "model": "large"});
         let small = json!({"kind": "openai", "model": "small"});
+        ctx.cfg["weak"] = small.clone();
         let failed = |why: &str| super::climb(&ctx, "worker", &small, &Err(why.to_string()));
         assert_eq!(failed("the model gave no usable answer").unwrap().0["model"], "large");
         assert!(failed("stopped").is_none() && failed("the budget is used").is_none());

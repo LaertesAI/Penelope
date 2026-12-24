@@ -1696,11 +1696,14 @@ mod tests {
         let line = crate::mcp::call_raw(&c, "run", &args).unwrap();
         assert!(line.starts_with("$h1:"), "{}", line);
         assert!(files_below(&c.root.join("runs")).is_empty(), "the log of a sealed run is on the disk");
-        assert!(!on_disk(&d, "\n77\n"), "the raw output is on the disk");
+        // The text lies only in the store of the handles, which is closed for the tools of a model (`protect::STORE_DIRS`).
+        let open: Vec<PathBuf> = files_below(&d).into_iter().filter(|f| !f.starts_with(c.root.join("gates").join("handles")) && !f.starts_with(c.root.join("attachments")))
+            .filter(|f| std::fs::read(f).map(|b| String::from_utf8_lossy(&b).contains("\n77\n")).unwrap_or(false)).collect();
+        assert!(open.is_empty(), "the raw output is on the disk: {:?}", open);
         let detail = crate::mcp::call_raw(&c, "run_detail", &json!({"id": 1, "pattern": "77"})).unwrap();
         assert!(detail.contains("no stored run"), "{}", detail);
         // A plain run keeps its log.
-        let plain = crate::mcp::call_raw(&c, "run", &json!({"command": "seq 1 120", "cwd": cwd})).unwrap();
+        let plain = crate::mcp::call_raw(&c, "run", &json!({"command": "seq 1 5000", "cwd": cwd})).unwrap();
         assert!(plain.contains("run id 1"), "{}", plain);
         assert_eq!(files_below(&c.root.join("runs")).len(), 1);
         done(&c, &d);

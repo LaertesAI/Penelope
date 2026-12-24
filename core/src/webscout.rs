@@ -73,7 +73,7 @@ impl Net for Live<'_> {
     }
 
     fn read(&self, url: &str, focus: &str) -> Option<(String, String)> {
-        let page = crate::scrape::fetch(self.ctx, url).ok()?;
+        let page = crate::scrape::fetch_cached(self.ctx, url).ok()?;
         let text = crate::deepresearch::select_text(&page.markdown, focus, PAGE_CHARS);
         Some((crate::tools::guard(self.ctx, &text), page.published))
     }

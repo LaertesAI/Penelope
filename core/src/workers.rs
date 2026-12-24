@@ -166,6 +166,19 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
     all
 }
 
+/// The setting of the model that gets the next piece of this work.
+pub fn best(ctx: &Ctx, work: Work, strong: bool) -> Option<Value> { offers(ctx, work, strong).into_iter().next().map(|o| o.cfg) }
+
+/// The model of a started agent when neither the call nor its profile names one: a strong worker model runs a part of
+/// the job (`orchestrator`), a light one does a single task. Empty when the person set the small model or the role.
+pub fn agent_offer(ctx: &Ctx, role: &str) -> String {
+    let lead = matches!(role, "orchestrator" | "lead");
+    let slot = if lead { "lead" } else if role == "judge" { "judge" } else { "worker" };
+    let set = |r: &str| ctx.cfg["roles"][r]["model"].is_string() && !is_auto(&ctx.cfg["roles"][r]);
+    if !is_auto(&ctx.cfg["weak"]) || set(slot) || set(role) { return String::new(); }
+    offers(ctx, Work::Code, lead).first().map(Offer::name).unwrap_or_default()
+}
+
 /// The model the person set for a Triangle slot. `None` for `auto`, an empty slot and a local address: the market picks.
 pub fn slot_choice(ctx: &Ctx, slot: &str) -> Option<Value> {
     let v = &ctx.cfg["triangle"]["slots"][slot];
@@ -182,17 +195,28 @@ pub fn is_auto(model: &Value) -> bool {
     model.as_str() == Some("auto") || model["model"].as_str() == Some("auto") || model["auto"].as_bool() == Some(true)
 }
 
-/// Puts the best offer in the place of `weak: auto`. The mark `auto` stays, so saving the settings writes `auto` again.
+/// Haiku by its short name: Penelope wrote it into every config file before the setting `auto` existed. A person who picks
+/// Haiku in the settings now gets `"pinned": true` with it, and it stays.
+fn old_default(model: &Value) -> bool {
+    model["kind"].as_str().unwrap_or("claude-cli") == "claude-cli" && model["model"].as_str() == Some("haiku") && model["pinned"].as_bool() != Some(true)
+}
+
+/// Puts the best offer in the place of each helper slot that says `auto`: `weak`, `scout` and the roles. The mark `auto`
+/// stays, so saving the settings writes `auto` again.
 pub fn settle(ctx: &mut Ctx) {
-    if !is_auto(&ctx.cfg["weak"]) { return; }
-    let best = offers(ctx, Work::Look, false).into_iter().next();
-    let mut cfg = match best {
-        Some(o) => o.cfg,
+    let open = |v: &Value| is_auto(v) || old_default(v);
+    let roles: Vec<String> = ctx.cfg["roles"].as_object().into_iter().flatten().filter(|(k, v)| *k != "lead" && open(v)).map(|(k, _)| k.clone()).collect();
+    let (weak, scout) = (open(&ctx.cfg["weak"]), open(&ctx.cfg["scout"]));
+    if !weak && !scout && roles.is_empty() { return; }
+    let mut cfg = match best(ctx, Work::Look, false) {
+        Some(cfg) => cfg,
         None if ctx.cfg["main"].is_object() => ctx.cfg["main"].clone(),
         None => return,
     };
     cfg["auto"] = json!(true);
-    ctx.cfg["weak"] = cfg;
+    if weak { ctx.cfg["weak"] = cfg.clone(); }
+    if scout { ctx.cfg["scout"] = cfg.clone(); }
+    for r in roles { ctx.cfg["roles"][r] = cfg.clone(); }
 }
 
 /// What the settings file holds for a slot that `settle` filled.
@@ -372,6 +396,21 @@ mod tests {
         let mut c = ctx(claude());
         c.cfg["workers"] = json!({"never": ["opencode"]});
         assert!(offers_with(&c, Work::Code, false, &json!({}), &ready).iter().all(|o| o.provider == "claude-cli"));
+    }
+
+    #[test]
+    fn haiku_from_an_old_file_becomes_auto_and_a_pinned_one_stays() {
+        let old = json!({"kind": "claude-cli", "model": "haiku", "effort": "high", "label": "Haiku"});
+        let mut c = ctx(claude());
+        c.cfg["workers"] = json!({"never": ["opencode", "laertes", "alibaba-token-plan"]});
+        c.cfg["weak"] = old.clone();
+        c.cfg["scout"] = old.clone();
+        let mut pinned = old.clone();
+        pinned["pinned"] = json!(true);
+        c.cfg["roles"] = json!({"judge": pinned.clone(), "worker": {"model": "auto"}});
+        settle(&mut c);
+        for slot in [&c.cfg["weak"], &c.cfg["scout"], &c.cfg["roles"]["worker"]] { assert_eq!(slot["auto"], true, "{}", slot); }
+        assert_eq!(c.cfg["roles"]["judge"], pinned);
     }
 
     #[test]

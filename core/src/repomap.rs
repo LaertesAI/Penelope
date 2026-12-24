@@ -1787,6 +1787,21 @@ pub fn refresh_in(ctx: &Ctx, cwd: &str) -> (usize, usize) {
     (files, symbols)
 }
 
+/// Brings the index up to date before a turn uses it and waits for it at most `wait`. A larger project finishes in the
+/// background, and the turn takes the index of the last walk.
+pub fn refresh_soon(ctx: &Ctx, wait: Duration) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    let own = ctx.clone();
+    let (done, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refresh(&own)));
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = done.send(());
+    });
+    let _ = ready.recv_timeout(wait);
+}
+
 /// Incrementally refreshes a single changed or removed source file inside `root_for(ctx, cwd)`.
 pub fn refresh_file(ctx: &Ctx, file_path: &Path, cwd: &str) -> bool {
     if !is_source(file_path) {

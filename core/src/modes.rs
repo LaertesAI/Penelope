@@ -840,7 +840,7 @@ mod tests {
         assert!(agents.contains(&"cluster_start") && agents.contains(&"cluster_status") && !agents.contains(&"write") && !agents.contains(&"edit"));
         assert_eq!(tool_list(&c, "code").len(), crate::spec::names().len());
         let chat = effective(&c, "chat", 0);
-        assert_eq!((chat.cfg["main"]["model"].as_str(), chat.cfg["main"]["effort"].as_str()), (Some("haiku"), Some("low")));
+        assert_eq!((chat.cfg["main"]["model"].as_str(), chat.cfg["main"]["effort"].as_str()), (c.cfg["weak"]["model"].as_str(), Some("low")));
         let code = effective(&c, "code", 0);
         assert_eq!((code.cfg["main"]["model"].as_str(), code.cfg["main"]["effort"].as_str(), code.cfg["route"].as_str()), (Some("sonnet"), Some("high"), Some("fixed")));
     }
@@ -861,7 +861,7 @@ mod tests {
         assert_eq!(effective(&c, "agents", 0).cfg["main"]["model"], "gpt-x");
         // A copy made from a copy starts from the person's own main model, not from the mode before.
         let again = effective(&work, "chat", 1);
-        assert_eq!(again.cfg["main"]["model"], "haiku");
+        assert_eq!(again.cfg["main"]["model"], c.cfg["weak"]["model"]);
         assert_eq!(effective(&again, "code", 2).cfg["main"]["model"], "sonnet");
         assert_eq!(depth(&effective(&again, "code", 2)), 2);
     }

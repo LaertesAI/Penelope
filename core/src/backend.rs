@@ -1349,9 +1349,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             } else {
                 ctx.root.parent().unwrap_or(&ctx.root)
             };
-            if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 750) {
+            crate::repomap::refresh_soon(ctx, std::time::Duration::from_millis(150));
+            if let Some(packed) = crate::context::pack_query_context(ctx, cwd, user, 450) {
                 dynamic.push_str(&format!(
-                    "Relevant repository context (PPR + churn submodular pack):\n{}\n\n",
+                    "Files of the project that fit this request, with line numbers:\n{}\n\n",
                     packed.text
                 ));
             }
@@ -2523,13 +2524,13 @@ mod tests {
         let mut ctx = crate::config::load(&dir);
         ctx.cfg["route"] = json!("fixed");
         let fixed = rules(&ctx);
-        assert!(!fixed.contains("[TRIANGLE PROTOCOL ACTIVE"), "no section on the fixed route");
-        assert!(fixed.contains("Call tool plan first for more than 3 steps"), "rule 4 names the plan tool");
+        assert!(!fixed.contains("TRIANGLE"), "no section on the fixed route");
+        assert!(fixed.contains("More than 3 steps: keep the list with plan"), "rule 4 names the plan tool");
         ctx.cfg.as_object_mut().unwrap().remove("route");
         assert_eq!(rules(&ctx), fixed, "without the route the prompt is byte-equal");
         ctx.cfg["route"] = json!("triangle");
         let tri = rules(&ctx);
-        for name in ["[TRIANGLE PROTOCOL ACTIVE — MANDATORY]", "nostos_fetch", "telemach_code", "triangle_build", "Parallel fan-out"] {
+        for name in ["4. TRIANGLE:", "nostos_fetch", "triangle_build", "agents_spawn", "agent_replies", "at the same time"] {
             assert!(tri.contains(name), "{} missing from the triangle section", name);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -2788,7 +2789,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$D/in.log"; play; done
         chat.turn_with(&ctx, "Third request please answer", "", &mut |_| {}).unwrap();
         let last = spawns(&dir).pop().unwrap();
         assert!(last.contains("-p [Messages from other sessions") && last.contains("- from api-other: second note") && last.contains("[The person's request]\nThird request"), "{}", last);
-        assert!(!last.contains("--append-system-prompt [Messages") && !last.split("--append-system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
+        assert!(!last.contains("--system-prompt [Messages") && !last.split("--system-prompt").nth(1).unwrap().split(" --").next().unwrap().contains("second note"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3095,22 +3096,27 @@ done
     }
 
     #[test]
-    fn harness_rules_cover_all_spec_tools_and_stay_compact() {
+    fn harness_rules_name_only_tools_that_exist_and_stay_compact() {
         let dir = std::env::temp_dir().join(format!("penelope-rules-parity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ctx = crate::config::load(&dir);
-        let text = rules(&ctx);
-        assert!(text.len() < 6000, "rules() too large for cached prefix: {} bytes", text.len());
-        let tokens: std::collections::HashSet<&str> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|w| !w.is_empty())
-            .collect();
-        let missing: Vec<&str> = crate::spec::TOOLS
-            .iter()
-            .map(|t| t.name)
-            .filter(|name| !tokens.contains(name))
-            .collect();
-        assert!(missing.is_empty(), "spec::TOOLS missing from backend::rules() system prompt: {:?}", missing);
+        let mut ctx = crate::config::load(&dir);
+        for route in ["fixed", "triangle"] {
+            ctx.cfg["route"] = json!(route);
+            let text = rules(&ctx);
+            assert!(text.len() < 5200, "rules() too large for the cached prefix: {} bytes", text.len());
+            // A word with an underscore is a tool name; a name the harness does not know would end in a failed call.
+            let known = |w: &str| crate::spec::TOOLS.iter().any(|t| t.name == w);
+            let unknown: Vec<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !known(w)).collect();
+            assert!(unknown.is_empty(), "the rules name tools that do not exist: {:?}", unknown);
+        }
+        // Every tool stays reachable: in the list with a schema or a sentence, or by name in the catalog of tool_describe.
+        let specs = crate::spec::list();
+        let (tools, _) = crate::calibrate::shape_tools(&json!({"tool_list": "index-hybrid"}), specs, String::new());
+        let catalog = tools.iter().find(|t| t["name"] == crate::calibrate::DESCRIBE).unwrap()["description"].as_str().unwrap().to_string();
+        for t in crate::spec::TOOLS {
+            assert!(tools.iter().any(|s| s["name"] == t.name) || catalog.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == t.name), "{} is not reachable", t.name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3274,11 +3280,11 @@ done
     fn the_factory_guidance_tells_the_model_to_grant_shell_and_web_and_to_avoid_ask() {
         let ctx = crate::config::load(&std::env::temp_dir().join(format!("penelope-factory-rules-{}", std::process::id())).join(".penelope"));
         let tool = crate::spec::TOOLS.iter().find(|t| t.name == "factory_new").unwrap();
-        for text in [tool.description.to_string(), tool.schema.to_string(), rules(&ctx)] {
+        for text in [tool.description.to_string(), tool.schema.to_string()] {
             assert!(text.contains("shell") && text.contains("web: allow") || text.contains("web allow"), "{}", text);
         }
         assert!(tool.description.contains("shell: allow") && tool.description.contains("Avoid ask"), "{}", tool.description);
-        assert!(rules(&ctx).contains("shell: allow") && rules(&ctx).contains("never ask"));
+        assert!(rules(&ctx).contains("use factory_new"), "the rules name the tool, its description carries the guidance");
     }
 
     #[test]
@@ -4411,7 +4417,7 @@ done
 
         append_indexed_tools(&mut allowed, "index-hybrid");
         assert!(allowed.contains(&"mcp__penelope__tool_describe".to_string()));
-        assert!(!allowed.contains(&"mcp__penelope__tool_call".to_string()));
+        assert!(allowed.contains(&"mcp__penelope__tool_call".to_string()), "the default list names rare tools only in the catalog");
         let len_before = allowed.len();
         append_indexed_tools(&mut allowed, "hybrid");
         assert_eq!(allowed.len(), len_before, "no duplicate tool_describe");
@@ -4493,7 +4499,7 @@ done
         assert!(extra_core_tools(&ctx).is_empty());
         ctx.cfg["route"] = json!("triangle");
         let core = extra_core_tools(&ctx);
-        for name in ["telemach_code", "triangle_build", "agent", "agents_spawn", "agent_replies", "git_commit", "verify_fix"] {
+        for name in ["triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail"] {
             assert!(core.iter().any(|c| c == name), "missing {} in {:?}", name, core);
         }
         let _ = std::fs::remove_dir_all(&dir);

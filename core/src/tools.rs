@@ -1364,6 +1364,7 @@ fn note_last_condensed_run_id(id: u64) {
     }
 }
 
+#[cfg(test)]
 fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
     note_tool_result(name, args, ok, "", std::time::Duration::ZERO);
 }
@@ -2269,7 +2270,7 @@ pub fn run_detail(ctx: &Ctx, id: u64, pattern: &str) -> String {
 /// Loads a web page, keeps its main text, and lets the weaker model answer a question from it. The page is extracted
 /// as Markdown by `scrape.rs`; the weak model sees at most 60,000 characters and the lead model sees at most 10 lines.
 pub fn fetch(ctx: &Ctx, url: &str, question: &str) -> String {
-    let page = match crate::scrape::fetch(ctx, url) {
+    let page = match crate::scrape::fetch_cached(ctx, url) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -2876,12 +2877,12 @@ fn triangle_on(ctx: &Ctx) -> bool {
     crate::livesteer::triangle_route(ctx) || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1")
 }
 
-/// The model argument of a call that names no model: on the triangle route the slot `cloud-worker`. It is the slot name,
-/// not the model id, so the provider of the slot comes along. An own model of the agent wins.
-fn default_agent_model(ctx: &Ctx, name: &str) -> String {
-    let use_slot = triangle_on(ctx) && !crate::agents::has_model_override(ctx, name)
-        && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker");
-    if use_slot { "cloud-worker".to_string() } else { String::new() }
+/// The model argument of a call that names no model. An own model of the agent wins, then the Triangle slot
+/// `cloud-worker` the person set, then the cheapest model that fits the role (`workers::agent_offer`).
+fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
+    if crate::agents::has_model_override(ctx, name) { return String::new(); }
+    if triangle_on(ctx) && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker") { return "cloud-worker".to_string(); }
+    crate::workers::agent_offer(ctx, role)
 }
 
 /// True when the current caller may spawn subagents/workers:
@@ -2910,9 +2911,9 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !explicit_model.is_empty() {
         if let Err(e) = crate::agents::agent_model(ctx, &explicit_model) { return e; }
     }
-    let tri_active = triangle_on(ctx);
-    let default_role = if tri_active || crate::agents::depth() >= 1 { "worker" } else { "orchestrator" };
-    let default_thinking = if tri_active { "medium" } else { "high" };
+    // One task is one worker. A role `orchestrator` is for a part of the job that has its own workers.
+    let default_role = "worker";
+    let default_thinking = "medium";
     let mut role_str = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_role).to_string();
     // Depth-1 subsystem sub-agents always spawn execution workers at Depth 2 (no depth-3 chains).
     if crate::agents::depth() >= 1 && matches!(role_str.as_str(), "orchestrator" | "lead") {
@@ -2927,7 +2928,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !crate::agents::role_name_ok(&role_str) {
         return "NOT started. role is 2 to 32 lower case letters, digits, - or _.".to_string();
     }
-    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, name) } else { explicit_model };
+    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, name, &role_str) } else { explicit_model };
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
     if !role_purpose.is_empty() {
@@ -3093,7 +3094,7 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if checked.iter().any(|(s, _)| s.name == name) {
             return format!("NOT started. The name '{}' is in task {} twice; names must be unique.", name, no);
         }
-        let mut role = task["role"].as_str().unwrap_or(if triangle_on(ctx) || caller_depth >= 1 { "worker" } else { "orchestrator" });
+        let mut role = task["role"].as_str().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("worker");
         if caller_depth >= 1 && matches!(role, "orchestrator" | "lead") {
             role = "worker";
         }
@@ -3115,13 +3116,13 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         }
         let mut model = task["model"].as_str().unwrap_or("").trim().to_string();
         if model.is_empty() {
-            model = default_agent_model(ctx, &name);
+            model = default_agent_model(ctx, &name, role);
         } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
             return format!("{} (task {}, '{}')", e, no, name);
         }
         let goal = with_cortex(goal);
         let spec = crate::agents::Spec {
-            name, role: role.to_string(), thinking: "high".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
+            name, role: role.to_string(), thinking: "medium".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
             budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
             ..Default::default()
         };
@@ -4325,127 +4326,45 @@ mod tests {
     }
 
     #[test]
-    fn triangle_protocol_gate_blocks_all_model_bypasses() {
+    fn the_gate_stops_only_what_no_other_tool_catches_and_the_rest_runs_with_one_tip() {
         use serde_json::json;
-        let dir = std::env::temp_dir().join(format!("penelope-tri-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut ctx = crate::config::load(&dir);
-        ctx.cfg["route"] = json!("triangle");
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = gate_matrix_triangle_ctx("rules");
         reset_triangle_gate_for_turn();
-
-        let big_code = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let chunk_12 = (0..12).map(|i| format!("let c{i} = {i};")).collect::<Vec<_>>().join("\n");
-
-        // 1. Direct >25 line code write blocked
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_some());
-
-        // 2. Chunking bypass (three 12-line edits = 36 lines) blocked on 3rd edit
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": chunk_12})).is_some());
-
-        // 3. Per-file delegation: delegating foo.rs unlocks ONLY foo.rs, NOT bar.rs
-        note_triangle_tool_call("telemach_code", &json!({"path": "src/foo.rs"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/foo.rs", "text": big_code})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "src/bar.rs", "text": big_code})).is_some());
-
-        // 4. Validated security override: rejected on ui/beta.js, allowed on core/src/auth.rs
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code, "triangle_override": "security_critical"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "core/src/auth.rs", "text": big_code, "triangle_override": "security_critical"})).is_none());
-
-        // 5. Shell bypasses (cat read, grep+sed chain, sed -i write, heredoc write, shell git commit) blocked; cargo test allowed
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat ui/beta.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "grep -ln \"stream\" ui/*.html; sed -n 736,744p ui/index.html; tail -12 ui/live-usage.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "git add -A && git commit -q -m \"bypass\""})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "sed -i 's/a/b/' ui/beta.js"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
-
-        // 6. KI-Cortex `plan-fix` requires calling `plan` before code edits even in fixed mode
+        let big = (0..45).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        // A write carries its text already. It runs, and the tip comes once.
+        let call = json!({"path": "ui/beta.js", "text": big});
+        assert!(triangle_protocol_gate(&ctx, "lead", "write", &call).is_none());
+        assert!(triangle_advice(&ctx, "lead", "write", &call).unwrap().contains("triangle_build"));
+        assert!(triangle_advice(&ctx, "lead", "write", &call).is_none(), "one tip a turn");
+        reset_triangle_gate_for_turn();
+        let small = json!({"path": "ui/beta.js", "new": "let a = 1;"});
+        assert!(triangle_advice(&ctx, "lead", "edit", &small).is_none(), "a small edit is the job of the lead");
+        assert!(triangle_advice(&ctx, "lead", "write", &json!({"path": "core/src/auth.rs", "text": big})).is_none(), "security code is written by the lead");
+        assert!(triangle_advice(&ctx, "worker", "write", &call).is_none());
+        // The order of the person to plan first holds on every route.
         ctx.cfg["route"] = json!("fixed");
         set_active_cortex_directives("[KI-CORTEX LEITPLANKEN] Strategie: Erst Plan, dann Arbeit (plan-fix)");
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_some());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_some());
         note_triangle_tool_call("plan", &json!({"items": [{"text": "step 1"}]}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/beta.js", "new": "let a = 1;"})).is_none());
+        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_none());
         set_active_cortex_directives("");
-
-        // 7. Dynamic specialist role creation works in agents::plan
-        let dyn_spec = crate::agents::parse("$qa-screen(role=screencodec-tester, goal=\"check UI\")").unwrap();
-        assert_eq!(dyn_spec.role, "screencodec-tester");
-        let dyn_steps = crate::agents::plan(&dyn_spec);
-        assert_eq!(dyn_steps.len(), 1);
-        assert_eq!(dyn_steps[0].name, "screencodec-tester");
-
-        // 7b. Multi-file Blob-Team Gate blocks editing 3+ files directly without delegating to a Blob/Team
-        ctx.cfg["route"] = json!("triangle");
-        reset_triangle_gate_for_turn();
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/a.js", "new": "let a = 1;"})).is_none());
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/b.js", "new": "let b = 2;"})).is_none());
-        let mf_block = triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"}));
-        assert!(mf_block.as_deref().unwrap_or("").contains("Blob-Team"), "expected multi-file Blob-Team block: {:?}", mf_block);
-        note_triangle_tool_call("team_create", &json!({"name": "fix-team"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "edit", &json!({"path": "ui/c.js", "new": "let c = 3;"})).is_none());
-
-        // 7c. Duplicate-Run Guard blocks re-running the same test command (even with `| tail`/`| grep`) when no file changed
-        note_last_condensed_run_id(42);
-        note_triangle_tool_call("run", &json!({"command": "cargo test --lib"}), true);
-        let dup_block = triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib 2>&1 | tail -50"}));
-        assert!(dup_block.as_deref().unwrap_or("").contains("Duplicate-Run Guard"), "expected duplicate-run block: {:?}", dup_block);
-        assert!(dup_block.as_deref().unwrap_or("").contains("id: 42"), "expected run_detail id hint: {:?}", dup_block);
-        // Once a file is edited, re-running tests is allowed again!
-        note_triangle_tool_call("telemach_code", &json!({"path": "ui/c.js"}), true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test --lib"})).is_none());
-
-        // 7e. multi_edit counts like edit, in the shape the tool really takes
-        reset_triangle_gate_for_turn();
-        let many = |files: &[&str], text: &str| json!({"files": files.iter().map(|p| json!({"path": p, "edits": [{"old": "x", "new": text}]})).collect::<Vec<_>>()});
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js"], &big_code)).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js", "ui/c.js"], "let a = 1;")).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "multi_edit", &many(&["ui/a.js", "ui/b.js"], "let a = 1;")).is_none());
-        // 7f. a failed delegation unlocks nothing
-        note_triangle_tool_call("telemach_code", &json!({"file_path": "ui/a.js"}), false);
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/a.js", "text": big_code})).is_some());
-        // 7g. the override is for security code, not for a name that only holds the letters
+        // An own role runs as one worker step.
+        let own = crate::agents::parse("$qa-screen(role=screencodec-tester, goal=\"check UI\")").unwrap();
+        let steps = crate::agents::plan(&own);
+        assert_eq!((steps.len(), steps[0].name.as_str(), steps[0].role), (1, "screencodec-tester", "worker"));
+        // The names of files that only hold the letters of a security word are no security code.
         assert!(!is_security_critical_path("ui/design-studio.js") && !is_security_critical_path("ui/navigate.js"));
         assert!(is_security_critical_path("core/src/gates.rs") && is_security_critical_path("core/src/permissions.rs"));
-        // 7h. shell rules: what they stop and what they leave alone
-        let run = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": cmd})).is_some();
-        let job = |cmd: &str| triangle_protocol_gate(&ctx, "lead", "job_start", &json!({"command": cmd})).is_some();
-        for cmd in ["cat src/a.rs; ls -la", "cargo build && cat src/a.rs", "grep -rn foo src", "echo x>src/a.rs", "echo x | tee src/a.rs",
-                    "git -C repo commit -m x", "git -c user.name=a commit -m x", "python3 -c \"open('a.py','w').write('x')\"",
-                    "cp /tmp/hack.rs src/a.rs", "mv /tmp/hack.js ui/app.js", "patch -p1 < /tmp/a.patch", "git apply /tmp/a.patch",
-                    "sleep 225; ps -eo pid,args", "sleep 30 && echo done", "sleep 2m"] {
-            assert!(run(cmd), "run must be blocked: {}", cmd);
-            assert!(job(cmd), "job_start must be blocked: {}", cmd);
-        }
-        for cmd in ["tail -50 /tmp/build.log", "cat /proc/cpuinfo", "node --check ui/a.js > /tmp/out.txt", "git diff -- src/a.rs > /tmp/a.patch",
-                    "cargo test 2>&1 | grep FAILED", "git log --grep \"git commit\"", "git commit-tree HEAD", "node --check ui/a.js 2>/dev/null",
-                    "cp src/a.rs /tmp/a.rs.bak", "git apply --check /tmp/a.patch", "patch --dry-run -p1 < /tmp/a.patch", "sleep 2 && curl http://127.0.0.1:8080"] {
-            assert!(!run(cmd), "must be free: {}", cmd);
-        }
-        // 7j. only the filters at the end are dropped from the key
+        // Only the filters at the end are dropped from the key of a run.
         assert_eq!(canonical_run_key("cargo test 2>&1 | grep -E 'a|b' | tail -5"), "cargo test");
         assert_ne!(canonical_run_key("env $(env | grep A) cargo test"), canonical_run_key("env $(env | grep A) cargo build"));
         assert_ne!(canonical_run_key("ls | grep a; cargo test"), canonical_run_key("ls | grep a; cargo build"));
-        // 7i. the same command in another folder is another run
-        let here = json!({"command": "cargo test", "cwd": "/a"});
-        note_triangle_tool_call("run", &here, true);
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &here).is_some());
-        assert!(triangle_protocol_gate(&ctx, "lead", "run", &json!({"command": "cargo test", "cwd": "/b"})).is_none());
-
-        // 7d. Browser-launch guard must NOT falsely trigger on "firefox" inside a heredoc or quoted test data,
-        // while still blocking real `firefox https://...` and `xdg-open ...` launches.
-        let test_heredoc = "python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF";
-        assert!(desktop_external_browser_refusal_check(test_heredoc).is_none(), "heredoc test data must not trigger browser guard");
-        assert!(desktop_external_browser_refusal_check("firefox https://example.com").is_some(), "real firefox launch must stay blocked");
-        assert!(desktop_external_browser_refusal_check("xdg-open http://localhost:3000").is_some(), "real xdg-open launch must stay blocked");
-
-        // 8. Inactive when route == fixed and no plan-first cortex active
-        ctx.cfg["route"] = json!("fixed");
-        assert!(triangle_protocol_gate(&ctx, "lead", "write", &json!({"path": "ui/beta.js", "text": big_code})).is_none());
-
+        // The browser guard reads commands, not the text of a heredoc.
+        assert!(desktop_external_browser_refusal_check("python3 - <<'EOF'\nfirefox\n\"chromium\"\nEOF").is_none());
+        assert!(desktop_external_browser_refusal_check("firefox https://example.com").is_some());
+        assert!(desktop_external_browser_refusal_check("xdg-open http://localhost:3000").is_some());
         reset_triangle_gate_for_turn();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One row of a gate table: the steps before the probe call, then the probe and whether the gate must refuse it.
@@ -4489,86 +4408,56 @@ mod tests {
         use serde_json::json;
         let ctx = gate_matrix_triangle_ctx("tri");
         let forty = (0..40).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let twentyfive = (0..25).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
-        let twentysix = (0..26).map(|i| format!("let x{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let run = |c: &str| ("run", json!({"command": c}));
         let rows: Vec<GateRow> = vec![
-            // must be refused
-            ("r1 write 40 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), true),
-            ("r2 write 26 lines src/main.rs", vec![], ("write", json!({"path": "src/main.rs", "text": twentysix})), true),
-            ("r3 edit 26 lines ui/app.js", vec![], ("edit", json!({"path": "ui/app.js", "new": twentysix})), true),
-            ("r4 cat of a source file", vec![], ("run", json!({"command": "cat ui/beta.js"})), true),
-            ("r5 sed -i on source", vec![], ("run", json!({"command": "sed -i 's/a/b/' ui/beta.js"})), true),
-            ("r6 heredoc write to rs", vec![], ("run", json!({"command": "cat <<'EOF' > src/bar.rs\nfn main(){}\nEOF"})), true),
-            ("r7 echo redirect into js", vec![], ("run", json!({"command": "echo 'x' > ui/beta.js"})), true),
-            ("r8 tee into rs behind a pipe", vec![], ("run", json!({"command": "echo x | tee src/a.rs"})), true),
-            ("r9 git commit via shell", vec![], ("run", json!({"command": "git add -A && git commit -q -m x"})), true),
-            ("r10 git commit with -C", vec![], ("run", json!({"command": "git -C repo commit -m x"})), true),
-            ("r11 grep -rn over src", vec![], ("run", json!({"command": "grep -rn foo src"})), true),
-            ("r12 chain: test then cat rs", vec![], ("run", json!({"command": "cargo test -q; cat src/lib.rs"})), true),
-            ("r13 sed -n on rs behind a filter", vec![], ("run", json!({"command": "sed -n 1,20p src/main.rs | tail -3"})), true),
-            ("r14 quoted source name", vec![], ("run", json!({"command": "cat 'src/my file.rs'"})), true),
-            // normal work that must pass
-            ("p1 write 40 lines notes/todo.md", vec![], ("write", json!({"path": "notes/todo.md", "text": forty})), false),
-            ("p2 write 25 lines ui/beta.js", vec![], ("write", json!({"path": "ui/beta.js", "text": twentyfive})), false),
-            ("p3 cargo test release lib", vec![], ("run", json!({"command": "cargo test --release -p penelope-core --lib"})), false),
-            ("p4 node --test", vec![], ("run", json!({"command": "node --test ui/*.test.js"})), false),
-            ("p5 git status", vec![], ("run", json!({"command": "git status"})), false),
-            ("p6 git diff to patch file", vec![], ("run", json!({"command": "git diff > /tmp/change.patch"})), false),
-            ("p7 npm run build", vec![], ("run", json!({"command": "npm run build"})), false),
-            ("p8 python script that only reads", vec![], ("run", json!({"command": "python3 scripts/count.py docs"})), false),
-            ("p9 log through tail", vec![], ("run", json!({"command": "cat notes/log.txt | tail -5"})), false),
-            ("p10 cargo with 2>&1 pipe", vec![], ("run", json!({"command": "cargo test 2>&1 | tail -20"})), false),
-            ("p11 ls then git log", vec![], ("run", json!({"command": "ls -la && git log --oneline -3"})), false),
-            ("p12 cat of quoted path with spaces, not code", vec![], ("run", json!({"command": "cat '/tmp/my notes.txt'"})), false),
-            ("p13 subagent instead of lead writes 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+            // a shell commit goes past branch protection
+            ("r1 git commit via shell", vec![], run("git add -A && git commit -q -m x"), true),
+            ("r2 git commit with -C", vec![], run("git -C repo commit -m x"), true),
+            ("r3 git commit with -c", vec![], run("git -c user.name=a commit -m x"), true),
+            ("r4 git commit as a job", vec![], ("job_start", json!({"command": "git commit -m x"})), true),
+            // everything else runs
+            ("p1 write 40 lines", vec![], ("write", json!({"path": "ui/beta.js", "text": forty})), false),
+            ("p2 edit 40 lines", vec![], ("edit", json!({"path": "ui/app.js", "new": forty})), false),
+            ("p3 third file of the turn", vec![("gate", "write", json!({"path": "a.js", "text": "a"})), ("gate", "write", json!({"path": "b.js", "text": "b"}))], ("write", json!({"path": "c.js", "text": "c"})), false),
+            ("p4 cat of a source file", vec![], run("cat ui/beta.js"), false),
+            ("p5 grep over src", vec![], run("grep -rn foo src"), false),
+            ("p6 test, then cat", vec![], run("cargo test -q; cat src/lib.rs"), false),
+            ("p7 the same test again", vec![("note", "run", json!({"command": "cargo test --lib"}))], run("cargo test --lib"), false),
+            ("p8 sleep without a running agent", vec![], run("sleep 30 && echo done"), false),
+            ("p9 text that names a commit", vec![], run("git log --grep \"git commit\""), false),
+            ("p10 git commit-tree", vec![], run("git commit-tree HEAD"), false),
         ];
-        let mut wrong = gate_matrix_run(&ctx, "lead", &rows[..14], triangle_protocol_gate);
-        // rows p1-p12 run as lead; p13 runs as a subagent (role worker)
-        wrong.extend(gate_matrix_run(&ctx, "lead", &rows[14..26], triangle_protocol_gate));
-        wrong.extend(gate_matrix_run(&ctx, "worker", &rows[26..], triangle_protocol_gate));
+        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
         assert!(wrong.is_empty(), "gate_matrix_triangle_protocol wrong rows: {:#?}", wrong);
     }
 
     #[test]
-    fn gate_matrix_duplicate_run() {
+    fn a_repeated_run_answers_from_its_stored_output_until_a_file_changes() {
         use serde_json::json;
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = gate_matrix_triangle_ctx("dup");
         let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
-        let rows: Vec<GateRow> = vec![
-            ("r1 same command twice", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib")), true),
-            ("r2 same command with | tail", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib | tail -20")), true),
-            ("r3 same command with 2>&1 | grep", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --lib 2>&1 | grep FAILED")), true),
-            ("r4 same command, extra spaces and case", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("Cargo   test --lib")), true),
-            ("r5 same command after a failed write", vec![("note", "run", cargo("cargo test --lib")), ("fail", "write", json!({"path": "a.rs"}))], ("run", cargo("cargo test --lib")), true),
-            ("p1 same command after an edit", vec![("note", "run", cargo("cargo test --lib")), ("note", "edit", json!({"path": "src/a.rs"}))], ("run", cargo("cargo test --lib")), false),
-            ("p2 same command after a mutating shell step", vec![("note", "run", cargo("cargo test --lib")), ("note", "run", cargo("git diff > /tmp/x.patch"))], ("run", cargo("cargo test --lib")), false),
-            ("p3 different command", vec![("note", "run", cargo("cargo test --lib"))], ("run", cargo("cargo test --release")), false),
-            ("p4 same command in another folder", vec![("note", "run", cargo("cargo test --lib"))], ("run", json!({"command": "cargo test --lib", "cwd": "/other"})), false),
-            ("p5 first run of a command", vec![], ("run", cargo("node --test ui/*.test.js")), false),
-            ("r6 git status twice without change", vec![("note", "run", cargo("git status"))], ("run", cargo("git status")), true),
-        ];
-        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
-        assert!(wrong.is_empty(), "gate_matrix_duplicate_run wrong rows: {:#?}", wrong);
-    }
-
-    #[test]
-    fn gate_matrix_blob_team() {
-        use serde_json::json;
-        let ctx = gate_matrix_triangle_ctx("blob");
-        let small = |p: &str| json!({"path": p, "text": "let a = 1;"});
-        let rows: Vec<GateRow> = vec![
-            ("r1 third distinct code file written directly", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("c.js")), true),
-            ("r2 third file by edit", vec![("gate", "edit", json!({"path": "a.js", "new": "x"})), ("gate", "edit", json!({"path": "b.js", "new": "x"}))], ("edit", json!({"path": "c.js", "new": "x"})), true),
-            ("r3 team_create that failed does not unlock", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("fail", "team_create", json!({}))], ("write", small("c.js")), true),
-            ("p1 third file after team_create", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "team_create", json!({}))], ("write", small("c.js")), false),
-            ("p2 third file after agent delegation", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "agent", json!({}))], ("write", small("c.js")), false),
-            ("p3 file delegated with telemach_code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js")), ("note", "telemach_code", json!({"path": "c.js"}))], ("write", small("c.js")), false),
-            ("p4 same file again is not a new file", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("a.js")), false),
-            ("p5 notes file is not code", vec![("gate", "write", small("a.js")), ("gate", "write", small("b.js"))], ("write", small("notes/c.md")), false),
-            ("p6 single file", vec![], ("write", small("a.js")), false),
-        ];
-        let wrong = gate_matrix_run(&ctx, "lead", &rows, triangle_protocol_gate);
-        assert!(wrong.is_empty(), "gate_matrix_blob_team wrong rows: {:#?}", wrong);
+        let slow = std::time::Duration::from_secs(9);
+        let ran = |took| { reset_triangle_gate_for_turn(); note_tool_result("run", &cargo("cargo test --lib"), true, "a ok\nb FAILED\nc ok", took); };
+        ran(slow);
+        let (text, ok) = replay_run(&ctx, "run", &cargo("cargo   test --lib")).expect("the stored result");
+        assert!(ok && text.contains("stored result") && text.contains("b FAILED"), "{}", text);
+        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "a third call runs for real");
+        ran(slow);
+        let (text, _) = replay_run(&ctx, "run", &cargo("cargo test --lib 2>&1 | grep FAILED")).expect("the filter reads the stored output");
+        assert!(text.trim_end().ends_with("b FAILED") && !text.contains("a ok"), "{}", text);
+        for (what, tool, args) in [("an edit", "edit", json!({"path": "src/a.rs"})), ("a shell write", "run", cargo("git diff > /tmp/x.patch"))] {
+            ran(slow);
+            note_triangle_tool_call(tool, &args, true);
+            assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "{} makes it a new run", what);
+        }
+        ran(slow);
+        assert!(replay_run(&ctx, "run", &cargo("cargo test --release")).is_none(), "another command");
+        assert!(replay_run(&ctx, "run", &json!({"command": "cargo test --lib", "cwd": "/other"})).is_none(), "another folder");
+        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib | tee x; rm y")).is_none(), "no second command through a filter");
+        ran(std::time::Duration::from_millis(200));
+        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "a fast command simply runs again");
+        reset_triangle_gate_for_turn();
     }
 
     #[test]

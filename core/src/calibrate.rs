@@ -53,9 +53,8 @@ pub const RARE_TOOLS: &[&str] = &[
     "plugin_new", "mod_new", "app_new", "skill_new", "tool_new", "factory_new", "workflow_new", "workflow_run", "mcp_install", "plugin_install",
     "mcp_servers", "mcp_call", "tool_search", "cluster_start", "cluster_spawn", "cluster_ask", "cluster_status", "cluster_kill", "cluster_dump",
     "cluster_respawn", "cluster_steer", "cluster_resume", "cluster_tail", "cluster_profile", "board_write", "board_read", "board_pin", "board_resolve",
-    "board_send", "board_claim", "vault_list", "vault_read", "vault_note", "task_add", "task_list", "task_done", "team_create", "team_add",
-    "team_remove", "team_post", "team_read", "team_send", "agent", "agent_create", "agent_configure", "agent_set_model", "agent_note", "mesh_request",
-    "session_message", "sessions_list", "brief_check", "brief_put", "clipboard", "http_request", "json_query", "regex_extract", "diff_handles",
+    "board_send", "board_claim", "vault_list", "vault_read", "vault_note", "task_add", "task_list", "task_done", "team_create", "team_post", "team_read", "team_send", "agent", "agent_create", "agent_configure", "agent_set_model", "agent_note", "mesh_request",
+    "session_message", "brief_check", "brief_put", "clipboard", "http_request", "json_query", "regex_extract", "diff_handles",
     "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list",
 ];
 
@@ -1379,7 +1378,9 @@ mod tests {
         }
         let (extra_core, _) = shape_tools(&json!({"tool_list": "hybrid", "core_tools": ["fetch"]}), specs.clone(), "rules".into());
         assert!(extra_core.iter().find(|t| t["name"] == "fetch").unwrap()["inputSchema"]["properties"].is_object());
-        assert_eq!(hybrid.len(), n + 1);
+        let rare = specs.iter().filter(|t| RARE_TOOLS.contains(&t["name"].as_str().unwrap())).count();
+        assert_eq!(rare, RARE_TOOLS.len(), "a rare tool that does not exist");
+        assert_eq!(hybrid.len(), n - rare + 2, "the rare tools are named in tool_describe, and tool_call runs them");
         let read = hybrid.iter().find(|t| t["name"] == "read").unwrap();
         assert!(read["inputSchema"]["properties"].is_object(), "core tools keep full schemas");
         let screen = hybrid.iter().find(|t| t["name"] == "screen").unwrap();

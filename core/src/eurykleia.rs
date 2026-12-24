@@ -930,12 +930,12 @@ mod tests {
     }
 
     #[test]
-    fn three_failed_calls_close_the_tool_for_the_turn() {
+    fn too_many_failed_calls_close_the_tool_for_the_turn() {
         let c = ctx("strikes");
         begin_turn();
-        let a = guard(&c, "read", &json!({})).unwrap();
-        let b = guard(&c, "read", &json!({})).unwrap();
-        assert!(a.starts_with("NOT run. E_REQ path") && b.starts_with("NOT run. E_REQ path"));
+        for _ in 1..MAX_STRIKES {
+            assert!(guard(&c, "read", &json!({})).unwrap().starts_with("NOT run. E_REQ path"));
+        }
         let third = guard(&c, "read", &json!({})).unwrap();
         assert!(third.starts_with("NOT run. E_STRIKES read:") && third.contains("stops this tool for the turn"), "{}", third);
         // Now even a valid call is stopped, other tools are not, and a new turn opens the tool again.

@@ -587,7 +587,7 @@ mod state_dir_tests {
         assert!(!seed_from(&home.join("config.json"), &project), "an existing project config stays");
         let ctx = load(&project);
         assert_eq!(ctx.cfg["main"]["model"], "deepseek-v4.1-flash");
-        assert_eq!(ctx.cfg["weak"]["model"], "haiku", "defaults fill what the home file leaves out");
+        assert_eq!(ctx.cfg["weak"]["auto"], true, "the small model picks itself until the person names one: {}", ctx.cfg["weak"]);
         assert!(!seed_from(&base.join("missing.json"), &base.join("other/.penelope")));
         let _ = fs::remove_dir_all(&base);
     }
