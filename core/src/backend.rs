@@ -342,12 +342,12 @@ fn build_rule(ctx: &Ctx) -> String {
     let has = |n: &str| crate::modes::allows(ctx, n);
     let many = if has("agents_spawn") { " agents_spawn is for long separate jobs with many steps, each on its own files; agent_replies waits for them." } else { "" };
     if !crate::livesteer::triangle_route(ctx) || !has("triangle_build") {
-        return format!("4. More than 3 steps: keep the list with plan.{}", many);
+        return format!("4. More than 3 steps: keep the list with plan, sent along with the next call.{}", many);
     }
     format!("4. TRIANGLE: you decide and check, cheap workers type. A change of up to about 40 lines you make yourself. New files, tests and larger changes go to triangle_build: \
 one call writes the files, runs the tests and repairs them. The workers read the user's message word for word, so never repeat it: a part is one line, such as `point 2: app/x.py with its test`, plus only what you decided and the message leaves open. \
 Name the files the worker must see. Pieces with different files are parts and run at the same time. \
-When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan.{}{}", many, crate::workers::roster(ctx))
+When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan, sent along with the next call.{}{}", many, crate::workers::roster(ctx))
 }
 
 /// The folder of the project as the model reads it, `~` for the home folder.

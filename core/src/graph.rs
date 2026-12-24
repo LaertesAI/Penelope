@@ -2229,6 +2229,12 @@ fn short(text: &str, n: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect()
 }
 
+/// The exit code of a test or check that ran right after a change, from the first line the harness wrote.
+fn first_line_check(output: &str) -> Option<i32> {
+    let code = output.lines().next()?.split_once("; then checked, exit code ")?.1;
+    code.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse().ok()
+}
+
 /// The real signal of one finished tool call, or None. It reads only what the harness wrote into the result (exit code,
 /// test note after an edit, merge line, check verdict), never words of the answer of a model.
 pub fn signal_of(tool: &str, args: &serde_json::Value, output: &str, ok: bool) -> Option<Signal> {
@@ -2246,6 +2252,11 @@ pub fn signal_of(tool: &str, args: &serde_json::Value, output: &str, ok: bool) -
                 return None;
             }
             (format!("`{}`", short(command, 120)), code == 0)
+        }
+        // The check that came with the change (`then`).
+        "write" | "edit" | "multi_edit" if first_line_check(output).is_some() => {
+            let command = args["then"].as_str().filter(|c| !c.is_empty()).unwrap_or("the check of the change");
+            (format!("`{}`", short(command, 120)), first_line_check(output) == Some(0))
         }
         "write" | "edit" | "multi_edit" => {
             let rest = &output[output.rfind("\ntest_command `")? + "\ntest_command `".len()..];

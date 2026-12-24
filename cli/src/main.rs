@@ -166,8 +166,9 @@ penelope agents chat NAME \"TEXT\"
                               one turn in the open conversation of a stored agent; it needs no goal and keeps its history and memory
 penelope agents add FILE|DIR [--desktop] [--mcp]
                               store an agent from a JSON file (a folder reads agent.json); --desktop asks for its virtual desktop, --mcp lets it name MCP servers
-penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]
-                              create and store a new agent (roles: orchestrator, lead, worker, judge; thinking: max, high, medium, low)
+penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]
+                              create and store a new agent (roles: orchestrator, lead, worker, judge; thinking: max, high, medium, low);
+                              it works in DIR, without --folder in a folder of its own below .penelope/blobs
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
 penelope teams new NAME --members a,b
@@ -2792,7 +2793,7 @@ fn format_agents_table(ctx: &config::Ctx) -> String {
     out
 }
 
-/// Parses `penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]`
+/// Parses `penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]`
 /// and stores the validated agent in `.penelope/agents.json` (plus standing goal in its `memory.md`).
 fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
     let mut name: Option<String> = None;
@@ -2800,11 +2801,12 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
     let mut thinking = "high".to_string();
     let mut model = String::new();
     let mut goal = String::new();
+    let mut folder = String::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--role" | "--thinking" | "--model" | "--goal" => {
+            "--role" | "--thinking" | "--model" | "--goal" | "--folder" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(format!("missing value for {}", a));
                 };
@@ -2813,12 +2815,13 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
                     "--thinking" => thinking = val.clone(),
                     "--model" => model = val.clone(),
                     "--goal" => goal = val.clone(),
+                    "--folder" => folder = val.clone(),
                     _ => {}
                 }
                 i += 2;
             }
             "--help" | "-h" => {
-                return Err("usage: penelope agents new NAME [--role orchestrator|lead|worker|judge] [--thinking max|high|medium|low] [--model MODEL] [--goal TEXT]".to_string());
+                return Err("usage: penelope agents new NAME [--role orchestrator|lead|worker|judge] [--thinking max|high|medium|low] [--model MODEL] [--folder DIR] [--goal TEXT]".to_string());
             }
             flag if flag.starts_with("--") => {
                 return Err(format!("unknown flag '{}' for `penelope agents new`", flag));
@@ -2828,12 +2831,12 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
                 i += 1;
             }
             extra => {
-                return Err(format!("unexpected argument '{}' (usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT])", extra));
+                return Err(format!("unexpected argument '{}' (usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT])", extra));
             }
         }
     }
     let Some(name) = name.filter(|n| !n.is_empty()) else {
-        return Err("usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--goal TEXT]".to_string());
+        return Err("usage: penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--folder DIR] [--goal TEXT]".to_string());
     };
     if agents::entry(ctx, &name).is_some() {
         return Err(format!("NOT created. An agent named ${} exists.", name));
@@ -2850,7 +2853,13 @@ fn agents_new_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> 
         parts.push(format!("goal=\"{}\"", esc(goal.trim())));
     }
     let spec = agents::parse(&format!("${}({})", name, parts.join(",")))?;
+    if !folder.trim().is_empty() && !penelope_core::files::resolve(folder.trim(), "").is_dir() {
+        return Err(format!("NOT created. {} is no folder.", folder.trim()));
+    }
     agents::save(ctx, &spec)?;
+    if !folder.trim().is_empty() {
+        agents::set_workspace(ctx, &spec.name, &folder, None)?;
+    }
     if !spec.goal.is_empty() {
         let dir = penelope_core::agentchat::agent_dir(ctx, &spec.name);
         let _ = std::fs::create_dir_all(&dir);
@@ -3213,6 +3222,11 @@ mod reports_tests {
         let mem = std::fs::read_to_string(penelope_core::agentchat::agent_dir(&ctx, "lumi").join("memory.md")).unwrap();
         assert!(mem.contains("Standing goal: Review codebase cleanly"), "{}", mem);
         assert!(agents_new_cli(&ctx, &["lumi".into()]).unwrap_err().contains("exists"));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(agents_new_cli(&ctx, &["nia".into(), "--folder".into(), work.join("gone").display().to_string()]).unwrap_err().contains("is no folder"));
+        agents_new_cli(&ctx, &["nia".into(), "--folder".into(), work.display().to_string()]).unwrap();
+        assert!(agents::entry(&ctx, "nia").unwrap()["workspace_dir"].as_str().unwrap().ends_with("work"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

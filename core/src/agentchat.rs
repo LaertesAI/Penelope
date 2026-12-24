@@ -432,12 +432,37 @@ struct Seen {
     tools: Vec<String>,
     signals: Vec<crate::graph::Signal>,
     open: Vec<(String, String, String)>,
+    /// Something changed and no passed test or check came after it.
+    unproven: bool,
+}
+
+/// Tools that change nothing. A turn of only these has no work a second model could check.
+const LOOKS: [&str; 31] = ["read", "outline", "tree", "grep", "find", "git_diff", "json_query", "graph_locate", "nostos_fetch", "repo_map", "run_detail",
+    "memory_go", "memory_find", "memory_lookup", "session_search", "skill", "tool_describe", "plan", "check", "web_search", "fetch", "scout", "scouts",
+    "research", "deep_research", "attachment_read", "handle_show", "job_read", "team_read", "agent_replies", "board_read"];
+
+fn only_looks(tool: &str, detail: &str, command: &str) -> bool {
+    let tool = crate::backend::short_name(tool);
+    match tool.as_str() {
+        "run" => !command.is_empty() && crate::tools::is_safe_chain(command, &|_| true),
+        "tool_call" => LOOKS.contains(&detail.split_whitespace().next().unwrap_or("")),
+        t => LOOKS.contains(&t),
+    }
 }
 
 impl Seen {
     fn call(&mut self, tool: &str, args: &Value, output: &str, ok: bool) {
         self.tools.push(format!("{} {} -> {}", tool, crate::backend::tool_detail(args), crate::backend::first_line(output)));
-        self.signals.extend(crate::graph::signal_of(tool, args, output, ok));
+        let command = args["command"].as_str().unwrap_or("");
+        self.note(tool, args["name"].as_str().unwrap_or(""), command, crate::graph::signal_of(tool, args, output, ok));
+    }
+
+    fn note(&mut self, tool: &str, detail: &str, command: &str, signal: Option<crate::graph::Signal>) {
+        match &signal {
+            Some(s) => self.unproven = s.outcome != crate::graph::Outcome::Passed,
+            None => self.unproven |= !only_looks(tool, detail, command),
+        }
+        self.signals.extend(signal);
     }
 
     /// The same from the events of a claude command, which carry only the short detail and the first line of a result.
@@ -450,7 +475,8 @@ impl Seen {
                     // A detail of 160 characters is cut: a pipe could hide behind the cut.
                     let command = if detail.chars().count() < 160 { detail.as_str() } else { "" };
                     self.tools.push(format!("{} {} -> {}", tool, detail, summary));
-                    self.signals.extend(crate::graph::signal_of(&tool, &json!({"command": command, "claim": detail, "test": detail}), summary, *ok));
+                    let signal = crate::graph::signal_of(&tool, &json!({"command": command, "claim": detail, "test": detail}), summary, *ok);
+                    self.note(&tool, &detail, command, signal);
                 }
             }
             _ => {}
@@ -463,7 +489,7 @@ pub(crate) fn record_turn_reflection(ctx: &Ctx, blob: &str, user_text: &str, sig
     crate::graph::record_outcome_reflection(ctx, blob, user_text, signals);
 }
 
-/// The one judge call of an agent with `verify` after a turn that used tools. Returns the note for the person, or None
+/// The one judge call of an agent with `verify` after a turn that changed something without a passed check. Returns the note for the person, or None
 /// on a pass. A FAIL turns every signal of the turn into a failure. A judge that cannot be reached is only a note.
 fn judge_turn(ctx: &Ctx, task: &str, answer: &str, seen: &mut Seen, cancel: Option<&AtomicBool>) -> (Option<String>, u64, u64) {
     let lang = crate::i18n::of(&ctx.cfg);
@@ -518,7 +544,7 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
         ));
     }
     s.push_str(&format!("Your memory file keeps what you want to know in later tasks, at most {} characters. Change it with agent_note.\nMemory:\n{}\n", MEMORY_MAX, if memory.trim().is_empty() { "(empty)" } else { memory.trim() }));
-    s.push_str("Harness-first rule: orient with repo_map and graph_locate (and nostos_fetch, memory_find, mesh_request when available) before any shell search; never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\n");
+    s.push_str("Harness-first rule: orient with repo_map and graph_locate (and nostos_fetch, memory_find, mesh_request when available) before any shell search; never run blind ls/grep/find chains, and never use screen/screenshots for git or file tasks.\nFew steps: send calls that do not depend on each other in one message, give the test of a change in its `then`, and stop when that test passed.\n");
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
     }
@@ -1253,7 +1279,9 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let spent_up = spec.budget_eur > 0.0
             && spent_for_period_on_day(&agent_dir(ctx, name), budget_period, &today_utc) + prior_eur.max(crate::cost::total_eur(ctx) - before_eur) >= spec.budget_eur;
         let stopped = cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
-        if spec.verify && !seen.tools.is_empty() && !stopped {
+        // The judge looks at work that nothing proves: a question it only read files for, and a change whose test passed, need
+        // none. It took about 5 seconds of every answer.
+        if spec.verify && seen.unproven && !stopped {
             if spent_up {
                 let lang = crate::i18n::of(&ctx.cfg);
                 check_note = Some(pick(lang, "Check not run: the budget is used up.".into(), "Prüfung nicht gelaufen: das Budget ist aufgebraucht.".into(), "Revisión no realizada: presupuesto agotado.".into()));
@@ -2820,6 +2848,21 @@ mod tests {
         send_message(&ctx, "vic", "note x", None, &mut |e| if let Event::Notice(n) = e { notes.push(n) }).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 4, "tool call, answer, one judge call");
         assert!(notes.iter().any(|n| n.starts_with("Prüfung: FAIL") && n.contains("did not run")), "{:?}", notes);
+        // what only looks needs no judge, a passed test ends the doubt, a later change brings it back
+        let mut s = Seen::default();
+        s.call("read", &json!({"path": "a.rs"}), "fn a() {}", true);
+        s.call("run", &json!({"command": "ls src"}), "exit code 0\na.rs", true);
+        assert!(!s.unproven);
+        s.call("edit", &json!({"path": "a.rs"}), "done: edit a.rs", true);
+        assert!(s.unproven);
+        s.call("run", &json!({"command": "cargo test"}), "exit code 0\nok", true);
+        assert!(!s.unproven);
+        s.call("edit", &json!({"path": "a.rs", "then": "cargo test"}), "done: edit a.rs; then checked, exit code 101\nFAILED", true);
+        assert!(s.unproven && s.signals.last().unwrap().outcome == crate::graph::Outcome::Failed);
+        s.call("edit", &json!({"path": "a.rs", "then": "cargo test"}), "done: edit a.rs; then checked, exit code 0\nok", true);
+        assert!(!s.unproven && s.signals.last().unwrap().what.contains("cargo test"));
+        s.call("run", &json!({"command": "git commit -am x"}), "exit code 0", true);
+        assert!(s.unproven, "a command that changes something is work");
         assert!(crate::graph::blob_top_k(&ctx, "coder", "note", 5).is_empty());
     }
 
