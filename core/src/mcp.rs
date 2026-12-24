@@ -1087,6 +1087,7 @@ pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
     crate::livesteer::claim();
     crate::claudecli::watch_owner();
+    crate::agentlive::process_run();
     // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
     if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
         if !path.trim().is_empty() {
@@ -1174,6 +1175,8 @@ pub fn serve(ctx: &Ctx) {
                 // `tool_call` names a tool that is not in the list; from here on it is the call of that tool.
                 let call = crate::calibrate::unwrap_call(&crate::llm::ToolCall { id: String::new(), name: msg["params"]["name"].as_str().unwrap_or("").to_string(), args: msg["params"]["arguments"].clone() });
                 let (name, args) = (call.name.as_str(), &call.args);
+                // The claude command names the tool call; the journals it starts are noted under that id.
+                let _call = crate::agentlive::call_begin(ctx, msg["params"]["_meta"]["claudecode/toolUseId"].as_str().unwrap_or(""));
                 let role = crate::route::current_role();
                 // The plain loop: this process answers in the shape the client announced, not in the model's.
                 let (text, ok) = match outside_root_refusal(ctx, name, args, ROOT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1200,6 +1203,7 @@ pub fn serve(ctx: &Ctx) {
                 };
                 // Last, so the message of the person is neither recorded nor rated as output of the tool.
                 let text = crate::livesteer::decorate(ctx, name, args, text);
+                let text = crate::agentlive::with_note(ctx, crate::agentlive::process_run(), text);
                 json!({"content": crate::attach::for_client(ctx, name, &text, attach), "isError": !ok, "_meta": crate::mitos::call_meta_level(level)})
             }
             _ => {

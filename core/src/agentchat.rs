@@ -724,11 +724,25 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
         scoped.cfg["_ask_person"] = json!(false);
     }
     let ctx = &scoped;
-    crate::route::with_screen(screen, || {
-        crate::route::with_web_grants(allow_search, allow_visit, || {
-            run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+    crate::ask::with_origin(&turn_origin(&crate::ask::origin(), name), || {
+        crate::route::with_screen(screen, || {
+            crate::route::with_web_grants(allow_search, allow_visit, || {
+                run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+            })
         })
     })
+}
+
+/// The run that the questions of a Blob turn name: `blob:NAME`. A turn that a session started keeps the run of that
+/// session, so its question shows where the person waits for it.
+fn turn_origin(current: &str, name: &str) -> String {
+    if current.is_empty() || current.starts_with("blob:") { format!("blob:{}", name) } else { current.to_string() }
+}
+
+/// What the turns of this Blob cost in total, in EUR. None while no turn was recorded.
+pub fn total_spend(ctx: &Ctx, name: &str) -> Option<f64> {
+    let dir = agent_dir(ctx, name);
+    dir.join("spent.json").is_file().then(|| spent_for_period_on_day(&dir, "lifetime", &utc_day_from_epoch(now())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1018,6 +1032,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let failed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let executed_tools: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let exec_tool = |call: &crate::llm::ToolCall, lazy: &mut Option<crate::tools::Lazy>| {
+            let _call = crate::agentlive::call_begin(ctx, &call.id);
             drawn.set(false);
             let typed;
             let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -1243,7 +1258,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     record_turn_reflection(ctx, name, &user_text, &seen.signals);
     report.eur = if prior_eur > 0.0 { prior_eur } else { (crate::cost::total_eur(ctx) - before_eur).max(0.0) };
     LAST_USAGE.with(|c| c.set((report.tokens_in, report.tokens_out, report.eur)));
-    if spec.budget_eur > 0.0 {
+    if spec.budget_eur > 0.0 || report.eur > 0.0 {
         record_spend_on_day(&agent_dir(ctx, name), budget_period, report.eur, &today_utc);
     }
     drop(virtual_display);
@@ -3565,5 +3580,21 @@ mod tests {
         assert!(st["detail"].as_str().unwrap_or("").contains("reason=2fa"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blob_turn_names_its_questions_and_a_session_turn_keeps_its_run() {
+        assert_eq!(turn_origin("", "kai"), "blob:kai");
+        assert_eq!(turn_origin("blob:lea", "kai"), "blob:kai");
+        assert_eq!(turn_origin("chat-3", "kai"), "chat-3");
+    }
+
+    #[test]
+    fn the_total_spend_of_a_blob_is_absent_until_a_turn_is_recorded() {
+        let (ctx, _) = project("spendtotal", vec![say("x")]);
+        assert_eq!(total_spend(&ctx, "kai"), None);
+        record_spend_on_day(&agent_dir(&ctx, "kai"), "lifetime", 0.25, "2026-12-24");
+        record_spend_on_day(&agent_dir(&ctx, "kai"), "daily", 0.25, "2026-12-24");
+        assert_eq!(total_spend(&ctx, "kai"), Some(0.5));
     }
 }

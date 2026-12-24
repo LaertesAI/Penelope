@@ -6383,7 +6383,7 @@ mod tests {
     }
 
     fn run_event(id: &str, kind: &str, done: u32, total: u32, state: &str) -> Msg {
-        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new() })
+        Msg::Turn(TurnEvent::Run { id: id.into(), kind: kind.into(), title: "check the build".into(), phase: "tests".into(), done, total, eur: 0.12, state: state.into(), targets: Vec::new(), model: String::new(), provider: String::new(), role: String::new(), agent_name: String::new(), run_id: String::new() })
     }
 
     fn write_cluster(a: &App, id: &str, state: &str) {
