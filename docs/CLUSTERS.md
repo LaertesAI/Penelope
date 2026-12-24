@@ -146,11 +146,11 @@ Parts of one project do not hand each other only a summary. Every part prompt ca
 | `workers` | 2 | number of parallel workers |
 | `reasoning` | `off` | thinking on or off; a dev cluster that only applies a known change needs none |
 | `output` | `format-only` | no comments and no free text, only the answer in the agreed format |
-| `report_every` | `5m` | interval of the report to the parent, free to set per cluster (30 s for a short job, 5 min for a large one) |
+| `report_every` | `5m` | interval of the report to the parent, free to set per cluster (30 s for a short job, 5 min for a large one). Default `0`: no periodic report, so the watch counts only tool calls |
 | `max_depth` | 2 | how many levels of subclusters this cluster may create below itself |
 | `budget` | `tokens: 200000, minutes: 30` | limit; a cluster over budget stops and returns its state dump |
 | `tools` | `read, edit, run` | tools the workers may call; tool calls go through the routing model |
-| `stuck_after` | `3 reports` | reports without progress before the orchestrator treats the cluster as stuck |
+| `stuck_after` | `3 reports` | reports in a row without progress, or equal tool calls in a row, before the orchestrator treats the cluster as stuck. Default 3 |
 | `worktree` | `true` | own git worktree and branch; default true when the profile has a worker part |
 | `quorum` | `2` | independent answers per worker part: 1 (default) or 2 |
 | `second_model` | `weak` | model setting of the second quorum answer |
@@ -263,8 +263,13 @@ reason, before anything is written. A factory run reports to the inbox (`factory
    allows it.
 3. Every cluster sends a report at its interval: `working`, `done`, `blocked`, with the step it is on and a progress
    counter.
-4. The zombie watch compares the reports. A cluster is a zombie when its progress counter stays the same for
-   `stuck_after` reports, when it repeats the same tool call with the same arguments, or when it runs over budget.
+4. The zombie watch compares the reports. A cluster is a zombie after `stuck_after` reports in a row without progress,
+   or when a part repeats the same tool call with the same arguments and the same result `stuck_after` times in a row.
+   Progress is a finished part, a new step, or a tool call that brought something new. While a tool call runs, or while
+   a part waits for a free place, no report is counted. A model answer that takes longer than
+   `stuck_after` times `report_every` still ends the cluster, because a hung connection looks the same.
+   A part that waits for a job uses `job_read`, or a `run` command with a pause such as `sleep 30; tail build.log`.
+   Three equal `read` calls on a log that does not grow are a loop.
 5. For a zombie the orchestrator asks for the state dump (`cluster_dump ID`), reads it, and kills the cluster
    (`cluster_kill ID`). Killing a cluster kills its subclusters.
 6. The orchestrator respawns with a new prompt: the old task plus the cause from the dump ("hung at the TLS
@@ -329,7 +334,7 @@ a report with `S:stuck` or an unchanged `P` over `stuck_after` reports leads to 
 - A cluster cannot yet create a new subcluster while it runs; the orchestrator writes subclusters into the plan.
 - Workers inside one cluster run in order. Parallel workers need a merge rule for overlapping files.
 - Cost is recorded per cluster and role, but there is no hard per-cluster stop while a model call is running.
-- The zombie watch (`stuck_after`, repeated tool calls) is stored in the profile but not enforced yet.
+- The calls of a Claude part are checked for a loop only after its command ended.
 - The 8 Laertes families are parts with `slot` labels; a family in training blocks its cluster instead of being
   silently replaced. A real plan endpoint is still missing.
 - A quorum's second answer is text-only: it has no tools, so it compares the part's answer, not a second patch. The

@@ -145,9 +145,9 @@ pub struct Profile {
     /// True sends a one-worker, no-retry profile through one model and skips the final validator. The validator cannot
     /// correct a result when there is no retry; the caller's own check is the judge. Off by default.
     pub single_model: bool,
-    /// Seconds between two reports of a running part. 0 reports after every model answer.
+    /// Seconds between two reports of a running cluster. 0, the default, writes no periodic report, so none is counted.
     pub report_every: u64,
-    /// Consecutive reports with one `P:` and `F:`, or repeated equal tool calls, before the cluster is stuck.
+    /// Consecutive reports without progress, or equal tool calls in a row, before the cluster is stuck.
     pub stuck_after: usize,
     /// A cluster that may write gets its own git worktree. Research and live-test profiles turn this off.
     pub worktree: bool,
@@ -1449,6 +1449,14 @@ fn kill_requested(ctx: &Ctx, id: &str) -> bool {
     cluster_dir(ctx, id).join("kill").is_file()
 }
 
+/// Why a running cluster has to stop now, in the words of the run errors. The kill of a person comes first. The zombie
+/// watch sets the cancel flag too, so its cause comes before the flag: without it there is no dump and no respawn.
+fn stop_reason(ctx: &Ctx, id: &str, cancel: &AtomicBool, watch: &Mutex<Watch>) -> Option<String> {
+    if kill_requested(ctx, id) { return Some("killed".to_string()); }
+    if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() { return Some(format!("STUCK: {}", cause)); }
+    cancel.load(Ordering::SeqCst).then(|| "killed".to_string())
+}
+
 fn budget_spent(ctx: &Ctx, before: f64) -> f64 {
     (crate::cost::total_eur(ctx) - before).max(0.0)
 }
@@ -1549,6 +1557,33 @@ impl Drop for CancelGuard {
     }
 }
 
+/// One periodic report: writes it, hands it to the zombie watch and returns the cause when the cluster is stuck.
+fn report_and_watch(ctx: &Ctx, id: &str, focus: &str, watch: &Mutex<Watch>) -> Option<String> {
+    let c = load(ctx, id).ok()?;
+    if (c.state != "working" && c.state != "validating") || focus.is_empty() { return None; }
+    report(ctx, &c, focus, "");
+    let (calls, busy) = activity(ctx, id);
+    watch.lock().unwrap_or_else(|e| e.into_inner()).note_report(&c, focus, calls, busy)
+}
+
+/// What the parts of a cluster do between two finished parts: the number of different tool calls so far, and whether a
+/// call runs right now. It comes from the files beside the tool logs, which API parts and Claude parts both write. The
+/// same call with the same result counts once, so a part that repeats itself makes no progress.
+fn activity(ctx: &Ctx, id: &str) -> (usize, bool) {
+    let mut calls = std::collections::HashSet::new();
+    let mut busy = false;
+    for entry in fs::read_dir(cluster_dir(ctx, id)).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("tools-") { continue; }
+        if let Some((_, owner)) = name.rsplit_once(".busy-") {
+            busy |= owner.split('-').next().and_then(|pid| pid.parse().ok()).map(crate::ask::pid_alive).unwrap_or(false);
+        } else if let Ok(log) = fs::read(entry.path()) {
+            calls.extend(String::from_utf8_lossy(&log).lines().map(|line| format!("{} {}", name, result_hash(line))));
+        }
+    }
+    (calls.len(), busy)
+}
+
 /// Writes the periodic report of a running cluster and hands it to the zombie watch. A report interval of 0 turns the
 /// watch off, which is the default for a short cluster: only a cluster that asked for reports can be idle that way.
 struct ZombieThread {
@@ -1572,13 +1607,8 @@ impl ZombieThread {
                     std::thread::sleep(Duration::from_millis(250));
                     if now().saturating_sub(last) < report_every { continue; }
                     last = now();
-                    let Ok(c) = load(&ctx, &id) else { continue };
-                    if c.state != "working" && c.state != "validating" { continue; }
                     let focus = focus.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if focus.is_empty() { continue; }
-                    report(&ctx, &c, &focus, "");
-                    let cause = watch.lock().unwrap_or_else(|e| e.into_inner()).note_report(&c, &focus);
-                    if cause.is_some() {
+                    if report_and_watch(&ctx, &id, &focus, &watch).is_some() {
                         cancel.store(true, Ordering::SeqCst);
                         kill_children(&id);
                         break;
@@ -1658,46 +1688,44 @@ fn result_hash(text: &str) -> String {
     format!("{:016x}", h)
 }
 
-/// The zombie watch of one cluster. It counts reports with one `P:` and `F:` per focus and equal tool calls per part.
+/// The zombie watch of one cluster. It counts consecutive reports without progress and equal tool calls per part.
 /// `stuck_after` of either marks the cluster stuck; the cause goes into the dump that the next prompt names.
 struct Watch {
     stuck_after: usize,
-    reports: HashMap<String, (String, String, usize, u64)>,
+    /// `P:`, `F:` and the number of tool calls in the last report, and how many reports in a row said the same.
+    last: (String, String, usize),
+    equal: usize,
     calls: HashMap<String, Vec<String>>,
     cause: Option<String>,
 }
 
 impl Watch {
     fn new(stuck_after: usize) -> Watch {
-        Watch { stuck_after: stuck_after.max(1), reports: HashMap::new(), calls: HashMap::new(), cause: None }
+        Watch { stuck_after: stuck_after.max(1), last: Default::default(), equal: 0, calls: HashMap::new(), cause: None }
     }
 
     fn cause(&self) -> Option<String> {
         self.cause.clone()
     }
 
-    fn note_report(&mut self, c: &Cluster, focus: &str) -> Option<String> {
+    /// A finished part, a new focus and a new tool call are progress. A call that still runs is work: every tool has its
+    /// own time limit, so the count starts after it.
+    fn note_report(&mut self, c: &Cluster, focus: &str, calls: usize, busy: bool) -> Option<String> {
         if self.cause.is_some() { return self.cause.clone(); }
-        let p = format!("{}/{}", c.done, c.total);
-        let f = focus.to_string();
-        let at = now();
-        let entry = self.reports.entry(f.clone()).or_insert((p.clone(), f.clone(), 0, at));
-        if entry.0 == p && entry.1 == f {
-            entry.2 += 1;
-        } else {
-            *entry = (p.clone(), f.clone(), 1, at);
+        let seen = (format!("{}/{}", c.done, c.total), focus.to_string(), calls);
+        if self.last != seen {
+            self.last = seen;
+            self.equal = 0;
         }
-        entry.3 = at;
-        if entry.2 >= self.stuck_after {
-            let cause = format!("repeated report {} times at P:{} F:{}", entry.2, p, f);
-            self.cause = Some(cause.clone());
-            return Some(cause);
-        }
-        None
+        self.equal = if busy { 0 } else { self.equal + 1 };
+        if self.equal < self.stuck_after { return None; }
+        self.cause = Some(format!("repeated report {} times at P:{} F:{}", self.equal, self.last.0, self.last.1));
+        self.cause.clone()
     }
 
     /// Every tool call of a part goes into `calls.jsonl` with a hash of the normalized result. `stuck_after` equal
-    /// name, arguments and result in a row are a zombie. The ring keeps 8 entries, so period 1 to 3 is visible.
+    /// name, arguments and result in a row are a zombie, unless the command pauses by itself: then the part waits
+    /// for something, and its step limit ends it. The ring keeps 8 entries, so period 1 to 3 is visible.
     fn note_call(&mut self, ctx: &Ctx, c: &Cluster, part: &Part, name: &str, args: &Value, result: &str) -> Option<String> {
         let sig = format!("{} {} {}", name, serde_json::to_string(args).unwrap_or_else(|_| "null".to_string()),
                           result_hash(result));
@@ -1712,7 +1740,7 @@ impl Watch {
             list.push(sig.clone());
             while list.len() > 8 { list.remove(0); }
             let n = self.stuck_after.min(8);
-            list.len() >= n && list[list.len() - n..].iter().all(|item| item == &sig)
+            !sleeps(name, args) && list.len() >= n && list[list.len() - n..].iter().all(|item| item == &sig)
         };
         if repeated {
             let cause = format!("repeated tool call {} times: {}", self.stuck_after, sig.chars().take(200).collect::<String>());
@@ -1722,11 +1750,12 @@ impl Watch {
         None
     }
 
-    /// A Claude part writes its calls to a log; the same rule applies after the command ended.
+    /// A Claude part writes its calls to a log; the same rule applies after the command ended. `seen` stands for the
+    /// arguments and the result.
     fn note_checks(&mut self, ctx: &Ctx, c: &Cluster, part: &Part, checks: &[Check]) -> Option<String> {
         for check in checks {
             let args = json!({"target": check.target});
-            if let Some(cause) = self.note_call(ctx, c, part, &check.name, &args, if check.ok { "ok" } else { "fail" }) {
+            if let Some(cause) = self.note_call(ctx, c, part, &check.name, &args, &check.seen) {
                 return Some(cause);
             }
         }
@@ -1734,11 +1763,20 @@ impl Watch {
     }
 }
 
+/// True for a `run` command that pauses by itself, such as `sleep 30; tail build.log`: a part that waits for a job.
+fn sleeps(name: &str, args: &Value) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let command = args["command"].as_str().or_else(|| args["target"].as_str()).unwrap_or("");
+    name == "run" && RE.get_or_init(|| regex::Regex::new(r"(?i)(^|[;&|(\n]|\bdo\b)\s*(sleep\s+\d|timeout\s+/t\b)|\bstart-sleep\b").unwrap()).is_match(command)
+}
+
 #[derive(Clone, Debug)]
 struct Check {
     name: String,
     target: String,
     ok: bool,
+    /// A hash of the arguments and the whole result: two equal checks are the same call with the same answer.
+    seen: String,
     /// A permission, a mode or a gate refused the call (`agents::refusal`); the text is the first line of the result.
     refused: Option<String>,
 }
@@ -1799,12 +1837,33 @@ fn tool_log_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Appends one tool call to a part's tool log, in the line format `mcp::call_raw` writes for a Claude CLI part.
-fn append_tool_log(path: &Path, name: &str, args: &Value, result: &str, ok: bool) {
+/// Marks a part as busy while a tool call runs or while it waits for a free place: a file beside its tool log that names
+/// the process, so the zombie watch sees it across processes. The mark of a process that died does not count.
+pub(crate) struct Busy(PathBuf);
+
+impl Busy {
+    pub(crate) fn begin(log: &Path) -> Busy {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mark = log.with_extension(format!("busy-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        if let Some(dir) = mark.parent() { let _ = fs::create_dir_all(dir); }
+        let _ = fs::write(&mark, "");
+        Busy(mark)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Appends one tool call to a part's tool log. `mcp::call_logged` writes the calls of a Claude part here too. The result
+/// is cut, so the line also holds a hash of all of it.
+pub(crate) fn append_tool_log(path: &Path, name: &str, args: &Value, result: &str, ok: bool) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let line = json!({"name": name, "args": args, "ok": ok, "result": result.chars().take(4000).collect::<String>()});
+    let line = json!({"name": name, "args": args, "ok": ok, "result": result.chars().take(4000).collect::<String>(), "hash": result_hash(result)});
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", line);
     }
@@ -1827,6 +1886,7 @@ fn checks_from_log_since(path: &Path, offset: u64) -> Vec<Check> {
         let result = v["result"].as_str().unwrap_or("");
         Some(Check { name: name.to_string(), target: check_target(name, &args),
                      ok: check_ok(name, result, v["ok"].as_bool().unwrap_or(false)),
+                     seen: result_hash(&format!("{} {}", args, v["hash"].as_str().unwrap_or(result))),
                      refused: crate::agents::refusal(result).then(|| result.lines().next().unwrap_or("").chars().take(240).collect()) })
     }).collect()
 }
@@ -1902,7 +1962,9 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                     let mut run = || {
                         // A part works in its cluster folder. A tool call without a cwd gets the worktree, never the live tree.
                         let args = args_with_cwd(&call.name, &call.args, &cluster_cwd);
+                        let busy = Busy::begin(&log);
                         let (text, ok) = crate::tools::dispatch_retry(ctx, &role, &call.name, &args);
+                        drop(busy);
                         if watch.lock().unwrap_or_else(|e| e.into_inner()).note_call(ctx, c, part, &call.name, &args, &text).is_some() {
                             record_event(ctx, &part.name, "loop_kill");
                             cancel.store(true, Ordering::SeqCst);
@@ -1912,6 +1974,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
                             crate::graph::note_part_signal(ctx, &part.name, signal);
                         }
                         checks.push(Check { name: call.name.clone(), target: check_target(&call.name, &args), ok: check_ok(&call.name, &text, ok),
+                                            seen: result_hash(&format!("{} {}", args, result_hash(&text))),
                                             refused: crate::agents::refusal(&text).then(|| text.lines().next().unwrap_or("").chars().take(240).collect()) });
                         (text, ok)
                     };
@@ -2848,10 +2911,7 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
     let mut budget_note_shown = false;
 
     while !pending.is_empty() || in_flight > 0 {
-        if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) { return Err("killed".to_string()); }
-        if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() {
-            return Err(format!("STUCK: {}", cause));
-        }
+        if let Some(why) = stop_reason(ctx, &c.id, cancel, watch) { return Err(why); }
         if let Some(stop) = limits.over(ctx) {
             c.error = stop;
             return Err(c.error.clone());
@@ -3004,8 +3064,10 @@ fn run_workers(ctx: &Ctx, c: &mut Cluster, profile: &Profile, feedback: &str, ex
             let tx_w = tx.clone();
             crate::eval::spawn_in_task(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let waiting = Busy::begin(&tool_log_path(&w_ctx, &snapshot, &part));
                     let slot = crate::governor::acquire(&w_ctx.cfg, crate::governor::Kind::Agent, &format!("cluster {}", snapshot.id), &format!("{}: {}", part.name, task),
                         &|| w_cancel.load(Ordering::SeqCst), &mut |_| {});
+                    drop(waiting);
                     let _inside = crate::governor::adopt(true);
                     let out = if slot.is_some() { run_model(&w_ctx, &snapshot, &part, &system, &task, steps, &w_cancel, limits, &w_watch) } else { Err("stopped while it waited for a free place".to_string()) };
                     let (out, schema) = match (out, &part.schema) {
@@ -3230,8 +3292,7 @@ enum Verdict {
 fn validate(ctx: &Ctx, c: &mut Cluster, profile: &Profile, ran: Option<&[usize]>, limits: Limits, cancel: &AtomicBool,
             watch: &Arc<Mutex<Watch>>, focus: &Arc<Mutex<String>>) -> Result<Verdict, String> {
     let Some(part) = &profile.validator else { return Ok(Verdict::Pass); };
-    if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) { return Err("killed".to_string()); }
-    if let Some(cause) = watch.lock().unwrap_or_else(|e| e.into_inner()).cause() { return Err(format!("STUCK: {}", cause)); }
+    if let Some(why) = stop_reason(ctx, &c.id, cancel, watch) { return Err(why); }
     if let Some(stop) = limits.over(ctx) { return Err(stop); }
     let model = match model_for_part(ctx, part) {
         Ok(m) => m,
@@ -3253,7 +3314,9 @@ fn validate(ctx: &Ctx, c: &mut Cluster, profile: &Profile, ran: Option<&[usize]>
         Ok(d) => d,
         Err(e) => {
             if e.starts_with("BUDGET: ") || e.starts_with("STUCK: ") { return Err(e); }
-            if e == "stopped" && (cancel.load(Ordering::SeqCst) || kill_requested(ctx, &c.id)) { return Err("killed".to_string()); }
+            if e == "stopped" {
+                if let Some(why) = stop_reason(ctx, &c.id, cancel, watch) { return Err(why); }
+            }
             c.error = format!("validator: {}", e);
             c.evidence.clear();
             if let Some(p) = c.parts.get_mut(idx) { p.state = "failed".to_string(); p.error = e.clone(); }
@@ -3678,14 +3741,11 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
     // The parts a retry keeps as they are: those the validator feedback does not name and no named part feeds.
     let mut retry_skip_set: Vec<usize> = Vec::new();
     for attempt in 0..=profile.retries {
-        if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) {
-            let note = cleanup_worktree(&mut c);
-            c.state = "killed".to_string();
-            c.error = "killed by the orchestrator".to_string();
-            c.updated = now();
-            save(ctx, &c)?;
-            report(ctx, &c, "kill", "killed");
-            return Ok(format!("cluster {} killed{}", id, if note.is_empty() { String::new() } else { format!(" · {}", note) }));
+        if let Some(why) = stop_reason(ctx, &c.id, &cancel, &watch) {
+            let killed = why == "killed";
+            let said = exit_early(ctx, &mut c, why)?;
+            if killed { report(ctx, &c, "kill", "killed"); }
+            return Ok(said);
         }
         workers_ok = match run_workers(ctx, &mut c, &profile, &feedback, "", &retry_skip_set, limits, &cancel, &watch, &focus) {
             Ok(v) => v,
@@ -3747,8 +3807,8 @@ fn run_cluster_body(ctx: &Ctx, id: &str, session_before: Option<f64>) -> Result<
     if !ok && profile.escalates() {
         let validator_failed = workers_ok && last_verdict == Verdict::Fail;
         if validator_failed || !workers_ok {
-            if kill_requested(ctx, &c.id) || cancel.load(Ordering::SeqCst) {
-                return exit_early(ctx, &mut c, "killed".to_string());
+            if let Some(why) = stop_reason(ctx, &c.id, &cancel, &watch) {
+                return exit_early(ctx, &mut c, why);
             }
             match escalate(ctx, &mut c, &profile, validator_failed, limits, &cancel, &watch, &focus) {
                 Ok(Some((escalated_workers_ok, verdict))) => {
@@ -6465,6 +6525,138 @@ that fails before the fix, and run cargo test for the billing module before you 
         assert!(cause.starts_with("repeated tool call 3 times: read"), "{}", cause);
         assert!(new.task.contains(&cause), "{}", new.task);
         assert_eq!(seen.lock().unwrap().len(), 6, "three calls of the zombie, three of its successor");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A cluster in the state `working` with P:0/2, its part and its watch: what `report_and_watch` needs.
+    fn watched(ctx: &Ctx) -> (Profile, Cluster, Mutex<Watch>) {
+        write_profile(ctx, "watched", json!({
+            "name": "watched",
+            "workers": [{"name": "worker", "role": "worker", "model": "main"}],
+            "validator": {"name": "check", "role": "judge", "model": "judge"},
+            "retries": 0, "worktree": false
+        }));
+        let p = profile(ctx, "watched").unwrap();
+        let mut c = new_cluster(ctx, &p, "watched", "do a thing", None, Vec::new(), 0).unwrap();
+        c.state = "working".to_string();
+        c.total = 2;
+        save(ctx, &c).unwrap();
+        (p, c, Mutex::new(Watch::new(3)))
+    }
+
+    #[test]
+    fn a_new_tool_call_is_progress_and_an_idle_or_repeating_part_is_not() {
+        let (ctx, dir) = ctx();
+        let (p, c, watch) = watched(&ctx);
+        let log = tool_log_path(&ctx, &c, &p.workers[0]);
+        for step in 0..6 {
+            append_tool_log(&log, "read", &json!({"path": format!("file{}", step)}), "text", true);
+            assert_eq!(report_and_watch(&ctx, &c.id, "working", &watch), None, "report {} came after a new call", step);
+        }
+        // The last call again and again brings nothing new, so these reports count like reports without a call.
+        for _ in 0..2 { append_tool_log(&log, "read", &json!({"path": "file5"}), "text", true); }
+        assert_eq!(report_and_watch(&ctx, &c.id, "working", &watch), None);
+        let cause = report_and_watch(&ctx, &c.id, "working", &watch);
+        assert_eq!(cause.as_deref(), Some("repeated report 3 times at P:0/2 F:working"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_running_tool_call_is_work_until_it_ends_or_its_process_is_gone() {
+        let (ctx, dir) = ctx();
+        let (p, c, watch) = watched(&ctx);
+        let log = tool_log_path(&ctx, &c, &p.workers[0]);
+        let call = Busy::begin(&log);
+        for _ in 0..6 { assert_eq!(report_and_watch(&ctx, &c.id, "working", &watch), None, "the call still runs"); }
+        drop(call);
+        // A process that died in a call leaves its mark behind.
+        fs::write(log.with_extension("busy-4194303-0"), "").unwrap();
+        for _ in 0..2 { assert_eq!(report_and_watch(&ctx, &c.id, "working", &watch), None); }
+        assert!(report_and_watch(&ctx, &c.id, "working", &watch).is_some(), "no call runs any more");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_ways_into_a_tool_mark_the_running_call() {
+        let (mut ctx, dir) = ctx();
+        let (p, c, _) = watched(&ctx);
+        let folder = cluster_dir(&ctx, &c.id).to_string_lossy().to_string();
+        let log = tool_log_path(&ctx, &c, &p.workers[0]);
+        let seen_by = |log: &Path| fs::read_to_string(log).unwrap().lines().last().unwrap().to_string();
+        // A Claude part: its MCP server logs the call.
+        crate::mcp::call_logged(&ctx, "tree", &json!({"dir": folder.clone()}), Some(&log)).unwrap();
+        assert!(seen_by(&log).contains("tools-worker.busy-"), "{}", seen_by(&log));
+        // An API part.
+        let (address, _seen) = crate::llm::fake::serve(vec![(200, tool_reply("tree", json!({"dir": folder}))), (200, text_reply("done"))]);
+        fake_models(&mut ctx, &address);
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        fs::remove_file(&log).unwrap();
+        run_model(&ctx, &c, &p.workers[0], "you are the worker", "do the task", 4, &AtomicBool::new(false), limits, &Arc::new(Mutex::new(Watch::new(3)))).unwrap();
+        assert!(seen_by(&log).contains("tools-worker.busy-"), "{}", seen_by(&log));
+        let left = fs::read_dir(cluster_dir(&ctx, &c.id)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".busy-")).count();
+        assert_eq!(left, 0, "the mark goes with the call");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_of_earlier_rounds_do_not_add_up() {
+        let (ctx, dir) = ctx();
+        let (_, mut c, watch) = watched(&ctx);
+        for _ in 0..4 {
+            for (done, focus) in [(0, "working"), (1, "validator")] {
+                c.done = done;
+                save(&ctx, &c).unwrap();
+                assert_eq!(report_and_watch(&ctx, &c.id, focus, &watch), None, "one report per step is no standstill");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_sleeps_may_repeat_and_a_plain_one_may_not() {
+        let (ctx, dir) = ctx();
+        let (p, c, _) = watched(&ctx);
+        let part = &p.workers[0];
+        for command in ["sleep 30; tail -5 build.log", "sleep 2m && cat state", "tail build.log; sleep 5", "powershell Start-Sleep -Seconds 30; type build.log", "timeout /t 30 & type build.log"] {
+            let mut watch = Watch::new(3);
+            for _ in 0..6 { assert_eq!(watch.note_call(&ctx, &c, part, "run", &json!({"command": command}), "compiling"), None, "{}", command); }
+        }
+        for (name, args) in [("run", json!({"command": "cat sleep.txt"})), ("run", json!({"command": "timeout 30 cargo test"})),
+                             ("run", json!({"command": "grep -rn sleep src"})), ("read", json!({"path": "build.log", "text": "sleep 5"}))] {
+            let mut watch = Watch::new(3);
+            for _ in 0..2 { assert_eq!(watch.note_call(&ctx, &c, part, name, &args, "compiling"), None); }
+            assert!(watch.note_call(&ctx, &c, part, name, &args, "compiling").is_some(), "{}", args);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_calls_of_a_claude_part_are_equal_only_with_equal_results() {
+        let (ctx, dir) = ctx();
+        let (p, c, _) = watched(&ctx);
+        let (part, log) = (&p.workers[0], tool_log_path(&ctx, &c, &p.workers[0]));
+        for seconds in [10, 20, 30] { append_tool_log(&log, "job_read", &json!({"id": 1}), &format!("job 1 running for {} s · 0 new lines", seconds), true); }
+        assert_eq!(Watch::new(3).note_checks(&ctx, &c, part, &checks_from_log(&log)), None, "a job that still runs is no loop");
+        for _ in 0..3 { append_tool_log(&log, "job_read", &json!({"id": 1}), "job 1 ended with exit code 0 · 0 new lines", true); }
+        assert!(Watch::new(3).note_checks(&ctx, &c, part, &checks_from_log(&log)).is_some(), "the same answer three times is a loop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stuck_cluster_keeps_its_cause_between_two_steps_and_a_kill_by_a_person_wins() {
+        let (mut ctx, dir) = ctx();
+        fake_models(&mut ctx, "http://127.0.0.1:9");
+        let (p, mut c, _) = watched(&ctx);
+        let limits = Limits { cluster: 0.0, cluster_before: 0.0, session: 0.0, session_before: 0.0 };
+        let mut stuck = Watch::new(3);
+        stuck.cause = Some("repeated report 3 times at P:0/2 F:working".to_string());
+        let (cancel, watch, focus) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(stuck)), Arc::new(Mutex::new(String::new())));
+        let why = "STUCK: repeated report 3 times at P:0/2 F:working";
+        assert_eq!(validate(&ctx, &mut c, &p, None, limits, &cancel, &watch, &focus), Err(why.to_string()));
+        assert_eq!(run_workers(&ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus), Err(why.to_string()));
+        fs::write(cluster_dir(&ctx, &c.id).join("kill"), "1").unwrap();
+        assert_eq!(validate(&ctx, &mut c, &p, None, limits, &cancel, &watch, &focus), Err("killed".to_string()));
+        assert_eq!(run_workers(&ctx, &mut c, &p, "", "", &[], limits, &cancel, &watch, &focus), Err("killed".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 
