@@ -359,6 +359,32 @@ pub fn parse_color(raw: &str) -> Option<[u8; 3]> {
     None
 }
 
+/// The alpha of a colour that `parse_color` reads, 1.0 without one.
+fn color_alpha(raw: &str) -> f64 {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        return match hex.len() {
+            4 => u8::from_str_radix(&hex[3..4], 16).map_or(1.0, |a| a as f64 / 15.0),
+            8 => u8::from_str_radix(&hex[6..8], 16).map_or(1.0, |a| a as f64 / 255.0),
+            _ => 1.0,
+        };
+    }
+    let Some(inner) = s.split_once('(').map(|(_, r)| r.trim_end_matches(')')) else { return 1.0 };
+    let alpha = inner.split_once('/').map(|(_, a)| a).or_else(|| inner.split(',').nth(3));
+    alpha.and_then(parse_alpha_component).unwrap_or(1.0).clamp(0.0, 1.0)
+}
+
+/// A translucent colour as it looks on `base`; an opaque one, or a base that is itself translucent, stays as it is.
+fn over_base(color: String, base: Option<&String>) -> String {
+    let a = color_alpha(&color);
+    let (Some(c), Some(b)) = (parse_color(&color), base.filter(|b| color_alpha(b) >= 1.0).and_then(|b| parse_color(b))) else { return color };
+    if a >= 1.0 {
+        return color;
+    }
+    let mix = |i: usize| (c[i] as f64 * a + b[i] as f64 * (1.0 - a)).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", mix(0), mix(1), mix(2))
+}
+
 pub fn srgb_to_y_apca(rgb: [u8; 3]) -> f64 {
     let r_lin = (rgb[0] as f64 / 255.0).powf(2.4);
     let g_lin = (rgb[1] as f64 / 255.0).powf(2.4);
@@ -1085,6 +1111,8 @@ fn extract_css_color_pairs(
         if bg.is_none() && is_body {
             bg = root_bg.clone();
         }
+        // A translucent fill is seen on the page behind it, not as the full colour.
+        let bg = bg.map(|b| over_base(b, root_bg.as_ref()));
         if let (Some(fg_hex), Some(bg_hex)) = (fg, bg) {
             let role = role_for_selector(&rule.selector);
             let default_fs = if role == "heading" { 24.0 } else { 14.0 };
@@ -3766,6 +3794,24 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let a1 = pick_next_archetype(&[], Some("dark"));
         let a2 = pick_next_archetype(std::slice::from_ref(&a1.archetype), Some("dark"));
         assert_ne!(a1.archetype, a2.archetype, "anti-mode-collapse must rotate");
+    }
+
+    #[test]
+    fn a_translucent_fill_is_measured_on_the_page_behind_it() {
+        let pair = |css: &str| {
+            let p = extract_css_color_pairs(css, &HashMap::new()).pop().unwrap();
+            (p.bg_hex.clone(), apca_contrast(&p.fg_hex, &p.bg_hex).abs())
+        };
+        // Light text on an 11 % light veil over a dark page reads well; before, it was measured on the full light colour.
+        let (bg, lc) = pair("body{background:#0E0E11} .nav button:hover{color:#F4F2EE;background:rgba(244,242,238,.11)}");
+        assert_eq!(bg, "#272729");
+        assert!(lc > 90.0, "{lc}");
+        // The same veil on a light page stays a real defect.
+        assert!(pair("body{background:#FFFFFF} .x{color:#F4F2EE;background:rgb(0 0 0 / 5%)}").1 < 10.0);
+        // Opaque colours and a page without a known background stay as they are.
+        assert_eq!(pair("body{background:#0E0E11} .x{color:#FFF;background:#FF0000}").0, "#FF0000");
+        assert_eq!(pair(".x{color:#FFF;background:#FF000080}").0, "#FF000080");
+        assert_eq!(["#0008", "#00000080", "hsl(0 0% 0% / .5)", "rgba(0,0,0,.25)", "#000", "black"].map(|c| (color_alpha(c) * 100.0).round()), [53.0, 50.0, 50.0, 25.0, 100.0, 100.0]);
     }
 
     #[test]
