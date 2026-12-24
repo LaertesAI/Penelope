@@ -1255,14 +1255,14 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if let Some(refusal) = crate::hooks::pre_tool(ctx, name, args) {
         return (refusal, false);          // a pre_tool hook of the person exited with 2
     }
-    if let Some(stored) = replay_run(ctx, name, args) {
+    if let Some(stored) = replay_run(ctx, role, name, args) {
         return stored;
     }
     let tree = crate::gates::before_call(ctx, name, args);
     let started = std::time::Instant::now();
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
-    note_tool_result(name, args, ok, &text, started.elapsed());
+    note_tool_result(ctx, name, args, ok, &text, started.elapsed());
     if ok {
         crate::eurykleia::note_success(name, args);
     }
@@ -1290,9 +1290,6 @@ struct TriangleGateState {
     direct_files: std::collections::HashSet<String>,
     blob_or_team_used: bool,
     plan_called: bool,
-    cortex_directives: String,
-    /// Incremented whenever any file-mutating tool, subagent, or mutating shell command executes.
-    edit_epoch: u64,
     /// The runs of this turn by `run_key`, for `replay_run`.
     recent_runs: std::collections::HashMap<String, PastRun>,
     /// Most recent `next_run_id` assigned by `tools::run` for condensed output.
@@ -1304,19 +1301,38 @@ struct TriangleGateState {
 /// One `run` call of this turn: the epoch it saw, its stored output (0: none, `text` is whole), and its result.
 struct PastRun { epoch: u64, id: u64, command: String, text: String, took: std::time::Duration, replayed: bool }
 
-fn triangle_gate_state() -> &'static std::sync::Mutex<TriangleGateState> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<TriangleGateState>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(TriangleGateState::default()))
+/// One state per project and session: two panes of one process share neither stored results nor the plan.
+fn gate_states() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, TriangleGateState>> {
+    static STATES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, TriangleGateState>>> = std::sync::OnceLock::new();
+    STATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
+
+fn gate_key(ctx: &Ctx) -> String {
+    format!("{}\0{}\0{}", ctx.root.display(), ctx.cfg["_project_dir"].as_str().unwrap_or(""), ctx.cfg["_session"].as_str().unwrap_or(""))
+}
+
+fn with_gate<T>(ctx: &Ctx, f: impl FnOnce(&mut TriangleGateState) -> T) -> T {
+    f(gate_states().entry(gate_key(ctx)).or_default())
+}
+
+/// Counts every change of files by a tool, a subagent or a shell command. One counter for the process: a change in one
+/// pane only makes another pane run its command again.
+static EDIT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn edit_epoch() -> u64 { EDIT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) }
+
+fn bump_edit_epoch() { EDIT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
 
 fn norm_gate_path(path: &str) -> String {
     let clean = path.trim().replace('\\', "/");
     clean.trim_start_matches("./").to_ascii_lowercase()
 }
 
+static CORTEX_DIRECTIVES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 pub fn set_active_cortex_directives(directives: &str) {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.cortex_directives = directives.trim().chars().take(1200).collect();
+    if let Ok(mut st) = CORTEX_DIRECTIVES.lock() {
+        *st = directives.trim().chars().take(1200).collect();
     }
 }
 
@@ -1327,30 +1343,28 @@ pub fn active_cortex_directives() -> String {
             return t.chars().take(1200).collect();
         }
     }
-    triangle_gate_state()
-        .lock()
-        .map(|st| st.cortex_directives.clone())
-        .unwrap_or_default()
+    CORTEX_DIRECTIVES.lock().map(|st| st.clone()).unwrap_or_default()
 }
 
+/// A new turn of one project and session.
+pub fn reset_triangle_gate(ctx: &Ctx) {
+    gate_states().remove(&gate_key(ctx));
+}
+
+/// A new turn where the caller names no project: every state goes.
 pub fn reset_triangle_gate_for_turn() {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.delegated_files.clear();
-        st.direct_lines.clear();
-        st.direct_files.clear();
-        st.blob_or_team_used = false;
-        st.plan_called = false;
-        st.edit_epoch = 0;
-        st.recent_runs.clear();
-        st.last_run_id = 0;
-        st.advised.clear();
-    }
+    gate_states().clear();
 }
 
 /// Normalizes a shell command by stripping trailing output-filter pipes (`| tail`, `| head`, `| grep`, `| sed`, `| awk`, `2>&1`)
 /// so re-running the same test/build command with a pipe just to bypass condensed output hashes to the exact same key.
 fn canonical_run_key(cmd: &str) -> String {
-    let mut s = cmd.replace("2>&1", " ");
+    let flat = cmd.replace("2>&1", " ");
+    flat[..filters_start(&flat)].split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// Where the output filters at the end of a command begin; its length when there are none.
+fn filters_start(s: &str) -> usize {
     let (mut pipes, mut quote) = (Vec::new(), None);
     for (i, c) in s.char_indices() {
         match (quote, c) {
@@ -1361,13 +1375,14 @@ fn canonical_run_key(cmd: &str) -> String {
         }
     }
     // Only filters at the very end go. A filter inside `$(...)` or before another command belongs to the command.
+    let mut end = s.len();
     while let Some(i) = pipes.pop() {
-        let tail = s[i + 1..].trim();
+        let tail = s[i + 1..end].trim();
         let filter = matches!(tail.split_whitespace().next(), Some("tail" | "head" | "grep" | "rg" | "sed" | "awk" | "cat"));
         if !filter || tail.contains([';', '&', ')', '\n']) || s[..i].ends_with('|') { break; }
-        s.truncate(i);
+        end = i;
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    end
 }
 
 /// The key of a `run` call: the command and its folder, so the same test command in two repositories is two runs.
@@ -1388,22 +1403,21 @@ fn is_mutating_shell_command(cmd: &str) -> bool {
     .any(|kw| low.contains(kw))
 }
 
-fn note_last_condensed_run_id(id: u64) {
-    if let Ok(mut st) = triangle_gate_state().lock() {
-        st.last_run_id = id;
-    }
+fn note_last_condensed_run_id(ctx: &Ctx, id: u64) {
+    with_gate(ctx, |st| st.last_run_id = id);
 }
 
 #[cfg(test)]
-fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
-    note_tool_result(name, args, ok, "", std::time::Duration::ZERO);
+fn note_triangle_tool_call(ctx: &Ctx, name: &str, args: &serde_json::Value, ok: bool) {
+    note_tool_result(ctx, name, args, ok, "", std::time::Duration::ZERO);
 }
 
-fn note_tool_result(name: &str, args: &serde_json::Value, ok: bool, text: &str, took: std::time::Duration) {
+fn note_tool_result(ctx: &Ctx, name: &str, args: &serde_json::Value, ok: bool, text: &str, took: std::time::Duration) {
     // A background agent changes files on its own: once its report is read, the same test run is a new run.
     let agents_worked = name == "agent_replies" && !bg_agents().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    let Ok(mut st) = triangle_gate_state().lock() else { return };
-    if agents_worked { st.edit_epoch = st.edit_epoch.saturating_add(1); }
+    if agents_worked { bump_edit_epoch(); }
+    let mut states = gate_states();
+    let st = states.entry(gate_key(ctx)).or_default();
     if !ok { return; }                                // a refused or failed call unlocks nothing
     if name == "plan" || name.eq_ignore_ascii_case("todowrite") {
         st.plan_called = true;
@@ -1415,15 +1429,15 @@ fn note_tool_result(name: &str, args: &serde_json::Value, ok: bool, text: &str, 
         name,
         "write" | "edit" | "multi_edit" | "telemach_code" | "triangle_build" | "undo" | "unzip" | "git_commit" | "agent" | "team_send"
     ) {
-        st.edit_epoch = st.edit_epoch.saturating_add(1);
+        bump_edit_epoch();
     } else if name == "run" && ok {
         let cmd = args["command"].as_str().unwrap_or("");
         if is_mutating_shell_command(cmd) {
-            st.edit_epoch = st.edit_epoch.saturating_add(1);
+            bump_edit_epoch();
         } else {
             let key = run_key(args);
             if !key.is_empty() {
-                let (epoch, id) = (st.edit_epoch, st.last_run_id);
+                let (epoch, id) = (edit_epoch(), st.last_run_id);
                 let replayed = st.recent_runs.get(&key).is_some_and(|r| r.epoch == epoch && r.replayed);
                 let text = text.chars().take(20_000).collect();
                 st.recent_runs.insert(key, PastRun { epoch, id, command: cmd.to_string(), text, took, replayed });
@@ -1618,7 +1632,7 @@ pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_js
     if !cortex.is_empty() && matches!(name, "write" | "edit" | "multi_edit") {
         let low_c = cortex.to_ascii_lowercase();
         let requires_plan_first = low_c.contains("erst plan") || low_c.contains("plan-fix") || low_c.contains("erst planen");
-        if requires_plan_first && !triangle_gate_state().lock().map(|s| s.plan_called).unwrap_or(false) {
+        if requires_plan_first && !with_gate(ctx, |s| s.plan_called) {
             return Some("NOT modified (KI-Cortex rule active). The person wants a plan first: call `plan(items: [...])`, then repeat this call.".to_string());
         }
     }
@@ -1652,7 +1666,8 @@ pub fn triangle_advice(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if role != "lead" || crate::agents::depth() > 1 {
         return None;
     }
-    let mut st = triangle_gate_state().lock().ok()?;
+    let mut states = gate_states();
+    let st = states.entry(gate_key(ctx)).or_default();
     let (kind, text) = match name {
         "run" | "job_start" => {
             let cmd = args["command"].as_str().unwrap_or("");
@@ -1676,11 +1691,11 @@ pub fn triangle_advice(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
             if name == "multi_edit" {
                 for f in args["files"].as_array().into_iter().flatten() {
                     let n = f["edits"].as_array().map(|a| a.iter().map(|e| lines(&e["new"])).sum()).unwrap_or(0);
-                    one(&mut st, f["path"].as_str().unwrap_or(""), n);
+                    one(st, f["path"].as_str().unwrap_or(""), n);
                 }
             } else {
                 let n = lines(&args["text"]).max(lines(&args["content"])).max(lines(&args["new"])).max(lines(&args["new_string"]));
-                one(&mut st, args["path"].as_str().unwrap_or(""), n);
+                one(st, args["path"].as_str().unwrap_or(""), n);
             }
             let total: usize = st.direct_lines.values().sum();
             if total <= LEAD_LINES || st.blob_or_team_used {
@@ -1693,9 +1708,9 @@ pub fn triangle_advice(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     st.advised.insert(kind).then(|| format!("[tip: {}]", text))
 }
 
-/// A `run` call that repeats a command of this turn while no file changed. A command that ends in a filter gets that
-/// filter over the stored output; the same command gets its stored result once. A third call runs for real.
-fn replay_run(ctx: &Ctx, name: &str, args: &serde_json::Value) -> Option<(String, bool)> {
+/// A `run` call that repeats one of this turn with no change in between, answered from the stored output. The call
+/// passes the permission checks of a run first, and a filter is applied here: no shell starts.
+fn replay_run(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<(String, bool)> {
     let cmd = args["command"].as_str().unwrap_or("");
     if name != "run" || !args["question"].as_str().unwrap_or("").trim().is_empty() || is_mutating_shell_command(cmd) {
         return None;
@@ -1704,54 +1719,159 @@ fn replay_run(ctx: &Ctx, name: &str, args: &serde_json::Value) -> Option<(String
     if key.is_empty() {
         return None;
     }
-    let mut st = triangle_gate_state().lock().ok()?;
-    let epoch = st.edit_epoch;
-    let old = st.recent_runs.get_mut(&key)?;
-    if old.epoch != epoch || old.took < REPLAY_FROM || old.replayed {
-        return None;
-    }
     let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let same = squash(&old.command) == squash(cmd);
-    if same {
-        old.replayed = true;
-        return Some((format!("[same command, no file changed since: stored result of this turn]\n{}", old.text), true));
-    }
-    // `cargo test` ran, now `cargo test | grep FAILED`: the filter reads the stored output.
-    let whole = canonical_run_key(&old.command) == squash(&old.command.replace("2>&1", " ")).to_ascii_lowercase();
-    let filter = trailing_filter(cmd)?;
-    if !whole {
+    let (command, text, id, same) = {
+        let states = gate_states();
+        let old = states.get(&gate_key(ctx))?.recent_runs.get(&key)?;
+        if old.epoch != edit_epoch() || old.took < REPLAY_FROM || old.replayed {
+            return None;
+        }
+        let same = squash(&old.command) == squash(cmd);
+        // `cargo test` ran, now `cargo test | grep FAILED`: the filter reads the stored output.
+        if !same && canonical_run_key(&old.command) != squash(&old.command.replace("2>&1", " ")).to_ascii_lowercase() {
+            return None;
+        }
+        (old.command.clone(), old.text.clone(), old.id, same)
+    };
+    // What would refuse the role, the mode or the tool refuses on the normal path.
+    if !crate::route::may_call(role, "run") || crate::permissions::denied(ctx, "run")
+        || (role == "lead" && !crate::modes::allows(ctx, "run")) || crate::route::validate(ctx, "run", args).is_err() {
         return None;
     }
-    let source = if old.id > 0 { std::fs::read_to_string(ctx.root.join("runs").join(format!("{}.log", old.id))).ok()? } else { old.text.clone() };
-    drop(st);
-    let out = filter_text(&filter, &source)?;
-    Some((format!("[filter over the stored output of the same command, no file changed since]\n{}", out.chars().take(12_000).collect::<String>()), true))
+    let out = if same {
+        format!("[same command, no file changed since: stored result of this turn]\n{text}")
+    } else {
+        let flat = cmd.replace("2>&1", " ");
+        let source = if id > 0 { std::fs::read_to_string(ctx.root.join("runs").join(format!("{id}.log"))).ok()? } else { text };
+        let out = replay_filter(flat[filters_start(&flat)..].trim().strip_prefix('|')?, &source)?;
+        format!("[filter over the stored output of the same command, no file changed since]\n{}", out.chars().take(12_000).collect::<String>())
+    };
+    // The same checks as the first run of this command: rights, privacy policy, folder of a Blob, the person's policy.
+    let refused = crate::permissions::gate(ctx, "run", args).err()
+        .or_else(|| crate::policy::check_call(ctx, "run", args).err())
+        .or_else(|| match crate::files::check_blob_command(&command, args["cwd"].as_str().unwrap_or("")) {
+            Ok(cwd) => permit_command(ctx, &command, &cwd),
+            Err(refusal) => Some(refusal),
+        });
+    if let Some(refusal) = refused {
+        return Some((refusal, false));
+    }
+    if same {
+        with_gate(ctx, |st| if let Some(old) = st.recent_runs.get_mut(&key) { old.replayed = true });
+    }
+    Some(match crate::policy::check_result(ctx, "run", &out) {
+        Ok(t) => (t, true),
+        Err(refusal) => (refusal, false),
+    })
 }
 
 /// Commands below this time simply run again.
 const REPLAY_FROM: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The filters at the end of a command: `| grep x | tail -5` as `grep x | tail -5`.
-fn trailing_filter(cmd: &str) -> Option<String> {
-    let cut = canonical_run_key(cmd);
-    let flat = cmd.replace("2>&1", " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    let rest = flat.get(cut.len()..)?.trim().trim_start_matches('|').trim();
-    (!rest.is_empty()).then(|| rest.to_string())
+/// The words of each stage of `head ... | grep ...`. None for anything a shell would do more with than split words and
+/// remove quotes.
+fn filter_stages(s: &str) -> Option<Vec<Vec<String>>> {
+    let mut stages = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut chars = s.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop { match chars.next()? { '\'' => break, c => w.push(c) } }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if chars.peek() != Some(&'"') => return None,
+                        '\\' => {
+                            let next = chars.next()?;
+                            if !matches!(next, '$' | '`' | '"' | '\\') { w.push('\\'); }
+                            w.push(next);
+                        }
+                        c => w.push(c),
+                    }
+                }
+            }
+            ' ' | '\t' | '|' => {
+                if let Some(w) = word.take() { stages.last_mut()?.push(w); }
+                if c == '|' {
+                    if stages.last()?.is_empty() { return None; }
+                    stages.push(Vec::new());
+                }
+            }
+            '\n' | '\r' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '$' | '\\' | '{' | '}' | '*' | '?' | '[' | ']' | '~' | '#' => return None,
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if let Some(w) = word.take() { stages.last_mut()?.push(w); }
+    (!stages.last()?.is_empty()).then_some(stages)
 }
 
-fn filter_text(filter: &str, text: &str) -> Option<String> {
-    use std::io::Write;
-    // Only plain filters: nothing that opens another command, a file or a subshell.
-    if filter.contains([';', '&', '`', '$', '<', '>', '\n']) {
-        return None;
+/// The pattern of grep in the syntax of the regex crate. Without `-E` the signs `| ( ) { } + ?` are plain text and
+/// work as operators only after a backslash.
+fn grep_pattern(pattern: &str, extended: bool) -> Option<String> {
+    if pattern.contains('\\') && pattern.contains('[') { return None; }
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let next = chars.next()?;
+                if !extended && "|(){}+?".contains(next) { out.push(next); }
+                else if "bBwWsS".contains(next) || (next.is_ascii_punctuation() && !"<>`'".contains(next)) { out.push('\\'); out.push(next); }
+                else { return None; }
+            }
+            c if !extended && "|(){}+?".contains(c) => { out.push('\\'); out.push(c); }
+            c => out.push(c),
+        }
     }
-    let mut child = crate::platform::shell(filter).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-    let mut into = child.stdin.take()?;
-    let owned = text.to_string();
-    let feed = std::thread::spawn(move || { let _ = into.write_all(owned.as_bytes()); });
-    let out = child.wait_with_output().ok()?;
-    let _ = feed.join();
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(out)
+}
+
+/// The filters a replay may apply: `head` and `tail` with a line count, `grep` with one pattern and `-i -v -n -c -E -F`.
+fn replay_filter(pipeline: &str, text: &str) -> Option<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for stage in filter_stages(pipeline)? {
+        let args: Vec<&str> = stage[1..].iter().map(String::as_str).collect();
+        match stage[0].as_str() {
+            "head" | "tail" => {
+                let count = match args.as_slice() {
+                    [] => "10",
+                    ["-n", n] => n,
+                    [n] => n.strip_prefix("-n").or_else(|| n.strip_prefix('-'))?,
+                    _ => return None,
+                };
+                if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                let count: usize = count.parse().ok()?;
+                if stage[0] == "head" { lines.truncate(count); } else { lines.drain(..lines.len().saturating_sub(count)); }
+            }
+            "grep" => {
+                let (mut flags, mut pattern) = (String::new(), None);
+                for a in args {
+                    match a.strip_prefix('-') {
+                        Some(f) if !f.is_empty() && f.chars().all(|c| "ivncEF".contains(c)) => flags.push_str(f),
+                        None if pattern.is_none() => pattern = Some(a),
+                        _ => return None,
+                    }
+                }
+                let pattern = pattern?;
+                let pattern = if flags.contains('F') { regex::escape(pattern) } else { grep_pattern(pattern, flags.contains('E'))? };
+                let found = regex::RegexBuilder::new(&pattern).case_insensitive(flags.contains('i')).build().ok()?;
+                let hits = lines.iter().enumerate().filter(|(_, l)| found.is_match(l) != flags.contains('v'));
+                lines = if flags.contains('c') {
+                    vec![hits.count().to_string()]
+                } else {
+                    hits.map(|(n, l)| if flags.contains('n') { format!("{}:{}", n + 1, l) } else { l.clone() }).collect()
+                };
+            }
+            _ => return None,
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 /// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
@@ -2177,7 +2297,7 @@ pub fn run(ctx: &Ctx, command: &str, question: &str, cwd: &str) -> String {
     // A run sealed as a handle leaves no log: `run_detail`, `read` and `cat` would hand its text to the model past the label.
     let keep = !crate::handles::sealing_call();
     let id = next_run_id(ctx);
-    note_last_condensed_run_id(id);
+    note_last_condensed_run_id(ctx, id);
     if keep {
         let _ = fs::write(ctx.root.join("runs").join(format!("{}.log", id)), &text);
     }
@@ -4596,7 +4716,7 @@ mod tests {
         ctx.cfg["route"] = json!("fixed");
         set_active_cortex_directives("[KI-CORTEX LEITPLANKEN] Strategie: Erst Plan, dann Arbeit (plan-fix)");
         assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_some());
-        note_triangle_tool_call("plan", &json!({"items": [{"text": "step 1"}]}), true);
+        note_triangle_tool_call(&ctx, "plan", &json!({"items": [{"text": "step 1"}]}), true);
         assert!(triangle_protocol_gate(&ctx, "lead", "edit", &small).is_none());
         set_active_cortex_directives("");
         // An own role runs as one worker step.
@@ -4632,8 +4752,8 @@ mod tests {
             for (kind, tool, a) in steps {
                 match *kind {
                     "gate" => { if let Some(r) = gate(ctx, role, tool, a) { wrong.push(format!("{label}: setup {tool} refused: {r}")); } }
-                    "note" => note_triangle_tool_call(tool, a, true),
-                    _ => note_triangle_tool_call(tool, a, false),
+                    "note" => note_triangle_tool_call(ctx, tool, a, true),
+                    _ => note_triangle_tool_call(ctx, tool, a, false),
                 }
             }
             let refused = gate(ctx, role, probe, &args).is_some();
@@ -4681,32 +4801,86 @@ mod tests {
         assert!(wrong.is_empty(), "gate_matrix_triangle_protocol wrong rows: {:#?}", wrong);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_replayed_filter_runs_no_shell() {
+        use serde_json::json;
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = gate_matrix_triangle_ctx("replay-shell");
+        ctx.cfg["run_policy"] = json!("all");
+        let dir = std::env::temp_dir().join(format!("penelope-replay-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret"), "TOPSECRET").unwrap();
+        let _ = std::fs::remove_file(dir.join("pwned"));
+        let cargo = |c: String| json!({"command": c, "cwd": "/repo"});
+        for tail in [
+            format!("sed '1e dd of={}/pwned if=/dev/null'", dir.display()),
+            format!("grep '' {}/secret", dir.display()),
+            "awk 1".to_string(), "tail -5 > x".to_string(), "grep -r a".to_string(), "grep $HOME".to_string(), "head 'a".to_string(),
+        ] {
+            reset_triangle_gate_for_turn();
+            note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "a ok\nb FAILED\nc ok", std::time::Duration::from_secs(9));
+            let said = replay_run(&ctx, "lead", "run", &cargo(format!("cargo test --lib | {tail}")));
+            assert!(said.is_none(), "{tail} takes the normal run path: {said:?}");
+        }
+        assert!(!dir.join("pwned").exists(), "nothing ran");
+        for (tail, want) in [("grep -in failed", "2:b FAILED"), ("grep -vc ok", "1"), ("grep -E 'FAIL|nix' | head -n 1", "b FAILED"), ("tail -1", "c ok"), ("grep -F 'a ok'", "a ok"), ("grep \"FAIL\\|nix\"", "b FAILED")] {
+            reset_triangle_gate_for_turn();
+            note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "a ok\nb FAILED\nc ok", std::time::Duration::from_secs(9));
+            let (text, _) = replay_run(&ctx, "lead", "run", &cargo(format!("cargo test --lib | {tail}"))).expect(tail);
+            assert_eq!(text.split_once('\n').unwrap().1.trim_end(), want, "{tail}");
+        }
+        // The command is no longer allowed: its stored output stays where it is.
+        ctx.cfg["run_policy"] = json!("safe");
+        reset_triangle_gate_for_turn();
+        note_tool_result(&ctx, "run", &cargo("cargo test --lib".into()), true, "stored", std::time::Duration::from_secs(9));
+        let said = replay_run(&ctx, "lead", "run", &cargo("cargo test --lib".into()));
+        assert!(said.as_ref().map_or(true, |(t, ok)| !*ok && !t.contains("stored")), "{said:?}");
+        reset_triangle_gate_for_turn();
+    }
+
+    #[test]
+    fn two_projects_do_not_share_stored_runs() {
+        use serde_json::json;
+        let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = gate_matrix_triangle_ctx("project-a");
+        let mut b = gate_matrix_triangle_ctx("project-b");
+        a.cfg["run_policy"] = json!("all");
+        b.cfg["run_policy"] = json!("all");
+        let cargo = json!({"command": "cargo test --lib"});
+        reset_triangle_gate_for_turn();
+        note_tool_result(&a, "run", &cargo, true, "result of A", std::time::Duration::from_secs(9));
+        assert!(replay_run(&b, "lead", "run", &cargo).is_none(), "B has not run it");
+        reset_triangle_gate_for_turn();
+    }
+
     #[test]
     fn a_repeated_run_answers_from_its_stored_output_until_a_file_changes() {
         use serde_json::json;
         let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = gate_matrix_triangle_ctx("dup");
+        let mut ctx = gate_matrix_triangle_ctx("dup");
+        ctx.cfg["run_policy"] = json!("all");
         let cargo = |c: &str| json!({"command": c, "cwd": "/repo"});
         let slow = std::time::Duration::from_secs(9);
-        let ran = |took| { reset_triangle_gate_for_turn(); note_tool_result("run", &cargo("cargo test --lib"), true, "a ok\nb FAILED\nc ok", took); };
+        let ran = |took| { reset_triangle_gate_for_turn(); note_tool_result(&ctx, "run", &cargo("cargo test --lib"), true, "a ok\nb FAILED\nc ok", took); };
         ran(slow);
-        let (text, ok) = replay_run(&ctx, "run", &cargo("cargo   test --lib")).expect("the stored result");
+        let (text, ok) = replay_run(&ctx, "lead", "run", &cargo("cargo   test --lib")).expect("the stored result");
         assert!(ok && text.contains("stored result") && text.contains("b FAILED"), "{}", text);
-        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "a third call runs for real");
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "a third call runs for real");
         ran(slow);
-        let (text, _) = replay_run(&ctx, "run", &cargo("cargo test --lib 2>&1 | grep FAILED")).expect("the filter reads the stored output");
+        let (text, _) = replay_run(&ctx, "lead", "run", &cargo("cargo test --lib 2>&1 | grep FAILED")).expect("the filter reads the stored output");
         assert!(text.trim_end().ends_with("b FAILED") && !text.contains("a ok"), "{}", text);
         for (what, tool, args) in [("an edit", "edit", json!({"path": "src/a.rs"})), ("a shell write", "run", cargo("git diff > /tmp/x.patch"))] {
             ran(slow);
-            note_triangle_tool_call(tool, &args, true);
-            assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "{} makes it a new run", what);
+            note_triangle_tool_call(&ctx, tool, &args, true);
+            assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "{} makes it a new run", what);
         }
         ran(slow);
-        assert!(replay_run(&ctx, "run", &cargo("cargo test --release")).is_none(), "another command");
-        assert!(replay_run(&ctx, "run", &json!({"command": "cargo test --lib", "cwd": "/other"})).is_none(), "another folder");
-        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib | tee x; rm y")).is_none(), "no second command through a filter");
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --release")).is_none(), "another command");
+        assert!(replay_run(&ctx, "lead", "run", &json!({"command": "cargo test --lib", "cwd": "/other"})).is_none(), "another folder");
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib | tee x; rm y")).is_none(), "no second command through a filter");
         ran(std::time::Duration::from_millis(200));
-        assert!(replay_run(&ctx, "run", &cargo("cargo test --lib")).is_none(), "a fast command simply runs again");
+        assert!(replay_run(&ctx, "lead", "run", &cargo("cargo test --lib")).is_none(), "a fast command simply runs again");
         reset_triangle_gate_for_turn();
     }
 
