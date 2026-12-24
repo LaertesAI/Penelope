@@ -2544,6 +2544,11 @@ assistant said are not kept. If nothing is to keep, write NONE.";
     (system, format!("USER: {}\n\nASSISTANT: {}", user, &answer[..cut]))
 }
 
+/// True when learning from this turn asks the weaker model, for `learn` or for `learn_tools`.
+pub fn learns_with_a_model(user: &str, trace: &[Call]) -> bool {
+    (worth_learning(user) && has_rule_word(user)) || worth_a_lesson(trace)
+}
+
 /// Auto-learning: the weaker model reads one exchange and files what the user wants kept. Returns the waypoints written.
 pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
     // The weaker model is asked only when the request holds a word for a lasting rule: before, nearly every request of 6
@@ -3767,6 +3772,7 @@ mod tests {
         assert!(crate::memory::shared(&ctx).notes_at("rules/feedback").iter().any(|n| n.contains("complained")), "no feedback rule");
         let text = crate::memory::shared(&ctx).branch("", 500);
         assert!(text.contains("Always use tabs"), "{}", text);
+        assert!(consolidate(&ctx, &["From now on use tabs in every Python file of this project.".to_string()]).is_empty(), "a rule for this project stays here");
         assert!(consolidate(&ctx, &["Always use tabs in Rust.".to_string()]).is_empty());
         assert!(scouts(&ctx, &serde_json::json!(["one"]), "").starts_with("NOT started"));
         let _ = fs::remove_dir_all(&dir);

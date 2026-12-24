@@ -1690,6 +1690,8 @@ fn main() {
             let ok = if json { answer_json(&ctx, &mut chat, &text) } else { answer_opts(&ctx, &mut chat, &text, quiet) };
             if !ok { std::process::exit(1); }
         }
+        // Hidden: what `ask` leaves for later (`learn_later`).
+        "learn-turn" if args.len() == 2 => learn_turn(&ctx, &args[1]),
         // Hidden: N turns in one chat the way the TUI runs them, one line with the wall time of each. For timing runs.
         "bench-turns" if args.len() >= 3 => {
             let mut chat = backend::Chat::new();
@@ -2335,7 +2337,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
             if !chat.trace.is_empty() {
                 note(&format!("tool calls of this turn: {}, {} of them failed or refused", chat.trace.len(), chat.trace.iter().filter(|c| tools::in_trouble(c)).count()));
             }
-            if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) {
+            if ctx.cfg["auto_learn"].as_bool().unwrap_or(true) && !(ctx.cfg["_one_shot"].as_bool() == Some(true) && learn_later(ctx, text, &a, &chat.trace)) {
                 let _t = timing::span("post-turn: learn (weak model)");
                 for id in tools::learn(ctx, text, &a) {
                     note(&format!("learned: {}", id));
@@ -2352,6 +2354,46 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
         }
         Err(e) => { screen.abort(&mut std::io::stdout()); loom::warn(&e); false }
     }
+}
+
+/// `penelope ask` hands what is to be learned to a process of its own: the answer is out, and the weaker model took 3.8
+/// seconds (median) after it. False when no model is needed or nothing was started, then the caller learns itself.
+fn learn_later(ctx: &config::Ctx, request: &str, answer: &str, trace: &[tools::Call]) -> bool {
+    if !tools::learns_with_a_model(request, trace) {
+        return false;
+    }
+    let Ok(exe) = platform::self_exe() else { return false };
+    let file = ctx.root.join(format!("learn-{}.json", std::process::id()));
+    if std::fs::write(&file, serde_json::json!({"request": request, "answer": answer, "trace": trace}).to_string()).is_err() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("learn-turn").arg(&file).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    if cmd.spawn().is_err() {
+        let _ = std::fs::remove_file(&file);
+        return false;
+    }
+    true
+}
+
+/// The other end of `learn_later`: reads the file, removes it and learns. The notes land in the memory of the project.
+fn learn_turn(ctx: &config::Ctx, file: &str) {
+    let path = std::path::Path::new(file);
+    let ours = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("learn-") && n.ends_with(".json"));
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    if !ours { return; }
+    let _ = std::fs::remove_file(path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let request = v["request"].as_str().unwrap_or("");
+    let trace: Vec<tools::Call> = serde_json::from_value(v["trace"].clone()).unwrap_or_default();
+    tools::learn(ctx, request, v["answer"].as_str().unwrap_or(""));
+    tools::learn_tools(ctx, request, &trace);
+    tools::consolidate(ctx, &[request.to_string()]);
 }
 
 fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {

@@ -119,6 +119,9 @@ const STOP: &[&str] = &[
 /// True for notes that read like a lasting rule: words that bind every later session.
 pub fn scope_for(text: &str) -> &'static str {
     let t = text.to_lowercase();
+    // A rule that names this project binds this project only.
+    let here = ["this project", "this repo", "this folder", "dieses projekt", "diesem projekt", "diesem repo", "dieses repo", "diesem ordner", "este proyecto", "este repo"];
+    if here.iter().any(|m| t.contains(m)) { return "project"; }
     let markers = ["always", "never", "from now on", "by default", "whenever", "prefer", "remember that", "keep in mind",
                    "immer", "nie ", "ab jetzt", "grundsätzlich", "standardmäßig", "bevorzuge", "regel:", "rule:", "convention", "style guide"];
     if markers.iter().any(|m| t.contains(m)) { "global" } else { "project" }

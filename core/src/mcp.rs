@@ -26,6 +26,12 @@ pub fn tool_specs() -> Value {
     Value::Array(crate::spec::list())
 }
 
+/// Every call of `lsp` starts a server that loads the project first: 0 of 51 calls in the logs brought an answer. The check
+/// of a change and graph_locate do its work, so it is offered to those who set a server up in `lsp` of the config.
+fn lsp_set_up(ctx: &Ctx) -> bool {
+    ctx.cfg["lsp"].as_object().is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|p| !p.trim().is_empty())))
+}
+
 /// The tools one role sees. A forged tool is offered to the lead and the worker only; a scout and a judge stay on the
 /// built-in read-only list.
 pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
@@ -41,6 +47,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
             all.push(t);
         }
     }
+    let servers = lsp_set_up(ctx);
     let hidden: HashSet<&str> = if role == "lead" {
         hidden_for_lead(ctx).into_iter().collect()
     } else {
@@ -72,6 +79,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
                     }
                 };
                 in_role
+                    && (name != "lsp" || servers)
                     && !hidden.contains(name)
                     && !crate::permissions::denied(ctx, name)
                     && in_mode
@@ -89,9 +97,10 @@ pub fn main_tools(ctx: &Ctx) -> Vec<&'static str> {
     let hidden: HashSet<&str> = hidden_for_lead(ctx).into_iter().collect();
     let mode_set: Option<HashSet<&'static str>> = crate::modes::current(ctx)
         .map(|mode| crate::modes::tool_list(ctx, &mode).into_iter().collect());
+    let servers = lsp_set_up(ctx);
     crate::route::allowed_for("lead")
         .into_iter()
-        .filter(|t| !hidden.contains(t) && !crate::permissions::denied(ctx, t) && mode_set.as_ref().map(|m| m.contains(t)).unwrap_or(true))
+        .filter(|t| (*t != "lsp" || servers) && !hidden.contains(t) && !crate::permissions::denied(ctx, t) && mode_set.as_ref().map(|m| m.contains(t)).unwrap_or(true))
         .collect()
 }
 
@@ -1235,6 +1244,20 @@ fn lazy_model() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lsp_is_offered_only_with_a_server_in_the_config() {
+        let dir = std::env::temp_dir().join(format!("penelope-lsp-offer-{}", std::process::id()));
+        let mut ctx = crate::config::load(&dir);
+        assert!(!main_tools(&ctx).contains(&"lsp"));
+        ctx.cfg["lsp"] = serde_json::json!({"timeout_seconds": 20, "rust": ""});
+        assert!(!main_tools(&ctx).contains(&"lsp"), "an empty entry is no server");
+        let seen = |ctx: &Ctx, role: &str| tool_specs_for(ctx, role).as_array().unwrap().iter().any(|t| t["name"] == "lsp");
+        assert!(!seen(&ctx, "lead") && !seen(&ctx, "worker"));
+        ctx.cfg["lsp"] = serde_json::json!({"rust": "rust-analyzer"});
+        assert!(main_tools(&ctx).contains(&"lsp") && seen(&ctx, "lead") && seen(&ctx, "worker"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn with_root_a_file_tool_stays_in_the_project_unless_the_config_allows_more() {
         let dir = temp("outside-root");
