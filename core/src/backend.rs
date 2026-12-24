@@ -1879,9 +1879,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
             self.session = Some(s.to_string());
         }
-        let tin = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-        let tcached = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-        let tout = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        let (tin, tout, tcached) = crate::cost::record_claude(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), &v["usage"]);
         self.input_tokens += tin;
         self.cached_tokens += tcached;
         self.output_tokens += tout;
@@ -1889,7 +1887,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.context_tokens = if parse.step_max > 0 { parse.step_max } else {
             (tin + tcached) / v["num_turns"].as_u64().unwrap_or(1).max(1)
         };
-        crate::cost::record_cached(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), tin, tout, 0, tcached);
         if v["is_error"].as_bool().unwrap_or(false) {
             return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
         }

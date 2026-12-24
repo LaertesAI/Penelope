@@ -912,7 +912,7 @@ mod tests {
         ctx.cfg["prices"] = json!({"opus": [4.0, 20.0], "deepseek-chat": [0.25, 1.0]});
         ctx.cfg["main"] = json!({"kind": "claude-cli", "model": "opus"});
         assert_eq!(costs_json(&ctx)["today_saved_eur"].as_f64(), Some(0.0));
-        // An older month counts in the total only: 1M cache reads save 3.6.
+        // An older month counts in the total only: 1M cache reads at 0.05 of the input price save 3.8.
         std::fs::write(ctx.root.join("usage.json"), json!({
             "models": {"lead|opus": {"role": "lead", "model": "opus", "calls": 1, "in": 0, "out": 0, "cache_read": 1_000_000}},
             "months": {"2001-01": {"models": {"lead|opus": {"role": "lead", "model": "opus", "calls": 1, "in": 0, "out": 0, "cache_read": 1_000_000}}}}
@@ -920,7 +920,7 @@ mod tests {
         cost::record(&ctx, "worker", "deepseek-chat", 1_000_000, 0);
         let snap = costs_json(&ctx);
         for (key, want) in [("today_saved_eur", 3.75), ("today_routing_saved_eur", 3.75), ("today_cache_saved_eur", 0.0),
-                            ("month_saved_eur", 3.75), ("total_saved_eur", 7.35), ("total_cache_saved_eur", 3.6)] {
+                            ("month_saved_eur", 3.75), ("total_saved_eur", 7.55), ("total_cache_saved_eur", 3.8)] {
             assert!((snap[key].as_f64().unwrap() - want).abs() < 1e-9, "{key}: {snap}");
         }
         ctx.cfg["prices"] = json!({});

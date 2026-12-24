@@ -2387,13 +2387,10 @@ pub(crate) fn claude_live(ctx: &Ctx, system: &str, text: &str, role: &'static st
     }
     let v = stream.result().cloned().ok_or_else(|| format!("the claude command ended with {} and no result",
         status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())))?;
+    let (tokens_in, tokens_out, _) = crate::cost::record_claude(ctx, role, model["model"].as_str().unwrap_or(""), &v["usage"]);
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
-    let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-    let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     drop(watch);
     Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused, proven: evidence.passed })
 }

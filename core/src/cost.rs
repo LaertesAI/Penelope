@@ -29,9 +29,33 @@ pub fn record(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u6
 /// from its prompt cache (DeepSeek `prompt_cache_hit_tokens`, OpenAI `cached_tokens`). `cache_read` is a cache read that
 /// `tokens_in` does not contain (the claude command reports `cache_read_input_tokens` apart from `input_tokens`).
 pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64, cached: u64, cache_read: u64) {
+    book(ctx, role, model, tokens_in, tokens_out, cached, cache_read, 0);
+}
+
+/// Books the usage of one result of the claude command and returns input (cache writes included), output and cache reads.
+/// A write costs more than input: 1.25 times for a cache of 5 minutes, twice for one of an hour. The part above 1 goes
+/// into `write_extra` as input tokens, so the token counts stay true and the price does too.
+pub fn record_claude(ctx: &Ctx, role: &str, model: &str, usage: &Value) -> (u64, u64, u64) {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let written = n(&usage["cache_creation_input_tokens"]);
+    let hour = n(&usage["cache_creation"]["ephemeral_1h_input_tokens"]).min(written);
+    let (tokens_in, out, read) = (n(&usage["input_tokens"]) + written, n(&usage["output_tokens"]), n(&usage["cache_read_input_tokens"]));
+    book(ctx, role, model, tokens_in, out, 0, read, hour + (written - hour) / 4);
+    (tokens_in, out, read)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn book(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_out: u64, cached: u64, cache_read: u64, write_extra: u64) {
     if model.is_empty() || (tokens_in == 0 && tokens_out == 0 && cache_read == 0) {
         return;
     }
+    let add = |e: &mut Value| {
+        let sum = |k: &str, more: u64| e[k].as_u64().unwrap_or(0) + more;
+        let mut row = json!({"role": role, "model": model, "calls": sum("calls", 1), "in": sum("in", tokens_in), "out": sum("out", tokens_out),
+                             "cached": sum("cached", cached), "cache_read": sum("cache_read", cache_read)});
+        if sum("write_extra", write_extra) > 0 { row["write_extra"] = json!(sum("write_extra", write_extra)); }
+        *e = row;
+    };
     let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !ctx.root.is_dir() {
         return;
@@ -45,37 +69,16 @@ pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_
         v["models"] = json!({});
     }
     let e = &mut v["models"][key(role, model)];
-    *e = json!({
-        "role": role, "model": model,
-        "calls": e["calls"].as_u64().unwrap_or(0) + 1,
-        "in": e["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": e["out"].as_u64().unwrap_or(0) + tokens_out,
-        "cached": e["cached"].as_u64().unwrap_or(0) + cached,
-        "cache_read": e["cache_read"].as_u64().unwrap_or(0) + cache_read
-    });
+    add(e);
     let month = crate::sessions::stamp(now()).chars().take(7).collect::<String>();
     if !v["months"].is_object() { v["months"] = json!({}); }
     let me = &mut v["months"][&month]["models"][key(role, model)];
-    *me = json!({
-        "role": role, "model": model,
-        "calls": me["calls"].as_u64().unwrap_or(0) + 1,
-        "in": me["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": me["out"].as_u64().unwrap_or(0) + tokens_out,
-        "cached": me["cached"].as_u64().unwrap_or(0) + cached,
-        "cache_read": me["cache_read"].as_u64().unwrap_or(0) + cache_read
-    });
+    add(me);
     // One row per day, so an app can show today. Rows older than DAYS_KEPT days are dropped.
     let day = crate::sessions::stamp(now()).chars().take(10).collect::<String>();
     if !v["days"].is_object() { v["days"] = json!({}); }
     let de = &mut v["days"][&day]["models"][key(role, model)];
-    *de = json!({
-        "role": role, "model": model,
-        "calls": de["calls"].as_u64().unwrap_or(0) + 1,
-        "in": de["in"].as_u64().unwrap_or(0) + tokens_in,
-        "out": de["out"].as_u64().unwrap_or(0) + tokens_out,
-        "cached": de["cached"].as_u64().unwrap_or(0) + cached,
-        "cache_read": de["cache_read"].as_u64().unwrap_or(0) + cache_read
-    });
+    add(de);
     if let Some(days) = v["days"].as_object_mut() {
         while days.len() > DAYS_KEPT {
             let Some(oldest) = days.keys().min().cloned() else { break };
@@ -89,14 +92,7 @@ pub fn record_cached(ctx: &Ctx, role: &str, model: &str, tokens_in: u64, tokens_
         let r = &mut v["runs"][&run];
         r["at"] = json!(now());
         let re = &mut r["models"][key(role, model)];
-        *re = json!({
-            "role": role, "model": model,
-            "calls": re["calls"].as_u64().unwrap_or(0) + 1,
-            "in": re["in"].as_u64().unwrap_or(0) + tokens_in,
-            "out": re["out"].as_u64().unwrap_or(0) + tokens_out,
-            "cached": re["cached"].as_u64().unwrap_or(0) + cached,
-            "cache_read": re["cache_read"].as_u64().unwrap_or(0) + cache_read
-        });
+        add(re);
         if let Some(runs) = v["runs"].as_object_mut() {
             while runs.len() > RUNS_KEPT {
                 let Some(oldest) = runs.iter().filter(|(k, _)| **k != run).min_by_key(|(_, r)| r["at"].as_u64().unwrap_or(0)).map(|(k, _)| k.clone()) else { break };
@@ -147,14 +143,16 @@ pub(crate) fn price(ctx: &Ctx, model: &str) -> Option<(f64, f64)> {
 fn cache_read_factor(model: &str) -> f64 {
     let m = model.to_lowercase();
     let any = |names: &[&str]| names.iter().any(|n| m.contains(n));
-    if any(&["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]) { 0.05 } else if any(&["fable-5-1", "fable-5-2"]) { 0.025 } else { 0.1 }
+    // `opus` and `sonnet` alone are what the claude command calls its newest ones.
+    if any(&["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]) || m == "opus" || m == "sonnet" { 0.05 } else if any(&["fable-5-1", "fable-5-2"]) { 0.025 } else { 0.1 }
 }
 
-/// Euro of one usage row: input, output and cache-read tokens at the prices in config.json. `None` without a price.
+/// Euro of one usage row: input, output, cache-read tokens and the extra price of cache writes at the prices in config.json. `None` without a price.
 fn row_eur(ctx: &Ctx, e: &Value, rate: f64) -> Option<f64> {
     let (i, o) = price(ctx, e["model"].as_str().unwrap_or(""))?;
     let (ci, co, cc) = (e["in"].as_u64().unwrap_or(0), e["out"].as_u64().unwrap_or(0), e["cache_read"].as_u64().unwrap_or(0));
     let factor = ctx.cfg["cache_read_factor"].as_f64().unwrap_or_else(|| cache_read_factor(e["model"].as_str().unwrap_or("")));
+    let ci = ci + e["write_extra"].as_u64().unwrap_or(0);
     Some((ci as f64 * i + co as f64 * o + cc as f64 * i * factor) / 1_000_000.0 * rate)
 }
 
@@ -437,6 +435,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cache_write_costs_more_than_input_and_the_token_counts_stay_true() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-write-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["prices"] = json!({"opus": [4.0, 20.0]});
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        let hour = json!({"input_tokens": 0, "cache_creation_input_tokens": 1_000_000, "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000}});
+        assert_eq!(record_claude(&ctx, "lead", "opus", &hour), (1_000_000, 0, 0));
+        assert!((total_eur(&ctx) - 8.0).abs() < 1e-9, "an hour costs twice the input: {}", total_eur(&ctx));
+        record_claude(&ctx, "lead", "opus", &json!({"cache_creation_input_tokens": 1_000_000, "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000}}));
+        assert!((total_eur(&ctx) - 13.0).abs() < 1e-9, "five minutes cost 1.25 times: {}", total_eur(&ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_call_adds_a_row_for_today_and_old_days_are_dropped() {
         let dir = std::env::temp_dir().join(format!("penelope-cost-days-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -506,7 +519,7 @@ mod tests {
         let is = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} is not {want}");
         is(today_saved_eur(&ctx), 0.0);
         // 1M cache reads of the main model: 4 USD minus 0.2 USD (factor 0.05) = 3.8 USD = 1.9 EUR. The lead saves nothing by routing.
-        record_cached(&ctx, "lead", "claude-opus-5-6", 10, 10, 0, 1_000_000);
+        record_claude(&ctx, "lead", "claude-opus-5-6", &json!({"input_tokens": 10, "output_tokens": 10, "cache_read_input_tokens": 1_000_000}));
         is(get(&ctx, "today_cache_saved_eur"), 1.9);
         is(get(&ctx, "today_routing_saved_eur"), 0.0);
         // A worker: 1M in and 100k out cost 6 USD on the main model and 0.35 USD here, so 5.65 USD = 2.825 EUR.

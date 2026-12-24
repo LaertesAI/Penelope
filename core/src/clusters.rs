@@ -2095,13 +2095,10 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     if cancelled { return Err("stopped".to_string()); }
     let status = child.wait().map_err(|e| format!("the claude command failed: {}", e))?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("the claude command ended with {} and no result", status))?;
+    crate::cost::record_claude(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), &v["usage"]);
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
-    let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-    let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, &format!("cluster:{}", c.name), model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     let checks = checks_from_log_since(&log, log_start);
     // The tool log stays for the offline checker (Eurykleia). It holds the real arguments and results.
     if let Some(stop) = limits.over(ctx) { return Err(stop); }
