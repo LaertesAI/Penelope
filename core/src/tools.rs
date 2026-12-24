@@ -611,16 +611,23 @@ pub fn ask_user_args(ctx: &Ctx, a: &serde_json::Value) -> String {
 }
 
 /// `ask_user_args` with the answer to "is this the interactive main turn". A scout, a part of a cluster and a subagent
-/// inherit the question folder but never put a dialog in front of the person.
+/// inherit the question folder but never put a dialog in front of the person (unless `_ask_person` is explicitly true
+/// for an interactive Blob turn opened by the person).
 pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String {
+    let ask_person = ctx.cfg["_ask_person"].as_bool() == Some(true);
+    let bg_subagent = crate::agents::depth() > 0 && !ask_person;
+    let allowed = (main_turn || ask_person) && !bg_subagent && !crate::scout::inside();
     if a.get("questions").map(|q| !q.is_null()).unwrap_or(false) {
-        if !main_turn {
+        if !allowed {
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
         return match crate::ask::parse_questions(&a["questions"]) {
             Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
             Err(e) => format!("NOT asked. {}", e),
         };
+    }
+    if !allowed {
+        return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
     }
     ask_user(a["question"].as_str().unwrap_or(""), &a["options"])
 }
@@ -902,7 +909,7 @@ fn rate_limited(text: &str) -> bool {
 pub fn retryable(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "read" | "find" | "grep" | "tree" | "outline" | "repo_map" | "graph_locate" | "nostos_fetch"
-        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "session_search"
+        | "attachment_read" | "run_detail" | "fetch" | "web_search" | "session_search" | "sessions_list"
         | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "git_diff" | "lsp"
         | "pr_view" | "job_read" | "memory_go" | "memory_find" | "memory_lookup"
         | "memory_map" | "board_read" | "cost" | "mcp_servers" | "tool_search"
@@ -974,6 +981,7 @@ thread_local! {
 pub fn begin_turn() {
     TEST_FAILURES.with(|n| n.set(0));
     TEST_STOPPED.with(|s| s.set(false));
+    reset_triangle_gate_for_turn();
     crate::eurykleia::begin_turn();
     crate::checker::begin_turn();
     crate::gates::begin_turn();
@@ -2672,6 +2680,53 @@ pub fn session_search(ctx: &Ctx, query: &str, limit: usize) -> String {
     guard(ctx, &hits.join("\n"))
 }
 
+/// Lists the latest up to 15 stored conversations of this folder as compact JSON (`{id, title, turns, dir}`).
+/// Output is strictly bounded (<= 15 rows, title <= 60 chars) so it stays <= 400 tokens.
+pub fn sessions_list(ctx: &Ctx, limit: usize) -> String {
+    let take = if limit == 0 { 15 } else { limit.clamp(1, 15) };
+    let home = crate::platform::home_str();
+    let all = crate::sessions::all(ctx);
+    let rows: Vec<serde_json::Value> = all
+        .iter()
+        .rev()
+        .filter(|e| !e["archived"].as_bool().unwrap_or(false))
+        .take(take)
+        .map(|e| {
+            let id = e["id"].as_str().unwrap_or("");
+            let title: String = e["title"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect();
+            let turns = e["turns"].as_u64().unwrap_or(0);
+            let raw_dir = e["dir"].as_str().unwrap_or("");
+            let short_dir = if home.len() > 1 {
+                raw_dir.strip_prefix(&home).map(|r| format!("~{}", r)).unwrap_or_else(|| raw_dir.to_string())
+            } else {
+                raw_dir.to_string()
+            };
+            let dir = if short_dir.chars().count() > 28 {
+                let tail: String = short_dir.chars().rev().take(27).collect::<Vec<_>>().into_iter().rev().collect();
+                format!("…{}", tail)
+            } else {
+                short_dir
+            };
+            serde_json::json!({
+                "id": id,
+                "title": title,
+                "turns": turns,
+                "dir": dir,
+            })
+        })
+        .collect();
+    let out = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string());
+    guard(ctx, &out)
+}
+
 /// One HTTP request for an API, not for a page a weaker model should read.
 pub fn http_request(ctx: &Ctx, args: &serde_json::Value) -> String {
     let url = args["url"].as_str().unwrap_or("");
@@ -2961,21 +3016,26 @@ fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
     crate::workers::agent_offer(ctx, role)
 }
 
-/// True when the current caller may spawn subagents/workers:
-/// - Depth 0 (top-level lead): may spawn subsystem sub-agents (`role: "orchestrator"`) or parallel workers.
-/// - Depth 1 with `role == "lead"` (a Triangle subsystem sub-agent): may spawn parallel workers (Depth 2).
-/// - Workers or Depth >= 2: cannot spawn further subagents (prevents runaway recursion & token burn).
+/// True when the current caller may spawn subagents/workers (strict 2-level: depth 0 only).
 pub(crate) fn can_spawn_subagents() -> bool {
-    let d = crate::agents::depth();
-    d == 0 || (d == 1 && crate::route::current_role() == "lead")
+    crate::agents::depth() == 0
+}
+
+fn sanitize_agent_name(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+        .take(32)
+        .collect()
 }
 
 /// Hands a goal to a named subagent. Runs asynchronously in the background by default (`wait: false`)
-/// so the orchestrator can keep working in parallel. Top-level leads may spawn subsystem orchestrators or
-/// workers; a depth-1 orchestrator sub-agent may spawn depth-2 workers (capped at depth 2).
+/// so the orchestrator can keep working in parallel. A subagent cannot spawn another subagent.
 pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !can_spawn_subagents() {
-        return "NOT started. A worker (or depth-2 agent) cannot spawn further subagents. Complete your assigned task list and report back to the orchestrator.".to_string();
+        return "NOT started. A subagent cannot spawn another subagent. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
     let name = args["name"].as_str().unwrap_or("");
     let goal = args["goal"].as_str().unwrap_or("");
@@ -3004,7 +3064,11 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !crate::agents::role_name_ok(&role_str) {
         return "NOT started. role is 2 to 32 lower case letters, digits, - or _.".to_string();
     }
-    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, name, &role_str) } else { explicit_model };
+    let clean_name = sanitize_agent_name(name);
+    if clean_name.is_empty() {
+        return "NOT started. The name is lower case letters, digits, - or _.".to_string();
+    }
+    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, &clean_name, &role_str) } else { explicit_model };
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
     if !role_purpose.is_empty() {
@@ -3012,7 +3076,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     }
     let full_goal = with_cortex(full_goal);
     let spec = crate::agents::Spec {
-        name: name.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_').collect(),
+        name: clean_name,
         role: role_str.clone(),
         thinking: thinking_str.clone(),
         goal: full_goal,
@@ -3027,9 +3091,6 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         trust_check: args["verify"].as_bool() != Some(true),
         ..crate::agents::Spec::default()
     };
-    if spec.name.is_empty() {
-        return "NOT started. The name is lower case letters, digits, - or _.".to_string();
-    }
     let wait = args["wait"].as_bool().unwrap_or(false);
     if wait {
         return match crate::agents::run(ctx, &spec) {
@@ -3147,7 +3208,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
 /// roles, goals, models. When one is wrong, none starts. The answer names each run id and the model that really runs.
 pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
     if !can_spawn_subagents() {
-        return "NOT started. A worker (or depth-2 agent) cannot spawn further subagents. Complete your assigned task list and report back to the orchestrator.".to_string();
+        return "NOT started. A subagent cannot spawn another subagent. Complete your assigned task list and report back to the orchestrator.".to_string();
     }
     let parsed_tasks: Option<Vec<serde_json::Value>> = match &args["tasks"] {
         serde_json::Value::Array(a) => Some(a.clone()),
@@ -3162,11 +3223,13 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
     if tasks.is_empty() || tasks.len() > 12 {
         return format!("NOT started. tasks holds 1 to 12 entries, got {}.", tasks.len());
     }
+    let default_thinking = "medium";
     let caller_depth = crate::agents::depth();
     let mut checked: Vec<(crate::agents::Spec, serde_json::Value)> = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
         let no = i + 1;
-        let name = task["name"].as_str().unwrap_or("").trim().to_string();
+        let raw_name = task["name"].as_str().unwrap_or("").trim();
+        let name = sanitize_agent_name(raw_name);
         if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
             return format!("NOT started. Task {} needs a name of 1 to 32 lower case letters, digits, - or _.", no);
         }
@@ -3187,6 +3250,10 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         if goal.len() < 3 {
             return format!("NOT started. Task {} ('{}') needs a goal of at least 3 characters.", no, name);
         }
+        let role_purpose = task["role_purpose"].as_str().or_else(|| task["purpose"].as_str()).unwrap_or("").trim();
+        if !role_purpose.is_empty() {
+            goal = format!("[Role '{}' purpose: {}]\n{}", role, role_purpose, goal);
+        }
         if let Some(folder) = task["worktree"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
             match agent_folder(ctx.root.parent().unwrap_or(&ctx.root), folder) {
                 Ok(path) => goal = format!("{}\n\nWork only in this folder and give it as cwd to every tool: {}", goal, path.display()),
@@ -3199,10 +3266,21 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
             return format!("{} (task {}, '{}')", e, no, name);
         }
+        let thinking = task["thinking"]
+            .as_str()
+            .or_else(|| task["effort"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_thinking)
+            .to_string();
+        let mcp: Vec<String> = task["mcp"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect())
+            .unwrap_or_default();
         let goal = with_cortex(goal);
         let spec = crate::agents::Spec {
-            name, role: role.to_string(), thinking: "medium".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
-            budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
+            name, role: role.to_string(), thinking, goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
+            budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp,
             trust_check: true, ..Default::default()
         };
         let shown = crate::agents::start_label(ctx, &spec).0;
@@ -3741,11 +3819,11 @@ mod tests {
     }
 
     #[test]
-    fn triangle_hierarchy_allows_depth1_orchestrator_to_spawn_workers_but_caps_at_depth2() {
+    fn subagent_spawning_stays_strictly_two_level() {
         assert!(can_spawn_subagents(), "depth 0 lead can spawn");
         crate::agents::with_depth(1, || {
             crate::route::with_role("lead", || {
-                assert!(can_spawn_subagents(), "depth 1 subsystem orchestrator (lead) can spawn parallel workers");
+                assert!(!can_spawn_subagents(), "depth 1 subagent cannot spawn further subagents");
             });
             crate::route::with_role("worker", || {
                 assert!(!can_spawn_subagents(), "depth 1 worker cannot spawn further subagents");
@@ -4665,5 +4743,37 @@ mod tests {
             .map(|(cmd, must)| format!("{cmd:?}: expected {}", if *must { "refused" } else { "pass" }))
             .collect();
         assert!(wrong.is_empty(), "gate_matrix_desktop_browser wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn sessions_list_returns_latest_15_compact_rows_and_ask_user_respects_ask_person() {
+        let dir = std::env::temp_dir().join(format!("penelope-sess-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        let long_title = "This is a very long session title that definitely exceeds sixty characters in length for truncation testing";
+        for i in 1..=18 {
+            crate::sessions::record(&ctx, &format!("s{:02}", i), &format!("{} #{}", long_title, i), i as u64, (10, 5)).unwrap();
+        }
+        let raw = sessions_list(&ctx, 0);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rows.len(), 15, "capped at 15 latest sessions");
+        assert_eq!(rows[0]["id"], "s18", "newest first");
+        assert_eq!(rows[0]["turns"], 18);
+        assert!(rows[0]["title"].as_str().unwrap().chars().count() <= 60);
+        assert!(raw.len() <= 2100, "compact JSON stays bounded even with 15 max-length titles: {} bytes", raw.len());
+
+        // ask_user_in: background subagent (depth > 0, no _ask_person) is blocked in BOTH branches
+        let q_new = serde_json::json!({"questions": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]});
+        let q_old = serde_json::json!({"question": "Which?", "options": ["A", "B"]});
+        crate::agents::with_depth(1, || {
+            assert!(ask_user_in(&ctx, &q_new, true).contains("Only the main turn"));
+            assert!(ask_user_in(&ctx, &q_old, true).contains("Only the main turn"));
+            // With _ask_person=true (interactive Blob), BOTH branches are allowed past the guard
+            ctx.cfg["_ask_person"] = serde_json::json!(true);
+            assert!(!ask_user_in(&ctx, &q_new, false).contains("Only the main turn"));
+            assert!(!ask_user_in(&ctx, &q_old, false).contains("Only the main turn"));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

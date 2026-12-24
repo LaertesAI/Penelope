@@ -619,6 +619,9 @@ pub fn shutdown() {
 
 /// The tools of one server. The plugin must be registered; `allow` is not needed to read the list.
 pub fn probe(ctx: &Ctx, server: &str) -> Result<Vec<ToolInfo>, String> {
+    if crate::agents::mcp_is_blocked(server) {
+        return Err(format!("NOT listed. MCP server '{}' is explicitly blocked for this agent.", server));
+    }
     if !crate::agents::mcp_allowed(server) {
         return Err(format!("NOT listed. This agent run may use the MCP servers: {}.", crate::agents::mcp_scope().unwrap_or_default().join(", ")));
     }
@@ -684,6 +687,9 @@ pub fn probe_once(ctx: &Ctx, server: &str) -> Result<Vec<ToolInfo>, String> {
 /// The full argument schema of one tool, asked from a Mitos server only when needed. The model reads it before
 /// `mcp_call`, because `mcp_servers` lists names and one sentence each.
 pub fn describe(ctx: &Ctx, server: &str, tool: &str) -> Result<String, String> {
+    if crate::agents::mcp_is_blocked(server) {
+        return Err(format!("NOT described. MCP server '{}' is explicitly blocked for this agent.", server));
+    }
     if !crate::agents::mcp_allowed(server) {
         return Err(format!("NOT described. This agent run may use the MCP servers: {}.", crate::agents::mcp_scope().unwrap_or_default().join(", ")));
     }
@@ -703,6 +709,9 @@ fn has_brief_property(tool: &Value) -> bool {
 
 /// Calls one tool of one plugin server. A denied plugin changes nothing.
 pub fn call(ctx: &Ctx, server: &str, tool: &str, args: &Value) -> Result<String, String> {
+    if crate::agents::mcp_is_blocked(server) {
+        return Err(format!("NOT called. MCP server '{}' is explicitly blocked for this agent.", server));
+    }
     if !crate::agents::mcp_allowed(server) {
         return Err(format!("NOT called. This agent run may use the MCP servers: {}. Ask the lead to pass {} in the mcp list of the agent.",
                            crate::agents::mcp_scope().unwrap_or_default().join(", "), server));
@@ -922,6 +931,9 @@ fn render_result(ctx: &Ctx, tool: &str, result: &Value) -> (String, bool) {
 /// `mitos/fetch` on a server that announced attachments: the range of one attachment it issued. A server without
 /// the announcement is not asked.
 pub fn fetch_attachment(ctx: &Ctx, server: &str, params: &Value) -> Result<Value, String> {
+    if crate::agents::mcp_is_blocked(server) {
+        return Err(format!("NOT fetched. MCP server '{}' is explicitly blocked for this agent.", server));
+    }
     if !crate::agents::mcp_allowed(server) {
         return Err(format!("NOT fetched. This agent run may not use the MCP server {}.", server));
     }
@@ -1838,6 +1850,32 @@ for line in sys.stdin:
         assert!(res.contains("\"is_dict\":true") || res.contains("\"is_dict\": true"), "null args must normalize to object: {}", res);
 
         shutdown_one(&ctx, "pag");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_blocked_always_beats_mcp_allow_and_empty_allowlist() {
+        let dir = temp("mcp-block");
+        let ctx = crate::config::load(&dir.join(".penelope"));
+
+        // 1. Blocklist rejects even when allowlist is empty (allow-all).
+        crate::agents::with_mcp_block(&["danger".to_string()], || {
+            assert!(!crate::agents::mcp_allowed("danger"));
+            assert!(crate::agents::mcp_allowed("safe"));
+            let err = call(&ctx, "danger", "run", &json!({})).unwrap_err();
+            assert!(err.contains("explicitly blocked"), "got: {}", err);
+        });
+
+        // 2. Blocklist ALWAYS wins even when the exact same server is also in the allowlist!
+        crate::agents::with_mcp_scope(&["danger".to_string(), "safe".to_string()], || {
+            crate::agents::with_mcp_block(&["danger".to_string()], || {
+                assert!(!crate::agents::mcp_allowed("danger"), "blocklist must override allowlist");
+                assert!(crate::agents::mcp_allowed("safe"));
+                let err = probe(&ctx, "danger").unwrap_err();
+                assert!(err.contains("explicitly blocked"), "got: {}", err);
+            });
+        });
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

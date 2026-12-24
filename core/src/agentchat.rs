@@ -553,6 +553,13 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
     if let Some(note) = ctx.cfg["_host_note"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
         s.push_str(&format!("From the window of the person:\n{}\n", note));
     }
+    if let Some(entry) = crate::agents::entry(ctx, &spec.name) {
+        let email = entry["email"].as_str().unwrap_or("").trim();
+        let mail_access = entry["mail_access"].as_str().unwrap_or("none").trim();
+        if !email.is_empty() {
+            s.push_str(&format!("Assigned email: {} (mail_access: {}).\n", email, mail_access));
+        }
+    }
     for t in &teams {
         let mates: Vec<String> = crate::teams::members(ctx, t).into_iter().filter(|m| *m != spec.name).collect();
         s.push_str(&format!("You are in team {} with {}. The team chat costs every member tokens: write telegraphic lines of at most 25 words, no greetings, one fact per message, paths instead of pasted text. \
@@ -755,10 +762,13 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
         scoped.cfg["_ask_person"] = json!(false);
     }
     let ctx = &scoped;
+    let ask_person = person && ctx.cfg["_ask_person"].as_bool() == Some(true);
     crate::ask::with_origin(&turn_origin(&crate::ask::origin(), name), || {
         crate::route::with_screen(screen, || {
             crate::route::with_web_grants(allow_search, allow_visit, || {
-                run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+                crate::route::with_ask_person(ask_person, || {
+                    run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+                })
             })
         })
     })
@@ -817,6 +827,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let _policy = crate::policy::enter(ctx);
     let _actor = crate::cursor::enter(crate::cursor::Actor::agent(name, display));
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
+    let _mcp_block = crate::agents::mcp_block_guard(&spec.mcp_blocked);
     let _depth = crate::agents::depth_guard();
     let (blob_ws_primary, blob_ws_extra) = crate::agents::workspace_scope(ctx, name)
         .unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new()));
@@ -1906,6 +1917,31 @@ pub fn tool_note(ctx: &Ctx, a: &Value) -> Result<String, String> {
 /// `agent_configure`: safely updates an existing Blob's default model, thinking depth, role, budget, steps, or goal.
 /// Security switches (`permissions`, `user_desktop`) are never touched here.
 pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
+    match crate::ask::confirm_here(ctx) {
+        Some(ask) => tool_configure_with(ctx, a, &*ask),
+        None => tool_configure_with(ctx, a, &|_| crate::ask::Reply::Nobody),
+    }
+}
+
+/// What this call would allow the agent that it may not do today: logins of the vault, MCP servers, mail. A model that
+/// reads a web page may be talked into asking for them, so only the person's yes widens these. Narrowing needs no yes.
+fn wider_rights(ctx: &Ctx, name: &str, before: &crate::agents::Spec, after: &crate::agents::Spec, mail: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let had = |list: &[String], x: &str| list.iter().any(|s| s == x || s == "*");
+    let sites: Vec<&str> = after.vault_sites.iter().map(String::as_str).filter(|s| !had(&before.vault_sites, s)).collect();
+    if !sites.is_empty() { out.push(format!("logins of the vault: {}", if sites.contains(&"*") { "all sites".to_string() } else { sites.join(", ") })); }
+    // An empty allowlist means every server.
+    if !before.mcp.is_empty() {
+        let more: Vec<&str> = after.mcp.iter().map(String::as_str).filter(|s| !had(&before.mcp, s)).collect();
+        if after.mcp.is_empty() { out.push("MCP servers: all".to_string()) } else if !more.is_empty() { out.push(format!("MCP servers: {}", more.join(", "))) }
+    }
+    let freed: Vec<&str> = before.mcp_blocked.iter().map(String::as_str).filter(|s| !after.mcp_blocked.iter().any(|x| x == s)).collect();
+    if !freed.is_empty() { out.push(format!("MCP servers no longer blocked: {}", freed.join(", "))); }
+    if mail == Some("ask") && crate::agents::mail_access(ctx, name) == "none" { out.push("mail, with a question before each send".to_string()); }
+    out
+}
+
+fn tool_configure_with(ctx: &Ctx, a: &Value, ask: &dyn Fn(&[crate::ask::Question]) -> crate::ask::Reply) -> Result<String, String> {
     let actor = crate::cursor::current();
     if actor.kind == "agent" {
         return Err("NOT called. An agent cannot reconfigure agents. Use a session or orchestrator.".to_string());
@@ -1915,6 +1951,7 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
         return Err("NOT configured. name is required.".to_string());
     }
     let mut spec = crate::agents::load(ctx, &name).ok_or_else(|| format!("NOT configured. No stored agent '{}'.", name))?;
+    let before = spec.clone();
     if let Some(m) = a["model"].as_str() {
         spec.model = m.trim().chars().take(80).collect();
     }
@@ -1942,7 +1979,84 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
     if let Some(st) = a["max_steps"].as_u64() {
         spec.max_steps = st.clamp(2, 200) as usize;
     }
+    if let Some(arr) = a["mcp"].as_array() {
+        spec.mcp = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(32)
+            .collect();
+    }
+    if let Some(arr) = a["mcp_blocked"].as_array() {
+        spec.mcp_blocked = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(32)
+            .collect();
+    }
+    let mail_access_arg = if let Some(raw) = a["mail_access"].as_str() {
+        let m = raw.trim().to_lowercase();
+        if !matches!(m.as_str(), "none" | "ask") {
+            return Err("NOT configured. mail_access is none or ask. Only the person sets allow.".to_string());
+        }
+        Some(m)
+    } else {
+        None
+    };
+    let email_arg = if let Some(raw) = a["email"].as_str() {
+        let e = raw.trim();
+        if !e.is_empty() && (!e.contains('@') || e.len() > 120) {
+            return Err("NOT configured. email is invalid.".to_string());
+        }
+        Some(e.to_string())
+    } else {
+        None
+    };
+    let vault_sites_arg: Option<Vec<String>> = a["vault_sites"].as_array().map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .take(64)
+            .collect()
+    });
+    if let Some(ref sites) = vault_sites_arg {
+        for s in sites {
+            if s != "*" && !crate::vault::valid_slug(s) {
+                return Err(format!("NOT configured. Invalid vault site slug '{}'.", s));
+            }
+        }
+        spec.vault_sites = sites.clone();
+    }
+    let wider = wider_rights(ctx, &name, &before, &spec, mail_access_arg.as_deref());
+    if !wider.is_empty() && actor.kind != "person" {
+        let opt = |l: &str, d: &str| crate::ask::Opt { label: l.to_string(), description: d.to_string() };
+        let q = crate::ask::Question::plain(format!("Allow ${} more: {}?", name, wider.join("; ")), "Rights".to_string(),
+            vec![opt("Allow", "the agent keeps it until you take it back"), opt("Deny", "nothing changes")], false, false);
+        let yes = matches!(ask(&[q]), crate::ask::Reply::Answers(list) if list.first().map(|x| x.labels == ["Allow"]).unwrap_or(false));
+        if !yes {
+            return Err(format!("NOT configured, nothing changed. ${} would get {}, and only the person's yes allows that (settings of the agent). The other fields go through without these.", name, wider.join("; ")));
+        }
+    }
     crate::agents::save(ctx, &spec)?;
+    if let Some(ref sites) = vault_sites_arg {
+        crate::agents::set_vault_sites(ctx, &name, sites)?;
+    }
+    if email_arg.is_some() || mail_access_arg.is_some() {
+        crate::agents::set_mail_config(ctx, &name, email_arg.as_deref(), mail_access_arg.as_deref())?;
+    }
+    if let Some(ws) = a["workspace_dir"].as_str() {
+        crate::agents::set_workspace(ctx, &name, ws.trim(), None)?;
+    }
+    if a["allow_web_search"].is_boolean() || a["allow_web_visit"].is_boolean() {
+        let (cur_s, cur_v) = crate::agents::web_permissions(ctx, &name);
+        let new_s = a["allow_web_search"].as_bool().unwrap_or(cur_s);
+        let new_v = a["allow_web_visit"].as_bool().unwrap_or(cur_v);
+        crate::agents::set_web_permissions(ctx, &name, new_s, new_v)?;
+    }
     if !spec.goal.is_empty() {
         let mem_path = agent_dir(ctx, &name).join("memory.md");
         if let Some(dir) = mem_path.parent() {
@@ -3653,5 +3767,60 @@ mod tests {
         record_spend_on_day(&agent_dir(&ctx, "kai"), "lifetime", 0.25, "2026-12-24");
         record_spend_on_day(&agent_dir(&ctx, "kai"), "daily", 0.25, "2026-12-24");
         assert_eq!(total_spend(&ctx, "kai"), Some(0.5));
+    }
+
+    #[test]
+    fn configure_extends_blob_fields_blocks_mail_allow_and_injects_email_in_prompt() {
+        let dir = std::env::temp_dir().join(format!("penelope-cfg-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let ws = dir.join("custom-ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let spec = crate::agents::Spec { name: "nova".into(), role: "worker".into(), ..Default::default() };
+        crate::agents::save(&ctx, &spec).unwrap();
+
+        // mail_access="allow" is strictly refused from LLM
+        let err = tool_configure(&ctx, &json!({"name": "nova", "mail_access": "allow"})).unwrap_err();
+        assert!(err.contains("Only the person sets allow"), "{}", err);
+
+        // Logins and mail need the person's yes: nobody there or a no changes nothing.
+        let more = json!({"name": "nova", "thinking": "low", "vault_sites": ["github"], "mail_access": "ask"});
+        let err = tool_configure_with(&ctx, &more, &|_| crate::ask::Reply::Nobody).unwrap_err();
+        assert!(err.contains("nothing changed") && err.contains("github") && err.contains("mail"), "{}", err);
+        assert!(tool_configure_with(&ctx, &more, &|_| crate::ask::Reply::Answers(vec![crate::ask::Answer::chosen("Deny")])).is_err());
+        assert!(crate::agents::load(&ctx, "nova").unwrap().vault_sites.is_empty());
+        assert_ne!(crate::agents::load(&ctx, "nova").unwrap().thinking, "low");
+        // Taking away needs no question.
+        tool_configure_with(&ctx, &json!({"name": "nova", "mcp": ["github", "slack"]}), &|_| panic!("asked")).unwrap();
+
+        // All extended fields update cleanly
+        let yes = |q: &[crate::ask::Question]| { assert!(q[0].question.contains("github"), "{}", q[0].question); crate::ask::Reply::Answers(vec![crate::ask::Answer::chosen("Allow")]) };
+        tool_configure_with(&ctx, &json!({
+            "name": "nova",
+            "workspace_dir": ws.to_string_lossy(),
+            "email": "nova@example.com",
+            "mail_access": "ask",
+            "mcp": ["github", "slack"],
+            "mcp_blocked": ["slack"],
+            "vault_sites": ["github"],
+            "allow_web_search": true,
+            "allow_web_visit": true
+        }), &yes).unwrap();
+        // The block comes off only with a yes, the way back needs none.
+        assert!(tool_configure_with(&ctx, &json!({"name": "nova", "mcp_blocked": []}), &|_| crate::ask::Reply::Nobody).is_err());
+        tool_configure_with(&ctx, &json!({"name": "nova", "vault_sites": []}), &|_| panic!("asked")).unwrap();
+        tool_configure_with(&ctx, &json!({"name": "nova", "vault_sites": ["github"]}), &yes).unwrap();
+
+        let loaded = crate::agents::load(&ctx, "nova").unwrap();
+        assert_eq!(loaded.mcp, vec!["github".to_string(), "slack".to_string()]);
+        assert_eq!(loaded.mcp_blocked, vec!["slack".to_string()]);
+        assert_eq!(loaded.vault_sites, vec!["github".to_string()]);
+        assert_eq!(crate::agents::web_permissions(&ctx, "nova"), (true, true));
+
+        let prompt = system_prompt(&ctx, &loaded, "worker");
+        assert!(prompt.contains("Assigned email: nova@example.com (mail_access: ask)."), "{}", prompt);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

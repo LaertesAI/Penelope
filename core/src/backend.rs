@@ -2226,6 +2226,12 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let repeat_calls = std::cell::Cell::new(0usize);
         let screen_called = std::cell::Cell::new(false);
         let emitted_usage = std::cell::Cell::new((0u64, 0u64, 0u64));
+        let pending_usage: std::cell::RefCell<Option<Event>> = std::cell::RefCell::new(None);
+        let flush_pending_usage = || {
+            if let Some(ev) = pending_usage.borrow_mut().take() {
+                (*events.borrow_mut())(ev);
+            }
+        };
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
             &mut |u| {
                 let totals = (u.tokens_in, u.cached, u.tokens_out);
@@ -2239,7 +2245,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                     let turn_cached = u.cached;
                     let turn_out = u.tokens_out;
                     let session = turn_in.saturating_add(turn_out);
-                    (*events.borrow_mut())(Event::Usage {
+                    *pending_usage.borrow_mut() = Some(Event::Usage {
                         context: step_context,
                         output: step_output,
                         session,
@@ -2252,7 +2258,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 }
                 crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base)
             },          // the budgets stop the loop inside the call that crosses them
-            &mut || stop.as_mut().and_then(|s| s.after_round()),
+            &mut || {
+                flush_pending_usage();
+                stop.as_mut().and_then(|s| s.after_round())
+            },
             &mut |call| {
                 let _call = crate::agentlive::call_begin(ctx, &call.id);
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
@@ -2386,6 +2395,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let (Ok(answer), true) = (&out, drawn.get()) {
             (*events.borrow_mut())(Event::Text(answer.clone()));
         }
+        flush_pending_usage();
         self.history = history;
         self.read_cache = read_cache.into_inner();
         self.screen_used |= screen_called.get();
@@ -4546,6 +4556,46 @@ done
         for name in ["triangle_build", "agents_spawn", "agent_replies", "scout", "scouts", "multi_edit", "run_detail"] {
             assert!(core.iter().any(|c| c == name), "missing {} in {:?}", name, core);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_usage_live_fields_and_backwards_compat_and_http_streaming() {
+        // Backwards-compat: when the 5 new fields are 0, they are omitted from serialized JSON.
+        let legacy = Event::Usage { context: 100, output: 10, session: 110, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 };
+        let lv = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(lv, json!({"type": "usage", "data": {"context": 100, "output": 10, "session": 110}}));
+
+        // Non-zero live fields are serialized accurately.
+        let live = Event::Usage { context: 500, output: 25, session: 175, input: 150, cached: 350, turn_in: 150, turn_cached: 350, turn_out: 25 };
+        let jv = serde_json::to_value(&live).unwrap();
+        assert_eq!(jv["data"]["input"], 150);
+        assert_eq!(jv["data"]["cached"], 350);
+        assert_eq!(jv["data"]["turn_in"], 150);
+        assert_eq!(jv["data"]["turn_cached"], 350);
+        assert_eq!(jv["data"]["turn_out"], 25);
+
+        // HTTP API streaming path emits live Event::Usage after each round with cached & turn totals.
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (addr, _seen) = crate::llm::fake::serve(vec![(200, sse.to_string())]);
+        let dir = std::env::temp_dir().join(format!("penelope-http-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["main"] = json!({"kind": "openai", "model": "gpt-test", "base_url": addr, "api_key_env": ""});
+        let mut chat = Chat::new();
+        let mut events: Vec<Event> = Vec::new();
+        let ans = chat.turn_api(&ctx, "hello", "", "", &mut |e| events.push(e)).unwrap();
+        assert_eq!(ans, "hi");
+        let usages: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::Usage { context, output, session, input, cached, turn_in, turn_cached, turn_out } =>
+                Some((*context, *output, *session, *input, *cached, *turn_in, *turn_cached, *turn_out)),
+            _ => None,
+        }).collect();
+        assert_eq!(usages, vec![(400, 30, 130, 100, 300, 100, 300, 30)], "got {:?}", usages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

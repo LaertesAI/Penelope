@@ -655,4 +655,25 @@ mod tests {
         assert!((total_eur(&ctx) - 3.02).abs() < 1e-9, "got {}", total_eur(&ctx));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn euro_for_cached_matches_row_eur_with_cache_read_factor() {
+        let dir = std::env::temp_dir().join(format!("penelope-cost-cached-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["eur_per_usd"] = json!(1.0);
+        // claude-opus-5-6 has input=4.0, output=20.0 (or config table price), cache_read_factor=0.05
+        let (i, o) = price(&ctx, "claude-opus-5-6").unwrap();
+        let expected = (1_000_000.0 * i + 500_000.0 * o + 2_000_000.0 * i * 0.05) / 1_000_000.0;
+        let got = euro_for_cached(&ctx, "claude-opus-5-6", 1_000_000, 500_000, 2_000_000);
+        assert!((got - expected).abs() < 1e-9, "expected {}, got {}", expected, got);
+        // Custom cache_read_factor override
+        ctx.cfg["cache_read_factor"] = json!(0.25);
+        let expected_custom = (1_000_000.0 * i + 2_000_000.0 * i * 0.25) / 1_000_000.0;
+        let got_custom = euro_for_cached(&ctx, "claude-opus-5-6", 1_000_000, 0, 2_000_000);
+        assert!((got_custom - expected_custom).abs() < 1e-9, "expected {}, got {}", expected_custom, got_custom);
+        // Unpriced model returns 0.0
+        assert_eq!(euro_for_cached(&ctx, "unknown-unpriced-xyz", 1000, 500, 2000), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
