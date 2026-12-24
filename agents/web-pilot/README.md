@@ -5,7 +5,7 @@ Browser-driving Blob that operates websites through ScreenCodec (persistent embe
 The browser window is visible when the agent has `vault_sites`, `browser_mode` is `embedded` and a display is there, so you can sign in yourself. `"browser_show": false` in the agent file keeps it headless.
 
 ```bash
-penelope agents add agents/web-pilot --desktop   # requests a virtual desktop; PC capacity check decides
+penelope agents add agents/web-pilot --desktop --vault   # requests a virtual desktop (PC capacity check decides) and allows the vault sites of the file
 penelope vault add x-renelaertes --url https://x.com --username @renelaertes
 penelope agents chat web-pilot "Erstelle einen X-Post-Entwurf mit dem letzten Benchmark aus docs/bench/"
 ```

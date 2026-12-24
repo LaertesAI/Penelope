@@ -5,7 +5,7 @@ Browser-Blob für Webseiten-Workflows über ScreenCodec (eingebautes persistente
 Das Browserfenster ist sichtbar, wenn der Agent `vault_sites` hat, `browser_mode` `embedded` ist und ein Bildschirm da ist, damit du dich selbst anmelden kannst. `"browser_show": false` in der Agent-Datei lässt es unsichtbar.
 
 ```bash
-penelope agents add agents/web-pilot --desktop   # fragt den virtuellen Desktop an; Kapazitätstest entscheidet
+penelope agents add agents/web-pilot --desktop --vault   # fragt den virtuellen Desktop an (Kapazitätstest entscheidet) und erlaubt die vault_sites der Datei
 penelope vault add x-renelaertes --url https://x.com --username @renelaertes
 penelope agents chat web-pilot "Erstelle einen X-Post-Entwurf mit dem letzten Benchmark aus docs/bench/"
 ```
