@@ -64,6 +64,33 @@ pub fn mcp_blocked_list() -> Option<Vec<String>> {
     MCP_BLOCK.with(|m| m.borrow().clone())
 }
 
+/// The `tools` list of the Blob this settings copy works for (`_blob_tools`; no list: the tools of the role). A Blob
+/// can always ask the person where its role has `ask_user`.
+pub fn blob_tool_allowed(ctx: &Ctx, tool: &str) -> bool {
+    match ctx.cfg["_blob_tools"].as_array() {
+        Some(list) => tool == "ask_user" || list.iter().any(|t| t.as_str() == Some(tool) || t.as_str() == Some("*")),
+        None => true,
+    }
+}
+
+/// The variable that hands the tool list of a Blob to the tool server of its claude command.
+const BLOB_TOOLS_ENV: &str = "PENELOPE_BLOB_TOOLS";
+
+/// The settings of a tool server with the list from `BLOB_TOOLS_ENV`. A value that cannot be read allows no tool.
+pub(crate) fn with_blob_tools_env(ctx: &Ctx, raw: Option<String>) -> Ctx {
+    let mut scoped = ctx.clone();
+    if let Some(raw) = raw {
+        scoped.cfg["_blob_tools"] = json!(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default());
+    }
+    scoped
+}
+
+pub(crate) fn hydrate_blob_tools(ctx: &Ctx) -> Ctx {
+    let raw = std::env::var_os(BLOB_TOOLS_ENV).map(|v| v.to_string_lossy().into_owned());
+    std::env::remove_var(BLOB_TOOLS_ENV);
+    with_blob_tools_env(ctx, raw)
+}
+
 /// The depth of the run that started this process: the tool server of a claude step gets it with its environment.
 const DEPTH_ENV: &str = "PENELOPE_DEPTH";
 fn outer_depth() -> usize {
@@ -2412,6 +2439,9 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
             env["PENELOPE_MCP_BLOCK"] = json!(s);
         }
     }
+    if let Some(list) = ctx.cfg["_blob_tools"].as_array() {
+        env[BLOB_TOOLS_ENV] = json!(json!(list).to_string());
+    }
     if let Some(scope) = crate::files::active_blob_scope() {
         env["PENELOPE_BLOB_WORKSPACE"] = json!(scope.primary.to_string_lossy().to_string());
         if !scope.extra.is_empty() {
@@ -2478,7 +2508,7 @@ pub(crate) fn claude_live(ctx: &Ctx, system: &str, text: &str, role: &'static st
     use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
     let mut env = claude_env(ctx, role);
-    let mut allowed: Vec<String> = crate::route::allowed_for(role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
+    let mut allowed: Vec<String> = crate::route::allowed_for(role).iter().filter(|t| blob_tool_allowed(ctx, t)).map(|t| format!("mcp__penelope__{}", t)).collect();
     // The same short tool list as in the chat. The full list is about 65,000 bytes in every new process.
     let list = crate::calibrate::with_default_tool_list(model, allowed.len())["tool_list"].as_str().unwrap_or("full").to_string();
     let mut hint = "";
@@ -2744,6 +2774,13 @@ fn run_plan(
     if spec.goal.trim().is_empty() {
         return Err(format!("NOT run. ${} has no goal for a plan. Talk to it instead: penelope agents chat {} \"what to do\".", spec.name, spec.name));
     }
+    // A stored Blob with a tool list keeps it in a plan run. A run it starts itself inherits the list.
+    let mut limited;
+    let ctx = if spec.tools.is_empty() { ctx } else {
+        limited = ctx.clone();
+        limited.cfg["_blob_tools"] = json!(spec.tools);
+        &limited
+    };
     // A model the call names is resolved before anything starts; an unknown one is an error, not a silent change.
     let forced: Option<Value> = if spec.model.trim().is_empty() { None } else { Some(agent_model(ctx, &spec.model)?) };
     // Only a new top-level run clears the crew list; a subagent never does.

@@ -84,6 +84,7 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
                     && !crate::permissions::denied(ctx, name)
                     && in_mode
                     && crate::agentchat::tool_visible(ctx, role, name)
+                    && crate::agents::blob_tool_allowed(ctx, name)
             })
             .collect(),
     )
@@ -1190,6 +1191,8 @@ pub fn serve(ctx: &Ctx) {
     crate::claudecli::watch_owner();
     crate::agentlive::process_run();
     let _blob_guards = hydrate_blob_env();
+    let limited = crate::agents::hydrate_blob_tools(ctx);
+    let ctx = &limited;
     // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
     if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
         if !path.trim().is_empty() {

@@ -670,12 +670,13 @@ fn read_spend_record(path: &std::path::Path, today: &str) -> SpendRecord {
             };
             return SpendRecord { total, daily };
         }
+        // A plain number is what a lifetime period wrote: it names no day, so nothing of it is spent today.
         if let Some(n) = v.as_f64() {
-            return SpendRecord { total: n, daily: n };
+            return SpendRecord { total: n, daily: 0.0 };
         }
     }
     if let Ok(n) = trimmed.parse::<f64>() {
-        return SpendRecord { total: n, daily: n };
+        return SpendRecord { total: n, daily: 0.0 };
     }
     SpendRecord { total: 0.0, daily: 0.0 }
 }
@@ -838,6 +839,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     c.cfg["_session"] = json!(session.clone());
     c.cfg["_grant_session"] = Value::Null;          // an agent is a chat of its own, also when another agent starts it
     c.cfg["_agent"] = json!(name);
+    // Its own list, or none: the tools of the role.
+    c.cfg["_blob_tools"] = if spec.tools.is_empty() { Value::Null } else { json!(spec.tools) };
     let _ = crate::handles::seal_vault(&c);
     crate::gates::begin_turn();
     crate::recorder::begin_turn(&c, text);
@@ -885,7 +888,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 // and answers simple things itself. The fixed chain (worker, review, second worker) took the task away
                 // from the model that knows this conversation.
                 TriangleDispatchTarget::TelemachLtpV2 if !crate::triangle::swift::planned(&c) || decision.using_cloud_fallback => {}
-                TriangleDispatchTarget::TelemachLtpV2 if !has_override && decision.active_telemach_cfg.is_some() => {
+                TriangleDispatchTarget::TelemachLtpV2 if !has_override && decision.active_telemach_cfg.is_some() && crate::agents::blob_tool_allowed(&c, "triangle_build") => {
                     if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                         let mut tri_ctx = c.clone();
                         tri_ctx.cfg["triangle"]["slots"]["orchestrator"] = base_model.clone();
@@ -1046,7 +1049,8 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         let configured = !spec.tools.is_empty()
             || ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()).is_some();
         let mut lean_shape: Option<Vec<String>> = None;
-        if let Some(only) = tool_filter_for(ctx, &spec.tools, person, screen) {
+        if let Some(mut only) = tool_filter_for(ctx, &spec.tools, person, screen) {
+            if !spec.tools.is_empty() { only.push("ask_user".to_string()); }
             if configured || lean_index_model(&active_model, &only).is_none() {
                 full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
             } else {
@@ -1924,9 +1928,10 @@ pub fn tool_configure(ctx: &Ctx, a: &Value) -> Result<String, String> {
     }
 }
 
-/// What this call would allow the agent that it may not do today: logins of the vault, MCP servers, mail. A model that
-/// reads a web page may be talked into asking for them, so only the person's yes widens these. Narrowing needs no yes.
-fn wider_rights(ctx: &Ctx, name: &str, before: &crate::agents::Spec, after: &crate::agents::Spec, mail: Option<&str>) -> Vec<String> {
+/// What this call would allow the agent that it may not do today: logins of the vault, MCP servers, mail, the web, a
+/// folder outside the project, a role with more tools, more money or steps. A model that reads a web page may be talked
+/// into asking for them, so only the person's yes widens these. Narrowing needs no yes.
+fn wider_rights(ctx: &Ctx, name: &str, before: &crate::agents::Spec, after: &crate::agents::Spec, mail: Option<&str>, a: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let had = |list: &[String], x: &str| list.iter().any(|s| s == x || s == "*");
     let sites: Vec<&str> = after.vault_sites.iter().map(String::as_str).filter(|s| !had(&before.vault_sites, s)).collect();
@@ -1939,6 +1944,23 @@ fn wider_rights(ctx: &Ctx, name: &str, before: &crate::agents::Spec, after: &cra
     let freed: Vec<&str> = before.mcp_blocked.iter().map(String::as_str).filter(|s| !after.mcp_blocked.iter().any(|x| x == s)).collect();
     if !freed.is_empty() { out.push(format!("MCP servers no longer blocked: {}", freed.join(", "))); }
     if mail == Some("ask") && crate::agents::mail_access(ctx, name) == "none" { out.push("mail, with a question before each send".to_string()); }
+    let (search, visit) = crate::agents::web_permissions(ctx, name);
+    if a["allow_web_search"].as_bool() == Some(true) && !search { out.push("web search".to_string()); }
+    if a["allow_web_visit"].as_bool() == Some(true) && !visit { out.push("visits to web pages".to_string()); }
+    if let Some(dir) = a["workspace_dir"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+        let real = |p: &std::path::Path| crate::files::real_target(p);
+        let new = real(&crate::files::resolve(dir, ""));
+        let project = real(&crate::config::workspace_root(ctx));
+        // A session started in the home folder or above it has no project to stay inside.
+        let is_project = !real(std::path::Path::new(&crate::platform::home_str())).starts_with(&project);
+        let same = crate::agents::entry(ctx, name).and_then(|e| e["workspace_dir"].as_str().map(|d| real(std::path::Path::new(d)) == new)).unwrap_or(false);
+        if !same && !(is_project && new.starts_with(&project)) { out.push(format!("the folder {}", new.display())); }
+    }
+    let tools = crate::route::allowed_for(step_role(&before.role));
+    if crate::route::allowed_for(step_role(&after.role)).iter().any(|t| !tools.contains(t)) { out.push(format!("the tools of the role {}", after.role)); }
+    // A budget of 0 is no limit.
+    if before.budget_eur > 0.0 && (after.budget_eur > before.budget_eur || after.budget_eur <= 0.0) { out.push(format!("a budget of {:.2} EUR", after.budget_eur)); }
+    if after.max_steps > before.max_steps { out.push(format!("{} steps", after.max_steps)); }
     out
 }
 
@@ -2032,7 +2054,7 @@ fn tool_configure_with(ctx: &Ctx, a: &Value, ask: &dyn Fn(&[crate::ask::Question
         }
         spec.vault_sites = sites.clone();
     }
-    let wider = wider_rights(ctx, &name, &before, &spec, mail_access_arg.as_deref());
+    let wider = wider_rights(ctx, &name, &before, &spec, mail_access_arg.as_deref(), a);
     if !wider.is_empty() && actor.kind != "person" {
         let opt = |l: &str, d: &str| crate::ask::Opt { label: l.to_string(), description: d.to_string() };
         let q = crate::ask::Question::plain(format!("Allow ${} more: {}?", name, wider.join("; ")), "Rights".to_string(),
@@ -3778,6 +3800,98 @@ mod tests {
         assert_eq!(turn_origin("", "kai"), "blob:kai");
         assert_eq!(turn_origin("blob:lea", "kai"), "blob:kai");
         assert_eq!(turn_origin("chat-3", "kai"), "chat-3");
+    }
+
+    #[test]
+    fn a_lifetime_amount_does_not_count_as_spent_today() {
+        let dir = std::env::temp_dir().join(format!("penelope-lifetime-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("spent.json"), "5.000000").unwrap();
+        assert_eq!(spent_for_period_on_day(&dir, "daily", "2026-12-24"), 0.0);
+        assert_eq!(spent_for_period_on_day(&dir, "lifetime", "2026-12-24"), 5.0);
+        record_spend_on_day(&dir, "daily", 1.0, "2026-12-24");
+        assert_eq!(spent_for_period_on_day(&dir, "daily", "2026-12-24"), 1.0);
+        assert_eq!(spent_for_period_on_day(&dir, "lifetime", "2026-12-24"), 6.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_asks_before_it_widens_what_a_blob_reaches() {
+        let dir = std::env::temp_dir().join(format!("penelope-wider-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project/sub")).unwrap();
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let ctx = crate::config::load(&dir.join("project/.penelope"));
+        let spec = crate::agents::Spec { name: "nova".into(), role: "judge".into(), budget_eur: 2.0, max_steps: 12, ..Default::default() };
+        crate::agents::save(&ctx, &spec).unwrap();
+        for wider in [json!({"workspace_dir": dir.join("elsewhere")}), json!({"allow_web_search": true}), json!({"allow_web_visit": true}),
+                      json!({"role": "worker"}), json!({"role": "lead"}), json!({"budget_eur": 3.0}), json!({"max_steps": 100})] {
+            let mut call = wider.clone();
+            call["name"] = json!("nova");
+            let said = tool_configure_with(&ctx, &call, &|_| crate::ask::Reply::Nobody);
+            assert!(said.is_err(), "{wider} needs a yes: {said:?}");
+        }
+        let entry = crate::agents::entry(&ctx, "nova").unwrap();
+        assert_eq!((entry["role"].as_str(), entry["budget_eur"].as_f64()), (Some("judge"), Some(2.0)), "nothing changed");
+        tool_configure_with(&ctx, &json!({"name": "nova", "workspace_dir": dir.join("project/sub"), "budget_eur": 1.0, "max_steps": 8,
+            "allow_web_search": false}), &|_| panic!("asked")).unwrap();
+        tool_configure_with(&ctx, &json!({"name": "nova", "workspace_dir": ""}), &|_| panic!("asked")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tool_list_of_a_blob_holds_in_every_dispatch() {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["edit_policy"] = json!("all");
+        ctx.cfg["run_policy"] = json!("all");
+        ctx.cfg["_blob_tools"] = json!(["edit", "write"]);
+        let cwd = dir.to_string_lossy().to_string();
+        let call = |name: &str, args: Value| crate::tools::dispatch_retry(&ctx, "lead", name, &args);
+        let (said, ok) = call("run", json!({"command": "touch ran", "cwd": cwd}));
+        assert!(!ok && said.starts_with("NOT called"), "{said}");
+        let (said, _) = call("write", json!({"path": dir.join("a.txt"), "text": "x\n", "then": "touch ran", "cwd": cwd}));
+        assert!(said.starts_with("done") && said.contains("NOT called"), "{said}");
+        assert!(!dir.join("ran").exists());
+        let specs = crate::mcp::tool_specs_for(&ctx, "lead");
+        let names: Vec<&str> = specs.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.iter().all(|n| ["edit", "write", "ask_user"].contains(n)) && names.contains(&"write"), "{names:?}");
+        // A list that cannot be read allows no tool.
+        let closed = crate::agents::with_blob_tools_env(&ctx, Some("not json".into()));
+        assert!(!crate::agents::blob_tool_allowed(&closed, "write") && crate::agents::blob_tool_allowed(&closed, "ask_user"));
+        let same = crate::agents::with_blob_tools_env(&ctx, None);
+        assert!(crate::agents::blob_tool_allowed(&same, "write"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_on_the_claude_command_gets_only_its_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-blob-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/args.log\"\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{}}'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        ctx.cfg["roles"]["lead"] = json!({"kind": "claude-cli", "model": "haiku"});
+        let spec = crate::agents::Spec { name: "kai".into(), role: "lead".into(), tools: vec!["screen".into(), "vault_read".into()], verify: false, ..Default::default() };
+        crate::agents::save(&ctx, &spec).unwrap();
+        send_message(&ctx, "kai", "hi", None, &mut |_| {}).unwrap();
+        let log = fs::read_to_string(dir.join("args.log")).unwrap();
+        let mut lines = log.lines();
+        lines.find(|l| *l == "--allowedTools").unwrap();
+        let allowed = lines.next().unwrap();
+        assert!(allowed.contains("mcp__penelope__vault_read"), "{allowed}");
+        for tool in ["__run", "__write", "__edit"] {
+            assert!(!allowed.split(',').any(|a| a.ends_with(tool)), "{tool} in {allowed}");
+        }
+        assert!(log.contains("PENELOPE_BLOB_TOOLS"), "the tool server gets the list");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

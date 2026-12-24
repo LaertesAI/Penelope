@@ -1229,6 +1229,9 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if TEST_STOPPED.with(|s| s.get()) {
         return (format!("{}: STOP. The test command already failed in this turn. No tool runs for the rest of this turn. Answer with the failure, what you changed and what remains open.", TEST_STOP), false);
     }
+    if !crate::agents::blob_tool_allowed(ctx, name) {
+        return (format!("NOT called. {name} is not in the tool list of this agent."), false);
+    }
     let repaired_args = match crate::eurykleia::guard_and_repair(ctx, name, args) {
         Ok((repaired, _)) => repaired,
         Err(refusal) => return (refusal, false),
