@@ -1258,7 +1258,7 @@ fn other_dialog(ctx: &Ctx, name: &str, args: &Value) -> bool {
             match ctx.cfg["run_policy"].as_str().unwrap_or("safe") {
                 "all" => false,
                 "ask" => true,          // access level every: the run dialog asks for each command
-                _ => !crate::tools::is_safe(&command) && !crate::tools::is_allowed(ctx, &command),
+                _ => !crate::tools::runs_unasked(ctx, &command),
             }
         }
         "write" | "edit" | "unzip" => !matches!(ctx.cfg["edit_policy"].as_str().unwrap_or("ask"), "all" | "worktree"),
@@ -2200,7 +2200,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("project")).unwrap();
         let ctx = crate::config::load(&dir.join("project").join(".penelope"));
         let rows: &[(&str, u8)] = &[
-            // OPEN (reported, not changed): cargo test runs build scripts and test code, yet tools.rs:16 lists it as safe, so it is level 1
+            // the level says where the text comes from; that the command starts project code is asked in tools::permit_command
             ("cargo test --release -p penelope-core --lib", 1),
             ("git status", 1),
             ("ls -la && git log --oneline -3", 1),

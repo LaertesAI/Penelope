@@ -713,6 +713,36 @@ pub fn allow_command(ctx: &Ctx, command: &str) {
     let _ = fs::write(allowed_path(ctx), serde_json::to_string_pretty(&list[from..]).unwrap());
 }
 
+/// The program of a safe-list command that starts code of the project: build scripts, macros, tests, package scripts.
+pub fn project_code(command: &str) -> Option<&'static str> {
+    let words = shell_words(command)?;
+    match (words.first()?.as_str(), words.get(1).map(String::as_str)) {
+        ("cargo", Some("build" | "check" | "test" | "clippy")) => Some("cargo"),
+        ("npm", Some("test" | "run")) => Some("npm"),
+        ("pytest", _) => Some("pytest"),
+        _ => None,
+    }
+}
+
+/// The folder is part of the text, so an `allowed.json` that comes with a cloned project does not count here.
+fn code_key(ctx: &Ctx, program: &str) -> String { format!("{} runs code of {}", program, ctx.root.display()) }
+
+/// A safe command that starts no project code, or whose program the person allowed for this project, or a sandboxed one.
+fn safe_here(ctx: &Ctx, command: &str) -> bool {
+    is_safe(command) && project_code(command).map_or(true, |p| ctx.cfg["sandbox"].as_str() == Some("bwrap") || is_allowed(ctx, &code_key(ctx, p)))
+}
+
+/// True when a command starts without a question under the policy "safe".
+pub(crate) fn runs_unasked(ctx: &Ctx, command: &str) -> bool { safe_here(ctx, command) || is_allowed(ctx, command) }
+
+/// Keeps a yes: for the program when the command only starts project code, else for this one command.
+pub(crate) fn keep_yes(ctx: &Ctx, command: &str) {
+    match project_code(command).filter(|_| is_safe(command)) {
+        Some(p) => allow_command(ctx, &code_key(ctx, p)),
+        None => allow_command(ctx, command),
+    }
+}
+
 pub fn allowed_commands(ctx: &Ctx) -> String {
     let list: Vec<serde_json::Value> = fs::read_to_string(allowed_path(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if list.is_empty() { return "no confirmed command for this project yet. A yes in the approval dialog adds one.".to_string(); }
@@ -825,7 +855,7 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
         return Some(format!("NOT run. Role {} has no run tool. Give the command to a worker or a scout part, or run it as the lead.", role));
     }
     // A scout changes nothing: neither the policy "all" nor a command the person allowed earlier lifts the safe list for it.
-    if (crate::scout::inside() || crate::route::current_role() == "scout") && !is_safe(command) {
+    if (crate::scout::inside() || crate::route::current_role() == "scout") && !safe_here(ctx, command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
     }
@@ -837,14 +867,15 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
             None => Some("NOT run. Every command asks the user first (access level every, \"run_policy\": \"ask\"), and nobody can answer here.".to_string()),
         };
     }
-    if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || is_safe(command) {
+    if ctx.cfg["run_policy"].as_str().unwrap_or("safe") == "all" || runs_unasked(ctx, command) {
         return None;
     }
-    if is_allowed(ctx, command) {
-        return None;
-    }
-    match ask_person(command, cwd, "command", "") {
-        Some(true) => { allow_command(ctx, command); None }
+    let code = project_code(command).filter(|_| is_safe(command));
+    let why = code.map(|p| format!("{p} starts code of this project (build scripts, tests). A yes counts for the {p} build and test commands of this project."));
+    match ask_person(command, cwd, "command", why.as_deref().unwrap_or("")) {
+        Some(true) => { keep_yes(ctx, command); None }
+        None if code.is_some() => Some("NOT run. This command starts code of the project, and nobody can answer here. The user allows it once per project \
+                       in the approval dialog, with \"sandbox\": \"bwrap\", or with \"run_policy\": \"all\" in .penelope/config.json.".to_string()),
         Some(false) => Some("NOT run. The user declined this command.".to_string()),
         None => Some("NOT run. The command is not on the safe list (read-only and build commands without shell operators). \
                       The user can allow every command with \"run_policy\": \"all\" in .penelope/config.json.".to_string()),
@@ -3696,6 +3727,27 @@ mod tests {
             }
             assert!(is_safe(good), "{:?} must be safe", good);
         }
+    }
+
+    #[test]
+    fn project_code_needs_one_yes_per_program_and_project() {
+        let dir = std::env::temp_dir().join(format!("penelope-code-yes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir.join("a/.penelope"));
+        let other = crate::config::load(&dir.join("b/.penelope"));
+        let code = ["cargo test", "cargo build --release", "cargo clippy 2>&1", "npm test", "npm run build", "pytest -q"];
+        for c in code { assert!(permit_command(&ctx, c, "").unwrap().contains("starts code of the project"), "{c}"); }
+        for c in ["cargo tree", "cargo metadata", "npm ls", "git status", "ls"] { assert!(permit_command(&ctx, c, "").is_none(), "{c}"); }
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "cargo test", "").is_some()));
+        keep_yes(&ctx, "cargo test -p x");
+        for c in &code[..3] { assert!(permit_command(&ctx, c, "").is_none(), "{c}"); }
+        crate::route::with_role("scout", || assert!(permit_command(&ctx, "cargo test", "").is_none()));
+        for c in ["npm test", "pytest", "cargo run", "cargo test; rm x"] { assert!(permit_command(&ctx, c, "").is_some(), "{c}"); }
+        std::fs::copy(allowed_path(&ctx), allowed_path(&other)).unwrap();
+        assert!(permit_command(&other, "cargo test", "").is_some(), "a copied allow list counts for its own folder only");
+        ctx.cfg["sandbox"] = serde_json::json!("bwrap");
+        assert!(permit_command(&ctx, "npm test", "").is_none(), "the sandbox holds project code");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

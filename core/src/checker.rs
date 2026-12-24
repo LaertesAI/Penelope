@@ -1130,7 +1130,7 @@ fn permit_with(ctx: &Ctx, job: &Job, ask: &dyn Fn(&str, &str) -> Option<bool>) -
     if !job.module.is_empty() {
         named.push(&job.module);
     }
-    let unsafe_named: Vec<&str> = named.into_iter().filter(|c| !crate::tools::is_safe(c) && !crate::tools::is_allowed(ctx, c)).collect();
+    let unsafe_named: Vec<&str> = named.into_iter().filter(|c| !crate::tools::runs_unasked(ctx, c)).collect();
     let interpreter = job.default_run && !INTERPRETER_OK.load(std::sync::atomic::Ordering::SeqCst);
     if unsafe_named.is_empty() && !interpreter {
         return None;
@@ -1148,7 +1148,7 @@ fn permit_with(ctx: &Ctx, job: &Job, ask: &dyn Fn(&str, &str) -> Option<bool>) -
     match ask(&question.join("; "), &job.top.to_string_lossy()) {
         Some(true) => {
             for c in unsafe_named {
-                crate::tools::allow_command(ctx, c);
+                crate::tools::keep_yes(ctx, c);
             }
             if interpreter {
                 INTERPRETER_OK.store(true, std::sync::atomic::Ordering::SeqCst);
