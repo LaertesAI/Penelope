@@ -305,15 +305,15 @@ fn own_check(root: &Path, files: &[(String, String)]) -> String {
     parts.join(" && ")
 }
 
-/// Syntax of every written file, then the check command through the same rules as the `run` tool.
-/// `Ok` holds what was checked, `Err` the failure for the worker.
-fn check(ctx: &Ctx, root: &Path, build: &Build, files: &[(String, String)]) -> Result<String, String> {
+/// Syntax of every written file, then `command` (or the tests among the files) through the same rules as the `run` tool.
+/// `Ok` holds what was checked, `Err` the failure for the worker. `syntax_only` leaves the tests out.
+fn check(ctx: &Ctx, root: &Path, command: &str, syntax_only: bool, files: &[(String, String)]) -> Result<String, String> {
     for (path, _) in files {
         if let Err(e) = crate::triangle::ast_patch::validate_syntax_file(&root.join(path)) {
             return Err(format!("{} does not parse:\n{}", path, cut(&e, 1500)));
         }
     }
-    let cmd = if build.check_cmd.trim().is_empty() { own_check(root, files) } else { build.check_cmd.trim().to_string() };
+    let cmd = if syntax_only { String::new() } else if command.is_empty() { own_check(root, files) } else { command.to_string() };
     if cmd.is_empty() { return Ok(String::new()); }
     let said = crate::tools::run(ctx, &cmd, "", &root.to_string_lossy());
     if said.starts_with("exit code 0") { return Ok(cmd); }
@@ -322,18 +322,32 @@ fn check(ctx: &Ctx, root: &Path, build: &Build, files: &[(String, String)]) -> R
     Err(format!("`{}` failed:\n{}", cmd, tail.into_iter().rev().collect::<String>()))
 }
 
-fn repair_prompt(root: &Path, build: &Build, files: &[(String, String)], trouble: &str) -> String {
+fn repair_prompt(root: &Path, build: &Build, tasks: &str, files: &[(String, String)], trouble: &str) -> String {
     let mut p = String::new();
     for (path, _) in files {
         if let Some(text) = read_inside(root, path) { p.push_str(&format!("=== {} ===\n{}\n", path, cut(&text, FILE_CHARS).trim_end())); }
     }
-    let tasks: Vec<&str> = build.parts.iter().map(|t| t.task.trim()).collect();
     let request = if build.request.trim().is_empty() { String::new() } else { format!("What the person asked for:\n{}\n\n", cut(build.request.trim(), REQUEST_CHARS)) };
     format!("Files as they are now:\n{}\n{}The task:\n{}\n\nThe check found this:\n{}\n\nFix the cause. If the test contradicts the \
-request, fix the test. Answer with EDIT blocks for the lines that change.", p, request, tasks.join("\n"), trouble)
+request, fix the test. Answer with EDIT blocks for the lines that change.", p, request, tasks, trouble)
 }
 
-/// Runs a build to its end: the parts at the same time, then the check, then at most two repairs.
+/// One part of a build on its way: the files its worker wrote and what is wrong with them.
+#[derive(Default)]
+struct Piece { files: Vec<(String, String)>, trouble: String, lost: bool }
+
+/// Runs worker calls at the same time and keeps their order.
+fn ask_all(backend: &dyn LtpInferenceBackend, shield: &UtisShield, role: TriangleRole, texts: &[String]) -> Vec<Result<Reply, String>> {
+    let mut all = Vec::new();
+    for group in texts.chunks(PARALLEL) {
+        all.extend(std::thread::scope(|s| {
+            let running: Vec<_> = group.iter().map(|t| s.spawn(|| ask(backend, shield, role, t))).collect();
+            running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the worker call ended early".to_string()))).collect::<Vec<_>>()
+        }));
+    }
+    all
+}
+
 pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Build) -> Result<Outcome, String> {
     if build.parts.is_empty() || build.parts.iter().any(|p| p.task.trim().is_empty()) {
         return Err("triangle_build needs a task".to_string());
@@ -344,46 +358,82 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
     tree.retain(|p| !p.starts_with('.'));
     let prompts: Vec<String> = build.parts.iter().map(|p| prompt(build, p, &context(root, build, p, &tree), &tree)).collect();
     let mut out = Outcome::default();
-    let (mut blocks, mut failed): (Vec<Block>, Vec<String>) = (Vec::new(), Vec::new());
-    for group in prompts.chunks(PARALLEL) {
-        let replies: Vec<Result<Reply, String>> = std::thread::scope(|s| {
-            let running: Vec<_> = group.iter().map(|p| s.spawn(|| ask(backend, &shield, TriangleRole::Telemach, p))).collect();
-            running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the worker call ended early".to_string()))).collect()
-        });
-        for r in replies {
-            out.calls += 1;
-            match r {
-                Ok(r) => { out.tokens_in += r.tokens_in; out.tokens_out += r.tokens_out; blocks.extend(r.blocks); }
-                Err(e) => failed.push(e),
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut lost = Vec::new();
+    for r in ask_all(backend, &shield, TriangleRole::Telemach, &prompts) {
+        out.calls += 1;
+        let mut piece = Piece::default();
+        match r {
+            Ok(r) => {
+                out.tokens_in += r.tokens_in;
+                out.tokens_out += r.tokens_out;
+                piece.lost = r.blocks.is_empty();
+                if piece.lost { lost.push("a worker answered without a file block".to_string()); }
+                piece.trouble = apply(ctx, root, build, &r.blocks, &[], &mut piece.files).join("\n");
+            }
+            Err(e) => { piece.lost = true; lost.push(e); }
+        }
+        pieces.push(piece);
+    }
+    if pieces.iter().all(|p| p.lost) { return Err(lost.join("; ")); }
+    let named = !build.check_cmd.trim().is_empty();
+    let several = pieces.len() > 1;
+    for round in 0..=REPAIRS {
+        let mut checked: Vec<String> = Vec::new();
+        for p in pieces.iter_mut().filter(|p| !p.lost && p.trouble.is_empty()) {
+            // The command of the lead covers all parts. Without one each part runs the tests it wrote.
+            match check(ctx, root, "", named, &p.files) {
+                Ok(cmd) => if !cmd.is_empty() { checked.push(cmd) },
+                Err(e) => p.trouble = e,
             }
         }
-    }
-    if blocks.is_empty() {
-        return Err(if failed.is_empty() { "the worker answered without a file block".to_string() } else { failed.join("; ") });
-    }
-    let mut trouble = apply(ctx, root, build, &blocks, &[], &mut out.files);
-    trouble.extend(failed);
-    loop {
-        let found = if trouble.is_empty() { check(ctx, root, build, &out.files) } else { Err(trouble.join("\n")) };
-        match found {
-            Ok(cmd) => { out.ok = true; out.check = cmd; out.trouble.clear(); break; }
-            Err(e) => out.trouble = e,
+        let all: Vec<(String, String)> = pieces.iter().flat_map(|p| p.files.iter().cloned()).collect();
+        let mut whole = String::new();
+        if named && pieces.iter().all(|p| p.trouble.is_empty()) {
+            match check(ctx, root, build.check_cmd.trim(), false, &all) {
+                Ok(cmd) => checked = vec![cmd],
+                Err(e) => {
+                    // Which part is it? Its own tests tell; without a hint one worker sees all files.
+                    if several { for p in pieces.iter_mut().filter(|p| !p.lost) { if let Err(own) = check(ctx, root, "", false, &p.files) { p.trouble = own; } } }
+                    if pieces.iter().all(|p| p.trouble.is_empty()) { whole = e; }
+                }
+            }
         }
-        // Each part cost one call; the calls after that are repairs.
-        if out.calls >= build.parts.len() as u32 + REPAIRS { break; }
-        out.calls += 1;
-        // The worker that failed twice gets help from the next stronger model, once.
-        let role = if out.calls >= build.parts.len() as u32 + REPAIRS { TriangleRole::CloudWorker } else { TriangleRole::Telemach };
-        let reply = match ask(backend, &shield, role, &repair_prompt(root, build, &out.files, &out.trouble)) {
-            Ok(r) => r,
-            Err(e) => { out.trouble.push_str(&format!("\nThe repair call failed: {}", e)); break; }
+        out.trouble = pieces.iter().map(|p| p.trouble.as_str()).chain([whole.as_str()]).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        if out.trouble.is_empty() {
+            out.ok = lost.is_empty();
+            out.check = checked.join(" && ");
+            break;
+        }
+        if round == REPAIRS { break; }
+        // Only the parts with a failure go back, at the same time. The last try gets the next stronger model.
+        let role = if round + 1 == REPAIRS { TriangleRole::CloudWorker } else { TriangleRole::Telemach };
+        let open: Vec<usize> = (0..pieces.len()).filter(|&i| !pieces[i].trouble.is_empty()).collect();
+        let texts: Vec<String> = if whole.is_empty() {
+            open.iter().map(|&i| repair_prompt(root, build, build.parts[i].task.trim(), &pieces[i].files, &pieces[i].trouble)).collect()
+        } else {
+            let tasks = build.parts.iter().map(|t| t.task.trim()).collect::<Vec<_>>().join("\n");
+            vec![repair_prompt(root, build, &tasks, &all, &whole)]
         };
-        out.tokens_in += reply.tokens_in;
-        out.tokens_out += reply.tokens_out;
-        if reply.blocks.is_empty() { break; }
-        let mine = out.files.clone();
-        trouble = apply(ctx, root, build, &reply.blocks, &mine, &mut out.files);
+        let mut moved = false;
+        for (n, reply) in ask_all(backend, &shield, role, &texts).into_iter().enumerate() {
+            out.calls += 1;
+            let piece = &mut pieces[if whole.is_empty() { open[n] } else { 0 }];
+            match reply {
+                Ok(r) => {
+                    out.tokens_in += r.tokens_in;
+                    out.tokens_out += r.tokens_out;
+                    if r.blocks.is_empty() { continue; }
+                    moved = true;
+                    piece.trouble = apply(ctx, root, build, &r.blocks, &all, &mut piece.files).join("\n");
+                }
+                Err(e) => out.trouble.push_str(&format!("\nThe repair call failed: {}", e)),
+            }
+        }
+        if !moved { break; }
     }
+    for p in pieces { for f in p.files { if let Some(old) = out.files.iter_mut().find(|(n, _)| *n == f.0) { old.1 = f.1; } else { out.files.push(f); } } }
+    if !lost.is_empty() { out.trouble = format!("{}{}A part was not written: {}", out.trouble, if out.trouble.is_empty() { "" } else { "\n" }, lost.join("; ")); }
     out.seconds = started.elapsed().as_secs_f64();
     Ok(out)
 }
@@ -553,6 +603,42 @@ mod tests {
         let o = run(&ctx, &fake, &dir, &b).unwrap();
         assert!(o.ok && o.calls == 2 && o.files.len() == 2, "{:?}", o);
         for s in fake.seen.lock().unwrap().iter() { assert!(s.contains("two files please") && s.contains("BASE = 1") && s.contains("Do only your task"), "{}", s); }
+    }
+
+    #[test]
+    fn only_the_failed_part_goes_back_and_sees_only_its_own_files() {
+        let (dir, ctx) = project("one-part");
+        let b = from_args(&json!({"parts": [{"task": "write good.py"}, {"task": "write bad.py"}]}), "two files please");
+        // Both first answers are the same two shapes, so the order in which the workers ask does not matter.
+        struct ByTask(Mutex<Vec<String>>);
+        impl LtpInferenceBackend for ByTask {
+            fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
+                let said = req.messages[0].content.clone();
+                self.0.lock().unwrap().push(said.clone());
+                let text = if said.contains("The check found this") { "=== EDIT bad.py ===\n<<<<<<< OLD\ndef (:\n=======\nb = 1\n>>>>>>> NEW\n=== END ===" }
+                    else if said.contains("Your task:\nwrite bad.py") { "=== FILE bad.py ===\ndef (:\n=== END ===" }
+                    else { "=== FILE good.py ===\ng = 1\n=== END ===" };
+                Ok(CompletionResponse { text: text.into(), finish_reason: "stop".into(), in_tokens: 10, out_tokens: 5, latency_ms: 1, is_local: false })
+            }
+        }
+        let fake = ByTask(Mutex::new(Vec::new()));
+        let o = run(&ctx, &fake, &dir, &b).unwrap();
+        assert!(o.ok && o.calls == 3 && o.files.len() == 2, "{:?}", o);
+        let seen = fake.0.lock().unwrap();
+        let repair = seen.last().unwrap();
+        assert!(repair.contains("=== bad.py ===") && !repair.contains("=== good.py ==="), "{}", repair);
+        assert_eq!(std::fs::read_to_string(dir.join("bad.py")).unwrap().trim(), "b = 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_part_is_named_and_the_others_stay() {
+        let (dir, ctx) = project("lost-part");
+        let b = from_args(&json!({"parts": [{"task": "write p.py"}, {"task": "write q.py"}]}), "two files please");
+        let fake = Fake::new(&["=== FILE p.py ===\np = 1\n=== END ==="]);
+        let o = run(&ctx, &fake, &dir, &b).unwrap();
+        assert!(!o.ok && o.files.len() == 1 && o.trouble.contains("A part was not written"), "{:?}", o);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

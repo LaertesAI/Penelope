@@ -603,6 +603,10 @@ fn chat_stream_inner(model: &Value, system: &str, history: &[Value], tools: &[Va
     if let Some(level) = effort(model) {
         body["reasoning_effort"] = json!(level);
     }
+    // Fields only one provider knows, such as `enable_thinking` of Alibaba. They never replace the request itself.
+    for (field, value) in model["body"].as_object().into_iter().flatten() {
+        if !matches!(field.as_str(), "model" | "messages" | "tools" | "stream") { body[field] = value.clone(); }
+    }
     let mut headers = Vec::new();
     if let Some(extra) = model["headers"].as_object() {
         for (name, value) in extra {

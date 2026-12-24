@@ -42,15 +42,25 @@ impl Offer {
     pub fn name(&self) -> String { format!("{}:{}", self.provider, self.model) }
 }
 
+/// The request fields that switch the hidden thinking of a light model off. A light worker gets a finished plan and its
+/// result is tested, so the thinking only costs. Measured 24.12.2026 on the task of `workers test`: deepseek-v4.1-flash
+/// wrote 1,030 tokens in 8 s instead of 2,900 in 17 s, and 12 of 12 results passed on the first call. The strong
+/// models keep their thinking, they get what a light one could not solve.
+fn quick_body(provider: &str, model: &str) -> Option<Value> {
+    if !(provider == "opencode" || provider == "deepseek" || provider.starts_with("alibaba")) { return None; }
+    if model.starts_with("qwen") { return Some(json!({"enable_thinking": false, "reasoning_effort": "none"})); }
+    ["deepseek", "glm", "minimax", "mimo"].iter().any(|m| model.starts_with(m)).then(|| json!({"thinking": {"type": "disabled"}}))
+}
+
 /// Models that write code or read files for a lead. (model, strong, dollars in, dollars out, seconds, failed share)
 /// Prices in the settings win over these. Seconds and failures are the first guess until this PC has its own numbers.
 const MODELS: &[(&str, bool, f64, f64, f64, f64)] = &[
-    ("deepseek-v4.1-flash", false, 0.15, 0.6, 12.0, 0.05),
-    ("deepseek-flash", false, 0.15, 0.6, 14.0, 0.05),
+    ("deepseek-v4.1-flash", false, 0.15, 0.6, 8.0, 0.04),
+    ("deepseek-flash", false, 0.15, 0.6, 9.0, 0.05),
     ("qwen3.8-flash", false, 0.1, 0.4, 14.0, 0.1),
-    ("glm-5.3-flash", false, 0.1, 0.4, 14.0, 0.1),
-    ("mimo-v2.6-flash", false, 0.1, 0.3, 14.0, 0.15),
-    ("minimax-m3.1-flash", false, 0.15, 0.6, 14.0, 0.1),
+    ("glm-5.3-flash", false, 0.1, 0.4, 8.0, 0.1),
+    ("mimo-v2.6-flash", false, 0.1, 0.3, 25.0, 0.15),
+    ("minimax-m3.1-flash", false, 0.15, 0.6, 14.0, 0.2),
     ("claude-haiku-5-5", false, 0.1, 0.5, 9.0, 0.05),
     ("gpt-6-luna", false, 0.25, 1.5, 14.0, 0.1),
     ("deepseek-v4-pro", true, 0.5, 2.0, 30.0, 0.03),
@@ -145,6 +155,7 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
             let weight = if !plan { 1.0 } else if p.name == lead { LEAD_PLAN } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else { OTHER_PLAN };
             let Ok(mut cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
             if crate::providers::efforts(p.name, model).contains(&"low") { cfg["effort"] = json!("low"); }
+            if let Some(body) = quick_body(p.name, model).filter(|_| !is_strong) { cfg["body"] = body; }
             let mut offer = Offer { provider: p.name, label: p.label, model: model.to_string(), cfg, plan, cost: weight * (3000.0 * i + 1200.0 * o) / 1e6, secs: *secs, fail: *fail, strong: *is_strong };
             let own = &stats[offer.name()];
             if own["rest_until"].as_u64().unwrap_or(0) > now() { continue; }
@@ -295,7 +306,13 @@ impl LtpInferenceBackend for Market<'_> {
             let mut one = HttpOpenAiBackend::from_ctx(self.ctx);
             one.telemach_model = cfg.clone();
             one.cloud_worker_model = cfg;
-            match one.complete(req) {
+            let mut answer = one.complete(req);
+            // A provider that does not know the switch says so with a 400: the same call goes out without it.
+            if matches!(&answer, Err(e) if e.contains("400") && (e.contains("thinking") || e.contains("reasoning"))) && one.telemach_model["body"].is_object() {
+                for m in [&mut one.telemach_model, &mut one.cloud_worker_model] { m["body"] = Value::Null; }
+                answer = one.complete(req);
+            }
+            match answer {
                 Ok(r) if !r.text.trim().is_empty() => {
                     let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
                     if !used.contains(&name) { used.push(name); }
@@ -311,8 +328,10 @@ impl LtpInferenceBackend for Market<'_> {
 }
 
 /// `penelope workers test`: each offer writes the same small module with its test, and the numbers become its first ones.
-pub fn test_all(ctx: &Ctx, strong: bool, say: &mut dyn FnMut(String)) {
-    let list = offers(ctx, Work::Code, strong);
+pub fn test_all(ctx: &Ctx, strong: bool, only: &str, body: &Value, say: &mut dyn FnMut(String)) {
+    let mut list = offers(ctx, Work::Code, strong);
+    list.retain(|o| only.is_empty() || o.name().contains(only));
+    if body.is_object() { list.iter_mut().for_each(|o| o.cfg["body"] = body.clone()); }
     let rows: Vec<String> = std::thread::scope(|s| {
         let running: Vec<_> = list.iter().map(|o| s.spawn(move || test_one(ctx, o))).collect();
         running.into_iter().map(|h| h.join().unwrap_or_else(|_| "failed".to_string())).collect()

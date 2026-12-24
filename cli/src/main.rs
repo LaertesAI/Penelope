@@ -40,7 +40,7 @@ Setup, Providers & Auth
 penelope init                 create a .penelope folder in this directory
 penelope setup [--here]       answer seven questions: models, who searches, privacy, policies, web search
 penelope providers            list the provider table and say per entry whether its key is set
-penelope workers [test [--strong]]   the models that do the work, cheapest fitting first; test measures them with one small task each
+penelope workers [test [--strong] [--only NAME] [--body JSON]]   the models that do the work, cheapest fitting first; test measures them with one small task each
 penelope login laertes [--device]  sign in with the Laertes account; Penelope needs it (docs/CLOUD.md)
 penelope login [NAME]         sign in to Claude, or store the API key of a provider
 penelope logout NAME          remove the stored key of a provider
@@ -1282,7 +1282,9 @@ fn main() {
         "workers" => {
             // `test` sends one small invented task to every worker and keeps seconds and success for the choice.
             if args.get(1).map(String::as_str) == Some("test") {
-                workers::test_all(&ctx, args.iter().any(|a| a == "--strong"), &mut |line| println!("{}", line));
+                let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+                let body = serde_json::from_str(&value("--body")).unwrap_or(serde_json::Value::Null);
+                workers::test_all(&ctx, args.iter().any(|a| a == "--strong"), &value("--only"), &body, &mut |line| println!("{}", line));
             }
             print!("{}", workers::table(&ctx));
         }
