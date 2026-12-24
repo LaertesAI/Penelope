@@ -2337,8 +2337,26 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     if slots.iter().any(|s| s == name) {
         return resolve_model_setting_restricted(ctx, &base, &json!(name)).map_err(|e| format!("NOT started. {}", e));
     }
-    let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).any(|m| m["model"].as_str() == Some(name));
     let provider = provider_name(&base);
+    // PROVIDER:MODEL names a model of any provider that has a key, for example deepseek:deepseek-chat under a Claude head.
+    if let Some((p, id)) = name.split_once(':').and_then(|(p, id)| Some((crate::providers::get(p.trim())?, id.trim()))) {
+        if p.name != provider && !crate::triangle::backend::cross_provider_enabled(ctx) {
+            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}.", name, provider));
+        }
+        if !crate::triangle::backend::provider_ready(p) {
+            return Err(format!("NOT started. {} has no key. The person stores one with: penelope login {}", p.label, p.name));
+        }
+        if id.is_empty() {
+            return Err(format!("NOT started. Name a model after '{}:'.", p.name));
+        }
+        return resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e));
+    }
+    let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).find(|m| m["model"].as_str() == Some(name));
+    // The id of a slot on another provider keeps its address and its key; on the base provider it would not exist.
+    if let Some(m) = configured.as_ref().filter(|m| provider_name(m) != provider) {
+        return Ok(m.clone());
+    }
+    let configured = configured.is_some();
     let claude_name = (provider == "claude-cli" || provider == "anthropic") && (name.starts_with("claude-") || ["sonnet", "opus", "haiku"].contains(&name));
     if !(configured || claude_name || crate::providers::model_known(provider, name, &[])) {
         return Err(format!("NOT started. The model '{}' is unknown. Name a slot (main, weak or a role) or a model that penelope providers lists.", name));

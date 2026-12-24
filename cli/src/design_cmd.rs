@@ -14,7 +14,7 @@ pub enum DesignExit {
 
 pub fn usage() -> &'static str {
     "usage: penelope design <spec|check|taste|critique> ...\n\
-  spec \"<goal>\" [--mode auto|app-ui|scroll-editorial|3d-web-stage|remotion-motion] [--project ID] [--json]\n\
+  spec \"<goal>\" [--mode auto|app-ui|scroll-editorial|3d-web-stage|remotion-motion] [--project ID] [--json [--full]]\n\
   check <path> [--strict] [--min-score 85] [--allow-cdn] [--json]\n\
   taste show [--project ID] [--json]\n\
   taste like [--archetype ID] [--polarity dark|light] [--note TEXT] [--project ID] [--json]\n\
@@ -87,7 +87,7 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<DesignExit, String> {
                 ));
             }
             let project = require_flag(rest, "--project")?.unwrap_or("default");
-            let words = positional_words(rest, &["--mode", "--project"], &["--json"])?;
+            let words = positional_words(rest, &["--mode", "--project"], &["--json", "--full"])?;
             let goal = words.join(" ");
             if goal.trim().is_empty() {
                 return Err(format!("missing goal for `penelope design spec`\n{}", usage()));
@@ -95,7 +95,14 @@ pub fn run(ctx: &Ctx, args: &[String]) -> Result<DesignExit, String> {
             let mem = aesthetic::load_taste_memory(ctx, project);
             let compiled = aesthetic::compile_design_spec(&goal, Some(&mem), mode);
             let out = if want_json {
-                serde_json::to_string_pretty(&compiled).unwrap_or_default()
+                // `compactText` is the whole brief. The structured tree repeats it, so it comes only with --full.
+                let mut v = serde_json::to_value(&compiled).unwrap_or_default();
+                if !rest.iter().any(|a| a == "--full") {
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("spec");
+                    }
+                }
+                serde_json::to_string_pretty(&v).unwrap_or_default()
             } else {
                 format!(
                     "{}\n# mode={} stage={} arch={} tokens={}/{}",
