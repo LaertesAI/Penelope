@@ -277,6 +277,9 @@ pub fn watch_owner() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         if !crate::platform::process_alive(owner, "penelope") {
+            // A command of the run tool has a process group of its own: its watcher ends it within half a second.
+            crate::tools::OWNER_GONE.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(500));
             #[cfg(unix)]
             { let _ = Command::new("kill").args(["-TERM", "0"]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
             std::process::exit(0);

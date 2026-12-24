@@ -1966,6 +1966,9 @@ pub struct Ran {
     pub stopped: Option<String>,
 }
 
+/// Set when the process this one works for is gone: every watched command ends then, nobody reads its output any more.
+pub static OWNER_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs a command to its end like `Command::output`, but watches it: a set cancel flag (the stop of the turn) or a
 /// run time above `timeout_secs` (0 means none) kills the command and every process it started. The output read until
 /// then comes back. The command starts in its own process group, so the kill reaches the children.
@@ -2021,6 +2024,8 @@ pub fn run_watched_with_idle(
         let idle_ms = (elapsed.as_millis() as u64).saturating_sub(last_output_ms.load(Ordering::Relaxed));
         let why = if cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             Some("the turn was stopped.".to_string())
+        } else if OWNER_GONE.load(Ordering::Relaxed) {
+            Some("Penelope ended.".to_string())
         } else if timeout_secs > 0 && elapsed.as_secs() >= timeout_secs {
             Some(format!("the command ran longer than {} seconds. To allow more, set \"run_timeout_secs\" in .penelope/config.json to a higher number of seconds (0 turns the limit off).", timeout_secs))
         } else if idle_timeout_secs > 0 && idle_ms >= idle_timeout_secs.saturating_mul(1000) {
