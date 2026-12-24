@@ -193,7 +193,10 @@ fn fits(kind: &str, v: &Value) -> bool {
 }
 
 /// Checks one value against one schema. `path` is the argument name shown in the refusal.
-pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> { check_for("", schema, value, path) }
+
+/// `check` for the arguments of `tool`: some of its texts may be empty (`eurykleia::may_be_empty`).
+fn check_for(tool: &str, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     if let Some(list) = schema["enum"].as_array() {
         if !list.iter().any(|v| v == value) {
             let options = list.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
@@ -208,7 +211,7 @@ pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Str
         "array" => {
             if let Some(items) = schema.get("items") {
                 for (i, item) in value.as_array().cloned().unwrap_or_default().iter().enumerate() {
-                    check(items, item, &format!("{}[{}]", path, i))?;
+                    check_for(tool, items, item, &format!("{}[{}]", path, i))?;
                 }
             }
         }
@@ -218,14 +221,14 @@ pub(crate) fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Str
                     for key in schema["required"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str()) {
                         match obj.get(key) {
                             None | Some(Value::Null) => return Err(format!("argument {}.{} is required", path, key)),
-                            Some(Value::String(s)) if s.is_empty() && !crate::eurykleia::may_be_empty(path.trim_start_matches("tool ").split('.').next().unwrap_or(""), key) =>
+                            Some(Value::String(s)) if s.is_empty() && !crate::eurykleia::may_be_empty(tool, key) =>
                                 return Err(format!("argument {}.{} is required and empty", path, key)),
                             _ => {}
                         }
                     }
                     for (key, sub) in props {
                         if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
-                            check(sub, v, &format!("{}.{}", path, key))?;
+                            check_for(tool, sub, v, &format!("{}.{}", path, key))?;
                         }
                     }
                 }
@@ -250,7 +253,7 @@ pub fn validate(ctx: &Ctx, name: &str, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err(format!("NOT called. tool {}: the arguments must be a JSON object, got {}", name, type_name(args)));
     }
-    check(&schema, args, "argument").map_err(|e| {
+    check_for(name, &schema, args, "argument").map_err(|e| {
         // `argument argument.command` reads badly; flatten the first label.
         let e = e.replacen("argument argument.", "argument ", 1);
         format!("NOT called. tool {}: {}", name, e)
@@ -371,6 +374,10 @@ mod tests {
         assert!(validate(&ctx, "plan", &json!({"items": [{"text": "a", "state": "later"}]})).unwrap_err().contains("items[0].state must be one of"));
         assert!(validate(&ctx, "write", &json!({"path": "x"})) .unwrap_err().contains("text is required"));
         assert!(validate(&ctx, "read", &json!(["x"])).unwrap_err().contains("must be a JSON object"));
+        // Deleting a passage and writing an empty __init__.py are normal; both were refused and called twice.
+        assert!(validate(&ctx, "write", &json!({"path": "geo/__init__.py", "text": ""})).is_ok());
+        assert!(validate(&ctx, "edit", &json!({"path": "a.json", "edits": [{"old": "x", "new": "y"}, {"old": "z", "new": ""}]})).is_ok());
+        assert!(validate(&ctx, "edit", &json!({"path": "a.json", "edits": [{"old": "", "new": "y"}]})).is_err());
         assert!(validate(&ctx, "no_such_tool", &json!({})).unwrap_err().contains("unknown tool"));
         assert!(validate(&ctx, "read", &json!({"path": "x", "limit": "many"})).unwrap_err().contains("limit must be integer"));
         assert!(validate(&ctx, "read", &json!({"path": "x"})).is_ok());

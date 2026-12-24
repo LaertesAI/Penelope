@@ -2748,8 +2748,19 @@ pub fn git_diff(ctx: &Ctx, path: &str, staged: bool, cwd: &str) -> String {
     if !path.trim().is_empty() {
         command.push_str(&format!(" -- {}", crate::platform::shell_quote(path)));
     }
-    let said = run(ctx, &command, "show the changed lines", cwd);
-    if said.trim().is_empty() { "no change in the working tree".to_string() } else { said }
+    // No question: with one, a patch over 6,000 characters went to the weaker model, and its twelve lines sent the lead
+    // back to the files. A patch over 16,000 characters is named by its counts, one file at a time shows the rest.
+    let said = run(ctx, &command, "", cwd);
+    if said.trim().is_empty() {
+        return "no change in the working tree".to_string();
+    }
+    if said.lines().next().is_some_and(|l| l.contains("shortened by rules")) {
+        let id = said.split("run id ").nth(1).and_then(|r| r.split([';', ')', ' ']).next()).unwrap_or("").to_string();
+        let stat = run(ctx, &command.replace(" --patch", ""), "", cwd);
+        return format!("{}\nThe patch is longer than {} characters. git_diff with `path` shows one file{}.", stat.trim_end(), READ_RAW_CHARS,
+                       if id.is_empty() { String::new() } else { format!(", run_detail {} any line of the whole patch", id) });
+    }
+    said
 }
 
 /// The clipboard of the desktop. Text goes in through stdin, so a quote cannot become a command. A command from
@@ -3513,6 +3524,30 @@ mod tests {
         assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
         let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
         assert!(!text.contains("could not start"), "{}", text);
+    }
+
+    #[test]
+    fn a_patch_comes_whole_and_a_very_long_one_as_counts_without_a_model() {
+        let dir = std::env::temp_dir().join(format!("penelope-gitdiff-tool-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope/runs")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        ctx.cfg["weak"] = serde_json::json!({"kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "must-not-be-asked"});
+        let git = |args: &[&str]| { let _ = std::process::Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output(); };
+        let lines = |n: usize, word: &str| (0..n).map(|i| format!("{} line number {} of the file\n", word, i)).collect::<String>();
+        fs::write(dir.join("a.txt"), lines(130, "old")).unwrap();
+        fs::write(dir.join("b.txt"), lines(900, "old")).unwrap();
+        git(&["init", "-q"]); git(&["add", "a.txt", "b.txt"]); git(&["commit", "-qm", "x"]);
+        fs::write(dir.join("a.txt"), lines(130, "new")).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let said = git_diff(&ctx, "", false, &cwd);
+        assert!(said.contains("+new line number 129") && said.contains("-old line number 0") && !said.contains("weaker"), "{}", said);
+        fs::write(dir.join("b.txt"), lines(900, "new")).unwrap();
+        let said = git_diff(&ctx, "", false, &cwd);
+        assert!(said.contains("b.txt") && said.contains("1800") && said.contains("shows one file, run_detail 1 any line") && said.len() < 700, "{}", said);
+        assert!(git_diff(&ctx, "a.txt", false, &cwd).contains("+new line number 129"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

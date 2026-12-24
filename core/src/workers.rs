@@ -96,7 +96,7 @@ const SECOND: f64 = 1e-4;
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
-fn stats_path() -> PathBuf { crate::platform::penelope_home().join("state").join("workers.json") }
+fn stats_path() -> PathBuf { crate::autoroute::state_dir().join("workers.json") }
 
 fn stats() -> Value {
     std::fs::read_to_string(stats_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
@@ -521,6 +521,7 @@ mod tests {
 
     #[test]
     fn a_failed_call_goes_on_at_once_and_a_late_one_gets_company() {
+        let _state = crate::cursor::test_state("race"); // an own, empty state folder: the numbers of the calls land there
         let line = |names: &[&str]| names.iter().map(|n| (n.to_string(), json!({"model": n}), 1.0)).collect::<Vec<_>>();
         let ask = |f: fn(&str) -> Result<CompletionResponse, String>| -> Arc<dyn Fn(Value) -> Result<CompletionResponse, String> + Send + Sync> { Arc::new(move |c: Value| f(c["model"].as_str().unwrap())) };
         let at = Instant::now();

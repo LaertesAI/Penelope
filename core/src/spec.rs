@@ -413,7 +413,8 @@ mod tests {
         let ctx = crate::config::load(&root);
         for t in TOOLS {
             let said = crate::mcp::call_raw(&ctx, t.name, &json!({})).unwrap_or_default();
-            assert!(!said.contains("unknown tool"), "{} has no handler: {}", t.name, said);
+            // the first line: git_diff shows the changes of this very repository
+            assert!(!said.lines().next().unwrap_or("").contains("unknown tool"), "{} has no handler: {}", t.name, said);
         }
         let _ = std::fs::remove_dir_all(&root);
     }

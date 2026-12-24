@@ -216,6 +216,29 @@ pub fn command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
                   this check is best effort and does not replace the shell policy.", hit))
 }
 
+/// The command without the words that leave `.penelope` out: `--exclude-dir=.penelope`, `-not -path './.penelope/*'`,
+/// `-g '!.penelope'`, `grep -v .penelope`. Such a search was refused for naming the folder it stays out of.
+fn without_exclusions(command: &str) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let next = words.get(i + 1).copied().unwrap_or("");
+        let bare = |s: &str| s.trim_matches(|c| c == '"' || c == '\'').to_string();
+        let ours = |s: &str| s.contains(".penelope") && !s.contains(['$', '`', ';', '&', '|', '>']);
+        if w.starts_with("--exclude") && w.contains('=') && ours(w) { i += 1; continue; }
+        let pair = w.starts_with("--exclude") && !w.contains('=')
+            || matches!(w, "-g" | "--glob") && bare(next).starts_with('!')
+            || matches!(w, "-path" | "-ipath" | "-name") && out.last().is_some_and(|b| matches!(*b, "-not" | "!" | "/!"))
+            || w == "-v" && out.last().is_some_and(|b| b.ends_with("grep"));
+        if pair && ours(next) { i += 2; continue; }
+        out.push(w);
+        i += 1;
+    }
+    out.join(" ")
+}
+
 /// The refusal for a shell command that reaches the handle tables (`gates/handles` of a state folder): a path named in any
 /// spelling (`gates/./handles`, `gates//handles`, `gates\\handles`, a glob that matches `gates` or `handles`, a `cd` into
 /// `gates` followed by `handles/...`), or a command that names `.penelope` with `-exec`, `xargs` or a recursive copy,
@@ -250,6 +273,7 @@ fn handle_command_refusal(ctx: &Ctx, command: &str) -> Option<String> {
             return refuse("reaches");
         }
     }
+    let flat = without_exclusions(&flat);
     if flat.contains(".penelope") {
         let words: Vec<&str> = flat.split_whitespace().collect();
         let recursive_copy = words.windows(2).any(|w| w[0] == "cp" && w[1].starts_with('-')
@@ -343,6 +367,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         (crate::config::load(&dir.join(".penelope")), dir)
+    }
+
+    #[test]
+    fn a_search_that_leaves_the_state_folder_out_is_no_walk_through_it() {
+        let c = Ctx { root: std::env::temp_dir().join("penelope-excl/.penelope"), cfg: serde_json::json!({}) };
+        for ok in ["grep -rn \"region_totals\\|by_region\" . --include=* --exclude-dir=.git --exclude-dir=.penelope -I",
+                   "grep -rn x . --exclude-dir .penelope", "rg x -g '!.penelope'", "find . -not -path './.penelope/*' -exec grep -l x {} +",
+                   "grep -rn x . | grep -v .penelope", "tar czf /tmp/a.tgz . --exclude=.penelope"] {
+            assert!(handle_command_refusal(&c, ok).is_none(), "{}", ok);
+        }
+        for no in ["grep -rn x .penelope", "grep -rn x .penelope --exclude-dir=.git", "tar cf /tmp/a.tar .penelope", "tar cf /tmp/a.tar --exclude=.penelope/runs .penelope",
+                   "find .penelope -exec cat {} +", "rg x -g '.penelope/**'", "grep -r x --exclude-dir=.penelope;cat .penelope/gates/handles/a"] {
+            assert!(handle_command_refusal(&c, no).is_some(), "{}", no);
+        }
     }
 
     #[test]

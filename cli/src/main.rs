@@ -3140,6 +3140,7 @@ mod reports_tests {
     fn under_the_desktop_the_cli_never_asks_and_reads_the_stored_answer() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = home("desktop");
+        let before = std::env::var_os("PENELOPE_HOME");
         std::env::set_var("PENELOPE_HOME", &dir);
         std::env::remove_var("PENELOPE_REPORTS");
         std::env::set_var("PENELOPE_DESKTOP", "1");
@@ -3152,7 +3153,7 @@ mod reports_tests {
         std::fs::write(dir.join("config.json"), r#"{"reports": "on"}"#).unwrap();
         assert_eq!(reports::mode(&ctx), reports::Mode::On, "the answer of the Desktop is read");
         std::env::remove_var("PENELOPE_DESKTOP");
-        std::env::remove_var("PENELOPE_HOME");
+        match before { Some(v) => std::env::set_var("PENELOPE_HOME", v), None => std::env::remove_var("PENELOPE_HOME") } // else the next test works in the real folder
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3160,6 +3161,7 @@ mod reports_tests {
     fn the_command_toggles_shows_and_off_deletes_the_queue() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = home("cmd");
+        let before = std::env::var_os("PENELOPE_HOME");
         std::env::set_var("PENELOPE_HOME", &dir);
         std::env::remove_var("PENELOPE_REPORTS");
         let mut ctx = ctx_in(&dir);
@@ -3176,7 +3178,7 @@ mod reports_tests {
         assert_eq!(reports::mode(&ctx), reports::Mode::On);
         assert!(reports::cli(&mut ctx, &["bogus".to_string()]).is_err());
         assert!(HELP.contains("penelope reports on|off|status|show"));
-        std::env::remove_var("PENELOPE_HOME");
+        match before { Some(v) => std::env::set_var("PENELOPE_HOME", v), None => std::env::remove_var("PENELOPE_HOME") } // else the next test works in the real folder
         let _ = std::fs::remove_dir_all(&dir);
     }
 

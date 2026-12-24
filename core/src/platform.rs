@@ -31,6 +31,8 @@ pub fn home_str() -> String {
 pub fn penelope_home() -> PathBuf {
     match std::env::var("PENELOPE_HOME") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        // A test never works in the real folder: tests of this crate drop the variable, and others then wrote there.
+        _ if cfg!(test) => std::env::temp_dir().join(format!("penelope-testhome-{}", std::process::id())).join(".penelope"),
         _ => home().join(".penelope"),
     }
 }

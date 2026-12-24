@@ -739,6 +739,7 @@ mod tests {
 
     #[test]
     fn a_forged_or_unsigned_event_is_ignored_and_the_state_dir_is_closed_to_write() {
+        let _state = crate::cursor::test_state("forged"); // holds the lock: other tests move the state folder of the process
         let c = ctx("forged", "auto");
         let a = RouteId::new();
         start_task(&c, &a);
