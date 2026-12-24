@@ -2905,9 +2905,79 @@ pub struct ArchetypeChoice {
     pub diversity_score: f64,
 }
 
+/// Content domain from the goal; each domain has a suitable archetype.
+pub fn detect_domain(goal: &str) -> &'static str {
+    let low = goal.to_ascii_lowercase();
+    let any = |words: &[&str]| words.iter().any(|w| has_word(&low, w));
+    if any(&["bäckerei", "backerei", "bakery", "bäcker", "café", "cafe", "bistro", "restaurant", "atelier", "hotel", "manufaktur", "handwerk"]) {
+        "craft-hospitality"
+    } else if any(&["dashboard", "telemetry", "telemetrie", "energy", "energie", "metrics", "kpi", "monitoring", "analytics"]) {
+        "telemetry-dashboard"
+    } else if any(&["settings", "einstellungen", "preferences", "admin", "sidebar"]) {
+        "desktop-settings"
+    } else {
+        "general"
+    }
+}
+
+fn domain_archetype(domain: &str) -> Option<&'static str> {
+    match domain {
+        "craft-hospitality" => Some("warm-atelier"),
+        "telemetry-dashboard" => Some("technical-blueprint"),
+        "desktop-settings" => Some("split-contrast"),
+        _ => None,
+    }
+}
+
+/// Explicit polarity wish in the goal (dark/light, German and English).
+pub fn explicit_polarity(goal: &str) -> Option<&'static str> {
+    let low = goal.to_ascii_lowercase();
+    let dark = ["dark", "dunkel", "dunkler", "dunkles", "dunkle"].iter().any(|w| has_word(&low, w));
+    let light = ["light", "hell", "helle", "heller", "helles"].iter().any(|w| has_word(&low, w));
+    match (dark, light) {
+        (true, false) => Some("dark"),
+        (false, true) => Some("light"),
+        _ => None,
+    }
+}
+
+/// True for a dark #RGB or #RRGGBB colour, None for anything else.
+fn hex_is_dark(hex: &str) -> Option<bool> {
+    let h = hex.trim().trim_start_matches('#');
+    let full: String = match h.len() {
+        3 => h.chars().flat_map(|c| std::iter::repeat(c).take(2)).collect(),
+        6 => h.to_string(),
+        _ => return None,
+    };
+    let v = u32::from_str_radix(&full, 16).ok()?;
+    let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+    let luma = 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64;
+    Some(luma < 128.0)
+}
+
+/// Offline-safe type pairing per archetype (system stacks only).
+fn type_pairing(arch_id: &str) -> &'static str {
+    match arch_id {
+        "editorial-serif" | "warm-atelier" => "Georgia,serif | system-ui | ui-monospace",
+        "technical-blueprint" => "system-ui 600 | system-ui | ui-monospace",
+        _ => "system-ui 600 | system-ui | ui-monospace",
+    }
+}
+
 pub fn pick_next_archetype(
     history: &[String],
     preferred_polarity: Option<&str>,
+) -> ArchetypeChoice {
+    pick_archetype_for(history, preferred_polarity, "general", false)
+}
+
+/// Domain-aware pick. `strict` makes the polarity a hard filter, so an explicit
+/// dark/light wish beats taste memory and the archetype default.
+pub fn pick_archetype_for(
+    history: &[String],
+    preferred_polarity: Option<&str>,
+    domain: &str,
+    strict: bool,
 ) -> ArchetypeChoice {
     let hist_list: Vec<&str> = history
         .iter()
@@ -2942,8 +3012,13 @@ pub fn pick_next_archetype(
             }
             if let Some(pref) = preferred_polarity {
                 if arch.polarity == pref {
-                    score += 12.0;
+                    score += if strict { 1000.0 } else { 12.0 };
+                } else if strict {
+                    score -= 1000.0;
                 }
+            }
+            if domain_archetype(domain) == Some(arch.id) {
+                score += 40.0;
             }
             (arch, score)
         })
@@ -3028,13 +3103,22 @@ pub fn compile_design_spec(
     let history = taste_memory
         .map(|m| m.archetype_history.as_slice())
         .unwrap_or(&[]);
-    let pref_pol = taste_memory.map(|m| m.polarity.as_str());
-    let arch = pick_next_archetype(history, pref_pol);
+    let domain = detect_domain(&clean_goal);
+    let explicit_pol = explicit_polarity(&clean_goal);
+    // Explicit dark/light in the goal beats taste memory and the archetype default.
+    let mem_pol = taste_memory.map(|m| m.polarity.as_str());
+    let arch = pick_archetype_for(history, explicit_pol.or(mem_pol), domain, explicit_pol.is_some());
+    let pol = arch.polarity.clone();
 
-    let palette_override = taste_memory.and_then(|m| m.liked_palettes.last());
-    let pol = taste_memory
-        .map(|m| m.polarity.clone())
-        .unwrap_or_else(|| arch.polarity.clone());
+    // A liked palette applies only when its surfaces match the archetype polarity.
+    let palette_override = taste_memory
+        .and_then(|m| m.liked_palettes.last())
+        .filter(|p| {
+            p.surfaces
+                .first()
+                .and_then(|s| hex_is_dark(s))
+                .map_or(true, |dark| dark == (pol == "dark"))
+        });
 
     let surfaces = match palette_override {
         Some(p) if p.surfaces.len() >= 2 => p.surfaces.iter().take(3).cloned().collect::<Vec<_>>(),
@@ -3067,9 +3151,15 @@ pub fn compile_design_spec(
 
     let mut spec = serde_json::json!({
         "schema": "WDS/2",
+        "ad": "WDS/3",
         "mode": resolved_mode,
+        "domain": domain,
         "stage": stage,
         "arch": arch.archetype,
+        "type": type_pairing(&arch.archetype),
+        "hier": "1 focal point above fold; lead KPI 2x; no 3 equal boxes",
+        "craft": "no clip-art/cartoons/chunky blocks; type, 1px hairlines, tonal fills, SVG charts",
+        "r390": "390px: one-line nav; sidebars full-width <720px; inputs width 100%; compact banners",
         "tokens": {
             "pol": pol,
             "bg": surfaces,
@@ -3086,7 +3176,8 @@ pub fn compile_design_spec(
             "rm": true
         },
         "bans": ["cdn", "inline-on*", "pill-999px", "purple-cyan", "transition:all", "linear-ui"],
-        "verify": ["apca>=60", "8px-grid", "gpu-only", "reduced-motion"]
+        "verify": ["apca>=60", "8px-grid", "gpu-only", "reduced-motion"],
+        "dir": "Design in one clean pass; no loops, no bloated CSS/JS."
     });
     if is_3d {
         spec["webgl"] = serde_json::json!({
@@ -3097,10 +3188,10 @@ pub fn compile_design_spec(
     }
 
     let spec_json = serde_json::to_string(&spec).unwrap_or_default();
-    let max_header_chars = ((215.0 * 3.8) as isize - spec_json.chars().count() as isize - 20).max(24) as usize;
+    let max_header_chars = ((275.0 * 3.8) as isize - spec_json.chars().count() as isize - 20).max(0) as usize;
     let goal_chars: Vec<char> = clean_goal.chars().collect();
     let goal_header = if goal_chars.len() > max_header_chars {
-        let keep = max_header_chars.saturating_sub(1).max(16);
+        let keep = max_header_chars.saturating_sub(1);
         let prefix: String = goal_chars.into_iter().take(keep).collect();
         format!("{prefix}…")
     } else {
@@ -3118,8 +3209,8 @@ pub fn compile_design_spec(
         spec,
         compact_text,
         tokens,
-        max_tokens: 220,
-        fits_budget: tokens < 220,
+        max_tokens: 280,
+        fits_budget: tokens < 280,
     }
 }
 
@@ -3457,7 +3548,7 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
     fn wds2_spec_compiler_fits_budget_and_rotates_archetypes() {
         let first = compile_design_spec("Build a dark telemetry dashboard for GPU clusters", None, "auto");
         assert!(first.fits_budget, "tokens={}", first.tokens);
-        assert!(first.tokens < 220);
+        assert!(first.tokens < 280);
         assert!(first.compact_text.starts_with("[WDS/2 TASK="));
 
         let long_goal = "design ".repeat(120);
@@ -3469,6 +3560,33 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let a1 = pick_next_archetype(&[], Some("dark"));
         let a2 = pick_next_archetype(std::slice::from_ref(&a1.archetype), Some("dark"));
         assert_ne!(a1.archetype, a2.archetype, "anti-mode-collapse must rotate");
+    }
+
+    #[test]
+    fn domain_and_explicit_polarity_route_the_archetype() {
+        assert_eq!(detect_domain("Website für eine Bäckerei im Dorf"), "craft-hospitality");
+        assert_eq!(detect_domain("energy dashboard for grid load"), "telemetry-dashboard");
+        assert_eq!(detect_domain("settings page for the app"), "desktop-settings");
+        assert_eq!(detect_domain("poem about rivers"), "general");
+        assert_eq!(explicit_polarity("eine helle Seite"), Some("light"));
+        assert_eq!(explicit_polarity("dark mode please"), Some("dark"));
+        assert_eq!(explicit_polarity("no preference"), None);
+
+        let bakery = compile_design_spec("Landing page for a village bakery", None, "auto");
+        assert_eq!(bakery.archetype, "warm-atelier");
+        assert_eq!(bakery.spec["tokens"]["pol"], "light");
+        assert!(bakery.fits_budget && bakery.tokens < 280, "tokens={}", bakery.tokens);
+        assert!(bakery.compact_text.contains("clip-art"));
+        assert!(bakery.compact_text.contains("390px"));
+
+        let light_wish = pick_archetype_for(&[], Some("dark"), "general", true);
+        let forced = pick_archetype_for(&[], Some("light"), "general", true);
+        assert_eq!(light_wish.polarity, "dark");
+        assert_eq!(forced.polarity, "light");
+
+        assert_eq!(hex_is_dark("#0E0E11"), Some(true));
+        assert_eq!(hex_is_dark("#F7F5F0"), Some(false));
+        assert_eq!(hex_is_dark("nope"), None);
     }
 
     #[test]

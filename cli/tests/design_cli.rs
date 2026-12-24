@@ -47,7 +47,7 @@ fn design_spec_compiles_wds2_within_budget_and_validates_mode() {
     assert_eq!(v["mode"], "3d-web-stage");
     assert_eq!(v["stage"], "tauri_preview_local_server");
     assert_eq!(v["fitsBudget"], true);
-    assert!(v["tokens"].as_u64().unwrap() < 220);
+    assert!(v["tokens"].as_u64().unwrap() < 280);
 
     let (bad_code, _, bad_err) = run_design(&dir, &["spec", "test", "--mode", "bogus"]);
     assert_eq!(bad_code, 2);
