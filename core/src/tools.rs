@@ -1220,13 +1220,18 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     if let Some(refusal) = crate::hooks::pre_tool(ctx, name, args) {
         return (refusal, false);          // a pre_tool hook of the person exited with 2
     }
+    if let Some(stored) = replay_run(ctx, name, args) {
+        return stored;
+    }
     let tree = crate::gates::before_call(ctx, name, args);
+    let started = std::time::Instant::now();
     let (text, ok) = retry_loop(|| crate::route::dispatch_as(ctx, role, name, args), name, args);
     crate::gates::after_call(ctx, tree);
-    note_triangle_tool_call(name, args, ok);
+    note_tool_result(name, args, ok, &text, started.elapsed());
     if ok {
         crate::eurykleia::note_success(name, args);
     }
+    let tip = if ok { triangle_advice(ctx, role, name, args) } else { None };
     crate::handles::after_call(ctx, name, args, expanded.outside, ok);
     let (text, ok) = after_edit(ctx, role, name, args, text, ok);
     let hooked = crate::hooks::post_tool(ctx, name, args, &text, ok);
@@ -1236,16 +1241,13 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
         Ok(t) => (t, ok),
         Err(refusal) => (refusal, false),
     };
+    let text = match tip { Some(t) => format!("{}\n{}", text.trim_end(), t), None => text };
     let marked = match edit_marker(name, ok) { Some(m) => format!("{}\n{}", text.trim_end(), m), None => text };
     (marked, ok)
 }
 
-/// Bulletproof technical enforcement gate when Triangle Protocol is active (`route == "triangle"` or
-/// `PENELOPE_TRIANGLE_ACTIVE=1`). Closes every known model bypass:
-/// 1. Per-file delegation tracking: calling `telemach_code` on `foo.rs` unlocks ONLY `foo.rs` (not other files).
-/// 2. Anti-chunking budget: tracks cumulative direct head-model code lines per file (max 25 lines total per file).
-/// 3. Validated security override: `triangle_override` is honored ONLY for actual security/auth/crypto/gate paths.
-/// 4. Anti-shell bypass: blocks shell `cat`/`sed -n`/`head`/`tail` reads AND shell code writes (`cat <<`, `sed -i`, `tee`, redirects to code files).
+/// What the gate and the advice know about the turn: which files the lead wrote itself, which it handed over, and which
+/// commands ran since the last change.
 #[derive(Default)]
 struct TriangleGateState {
     delegated_files: std::collections::HashSet<String>,
@@ -1256,11 +1258,16 @@ struct TriangleGateState {
     cortex_directives: String,
     /// Incremented whenever any file-mutating tool, subagent, or mutating shell command executes.
     edit_epoch: u64,
-    /// Canonical shell command -> (edit_epoch when it ran, stored run_id if condensed else 0).
-    recent_runs: std::collections::HashMap<String, (u64, u64)>,
+    /// The runs of this turn by `run_key`, for `replay_run`.
+    recent_runs: std::collections::HashMap<String, PastRun>,
     /// Most recent `next_run_id` assigned by `tools::run` for condensed output.
     last_run_id: u64,
+    /// The kinds of advice this turn has already given.
+    advised: std::collections::HashSet<&'static str>,
 }
+
+/// One `run` call of this turn: the epoch it saw, its stored output (0: none, `text` is whole), and its result.
+struct PastRun { epoch: u64, id: u64, command: String, text: String, took: std::time::Duration, replayed: bool }
 
 fn triangle_gate_state() -> &'static std::sync::Mutex<TriangleGateState> {
     static STATE: std::sync::OnceLock<std::sync::Mutex<TriangleGateState>> = std::sync::OnceLock::new();
@@ -1301,6 +1308,7 @@ pub fn reset_triangle_gate_for_turn() {
         st.edit_epoch = 0;
         st.recent_runs.clear();
         st.last_run_id = 0;
+        st.advised.clear();
     }
 }
 
@@ -1352,6 +1360,10 @@ fn note_last_condensed_run_id(id: u64) {
 }
 
 fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
+    note_tool_result(name, args, ok, "", std::time::Duration::ZERO);
+}
+
+fn note_tool_result(name: &str, args: &serde_json::Value, ok: bool, text: &str, took: std::time::Duration) {
     // A background agent changes files on its own: once its report is read, the same test run is a new run.
     let agents_worked = name == "agent_replies" && !bg_agents().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let Ok(mut st) = triangle_gate_state().lock() else { return };
@@ -1375,9 +1387,10 @@ fn note_triangle_tool_call(name: &str, args: &serde_json::Value, ok: bool) {
         } else {
             let key = run_key(args);
             if !key.is_empty() {
-                let ep = st.edit_epoch;
-                let rid = st.last_run_id;
-                st.recent_runs.insert(key, (ep, rid));
+                let (epoch, id) = (st.edit_epoch, st.last_run_id);
+                let replayed = st.recent_runs.get(&key).is_some_and(|r| r.epoch == epoch && r.replayed);
+                let text = text.chars().take(20_000).collect();
+                st.recent_runs.insert(key, PastRun { epoch, id, command: cmd.to_string(), text, took, replayed });
             }
         }
         st.last_run_id = 0;
@@ -1558,179 +1571,151 @@ fn is_shell_file_read_only(cmd: &str) -> bool {
     })
 }
 
+/// The refusals of the lead in a code session. Only three calls stop here, and none of them carries paid text: a change
+/// before the plan the person asked for, a shell commit past branch protection, and a sleep while agents still work.
+/// Everything else runs; `triangle_advice` names the cheaper way once, after the call.
 pub fn triangle_protocol_gate(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
-    // Applies to both the top-level lead (depth 0) and subsystem orchestrator sub-agents (depth 1, role == "lead").
-    // Execution workers (role == "worker" or depth >= 2) edit their assigned files freely.
     if role != "lead" || crate::agents::depth() > 1 {
         return None;
     }
-    // Enforce KI-Cortex `/plan` or `/plan-fix` directive regardless of route mode:
-    // the model MUST call `plan` before modifying code when KI-Cortex requires planning first.
     let cortex = active_cortex_directives();
     if !cortex.is_empty() && matches!(name, "write" | "edit" | "multi_edit") {
         let low_c = cortex.to_ascii_lowercase();
         let requires_plan_first = low_c.contains("erst plan") || low_c.contains("plan-fix") || low_c.contains("erst planen");
-        if requires_plan_first {
-            let called_plan = triangle_gate_state().lock().map(|s| s.plan_called).unwrap_or(false);
-            if !called_plan {
-                return Some(
-                    "NOT modified (KI-Cortex rule active). Active KI-Cortex strategy requires calling the `plan` tool first before writing or editing code. Call `plan(items: [...])` now.".to_string(),
-                );
-            }
+        if requires_plan_first && !triangle_gate_state().lock().map(|s| s.plan_called).unwrap_or(false) {
+            return Some("NOT modified (KI-Cortex rule active). The person wants a plan first: call `plan(items: [...])`, then repeat this call.".to_string());
         }
     }
-    let active = ctx.cfg["route"].as_str().unwrap_or("").eq_ignore_ascii_case("triangle")
-        || std::env::var("PENELOPE_TRIANGLE_ACTIVE").ok().as_deref() == Some("1");
-    let harness_strict = active || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1");
-    if matches!(name, "run" | "job_start") && harness_strict {
+    if matches!(name, "run" | "job_start") && harness_strict(ctx) {
         let cmd = args["command"].as_str().unwrap_or("");
         if is_shell_git_commit_bypass(cmd) {
-            return Some(
-                "NOT run (Harness Git Tool required). Do not bypass Penelope's built-in `git_commit` tool via shell `git commit`. Use `git_commit` so branch protection, PR rules, and harness tracking apply.".to_string(),
-            );
+            return Some("NOT run. Commits go through git_commit(message, files): it stages, picks the branch and keeps main protected. Run the other parts of this command on their own.".to_string());
         }
-        if active && is_shell_code_write_bypass(cmd) {
-            return Some(
-                "NOT run (Triangle Protocol active). Modifying source files via shell (sed -i / heredoc / redirect / tee / cp / mv / patch / git apply) is blocked while Triangle is selected. Use `telemach_code`, `triangle_build`, or a specialist Blob (`agent`) instead.".to_string(),
-            );
+        if is_shell_sleep_polling(cmd) && agents_running() {
+            return Some("NOT run. Agents still work: agent_replies waits for the next answer and returns at once when it comes.".to_string());
         }
-        if is_shell_file_read_only(cmd) {
-            return Some(
-                "NOT run (Harness-First active). Reading/searching source files via shell cat/sed/head/tail/grep chains is blocked. Use `repo_map`, `graph_locate`, `nostos_fetch` or `scout` instead.".to_string(),
-            );
-        }
-        if is_shell_sleep_polling(cmd) {
-            return Some(
-                "NOT run (Anti-Sleep-Polling Guard). Do not waste minutes and turns with shell `sleep >= 15s` polling. Call `agent_replies` / `job_read` directly or continue independent work.".to_string(),
-            );
-        }
-        // Duplicate-Run Guard: prevent wasting tokens/time by re-running the exact same test/build command
-        // (even with `| tail` / `| grep` appended to bypass condensed output) when no files changed in between!
-        if name == "run" && !is_mutating_shell_command(cmd) {
-            let key = run_key(args);
-            if !key.is_empty() {
-                if let Ok(st) = triangle_gate_state().lock() {
-                    if let Some(&(prev_epoch, prev_id)) = st.recent_runs.get(&key) {
-                        if prev_epoch == st.edit_epoch {
-                            let detail_hint = if prev_id > 0 {
-                                format!(" Only if one specific line is genuinely missing, call `run_detail(id: {}, pattern: \"...\")`.", prev_id)
-                            } else {
-                                String::new()
-                            };
-                            return Some(format!(
-                                "NOT run (Duplicate-Run Guard). This command already ran in this turn with no file changes since then. Work directly with the condensed summary you already received — never re-run the same command (or append `| tail`/`| grep`) just to bypass condensation.{}",
-                                detail_hint
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    if !active {
-        return None;
-    }
-
-    let wants_sec_override = args["triangle_override"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let Ok(mut st) = triangle_gate_state().lock() else { return None };
-
-    match name {
-        "write" => {
-            let path = args["path"].as_str().unwrap_or("");
-            if !is_code_file_path(path) || is_file_delegated(&st, path) {
-                return None;
-            }
-            if wants_sec_override && is_security_critical_path(path) {
-                return None;
-            }
-            let content = args["text"].as_str().or_else(|| args["content"].as_str()).unwrap_or("");
-            let lines = content.lines().count();
-            let norm = norm_gate_path(path);
-            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
-                return Some(format!(
-                    "NOT written (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len()
-                ));
-            }
-            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
-            if used + lines > 25 {
-                return Some(format!(
-                    "NOT written (Triangle Protocol active). Direct head-model code write ({} lines, cumulative {} > 25 in '{}') is blocked while Triangle is selected. Delegate via `triangle_build`, `telemach_code`, or a Blob Team (`team_create` + `agent`).",
-                    lines, used + lines, path
-                ));
-            }
-            st.direct_lines.insert(norm.clone(), used + lines);
-            st.direct_files.insert(norm);
-        }
-        "edit" => {
-            let path = args["path"].as_str().unwrap_or("");
-            if !is_code_file_path(path) || is_file_delegated(&st, path) {
-                return None;
-            }
-            if wants_sec_override && is_security_critical_path(path) {
-                return None;
-            }
-            let new_text = args["new"].as_str().or_else(|| args["new_string"].as_str()).unwrap_or("");
-            let lines = new_text.lines().count();
-            let norm = norm_gate_path(path);
-            if !st.blob_or_team_used && !st.direct_files.contains(&norm) && st.direct_files.len() >= 2 {
-                return Some(format!(
-                    "NOT edited (Blob-Team / Triangle Multi-File Gate). You already edited {} files directly without delegating. For multi-file work, create a Blob Team (`team_create` + parallel specialist Blobs via `agent` with custom `role=...`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len()
-                ));
-            }
-            let used = st.direct_lines.get(&norm).copied().unwrap_or(0);
-            if used + lines > 25 {
-                return Some(format!(
-                    "NOT edited (Triangle Protocol active). Cumulative direct head-model code edits ({} + {} = {} > 25 lines in '{}') are blocked while Triangle is selected. Delegate via `telemach_code` or a specialist Blob (`agent`).",
-                    used, lines, used + lines, path
-                ));
-            }
-            st.direct_lines.insert(norm.clone(), used + lines);
-            st.direct_files.insert(norm);
-        }
-        "multi_edit" => {
-            // The tool takes `files: [{path, edits: [{old, new}]}]`.
-            let Some(files) = args["files"].as_array() else { return None };
-            let mut per_file: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
-            for f in files {
-                let p = f["path"].as_str().unwrap_or("");
-                if !is_code_file_path(p) || is_file_delegated(&st, p) {
-                    continue;
-                }
-                if wants_sec_override && is_security_critical_path(p) {
-                    continue;
-                }
-                let lines: usize = f["edits"].as_array().map(|a| a.iter().map(|e| e["new"].as_str().unwrap_or("").lines().count()).sum()).unwrap_or(0);
-                let norm = norm_gate_path(p);
-                let entry = per_file.entry(norm).or_insert_with(|| (p.to_string(), 0));
-                entry.1 += lines;
-            }
-            let fresh = per_file.keys().filter(|n| !st.direct_files.contains(*n)).count();
-            if !st.blob_or_team_used && fresh > 0 && st.direct_files.len() + fresh > 2 {
-                return Some(format!(
-                    "NOT edited (Blob-Team / Triangle Multi-File Gate). This would be {} files edited directly without delegating. Start specialist Blobs (`agent`, `agents_spawn` or `team_create`), or use `triangle_build` / `telemach_code`.",
-                    st.direct_files.len() + fresh
-                ));
-            }
-            for (norm, (orig_path, added)) in &per_file {
-                let used = st.direct_lines.get(norm).copied().unwrap_or(0);
-                if used + added > 25 {
-                    return Some(format!(
-                        "NOT edited (Triangle Protocol active). Direct multi_edit ({} + {} = {} > 25 lines in '{}') by the head model is blocked while Triangle is selected. Delegate via `telemach_code` or `triangle_build`.",
-                        used, added, used + added, orig_path
-                    ));
-                }
-            }
-            for (norm, (_, added)) in per_file {
-                st.direct_files.insert(norm.clone());
-                *st.direct_lines.entry(norm).or_insert(0) += added;
-            }
-        }
-        _ => {}
     }
     None
+}
+
+fn harness_strict(ctx: &Ctx) -> bool {
+    triangle_on(ctx) || std::env::var("PENELOPE_HARNESS_STRICT").ok().as_deref() == Some("1")
+}
+
+fn agents_running() -> bool {
+    bg_agents().lock().unwrap_or_else(|e| e.into_inner()).values().any(|s| matches!(s, BgAgentStatus::Running { .. }))
+}
+
+/// Lines of new code from which one worker call costs less than the lead writing them. A lead at 25 dollars per million
+/// output tokens and a worker at 5 meet at about 28 lines; reading the task costs the worker about 3,000 tokens.
+const LEAD_LINES: usize = 40;
+
+/// One line about the cheaper way, once per turn and kind, after a call that ran. The text of the call is paid for by
+/// then, so stopping it would only add a second call.
+pub fn triangle_advice(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Value) -> Option<String> {
+    if role != "lead" || crate::agents::depth() > 1 {
+        return None;
+    }
+    let mut st = triangle_gate_state().lock().ok()?;
+    let (kind, text) = match name {
+        "run" | "job_start" => {
+            let cmd = args["command"].as_str().unwrap_or("");
+            if triangle_on(ctx) && is_shell_code_write_bypass(cmd) {
+                ("shell-write", "write, edit and multi_edit keep undo and the project graph for such a change; a shell write has neither.")
+            } else if harness_strict(ctx) && is_shell_file_read_only(cmd) {
+                ("shell-read", "nostos_fetch returns several files or symbols with line numbers in one call.")
+            } else {
+                return None;
+            }
+        }
+        "write" | "edit" | "multi_edit" if triangle_on(ctx) => {
+            let lines = |v: &serde_json::Value| v.as_str().map(|t| t.lines().count()).unwrap_or(0);
+            let one = |st: &mut TriangleGateState, path: &str, n: usize| {
+                if is_code_file_path(path) && !is_file_delegated(st, path) && !is_security_critical_path(path) {
+                    let norm = norm_gate_path(path);
+                    st.direct_files.insert(norm.clone());
+                    *st.direct_lines.entry(norm).or_insert(0) += n;
+                }
+            };
+            if name == "multi_edit" {
+                for f in args["files"].as_array().into_iter().flatten() {
+                    let n = f["edits"].as_array().map(|a| a.iter().map(|e| lines(&e["new"])).sum()).unwrap_or(0);
+                    one(&mut st, f["path"].as_str().unwrap_or(""), n);
+                }
+            } else {
+                let n = lines(&args["text"]).max(lines(&args["content"])).max(lines(&args["new"])).max(lines(&args["new_string"]));
+                one(&mut st, args["path"].as_str().unwrap_or(""), n);
+            }
+            let total: usize = st.direct_lines.values().sum();
+            if total <= LEAD_LINES || st.blob_or_team_used {
+                return None;
+            }
+            ("lead-lines", "the next new file or larger change is cheaper with triangle_build: a worker writes and tests it in one call.")
+        }
+        _ => return None,
+    };
+    st.advised.insert(kind).then(|| format!("[tip: {}]", text))
+}
+
+/// A `run` call that repeats a command of this turn while no file changed. A command that ends in a filter gets that
+/// filter over the stored output; the same command gets its stored result once. A third call runs for real.
+fn replay_run(ctx: &Ctx, name: &str, args: &serde_json::Value) -> Option<(String, bool)> {
+    let cmd = args["command"].as_str().unwrap_or("");
+    if name != "run" || !args["question"].as_str().unwrap_or("").trim().is_empty() || is_mutating_shell_command(cmd) {
+        return None;
+    }
+    let key = run_key(args);
+    if key.is_empty() {
+        return None;
+    }
+    let mut st = triangle_gate_state().lock().ok()?;
+    let epoch = st.edit_epoch;
+    let old = st.recent_runs.get_mut(&key)?;
+    if old.epoch != epoch || old.took < REPLAY_FROM || old.replayed {
+        return None;
+    }
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let same = squash(&old.command) == squash(cmd);
+    if same {
+        old.replayed = true;
+        return Some((format!("[same command, no file changed since: stored result of this turn]\n{}", old.text), true));
+    }
+    // `cargo test` ran, now `cargo test | grep FAILED`: the filter reads the stored output.
+    let whole = canonical_run_key(&old.command) == squash(&old.command.replace("2>&1", " ")).to_ascii_lowercase();
+    let filter = trailing_filter(cmd)?;
+    if !whole {
+        return None;
+    }
+    let source = if old.id > 0 { std::fs::read_to_string(ctx.root.join("runs").join(format!("{}.log", old.id))).ok()? } else { old.text.clone() };
+    drop(st);
+    let out = filter_text(&filter, &source)?;
+    Some((format!("[filter over the stored output of the same command, no file changed since]\n{}", out.chars().take(12_000).collect::<String>()), true))
+}
+
+/// Commands below this time simply run again.
+const REPLAY_FROM: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The filters at the end of a command: `| grep x | tail -5` as `grep x | tail -5`.
+fn trailing_filter(cmd: &str) -> Option<String> {
+    let cut = canonical_run_key(cmd);
+    let flat = cmd.replace("2>&1", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let rest = flat.get(cut.len()..)?.trim().trim_start_matches('|').trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn filter_text(filter: &str, text: &str) -> Option<String> {
+    use std::io::Write;
+    // Only plain filters: nothing that opens another command, a file or a subshell.
+    if filter.contains([';', '&', '`', '$', '<', '>', '\n']) {
+        return None;
+    }
+    let mut child = crate::platform::shell(filter).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut into = child.stdin.take()?;
+    let owned = text.to_string();
+    let feed = std::thread::spawn(move || { let _ = into.write_all(owned.as_bytes()); });
+    let out = child.wait_with_output().ok()?;
+    let _ = feed.join();
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The prefix of the last line that the MCP child adds to a successful write, edit or undo. The claude-cli stream
