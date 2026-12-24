@@ -711,6 +711,7 @@ fn quick_build(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let named_below = |t: &str| t.split_whitespace().any(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '.').starts_with(&format!("{}/", below)));
     let below = if build.parts.iter().any(|p| named_below(&p.task) || p.files.iter().any(|f| named_below(f))) { "" } else { below };
     let root = crate::triangle::swift::work_root(&crate::config::workspace_root(ctx), below)?;
+    let root = crate::triangle::swift::build_root(ctx, &root)?;
     let named = a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "auto");
     let first = match named {
         Some(m) => Some(crate::agents::agent_model(ctx, m)?),

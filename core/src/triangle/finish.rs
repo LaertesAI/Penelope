@@ -289,6 +289,10 @@ pub fn parse_verdict(raw: &str) -> Option<Verdict> {
 /// The text files of the task folder with their content, for the review. Hidden folders, caches and binary files are
 /// left out; each file and the whole snapshot are cut at a fixed length.
 pub fn snapshot(root: &Path) -> String {
+    snapshot_of(root, &|_| true)
+}
+
+fn snapshot_of(root: &Path, shown: &dyn Fn(&str) -> bool) -> String {
     let mut files = Vec::new();
     collect_files(root, root, &mut files);
     files.sort();
@@ -298,6 +302,7 @@ pub fn snapshot(root: &Path) -> String {
             out.push_str("\n(more files not shown)\n");
             break;
         }
+        if !shown(&rel) { continue; }
         let Ok(bytes) = std::fs::read(root.join(&rel)) else { continue };
         let Ok(text) = String::from_utf8(bytes) else { continue };
         let body: String = text.chars().take(FILE_CHARS).collect();
@@ -305,6 +310,12 @@ pub fn snapshot(root: &Path) -> String {
         out.push_str(&format!("=== {rel} ===\n{body}{cut}\n"));
     }
     out
+}
+
+/// The snapshot a reviewer gets: of the copy the build wrote, without the files a path rule keeps from models.
+fn snapshot_for(ctx: &crate::config::Ctx, workdir: &Path) -> String {
+    let seen = crate::triangle::swift::build_root(ctx, workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    snapshot_of(&seen, &|rel| !crate::triangle::swift::withheld(ctx, &seen.join(rel)))
 }
 
 pub(crate) fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -389,8 +400,8 @@ fn with_steps(
         out.map(|r| r.text)
     };
     let mut lead = |p: &str| chat(ctx, p);
-    let snap = || snapshot(workdir);
-    let mut proof = || super::proof::prove(workdir);
+    let snap = || snapshot_for(ctx, workdir);
+    let mut proof = || super::proof::prove(&crate::triangle::swift::build_root(ctx, workdir).unwrap_or_else(|_| workdir.to_path_buf()));
     finish(prompt, note, &snap, Steps { worker, review: &mut review, lead: &mut lead, proof: &mut proof })
 }
 
@@ -430,7 +441,7 @@ pub fn build(
         files.extend(o.files.iter().map(|(p, _)| p.clone()));
         files.sort();
         files.dedup();
-        if o.ok { Ok(swift::report(workdir, &market.used(), &o)) } else { Err(o.trouble) }
+        if o.ok { Ok(swift::report(&swift::build_root(ctx, workdir)?, &market.used(), &o)) } else { Err(o.trouble) }
     };
     let (res, by) = with_steps(ctx, prompt, "", workdir, chat, &mut worker);
     res.map(|a| format!("{a}\n\nTriangle finish: {}.", label(by)))
@@ -652,4 +663,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(s, "=== a.py ===\nprint(1)\n=== tests/test_a.py ===\nassert 1\n");
     }
+
+    #[test]
+    fn the_review_reads_the_copy_of_the_turn_and_no_blocked_file() {
+        let dir = std::env::temp_dir().join(format!("penelope-finish-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{:?}", args);
+        std::fs::write(dir.join("a.py"), "live\n").unwrap();
+        std::fs::write(dir.join("credentials.json"), "zebra-4713\n").unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.email", "t@example.org"], &["config", "user.name", "T"], &["add", "a.py", "credentials.json"], &["commit", "-q", "-m", "a"]] { git(args); }
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["edit_policy"] = serde_json::json!("worktree");
+        ctx.cfg["_session"] = serde_json::json!("sess-f");
+        let tree = crate::isolated::ensure(&ctx, Some("sess-f")).unwrap();
+        std::fs::write(tree.join("a.py"), "written\n").unwrap();
+        let seen = snapshot_for(&ctx, &dir);
+        assert!(seen.contains("written") && !seen.contains("live"), "{}", seen);
+        assert!(!seen.contains("zebra-4713"), "{}", seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
