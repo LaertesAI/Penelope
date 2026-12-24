@@ -1238,10 +1238,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // judge at the end must use this name, or it reads `turn-<new id>`, which does not exist.
         let turn_session = self.session.clone();
         if isolated {
-            match crate::isolated::ensure(ctx, turn_session.as_deref()) {
-                Ok(tree) => on(Event::Notice(format!("isolated turn: writes go to {}", tree.display()))),
-                Err(e) => return Err(e),
-            }
+            // The answer names the worktree when the turn changed something; a line per turn would only fill the chat.
+            crate::isolated::ensure(ctx, turn_session.as_deref())?;
         }
         let hook_note = crate::hooks::user_prompt(ctx, user)?;          // user_prompt hooks of the person: exit 2 refuses the prompt
         crate::tools::begin_turn();
@@ -1528,7 +1526,6 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                         .collect();
                     match crate::isolated::judge(&ctx.cfg["weak"], &diff, &evidence) {
                         Ok(verdict) => {
-                            on(Event::Notice(format!("judge: {}", verdict.lines().next().unwrap_or("").trim())));
                             if let Ok(answer) = &out {
                                 out = Ok(format!("{}\n\nisolated turn {} · judge: {}\n{}",
                                     answer, crate::isolated::turn_name(turn_session.as_deref()),
@@ -2264,6 +2261,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             },
             &mut |call| {
                 let _call = crate::agentlive::call_begin(ctx, &call.id);
+                // `tool_call` names the tool it stands for: from here on it is that call, with its rights and its card.
+                let unwrapped;
+                let call = if call.name == crate::calibrate::CALL { unwrapped = crate::calibrate::unwrap_call(call); &unwrapped } else { call };
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
                 let typed;
                 let call = if call.id.starts_with("text-call-") { typed = crate::calibrate::typed_call(&full, call); &typed } else { call };
@@ -3182,6 +3182,24 @@ done
         c.turn_with(&ctx, "Now rename the function in parser.rs", "", &mut |_| {}).unwrap();
         let after = seen.lock().unwrap()[3].body["tools"].to_string();
         assert_eq!(after, later, "the tool list does not change back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tool_call_proxy_runs_the_tool_it_names_and_shows_that_tool() {
+        let (address, seen) = crate::llm::fake::serve(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": crate::calibrate::CALL, "arguments": "{\"name\": \"tree\", \"arguments\": {}}"}},
+                {"id": "c2", "type": "function", "function": {"name": crate::calibrate::CALL, "arguments": "{\"name\": \"no_such_tool\"}"}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()),
+            answer("done", 20)]);
+        let (ctx, dir) = api_ctx("proxy-lead", &address);
+        let mut names = Vec::new();
+        Chat::new().turn_with(&ctx, "Show the folder", "", &mut |e| if let Event::ToolStart { name, .. } = e { names.push(name); }).unwrap();
+        let sent = seen.lock().unwrap()[1].body["messages"].to_string();
+        assert!(!sent.contains("unknown tool tool_call") && !sent.contains("unknown tool tree"), "{}", sent);
+        assert!(sent.contains("unknown tool no_such_tool"), "a name outside the list stays refused: {}", sent);
+        assert!(names.iter().any(|n| n == "tree") && !names.iter().any(|n| n == crate::calibrate::CALL), "{:?}", names);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

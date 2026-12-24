@@ -197,7 +197,7 @@ pub fn effective(ctx: &Ctx, name: &str, depth: u32) -> Ctx {
     // Default edit_policy to "worktree" for code mode inside git repos unless explicitly overridden (P1.2).
     if out.cfg["edit_policy"].as_str() == Some("ask")
         && out.cfg["modes"][name]["edit_policy"].as_str() == Some("worktree")
-        && crate::isolated::project_dir(ctx).is_ok()
+        && crate::isolated::possible(ctx)
     {
         out.cfg["edit_policy"] = json!("worktree");
     }
@@ -1228,6 +1228,10 @@ mod tests {
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         assert_eq!(ctx.cfg["edit_policy"].as_str(), Some("ask"));
+        // Without a commit there is nothing to branch from: the chat works in the folder and asks before each write.
+        assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("ask"));
+        assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+            "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "first"]).current_dir(&dir).status().unwrap().success());
         assert_eq!(effective(&ctx, "code", 0).cfg["edit_policy"].as_str(), Some("worktree"));
         assert_eq!(effective(&ctx, "work", 0).cfg["edit_policy"].as_str(), Some("ask"));
         ctx.cfg["edit_policy"] = json!("never");

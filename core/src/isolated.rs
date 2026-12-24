@@ -43,6 +43,12 @@ pub fn ensure(ctx: &Ctx, chat_session: Option<&str>) -> Result<PathBuf, String> 
     Ok(path)
 }
 
+/// True when a turn worktree can be made here: a git checkout with a commit. `git init` alone has no HEAD to branch from.
+pub fn possible(ctx: &Ctx) -> bool {
+    project_dir(ctx).map(|p| std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output().map(|o| o.status.success()).unwrap_or(false)).unwrap_or(false)
+}
+
 /// The project root: the git toplevel above the current folder.
 pub fn project_dir(ctx: &Ctx) -> Result<PathBuf, String> {
     let probe = if ctx.root.is_absolute() { ctx.root.clone() } else { std::env::current_dir().unwrap_or_default().join(&ctx.root) };
