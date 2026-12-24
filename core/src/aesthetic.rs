@@ -42,7 +42,7 @@ pub const ARCHETYPES: &[Archetype] = &[
         label: "Obsidian Precision",
         polarity: "dark",
         surfaces: ["#0E0E11", "#16161B", "#201F25"],
-        inks: ["#F4F2EE", "#ABA69E"],
+        inks: ["#F4F2EE", "#C1BCB4"],
         accent: "#E0784B",
         cta_bg: "#B5471D",
         cta_fg: "#FFFFFF",
@@ -66,7 +66,7 @@ pub const ARCHETYPES: &[Archetype] = &[
         label: "Editorial Monograph",
         polarity: "dark",
         surfaces: ["#111114", "#1A191F", "#25242C"],
-        inks: ["#F6F3EC", "#B5AFA6"],
+        inks: ["#F6F3EC", "#C3BDB4"],
         accent: "#D98A4E",
         cta_bg: "#A8421A",
         cta_fg: "#FFFFFF",
@@ -78,7 +78,7 @@ pub const ARCHETYPES: &[Archetype] = &[
         label: "Technical Blueprint",
         polarity: "dark",
         surfaces: ["#0B0F14", "#131A22", "#1C2530"],
-        inks: ["#EEF3F8", "#9DB0C4"],
+        inks: ["#EEF3F8", "#ADC0D4"],
         accent: "#5A9CF8",
         cta_bg: "#1F5FB8",
         cta_fg: "#FFFFFF",
@@ -90,7 +90,7 @@ pub const ARCHETYPES: &[Archetype] = &[
         label: "Kinetic 3D Stage",
         polarity: "dark",
         surfaces: ["#0C0C0F", "#15161D", "#1E202B"],
-        inks: ["#F4F4F6", "#A7AAB4"],
+        inks: ["#F4F4F6", "#B9BCC6"],
         accent: "#E0784B",
         cta_bg: "#B5471D",
         cta_fg: "#FFFFFF",
@@ -3055,9 +3055,9 @@ pub fn detect_domain(goal: &str) -> &'static str {
 /// The layout plan of a domain, one line for the brief.
 fn domain_layout(domain: &str) -> &'static str {
     match domain {
-        "craft-hospitality" => "daylight editorial; name and CTA as typographic hero, hours visible, products as a typeset price list, not cards.",
+        "craft-hospitality" => "daylight editorial; oversized name as hero with CTA and today's hours beside it, products as a typeset price list, not cards.",
         "telemetry-dashboard" => "1 lead KPI at 2x size, the others in one compact row, slim alert strip, then a wide SVG chart.",
-        "desktop-settings" => "calm 2 columns: 220px nav, form max 720px; rows split by hairlines; sticky save bar.",
+        "desktop-settings" => "calm 2 columns: 220px nav, form max 720px; rows split by hairlines; sticky save bar; on phones a section picker with chevron.",
         "editorial-landing" => "strong typographic hero on an asymmetric grid, 1 CTA, generous space.",
         _ => "1 primary task leads on an asymmetric grid, all else stays quiet.",
     }
@@ -3367,13 +3367,20 @@ pub fn compile_design_spec(
     } else {
         domain_layout(domain)
     };
+    // One line of craft per kind of screen: a chart grammar only where charts are, elsewhere the idea that makes the
+    // page its own.
+    let detail = if domain == "telemetry-dashboard" {
+        "Charts: 1.5-2px line, faint grid, direct labels no line crosses, translucent fill."
+    } else {
+        "Signature: 1 memorable idea taken from the subject."
+    };
     let brief = format!(
         "WDS/3 {}, {pol}. Design directly in one clean pass — do not loop or over-engineer bloated CSS/JS.\n\
 Color: bg {}; ink {}; accent {accent}; CTA {cta_bg}/{cta_fg}. APCA text 75+, CTA 60+.\n\
 Type: {} / {}; h1 {}; {}; figures tabular-nums.\n\
 Layout: {layout}\n\
 Focus: exactly 1 dominant point above the fold, never 3 equal boxes.\n\
-Craft: no cartoon or clip-art drawings (food, houses, people), no chunky blocks. Use type, 1px hairlines, tonal fields. Charts: 1.5-2px line, faint grid, direct labels, translucent fill.\n\
+Craft: no cartoon or clip-art drawings (food, houses, people), chunky blocks or empty bands. Use type, 1px hairlines, tonal fields, geometric accents. {detail}\n\
 390px: 1-line nav or toggle, no orphan word; sidebars full width under 720px, labels uncut; input, select, textarea 100%; alerts slim, above the fold.\n\
 Motion: transform/opacity, reduced-motion. No CDN, inline handlers, pills, purple-cyan.",
         arch.label, surfaces.join(" "), inks.join(" "), t.display, t.body, t.tracking, t.measure,
@@ -3797,8 +3804,16 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let bakery = compile_design_spec("Landing page for a village bakery", None, "auto");
         assert_eq!(bakery.archetype, "warm-atelier");
         assert_eq!(bakery.spec["tokens"]["pol"], "light");
-        for part in ["clip-art", "390px", "Design directly in one clean pass — do not loop", "tabular-nums", "exactly 1 dominant", "textarea 100%", "translucent"] {
+        for part in ["clip-art", "390px", "Design directly in one clean pass — do not loop", "tabular-nums", "exactly 1 dominant", "textarea 100%", "Signature:"] {
             assert!(bakery.compact_text.contains(part), "{part} is missing: {}", bakery.compact_text);
+        }
+        assert!(compile_design_spec("energy dashboard", None, "auto").compact_text.contains("translucent fill"));
+        // The palettes the brief hands out pass the gate that checks the page: every ink on every surface.
+        for a in ARCHETYPES {
+            for (ink, surface) in a.inks.iter().flat_map(|i| a.surfaces.iter().map(move |s| (i, s))) {
+                assert!(apca_contrast(ink, surface).abs() >= 60.0, "{}: {ink} on {surface}", a.id);
+            }
+            assert!(apca_contrast(a.cta_fg, a.cta_bg).abs() >= 60.0, "{}", a.id);
         }
         // Rotation and a dark taste memory never turn a bakery dark; an explicit wish does.
         let mut mem = default_taste_memory("default");
