@@ -373,6 +373,34 @@ pub fn with_cancel<T>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `with_cancel` for a turn that holds its stop flag only by reference: a helper thread copies it while `f` runs, so a
+/// stop also kills the command that the `run` tool is waiting for.
+pub fn with_stop_flag<T>(cancel: Option<&AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let Some(cancel) = cancel else { return f() };
+    let flag = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+    let done = AtomicBool::new(false);
+    struct End<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.unpark();
+        }
+    }
+    std::thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            }
+        });
+        let _end = End(&done, watcher.thread().clone());
+        with_cancel(&flag, f)
+    })
+}
+
 /// One hand-off: who gives, who takes, what, and what the taker knows.
 #[derive(Clone, Debug)]
 pub struct Request {

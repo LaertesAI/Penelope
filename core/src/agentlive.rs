@@ -178,6 +178,18 @@ pub fn with_note(ctx: &Ctx, run_id: &str, result: String) -> String {
     out
 }
 
+/// A note that came after the last tool call of a subagent goes, with that subagent's result, to the caller of the tool
+/// call `call_id`, so it is not lost. A run that still works keeps its note.
+pub fn with_left_notes(ctx: &Ctx, call_id: &str, mut result: String) -> String {
+    for run in call_values(ctx, call_id, "run").into_iter().filter(|r| valid_name(r)) {
+        if note_file(ctx, &run).is_file() && read(ctx, &run)["state"].as_str() != Some("running") {
+            let notes = with_note(ctx, &run, String::new());
+            result.push_str(&notes);
+        }
+    }
+    result
+}
+
 /// Names the run of this MCP child for its notes. The claude command of a subagent sets it.
 pub const NOTE_ENV: &str = "PENELOPE_RUN_NOTE";
 
@@ -622,6 +634,24 @@ mod tests {
         let sink = StepSink::off();
         sink.step_state("running", "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_after_the_last_tool_call_goes_to_the_caller_with_the_result() {
+        let root = std::env::temp_dir().join(format!("penelope-agentlive-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ctx = crate::config::load(&root.join(".penelope"));
+        let run = {
+            let _call = call_begin(&ctx, "toolu_left");
+            Journal::start(&ctx, "scout", None, json!({"goal": "look"})).unwrap()
+        };
+        steer(&ctx, run.run_id(), "also check the readme").unwrap();
+        assert_eq!(with_left_notes(&ctx, "toolu_left", "out".into()), "out", "a running agent keeps its note");
+        run.done("done", "", 0.0);
+        let got = with_left_notes(&ctx, "toolu_left", "report".into());
+        assert!(got.starts_with("report") && got.contains("also check the readme"), "{got}");
+        assert_eq!(with_left_notes(&ctx, "toolu_left", "next".into()), "next", "taken once");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

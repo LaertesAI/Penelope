@@ -767,7 +767,7 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
         crate::route::with_screen(screen, || {
             crate::route::with_web_grants(allow_search, allow_visit, || {
                 crate::route::with_ask_person(ask_person, || {
-                    run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen)
+                    crate::modes::with_stop_flag(cancel, || run_turn_inner(ctx, name, from, text, person, outside, wait, cancel, on, screen))
                 })
             })
         })
@@ -1097,10 +1097,11 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
             } else {
                 (format!("NOT called. unknown tool {} — it is not in the tool list of this agent.", call.name), false)
             };
-            let called = match lazy.as_mut() {
+            let mut called = match lazy.as_mut() {
                 Some(l) => l.call(ctx, &call.name, &call.args, run),
                 None => run(),
             };
+            called.0 = crate::agentlive::with_left_notes(ctx, &call.id, called.0);
             let summary = crate::backend::first_line(&called.0);
             seen.borrow_mut().call(&call.name, &call.args, &called.0, called.1);
             if !called.1 {
@@ -2358,6 +2359,25 @@ mod tests {
         assert_eq!(crate::agents::entry(&ctx, "ann").unwrap()["session"], entry["session"], "save keeps the session");
         crate::agents::save(&ctx, &crate::agents::parse("$ann(role=lead)").unwrap()).unwrap();
         assert_eq!(crate::agents::entry(&ctx, "ann").unwrap()["session"], entry["session"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_kills_the_command_a_turn_waits_for() {
+        let (mut ctx, _) = project("stopcmd", vec![call("run", json!({"command": "sleep 30"})), say("ok")]);
+        ctx.cfg["run_policy"] = json!("all");
+        store(&ctx, &["sid"]);
+        let stop = AtomicBool::new(false);
+        let began = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let stop = &stop;
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let _ = send_message(&ctx, "sid", "wait", Some(stop), &mut |_| {});
+        });
+        assert!(began.elapsed().as_secs() < 15, "the command ran on: {:?}", began.elapsed());
     }
 
     #[test]
