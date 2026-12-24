@@ -45,8 +45,8 @@ fn the_mcp_server_offers_the_tools_of_the_mode_in_its_environment_and_refuses_th
         names,
         vec![
             "agent_configure", "agent_create", "agent_replies", "agent_send", "ask_user",
-            "hand_off", "memory_find", "mesh_request", "session_message", "team_create",
-            "team_read", "team_send", "workflow_run"
+            "hand_off", "memory_find", "mesh_request", "session_message", "sessions_list", "team_add",
+            "team_create", "team_read", "team_remove", "team_send", "workflow_run"
         ],
         "chat talks and transfers to agents, teams, modes and sessions: {}",
         out
