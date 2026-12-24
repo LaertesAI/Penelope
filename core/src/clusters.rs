@@ -2044,7 +2044,8 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
         system.to_string()
     };
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
-    let allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
+    let mut allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
+    crate::backend::append_indexed_tools(&mut allowed, tool_list);
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
     cmd.args(["-p", task, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
               crate::claudecli::system_flag(), &system_prompt, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);

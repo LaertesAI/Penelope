@@ -148,6 +148,9 @@ pub struct Spec {
     /// With `vault_sites` and the embedded browser the window is visible (`SDL_MCP_SHOW=1`) when there is a display,
     /// so a person can sign in. `false` keeps it headless. An agent's own virtual display is always visible.
     pub browser_show: bool,
+    /// The judge step is left out when the lead of the part ran a passing check after its last change. Set for the
+    /// parts a session hands out: the session checks the whole again.
+    pub trust_check: bool,
 }
 
 pub type AgentSpec = Spec;
@@ -171,6 +174,7 @@ impl Default for Spec {
             tools: Vec::new(),
             vault_sites: Vec::new(),
             browser_mode: "embedded".into(),
+            trust_check: false,
             browser_show: true,
         }
     }
@@ -1845,6 +1849,7 @@ pub fn load(ctx: &Ctx, name: &str) -> Option<Spec> {
         vault_sites: a["vault_sites"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
         browser_mode: a["browser_mode"].as_str().filter(|s| matches!(*s, "embedded" | "attach")).unwrap_or("embedded").to_string(),
         browser_show: a["browser_show"].as_bool().unwrap_or(true),
+        trust_check: false,
     })
 }
 
@@ -2072,6 +2077,28 @@ pub(crate) struct Done {
     pub(crate) tokens_out: u64,
     /// Tool calls a permission or a gate refused in this task, as "tool: reason".
     pub(crate) refused: Vec<String>,
+    /// A check passed after the last file change of this task.
+    pub(crate) proven: bool,
+}
+
+/// Follows the calls of a step: `passed` is true while a passing check is newer than every change.
+#[derive(Default)]
+struct Evidence { passed: bool }
+
+impl Evidence {
+    fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
+        match tool {
+            "triangle_build" => self.passed = ok && text.contains("Checked: every file parses and `"),
+            "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
+            "run" => {
+                let low = args.to_lowercase();
+                let test = ["test", "check", "clippy", "lint", "tsc", "build", "verify"].iter().any(|w| low.contains(w));
+                if test { self.passed = ok && text.trim_start().starts_with("exit code 0"); }
+            }
+            "write" | "edit" | "multi_edit" | "undo" | "agents_spawn" | "agent" => self.passed = false,
+            _ => {}
+        }
+    }
 }
 
 /// A worker step that failed goes up once, to the model of the lead, with the reason. A stop, a refusal and a used-up
@@ -2102,9 +2129,11 @@ fn api_task(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str, 
     if !spec.thinking.is_empty() {
         model["effort"] = json!(spec.thinking);
     }
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. \
+    let mut model = model;
+    if step.role == "lead" { with_lead_tools(&mut model); }
+    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nThe user talks to the lead only; your answer goes back to the run. {}\
 Keep your report concise (at most 15 short lines): answer first, then facts and paths; never paste raw tool output or long paragraphs. Say plainly what failed. Tools are checked by the harness: a refusal starts with NOT called.\nWhat earlier steps found:\n{}",
-                         step.role, thinking_line(&spec.thinking), spec.goal, if previous.is_empty() { "(nothing yet)" } else { previous });
+                         step.role, thinking_line(&spec.thinking), spec.goal, folder_line(ctx), if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut tools: Vec<Value> = crate::mcp::tool_specs_for(ctx, step.role).as_array().cloned().unwrap_or_default();
     tools.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
     // The step report only writes down what the steps before it found (they are in the system text), so it needs none of
@@ -2128,6 +2157,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
     let (tools, system) = crate::calibrate::shape_tools(&model, tools, system);
     let mut history = vec![crate::llm::user_message(&step.text)];
     let mut usage = crate::llm::Usage::default();
+    let mut evidence = Evidence::default();
     let rounds = if crate::eval::in_eval_task() {
         spec.max_steps.max(2)
     } else if spec.max_steps == 0 {
@@ -2149,6 +2179,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
             None => run(),
         };
         sink.borrow_mut().tool_end(&call.id, result.1, &result.0);
+        evidence.note(&call.name, &call.args.to_string(), result.1, &result.0);
         result
     }, &mut |piece: &str| sink.borrow_mut().text_piece(piece)));
     let out = match out {
@@ -2180,8 +2211,21 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         other => other,
     };
     crate::cost::record(ctx, step.role, &usage.model_name(model["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out);
-    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new() })
+    Ok(Done { text: out?, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, refused: Vec::new(), proven: evidence.passed })
 }
+
+/// The project folder for the text of a step. Without it a model guesses a folder and its commands do not start.
+fn folder_line(ctx: &Ctx) -> String {
+    format!("The project folder is {}. Every tool works there: give paths relative to it and leave cwd out, unless the goal names another folder. ", crate::git::project_dir(ctx).display())
+}
+
+/// The lead of a part hands out work, so those tools keep their full schema. Looking them up cost it two turns.
+fn with_lead_tools(model: &mut Value) {
+    let mut core: Vec<Value> = model["core_tools"].as_array().cloned().unwrap_or_default();
+    for t in LEAD_TOOLS { if !core.iter().any(|c| c == t) { core.push(json!(t)); } }
+    model["core_tools"] = json!(core);
+}
+const LEAD_TOOLS: [&str; 3] = ["triangle_build", "agents_spawn", "agent_replies"];
 
 /// The environment of the Penelope MCP server that a claude command gets for one step. `PENELOPE_SCREEN=1` hands the
 /// server the screen grant of the run, so a worker or judge of an agent with a desktop sees `screen` and `cursor`.
@@ -2224,11 +2268,20 @@ pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Valu
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
     use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
-    let env = claude_env(ctx, step.role);
+    let mut env = claude_env(ctx, step.role);
+    let mut allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
+    // The same short tool list as in the chat. The full list is about 65,000 bytes in every new process.
+    let list = crate::calibrate::with_default_tool_list(model, allowed.len())["tool_list"].as_str().unwrap_or("full").to_string();
+    let mut hint = "";
+    if crate::calibrate::indexed_list(&list) {
+        env["PENELOPE_TOOL_LIST"] = json!(list);
+        if step.role == "lead" { env["PENELOPE_CORE_TOOLS"] = json!(LEAD_TOOLS.join(",")); }
+        crate::backend::append_indexed_tools(&mut allowed, &list);
+        if crate::calibrate::lazy_repair(&list) && list != "catalog" { hint = crate::calibrate::INDEX_HINT; }
+    }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
-    let allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
-    let system = format!("You are the {} of a Penelope agent run. {}\nGoal: {}\nYour answer goes back to the run, not to the user. \\
-Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), spec.goal,
+    let system = format!("You are the {} of a Penelope agent run. {}{}\nGoal: {}\nYour answer goes back to the run, not to the user. {}\
+Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), hint, spec.goal, folder_line(ctx),
                          if previous.is_empty() { "(nothing yet)" } else { previous });
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
     cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
@@ -2240,6 +2293,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        cmd.env(crate::claudecli::OWNER_ENV, std::process::id().to_string());
     }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("cannot start the claude command: {}", e))?;
@@ -2253,13 +2307,17 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     });
     let mut stream = crate::backend::ClaudeStream::default();
     let mut stopped = false;
-    let mut names: Vec<(String, String)> = Vec::new();
+    let mut names: Vec<(String, String, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    let mut evidence = Evidence::default();
     let mut watch = |ev: crate::backend::Event| {
+        if let crate::backend::Event::ToolEnd { id, ok, summary, .. } = &ev {
+            if let Some((_, tool, args)) = names.iter().find(|(i, _, _)| i == id) { evidence.note(tool, args, *ok, summary); }
+        }
         match &ev {
-            crate::backend::Event::ToolStart { id, name, .. } => names.push((id.clone(), name.clone())),
+            crate::backend::Event::ToolStart { id, name, detail } => names.push((id.clone(), name.trim_start_matches("mcp__penelope__").to_string(), detail.clone())),
             crate::backend::Event::ToolEnd { id, ok: false, summary, .. } if refusal(summary) => {
-                let tool = names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                let tool = names.iter().find(|(i, _, _)| i == id).map(|(_, n, _)| n.clone()).unwrap_or_default();
                 refused.push(format!("{}: {}", tool, summary.chars().take(240).collect::<String>()));
             }
             _ => {}
@@ -2297,7 +2355,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     drop(watch);
-    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused })
+    Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused, proven: evidence.passed })
 }
 
 /// True for the result of a tool call that a permission, a mode or a gate refused (and nothing else went wrong).
@@ -2362,7 +2420,9 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
         if id.is_empty() {
             return Err(format!("NOT started. Name a model after '{}:'.", p.name));
         }
-        return resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e));
+        let mut m = resolve_model_setting_restricted(ctx, &base, &json!({"provider": p.name, "model": id})).map_err(|e| format!("NOT started. {}", e))?;
+        if let Some(body) = crate::workers::quiet(p.name, id).filter(|_| m["body"].is_null()) { m["body"] = body; }
+        return Ok(m);
     }
     let configured = slots.iter().filter_map(|s| slot_model(ctx, s)).find(|m| m["model"].as_str() == Some(name));
     // The id of a slot on another provider keeps its address and its key; on the base provider it would not exist.
@@ -2535,6 +2595,10 @@ fn run_plan(
     }
 
     enum StepOutcome<'a> {
+        Proven {
+            member: String,
+            step: &'a Step,
+        },
         NoModel {
             member: String,
             step: &'a Step,
@@ -2597,6 +2661,7 @@ fn run_plan(
     let mut step_outcomes: Vec<Option<StepOutcome<'_>>> = (0..n_steps).map(|_| None).collect();
     let mut step_prev_chunks: Vec<Option<String>> = vec![None; n_steps];
     let mut stopped_early = false;
+    let mut proven = false;
 
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, StepOutcome<'_>)>();
@@ -2635,6 +2700,18 @@ fn run_plan(
                 };
                 let step = &steps[i];
                 let member = format!("{}.{}", spec.name, step.name);
+                // The lead ran a passing check after its last change; a judge would run the same check again.
+                if spec.trust_check && step.role == "judge" && proven {
+                    step_outcomes[i] = Some(StepOutcome::Proven { member, step });
+                    for &dep_i in &succ_of[i] {
+                        indegree[dep_i] = indegree[dep_i].saturating_sub(1);
+                        if indegree[dep_i] == 0 && !scheduled[dep_i] {
+                            ready.push((cp_rank[dep_i], std::cmp::Reverse(dep_i)));
+                            scheduled[dep_i] = true;
+                        }
+                    }
+                    continue;
+                }
                 let role_label = crate::route::model_name(ctx, step.role);
                 let custom_role_cfg = if !matches!(spec.role.as_str(), "orchestrator" | "lead" | "worker" | "judge") {
                     ctx.cfg["roles"][&spec.role].as_object().map(|_| ctx.cfg["roles"][&spec.role].clone())
@@ -2806,6 +2883,7 @@ fn run_plan(
                 ..
             } = outcome
             {
+                proven = d.proven;
                 let short: String = d.text.chars().take(2400).collect();
                 step_prev_chunks[done_i] = Some(format!(
                     "[{}] {}\n{}\n",
@@ -2833,6 +2911,10 @@ fn run_plan(
         };
         step_num += 1;
         match outcome {
+            StepOutcome::Proven { member, step } => {
+                out.push_str(&format!("\n[{}/{}] {} · not needed: the lead's own check passed after its last change.\n", step_num, steps.len(), member));
+                crate::crew::set(ctx, &member, step.role, &json!({"model": ""}), "done");
+            }
             StepOutcome::NoModel {
                 member,
                 step,
@@ -2981,6 +3063,24 @@ mod tests {
         // a second start changes nothing
         super::seed_defaults(&ctx);
         assert_eq!(super::names(&ctx).len(), 5);
+    }
+
+    #[test]
+    fn a_passed_check_counts_until_the_next_change() {
+        let mut e = super::Evidence::default();
+        e.note("run", r#"{"command":"python3 tests/test_a.py"}"#, true, "exit code 0\nok");
+        assert!(e.passed);
+        e.note("read", "{}", true, "text");
+        e.note("run", r#"{"command":"ls"}"#, true, "exit code 0");
+        assert!(e.passed, "looking changes nothing");
+        e.note("edit", "{}", true, "done");
+        assert!(!e.passed, "a change needs a new check");
+        e.note("triangle_build", "{}", true, "Built by x in 1 call, 5 s.\nChecked: every file parses and `pytest` passed. The files are done; more.");
+        assert!(e.passed);
+        e.note("run", r#"{"command":"pytest"}"#, true, "exit code 1\nfailed");
+        assert!(!e.passed);
+        e.note("triangle_build", "{}", true, "Built by x.\nChecked: every file parses. No command was given.");
+        assert!(!e.passed, "parsing alone proves nothing");
     }
 
     #[test]

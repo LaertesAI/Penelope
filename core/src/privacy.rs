@@ -65,6 +65,8 @@ fn is_key_name(word: &str) -> bool {
     if !current.is_empty() {
         parts.push(current);
     }
+    // `alibaba-token-plan:deepseek-v4.1-flash` names a model.
+    if crate::providers::TABLE.iter().any(|p| p.name == w) { return false; }
     let known = |p: &str| KEY_NAMES.contains(&p);
     parts.iter().any(|p| known(p)) || parts.windows(2).any(|pair| known(&format!("{}{}", pair[0], pair[1])))
 }
@@ -392,7 +394,7 @@ mod tests {
 
     #[test]
     fn leaves_plain_text_alone() {
-        for plain in ["tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
+        for plain in ["Built by alibaba-token-plan:deepseek-v4.1-flash in 1 call", "tokens so far: 9601 in, 398 out", "max_tokens=4096", "the token expired yesterday", "see https://example.org/a?b=c",
                       "fn password_hash(input: &str) -> String", "error: 3 tests failed in src/main.rs:42",
                       "Tokenmodell: Eingabetoken gleich", "Kosten (Tokengrenzen): Qwen2.5-0.5B passt", "Eingabetokens: rund zwölftausend",
                       "Token: Minitron", "(je Token): MMLU", "Secret: keins", "the token expired: yesterday"] {

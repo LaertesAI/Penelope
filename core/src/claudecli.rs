@@ -150,6 +150,7 @@ impl Stream {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);                 // the MCP servers of the process share the group and leave with it
+            cmd.env(OWNER_ENV, std::process::id().to_string());
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| format!("cannot start the claude command: {}. Install Claude Code or switch to an API key with 'penelope setup' or '/providers'.", e))?;
@@ -250,6 +251,25 @@ pub fn list_models(cfg: &Value, wait: Duration) -> Result<Vec<Value>, String> {
             Next::TimedOut => return Err(format!("the claude command sent no model list within {} s", wait.as_secs())),
         }
     }
+}
+
+/// The process that reads the answers. Its MCP server ends the group when that process is gone (`mcp::serve`): a killed
+/// window would otherwise leave a claude command that works and spends for nobody.
+pub const OWNER_ENV: &str = "PENELOPE_OWNER_PID";
+
+/// Run by the MCP server: ends the group it shares with its claude command once the owner is gone.
+pub fn watch_owner() {
+    let Some(owner) = std::env::var(OWNER_ENV).ok().and_then(|p| p.trim().parse::<u64>().ok()) else { return };
+    std::env::remove_var(OWNER_ENV);             // the claude commands this server starts have an owner of their own
+    if !crate::platform::process_alive(owner, "penelope") { return; }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if !crate::platform::process_alive(owner, "penelope") {
+            #[cfg(unix)]
+            { let _ = Command::new("kill").args(["-TERM", "0"]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+            std::process::exit(0);
+        }
+    });
 }
 
 /// Ends a whole process group: the claude command and the MCP servers it started.

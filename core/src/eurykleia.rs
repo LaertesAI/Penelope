@@ -195,6 +195,11 @@ pub fn check_schema(label: &str, schema: &Value, args: &Value) -> Result<(), Fai
     Ok(())
 }
 
+/// An empty file and a deleted passage are normal work: `write` takes an empty text, `edit` an empty `new`.
+fn may_be_empty(tool: &str, key: &str) -> bool {
+    matches!((tool, key), ("write", "text") | ("edit" | "multi_edit", "new"))
+}
+
 fn walk(pass: Pass, label: &str, schema: &Value, value: &Value, path: &str) -> Result<(), Fail> {
     let kind = schema["type"].as_str().unwrap_or("");
     match pass {
@@ -211,7 +216,7 @@ fn walk(pass: Pass, label: &str, schema: &Value, value: &Value, path: &str) -> R
                 for key in schema["required"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
                     match obj.get(key) {
                         None | Some(Value::Null) => return Err(fail("E_REQ", &join(path, key), format!("required by {}.", label))),
-                        Some(Value::String(s)) if s.is_empty() => return Err(fail("E_REQ", &join(path, key), format!("required by {}, got an empty string.", label))),
+                        Some(Value::String(s)) if s.is_empty() && !may_be_empty(label, key) => return Err(fail("E_REQ", &join(path, key), format!("required by {}, got an empty string.", label))),
                         _ => {}
                     }
                 }
@@ -854,6 +859,9 @@ mod tests {
         let c = ctx("req");
         let f = check(&c, "read", &json!({})).unwrap_err();
         assert_eq!(f.text, "NOT run. E_REQ path: required by read.");
+        assert!(check(&c, "write", &json!({"path": "pkg/__init__.py", "text": ""})).is_ok(), "an empty file");
+        assert!(check(&c, "edit", &json!({"path": "a", "edits": [{"old": "x", "new": ""}]})).is_ok(), "a deleted passage");
+        assert_eq!(code(check(&c, "write", &json!({"path": "", "text": "x"}))), "E_REQ path");
         assert_eq!(code(check(&c, "edit", &json!({"path": "a", "edits": [{"old": "x"}]}))), "E_REQ edits[0].new");
     }
 

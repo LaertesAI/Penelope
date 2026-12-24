@@ -1406,7 +1406,7 @@ pub fn drain_inbox(ctx: &Ctx, name: &str) -> Result<String, String> {
 pub fn tool_replies(ctx: &Ctx, a: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
     if actor.kind == "agent" {
-        return Err("NOT called. An agent has no agent_replies. Inside a team it reads with team_read.".to_string());
+        return Err("No worker of yours is open. agent_replies reads workers you started with agents_spawn; inside a team, team_read reads the chat.".to_string());
     }
     let reader = if actor.kind == "factory" { format!("factory-{}", actor.name) } else { crate::teams::session_label(ctx) };
     let only = a["name"].as_str().unwrap_or("").trim().trim_start_matches('$').to_lowercase();
@@ -2090,7 +2090,8 @@ pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
     }
     let actor = crate::cursor::current();
     match tool {
-        "agent_send" | "agent_replies" | "team_send" => actor.kind != "agent",
+        "agent_send" | "team_send" => actor.kind != "agent",
+        "agent_replies" => actor.kind != "agent" || (role == "lead" && crate::tools::can_spawn_subagents()),
         "team_read" => actor.kind != "agent" || !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "team_post" => actor.kind == "agent" && !crate::teams::teams_of(ctx, &actor.name).is_empty(),
         "agent_note" => actor.kind == "agent",
@@ -2280,7 +2281,7 @@ mod tests {
         // an agent has neither tool
         let _a = enter(Actor::agent("eve", None));
         assert!(tool_send(&ctx, &json!({"name": "eve", "text": "x"})).unwrap_err().contains("no agent_send"));
-        assert!(tool_replies(&ctx, &json!({})).unwrap_err().contains("no agent_replies"));
+        assert!(tool_replies(&ctx, &json!({})).unwrap_err().contains("No worker of yours"));
     }
 
     #[test]
@@ -2295,16 +2296,17 @@ mod tests {
             let l = names(&ctx, "lead");
             assert!(has(&l, "team_post") && has(&l, "team_read") && has(&l, "agent_note"));
             for t in ["agent_send", "agent_replies", "team_send", "agent_create", "session_message", "hand_off"] {
-                assert_eq!(has(&l, t), t == "session_message" || t == "hand_off", "{}", t);
+                assert_eq!(has(&l, t), matches!(t, "session_message" | "hand_off" | "agent_replies"), "{}", t);
             }
             assert!(tool_visible(&ctx, "lead", "team_post"));
         }
         {
             let _a = enter(Actor::agent("hal", None));
             let l = names(&ctx, "lead");
-            for t in ["team_post", "team_read", "agent_send", "agent_replies", "team_send", "agent_create"] {
+            for t in ["team_post", "team_read", "agent_send", "team_send", "agent_create"] {
                 assert!(!has(&l, t), "an agent outside a team has no {}", t);
             }
+            assert!(has(&l, "agent_replies") && !has(&names(&ctx, "worker"), "agent_replies"), "a lead reads the workers it started");
             assert!(has(&l, "agent_note"));
             assert!(crate::teams::tool_post(&ctx, &json!({"to": "*", "text": "x"})).unwrap_err().contains("no team"));
             assert!(crate::teams::tool_read(&ctx, &json!({})).unwrap_err().contains("no team"));

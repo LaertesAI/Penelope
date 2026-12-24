@@ -1210,6 +1210,12 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
         Err(refusal) => return (refusal, false),
     };
     let args = repaired_args.as_ref().unwrap_or(args);
+    // Results show the home folder as `~`, so a model hands it back that way; no program understands it as a folder.
+    let at_home = args["cwd"].as_str().filter(|c| c.starts_with('~')).and_then(expand_home).map(|dir| { let mut a = args.clone(); a["cwd"] = serde_json::json!(dir); a });
+    let args = at_home.as_ref().unwrap_or(args);
+    if let Some(dir) = args["cwd"].as_str().map(str::trim).filter(|c| matches!(name, "run" | "check") && std::path::Path::new(c).is_absolute() && !std::path::Path::new(c).is_dir()) {
+        return (format!("NOT run. There is no folder {}. Leave cwd out: commands run in the project folder {}.", dir, crate::git::project_dir(ctx).display()), false);
+    }
     // Hermes handles: tokens in the arguments become their text if the sink takes their label. The gate sees the result.
     let expanded = match crate::handles::expand(ctx, name, args) {
         Ok(e) => e,
@@ -2813,16 +2819,36 @@ fn bg_agents() -> &'static std::sync::Mutex<std::collections::HashMap<String, Bg
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Who started each background agent: the name of an agent, or an empty text for the session. The leads of two parts
+/// run in one process, and each one waits only for its own workers.
+fn bg_owners() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn bg_me() -> String {
+    let a = crate::cursor::current();
+    if a.kind == "agent" { a.name } else { String::new() }
+}
+
+/// The names a call may read: the named one, or every background agent the caller started.
+fn bg_mine(filter: Option<&str>) -> impl Fn(&str) -> bool {
+    let filter = filter.map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let me = bg_me();
+    let owners = bg_owners().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    move |name| match &filter { Some(f) => f == name, None => owners.get(name).map(|o| *o == me).unwrap_or(me.is_empty()) }
+}
+
 /// Returns status and unread reports for non-blocking background `agent` tool runs.
 /// Waits until a background agent has an answer the lead has not seen, no agent runs any more, or the time is up.
 pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
-    let filter = name.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let mine_too = bg_mine(name);
     let end = std::time::Instant::now() + limit;
     let cancel = crate::modes::current_cancel();
     loop {
         {
             let map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
-            let mine = || map.iter().filter(|(n, _)| filter.as_ref().map(|f| f == *n).unwrap_or(true));
+            let mine = || map.iter().filter(|(n, _)| mine_too(n));
             let fresh = mine().any(|(_, st)| matches!(st, BgAgentStatus::Done { delivered: false, .. } | BgAgentStatus::Failed { delivered: false, .. }));
             let runs = mine().any(|(_, st)| matches!(st, BgAgentStatus::Running { .. }));
             if fresh || !runs { return; }
@@ -2834,15 +2860,12 @@ pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
 }
 
 pub fn bg_agent_replies(name_filter: Option<&str>) -> Option<String> {
+    let mine = bg_mine(name_filter);
+    let filter = name_filter.map(str::trim).filter(|s| !s.is_empty());
     let mut map = bg_agents().lock().unwrap_or_else(|e| e.into_inner());
-    let filter = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let mut lines = Vec::new();
     for (name, st) in map.iter_mut() {
-        if let Some(ref f) = filter {
-            if name != f {
-                continue;
-            }
-        }
+        if !mine(name) { continue; }
         match st {
             BgAgentStatus::Running { goal, started_at } => {
                 let short_goal: String = goal.chars().take(60).collect();
@@ -2948,6 +2971,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
         verify: args["verify"].as_bool().unwrap_or_else(|| ctx.cfg["agent_verify"].as_bool().unwrap_or(true)),
         language: "en".into(),
         mcp: args["mcp"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(12).collect()).unwrap_or_default(),
+        trust_check: args["verify"].as_bool() != Some(true),
         ..crate::agents::Spec::default()
     };
     if spec.name.is_empty() {
@@ -3001,6 +3025,7 @@ pub fn start_background(ctx: &Ctx, spec: crate::agents::Spec, run_id: Option<Str
             return name_taken(&bg_name);
         }
         map.insert(bg_name.clone(), BgAgentStatus::Running { goal: bg_goal, started_at: std::time::Instant::now() });
+        bg_owners().lock().unwrap_or_else(|e| e.into_inner()).insert(bg_name.clone(), bg_me());
     }
     let thread_name = bg_name.clone();
     let origin = crate::ask::thread_origin();
@@ -3124,7 +3149,7 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
         let spec = crate::agents::Spec {
             name, role: role.to_string(), thinking: "medium".into(), goal, max_sub_agents: 6, max_parallel: 6, max_steps: 64,
             budget_eur: 0.0, model, verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(),
-            ..Default::default()
+            trust_check: true, ..Default::default()
         };
         let shown = crate::agents::start_label(ctx, &spec).0;
         checked.push((spec, shown));
@@ -3440,6 +3465,33 @@ pub fn scouts(ctx: &Ctx, tasks: &serde_json::Value, cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_lead_waits_only_for_the_workers_it_started() {
+        let put = |name: &str, owner: &str| {
+            super::bg_agents().lock().unwrap().insert(name.into(), super::BgAgentStatus::Running { goal: "g".into(), started_at: std::time::Instant::now() });
+            super::bg_owners().lock().unwrap().insert(name.into(), owner.into());
+        };
+        put("own-test-geo", "");
+        put("own-test-geo-a", "own-test-geo");
+        let _a = crate::cursor::enter(crate::cursor::Actor::agent("own-test-geo", None));
+        let mine = super::bg_mine(None);
+        assert!(mine("own-test-geo-a") && !mine("own-test-geo"), "a lead does not wait for itself");
+        assert!(super::bg_mine(Some("$own-test-geo"))("own-test-geo"), "a named agent can be read");
+        for n in ["own-test-geo", "own-test-geo-a"] { super::bg_agents().lock().unwrap().remove(n); super::bg_owners().lock().unwrap().remove(n); }
+    }
+
+    #[test]
+    fn a_home_folder_with_a_tilde_works_and_a_missing_folder_is_named() {
+        let dir = std::env::temp_dir().join(format!("penelope-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["run_policy"] = serde_json::json!("all");
+        let (text, ok) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "pwd", "cwd": "/no-such-folder-here"}));
+        assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
+        let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
+        assert!(!text.contains("could not start"), "{}", text);
+    }
 
     #[test]
     fn a_long_cargo_log_is_shortened_by_rules_and_the_full_output_is_saved_with_its_path() {

@@ -52,6 +52,11 @@ fn quick_body(provider: &str, model: &str) -> Option<Value> {
     ["deepseek", "glm", "minimax", "mimo"].iter().any(|m| model.starts_with(m)).then(|| json!({"thinking": {"type": "disabled"}}))
 }
 
+/// `quick_body` for a light model of the table, nothing for a strong or unknown one.
+pub fn quiet(provider: &str, model: &str) -> Option<Value> {
+    MODELS.iter().any(|m| m.0 == model && !m.1).then(|| quick_body(provider, model)).flatten()
+}
+
 /// Models that write code or read files for a lead. (model, strong, dollars in, dollars out, seconds, failed share)
 /// Prices in the settings win over these. Seconds and failures are the first guess until this PC has its own numbers.
 const MODELS: &[(&str, bool, f64, f64, f64, f64)] = &[

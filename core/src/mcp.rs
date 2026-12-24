@@ -1086,6 +1086,7 @@ fn parse_line(raw: &[u8]) -> Result<Option<Value>, Value> {
 pub fn serve(ctx: &Ctx) {
     crate::timing::mark("mcp server up", "");
     crate::livesteer::claim();
+    crate::claudecli::watch_owner();
     // The chat that started the claude process checks before each turn that this server still lives (backend.rs).
     if let Ok(path) = std::env::var("PENELOPE_MCP_PIDFILE") {
         if !path.trim().is_empty() {
