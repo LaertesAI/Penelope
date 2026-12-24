@@ -1738,6 +1738,120 @@ fn check_layout_axis(
     }
 }
 
+/// True for a grid that cannot fit a phone: a track of 160 px or more next to another one, or three to six equal
+/// columns with a gap of 16 px or more. `auto-fit` and `auto-fill` wrap by themselves.
+fn is_rigid_grid(columns: &str, gap_px: f64) -> bool {
+    let v = columns.trim().to_ascii_lowercase();
+    if ["auto-fit", "auto-fill", "subgrid", "none"].iter().any(|k| v.contains(k)) {
+        return false;
+    }
+    if let Some(n) = v.strip_prefix("repeat(").and_then(|r| r.split(',').next()).and_then(|n| n.trim().parse::<u32>().ok()) {
+        return (3..=6).contains(&n) && v.contains("fr") && gap_px >= 16.0;
+    }
+    let mut depth = 0i32;
+    let tracks: Vec<&str> = v
+        .split(|c: char| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            c.is_whitespace() && depth == 0
+        })
+        .filter(|t| !t.is_empty() && !t.starts_with('['))
+        .collect();
+    let wide = tracks.iter().any(|t| {
+        let px = t.strip_suffix("rem").and_then(|n| n.parse::<f64>().ok()).map(|n| n * 16.0)
+            .or_else(|| t.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()));
+        px.is_some_and(|p| p >= 160.0)
+    });
+    let equal = (3..=6).contains(&tracks.len()) && tracks.iter().all(|t| *t == "1fr") && gap_px >= 16.0;
+    (tracks.len() >= 2 && wide) || equal
+}
+
+/// Deterministic checks for defects blind reviews found again and again: a multi-column page without a breakpoint, a
+/// table of figures without tabular digits, a large inline SVG without a viewBox and cartoon drawings. Each rule needs
+/// strong evidence and stays silent in doubt, because a false alarm costs a repair round.
+fn blind_defects(html: &str, css: &str, js: &str, vars: &HashMap<String, String>, file: &str) -> Vec<DesignFinding> {
+    static BREAKPOINT_RE: OnceLock<Regex> = OnceLock::new();
+    static FIGURE_CELL_RE: OnceLock<Regex> = OnceLock::new();
+    static SVG_RE: OnceLock<Regex> = OnceLock::new();
+    static SIZE_RE: OnceLock<Regex> = OnceLock::new();
+    static FILL_RE: OnceLock<Regex> = OnceLock::new();
+    static FILLED_PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let breakpoint_re = BREAKPOINT_RE.get_or_init(|| Regex::new(r"(?i)@media[^{]*(?:width|orientation)|@container").unwrap());
+    let figure_re = FIGURE_CELL_RE.get_or_init(|| Regex::new(r"(?is)<td\b[^>]*>\s*(?:<[^>]+>\s*)*[€$£+\-−~]?\s*\d").unwrap());
+    let svg_re = SVG_RE.get_or_init(|| Regex::new(r"(?is)<svg\b([^>]*)>(.*?)</svg>").unwrap());
+    let size_re = SIZE_RE.get_or_init(|| Regex::new(r#"(?i)(?:^|\s)(?:width|height)\s*=\s*["']?(\d+(?:\.\d+)?)(?:px)?["'\s]"#).unwrap());
+    let fill_re = FILL_RE.get_or_init(|| Regex::new(r#"(?i)\bfill\s*[:=]\s*["']?(#[0-9a-f]{3,8}|var\(--[\w-]+\))"#).unwrap());
+    let path_re = FILLED_PATH_RE.get_or_init(|| Regex::new(r#"(?i)<path\b[^>]*\bfill\s*[:=]\s*["']?(?:#|var\(|url\()"#).unwrap());
+
+    let mut out = Vec::new();
+    let mut warn = |rule: &str, axis: &str, line: usize, message: String, fix: &str| {
+        out.push(DesignFinding {
+            rule_id: rule.into(),
+            axis: axis.into(),
+            severity: Severity::Warn,
+            file: file.into(),
+            line,
+            message,
+            fix_hint: fix.into(),
+        });
+    };
+    let low = html.to_ascii_lowercase();
+    let clean_css = strip_css_comments(css);
+    let full_doc = low.contains("<!doctype") || low.contains("<html");
+
+    if full_doc && !breakpoint_re.is_match(&clean_css) && !js.contains("matchMedia") {
+        let rigid = parse_css_rules(&clean_css).into_iter().find(|rule| {
+            let decls = parse_decl_map(&rule.body);
+            let px = |key: &str| decls.iter().filter(|(k, _)| k.as_str() == key).filter_map(|(_, v)| parse_font_size_px(&resolve_css_var(v, vars))).fold(0.0, f64::max);
+            let gap = px("gap").max(px("column-gap"));
+            decls.iter().any(|(k, v)| k.as_str() == "grid-template-columns" && is_rigid_grid(&resolve_css_var(v, vars), gap))
+        });
+        if let Some(rule) = rigid {
+            warn("LAYOUT_NO_BREAKPOINT", "layout", rule.line,
+                 format!("Multi-column rule '{}' has no width breakpoint anywhere in the page, so a 390 px phone gets squeezed columns.", rule.selector),
+                 "Add `@media (max-width: 720px)` that sets the grid to one full-width column.");
+        }
+    }
+
+    // A monospace stack has digits of one width by nature.
+    if low.contains("<table") && figure_re.find_iter(html).count() >= 4 {
+        let style = format!("{}\n{}", clean_css, low).to_ascii_lowercase();
+        if !["tabular-nums", "\"tnum\"", "'tnum'", "monospace"].iter().any(|k| style.contains(k)) {
+            warn("TYPO_NO_TABULAR_NUMS", "typography", 0,
+                 "A table of figures has no `tabular-nums`, so the digits do not line up in the column.".into(),
+                 "Set `font-variant-numeric: tabular-nums` on the table and on key figures.");
+        }
+    }
+
+    let sets_viewbox = js.to_ascii_lowercase().contains("viewbox");
+    for m in svg_re.captures_iter(html) {
+        let (attrs, inner) = (&m[1], &m[2]);
+        let line = line_at_offset(html, m.get(0).map(|x| x.start()).unwrap_or(0));
+        let has_viewbox = attrs.to_ascii_lowercase().contains("viewbox");
+        let padded = format!("{} ", attrs);
+        let largest = size_re.captures_iter(&padded).filter_map(|c| c[1].parse::<f64>().ok()).fold(0.0, f64::max);
+        if !has_viewbox && !sets_viewbox && largest >= 200.0 {
+            warn("LAYOUT_SVG_NO_VIEWBOX", "layout", line,
+                 format!("Inline SVG of {:.0} px has no `viewBox`, so it is cut off instead of scaled on a phone.", largest),
+                 "Add a `viewBox` and size the SVG with `width: 100%; height: auto`.");
+        }
+        // A chart has labels, lines or a polyline; an icon is small. A cartoon is many filled shapes in many colours.
+        let inner_low = inner.to_ascii_lowercase();
+        let chart = ["<text", "<polyline", "<line", "<symbol", "<foreignobject"].iter().any(|k| inner_low.contains(k));
+        let fills: std::collections::HashSet<String> = fill_re.captures_iter(inner).map(|c| c[1].to_ascii_lowercase()).collect();
+        let round = inner_low.matches("<ellipse").count() + inner_low.matches("<circle").count();
+        if !chart && fills.len() >= 4 && round >= 2 && path_re.find_iter(inner).count() >= 3 {
+            warn("SLOP_CLIPART_SVG", "anti-slop", line,
+                 format!("Inline SVG looks like a clip-art drawing: {} fill colours on filled paths and {} round shapes.", fills.len(), round),
+                 "Replace the drawing by typography, 1px hairlines, a tonal field or an abstract geometric accent.");
+        }
+    }
+    out
+}
+
 fn check_anti_slop_axis(
     html: &str,
     css: &str,
@@ -2111,21 +2225,36 @@ pub fn audit_artifact(input: &DesignAuditInput) -> DesignAuditReport {
     };
 
     // 2. Typography & Spacing Rhythm
-    let typo_summary = check_typography_axis(&effective_css, &vars, &file, &mut findings);
+    let mut typo_summary = check_typography_axis(&effective_css, &vars, &file, &mut findings);
 
-    // 3. Layout & Responsive Integrity
+    // 3. Layout & Responsive Integrity (the 390 px and hierarchy checks follow after the axes)
     let layout_css = if effective_css.trim().is_empty() {
         input.companion_css.as_str()
     } else {
         effective_css.as_str()
     };
-    let layout_summary = check_layout_axis(&input.html, layout_css, &vars, &file, &mut findings);
+    let mut layout_summary = check_layout_axis(&input.html, layout_css, &vars, &file, &mut findings);
 
     // 4. 60fps GPU Motion Craft
     let motion_summary = check_motion_axis(&effective_css, &input.motions, &file, &mut findings);
 
     // 5. Anti-AI-Slop & Originality
-    let anti_slop_summary = check_anti_slop_axis(&input.html, &effective_css, &effective_js, &file, &mut findings);
+    let mut anti_slop_summary = check_anti_slop_axis(&input.html, &effective_css, &effective_js, &file, &mut findings);
+
+    // Defects a blind reviewer names on a phone. Each one is a warning, never a blocker.
+    for f in blind_defects(&input.html, layout_css, &effective_js, &vars, &file) {
+        let (passed, score) = match f.axis.as_str() {
+            "layout" => (&mut layout_summary.passed, &mut layout_summary.score),
+            "typography" => (&mut typo_summary.passed, &mut typo_summary.score),
+            _ => {
+                anti_slop_summary.flags.push(f.rule_id.clone());
+                (&mut anti_slop_summary.passed, &mut anti_slop_summary.score)
+            }
+        };
+        *passed = false;
+        *score = score.saturating_sub(15);
+        findings.push(f);
+    }
 
     // 6. Security / CSP & A11y
     let a11y_css = if effective_css.trim().is_empty() {
@@ -2905,9 +3034,120 @@ pub struct ArchetypeChoice {
     pub diversity_score: f64,
 }
 
+/// Content domain from the goal; each domain has a suitable archetype.
+pub fn detect_domain(goal: &str) -> &'static str {
+    let low = goal.to_lowercase();
+    let any = |words: &[&str]| words.iter().any(|w| has_word(&low, w));
+    // The kind of screen names the layout more surely than the trade: a booking dashboard of a hotel is a dashboard.
+    if any(&["dashboard", "telemetry", "telemetrie", "metrics", "kpi", "kpis", "monitoring", "analytics", "cockpit"]) {
+        "telemetry-dashboard"
+    } else if any(&["settings", "einstellungen", "preferences"]) {
+        "desktop-settings"
+    } else if any(&["bäckerei", "backerei", "backstube", "bakery", "bäcker", "café", "cafe", "bistro", "restaurant", "atelier", "hotel", "manufaktur", "handwerk", "florist", "winery", "weingut"]) {
+        "craft-hospitality"
+    } else if any(&["landing", "landingpage", "hero", "portfolio", "agency", "agentur", "magazine", "magazin", "editorial"]) {
+        "editorial-landing"
+    } else {
+        "general"
+    }
+}
+
+/// The layout plan of a domain, one line for the brief.
+fn domain_layout(domain: &str) -> &'static str {
+    match domain {
+        "craft-hospitality" => "daylight editorial; name and CTA as typographic hero, hours visible, products as a typeset price list, not cards.",
+        "telemetry-dashboard" => "1 lead KPI at 2x size, the others in one compact row, slim alert strip, then a wide SVG chart.",
+        "desktop-settings" => "calm 2 columns: 220px nav, form max 720px; rows split by hairlines; sticky save bar.",
+        "editorial-landing" => "strong typographic hero on an asymmetric grid, 1 CTA, generous space.",
+        _ => "1 primary task leads on an asymmetric grid, all else stays quiet.",
+    }
+}
+
+fn domain_archetype(domain: &str) -> Option<&'static str> {
+    match domain {
+        "craft-hospitality" => Some("warm-atelier"),
+        "telemetry-dashboard" => Some("technical-blueprint"),
+        "desktop-settings" => Some("split-contrast"),
+        "editorial-landing" => Some("editorial-serif"),
+        _ => None,
+    }
+}
+
+/// Explicit polarity wish in the goal (dark/light, German and English). The first wish wins ("dark mode first, light
+/// mode later"), a negated one does not count, and "light" needs a word of the interface after it ("a light touch" is
+/// no wish).
+pub fn explicit_polarity(goal: &str) -> Option<&'static str> {
+    const SURFACE: &[&str] = &["mode", "theme", "ui", "design", "look", "palette", "background", "scheme", "version", "page", "site", "website", "app", "dashboard", "interface", "landing", "settings"];
+    let low = goal.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().enumerate().find_map(|(i, w)| {
+        if i > 0 && matches!(words[i - 1], "no" | "not" | "without" | "kein" | "keine" | "keinen" | "nicht" | "ohne") {
+            return None;
+        }
+        match *w {
+            "dark" | "darkmode" | "dunkel" | "dunkle" | "dunkler" | "dunkles" | "dunklen" | "dunklem" => Some("dark"),
+            "lightmode" | "hell" | "helle" | "heller" | "helles" | "hellen" | "hellem" => Some("light"),
+            "light" if words.get(i + 1).is_some_and(|n| SURFACE.contains(n)) => Some("light"),
+            _ => None,
+        }
+    })
+}
+
+/// True for a dark #RGB or #RRGGBB colour, None for anything else.
+fn hex_is_dark(hex: &str) -> Option<bool> {
+    let h = hex.trim().trim_start_matches('#');
+    let full: String = match h.len() {
+        3 => h.chars().flat_map(|c| std::iter::repeat(c).take(2)).collect(),
+        6 => h.to_string(),
+        _ => return None,
+    };
+    let v = u32::from_str_radix(&full, 16).ok()?;
+    let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+    let luma = 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64;
+    Some(luma < 128.0)
+}
+
+/// Offline-safe type pairing: stacks of fonts that systems ship, the tracking of the display size and the line length.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypePairing {
+    pub display: &'static str,
+    pub body: &'static str,
+    pub mono: &'static str,
+    pub tracking: &'static str,
+    pub measure: &'static str,
+    /// `font-variant-numeric` of every figure.
+    pub numeric: &'static str,
+}
+
+/// The type pairing of an archetype.
+pub fn type_pairing(arch_id: &str) -> TypePairing {
+    const MONO: &str = "ui-monospace,Consolas,monospace";
+    let (display, body, tracking, measure) = match arch_id {
+        "warm-atelier" => ("Charter,Georgia,serif", "system-ui,sans-serif", "-.015em", "62ch"),
+        "editorial-serif" => ("Palatino,Georgia,serif", "system-ui,sans-serif", "-.02em", "64ch"),
+        "technical-blueprint" => ("Bahnschrift,system-ui,sans-serif", "system-ui,sans-serif", "-.01em", "70ch"),
+        "kinetic-stage" => ("Avenir Next,system-ui,sans-serif", "system-ui,sans-serif", "-.03em", "56ch"),
+        "split-contrast" => ("Helvetica Neue,Arial,sans-serif", "Helvetica Neue,Arial,sans-serif", "-.025em", "66ch"),
+        _ => ("system-ui,sans-serif", "system-ui,sans-serif", "-.02em", "68ch"),
+    };
+    TypePairing { display, body, mono: MONO, tracking, measure, numeric: "tabular-nums" }
+}
+
 pub fn pick_next_archetype(
     history: &[String],
     preferred_polarity: Option<&str>,
+) -> ArchetypeChoice {
+    pick_archetype_for(history, preferred_polarity, "general", false)
+}
+
+/// Domain-aware pick. `strict` makes the polarity a hard filter, so an explicit
+/// dark/light wish beats taste memory and the archetype default.
+pub fn pick_archetype_for(
+    history: &[String],
+    preferred_polarity: Option<&str>,
+    domain: &str,
+    strict: bool,
 ) -> ArchetypeChoice {
     let hist_list: Vec<&str> = history
         .iter()
@@ -2942,8 +3182,13 @@ pub fn pick_next_archetype(
             }
             if let Some(pref) = preferred_polarity {
                 if arch.polarity == pref {
-                    score += 12.0;
+                    score += if strict { 1000.0 } else { 12.0 };
+                } else if strict {
+                    score -= 1000.0;
                 }
+            }
+            if domain_archetype(domain) == Some(arch.id) {
+                score += 40.0;
             }
             (arch, score)
         })
@@ -3008,6 +3253,9 @@ pub struct CompiledDesignSpec {
     pub fits_budget: bool,
 }
 
+/// The hard budget of the brief in tokens.
+pub const DESIGN_SPEC_MAX_TOKENS: usize = 280;
+
 pub fn compile_design_spec(
     goal: &str,
     taste_memory: Option<&TasteMemory>,
@@ -3028,13 +3276,24 @@ pub fn compile_design_spec(
     let history = taste_memory
         .map(|m| m.archetype_history.as_slice())
         .unwrap_or(&[]);
-    let pref_pol = taste_memory.map(|m| m.polarity.as_str());
-    let arch = pick_next_archetype(history, pref_pol);
+    let domain = detect_domain(&clean_goal);
+    let explicit_pol = explicit_polarity(&clean_goal);
+    // Explicit dark/light in the goal beats taste memory and the archetype default.
+    // A craft or hospitality page is daylight unless the goal asks for dark, whatever the rotation or the memory says.
+    let fixed_pol = explicit_pol.or((domain == "craft-hospitality").then_some("light"));
+    let mem_pol = taste_memory.map(|m| m.polarity.as_str());
+    let arch = pick_archetype_for(history, fixed_pol.or(mem_pol), domain, fixed_pol.is_some());
+    let pol = arch.polarity.clone();
 
-    let palette_override = taste_memory.and_then(|m| m.liked_palettes.last());
-    let pol = taste_memory
-        .map(|m| m.polarity.clone())
-        .unwrap_or_else(|| arch.polarity.clone());
+    // A liked palette applies only when its surfaces match the archetype polarity.
+    let palette_override = taste_memory
+        .and_then(|m| m.liked_palettes.last())
+        .filter(|p| {
+            p.surfaces
+                .first()
+                .and_then(|s| hex_is_dark(s))
+                .map_or(true, |dark| dark == (pol == "dark"))
+        });
 
     let surfaces = match palette_override {
         Some(p) if p.surfaces.len() >= 2 => p.surfaces.iter().take(3).cloned().collect::<Vec<_>>(),
@@ -3067,9 +3326,13 @@ pub fn compile_design_spec(
 
     let mut spec = serde_json::json!({
         "schema": "WDS/2",
+        "ad": "WDS/3",
         "mode": resolved_mode,
+        "domain": domain,
         "stage": stage,
         "arch": arch.archetype,
+        "type": type_pairing(&arch.archetype),
+        "layout": domain_layout(domain),
         "tokens": {
             "pol": pol,
             "bg": surfaces,
@@ -3096,18 +3359,37 @@ pub fn compile_design_spec(
         });
     }
 
-    let spec_json = serde_json::to_string(&spec).unwrap_or_default();
-    let max_header_chars = ((215.0 * 3.8) as isize - spec_json.chars().count() as isize - 20).max(24) as usize;
+    // The brief for the model: direction in plain words. The structured `spec` stays for the interface, so the brief
+    // does not repeat it as JSON.
+    let t = type_pairing(&arch.archetype);
+    let layout = if is_3d {
+        "1 full-bleed canvas stage, DPR max 2, contextlost fallback, text stays legible on top."
+    } else {
+        domain_layout(domain)
+    };
+    let brief = format!(
+        "WDS/3 {}, {pol}. Design directly in one clean pass — do not loop or over-engineer bloated CSS/JS.\n\
+Color: bg {}; ink {}; accent {accent}; CTA {cta_bg}/{cta_fg}. APCA text 75+, CTA 60+.\n\
+Type: {} / {}; h1 {}; {}; figures tabular-nums.\n\
+Layout: {layout}\n\
+Focus: exactly 1 dominant point above the fold, never 3 equal boxes.\n\
+Craft: no cartoon or clip-art drawings (food, houses, people), no chunky blocks. Use type, 1px hairlines, tonal fields. Charts: 1.5-2px line, faint grid, direct labels, translucent fill.\n\
+390px: 1-line nav or toggle, no orphan word; sidebars full width under 720px, labels uncut; input, select, textarea 100%; alerts slim, above the fold.\n\
+Motion: transform/opacity, reduced-motion. No CDN, inline handlers, pills, purple-cyan.",
+        arch.label, surfaces.join(" "), inks.join(" "), t.display, t.body, t.tracking, t.measure,
+    );
+    // The goal is in the prompt already; the header only names it.
+    let max_header_chars = ((DESIGN_SPEC_MAX_TOKENS as f64 * 3.8) as isize - brief.chars().count() as isize - 20).clamp(0, 48) as usize;
     let goal_chars: Vec<char> = clean_goal.chars().collect();
     let goal_header = if goal_chars.len() > max_header_chars {
-        let keep = max_header_chars.saturating_sub(1).max(16);
+        let keep = max_header_chars.saturating_sub(1);
         let prefix: String = goal_chars.into_iter().take(keep).collect();
         format!("{prefix}…")
     } else {
         clean_goal
     };
 
-    let compact_text = format!("[WDS/2 TASK={goal_header}]\n{spec_json}");
+    let compact_text = format!("[WDS/2 TASK={goal_header}]\n{brief}");
     let tokens = estimate_tokens(&compact_text);
 
     CompiledDesignSpec {
@@ -3118,8 +3400,8 @@ pub fn compile_design_spec(
         spec,
         compact_text,
         tokens,
-        max_tokens: 220,
-        fits_budget: tokens < 220,
+        max_tokens: DESIGN_SPEC_MAX_TOKENS,
+        fits_budget: tokens <= DESIGN_SPEC_MAX_TOKENS,
     }
 }
 
@@ -3457,7 +3739,7 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
     fn wds2_spec_compiler_fits_budget_and_rotates_archetypes() {
         let first = compile_design_spec("Build a dark telemetry dashboard for GPU clusters", None, "auto");
         assert!(first.fits_budget, "tokens={}", first.tokens);
-        assert!(first.tokens < 220);
+        assert!(first.tokens <= DESIGN_SPEC_MAX_TOKENS);
         assert!(first.compact_text.starts_with("[WDS/2 TASK="));
 
         let long_goal = "design ".repeat(120);
@@ -3469,6 +3751,97 @@ h1 { font-size: 36px; color: var(--fg); background: var(--bg); }
         let a1 = pick_next_archetype(&[], Some("dark"));
         let a2 = pick_next_archetype(std::slice::from_ref(&a1.archetype), Some("dark"));
         assert_ne!(a1.archetype, a2.archetype, "anti-mode-collapse must rotate");
+    }
+
+    #[test]
+    fn blind_defects_warn_without_blocking_and_stay_silent_on_good_pages() {
+        let page = |css: &str, body: &str| {
+            let html = format!("<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width\"><style>*{{box-sizing:border-box}} {css}</style></head><body><main><h1>T</h1>{body}</main></body></html>");
+            blind_defects(&html, &extract_style_tag_css(&html), &extract_script_tag_js(&html), &HashMap::new(), "x.html")
+                .into_iter().map(|f| { assert_eq!(f.severity, Severity::Warn); f.rule_id }).collect::<Vec<_>>()
+        };
+        // Columns without a breakpoint.
+        assert_eq!(page(".app{display:grid;grid-template-columns:240px 1fr}", ""), ["LAYOUT_NO_BREAKPOINT"]);
+        assert_eq!(page(".k{display:grid;gap:24px;grid-template-columns:repeat(3,1fr)}", ""), ["LAYOUT_NO_BREAKPOINT"]);
+        assert_eq!(page(".app{grid-template-columns:240px 1fr} @media (prefers-reduced-motion:reduce){*{transition:none}}", ""), ["LAYOUT_NO_BREAKPOINT"]);
+        for ok in [".app{grid-template-columns:240px 1fr} @media (max-width:720px){.app{grid-template-columns:1fr}}",
+                   ".k{gap:24px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}",
+                   ".row{grid-template-columns:24px 1fr auto}", ".seg{gap:2px;grid-template-columns:repeat(3,1fr)}"] {
+            assert!(page(ok, "").is_empty(), "{ok}");
+        }
+        // Figures in a table.
+        let table = "<table><tr><td>Oven</td><td>3.2</td><td>€1</td></tr><tr><td>Car</td><td><b>9</b></td><td>12</td></tr></table>";
+        assert_eq!(page("", table), ["TYPO_NO_TABULAR_NUMS"]);
+        assert!(page("td{font-variant-numeric:tabular-nums}", table).is_empty());
+        assert!(page("", "<table><tr><td>Mon</td><td>7 to 12</td></tr></table>").is_empty(), "a short table of hours is no data table");
+        // Drawings.
+        let loaf = r##"<svg viewBox="0 0 400 300"><ellipse fill="#c84"/><ellipse fill="#a62"/><path fill="#e9b" d="M0 0"/><path fill="#fff" d="M1 1"/><path fill="#321" d="M2 2"/></svg>"##;
+        assert_eq!(page("", loaf), ["SLOP_CLIPART_SVG"]);
+        assert!(page("", &loaf.replace("</svg>", "<text>kWh</text></svg>")).is_empty(), "a labelled chart");
+        assert_eq!(page("", "<svg width=\"800\" height=\"300\"><path d=\"M0 0\"/></svg>"), ["LAYOUT_SVG_NO_VIEWBOX"]);
+        assert!(page("", "<svg width=\"24\" height=\"24\"><path d=\"M0 0\"/></svg>").is_empty());
+        // CSS shorter than the page on purpose: a fragment is no page.
+        assert!(blind_defects("<div></div>", ".a{grid-template-columns:240px 1fr}", "", &HashMap::new(), "a").is_empty());
+    }
+
+    #[test]
+    fn domain_and_explicit_polarity_route_the_archetype() {
+        assert_eq!(detect_domain("Website für eine Bäckerei im Dorf"), "craft-hospitality");
+        assert_eq!(detect_domain("energy dashboard for grid load"), "telemetry-dashboard");
+        assert_eq!(detect_domain("settings page for the app"), "desktop-settings");
+        assert_eq!(detect_domain("poem about rivers"), "general");
+        assert_eq!(explicit_polarity("eine helle Seite"), Some("light"));
+        assert_eq!(explicit_polarity("dark mode please"), Some("dark"));
+        assert_eq!(explicit_polarity("no preference"), None);
+
+        let bakery = compile_design_spec("Landing page for a village bakery", None, "auto");
+        assert_eq!(bakery.archetype, "warm-atelier");
+        assert_eq!(bakery.spec["tokens"]["pol"], "light");
+        for part in ["clip-art", "390px", "Design directly in one clean pass — do not loop", "tabular-nums", "exactly 1 dominant", "textarea 100%", "translucent"] {
+            assert!(bakery.compact_text.contains(part), "{part} is missing: {}", bakery.compact_text);
+        }
+        // Rotation and a dark taste memory never turn a bakery dark; an explicit wish does.
+        let mut mem = default_taste_memory("default");
+        mem.polarity = "dark".into();
+        for _ in 0..8 {
+            let s = compile_design_spec("Landing page for a village bakery", Some(&mem), "auto");
+            assert_eq!(s.spec["tokens"]["pol"], "light", "{}", s.archetype);
+            mem.archetype_history.push(s.archetype);
+        }
+        mem.polarity = "light".into();
+        let dark = compile_design_spec("Dark mode landing page for a bakery", Some(&mem), "auto");
+        assert_eq!(dark.spec["tokens"]["pol"], "dark");
+        // Surfaces and inks belong to the same polarity.
+        assert_eq!(hex_is_dark(dark.spec["tokens"]["bg"][0].as_str().unwrap()), Some(true));
+        assert_eq!(hex_is_dark(dark.spec["tokens"]["fg"][0].as_str().unwrap()), Some(false));
+
+        // Every archetype, mode and domain stays in the budget.
+        for goal in ["bakery", "energy dashboard", "settings page", "landing page", "todo"] {
+            for mode in ["app-ui", "3d-web-stage", "scroll-editorial"] {
+                let mut m = default_taste_memory("default");
+                for _ in 0..ARCHETYPES.len() {
+                    for pol in ["", "dark mode ", "light mode "] {
+                        let s = compile_design_spec(&format!("{pol}{goal} {}", "with many words ".repeat(9)), Some(&m), mode);
+                        assert!(s.fits_budget && s.tokens <= 280, "{} {goal} {mode}: {}", s.archetype, s.tokens);
+                        m.archetype_history.push(s.archetype);
+                    }
+                }
+            }
+        }
+        assert_eq!(explicit_polarity("dark mode first, light mode later"), Some("dark"));
+        assert_eq!(explicit_polarity("a light touch of colour"), None);
+        assert_eq!(explicit_polarity("kein dark mode"), None);
+        assert_eq!(detect_domain("admin dashboard of a hotel"), "telemetry-dashboard");
+        assert_eq!(detect_domain("landing page for a studio"), "editorial-landing");
+
+        let light_wish = pick_archetype_for(&[], Some("dark"), "general", true);
+        let forced = pick_archetype_for(&[], Some("light"), "general", true);
+        assert_eq!(light_wish.polarity, "dark");
+        assert_eq!(forced.polarity, "light");
+
+        assert_eq!(hex_is_dark("#0E0E11"), Some(true));
+        assert_eq!(hex_is_dark("#F7F5F0"), Some(false));
+        assert_eq!(hex_is_dark("nope"), None);
     }
 
     #[test]
