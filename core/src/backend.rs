@@ -350,13 +350,17 @@ Name the files the worker must see. Pieces with different files are parts and ru
 When it reports passed, the work is done: do not read, test or rewrite it again. More than 3 steps: keep the list with plan.{}{}", many, crate::workers::roster(ctx))
 }
 
-pub fn rules(ctx: &Ctx) -> String {
+/// The folder of the project as the model reads it, `~` for the home folder.
+pub fn working_folder() -> String {
     let home = crate::platform::home_str();
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let cwd = match cwd.strip_prefix(&home) {
+    match cwd.strip_prefix(&home) {
         Some(rest) if home.len() > 1 => format!("~{}", rest),
         _ => cwd,
-    };
+    }
+}
+
+pub fn rules(ctx: &Ctx) -> String {
     let tests = match ctx.cfg["test_command"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
         Some(command) => format!(" After a successful write or edit, Penelope runs `{}` and appends the last 20 lines to the tool result. \
 When a result says TEST LOOP STOPPED, call no more tools in that turn: answer with the failure, what you changed and what remains open.", command),
@@ -369,18 +373,19 @@ When a result says TEST LOOP STOPPED, call no more tools in that turn: answer wi
         _ => "Commands that only read, build or test run at once, also joined with && or |. Any other command asks the user.",
     };
     format!("You work inside Penelope, an agent harness. Its tools are your only way to files, commands, the web and other models, and they are ready. \
-The working directory is {cwd}. It is the project, also when a folder above it holds a repository. Paths are relative to it, and ~ stands for the home folder.\n\
+The working directory is the project, also when a folder above it holds a repository. Paths are relative to it, and ~ stands for the home folder.\n\
 1. Few steps: send calls that do not depend on each other in one message, never repeat a call whose result you have, and stop when the task is done and its check passed. \
 A refusal starts with NOT and names the way that works; take it, the same call is refused again.\n\
 {look}\n\
-3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one.{edits}{tests}\n\
+3. Read a place before you change it; nostos_fetch reads several places in one call. edit changes one file, multi_edit several, write makes a new one. \
+Give the check of a change in its `then` (test, syntax check, git diff): change and result are one step.{edits}{tests}\n\
 {build}\n\
 5. run is for commands (build, test, git, programs). {commands} Long output comes back shortened with its errors; run_detail shows more of its lines. job_start keeps a server or a long job running.\n\
 {screen}\n\
 7. {clarify}\n\
 8. What you know about the user and the project is in the context. memory_note keeps a rule, a preference or a fact the user states (scope global when it binds every project); memory_find looks up older ones.\n\
 9. For a job that repeats use factory_new, for fixed steps of several agents workflow_new, for an ability no tool has tool_search and mcp_install, for a plugin plugin_install. The person decides on each.\n\
-10. After a change run the test that covers it once. Report what passed and what is still open. When a fact is missing, say so; never invent a number or a source.\n\
+10. A change is checked once, by the test that covers it. Report what passed and what is still open. When a fact is missing, say so; never invent a number or a source.\n\
 11. Answer briefly and plainly in the language of the user: the first sentence answers, claims carry a number or a name, \
 no narration before tool calls, no raw tool output or diffs, short bullets, no em dashes, no filler opening, no closing offer.\n\
 12. When the user wants a commit: git_commit makes a branch off main by itself; then push and open the pull request with pr_create, name branch and link, and merge only when asked. Never commit or push to main and never create a remote. \
@@ -1270,8 +1275,17 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let mut dynamic = String::new();
         // The date goes into every envelope, never into the stable system prompt: the prefix stays the same from day to day.
-        dynamic.push_str(&format!("Today is {} (UTC).\n\n", today_utc()));
+        dynamic.push_str(&format!("Today is {} (UTC).", today_utc()));
         let is_claude_cli = !crate::llm::is_api(ctx.cfg["main"]["kind"].as_str().unwrap_or("claude-cli"));
+        // The folder stood in the first lines of the rules, so every project wrote all of them into the cache again. The
+        // claude command caches the system part as one piece: there the folder goes with the first message. Over an API it
+        // stands at the end of the rules, and a cache that matches the longest equal beginning still finds them.
+        if !is_claude_cli {
+            stable.push_str(&format!("\n\nThe working directory is {}.", working_folder()));
+        } else if self.session.is_none() {
+            dynamic.push_str(&format!(" The working directory is {}.", working_folder()));
+        }
+        dynamic.push_str("\n\n");
         // The memory lines come first: in API mode the initial digest is pinned into `stable` so `system` stays
         // byte-identical across turns; any mid-session change flows into the trailing user-message envelope.
         let digest = { let _t = crate::timing::span("memory digest"); crate::context::memory_digest(ctx) };
@@ -3089,6 +3103,8 @@ done
         let rules = rules(&ctx);
         println!("MEASURE rules(): {} bytes", rules.len());
         assert!(!rules.contains("Today is") && !rules.contains(&today), "{}", rules);
+        let folder = working_folder();
+        assert!(folder.len() > 1 && !rules.contains(&folder), "the rules are the same in every project: {}", rules);
         assert!(rules.contains("11. Answer briefly and plainly") && !rules.contains("12. Write plainly"), "rules 11 and 12 are one rule");
         let mut chat = ctx_chat_in_mode(&ctx, "chat");
         assert!(!chat.contains("Today is"), "{}", chat);

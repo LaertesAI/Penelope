@@ -1668,6 +1668,9 @@ fn main() {
                 std::process::exit(2);
             }
             let key = if cont { Some("1".to_string()) } else { resume_key };
+            if key.is_none() {
+                ctx.cfg["_one_shot"] = serde_json::json!(true);          // one question from a script: a cache for minutes is enough
+            }
             ask::mark_terminal();   // a plugin install asks y/N here; the tools run in a child that has no terminal of its own
             let mut chat = match key {
                 Some(key) => match sessions::pick(&ctx, &key) {

@@ -278,14 +278,13 @@ pub fn rules_for(ctx: &Ctx) -> String {
     if ctx.cfg["main"]["prompt"].as_str() != Some("short") {
         return crate::backend::rules(ctx);
     }
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    format!("You work inside Penelope, an agent harness. The working directory is {}; paths are relative to it.\n\
+    format!("You work inside Penelope, an agent harness. Paths are relative to the working directory.\n\
 1. Use run for shell commands.\n\
 {}\n\
 3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 4. After a change, run the check that proves it.\n\
 5. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build) over shell loops.\n\
-6. Answer in one or two sentences.{}", cwd, crate::backend::look_rule(ctx), crate::checker::rule(ctx))
+6. Answer in one or two sentences.{}", crate::backend::look_rule(ctx), crate::checker::rule(ctx))
 }
 
 /// The spec of `tool_describe`.

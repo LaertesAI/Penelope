@@ -2047,6 +2047,7 @@ fn run_model_with(ctx: &Ctx, c: &Cluster, part: &Part, system: &str, task: &str,
     let mut allowed: Vec<String> = crate::route::allowed_for(&part.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     crate::backend::append_indexed_tools(&mut allowed, tool_list);
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
+    crate::claudecli::keep_for_minutes(&mut cmd);
     cmd.args(["-p", task, "--output-format", "json", "--model", model["model"].as_str().unwrap_or("sonnet"),
               crate::claudecli::system_flag(), &system_prompt, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(&model) { cmd.args(["--effort", level]); }

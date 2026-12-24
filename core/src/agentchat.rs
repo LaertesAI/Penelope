@@ -522,6 +522,11 @@ fn system_prompt(ctx: &Ctx, spec: &crate::agents::Spec, role: &str) -> String {
     if !spec.goal.is_empty() {
         s.push_str(&format!("Standing goal: {}\n", spec.goal));
     }
+    // What only the window knows: the model the person picked, their own instructions for this agent, the files they
+    // attached. It stood in front of every message, cost its tokens each time and hid `/vault save` from the intake.
+    if let Some(note) = ctx.cfg["_host_note"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+        s.push_str(&format!("From the window of the person:\n{}\n", note));
+    }
     for t in &teams {
         let mates: Vec<String> = crate::teams::members(ctx, t).into_iter().filter(|m| *m != spec.name).collect();
         s.push_str(&format!("You are in team {} with {}. The team chat costs every member tokens: write telegraphic lines of at most 25 words, no greetings, one fact per message, paths instead of pasted text. \
@@ -839,9 +844,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                 decision.target, decision.reason
             )));
             match decision.target {
-                TriangleDispatchTarget::TelemachLtpV2 if !has_override && !crate::triangle::swift::planned(&c) => {
-                    finish_note = Some(String::new());          // one worker call builds everything, `finish::build`
-                }
+                // Without a local model the agent goes on alone, as every lead does: it hands parts out with triangle_build
+                // and answers simple things itself. The fixed chain (worker, review, second worker) took the task away
+                // from the model that knows this conversation.
+                TriangleDispatchTarget::TelemachLtpV2 if !crate::triangle::swift::planned(&c) || decision.using_cloud_fallback => {}
                 TriangleDispatchTarget::TelemachLtpV2 if !has_override && decision.active_telemach_cfg.is_some() => {
                     if let Ok(pipe) = crate::triangle::pipeline::TrianglePipeline::open(&ctx.root.join("triangle")) {
                         let mut tri_ctx = c.clone();
@@ -895,7 +901,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
                         }
                     }
                 }
-                TriangleDispatchTarget::NostosToolCalling if !has_override && continuity.is_none() => {
+                TriangleDispatchTarget::NostosToolCalling if !has_override && continuity.is_none() && decision.specialists.nostos_online && !decision.using_cloud_fallback => {
                     if let Some(mut ncfg) = decision.active_nostos_cfg {
                         if ncfg["effort"].is_null() {
                             ncfg["effort"] = json!("low");
@@ -1198,12 +1204,20 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         crate::crew::set(ctx, name, role, &active_model, "working");
         // The claude command keeps no history here: the last exchanges of the conversation go in as plain text.
         let recent: Vec<Value> = conversation(ctx, name, 14);
-        let digest: String = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").map(|i| format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
-        let step = crate::agents::Step { name: "chat".to_string(), role, text: user_text.clone(), needs: Vec::new() };
-        let system_spec = crate::agents::Spec { goal: format!("the open conversation with the person. Memory: {}", memory_of(ctx, name).trim()), ..spec.clone() };
+        // The last exchange stays long: a follow-up asks about it. Older ones shrink to their first 400 characters.
+        let before: Vec<&Value> = recent.iter().rev().skip(1).rev().filter(|i| i["role"] != "tool").collect();
+        let digest: String = before.iter().enumerate().map(|(n, i)| {
+            let most = if n + 2 >= before.len() { 3000 } else { 400 };
+            format!("{}: {}", i["role"].as_str().unwrap_or(""), i["text"].as_str().unwrap_or("").chars().take(most).collect::<String>())
+        }).collect::<Vec<_>>().join("\n");
+        // The same prompt as on an HTTP model: name, folder, memory, teams. What changes goes with the message, so the next
+        // message finds the tool list and the rules in the cache.
+        let system = system_prompt(ctx, &spec, role);
+        let said = if digest.trim().is_empty() { user_text.clone() } else { format!("What was said before in this conversation:\n{}\n\nNow: {}", digest.trim(), user_text) };
+        let asked = crate::backend::wrap_context(&dynamic_blob_context(ctx, &spec, &user_text, None, None), &said);
         // Every tool call of the claude command goes into the conversation log, so the steps stay visible after the turn.
         let mut open_calls: Vec<(String, String, String)> = Vec::new();
-        let out = crate::agents::claude_task_live(&c, &system_spec, &step, &active_model, &digest, cancel, &mut |ev| {
+        let out = crate::agents::claude_live(&c, &system, &asked, role, &active_model, cancel, &mut |ev| {
             match &ev {
                 Event::ToolStart { id, name: tool, detail } => open_calls.push((id.clone(), tool.clone(), detail.chars().take(200).collect())),
                 Event::ToolEnd { id, ok, .. } => {

@@ -74,7 +74,19 @@ pub fn command(cfg: &Value) -> Command {
 pub fn print_command(cfg: &Value) -> Command {
     let mut cmd = command(cfg);
     cmd.args(isolation_flags(cfg));
+    if cfg["_one_shot"].as_bool() == Some(true) {
+        keep_for_minutes(&mut cmd);
+    }
     cmd
+}
+
+/// A run that nobody comes back to: `penelope ask`, a scout, an agent step. The claude command keeps its cache for an hour
+/// and pays twice the input price for every write; five minutes cost 1.25 times. A chat keeps the hour, because the
+/// person often answers later than five minutes. A choice in the person's environment stays.
+pub fn keep_for_minutes(cmd: &mut Command) {
+    if ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"].iter().all(|v| std::env::var_os(v).is_none()) {
+        cmd.env("FORCE_PROMPT_CACHING_5M", "1");
+    }
 }
 
 /// 128 random bits as hex, from the keys the standard library seeds per process and the clock. For a secret that two
@@ -307,6 +319,14 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_nobody_comes_back_to_keeps_its_cache_for_minutes_and_a_chat_for_an_hour() {
+        let short = |cfg: Value| print_command(&cfg).get_envs().any(|(k, v)| k == "FORCE_PROMPT_CACHING_5M" && v.is_some());
+        let chosen = ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"].iter().any(|v| std::env::var_os(v).is_some());
+        assert_eq!(short(json!({"_one_shot": true})), !chosen);
+        assert!(!short(json!({})) && !short(Value::Null), "a chat keeps the hour");
+    }
 
     #[test]
     fn the_key_variables_are_removed_from_the_child() {

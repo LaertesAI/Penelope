@@ -2085,17 +2085,23 @@ pub(crate) struct Done {
 #[derive(Default)]
 struct Evidence { passed: bool }
 
+/// True for a command that tests or builds: its exit code says something about the change.
+pub(crate) fn is_check(command: &str) -> bool {
+    let low = command.to_lowercase();
+    ["test", "check", "clippy", "lint", "tsc", "build", "verify"].iter().any(|w| low.contains(w))
+}
+
 impl Evidence {
     fn note(&mut self, tool: &str, args: &str, ok: bool, text: &str) {
         match tool {
             "triangle_build" => self.passed = ok && text.starts_with("Built") && text.lines().next().is_some_and(|l| l.contains(", check passed")),
             "check" => self.passed = ok && !text.contains("exit code 1") && !text.to_lowercase().contains("failed"),
             "run" => {
-                let low = args.to_lowercase();
-                let test = ["test", "check", "clippy", "lint", "tsc", "build", "verify"].iter().any(|w| low.contains(w));
-                if test { self.passed = ok && text.trim_start().starts_with("exit code 0"); }
+                if is_check(args) { self.passed = ok && text.trim_start().starts_with("exit code 0"); }
             }
-            "write" | "edit" | "multi_edit" | "undo" | "agents_spawn" | "agent" => self.passed = false,
+            // `then` ran the check of the change in the same step.
+            "write" | "edit" | "multi_edit" => self.passed = ok && text.lines().next().is_some_and(|l| l.contains("; then checked, exit code 0")),
+            "undo" | "agents_spawn" | "agent" => self.passed = false,
             _ => {}
         }
     }
@@ -2285,25 +2291,40 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
 /// `cancel` ends the command and its children within a quarter second.
 pub(crate) fn claude_task_live(ctx: &Ctx, spec: &Spec, step: &Step, model: &Value, previous: &str,
                                cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
+    let system = format!("You are the {} of a Penelope agent run. {} Your answer goes back to the run, not to the user. {}Report facts, paths and command output.",
+                         step.role, thinking_line(&spec.thinking), folder_line(ctx));
+    // Goal and earlier findings go with the task: in the system part they made every step of every run pay for the tool
+    // list and the rules again, because the cache holds only a prefix that is the same to the letter.
+    let mut text = String::new();
+    if !spec.goal.trim().is_empty() && !step.text.contains(spec.goal.trim()) { text.push_str(&format!("Goal of the run: {}\n", spec.goal)); }
+    if !previous.is_empty() { text.push_str(&format!("What earlier steps found:\n{}\n", previous)); }
+    if !text.is_empty() { text.push('\n'); }
+    text.push_str(&step.text);
+    let mut once = ctx.clone();
+    once.cfg["_one_shot"] = json!(true);
+    claude_live(&once, &system, &text, step.role, model, cancel, on)
+}
+
+/// One turn of the claude command with the tools of `role`. `system` stays the same from turn to turn, `text` carries what changes.
+pub(crate) fn claude_live(ctx: &Ctx, system: &str, text: &str, role: &'static str, model: &Value,
+                          cancel: Option<&std::sync::atomic::AtomicBool>, on: &mut dyn FnMut(crate::backend::Event)) -> Result<Done, String> {
     use std::io::BufRead;
     let exe = crate::platform::self_exe()?;
-    let mut env = claude_env(ctx, step.role);
-    let mut allowed: Vec<String> = crate::route::allowed_for(step.role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
+    let mut env = claude_env(ctx, role);
+    let mut allowed: Vec<String> = crate::route::allowed_for(role).iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     // The same short tool list as in the chat. The full list is about 65,000 bytes in every new process.
     let list = crate::calibrate::with_default_tool_list(model, allowed.len())["tool_list"].as_str().unwrap_or("full").to_string();
     let mut hint = "";
     if crate::calibrate::indexed_list(&list) {
         env["PENELOPE_TOOL_LIST"] = json!(list);
-        if step.role == "lead" { env["PENELOPE_CORE_TOOLS"] = json!(LEAD_TOOLS.join(",")); }
+        if role == "lead" { env["PENELOPE_CORE_TOOLS"] = json!(LEAD_TOOLS.join(",")); }
         crate::backend::append_indexed_tools(&mut allowed, &list);
         if crate::calibrate::lazy_repair(&list) && list != "catalog" { hint = crate::calibrate::INDEX_HINT; }
     }
     let cfg = json!({"mcpServers": {"penelope": {"command": exe.to_string_lossy(), "args": ["mcp", "--root", ctx.root.to_string_lossy()], "env": env}}}).to_string();
-    let system = format!("You are the {} of a Penelope agent run. {}{}\nGoal: {}\nYour answer goes back to the run, not to the user. {}\
-Report facts, paths and command output. What earlier steps found:\n{}", step.role, thinking_line(&spec.thinking), hint, spec.goal, folder_line(ctx),
-                         if previous.is_empty() { "(nothing yet)" } else { previous });
+    let system = if hint.is_empty() { system.to_string() } else { format!("{}\n{}", system, hint) };
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
-    cmd.args(["-p", &step.text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
+    cmd.args(["-p", text, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model["model"].as_str().unwrap_or("sonnet"),
               crate::claudecli::system_flag(), &system, "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model) {
         cmd.args(["--effort", level]);
@@ -2372,7 +2393,7 @@ Report facts, paths and command output. What earlier steps found:\n{}", step.rol
     let tokens_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0) + v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let tokens_out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
     let cache_read = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    crate::cost::record_cached(ctx, step.role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
+    crate::cost::record_cached(ctx, role, model["model"].as_str().unwrap_or(""), tokens_in, tokens_out, 0, cache_read);
     drop(watch);
     Ok(Done { text: v["result"].as_str().unwrap_or("").trim().to_string(), tokens_in, tokens_out, refused, proven: evidence.passed })
 }

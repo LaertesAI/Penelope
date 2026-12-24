@@ -1183,7 +1183,23 @@ pub fn dispatch_retry_plain(ctx: &Ctx, role: &str, name: &str, args: &serde_json
     let (text, ok) = dispatch_unrecorded(ctx, role, name, args);
     crate::recorder::note(ctx, name, args, &text, ok);
     report_failure(name, &text, ok);
-    (text, ok)
+    match args["then"].as_str().map(str::trim).filter(|c| ok && !c.is_empty() && matches!(name, "write" | "edit" | "multi_edit") && text.starts_with("done")) {
+        Some(command) => (and_then(ctx, role, &text, command, args["cwd"].as_str().unwrap_or("")), ok),
+        None => (text, ok),
+    }
+}
+
+/// The check of a change in the same step: `then` goes through the whole path of a `run` call, with every guard and the
+/// person's policy. The first line keeps the change and gains the exit code, the output follows.
+fn and_then(ctx: &Ctx, role: &str, done: &str, command: &str, cwd: &str) -> String {
+    let (said, _) = dispatch_retry_plain(ctx, role, "run", &serde_json::json!({"command": command, "cwd": cwd}));
+    let (first, rest) = done.split_once('\n').unwrap_or((done, ""));
+    let (code, output) = said.split_once('\n').unwrap_or((said.as_str(), ""));
+    let mut out = format!("{}; then {}{}", first.trim_end(), if crate::agents::is_check(command) { "checked, " } else { "" }, code.trim_end());
+    for part in [rest, output] {
+        if !part.trim().is_empty() { out.push('\n'); out.push_str(part.trim_end()); }
+    }
+    out
 }
 
 /// A failed call becomes an error report (`reports.rs`); a refusal by the privacy policy or a gate becomes an
@@ -3524,6 +3540,35 @@ mod tests {
         assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
         let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
         assert!(!text.contains("could not start"), "{}", text);
+    }
+
+    #[test]
+    fn a_change_brings_its_check_along_and_every_guard_of_run_still_holds() {
+        let dir = std::env::temp_dir().join(format!("penelope-then-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope/runs")).unwrap();
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        (ctx.cfg["edit_policy"], ctx.cfg["run_policy"], ctx.cfg["gates"]) = (serde_json::json!("all"), serde_json::json!("all"), serde_json::json!("off"));
+        let cwd = dir.to_string_lossy().to_string();
+        let call = |ctx: &Ctx, tool: &str, mut a: serde_json::Value| { a["cwd"] = serde_json::json!(cwd); dispatch_retry(ctx, "lead", tool, &a) };
+        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "two", "new": "2", "then": "cat a.txt; test -f a.txt"}));
+        let first = said.lines().next().unwrap();
+        assert!(ok && first.starts_with("done: edit") && first.ends_with("; then checked, exit code 0") && said.contains("one\n2"), "{}", said);
+        let (said, ok) = call(&ctx, "write", serde_json::json!({"path": "b.txt", "text": "x\n", "then": "echo broken; exit 3"}));
+        assert!(ok && said.lines().next().unwrap().ends_with("; then exit code 3") && said.contains("broken"), "the change stays, the failure is told: {}", said);
+        // the gate of outside text sees the command like any other `run`
+        ctx.cfg["gates"] = serde_json::json!("dry");
+        let (said, _) = call(&ctx, "write", serde_json::json!({"path": "c.txt", "text": "x\n", "then": "sh c.txt; touch ran.txt"}));
+        assert!(said.starts_with("done: ") && said.contains("; then DRY RUN. E:TaintedSink") && !dir.join("ran.txt").exists(), "{}", said);
+        ctx.cfg["gates"] = serde_json::json!("off");
+        // a refused change runs nothing, and the policy of `run` holds here too
+        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "not there", "new": "y", "then": "touch ran.txt"}));
+        assert!(!dir.join("ran.txt").exists() && !said.contains("; then"), "{} {}", ok, said);
+        ctx.cfg["run_policy"] = serde_json::json!("ask");
+        let (said, _) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "one", "new": "1", "then": "touch ran.txt"}));
+        assert!(said.starts_with("done: edit") && said.contains("; then NOT run") && !dir.join("ran.txt").exists(), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

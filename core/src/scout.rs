@@ -76,6 +76,7 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     let allowed: Vec<String> = TOOLS.iter().map(|t| format!("mcp__penelope__{}", t)).collect();
     let system = SYSTEM.to_string();
     let mut cmd = crate::claudecli::print_command(&ctx.cfg);
+    crate::claudecli::keep_for_minutes(&mut cmd);
     cmd.args(["-p", task, "--output-format", "json", "--model", model(ctx)["model"].as_str().unwrap_or("haiku"), crate::claudecli::system_flag(), &system,
               "--strict-mcp-config", "--mcp-config", &cfg, "--tools", "", "--allowedTools", &allowed.join(",")]);
     if let Some(level) = crate::llm::effort(model(ctx)) {
