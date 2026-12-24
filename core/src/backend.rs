@@ -10,6 +10,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// What happens inside one turn, reported while it runs.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -56,7 +60,21 @@ pub enum Event {
           role: String, agent_name: String },
     /// The tokens of one assistant message: `context` is input + cache read + cache creation, `output` the output tokens,
     /// `session` the tokens of this turn so far (input + cache creation + output of each message). A message id counts once.
-    Usage { context: u64, output: u64, session: u64 },
+    Usage {
+        context: u64,
+        output: u64,
+        session: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        input: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        cached: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_in: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_cached: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        turn_out: u64,
+    },
     /// The whole result of a shell tool call (`run`, `job_start`, `job_read`, `run_detail`), at most 20,000 characters,
     /// right after its `ToolEnd`. An interface shows the command with its output under it.
     ToolOutput { id: String, text: String },
@@ -154,15 +172,39 @@ pub(crate) fn short_name(name: &str) -> String {
     }
 }
 
+/// Extracts an array from a tool input field, accepting both a JSON array and a stringified JSON array
+/// (which models frequently emit for nested fields like `agents_spawn.tasks` or `plan.steps`).
+fn json_array_field(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') {
+                serde_json::from_str::<Value>(trimmed).ok()?.as_array().cloned()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The one argument of a tool call a person wants to read: the command, the address, the query.
 /// Always masked via `privacy::mask` so secrets in commands/URLs never leak into UI events or logs.
 pub(crate) fn tool_detail(input: &Value) -> String {
-    let raw = if let Some(items) = input["items"].as_array() {          // the plan: how far it is and the step in work
+    let raw = if let Some(items) = json_array_field(&input["items"]) {          // the plan: how far it is and the step in work
         let done = items.iter().filter(|i| i["state"] == "done").count();
         let now = items.iter().find(|i| i["state"] == "doing").or_else(|| items.iter().find(|i| i["state"] == "pending"));
         format!("{} of {} done{}", done, items.len(), now.and_then(|i| i["text"].as_str()).map(|t| format!(" · {}", t)).unwrap_or_default())
-    } else if let Some(tasks) = input["tasks"].as_array().filter(|t| t.iter().any(|t| t["goal"].is_string())) {          // several agents: their names
-        tasks.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", ")
+    } else if let Some(steps) = json_array_field(&input["steps"]).filter(|a| !a.is_empty()) {
+        let first = steps.first().and_then(|s| s["goal"].as_str().or_else(|| s["text"].as_str()).or_else(|| s["id"].as_str())).unwrap_or("").trim();
+        if first.is_empty() { format!("{} steps", steps.len()) } else { format!("{} steps · {}", steps.len(), first) }
+    } else if let Some(set) = json_array_field(&input["set"]).filter(|a| !a.is_empty()) {
+        format!("update {} steps", set.len())
+    } else if input["show"].as_bool() == Some(true) {
+        "show plan".to_string()
+    } else if let Some(tasks) = json_array_field(&input["tasks"]).filter(|t| t.iter().any(|t| t["goal"].is_string() || t["name"].is_string() || t["task"].is_string())) {          // several agents: their names
+        tasks.iter().filter_map(|t| t["name"].as_str().or_else(|| t["goal"].as_str()).or_else(|| t["task"].as_str())).collect::<Vec<_>>().join(", ")
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -197,7 +239,15 @@ pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
         if text.is_empty() || is_status_word(&text) { String::new() } else { text }
     };
     let name = field("name");
-    let title = if name.is_empty() { field("goal") } else { name.clone() };
+    let title = if !name.is_empty() {
+        name.clone()
+    } else {
+        let g = field("goal");
+        if !g.is_empty() { g } else {
+            let t = field("task");
+            if !t.is_empty() { t } else { field("prompt") }
+        }
+    };
     Event::Run { id: id.to_string(), kind: "agent".to_string(), title: crate::privacy::mask(&title).0.chars().take(160).collect(), phase: "running".to_string(),
                  done: 0, total: 1, eur: 0.0, state: "running".to_string(), targets: Vec::new(),
                  model: field("model"), provider: field("provider"), role: field("role"), agent_name: name }
@@ -207,7 +257,7 @@ pub(crate) fn agent_start_card(id: &str, input: &Value) -> Event {
 pub(crate) fn agent_start_cards(tool: &str, id: &str, input: &Value) -> Vec<Event> {
     match tool {
         "agent" => vec![agent_start_card(id, input)],
-        "agents_spawn" => input["tasks"].as_array().map(|tasks| tasks.iter().take(12).enumerate()
+        "agents_spawn" => json_array_field(&input["tasks"]).map(|tasks| tasks.iter().take(12).enumerate()
             .map(|(i, task)| agent_start_card(&format!("{}:{}", id, i + 1), task)).collect()).unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -245,15 +295,60 @@ const PLAN_RULE: &str = " 13. PLAN MODE is on. You may read, search and look thi
 is refused until the person approves. Explore what the task needs, then end your answer with a numbered plan: the files you will change, what changes in each, \
 the check that proves it, and the risks. Do not start the work. Keep the list of steps with plan.";
 
+/// Tools that keep their full schema automatically when Triangle mode is active, so the orchestrator can delegate
+/// immediately without hitting the direct-edit guard or wasting a turn on `tool_describe`.
+pub(crate) const TRIANGLE_CORE_TOOLS: &[&str] = &[
+    "telemach_code", "triangle_build", "agent", "agents_spawn", "agent_replies",
+    "repo_map", "git_commit", "verify_fix", "job_start", "job_read",
+    "ask_user", "run_detail", "team_create", "team_send", "scout", "scouts",
+];
+
+/// Appends the MCP meta-tools required by an indexed tool list (`tool_describe`, and `tool_call` for `catalog`)
+/// to Claude CLI's `--allowedTools` list without duplicates.
+pub(crate) fn append_indexed_tools(allowed: &mut Vec<String>, list: &str) {
+    if !crate::calibrate::indexed_list(list) {
+        return;
+    }
+    let desc_tool = format!("mcp__penelope__{}", crate::calibrate::DESCRIBE);
+    if !allowed.iter().any(|t| t == &desc_tool) {
+        allowed.push(desc_tool);
+    }
+    if list == "catalog" {
+        let call_tool = format!("mcp__penelope__{}", crate::calibrate::CALL);
+        if !allowed.iter().any(|t| t == &call_tool) {
+            allowed.push(call_tool);
+        }
+    }
+}
+
+/// Extra `core_tools` names for `PENELOPE_CORE_TOOLS` / `calibrate::shape_tools`: user-configured `main.core_tools`
+/// plus Triangle delegation tools whenever the Triangle route is active.
+pub(crate) fn extra_core_tools(ctx: &Ctx) -> Vec<String> {
+    let mut out: Vec<String> = ctx.cfg["main"]["core_tools"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if crate::livesteer::triangle_route(ctx) {
+        for name in TRIANGLE_CORE_TOOLS {
+            if !out.iter().any(|x| x == name) {
+                out.push((*name).to_string());
+            }
+        }
+    }
+    out
+}
+
 /// The mandatory Triangle section, only on the triangle route. It names only the tools this mode has, and nothing that changes
 /// from turn to turn, so the cached prefix stays the same.
 fn triangle_section(ctx: &Ctx) -> String {
     if !crate::livesteer::triangle_route(ctx) { return String::new(); }
     let have = |names: &[&str]| names.iter().copied().filter(|n| crate::modes::allows(ctx, n)).collect::<Vec<_>>().join(", ");
-    format!("\n\n[TRIANGLE PROTOCOL ACTIVE — MANDATORY] You are the orchestrator and architect, not the hand. Read files with {}; never run cat, sed or head on files. \
-Give file edits to {} (existing files: telemach_code; new modules: triangle_build). \
-Parallel fan-out: when the plan has several independent parts, start all of them at once in one wave with clear names (for example desktop-perf, console-ui), never one after another.",
-        have(&["nostos_fetch", "repo_map", "graph_locate"]), have(&["telemach_code", "triangle_build", "agent"]))
+    format!("\n\n[TRIANGLE PROTOCOL ACTIVE — MANDATORY] You are the orchestrator and architect, not the hand. \
+1) Plan & split first (`plan`): break a large request into clear steps or independent subsystems BEFORE editing anything. Read files with {}; never run cat, sed or head on files. \
+2) HARD EDIT LIMIT: direct head-model code edits are blocked above 25 lines per file or 2 files (and shell write workarounds like sed -i, cat >, cp/mv, patch, python -c, node -e are blocked). NEVER waste turns attempting a large direct edit first — delegate immediately to {}. \
+3) Hierarchy & Parallel fan-out: for completely separate subsystems (e.g. Core vs Desktop), spawn subsystem sub-agents (`agents_spawn` with `role: \"orchestrator\"`) — each sub-agent also runs Triangle and spawns its own parallel workers. For independent file-disjoint task lists within a subsystem, launch all workers in ONE parallel wave (`agents_spawn` with `role: \"worker\"`, clear names like desktop-perf, console-ui), never one after another. \
+4) Worker vs Testing contract: give workers concrete task lists on disjoint files; workers do ONLY their assigned edits + fast standard gate checks (NO custom new tests or benchmark labs) and return concisely. After workers return, inspect the integrated result and route verification/testing ONCE centrally to the testing/judge model (`verify_fix` / `check`).",
+        have(&["nostos_fetch", "repo_map", "graph_locate"]), have(&["telemach_code", "triangle_build", "agents_spawn", "agent"]))
 }
 
 pub fn rules(ctx: &Ctx) -> String {
@@ -269,12 +364,17 @@ pub fn rules(ctx: &Ctx) -> String {
 When a result says TEST LOOP STOPPED, call no more tools in that turn: answer with the failure, what you changed and what remains open.", command),
         None => String::new(),
     };
+    let rule4 = if crate::livesteer::triangle_route(ctx) {
+        "4. Call tool plan first for more than 3 steps and update it; direct edits are limited to at most 2 files and 25 lines per file (Triangle), scout for many files or the web, workers for parts with no shared file."
+    } else {
+        "4. Call tool plan first for more than 3 steps and update it; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file."
+    };
     format!("You work inside Penelope, a small agent harness. The working directory is {cwd}. It is the project, also when a folder \
 above it holds a repository. Paths are relative to it, and ~ stands for the home folder. Rules: \
 1. Use run for every shell command; long output is condensed by a weaker model, run_detail for raw lines. \
 {} \
 3. Read (nostos_fetch for several files) before changing code, then multi_edit across files in one call, edit for one file, write for a new file. A change waits for the user's yes.{tests} \
-4. Call tool plan first for more than 3 steps and update it; do 1 to 3 files yourself, scout for many files or the web, workers for parts with no shared file. \
+{rule4} \
 5. When the user states a rule, a preference or a fact to keep, store it with memory_note. Relevant memories are in context; call memory_go only for older details. \
 {screen} \
 7. {clarify} \
@@ -292,10 +392,10 @@ Graph: repo_map, graph_locate, nostos_fetch (batch slices/symbols + 1-hop subgra
 Knowledge Graph & Memory: memory_map, memory_find, memory_lookup, memory_go, memory_note, memory_forget. \
 Triangle Protocol (MANDATORY when active in host context; always delegate via these tools): telemach_code, nostos_fetch, triangle_build, scout, scouts. \
 Files, Handles & Verification: read, write, edit, multi_edit, unzip, undo, find, grep, run, run_detail, job_start, job_read, job_stop, json_query, regex_extract, diff_handles, handle_show, attachment_read, git_diff, git_commit, pr_view, pr_create, pr_merge, verify_fix, check, clipboard, http_request, web_search, fetch, research, deep_research, plan, ask_user. \
-Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search. \
+Blobs, Agents, Teams & Mesh: agent, agents_spawn, agent_send, agent_replies, agent_create, agent_note, agent_configure, agent_set_model, team_create, team_add, team_remove, team_post, team_read, team_send, mesh_request, hand_off, session_message, session_search, sessions_list. \
 Clusters, Board & Tasks: cluster_start, cluster_spawn, cluster_ask, cluster_status, cluster_kill, cluster_dump, cluster_respawn, cluster_steer, cluster_resume, cluster_tail, cluster_profile, board_write, board_read, board_pin, board_resolve, board_send, board_claim, task_add, task_list, task_done. \
 Apps, Store, Mods, Plugins, Factories, Workflows & Tools: app_new, mod_new, plugin_new, plugin_install, factory_new, workflow_new, workflow_run, skill_new, skill, tool_new, tool_list, tool_search, mcp_servers, mcp_call, mcp_install, brief_check, brief_put. \
-ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
+ScreenCodec & Vault: computer, screen, cursor, vault_list, vault_read, vault_note.{plan}{check}{triangle}", look, screen = crate::screenstate::line(ctx), cwd = cwd, tests = tests, check = crate::checker::rule(ctx), clarify = clarify_rule(ctx),
             plan = if crate::mode::current(ctx) == "plan" { PLAN_RULE } else { "" }, triangle = triangle_section(ctx))
 }
 
@@ -304,6 +404,10 @@ ScreenCodec: computer, screen, cursor.{plan}{check}{triangle}", look, screen = c
 struct Parse {
     result: Option<Value>,
     seen: String,
+    session_id: Option<String>,
+    step_in: u64,
+    step_cached: u64,
+    step_out: u64,
     step_max: u64,
     screen_used: bool,
     /// Calls of a ScreenCodec tool (the name starts with mcp__screencodec__).
@@ -321,6 +425,8 @@ struct Parse {
     names: Vec<(String, String)>,
     /// Normalized checklist items for pending `plan` tool calls, keyed by tool call id.
     plans: Vec<(String, Vec<Value>)>,
+    /// Project `.penelope` directory used to read live `plan.json` after `plan` (`steps`/`set`/`items`) completes.
+    plan_root: Option<std::path::PathBuf>,
     /// The state of Penelope's own MCP server in the `init` line of this turn, as the claude command reports it.
     penelope_tools: Option<String>,
     /// The message ids whose usage is counted already: one message comes once per content block.
@@ -376,20 +482,41 @@ impl Parse {
         if matches!(v["type"].as_str(), Some("assistant" | "stream_event" | "user")) {
             self.started = true;
         }
+        if let Some(sid) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+            self.session_id = Some(sid.to_string());
+        }
         match v["type"].as_str().unwrap_or("") {
             "assistant" => {
                 self.step_max = self.step_max.max(crate::autoroute::step_context(&v["message"]["usage"]));
                 if let Some(u) = v["message"]["usage"].as_object().filter(|u| !u.is_empty()) {
-                      let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
-                      if mid.is_empty() || !self.usage_ids.contains(&mid) {
-                          if !mid.is_empty() { self.usage_ids.push(mid); }
-                          let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                          let (input, output) = (n("input_tokens"), n("output_tokens"));
-                          let context = input + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                          self.session_tokens += input + n("cache_creation_input_tokens") + output;
-                          on(Event::Usage { context, output, session: self.session_tokens });
-                      }
-                  }
+                    let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
+                    if mid.is_empty() || !self.usage_ids.contains(&mid) {
+                        if !mid.is_empty() { self.usage_ids.push(mid); }
+                        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        let (input, cache_create, cache_read, output) = (
+                            n("input_tokens"),
+                            n("cache_creation_input_tokens"),
+                            n("cache_read_input_tokens"),
+                            n("output_tokens"),
+                        );
+                        let step_in = input + cache_create;
+                        self.step_in = self.step_in.saturating_add(step_in);
+                        self.step_cached = self.step_cached.saturating_add(cache_read);
+                        self.step_out = self.step_out.saturating_add(output);
+                        let context = input + cache_read + cache_create;
+                        self.session_tokens += step_in + output;
+                        on(Event::Usage {
+                            context,
+                            output,
+                            session: self.session_tokens,
+                            input: step_in,
+                            cached: cache_read,
+                            turn_in: self.step_in,
+                            turn_cached: self.step_cached,
+                            turn_out: self.step_out,
+                        });
+                    }
+                }
                 if self.mid_compact_limit > 0 && self.step_max >= self.mid_compact_limit {
                     self.mid_compact_hit = true;
                 }
@@ -414,7 +541,27 @@ impl Parse {
                             }
                             self.names.push((id.clone(), name.clone()));
                             if name == "plan" {
-                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&c["input"]["items"])));
+                                let fallback = if let Some(steps) = json_array_field(&c["input"]["steps"]).filter(|a| !a.is_empty()) {
+                                    let mapped: Vec<Value> = steps.iter().map(|s| {
+                                        let id_s = s["id"].as_str().unwrap_or("").trim();
+                                        let goal_s = s["goal"].as_str().or_else(|| s["text"].as_str()).unwrap_or("").trim();
+                                        let text = if !id_s.is_empty() && !goal_s.is_empty() {
+                                            format!("{id_s}: {goal_s}")
+                                        } else if !goal_s.is_empty() {
+                                            goal_s.to_string()
+                                        } else {
+                                            id_s.to_string()
+                                        };
+                                        let st = s["state"].as_str().unwrap_or("pending");
+                                        json!({"text": text, "state": st})
+                                    }).collect();
+                                    crate::tools::normalize_plan_items(&Value::Array(mapped))
+                                } else if let Some(items) = json_array_field(&c["input"]["items"]) {
+                                    crate::tools::normalize_plan_items(&Value::Array(items))
+                                } else {
+                                    crate::tools::normalize_plan_items(&c["input"]["items"])
+                                };
+                                self.plans.push((id.clone(), fallback));
                             } else if name.eq_ignore_ascii_case("todowrite") {
                                 if let Some(todos) = c["input"]["todos"].as_array() {
                                     let mapped: Vec<Value> = todos.iter().map(|it| {
@@ -430,11 +577,6 @@ impl Parse {
                                     }).collect();
                                     self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(mapped))));
                                 }
-                            }
-                            if name == "TodoWrite" {
-                                // the checklist of the claude command: content and status become text and state
-                                let items: Vec<Value> = c["input"]["todos"].as_array().map(|a| a.iter().map(|t| json!({"text": t["content"], "state": t["status"]})).collect()).unwrap_or_default();
-                                self.plans.push((id.clone(), crate::tools::normalize_plan_items(&Value::Array(items))));
                             }
                             if name.starts_with("screen ") || name == "cursor" { self.screen_used = true; }
                             if let Some(stat) = claude_edit_stat(c["name"].as_str().unwrap_or(""), &c["input"]) {
@@ -473,7 +615,13 @@ impl Parse {
                         let shell = self.names.iter().any(|(nid, n)| *nid == id && OUTPUT_TOOLS.contains(&n.as_str()));
                         let plan_items = self.plans.iter().position(|(pid, _)| *pid == id).map(|i| self.plans.remove(i).1);
                         on(Event::ToolEnd { id: id.clone(), ok, summary: crate::policy::restore(&first_line(&text)), path, added, removed, diff });
-                        if let (true, Some(items)) = (ok, plan_items) {
+                        if let (true, Some(fallback_items)) = (ok, plan_items) {
+                            let live_items = self.plan_root.as_deref()
+                                .and_then(|root| std::fs::read_to_string(root.join("plan.json")).ok())
+                                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                                .map(|v| crate::tools::normalize_plan_items(&v))
+                                .unwrap_or_default();
+                            let items = if !live_items.is_empty() { live_items } else { fallback_items };
                             on(Event::Plan(items));
                         }
                         if shell {
@@ -1476,7 +1624,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 let (before, after) = (self.context_tokens, crate::compact::estimate_tokens(&shorter));
                 on(Event::ToolEnd { id: "compact".to_string(), ok: true, summary: format!("{} Nachrichten komprimiert ({} → {} Tokens); neue Session setzt nahtlos fort", seeded.len(), before, after), path: None, added: None, removed: None, diff: None });
                 on(compact_event(ctx, Some(&id), &summary, before, after));
-                on(Event::Usage { context: after, output: 0, session: 0 });
+                on(Event::Usage { context: after, output: 0, session: 0, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
                 self.history = shorter;
                 self.history_kind = "openai".to_string();
                 self.stream = None;                  // the long-lived process holds the old session
@@ -1575,9 +1723,11 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         // A tool list with index entries: the MCP server of this turn serves it, and the prompt says how an entry works.
         let list = claude_tool_list(&ctx.cfg["main"], allowed.len());
         let system = if crate::calibrate::indexed_list(&list) {
+            append_indexed_tools(&mut allowed, &list);
             servers["penelope"]["env"]["PENELOPE_TOOL_LIST"] = json!(list);
-            if let Some(core) = ctx.cfg["main"]["core_tools"].as_array() {
-                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","));
+            let core = extra_core_tools(ctx);
+            if !core.is_empty() {
+                servers["penelope"]["env"]["PENELOPE_CORE_TOOLS"] = json!(core.join(","));
             }
             if crate::calibrate::lazy_repair(&list) { format!("{}{}", system, crate::calibrate::INDEX_HINT) } else { system }
         } else { system };
@@ -1598,7 +1748,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         };
         let mut retried = false;
         let (result, mut parse) = loop {
-            let mut parse = Parse { stream_mode: stream, mid_compact_limit: mid_limit, ..Parse::default() };
+            let mut parse = Parse { stream_mode: stream, mid_compact_limit: mid_limit, plan_root: Some(ctx.root.clone()), ..Parse::default() };
             let result = if stream {
                 self.run_stream(ctx, (user, dynamic, note), servers.clone(), flags.clone(), &mut parse, on)
             } else {
@@ -1617,8 +1767,34 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         self.screen_used |= parse.screen_used;
         self.screen_missing = parse.screen_calls > 0 && !has_screen && note.is_empty();
-        result?;
+        if let Some(sid) = parse.session_id.as_ref() {
+            self.session = Some(sid.clone());
+        }
+        let record_partial_usage = |this: &mut Self, p: &Parse| {
+            if p.step_in > 0 || p.step_cached > 0 || p.step_out > 0 {
+                this.input_tokens += p.step_in;
+                this.cached_tokens += p.step_cached;
+                this.output_tokens += p.step_out;
+                if p.step_max > 0 {
+                    this.context_tokens = p.step_max;
+                }
+                crate::cost::record_cached(
+                    ctx,
+                    "lead",
+                    ctx.cfg["main"]["model"].as_str().unwrap_or(""),
+                    p.step_in,
+                    p.step_out,
+                    0,
+                    p.step_cached,
+                );
+            }
+        };
+        if let Err(e) = result {
+            record_partial_usage(self, &parse);
+            return Err(e);
+        }
         if self.cancel.load(Ordering::SeqCst) {
+            record_partial_usage(self, &parse);
             return Err("stopped".to_string());
         }
         // Mid-turn Auto-Compact at >= 80%: pause cleanly, summarize completed steps & files, drop context, and seamlessly continue!
@@ -1659,7 +1835,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 path: None, added: None, removed: None, diff: None,
             });
             on(compact_event(ctx, old_sid.as_deref(), &summary, before, after));
-            on(Event::Usage { context: after, output: 0, session: 0 });
+            on(Event::Usage { context: after, output: 0, session: 0, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
             self.session = None;
             self.stream = None;
             self.context_tokens = after;
@@ -1670,14 +1846,18 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             let cont_note = "\n\n(Penelope automatically paused and compacted the conversation at 80% context to prevent context rot. The summary above contains everything already completed, decisions made, and files modified. Continue seamlessly with the remaining work without repeating finished steps.)";
             return self.claude_attempt_inner(ctx, user, stable, carried_ctx.trim(), on, cont_note, mid_compacts + 1);
         }
-        let v = parse.result.take().ok_or_else(|| {
-            let tail: String = parse.seen.chars().take(200).collect();
-            if tail.is_empty() {
-                "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
-            } else {
-                format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+        let v = match parse.result.take() {
+            Some(v) => v,
+            None => {
+                record_partial_usage(self, &parse);
+                let tail: String = parse.seen.chars().take(200).collect();
+                return Err(if tail.is_empty() {
+                    "the claude command ended without a result. Try 'claude auth login', or switch provider with 'penelope setup' / '/providers'.".to_string()
+                } else {
+                    format!("the claude command ended without a result: {} (try 'claude auth login' or '/providers')", tail)
+                });
             }
-        })?;
+        };
         if let Some(s) = v["session_id"].as_str() {
             crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
             self.session = Some(s.to_string());
@@ -1917,7 +2097,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             full.retain(|t| !hidden_screen.iter().any(|h| Some(h.as_str()) == t["name"].as_str()));
         }
         let allowed_names: Vec<String> = full.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
-        let shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        let mut shaped_model = crate::calibrate::with_default_tool_list(m, full.len());
+        if shaped_model["core_only"].as_array().is_none() {
+            let extra = extra_core_tools(ctx);
+            if !extra.is_empty() {
+                shaped_model["core_tools"] = json!(extra);
+            }
+        }
         let (tools, system) = crate::calibrate::shape_tools(&shaped_model, full.clone(), system.to_string());
         let system = system.as_str();
         // The system prompt and the tool schemas are part of every request, so they count toward the compaction threshold.
@@ -2025,8 +2211,33 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let last_call_sig = std::cell::RefCell::new(String::new());
         let repeat_calls = std::cell::Cell::new(0usize);
         let screen_called = std::cell::Cell::new(false);
+        let emitted_usage = std::cell::Cell::new((0u64, 0u64, 0u64));
         let out = crate::llm::run_loop_stream_steered(m, system, &mut history, &tools, rounds, Some(&*self.cancel), &mut usage,
-            &mut |u| crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base),          // the budgets stop the loop inside the call that crosses them
+            &mut |u| {
+                let totals = (u.tokens_in, u.cached, u.tokens_out);
+                if totals != emitted_usage.get() && (u.tokens_in > 0 || u.tokens_out > 0) {
+                    emitted_usage.set(totals);
+                    let step_context = u.last_in;
+                    let step_cached = u.last_cached;
+                    let step_input = step_context.saturating_sub(step_cached);
+                    let step_output = u.last_out;
+                    let turn_in = u.tokens_in.saturating_sub(u.cached);
+                    let turn_cached = u.cached;
+                    let turn_out = u.tokens_out;
+                    let session = turn_in.saturating_add(turn_out);
+                    (*events.borrow_mut())(Event::Usage {
+                        context: step_context,
+                        output: step_output,
+                        session,
+                        input: step_input,
+                        cached: step_cached,
+                        turn_in,
+                        turn_cached,
+                        turn_out,
+                    });
+                }
+                crate::cost::turn_stop(ctx, m["model"].as_str().unwrap_or(""), u, eur_base)
+            },          // the budgets stop the loop inside the call that crosses them
             &mut || stop.as_mut().and_then(|s| s.after_round()),
             &mut |call| {
                 // A text tool call carries its values as text; the schema of the tool gives numbers and bools back their type.
@@ -2116,7 +2327,22 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             Some(&mut |piece| match piece {
                 crate::llm::Piece::Text(t) => { drawn.set(true); (*events.borrow_mut())(Event::Delta(t.to_string())) }
                 crate::llm::Piece::Thinking(t) => (*events.borrow_mut())(Event::Thinking(t.to_string())),
-                crate::llm::Piece::Usage { .. } => {}          // the tool loop counts it
+                crate::llm::Piece::Usage { tokens_in, tokens_out, .. } => {
+                    let (prev_in, prev_cached, prev_out) = emitted_usage.get();
+                    let turn_in = prev_in.saturating_sub(prev_cached).saturating_add(tokens_in);
+                    let turn_out = prev_out.saturating_add(tokens_out);
+                    let session = turn_in.saturating_add(turn_out);
+                    (*events.borrow_mut())(Event::Usage {
+                        context: tokens_in,
+                        output: tokens_out,
+                        session,
+                        input: tokens_in,
+                        cached: 0,
+                        turn_in,
+                        turn_cached: prev_cached,
+                        turn_out,
+                    });
+                }
             }),
             &mut || {
                 let raw = steer_queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
@@ -2156,14 +2382,13 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
+            let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
             if matches!(&out, Err(e) if e == "stopped") {
                 // The person stopped the turn: the request and the tool rounds that finished stay, so "continue" has
                 // something to continue. The files the tools changed are changed either way.
                 if let Some(kept) = stopped_turn(&mut partial, &kind) {
                     self.history.extend(kept);
-                    if let Some(id) = &self.session {
-                        crate::sessions::save_history(ctx, id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
-                    }
+                    crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
                     return out;
                 }
             }
@@ -2200,13 +2425,19 @@ mod tests {
         let m2 = json!({"type": "assistant", "message": {"id": "msg_2", "content": [], "usage": {"input_tokens": 20, "cache_read_input_tokens": 200, "output_tokens": 9}}});
         parse.feed(&m2, &mut on);
         let usage: Vec<(u64, u64, u64)> = events.iter().filter_map(|e| match e {
-            Event::Usage { context, output, session } => Some((*context, *output, *session)),
+            Event::Usage { context, output, session, .. } => Some((*context, *output, *session)),
             _ => None,
         }).collect();
         assert_eq!(usage, vec![(115, 7, 22), (220, 9, 51)], "{:?}", usage);
-        let v = crate::api::event_json(&Event::Usage { context: 115, output: 7, session: 15 });
+        let live: Vec<(u64, u64, u64, u64, u64)> = events.iter().filter_map(|e| match e {
+            Event::Usage { input, cached, turn_in, turn_cached, turn_out, .. } => Some((*input, *cached, *turn_in, *turn_cached, *turn_out)),
+            _ => None,
+        }).collect();
+        assert_eq!(live, vec![(15, 100, 15, 100, 7), (20, 200, 35, 300, 16)], "{:?}", live);
+        let v = crate::api::event_json(&Event::Usage { context: 115, output: 7, session: 15, input: 0, cached: 0, turn_in: 0, turn_cached: 0, turn_out: 0 });
         assert_eq!(v["type"], "usage");
         assert_eq!(v["data"]["context"], 115);
+        assert!(v["data"].get("input").is_none() && v["data"].get("cached").is_none() && v["data"].get("turn_in").is_none());
     }
 
     #[test]
@@ -4139,6 +4370,129 @@ done
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(tool_names.windows(2).all(|w| w[0] <= w[1]), "tools not sorted: {:?}", tool_names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_parse_captures_session_id_and_step_tokens_before_stop() {
+        let mut p = Parse::default();
+        let mut seen = Vec::new();
+        p.feed(&json!({"type": "system", "subtype": "init", "session_id": "sess-abc-123", "mcp_servers": []}), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "session_id": "sess-abc-123",
+            "message": {
+                "usage": {"input_tokens": 1200, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 5000, "output_tokens": 420},
+                "content": [{"type": "text", "text": "working"}]
+            }
+        }), &mut |e| seen.push(e));
+        p.feed(&json!({
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 800, "cache_read_input_tokens": 6000, "output_tokens": 180},
+                "content": []
+            }
+        }), &mut |e| seen.push(e));
+        assert_eq!(p.session_id.as_deref(), Some("sess-abc-123"));
+        assert_eq!(p.step_in, 2300);
+        assert_eq!(p.step_cached, 11000);
+        assert_eq!(p.step_out, 600);
+        assert!(p.step_max >= 6500);
+    }
+
+    #[test]
+    fn indexed_list_adds_tool_describe_and_catalog_adds_tool_call_to_allowed_tools() {
+        let mut allowed = vec!["mcp__penelope__run".to_string()];
+        append_indexed_tools(&mut allowed, "full");
+        assert_eq!(allowed, vec!["mcp__penelope__run"]);
+
+        append_indexed_tools(&mut allowed, "index-hybrid");
+        assert!(allowed.contains(&"mcp__penelope__tool_describe".to_string()));
+        assert!(!allowed.contains(&"mcp__penelope__tool_call".to_string()));
+        let len_before = allowed.len();
+        append_indexed_tools(&mut allowed, "hybrid");
+        assert_eq!(allowed.len(), len_before, "no duplicate tool_describe");
+
+        append_indexed_tools(&mut allowed, "catalog");
+        assert!(allowed.contains(&"mcp__penelope__tool_describe".to_string()));
+        assert!(allowed.contains(&"mcp__penelope__tool_call".to_string()));
+    }
+
+    #[test]
+    fn claude_plan_steps_and_set_emit_live_plan_events() {
+        let dir = std::env::temp_dir().join(format!("penelope-plan-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parse = Parse { plan_root: Some(dir.clone()), ..Parse::default() };
+        let mut events = Vec::new();
+        let mut on = |e: Event| events.push(e);
+
+        let steps_input = json!({
+            "steps": [
+                {"id": "S1", "goal": "Fix tool_describe", "state": "doing"},
+                {"id": "S2", "goal": "Render plan card", "state": "pending"}
+            ]
+        });
+        assert_eq!(tool_detail(&steps_input), "2 steps · Fix tool_describe");
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "p1", "name": "mcp__penelope__plan", "input": steps_input}]}}), &mut on);
+        // Simulate MCP tool writing live plan.json before returning tool_result
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(&json!([
+            {"text": "S1: Fix tool_describe", "state": "doing"},
+            {"text": "S2: Render plan card", "state": "pending"}
+        ])).unwrap()).unwrap();
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "plan stored"}]}}), &mut on);
+
+        // Now a `set` update that relies entirely on live plan.json
+        let set_input = json!({"set": [{"id": "S1", "state": "done"}]});
+        assert_eq!(tool_detail(&set_input), "update 1 steps");
+        parse.feed(&json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "tool_use", "id": "p2", "name": "mcp__penelope__plan", "input": set_input}]}}), &mut on);
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(&json!([
+            {"text": "S1: Fix tool_describe", "state": "done"},
+            {"text": "S2: Render plan card", "state": "doing"}
+        ])).unwrap()).unwrap();
+        parse.feed(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p2", "content": "updated"}]}}), &mut on);
+
+        let plans: Vec<Vec<Value>> = events.into_iter().filter_map(|e| match e { Event::Plan(items) => Some(items), _ => None }).collect();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0][0]["text"], "S1: Fix tool_describe");
+        assert_eq!(plans[0][0]["state"], "doing");
+        assert_eq!(plans[1][0]["state"], "done");
+        assert_eq!(plans[1][1]["state"], "doing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_spawn_parses_stringified_tasks_json_into_run_cards_and_detail() {
+        let tasks_str = r#"[{"name": "css-layer-tools", "role": "worker", "model": "claude-sonnet-5-6", "goal": "Fix CSS"}, {"name": "tui-panel", "role": "worker", "goal": "Fix TUI"}]"#;
+        let input = json!({"tasks": tasks_str});
+        assert_eq!(tool_detail(&input), "css-layer-tools, tui-panel");
+        let cards = agent_start_cards("agents_spawn", "sp1", &input);
+        assert_eq!(cards.len(), 2);
+        match &cards[0] {
+            Event::Run { id, kind, agent_name, role, model, state, .. } => {
+                assert_eq!(id, "sp1:1");
+                assert_eq!(kind, "agent");
+                assert_eq!(agent_name, "css-layer-tools");
+                assert_eq!(role, "worker");
+                assert_eq!(model, "claude-sonnet-5-6");
+                assert_eq!(state, "running");
+            }
+            other => panic!("expected Run event, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn triangle_core_tools_include_delegation_schemas() {
+        let dir = std::env::temp_dir().join(format!("penelope-tri-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = crate::config::load(&dir);
+        ctx.cfg["route"] = json!("fixed");
+        assert!(extra_core_tools(&ctx).is_empty());
+        ctx.cfg["route"] = json!("triangle");
+        let core = extra_core_tools(&ctx);
+        for name in ["telemach_code", "triangle_build", "agent", "agents_spawn", "agent_replies", "git_commit", "verify_fix"] {
+            assert!(core.iter().any(|c| c == name), "missing {} in {:?}", name, core);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

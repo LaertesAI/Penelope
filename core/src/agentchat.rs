@@ -107,20 +107,24 @@ fn read_jsonl(path: &std::path::Path) -> Vec<Value> {
 // B. Activity
 // ---------------------------------------------------------------------------------------------------------------
 
-pub const ACTIVITIES: [&str; 9] = ["thinking", "reading", "looking", "writing", "running", "talking", "waiting", "idle", "failed"];
+pub const ACTIVITIES: [&str; 10] = [
+    "thinking", "reading", "looking", "writing", "running", "talking", "waiting", "waiting_for_human", "idle", "failed",
+];
 
 /// The coarse activity of a tool call, for the animations.
 pub fn activity_of(tool: &str, args: &Value) -> &'static str {
     match tool {
         "read" | "grep" | "find" | "tree" | "outline" | "repo_map" | "graph_locate" | "lsp" | "json_query" | "regex_extract" | "diff_handles" | "handle_show" | "memory_go" | "memory_find" | "memory_map" | "web_search" | "fetch"
         | "research" | "deep_research" | "session_search" | "board_read" | "attachment_read" | "git_diff" | "run_detail" | "job_read" | "skill"
-        | "team_read" | "agent_replies" | "task_list" | "scout" | "scouts" | "tool_search" | "mcp_servers" | "pr_view" => "reading",
+        | "team_read" | "agent_replies" | "task_list" | "scout" | "scouts" | "tool_search" | "mcp_servers" | "pr_view"
+        | "vault_list" | "vault_read" => "reading",
         "screen" => match args["action"].as_str().unwrap_or("") {
-            "snapshot" | "tools" => "reading",
+            "snapshot" | "tools" | "origin" => "reading",
+            "wait_human" => "waiting_for_human",
             _ => "looking",
         },
         "computer" | "cursor" | "clipboard" => "looking",
-        "write" | "edit" | "undo" | "unzip" | "memory_note" | "memory_forget" | "board_write" | "board_pin" | "board_resolve" | "agent_note"
+        "write" | "edit" | "undo" | "unzip" | "memory_note" | "memory_forget" | "board_write" | "board_pin" | "board_resolve" | "agent_note" | "vault_note"
         | "skill_new" | "tool_new" | "git_commit" | "pr_create" | "task_add" | "task_done" | "plan" | "agent_create" | "agent_configure" | "agent_set_model" | "team_create" => "writing",
         "team_post" | "team_send" | "agent_send" | "mesh_request" | "board_send" | "session_message" | "hand_off" | "cluster_ask" => "talking",
         "ask_user" => "waiting",
@@ -168,7 +172,7 @@ pub fn activity_of_agent(ctx: &Ctx, name: &str) -> Value {
         return json!({"activity": "idle", "detail": "", "ts": 0});
     }
     let state = a["activity"].as_str().unwrap_or("idle");
-    if !matches!(state, "idle" | "failed") && !is_busy(ctx, name) {
+    if !matches!(state, "idle" | "failed" | "waiting_for_human") && !is_busy(ctx, name) {
         a["activity"] = json!("idle");
     }
     a
@@ -471,8 +475,20 @@ fn frame(from: &str, person: bool, text: &str) -> String {
 /// 5,000 tokens of schema per request and is not what a telegraphic team turn does.
 pub const LEAN_TOOLS: [&str; 10] = ["read", "grep", "repo_map", "graph_locate", "edit", "write", "run", "team_post", "team_read", "agent_note"];
 
-/// The tool names a turn is narrowed to, or None for every tool. `agents.tools` wins; without it a turn that a person did
-/// not type is lean, plus `screen` and `cursor` for an agent that needs the screen.
+/// The tool names a turn is narrowed to, or None for every tool.
+/// Explicit `spec.tools` on the agent wins (including on inbox/background turns), then global `agents.tools`,
+/// else non-person turns use `LEAN_TOOLS` plus `screen` and `cursor` for an agent that needs the screen.
+fn tool_filter_for(ctx: &Ctx, spec_tools: &[String], person: bool, screen: bool) -> Option<Vec<String>> {
+    if !spec_tools.is_empty() {
+        return if spec_tools.iter().any(|n| n == "*") {
+            None
+        } else {
+            Some(spec_tools.to_vec())
+        };
+    }
+    tool_filter(ctx, person, screen)
+}
+
 fn tool_filter(ctx: &Ctx, person: bool, screen: bool) -> Option<Vec<String>> {
     match ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()) {
         Some(list) => {
@@ -481,6 +497,84 @@ fn tool_filter(ctx: &Ctx, person: bool, screen: bool) -> Option<Vec<String>> {
         }
         None if !person => Some(LEAN_TOOLS.iter().chain(if screen { crate::route::SCREEN_TOOLS.iter() } else { [].iter() }).map(|s| s.to_string()).collect()),
         None => None,
+    }
+}
+
+/// UTC calendar day `"YYYY-MM-DD"` from Unix epoch seconds (Howard Hinnant's civil-from-days algorithm).
+pub fn utc_day_from_epoch(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpendRecord {
+    total: f64,
+    daily: f64,
+}
+
+fn read_spend_record(path: &std::path::Path, today: &str) -> SpendRecord {
+    let raw = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return SpendRecord { total: 0.0, daily: 0.0 },
+    };
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(obj) = v.as_object() {
+            let total = obj.get("total").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let stored_day = obj.get("day").and_then(|x| x.as_str()).unwrap_or("");
+            let daily = if stored_day == today {
+                obj.get("daily").and_then(|x| x.as_f64()).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            return SpendRecord { total, daily };
+        }
+        if let Some(n) = v.as_f64() {
+            return SpendRecord { total: n, daily: n };
+        }
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        return SpendRecord { total: n, daily: n };
+    }
+    SpendRecord { total: 0.0, daily: 0.0 }
+}
+
+/// Returns the amount spent in the active budget period (`"run"`, `"daily"`, or `"lifetime"`).
+pub fn spent_for_period_on_day(dir: &std::path::Path, period: &str, today: &str) -> f64 {
+    let rec = read_spend_record(&dir.join("spent.json"), today);
+    match period {
+        "run" => 0.0,
+        "daily" => rec.daily,
+        _ => rec.total,
+    }
+}
+
+/// Records spend into `spent.json`, resetting the daily counter cleanly whenever `today` advances.
+pub fn record_spend_on_day(dir: &std::path::Path, period: &str, delta_eur: f64, today: &str) {
+    let _ = fs::create_dir_all(dir);
+    let path = dir.join("spent.json");
+    let mut rec = read_spend_record(&path, today);
+    rec.total += delta_eur;
+    rec.daily += delta_eur;
+    if period == "daily" || period == "run" {
+        let payload = json!({
+            "total": (rec.total * 1_000_000.0).round() / 1_000_000.0,
+            "day": today,
+            "daily": (rec.daily * 1_000_000.0).round() / 1_000_000.0,
+        });
+        let _ = fs::write(&path, payload.to_string());
+    } else {
+        // Keep legacy plain-number format for default "lifetime" period so existing readers/tests stay identical.
+        let _ = fs::write(&path, format!("{:.6}", rec.total));
     }
 }
 
@@ -552,6 +646,15 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     if text.trim().is_empty() {
         return Err("NOT run. The message is empty.".to_string());
     }
+    // Pre-LLM credential intake: `/vault save <slug> ...` stores secrets encrypted BEFORE any model sees the turn.
+    if person {
+        if let Some(intake_res) = crate::vault::intercept_credential_turn(text) {
+            let summary = intake_res?;
+            log_item(ctx, name, json!({"role": "user", "from": from, "text": "[vault-intake redacted]"}));
+            log_item(ctx, name, json!({"role": "agent", "text": summary}));
+            return Ok(Report { text: summary, ..Report::default() });
+        }
+    }
     let spec = crate::agents::load(ctx, name).ok_or_else(|| format!("NOT run. No stored agent '{}'.", name))?;
     let role = step_role(&spec.role);
     let base_model = crate::route::model_for(ctx, role).cloned().ok_or_else(|| format!("NOT run. No model is set for the role {} (penelope provider use NAME --role {}).", role, role))?;
@@ -561,10 +664,12 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     if let Some(family) = crate::crew::family_of(&model) {
         return Err(format!("{} 1 is in training and cannot answer yet.", family));
     }
+    let today_utc = utc_day_from_epoch(now());
+    let budget_period = if spec.budget_period.is_empty() { "lifetime" } else { spec.budget_period.as_str() };
     if spec.budget_eur > 0.0 {
-        let spent = fs::read_to_string(agent_dir(ctx, name).join("spent.json")).ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let spent = spent_for_period_on_day(&agent_dir(ctx, name), budget_period, &today_utc);
         if spent >= spec.budget_eur {
-            return Err(format!("NOT run. ${} used {:.4} of its {:.2} EUR budget.", name, spent, spec.budget_eur));
+            return Err(format!("NOT run. ${} used {:.4} of its {:.2} EUR {} budget.", name, spent, spec.budget_eur, budget_period));
         }
     }
     let _turn = TurnLock::take(ctx, name, wait)?;
@@ -583,6 +688,7 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     c.cfg["_session"] = json!(session.clone());
     c.cfg["_grant_session"] = Value::Null;          // an agent is a chat of its own, also when another agent starts it
     c.cfg["_agent"] = json!(name);
+    let _ = crate::handles::seal_vault(&c);
     crate::gates::begin_turn();
     crate::recorder::begin_turn(&c, text);
     crate::gates::set_session(crate::gates::load_session(ctx, &session));
@@ -776,9 +882,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
         // Since 21.12.2026 the default lean set keeps the other tools of the role as index entries (`lean_index_model`):
         // the lean schemas stay, every tool stays reachable. A list in `agents.tools` is a choice of rights and still
         // removes the rest.
-        let configured = ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()).is_some();
+        let configured = !spec.tools.is_empty()
+            || ctx.cfg["agents"]["tools"].as_array().filter(|l| !l.is_empty()).is_some();
         let mut lean_shape: Option<Vec<String>> = None;
-        if let Some(only) = tool_filter(ctx, person, screen) {
+        if let Some(only) = tool_filter_for(ctx, &spec.tools, person, screen) {
             if configured || lean_index_model(&active_model, &only).is_none() {
                 full.retain(|t| only.iter().any(|n| Some(n.as_str()) == t["name"].as_str()));
             } else {
@@ -1008,15 +1115,19 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     report.eur = if prior_eur > 0.0 { prior_eur } else { (crate::cost::total_eur(ctx) - before_eur).max(0.0) };
     LAST_USAGE.with(|c| c.set((report.tokens_in, report.tokens_out, report.eur)));
     if spec.budget_eur > 0.0 {
-        let spent = fs::read_to_string(agent_dir(ctx, name).join("spent.json")).ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
-        let _ = fs::write(agent_dir(ctx, name).join("spent.json"), format!("{:.6}", spent + report.eur));
+        record_spend_on_day(&agent_dir(ctx, name), budget_period, report.eur, &today_utc);
     }
     drop(virtual_display);
     match result {
         Ok(answer) => {
             log_item(ctx, name, json!({"role": "agent", "text": answer}));
             crate::crew::set(ctx, name, role, &active_model, "done");
-            activity(ctx, name, "idle", "");
+            let cur_state = activity_all(ctx)[name]["activity"].as_str().unwrap_or("").to_string();
+            if cur_state != "waiting_for_human" && !answer.contains("WAITING_FOR_HUMAN:") {
+                activity(ctx, name, "idle", "");
+            } else if cur_state != "waiting_for_human" {
+                activity(ctx, name, "waiting_for_human", &answer);
+            }
             report.text = answer;
             Ok(report)
         }
@@ -3226,5 +3337,46 @@ mod tests {
         let left = crate::agents::names(&ctx);
         assert!(!left.contains(&"designer".to_string()), "{left:?}");
         assert_eq!(left.len(), 4);
+    }
+
+    #[test]
+    fn daily_budget_period_resets_on_new_day_and_lifetime_accumulates() {
+        let dir = std::env::temp_dir().join(format!("penelope-daily-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Day 1: spend 0.80 EUR under daily period
+        record_spend_on_day(&dir, "daily", 0.80, "2026-12-24");
+        assert!((spent_for_period_on_day(&dir, "daily", "2026-12-24") - 0.80).abs() < 1e-6);
+        // Same day accumulates
+        record_spend_on_day(&dir, "daily", 0.25, "2026-12-24");
+        assert!((spent_for_period_on_day(&dir, "daily", "2026-12-24") - 1.05).abs() < 1e-6);
+        // Next day resets daily spend cleanly to 0.0 while total lifetime stays 1.05
+        assert_eq!(spent_for_period_on_day(&dir, "daily", "2026-12-25"), 0.0);
+        assert!((spent_for_period_on_day(&dir, "lifetime", "2026-12-25") - 1.05).abs() < 1e-6);
+        // "run" period always starts at 0.0
+        assert_eq!(spent_for_period_on_day(&dir, "run", "2026-12-24"), 0.0);
+        assert_eq!(utc_day_from_epoch(0), "1970-01-01");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_tools_override_lean_tools_on_inbox_turns_and_waiting_for_human_persists() {
+        let dir = std::env::temp_dir().join(format!("penelope-webpilot-chat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let declared = vec!["screen".to_string(), "vault_list".to_string(), "vault_read".to_string(), "vault_note".to_string()];
+        // Even with person=false (inbox/background turn), declared tools are preserved!
+        let got = tool_filter_for(&ctx, &declared, false, true).expect("should return declared tools");
+        assert_eq!(got, declared);
+
+        // waiting_for_human activity persists even when agent turn is no longer busy
+        activity(&ctx, "web-pilot", "waiting_for_human", "WAITING_FOR_HUMAN: reason=2fa origin=https://x.com");
+        let st = activity_of_agent(&ctx, "web-pilot");
+        assert_eq!(st["activity"], json!("waiting_for_human"));
+        assert!(st["detail"].as_str().unwrap_or("").contains("reason=2fa"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

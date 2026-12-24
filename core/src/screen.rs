@@ -118,12 +118,56 @@ pub fn command_exists(ctx: &Ctx) -> bool {
     }
 }
 
+fn browser_mode_for(ctx: &Ctx, actor: &Actor) -> String {
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        return crate::agents::browser_mode_of(ctx, &actor.name);
+    }
+    ctx.cfg["screencodec"]["browser_mode"]
+        .as_str()
+        .filter(|s| matches!(*s, "embedded" | "attach"))
+        .unwrap_or("embedded")
+        .to_string()
+}
+
+fn browser_profile_for(ctx: &Ctx, actor: &Actor) -> String {
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        let p = crate::agents::browser_profile_of(ctx, &actor.name);
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    ctx.cfg["screencodec"]["browser_profile"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+pub fn upload_dir_of(ctx: &Ctx, actor: &Actor) -> PathBuf {
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        ctx.root.join("agents").join(&actor.name).join("uploads")
+    } else {
+        ctx.root.join("uploads")
+    }
+}
+
 fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
     let (command, args) = command_of(ctx).unwrap_or_default();
-    format!("{}|{}|{}|{}|{}|{}|{}|display={}", command, args.join(" "), crate::config::screen_hosts(ctx),
-            crate::config::image_dirs(ctx), crate::screenstate::desktop(ctx).word(),
-            crate::screenstate::desktop_input(ctx).word(),
-            ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""), actor.display.clone().unwrap_or_default())
+    let bmode = browser_mode_for(ctx, actor);
+    let bprof = browser_profile_for(ctx, actor);
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|mode={}|profile={}|display={}",
+        command,
+        args.join(" "),
+        crate::config::screen_hosts(ctx),
+        crate::config::image_dirs(ctx),
+        crate::screenstate::desktop(ctx).word(),
+        crate::screenstate::desktop_input(ctx).word(),
+        ctx.cfg["screencodec"]["input_cmd"].as_str().unwrap_or(""),
+        bmode,
+        bprof,
+        actor.display.clone().unwrap_or_default()
+    )
 }
 
 /// The environment of a program on an agent's display: that X display only, no Wayland, no Hyprland. An empty
@@ -175,8 +219,29 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     }
     let cache_dir = shared_cache_dir();
     let state_dir = crate::autoroute::state_dir();
+    let upload_dir = upload_dir_of(ctx, actor);
     let _ = std::fs::create_dir_all(&cache_dir);
     let _ = std::fs::create_dir_all(&state_dir);
+    let _ = std::fs::create_dir_all(&upload_dir);
+    let bmode = browser_mode_for(ctx, actor);
+    let bprof = browser_profile_for(ctx, actor);
+    if !bprof.is_empty() {
+        let prof_dir = crate::platform::penelope_home().join("browser-profiles").join(&bprof);
+        let _ = std::fs::create_dir_all(&prof_dir);
+        cmd.env("SDL_MCP_PROFILE_DIR", &prof_dir);
+    }
+    cmd.env("SDL_MCP_BROWSER_MODE", &bmode);
+    if bmode == "attach" {
+        let cdp_url = ctx.cfg["screencodec"]["cdp_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("SDL_MCP_CDP_URL").ok());
+        if let Some(u) = cdp_url {
+            cmd.env("SDL_MCP_CDP_URL", u);
+        }
+    }
     let actor_json = json!({
         "kind": actor.kind,
         "name": actor.name,
@@ -190,6 +255,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         .env("SDL_MCP_INPUT_CMD", input_cmd)
         .env("SDL_MCP_CACHE_DIR", &cache_dir)
         .env("SDL_MCP_CONFIRM_DIR", &confirm)
+        .env("SDL_MCP_UPLOAD_DIR", &upload_dir)
         .env("PENELOPE_STATE_DIR", &state_dir)
         .env("PENELOPE_ACTOR", &actor_json)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -354,7 +420,10 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
     let is_read = matches!(name, "screen" | "desktop")
         && !args["full"].as_bool().unwrap_or(false)
         && args["code"].as_str().unwrap_or("").is_empty();
-    let is_mutating = matches!(name, "click" | "type" | "select" | "key" | "scroll" | "desktop_click" | "open" | "confirm");
+    let is_mutating = matches!(
+        name,
+        "click" | "type" | "insert_text" | "upload_file" | "fill_secret_raw" | "select" | "key" | "scroll" | "desktop_click" | "open" | "confirm"
+    );
 
     if is_read {
         let mut map = SHARED_READ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1004,14 +1073,124 @@ pub fn parse_places(capture: &str) -> Vec<(String, i64, i64)> {
 
 /// Element places of the last screen text, per actor, so a click by id can put the cursor on the element.
 static PLACES: Mutex<Option<HashMap<String, HashMap<String, (i64, i64)>>>> = Mutex::new(None);
+/// Element labels of the last screen text, per actor, so commit-click gating knows what a button says.
+static LABELS: Mutex<Option<HashMap<String, HashMap<String, String>>>> = Mutex::new(None);
 
 fn remember_places(actor: &Actor, text: &str) {
     let places = parse_places(text);
-    if places.is_empty() {
-        return;
+    if !places.is_empty() {
+        let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
     }
-    let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
-    all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
+    let elems = parse_elements(text);
+    if !elems.is_empty() {
+        let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+        labels.get_or_insert_with(HashMap::new).insert(actor.slug(), elems.into_iter().map(|e| (e.id, e.text)).collect());
+    }
+}
+
+fn label_of(actor: &Actor, id: &str) -> Option<String> {
+    let all = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    all.as_ref()?.get(&actor.slug())?.get(id).cloned()
+}
+
+fn is_bulk_engage_label(label: &str) -> bool {
+    let folded = fold(label);
+    const ENGAGE: &[&str] = &["follow", "like", "repost", "retweet", "subscribe", "upvote", "folgen", "gefallt mir"];
+    ENGAGE.iter().any(|w| folded == *w || folded.split_whitespace().any(|tok| tok == *w) || (w.contains(' ') && folded.contains(w)))
+}
+
+fn is_publish_label(label: &str) -> bool {
+    let folded = fold(label);
+    const PUB: &[&str] = &["post", "reply", "publish", "posten", "antworten", "veroffentlichen"];
+    PUB.iter().any(|w| folded == *w || folded.split_whitespace().any(|tok| tok == *w))
+}
+
+fn browser_audit_path(ctx: &Ctx, actor: &Actor) -> PathBuf {
+    if actor.kind == "agent" && !actor.name.is_empty() {
+        ctx.root.join("agents").join(&actor.name).join("browser-audit.jsonl")
+    } else {
+        ctx.root.join("browser-audit.jsonl")
+    }
+}
+
+fn utc_today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", yr, m, d)
+}
+
+pub fn publishes_today(audit_path: &Path, site: &str) -> u64 {
+    let today = utc_today_ymd();
+    let Ok(raw) = std::fs::read_to_string(audit_path) else { return 0 };
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            v["day"].as_str() == Some(today.as_str())
+                && v["kind"].as_str() == Some("publish")
+                && (site.is_empty() || v["site"].as_str() == Some(site))
+        })
+        .count() as u64
+}
+
+pub fn append_browser_audit(
+    audit_path: &Path,
+    site: &str,
+    action: &str,
+    kind: &str,
+    origin: &str,
+    label: &str,
+    result_preview: &str,
+) {
+    if let Some(parent) = audit_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rec = json!({
+        "ts": ts,
+        "day": utc_today_ymd(),
+        "site": site,
+        "action": action,
+        "kind": kind,
+        "origin": origin,
+        "label": label,
+        "preview": result_preview.chars().take(240).collect::<String>(),
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(audit_path) {
+        let _ = writeln!(f, "{}", rec);
+    }
+}
+
+fn matching_site_for_origin(ctx: &Ctx, actor: &Actor, origin_or_url: &str) -> Option<crate::vault::SiteDoc> {
+    let host = url::Url::parse(origin_or_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))?;
+    let allowed_sites = if actor.kind == "agent" && !actor.name.is_empty() {
+        crate::agents::vault_sites_of(ctx, &actor.name)
+    } else {
+        Vec::new()
+    };
+    let sites = crate::vault::list_sites_in(&crate::vault::vault_root()).ok()?;
+    sites.into_iter().find(|doc| {
+        (allowed_sites.is_empty() || allowed_sites.iter().any(|s| s == &doc.site))
+            && crate::vault::host_matches_allowed(&host, &doc.allowed_hosts)
+    })
 }
 
 /// Parses `@x,y` coordinates emitted in ScreenCodec's confirmation reply (e.g. `clicked button1 @420,315 ...`).
@@ -1195,6 +1374,205 @@ fn input_extra(args: &Value, mut body: Value) -> Value {
 /// The ScreenCodec tools that a raw `call` may use: they look and change nothing.
 const READ_ONLY_TOOLS: [&str; 6] = ["screen", "zoom", "zoom_dirty", "image", "desktop_watch", "video"];
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 3-tier Browser Action Gate (READ / DRAFT / COMMIT) & Structured Confirmation Channel
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserTier {
+    Read,
+    Draft,
+    Commit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    Allow,
+    Ask { reason: String, summary: String },
+    Deny(String),
+}
+
+const COMMIT_WORDS: &[&str] = &[
+    "post", "reply", "send", "publish", "save", "delete", "remove", "submit", "follow",
+    "pay", "buy", "checkout", "transfer", "login", "log in", "sign in", "authorize",
+    "posten", "antworten", "senden", "absenden", "veroffentlichen", "speichern",
+    "loschen", "loeschen", "entfernen", "bezahlen", "kaufen", "anmelden", "einloggen",
+];
+
+pub fn classify_browser_action(action: &str, target_label: &str) -> BrowserTier {
+    match action {
+        "open" | "snapshot" | "scroll" | "origin" | "tools" | "zoom" | "zoom_dirty" | "wait_human" => BrowserTier::Read,
+        "type" | "insert_text" | "upload" | "select" | "key" => BrowserTier::Draft,
+        "fill_secret" | "confirm" | "desktop_click" => BrowserTier::Commit,
+        "click" => {
+            let folded = fold(target_label);
+            let is_commit = COMMIT_WORDS.iter().any(|w| {
+                folded == *w
+                    || folded.split_whitespace().any(|tok| tok == *w)
+                    || (w.contains(' ') && folded.contains(w))
+            });
+            if is_commit {
+                BrowserTier::Commit
+            } else {
+                BrowserTier::Draft
+            }
+        }
+        _ => BrowserTier::Commit,
+    }
+}
+
+/// Evaluates a browser action against the 3-tier policy:
+/// - READ & DRAFT on the site's `allowed_hosts` -> `Allow` (unless site policy overrides).
+/// - COMMIT clicks (Post/Reply/Send/Save/Delete/Submit/Follow/Pay) & `fill_secret` -> mandatory `Ask`.
+/// - `fill_secret` on a host outside `allowed_hosts` -> hard `Deny` (Origin-Binding).
+pub fn browser_action_gate(
+    site: Option<&crate::vault::SiteDoc>,
+    action: &str,
+    current_origin: &str,
+    target_label: &str,
+) -> GateDecision {
+    let tier = classify_browser_action(action, target_label);
+    if let Some(doc) = site {
+        if !current_origin.trim().is_empty() {
+            let host = url::Url::parse(current_origin.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                .unwrap_or_default();
+            if host.is_empty() || !crate::vault::host_matches_allowed(&host, &doc.allowed_hosts) {
+                if action == "fill_secret" {
+                    return GateDecision::Deny(format!(
+                        "NOT filled. Origin-binding refused fill_secret on '{}' (allowed_hosts: {:?}).",
+                        current_origin, doc.allowed_hosts
+                    ));
+                }
+                return GateDecision::Ask {
+                    reason: "host-change".to_string(),
+                    summary: format!(
+                        "Browser action '{}' on '{}' leaves allowed_hosts ({}) of site '{}'.",
+                        action,
+                        current_origin,
+                        doc.allowed_hosts.join(", "),
+                        doc.site
+                    ),
+                };
+            }
+        }
+        // Check explicit site policies
+        match tier {
+            BrowserTier::Read => {
+                if doc.policies.get("read").map(|s| s.as_str()) == Some("deny") {
+                    return GateDecision::Deny(format!("NOT allowed. Site '{}' denies read actions.", doc.site));
+                }
+                return GateDecision::Allow;
+            }
+            BrowserTier::Draft => {
+                match doc.policies.get("draft").map(|s| s.as_str()) {
+                    Some("deny") => return GateDecision::Deny(format!("NOT allowed. Site '{}' denies draft actions.", doc.site)),
+                    Some("ask") => {
+                        return GateDecision::Ask {
+                            reason: "site-policy-draft".to_string(),
+                            summary: format!("Confirm draft action '{}' on {} ({}).", action, current_origin, doc.display_name),
+                        };
+                    }
+                    _ => return GateDecision::Allow,
+                }
+            }
+            BrowserTier::Commit => {
+                if action == "fill_secret" && doc.policies.get("login").map(|s| s.as_str()) == Some("deny") {
+                    return GateDecision::Deny(format!("NOT filled. Site '{}' policy denies login.", doc.site));
+                }
+                let kind = if action == "fill_secret" { "login-secret" } else { "commit-action" };
+                return GateDecision::Ask {
+                    reason: kind.to_string(),
+                    summary: format!(
+                        "Confirm {} '{}' on {} ({})",
+                        action,
+                        if target_label.is_empty() { "target" } else { target_label },
+                        if current_origin.is_empty() { doc.base_url.as_str() } else { current_origin },
+                        doc.display_name
+                    ),
+                };
+            }
+        }
+    }
+
+    match tier {
+        BrowserTier::Read | BrowserTier::Draft => GateDecision::Allow,
+        BrowserTier::Commit => GateDecision::Ask {
+            reason: if action == "fill_secret" { "login-secret" } else { "commit-action" }.to_string(),
+            summary: format!(
+                "Confirm {} '{}' on {}.",
+                action,
+                if target_label.is_empty() { "target" } else { target_label },
+                if current_origin.is_empty() { "current page" } else { current_origin }
+            ),
+        },
+    }
+}
+
+/// Writes a structured JSON confirmation request to `SDL_MCP_CONFIRM_DIR/pending.json` and records it in `WAITING`.
+pub fn write_confirm_request(
+    confirm_dir: &Path,
+    action: &str,
+    origin: &str,
+    target_id: &str,
+    summary: &str,
+    preview: &str,
+    thumbnail: Option<&str>,
+    risk: &str,
+    reason: &str,
+) -> Result<String, String> {
+    use std::hash::{Hash, Hasher};
+    let _ = std::fs::create_dir_all(confirm_dir);
+    let _ = std::fs::remove_file(confirm_dir.join("approved"));
+    let _ = std::fs::remove_file(confirm_dir.join("declined"));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::time::SystemTime::now().hash(&mut h);
+    std::process::id().hash(&mut h);
+    action.hash(&mut h);
+    origin.hash(&mut h);
+    target_id.hash(&mut h);
+    let code = format!("{:06}", h.finish() % 1_000_000);
+    let payload = json!({
+        "code": code,
+        "action": action,
+        "origin": origin,
+        "id": target_id,
+        "summary": summary,
+        "preview": preview.chars().take(500).collect::<String>(),
+        "thumbnail": thumbnail.unwrap_or(""),
+        "risk": risk,
+        "reason": reason,
+    });
+    let target = confirm_dir.join("pending.json");
+    std::fs::write(&target, serde_json::to_string_pretty(&payload).unwrap_or_default())
+        .map_err(|e| format!("cannot write confirmation request {}: {}", target.display(), e))?;
+    remember_waiting(
+        confirm_dir,
+        Waiting {
+            code: code.clone(),
+            risk: risk.to_string(),
+            reason: reason.to_string(),
+        },
+    );
+    Ok(code)
+}
+
+fn parse_origin_reply(reply: &str) -> Option<(String, String, String)> {
+    // Expected format from ScreenCodec: `<key>.mcp origin {"host":"x.com","origin":"https://x.com","url":"https://x.com/..."}`
+    for line in reply.lines() {
+        if let Some((_, rest)) = line.split_once(".mcp origin ") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                let url = v["url"].as_str().unwrap_or("").to_string();
+                let origin = v["origin"].as_str().unwrap_or("").to_string();
+                let host = v["host"].as_str().unwrap_or("").to_string();
+                return Some((url, origin, host));
+            }
+        }
+    }
+    None
+}
+
 /// The tool `screen`. The actions map onto the real tools of ScreenCodec 0.8.1. `click`, `type` and `select` take the
 /// element id from the last snapshot, which is what the click check compares; x and y only move Penelope's cursor and
 /// never replace the id. A tool the server did not list is refused with the list it did send. An input on the person's
@@ -1206,6 +1584,14 @@ pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
     if let Ok(text) = &out {
         if let Some(w) = waiting_from_answer(text) {
             remember_waiting(&active_confirm_dir(ctx, &actor), w);
+        }
+        if actor.kind == "agent" && text.contains("WAITING_FOR_HUMAN:") {
+            let detail = text
+                .lines()
+                .find(|l| l.contains("WAITING_FOR_HUMAN:"))
+                .unwrap_or("WAITING_FOR_HUMAN")
+                .trim();
+            crate::agentchat::activity(ctx, &actor.name, "waiting_for_human", detail);
         }
     }
     if actor.display.is_some() && args["action"].as_str() != Some("tools") {
@@ -1271,6 +1657,83 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         }
         "click" => {
             let id = need_id("click")?;
+            let target_label = args["label"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| label_of(actor, &id))
+                .unwrap_or_default();
+            let is_commit_click = !target_label.is_empty()
+                && (classify_browser_action("click", &target_label) == BrowserTier::Commit
+                    || is_bulk_engage_label(&target_label));
+            let mut audit_site = String::new();
+            let mut audit_origin = String::new();
+            if is_commit_click {
+                let origin_check = call(ctx, "current_origin", json!({}))
+                    .ok()
+                    .and_then(|r| parse_origin_reply(&r).map(|(u, o, _)| if !u.is_empty() { u } else { o }))
+                    .unwrap_or_default();
+                let site_doc = if !origin_check.is_empty() {
+                    matching_site_for_origin(ctx, actor, &origin_check)
+                } else {
+                    None
+                };
+                if let Some(ref doc) = site_doc {
+                    audit_site = doc.site.clone();
+                    if is_bulk_engage_label(&target_label)
+                        && doc.policies.get("bulk_engage").map(|s| s.as_str()) == Some("deny")
+                    {
+                        return Err(format!(
+                            "NOT clicked. Site '{}' policy denies bulk engagement action '{}'.",
+                            doc.site, target_label
+                        ));
+                    }
+                    if is_publish_label(&target_label) {
+                        if let Some(max_day) = doc.rate_limits.get("max_publishes_per_day").copied() {
+                            let used = publishes_today(&browser_audit_path(ctx, actor), &doc.site);
+                            if used >= max_day {
+                                return Err(format!(
+                                    "NOT clicked. Daily publish limit ({}/{}) reached for site '{}'.",
+                                    used, max_day, doc.site
+                                ));
+                            }
+                        }
+                    }
+                }
+                audit_origin = origin_check.clone();
+                match browser_action_gate(site_doc.as_ref(), "click", &origin_check, &target_label) {
+                    GateDecision::Deny(msg) => return Err(msg),
+                    GateDecision::Ask { reason, summary } => {
+                        let confirm_dir = active_confirm_dir(ctx, actor);
+                        let code = args["code"].as_str().unwrap_or("").trim();
+                        if code.is_empty() {
+                            let preview = args["preview"].as_str().unwrap_or(&target_label);
+                            let thumb = args["thumbnail"].as_str();
+                            let req_code = write_confirm_request(
+                                &confirm_dir,
+                                "click",
+                                &origin_check,
+                                &id,
+                                &summary,
+                                preview,
+                                thumb,
+                                "commit",
+                                &reason,
+                            )?;
+                            return Ok(format!(
+                                "NOT clicked. Confirmation required before '{}' on {}. Code: {}. Show the summary and call click again with code '{}' after approval.",
+                                target_label,
+                                if origin_check.is_empty() { "current page" } else { &origin_check },
+                                req_code,
+                                req_code
+                            ));
+                        }
+                        confirm_gate(ctx, actor, code)?;
+                    }
+                    GateDecision::Allow => {}
+                }
+            }
             let given = match (args["x"].as_i64(), args["y"].as_i64()) {
                 (Some(x), Some(y)) => Some((x, y)),
                 _ => None,
@@ -1281,6 +1744,18 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             remember_places(actor, &said);
             if click_succeeded(&said) {
                 crate::cursor::note_click(spot.or_else(|| parse_clicked_coords(&said)));
+                if is_commit_click {
+                    let kind = if is_publish_label(&target_label) { "publish" } else { "commit" };
+                    append_browser_audit(
+                        &browser_audit_path(ctx, actor),
+                        &audit_site,
+                        "click",
+                        kind,
+                        &audit_origin,
+                        &target_label,
+                        &said,
+                    );
+                }
             }
             Ok(format!("{}{}", moved.map(|m| format!("{} · ", m)).unwrap_or_default(), said))
         }
@@ -1291,6 +1766,104 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 return Err("NOT done. type needs text.".to_string());
             }
             call(ctx, "type", input_extra(args, json!({"id": id, "text": text})))
+        }
+        "insert_text" => {
+            let id = need_id("insert_text")?;
+            let text = args["text"].as_str().unwrap_or("");
+            if text.is_empty() {
+                return Err("NOT done. insert_text needs text.".to_string());
+            }
+            let mut body = json!({"id": id, "text": text});
+            if let Some(clear) = args["clear"].as_bool() {
+                body["clear"] = json!(clear);
+            }
+            call(ctx, "insert_text", input_extra(args, body))
+        }
+        "upload" => {
+            let id = need_id("upload")?;
+            let filename = args["filename"].as_str().or_else(|| args["path"].as_str()).unwrap_or("").trim();
+            if filename.is_empty()
+                || filename.contains('/')
+                || filename.contains('\\')
+                || filename.contains('\0')
+                || filename == "."
+                || filename == ".."
+            {
+                return Err(format!("NOT done. upload filename '{}' must be a single filename inside uploads/ (no slashes or '..').", filename));
+            }
+            call(ctx, "upload_file", input_extra(args, json!({"id": id, "filename": filename})))
+        }
+        "origin" => call(ctx, "current_origin", json!({})),
+        "fill_secret" => {
+            let id = need_id("fill_secret")?;
+            let secret_ref = args["secret_ref"].as_str().unwrap_or("").trim();
+            if secret_ref.is_empty() {
+                return Err("NOT done. fill_secret needs secret_ref (e.g. 'vault:<slug>.<field>').".to_string());
+            }
+            let (slug, field) = crate::vault::parse_secret_ref(secret_ref)?;
+            if actor.kind == "agent" && !actor.name.is_empty() {
+                let allowed_sites = crate::agents::vault_sites_of(ctx, &actor.name);
+                if !allowed_sites.is_empty() && !allowed_sites.iter().any(|s| s == &slug) {
+                    return Err(format!(
+                        "NOT filled. Agent '{}' is not allowed to use vault site '{}' (allowed: {}).",
+                        actor.name, slug, allowed_sites.join(", ")
+                    ));
+                }
+            }
+            let origin_reply = call(ctx, "current_origin", json!({}))?;
+            let (cur_url, cur_origin, _) = parse_origin_reply(&origin_reply)
+                .ok_or_else(|| "NOT filled. Could not determine authoritative CDP origin from ScreenCodec.".to_string())?;
+            let origin_check = if !cur_url.is_empty() { cur_url.as_str() } else { cur_origin.as_str() };
+            let site_doc = crate::vault::read_site_in(&crate::vault::vault_root(), &slug).ok();
+            match browser_action_gate(site_doc.as_ref(), "fill_secret", origin_check, secret_ref) {
+                GateDecision::Deny(msg) => return Err(msg),
+                GateDecision::Ask { reason, summary } => {
+                    let confirm_dir = active_confirm_dir(ctx, actor);
+                    let code = args["code"].as_str().unwrap_or("").trim();
+                    if code.is_empty() {
+                        let req_code = write_confirm_request(
+                            &confirm_dir,
+                            "fill_secret",
+                            &cur_origin,
+                            &id,
+                            &summary,
+                            secret_ref,
+                            None,
+                            "sign-in",
+                            &reason,
+                        )?;
+                        return Ok(format!(
+                            "NOT filled. Confirmation required before injecting {} into {} on {}. Code: {}. Show the summary and call fill_secret again with code '{}' after approval.",
+                            secret_ref, id, cur_origin, req_code, req_code
+                        ));
+                    }
+                    confirm_gate(ctx, actor, code)?;
+                }
+                GateDecision::Allow => {}
+            }
+            let secret = crate::vault::resolve_secret_for_origin(&slug, &field, origin_check)?;
+            let clear = args["clear"].as_bool().unwrap_or(true);
+            let _ = call(ctx, "fill_secret_raw", json!({"id": id, "value": secret, "clear": clear, "look": false}))?;
+            Ok(format!("filled {} into {}", secret_ref, id))
+        }
+        "wait_human" => {
+            if let Some(reason) = args["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let origin = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        call(ctx, "current_origin", json!({}))
+                            .ok()
+                            .and_then(|r| parse_origin_reply(&r).map(|(_, o, _)| o))
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
+                let msg = format!("WAITING_FOR_HUMAN: reason={} origin={}", reason, origin);
+                if actor.kind == "agent" {
+                    crate::agentchat::activity(ctx, &actor.name, "waiting_for_human", &msg);
+                }
+                Ok(msg)
+            } else {
+                call(ctx, "detect_human_gate", json!({}))
+            }
         }
         "select" => {
             let id = need_id("select")?;
@@ -1427,7 +2000,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             call(ctx, tool, arguments)
         }
-        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, select, key, scroll, zoom, zoom_dirty, image, video, watch, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
+        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, insert_text, upload, fill_secret, origin, wait_human, select, key, scroll, zoom, zoom_dirty, image, video, watch, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
     }
 }
 
@@ -2253,5 +2826,101 @@ for line in sys.stdin:
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(wrong.is_empty(), "gate_matrix_screen_hosts wrong rows: {:#?}", wrong);
+    }
+
+    #[test]
+    fn browser_action_gate_enforces_three_tiers_and_origin_binding() {
+        let mut site = crate::vault::SiteDoc::default_for("x-renelaertes", "https://x.com");
+        site.allowed_hosts = vec!["x.com".to_string(), "twitter.com".to_string()];
+
+        // READ & DRAFT allowed on allowed_hosts
+        assert_eq!(
+            browser_action_gate(Some(&site), "open", "https://x.com/renelaertes", ""),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            browser_action_gate(Some(&site), "insert_text", "https://x.com/compose/post", "Composer"),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            browser_action_gate(Some(&site), "upload", "https://x.com/compose/post", "Add media"),
+            GateDecision::Allow
+        );
+
+        // COMMIT clicks require explicit Ask
+        for label in ["Post", "Reply", "Send", "Save", "Delete", "Submit", "Follow", "Pay now"] {
+            assert!(
+                matches!(
+                    browser_action_gate(Some(&site), "click", "https://x.com/compose/post", label),
+                    GateDecision::Ask { .. }
+                ),
+                "click on '{}' must require Ask",
+                label
+            );
+        }
+
+        // fill_secret requires Ask on allowed host, and hard Deny on mismatched/phishing host
+        assert!(matches!(
+            browser_action_gate(Some(&site), "fill_secret", "https://x.com/i/flow/login", "vault:x-renelaertes.password"),
+            GateDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            browser_action_gate(Some(&site), "fill_secret", "https://evil.example/login", "vault:x-renelaertes.password"),
+            GateDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn write_confirm_request_creates_structured_pending_json() {
+        let dir = std::env::temp_dir().join(format!("penelope-screen-confirm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let code = write_confirm_request(
+            &dir,
+            "fill_secret",
+            "https://x.com",
+            "e14",
+            "Inject vault:x-renelaertes.password into e14",
+            "vault:x-renelaertes.password",
+            None,
+            "sign-in",
+            "login-secret",
+        )
+        .expect("should write pending.json");
+        assert_eq!(code.len(), 6);
+        let pending: Value = serde_json::from_str(&fs::read_to_string(dir.join("pending.json")).unwrap()).unwrap();
+        assert_eq!(pending["code"], json!(code));
+        assert_eq!(pending["action"], json!("fill_secret"));
+        assert_eq!(pending["origin"], json!("https://x.com"));
+        assert_eq!(pending["id"], json!("e14"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_rejects_path_traversal_before_bridge() {
+        let dir = std::env::temp_dir().join(format!("penelope-screen-upload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let err = tool(&ctx, &json!({"action": "upload", "id": "e1", "filename": "../secret.txt"})).unwrap_err();
+        assert!(err.contains("single filename"), "{err}");
+        let err2 = tool(&ctx, &json!({"action": "upload", "id": "e1", "filename": "sub/a.png"})).unwrap_err();
+        assert!(err2.contains("single filename"), "{err2}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_audit_tracks_daily_publishes_and_bulk_engage_classifier() {
+        let dir = std::env::temp_dir().join(format!("penelope-screen-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("browser-audit.jsonl");
+        assert_eq!(publishes_today(&path, "x-renelaertes"), 0);
+        append_browser_audit(&path, "x-renelaertes", "click", "publish", "https://x.com", "Post", "ok");
+        append_browser_audit(&path, "x-renelaertes", "click", "commit", "https://x.com", "Save", "ok");
+        append_browser_audit(&path, "other-site", "click", "publish", "https://github.com", "Post", "ok");
+        assert_eq!(publishes_today(&path, "x-renelaertes"), 1);
+        assert_eq!(publishes_today(&path, ""), 2);
+        assert!(is_bulk_engage_label("Follow"));
+        assert!(is_bulk_engage_label("Repost"));
+        assert!(!is_bulk_engage_label("Open settings"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

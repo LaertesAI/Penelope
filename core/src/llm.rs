@@ -57,6 +57,10 @@ pub struct Usage {
     pub cache_read_half: bool,
     /// The successor model that served a request after a 410 (see `Reply::served_model`).
     pub served_model: Option<String>,
+    /// Per-step token counts of the most recently completed round (for live `Event::Usage` reporting).
+    pub last_in: u64,
+    pub last_cached: u64,
+    pub last_out: u64,
 }
 
 impl Usage {
@@ -986,7 +990,10 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
     let mut wrapped = |piece: Piece| match piece {
-        Piece::Usage { tokens_in, tokens_out, estimated } => spent.set((tokens_in, tokens_out, estimated)),
+        Piece::Usage { tokens_in, tokens_out, estimated } => {
+            spent.set((tokens_in, tokens_out, estimated));
+            if let Some(f) = on_piece.as_mut() { f(Piece::Usage { tokens_in, tokens_out, estimated }); }
+        }
         other => if let Some(f) = on_piece.as_mut() { f(other) },
     };
     for round in 0..rounds {
@@ -1009,6 +1016,9 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         };
         usage.estimated |= reply.estimated;
         if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
+        usage.last_in = reply.tokens_in;
+        usage.last_cached = reply.cached;
+        usage.last_out = reply.tokens_out;
         usage.tokens_in += reply.tokens_in;
         usage.cache_read_in += reply.cache_read_in;
         usage.cache_write_in += reply.cache_write_in;
@@ -1137,10 +1147,17 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 Err(e) => return Ok(format!("{}\n\nThe final answer could not be written: {}", stop, e)),
             };
             if final_reply.served_model.is_some() { usage.served_model = final_reply.served_model.clone(); }
+            usage.last_in = final_reply.tokens_in;
+            usage.last_cached = final_reply.cached;
+            usage.last_out = final_reply.tokens_out;
             usage.tokens_in += final_reply.tokens_in;
+            usage.cache_read_in += final_reply.cache_read_in;
+            usage.cache_write_in += final_reply.cache_write_in;
+            usage.max_in = usage.max_in.max(final_reply.tokens_in);
             usage.cached += final_reply.cached;
             usage.tokens_out += final_reply.tokens_out;
             usage.estimated |= final_reply.estimated;
+            let _ = tick(usage);
             history.push(final_reply.message);
             if !final_reply.text.trim().is_empty() {
                 return Ok(final_reply.text);

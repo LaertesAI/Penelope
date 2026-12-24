@@ -992,6 +992,16 @@ fn main() {
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
+        "agents" if args.get(1).map(String::as_str) == Some("resume") => {
+            let name = args.get(2).map(String::as_str).unwrap_or("").trim_start_matches('$');
+            if name.is_empty() { loom::warn("usage: penelope agents resume NAME [\"TEXT\"]"); std::process::exit(2); }
+            penelope_core::agentchat::activity(&ctx, name, "idle", "resumed by person");
+            let msg = args.get(3).map(String::as_str).unwrap_or("Continue where you paused after human handoff.");
+            match penelope_core::agentchat::send_message_report(&ctx, name, msg, None, &mut |_| {}) {
+                Ok(r) => println!("{}", r.text),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "agents" if args.get(1).map(String::as_str) == Some("new") => match agents_new_cli(&ctx, &args[2..]) {
             Ok(text) => println!("{}", text),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -1089,7 +1099,7 @@ fn main() {
             let spec = match agents::parse(text.trim()) {
                 Ok(spec) => spec,
                 Err(_) => agents::Spec { name: "orchestrator".into(), role: "orchestrator".into(), thinking: "high".into(), goal: text.trim().to_string(),
-                                         max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new() },
+                                         max_sub_agents: 3, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: ctx.cfg["agent_verify"].as_bool().unwrap_or(true), language: "en".into(), mcp: Vec::new(), ..agents::Spec::default() },
             };
             if let Err(e) = agents::save(&ctx, &spec) {
                 loom::warn(&e);
@@ -1107,6 +1117,103 @@ fn main() {
                 }
             } else {
                 print!("{}", brain::ascii(&ctx));
+            }
+        }
+        "vault" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            let vroot = penelope_core::vault::vault_root();
+            let sdir = penelope_core::vault::secret_store_dir();
+            match sub {
+                "list" => match penelope_core::vault::list_sites_in(&vroot) {
+                    Ok(sites) if sites.is_empty() => println!("no sites in vault ({}). Add one with: penelope vault add <slug>", vroot.display()),
+                    Ok(sites) => {
+                        for s in sites {
+                            println!(
+                                "{:<20} {:<26} mode={:<8} profile={:<18} hosts={}",
+                                s.site,
+                                s.base_url,
+                                s.browser_mode,
+                                s.browser_profile,
+                                s.allowed_hosts.join(",")
+                            );
+                        }
+                    }
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                },
+                "show" => {
+                    let slug = args.get(2).map(String::as_str).unwrap_or("");
+                    if slug.is_empty() {
+                        loom::warn("usage: penelope vault show <slug>");
+                        std::process::exit(2);
+                    }
+                    match penelope_core::vault::read_site_in(&vroot, slug).and_then(|d| penelope_core::vault::render_site_markdown(&d)) {
+                        Ok(md) => print!("{}", md),
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                "add" => {
+                    let slug = args.get(2).map(String::as_str).unwrap_or("");
+                    if slug.is_empty() || slug.starts_with('-') {
+                        loom::warn("usage: penelope vault add <slug> [--url URL] [--username USER] [--field password|totp|...] [--profile NAME] [--mode embedded|attach]");
+                        std::process::exit(2);
+                    }
+                    let mut base_url: Option<String> = None;
+                    let mut username: Option<String> = None;
+                    let mut field = "password".to_string();
+                    let mut profile: Option<String> = None;
+                    let mut mode: Option<String> = None;
+                    let mut i = 3usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--url" if i + 1 < args.len() => { base_url = Some(args[i + 1].clone()); i += 2; }
+                            "--username" if i + 1 < args.len() => { username = Some(args[i + 1].clone()); i += 2; }
+                            "--field" if i + 1 < args.len() => { field = args[i + 1].clone(); i += 2; }
+                            "--profile" if i + 1 < args.len() => { profile = Some(args[i + 1].clone()); i += 2; }
+                            "--mode" if i + 1 < args.len() => { mode = Some(args[i + 1].clone()); i += 2; }
+                            other => { loom::warn(&format!("vault add: unknown flag '{}'", other)); std::process::exit(2); }
+                        }
+                    }
+                    let tty = std::io::stdin().is_terminal();
+                    if tty {
+                        eprint!("Enter secret for vault:{}.{} (hidden): ", slug, field);
+                        let _ = std::io::stderr().flush();
+                        #[cfg(unix)]
+                        let _ = std::process::Command::new("stty").arg("-echo").status();
+                    }
+                    let mut secret = String::new();
+                    let read_res = std::io::stdin().read_line(&mut secret);
+                    if tty {
+                        #[cfg(unix)]
+                        let _ = std::process::Command::new("stty").arg("echo").status();
+                        eprintln!();
+                    }
+                    if let Err(e) = read_res {
+                        loom::warn(&format!("failed reading secret: {}", e));
+                        std::process::exit(2);
+                    }
+                    let secret_trimmed = secret.trim_end_matches(&['\r', '\n'][..]);
+                    match penelope_core::vault::cli_add_in(
+                        &vroot,
+                        &sdir,
+                        slug,
+                        base_url.as_deref(),
+                        &field,
+                        secret_trimmed,
+                        mode.as_deref(),
+                        profile.as_deref(),
+                        username.as_deref(),
+                    ) {
+                        Ok((md_path, sref)) => {
+                            println!("stored encrypted secret as {} (0600 credentials.enc)", sref);
+                            println!("site playbook updated: {}", md_path.display());
+                        }
+                        Err(e) => { loom::warn(&e); std::process::exit(2); }
+                    }
+                }
+                other => {
+                    loom::warn(&format!("vault: unknown subcommand '{}'. Use: list, show <slug>, add <slug>", other));
+                    std::process::exit(2);
+                }
             }
         }
         "cost" => print!("{}", cost::report(&ctx)),
@@ -2417,7 +2524,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         "orchestrate" if !rest.is_empty() => {
             let spec = agents::parse(rest).unwrap_or_else(|_| agents::Spec { name: "orchestrator".into(), role: "orchestrator".into(),
                 thinking: "high".into(), goal: rest.to_string(), max_sub_agents: 3, max_parallel: 2, max_steps: 12,
-                budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() });
+                budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new(), ..agents::Spec::default() });
             let _ = agents::save(ctx, &spec);
             match agents::run(ctx, &spec) {
                 Ok(text) => println!("{}", text),
@@ -2761,7 +2868,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "audit", "reports", "eval", "calibrate", "replay", "input", "cluster", "factory", "cloud", "coop", "permissions",
     "git", "pr", "access", "app", "workflow", "models", "sessions", "inbox", "task", "tasks",
     "agents", "teams", "orchestrate", "run-agent", "message", "runs", "crew", "check", "memory", "board",
-    "brain", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits", "temp",
+    "brain", "vault", "consolidate", "sleep", "search", "research", "scout", "run", "undo", "allow", "jobs", "limits", "temp",
     "plugin", "mod", "stats", "cost", "hooks", "diff", "price", "tools", "tool", "screen",
     "cursor", "bot", "mcp", "route", "mode", "privacy", "skills", "work", "serve", "acp", "mitos",
     "triangle", "thalamos", "design", "doctor", "status", "help", "version",

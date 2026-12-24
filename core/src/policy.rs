@@ -35,7 +35,7 @@ pub const ORG_FILE: &str = "privacy-policy.org.json";
 /// The file names that no tool of Penelope reads: the rules name what must stay secret, the vault holds the originals.
 /// A policy file is at most this large; a bigger one is a mistake or an attack on the loader.
 pub const FILE_MAX: u64 = 5 * 1024 * 1024;
-const SECRET_FILES: [&str; 2] = [USER_FILE, ORG_FILE];
+const SECRET_FILES: [&str; 4] = [USER_FILE, ORG_FILE, "credentials.enc", "vault.key"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {

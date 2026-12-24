@@ -61,10 +61,27 @@ impl Drop for McpGuard {
 
 pub(crate) struct DepthGuard;
 
-/// Counts one open agent run on this thread until the guard drops. A subagent cannot start another subagent.
+/// Counts one open agent run on this thread until the guard drops.
 pub(crate) fn depth_guard() -> DepthGuard {
     DEPTH.with(|d| d.set(d.get() + 1));
     DepthGuard
+}
+
+/// Runs `f` with the caller's nesting depth inherited on a worker thread (so Depth 1 -> Depth 2 stays bounded).
+pub fn with_depth<T>(parent_depth: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = DEPTH.with(|d| {
+        let old = d.get();
+        d.set(parent_depth);
+        old
+    });
+    let _restore = Restore(prev);
+    f()
 }
 
 /// The guard that limits the MCP servers of a run to `list`. An empty list allows every server.
@@ -106,14 +123,47 @@ pub struct Spec {
     pub max_steps: usize,
     /// 0 means no money limit.
     pub budget_eur: f64,
+    /// "lifetime" (default, backwards-compatible), "daily", or "run".
+    pub budget_period: String,
     pub model: String,
     pub verify: bool,
     pub language: String,
     /// MCP servers of plugins that this run may call. Empty means every server the plugins allow.
     pub mcp: Vec<String>,
+    /// Explicit per-agent tool allowlist honored on both person and inbox/background turns.
+    pub tools: Vec<String>,
+    /// Allowlist of Site-Vault slugs this agent may read/drive (empty = unrestricted for non-scoped agents).
+    pub vault_sites: Vec<String>,
+    /// Browser mode: "embedded" (default) or "attach".
+    pub browser_mode: String,
 }
 
-const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "model", "verify", "language", "mcp"];
+pub type AgentSpec = Spec;
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: "orchestrator".into(),
+            thinking: "high".into(),
+            goal: String::new(),
+            max_sub_agents: 3,
+            max_parallel: 2,
+            max_steps: 12,
+            budget_eur: 0.0,
+            budget_period: "lifetime".into(),
+            model: String::new(),
+            verify: true,
+            language: "en".into(),
+            mcp: Vec::new(),
+            tools: Vec::new(),
+            vault_sites: Vec::new(),
+            browser_mode: "embedded".into(),
+        }
+    }
+}
+
+const KEYS: &[&str] = &["role", "thinking", "goal", "max_sub_agents", "max_parallel", "max_steps", "budget_eur", "budget_period", "model", "verify", "language", "mcp", "tools", "vault_sites", "browser_mode"];
 
 fn split_args(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -159,8 +209,7 @@ pub fn parse(text: &str) -> Result<Spec, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
         return Err("NOT parsed. The name of an agent is 1 to 32 lower case letters, digits, _ or -.".to_string());
     }
-    let mut spec = Spec { name: name.to_string(), role: "orchestrator".into(), thinking: "high".into(), goal: String::new(),
-                          max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true, language: "en".into(), mcp: Vec::new() };
+    let mut spec = Spec { name: name.to_string(), max_sub_agents: 6, max_parallel: 6, ..Spec::default() };
     for part in split_args(inside)? {
         let Some((key, value)) = part.split_once('=') else {
             return Err(format!("NOT parsed. {} is no key=value pair.", part));
@@ -206,6 +255,13 @@ pub fn parse(text: &str) -> Result<Spec, String> {
             "max_parallel" => spec.max_parallel = number(value, 1.0, 12.0)? as usize,
             "max_steps" => spec.max_steps = number(value, 2.0, 200.0)? as usize,
             "budget_eur" => spec.budget_eur = number(value, 0.0, 100.0)?,
+            "budget_period" => {
+                let v = unquote(value).to_lowercase();
+                if !["run", "daily", "lifetime"].contains(&v.as_str()) {
+                    return Err("NOT parsed. budget_period is run, daily or lifetime.".to_string());
+                }
+                spec.budget_period = v;
+            }
             "model" => spec.model = unquote(value),
             "verify" => spec.verify = matches!(unquote(value).to_lowercase().as_str(), "true" | "yes" | "1" | "on"),
             "language" => spec.language = unquote(value),
@@ -217,6 +273,31 @@ pub fn parse(text: &str) -> Result<Spec, String> {
                     }
                 }
                 spec.mcp = list;
+            }
+            "tools" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                for t in &list {
+                    if t != "*" && (t.len() > 60 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                        return Err(format!("NOT parsed. {} is no tool name.", t));
+                    }
+                }
+                spec.tools = list;
+            }
+            "vault_sites" => {
+                let list: Vec<String> = unquote(value).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+                for s in &list {
+                    if !crate::vault::valid_slug(s) {
+                        return Err(format!("NOT parsed. {} is no valid vault site slug.", s));
+                    }
+                }
+                spec.vault_sites = list;
+            }
+            "browser_mode" => {
+                let v = unquote(value).to_lowercase();
+                if !["embedded", "attach"].contains(&v.as_str()) {
+                    return Err("NOT parsed. browser_mode is embedded or attach.".to_string());
+                }
+                spec.browser_mode = v;
             }
             _ => {}
         }
@@ -379,7 +460,7 @@ pub fn seed_defaults(ctx: &Ctx) {
         let spec = Spec {
             name: name.to_string(), role: role.to_string(), thinking: "high".into(), goal: purpose.to_string(),
             max_sub_agents: 6, max_parallel: 6, max_steps: 12, budget_eur: 0.0, model: String::new(), verify: true,
-            language: "en".into(), mcp: Vec::new(),
+            language: "en".into(), mcp: Vec::new(), ..Spec::default()
         };
         let _ = create_entry(ctx, &spec, "penelope", "", "none", &["browser_sandbox".to_string()]);
     }
@@ -402,11 +483,23 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         let keep = |k: &str, default: Value| { let v = p(k); if v.is_null() { default } else { v } };
         let mut entry = json!({"name": spec.name, "role": spec.role, "thinking": spec.thinking, "max_sub_agents": spec.max_sub_agents,
                         "max_parallel": spec.max_parallel, "max_steps": spec.max_steps, "budget_eur": spec.budget_eur,
+                        "budget_period": if spec.budget_period.is_empty() { "lifetime" } else { spec.budget_period.as_str() },
                         "model": spec.model, "verify": spec.verify, "language": spec.language, "mcp": spec.mcp,
+                        "browser_mode": if spec.browser_mode.is_empty() { "embedded" } else { spec.browser_mode.as_str() },
                         "archived": keep("archived", json!(false)), "virtual_desktop": keep("virtual_desktop", json!(false)),
                         "email": keep("email", json!("")), "mail_access": keep("mail_access", json!("none")), "user_desktop": keep("user_desktop", json!(false)),
                         "execution_host": keep("execution_host", json!("local")), "allowed_apps": keep("allowed_apps", json!(["browser_sandbox"]))});
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort"] {
+        if !spec.tools.is_empty() {
+            entry["tools"] = json!(spec.tools);
+        } else if !p("tools").is_null() {
+            entry["tools"] = p("tools");
+        }
+        if !spec.vault_sites.is_empty() {
+            entry["vault_sites"] = json!(spec.vault_sites);
+        } else if !p("vault_sites").is_null() {
+            entry["vault_sites"] = p("vault_sites");
+        }
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -596,7 +689,8 @@ pub fn probe_desktop_capacity(ctx: &Ctx) -> Value {
 /// The keys an agent file may hold. Everything the person switches on later (`user_desktop`, `allow` for mail, a hosted
 /// machine, apps beyond the browser sandbox) is refused in a file, because a file can come from anywhere.
 const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "language", "max_steps", "max_sub_agents", "max_parallel", "budget_eur",
-                             "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort"];
+                             "budget_period", "verify", "mcp", "email", "mail_access", "allowed_apps", "virtual_desktop", "description", "effort",
+                             "tools", "vault_sites", "browser_mode", "browser_profile"];
 
 /// `penelope agents add FILE`: stores one agent from a JSON file (or from `agent.json` in a folder). The goal is kept as
 /// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
@@ -627,9 +721,21 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         return Err("NOT added. effort is a string.".to_string());
     }
     let mut parts: Vec<String> = Vec::new();
-    for k in ["role", "thinking", "goal", "language"] {
+    for k in ["role", "thinking", "goal", "language", "budget_period", "browser_mode"] {
         if let Some(x) = v[k].as_str().filter(|x| !x.trim().is_empty()) {
             parts.push(format!("{}=\"{}\"", k, x.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
+    }
+    if let Some(arr) = v["tools"].as_array() {
+        let list: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !list.is_empty() {
+            parts.push(format!("tools=\"{}\"", list.join(",")));
+        }
+    }
+    if let Some(arr) = v["vault_sites"].as_array() {
+        let list: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !list.is_empty() {
+            parts.push(format!("vault_sites=\"{}\"", list.join(",")));
         }
     }
     for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
@@ -682,10 +788,20 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         check_effort(&probe, effort.as_deref().unwrap_or(""), "NOT added.")?;
     }
     create_entry(ctx, &spec, "person", &email, &mail, &apps)?;
-    if model_cfg.is_some() || effort.is_some() {
+    if model_cfg.is_some() || effort.is_some() || v["browser_profile"].is_string() || v["description"].is_string() {
         patch_entry(ctx, &name, |e| {
-            e["model_cfg"] = model_cfg.clone().unwrap_or(Value::Null);
-            e["effort"] = json!(effort.clone().unwrap_or_default());
+            if model_cfg.is_some() {
+                e["model_cfg"] = model_cfg.clone().unwrap_or(Value::Null);
+            }
+            if effort.is_some() {
+                e["effort"] = json!(effort.clone().unwrap_or_default());
+            }
+            if let Some(bp) = v["browser_profile"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                e["browser_profile"] = json!(bp);
+            }
+            if let Some(desc) = v["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                e["description"] = json!(desc);
+            }
         })?;
     }
     let goal = v["goal"].as_str().unwrap_or("").trim();
@@ -779,7 +895,41 @@ pub fn user_desktop(ctx: &Ctx, name: &str) -> bool {
 /// Such an agent gets `screen` and `cursor` whatever its role is and whatever backend answers (`route::with_screen`).
 pub fn needs_screen(ctx: &Ctx, name: &str) -> bool {
     entry_of(ctx, name).and_then(|a| a["virtual_desktop"].as_bool()).unwrap_or(false)
+        || tools_of(ctx, name).iter().any(|t| t == "screen")
         || user_tools_list_has_screen()
+}
+
+pub fn budget_period_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["budget_period"].as_str().map(str::to_string))
+        .filter(|s| matches!(s.as_str(), "run" | "daily" | "lifetime"))
+        .unwrap_or_else(|| "lifetime".to_string())
+}
+
+pub fn tools_of(ctx: &Ctx, name: &str) -> Vec<String> {
+    entry_of(ctx, name)
+        .and_then(|a| a["tools"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+pub fn vault_sites_of(ctx: &Ctx, name: &str) -> Vec<String> {
+    entry_of(ctx, name)
+        .and_then(|a| a["vault_sites"].as_array().map(|l| l.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+pub fn browser_mode_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["browser_mode"].as_str().map(str::to_string))
+        .filter(|s| matches!(s.as_str(), "embedded" | "attach"))
+        .unwrap_or_else(|| "embedded".to_string())
+}
+
+pub fn browser_profile_of(ctx: &Ctx, name: &str) -> String {
+    entry_of(ctx, name)
+        .and_then(|a| a["browser_profile"].as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1657,10 +1807,14 @@ pub fn load(ctx: &Ctx, name: &str) -> Option<Spec> {
         max_parallel: a["max_parallel"].as_u64().unwrap_or(6) as usize,
         max_steps: a["max_steps"].as_u64().unwrap_or(12) as usize,
         budget_eur: a["budget_eur"].as_f64().unwrap_or(0.0),
+        budget_period: a["budget_period"].as_str().filter(|s| matches!(*s, "run" | "daily" | "lifetime")).unwrap_or("lifetime").to_string(),
         model: a["model"].as_str().unwrap_or("").to_string(),
         verify: a["verify"].as_bool().unwrap_or(true),
         language: a["language"].as_str().unwrap_or("en").to_string(),
         mcp: a["mcp"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        tools: a["tools"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        vault_sites: a["vault_sites"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+        browser_mode: a["browser_mode"].as_str().filter(|s| matches!(*s, "embedded" | "attach")).unwrap_or("embedded").to_string(),
     })
 }
 
@@ -1784,8 +1938,13 @@ pub fn waves(steps: &[Step], max_parallel: usize) -> Vec<Vec<usize>> {
 /// always writes the plan and the report.
 pub fn plan(spec: &Spec) -> Vec<Step> {
     if spec.role == "worker" || spec.role == "judge" {
+        let text = if spec.role == "worker" {
+            format!("Execute ONLY your assigned task list on the specified files. Do NOT write new tests or build custom test harnesses/benchmarks unless explicitly requested. Run only fast standard gate checks (syntax/compile or existing targeted module test, never full-suite reruns) and report changed files + concise evidence: {}", spec.goal)
+        } else {
+            format!("Verify the integrated changes against the goal using the project's tests/checks. Answer PASS or FAIL with concrete evidence: {}", spec.goal)
+        };
         return vec![Step { name: if spec.role == "worker" { "work" } else { "check" }.to_string(),
-                            role: if spec.role == "worker" { "worker" } else { "judge" }, text: format!("Do exactly this and report the evidence: {}", spec.goal), needs: Vec::new() }];
+                            role: if spec.role == "worker" { "worker" } else { "judge" }, text, needs: Vec::new() }];
     }
     if spec.role != "orchestrator" && spec.role != "lead" {
         // Dynamically created specialist role (e.g. tester, researcher, security-auditor, ui-reviewer):
@@ -1793,19 +1952,19 @@ pub fn plan(spec: &Spec) -> Vec<Step> {
         return vec![Step {
             name: spec.role.clone(),
             role: "worker",
-            text: format!("[Specialist role: {}] Do exactly this and report the evidence: {}", spec.role, spec.goal),
+            text: format!("[Specialist role: {}] Execute ONLY this focused task list (no unsolicited test suites or benchmarks) and report concise evidence: {}", spec.role, spec.goal),
             needs: Vec::new(),
         }];
     }
-    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect the project and write the shortest plan for this goal. Name the files and the check that will prove the result. Goal: {}", spec.goal), needs: Vec::new() }];
+    let mut steps = vec![Step { name: "plan".to_string(), role: "lead", text: format!("Inspect this subsystem and break it into file-disjoint task lists. Do NOT write large code edits yourself — delegate implementation to parallel workers (agents_spawn with role=\"worker\") in one wave, each with its concrete task list (standard gate check only, no custom new tests). Goal: {}", spec.goal), needs: Vec::new() }];
     let room = spec.max_sub_agents;
     if room >= 1 {
-        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Do the work of the goal. Change only what the goal needs. Run the check and copy its output as evidence. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
+        steps.push(Step { name: "work".to_string(), role: "worker", text: format!("Execute ONLY the assigned task list for this goal. Do NOT write new tests or custom benchmarks unless explicitly asked; run only the fast standard gate check (compile/syntax or existing targeted check) and report changed files + output. Goal: {}", spec.goal), needs: vec!["plan".to_string()] });
     }
     if spec.verify && room >= 2 {
-        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Check the worker's evidence against the goal and the project's own checks. Answer PASS or FAIL and one reason. Goal: {}", spec.goal), needs: vec!["work".to_string()] });
+        steps.push(Step { name: "check".to_string(), role: "judge", text: format!("Testing/Judge pass: verify the workers' integrated changes against the goal and the project's tests/checks. Answer PASS or FAIL with concrete evidence. Goal: {}", spec.goal), needs: vec!["work".to_string()] });
     }
-    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Report what was done, where it is, what passed and what is still open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
+    steps.push(Step { name: "report".to_string(), role: "lead", text: format!("Inspect the integrated result and judge verdict, then report concisely what changed, which files were touched, what passed and what remains open. Goal: {}", spec.goal), needs: steps.iter().map(|s| s.name.clone()).collect() });
     if steps.len() > spec.max_steps {
         let report = steps.pop().unwrap();
         steps.truncate(spec.max_steps.saturating_sub(1));
@@ -2132,7 +2291,7 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
     let role_static: &'static str = match role { "tool" => "tool", "scout" => "scout", "worker" => "worker", "judge" => "judge", _ => "lead" };
     let spec = Spec { name: role.to_string(), role: "worker".into(), thinking: "medium".into(), goal: task.to_string(),
                       max_sub_agents: 1, max_parallel: 1, max_steps: max_steps.clamp(1, 20), budget_eur: 0.0, model: String::new(),
-                      verify: false, language: "en".into(), mcp: Vec::new() };
+                      verify: false, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
     let step = Step { name: "task".to_string(), role: role_static, text: task.to_string(), needs: Vec::new() };
     let done = match model["kind"].as_str().unwrap_or("claude-cli") {
         kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &std::cell::RefCell::new(crate::agentlive::StepSink::off())),
@@ -3219,7 +3378,7 @@ mod tests {
         // The fixed lead plan stays one wave per step: plan → work → check → report.
         let spec = Spec { name: "t".to_string(), role: "lead".into(), thinking: "low".into(), goal: "g".to_string(),
             max_sub_agents: 2, max_parallel: 2, max_steps: 12, budget_eur: 0.0, model: String::new(),
-            verify: true, language: "en".into(), mcp: Vec::new() };
+            verify: true, language: "en".into(), mcp: Vec::new(), ..Spec::default() };
         let steps = plan(&spec);
         let w = waves(&steps, 2);
         let names: Vec<&str> = w.iter().flat_map(|wave| wave.iter().map(|&i| steps[i].name.as_str())).collect();
@@ -3387,7 +3546,7 @@ mod tests {
         let (dir, ctx) = par_ctx("journal", mock.addr);
         let spec = super::Spec { name: "jrnl".into(), role: "orchestrator".into(), thinking: "low".into(),
             goal: "Write one line about the log".into(), max_sub_agents: 6, max_parallel: 6, max_steps: 4, budget_eur: 0.0,
-            model: "mock-model-b".into(), verify: false, language: "en".into(), mcp: Vec::new() };
+            model: "mock-model-b".into(), verify: false, language: "en".into(), mcp: Vec::new(), ..Default::default() };
         let out = super::run_with_id(&ctx, &spec, None, Some("jrnl-424242".into())).unwrap();
         assert!(out.contains("steps ran"), "{out}");
         let raw = fs::read_to_string(crate::agentlive::dir(&ctx).join("jrnl-424242.jsonl")).unwrap();
@@ -3552,6 +3711,7 @@ mod tests {
             verify: false,
             language: "en".into(),
             mcp: Vec::new(),
+            ..super::Spec::default()
         };
         let steps = vec![
             super::Step { name: "a".into(), role: "worker", text: "STEP_A".into(), needs: vec![] },
@@ -3645,7 +3805,7 @@ mod tests {
         let spec = super::Spec {
             name: "cp".into(), role: "lead".into(), thinking: "low".into(), goal: "CP ready-queue".into(),
             max_sub_agents: 3, max_parallel: 2, max_steps: 4, budget_eur: 0.0,
-            model: String::new(), verify: false, language: "en".into(), mcp: Vec::new(),
+            model: String::new(), verify: false, language: "en".into(), mcp: Vec::new(), ..super::Spec::default()
         };
         let steps = vec![
             super::Step { name: "fast".into(), role: "worker", text: "STEP_FAST".into(), needs: vec![] },
@@ -3655,6 +3815,42 @@ mod tests {
         let out = super::run_steps_with_plan(&ctx, &spec, steps, None, None).unwrap();
         server.join().unwrap();
         assert!(out.contains("OUT_FAST") && out.contains("OUT_CHILD") && out.contains("OUT_SLOW"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_spec_parses_and_persists_web_pilot_fields() {
+        let dir = std::env::temp_dir().join(format!("penelope-webpilot-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let file = dir.join("web-pilot.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, r#"{
+            "name": "web-pilot",
+            "description": "Drives sites via ScreenCodec and Site-Vault",
+            "role": "lead",
+            "thinking": "medium",
+            "goal": "Follow the vault playbook and ask before publish.",
+            "max_steps": 25,
+            "budget_eur": 1.0,
+            "budget_period": "daily",
+            "verify": false,
+            "language": "de",
+            "virtual_desktop": false,
+            "browser_mode": "embedded",
+            "allowed_apps": ["browser_sandbox"],
+            "tools": ["screen", "cursor", "vault_list", "vault_read", "vault_note", "read", "agent_note"],
+            "vault_sites": ["x-renelaertes"],
+            "mail_access": "none"
+        }"#).unwrap();
+        let added = add_file(&ctx, &file, false, false).expect("add_file should accept web-pilot agent.json");
+        assert!(added.contains("web-pilot"), "{added}");
+        let loaded = load(&ctx, "web-pilot").expect("load should return saved Spec");
+        assert_eq!(loaded.budget_period, "daily");
+        assert_eq!(loaded.browser_mode, "embedded");
+        assert_eq!(loaded.vault_sites, vec!["x-renelaertes".to_string()]);
+        assert!(loaded.tools.contains(&"vault_read".to_string()));
+        assert!(needs_screen(&ctx, "web-pilot"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -3713,7 +3909,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Keine Freigabe.","usa
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
         let spec = Spec { name: "t".to_string(), role: "lead".to_string(), thinking: "low".to_string(), goal: "test".to_string(), max_sub_agents: 0,
-                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new() };
+                          max_parallel: 1, max_steps: 4, budget_eur: 0.0, model: String::new(), verify: false, language: "de".to_string(), mcp: Vec::new(), ..Spec::default() };
         let step = Step { name: "chat".to_string(), role: "lead", text: "run the tests".to_string(), needs: Vec::new() };
         let mut seen: Vec<String> = Vec::new();
         let done = claude_task_live(&ctx, &spec, &step, &json!({"model": "haiku"}), "", None, &mut |ev| {

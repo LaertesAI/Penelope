@@ -207,12 +207,37 @@ fn session_grant_key(ctx: &Ctx) -> String {
     format!("{}::{}", ctx.root.to_string_lossy(), sess)
 }
 
-/// Asks once per session whether Penelope's Scouts may run the requested research/lookup tasks.
-/// Preserves silent headless tests and background evals where no interactive channel is available.
+fn task_wants_web(task: &str) -> bool {
+    let low = task.to_ascii_lowercase();
+    if low.contains("no web") || low.contains("ohne web") {
+        return false;
+    }
+    ["http://", "https://", "www.", "web_search", "website", "internet", "online ", "duckduckgo", "google"]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
+/// Asks once per session before external/web scout research (or when `scout.confirm` is explicitly `true`).
+/// Strictly local read-only lookups inside the active project run without blocking on a modal dialog so
+/// Penelope keeps using cheap scouts instead of falling back to expensive main-model reads.
 pub fn confirm_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
+    let force_confirm = ctx.cfg["scout"]["confirm"].as_bool() == Some(true);
+    let any_web = tasks.iter().any(|t| task_wants_web(t));
+    if inside() || ctx.cfg["scout"]["confirm"].as_bool() == Some(false) || (!force_confirm && !any_web) {
+        return Ok(());
+    }
+    confirm_session_prompt(ctx, tasks, cwd)
+}
+
+/// Always confirms once per session for web scouts (unless `scout.confirm == false`).
+pub fn confirm_web_session(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
     if inside() || ctx.cfg["scout"]["confirm"].as_bool() == Some(false) {
         return Ok(());
     }
+    confirm_session_prompt(ctx, tasks, cwd)
+}
+
+fn confirm_session_prompt(ctx: &Ctx, tasks: &[String], cwd: &str) -> Result<(), String> {
     let key = session_grant_key(ctx);
     {
         let grants = SCOUT_SESSION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
