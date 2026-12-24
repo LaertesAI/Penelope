@@ -2,7 +2,7 @@
 //! `docs/AUTOUPDATE.md` and a clear refusal when no address is set.
 //!
 //! The manifest is one JSON object per channel. The artifact is downloaded to the folder of the running binary, its
-//! SHA-256 is checked, an optional minisign signature is checked, and the file is renamed over the old one. On Unix a
+//! SHA-256 is checked, a minisign signature is checked in-process against the config key or the built-in release key, and the file is renamed over the old one. On Unix a
 //! running binary can be replaced by a rename; Windows gets `penelope.new.exe` and needs a restart.
 
 use crate::config::Ctx;
@@ -21,6 +21,53 @@ pub fn version(text: &str) -> (u64, u64, u64, bool, String) {
 
 pub fn is_newer(remote: &str, local: &str) -> bool {
     version(remote) > version(local)
+}
+
+/// The release key built in at compile time from PENELOPE_RELEASE_PUBKEY. Empty when the variable was unset.
+const RELEASE_PUBLIC_KEY: &str = match option_env!("PENELOPE_RELEASE_PUBKEY") {
+    Some(key) => key,
+    None => "",
+};
+
+/// The key of the user's global config wins; otherwise the built-in release key counts.
+fn select_public_key<'a>(config_key: &'a str, builtin_key: &'a str) -> &'a str {
+    let config_key = config_key.trim();
+    if config_key.is_empty() { builtin_key.trim() } else { config_key }
+}
+
+/// Checks the minisign signature of the archive in-process. A key without a signature, a signature without a key
+/// and a wrong signature are refused. With no key at all, an unsigned update is accepted as before. The signed comment
+/// has to be `label`, so an old release or another platform cannot be offered under a new version number.
+fn check_release_signature(bytes: &[u8], sig: Option<&str>, key: &str, label: &str) -> Result<(), String> {
+    match (sig, key.trim().is_empty()) {
+        (None, true) => Ok(()),
+        (None, false) => Err("a public key is set, but the manifest has no signature. Nothing was installed.".to_string()),
+        (Some(_), true) => Err("the manifest is signed, but no public key is set. Nothing was installed.".to_string()),
+        (Some(sig), false) => {
+            let key = key.trim();
+            let public = if key.contains('\n') {
+                minisign_verify::PublicKey::decode(key)
+            } else {
+                minisign_verify::PublicKey::from_base64(key)
+            }
+            .map_err(|e| format!("the public key is not valid: {}. Nothing was installed.", e))?;
+            let signature = minisign_verify::Signature::decode(sig)
+                .map_err(|e| format!("the signature is not valid: {}. Nothing was installed.", e))?;
+            public
+                .verify(bytes, &signature, true)
+                .map_err(|e| format!("the signature does not match: {}. Nothing was installed.", e))?;
+            if signature.trusted_comment().trim() != label {
+                return Err(format!("the signature is for another release and not for \"{}\". Nothing was installed.", label));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The comment that scripts/sign-release.sh signs with the archive: `penelope VERSION FILE`.
+fn release_label(version: &str, url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    format!("penelope {} {}", version, path.rsplit('/').next().unwrap_or(path))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -324,44 +371,6 @@ fn read_manifest_body(resp: ureq::Response) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("the update manifest is not valid UTF-8: {e}"))
 }
 
-fn create_private_temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..8 {
-        let rand = penelope_core::mcpauth::random_bytes(16)?;
-        let hex: String = rand.iter().map(|b| format!("{:02x}", b)).collect();
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = base.join(format!("{}-{}-{}-{}", prefix, std::process::id(), seq, hex));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot create private temp dir {}: {}", dir.display(), e)),
-        }
-    }
-    Err("could not allocate a unique temporary directory".to_string())
-}
-
-fn write_create_new(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path).map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
-    f.write_all(data).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 /// Checks the manifest and says what would happen. No file is written.
 pub fn check(ctx: &Ctx) -> Result<String, String> {
     let url = manifest_url(ctx)?;
@@ -412,32 +421,8 @@ pub fn install(ctx: &Ctx) -> Result<String, String> {
         return Err(format!("the checksum does not match. Expected {}, got {}. Nothing was installed.", want, got));
     }
     let ucfg = user_update_config();
-    let key = ucfg["update"]["public_key"].as_str().unwrap_or("").trim();
-    if !key.is_empty() && sig.is_none() {
-        return Err("update.public_key is set, but the manifest has no signature. Nothing was installed.".to_string());
-    }
-    if let Some(sig) = sig.as_deref() {
-        if crate::config::which("minisign").is_none() {
-            return Err("the manifest is signed, but minisign is not installed. Nothing was installed.".to_string());
-        }
-        if key.is_empty() {
-            return Err("the manifest is signed, but update.public_key is empty. Nothing was installed.".to_string());
-        }
-        let dir = create_private_temp_dir("penelope-update")?;
-        let (file, sigfile) = (dir.join("penelope.new"), dir.join("penelope.new.minisig"));
-        let verify_res = (|| -> Result<(), String> {
-            write_create_new(&file, &bytes)?;
-            write_create_new(&sigfile, sig.as_bytes())?;
-            let out = std::process::Command::new("minisign").args(["-Vm", &file.to_string_lossy(), "-x", &sigfile.to_string_lossy(), "-P", key]).output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("the signature is not valid: {}. Nothing was installed.", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(&dir);
-        verify_res?;
-    }
+    let key = select_public_key(ucfg["update"]["public_key"].as_str().unwrap_or(""), RELEASE_PUBLIC_KEY);
+    check_release_signature(&bytes, sig.as_deref(), key, &release_label(remote, &artifact))?;
     let expected_bin = if cfg!(windows) { "penelope.exe" } else { "penelope" };
     let bin_bytes = extract_single_binary(&artifact, &bytes, expected_bin)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -561,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_read_is_capped_and_temp_staging_uses_private_dir_with_create_new() {
+    fn manifest_read_is_capped() {
         let big = format!("{{\"version\":\"9.9.9\",\"pad\":\"{}\"}}", "x".repeat(MAX_MANIFEST_BYTES + 128));
         let (address, _) = penelope_core::llm::fake::serve(vec![
             (200, big),
@@ -572,19 +557,37 @@ mod tests {
         let valid = fetch_allowed_url(&format!("{}/manifest.json", address), std::time::Duration::from_secs(5)).unwrap();
         assert!(read_manifest_body(valid).unwrap().contains("9.9.9"));
 
-        let d1 = create_private_temp_dir("penelope-upd-test").unwrap();
-        let d2 = create_private_temp_dir("penelope-upd-test").unwrap();
-        assert_ne!(d1, d2);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&d1).unwrap().permissions().mode() & 0o777, 0o700);
-        }
-        let target = d1.join("penelope.new");
-        write_create_new(&target, b"first").unwrap();
-        assert!(write_create_new(&target, b"second").is_err(), "create_new must refuse existing file");
-        assert_eq!(fs::read(&target).unwrap(), b"first");
-        let _ = fs::remove_dir_all(&d1);
-        let _ = fs::remove_dir_all(&d2);
+    }
+
+    const TEST_KEY: &str = "RWSh8E6Bt9RjNCbKbQi4SVSLD4JOr38Ax3AFPL+2L3tXPnYb/QKieoB1";
+    const WRONG_KEY: &str = "RWQBAgMEBQYHCEXL4YE6zdjyhJxVXMftuX6Zsi6XPZS6p+5FOAHk5GnD";
+    const TEST_SIG: &str = "untrusted comment: signature from minisign secret key\nRUSh8E6Bt9RjNNZxx2Mlu+5hYgUMLUQjAFI+FMo6j6SiAbcIkQIq2vzjb5OIek88BW/krFE4LF5OC9ZnJ30S5Nr7nvP4ufjErQA=\ntrusted comment: penelope 9.9.9 penelope-linux-x86_64.tar.gz\nz1Qc/U/mSJ5ZVkugthek38Z89937SOa7dWZNXVrbSFR2er5IlZBgqzV9iv7q/9e+QZko1vQ332UH4qGEFi7hCg==";
+    const LABEL: &str = "penelope 9.9.9 penelope-linux-x86_64.tar.gz";
+
+    #[test]
+    fn release_signature_is_checked_in_process() {
+        let two_line = format!("untrusted comment: minisign public key\n{}\n", TEST_KEY);
+        assert!(check_release_signature(b"test", Some(TEST_SIG), TEST_KEY, LABEL).is_ok());
+        assert!(check_release_signature(b"test", Some(TEST_SIG), &two_line, LABEL).is_ok(), "two-line key form");
+        assert!(check_release_signature(b"tesT", Some(TEST_SIG), TEST_KEY, LABEL).unwrap_err().contains("does not match"));
+        assert!(check_release_signature(b"test", Some(TEST_SIG), WRONG_KEY, LABEL).is_err(), "wrong key");
+        assert!(check_release_signature(b"test", None, TEST_KEY, LABEL).unwrap_err().contains("no signature"));
+        assert!(check_release_signature(b"test", Some(TEST_SIG), "", LABEL).unwrap_err().contains("no public key"));
+        assert!(check_release_signature(b"test", None, "", LABEL).is_ok(), "no key anywhere keeps unsigned updates");
+        assert!(check_release_signature(b"test", Some(TEST_SIG), "not a key", LABEL).is_err());
+        let url = "https://example.org/v9/penelope-linux-x86_64.tar.gz?x=1";
+        assert_eq!(release_label("9.9.9", url), LABEL);
+        let newer = check_release_signature(b"test", Some(TEST_SIG), TEST_KEY, &release_label("10.0.0", url));
+        assert!(newer.unwrap_err().contains("another release"), "an old signed archive under a new version");
+    }
+
+    #[test]
+    fn config_key_wins_over_built_in_key() {
+        assert_eq!(select_public_key(TEST_KEY, WRONG_KEY), TEST_KEY);
+        assert_eq!(select_public_key("", WRONG_KEY), WRONG_KEY);
+        assert_eq!(select_public_key("  ", ""), "");
+        assert!(check_release_signature(b"test", Some(TEST_SIG), select_public_key(WRONG_KEY, TEST_KEY), LABEL).is_err());
+        assert!(check_release_signature(b"test", Some(TEST_SIG), select_public_key("", TEST_KEY), LABEL).is_ok());
+        assert!(check_release_signature(b"test", None, select_public_key("", TEST_KEY), LABEL).is_err(), "built-in key refuses unsigned manifests");
     }
 }
