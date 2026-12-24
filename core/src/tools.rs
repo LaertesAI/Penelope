@@ -1252,7 +1252,7 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     // Results show the home folder as `~`, so a model hands it back that way; no program understands it as a folder.
     let at_home = args["cwd"].as_str().filter(|c| c.starts_with('~')).and_then(expand_home).map(|dir| { let mut a = args.clone(); a["cwd"] = serde_json::json!(dir); a });
     let args = at_home.as_ref().unwrap_or(args);
-    if let Some(dir) = args["cwd"].as_str().map(str::trim).filter(|c| matches!(name, "run" | "check") && std::path::Path::new(c).is_absolute() && !std::path::Path::new(c).is_dir()) {
+    if let Some(dir) = args["cwd"].as_str().map(str::trim).filter(|c| matches!(name, "run" | "check") && std::path::Path::new(c).has_root() && !std::path::Path::new(c).is_dir()) {
         return (format!("NOT run. There is no folder {}. Leave cwd out: commands run in the project folder {}.", dir, crate::git::project_dir(ctx).display()), false);
     }
     // Hermes handles: tokens in the arguments become their text if the sink takes their label. The gate sees the result.
@@ -3803,14 +3803,14 @@ mod tests {
         (ctx.cfg["edit_policy"], ctx.cfg["run_policy"], ctx.cfg["gates"]) = (serde_json::json!("all"), serde_json::json!("all"), serde_json::json!("off"));
         let cwd = dir.to_string_lossy().to_string();
         let call = |ctx: &Ctx, tool: &str, mut a: serde_json::Value| { a["cwd"] = serde_json::json!(cwd); dispatch_retry(ctx, "lead", tool, &a) };
-        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "two", "new": "2", "then": "cat a.txt; test -f a.txt"}));
+        let (said, ok) = call(&ctx, "edit", serde_json::json!({"path": "a.txt", "old": "two", "new": "2", "then": "cat a.txt && test -f a.txt"}));
         let first = said.lines().next().unwrap();
         assert!(ok && first.starts_with("done: edit") && first.ends_with("; then checked, exit code 0") && said.contains("one\n2"), "{}", said);
-        let (said, ok) = call(&ctx, "write", serde_json::json!({"path": "b.txt", "text": "x\n", "then": "echo broken; exit 3"}));
+        let (said, ok) = call(&ctx, "write", serde_json::json!({"path": "b.txt", "text": "x\n", "then": "echo broken && exit 3"}));
         assert!(ok && said.lines().next().unwrap().ends_with("; then exit code 3") && said.contains("broken"), "the change stays, the failure is told: {}", said);
         // the gate of outside text sees the command like any other `run`
         ctx.cfg["gates"] = serde_json::json!("dry");
-        let (said, _) = call(&ctx, "write", serde_json::json!({"path": "c.txt", "text": "x\n", "then": "sh c.txt; touch ran.txt"}));
+        let (said, _) = call(&ctx, "write", serde_json::json!({"path": "c.txt", "text": "x\n", "then": "sh c.txt && touch ran.txt"}));
         assert!(said.starts_with("done: ") && said.contains("; then DRY RUN. E:TaintedSink") && !dir.join("ran.txt").exists(), "{}", said);
         ctx.cfg["gates"] = serde_json::json!("off");
         // a refused change runs nothing, and the policy of `run` holds here too

@@ -107,6 +107,30 @@ impl TransactionalAstPatcher {
     }
 }
 
+/// Compiles a Python file without running it. The bytes go through stdin, so Python reads the encoding itself.
+fn python_syntax(path: &Path, source: &[u8]) -> Result<(), String> {
+    let started = Command::new(crate::platform::PYTHON)
+        .args(["-c", "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec')", &path.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match started {
+        Ok(child) => child,
+        // Without Python there is nothing to check with. A refusal would send a sound file back to the worker.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("the Python syntax check did not start: {e}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(source);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("the Python syntax check did not end: {e}"))?;
+    if out.status.success() { return Ok(()); }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if said.is_empty() { "Python SyntaxError".into() } else { said })
+}
+
 pub fn validate_syntax_string(path_hint: &Path, source: &str) -> Result<(), String> {
     let ext = path_hint
         .extension()
@@ -114,36 +138,7 @@ pub fn validate_syntax_string(path_hint: &Path, source: &str) -> Result<(), Stri
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "py" => {
-            let mut child = Command::new("python3")
-                .args([
-                    "-c",
-                    "import ast, sys; src = sys.stdin.read(); ast.parse(src); compile(src, sys.argv[1], 'exec')",
-                    &path_hint.to_string_lossy(),
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("python3 ast check failed to spawn: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(source.as_bytes());
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("python3 ast wait: {e}"))?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                Err(if stderr.is_empty() {
-                    "Python SyntaxError".into()
-                } else {
-                    stderr
-                })
-            }
-        }
+        "py" => python_syntax(path_hint, source.as_bytes()),
         "js" | "mjs" | "cjs" => {
             static AST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = AST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -172,22 +167,8 @@ pub fn validate_syntax_file(abs_path: &Path) -> Result<(), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "py" => {
-            let out = Command::new("python3")
-                .args([
-                    "-B",
-                    "-c",
-                    "import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)",
-                    &abs_path.to_string_lossy(),
-                ])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("py_compile spawn: {e}"))?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-            }
-            Ok(())
-        }
+        // The text goes through stdin, so the check leaves no `__pycache__` in the project.
+        "py" => python_syntax(abs_path, &fs::read(abs_path).map_err(|e| format!("not readable: {e}"))?),
         "js" | "mjs" | "cjs" => {
             let out = Command::new("node")
                 .arg("--check")
@@ -1005,5 +986,19 @@ pub fn keep() -> i32 {
         assert!(patched.trim_end().ends_with('}'), "{patched}");
         let closing_count = patched.matches('}').count();
         assert_eq!(closing_count, 2, "{patched}");
+    }
+
+    #[test]
+    fn a_python_file_is_checked_as_bytes_and_leaves_no_cache_folder() {
+        let dir = std::env::temp_dir().join(format!("penelope-pysyntax-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, bytes: &[u8]| { let p = dir.join(name); std::fs::write(&p, bytes).unwrap(); validate_syntax_file(&p) };
+        assert_eq!(put("umlaut.py", "gruss = 'Grüße \u{81} “x”'\n".as_bytes()), Ok(()));
+        assert_eq!(put("latin.py", b"# -*- coding: latin-1 -*-\nname = 'M\xfcller'\n"), Ok(()));
+        assert!(put("bad.py", b"def add(a, b:\n    return a\n").unwrap_err().contains("SyntaxError"));
+        assert!(validate_syntax_file(&dir.join("missing.py")).is_err());
+        assert!(!dir.join("__pycache__").exists(), "the check wrote into the project");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -317,13 +317,14 @@ fn own_check(root: &Path, files: &[(String, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut node: Vec<String> = Vec::new();
     for (path, _) in files.iter().filter(|(p, _)| is_test_path(p)) {
-        let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+        let quoted = crate::platform::shell_quote(path);
+        let python = crate::platform::PYTHON;
         match path.rsplit('.').next().unwrap_or("") {
             "py" => {
                 let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
                 let runs_itself = text.contains("__main__") || !text.contains("def test_");
-                parts.push(if text.contains("import pytest") || !runs_itself { format!("python3 -B -m pytest -q {}", quoted) }
-                    else { format!("python3 -B {}", quoted) });
+                parts.push(if text.contains("import pytest") || !runs_itself { format!("{} -B -m pytest -q {}", python, quoted) }
+                    else { format!("{} -B {}", python, quoted) });
             }
             "js" | "mjs" | "cjs" => node.push(quoted),
             _ => {}
@@ -603,7 +604,7 @@ mod tests {
         let fake = Fake::new(&["=== FILE add.py ===\ndef add(a, b):\n    return a + b\n=== END ===\n=== FILE test_add.py ===\nfrom add import add\nassert add(1, 2) == 3\n=== END ==="]);
         let o = run(&ctx, &fake, &dir, &build("add.py with a test")).unwrap();
         assert!(o.ok && o.calls == 1 && o.files.len() == 2, "{:?}", o);
-        assert!(o.check.contains("python3 -B 'test_add.py'"), "{}", o.check);
+        assert!(o.check.contains(&format!("{} -B {}", crate::platform::PYTHON, crate::platform::shell_quote("test_add.py"))), "{}", o.check);
         let said = report(&dir, "haiku", &o);
         assert!(said.starts_with("Built by haiku in 1 call") && said.contains("add.py (new, 2 lines)") && said.contains("passed"), "{}", said);
     }

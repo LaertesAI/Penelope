@@ -118,6 +118,9 @@ pub fn slash_path(rel: &std::path::Path) -> String {
     if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
 }
 
+/// The name of the Python command: the installer for Windows brings `python`, Linux and macOS have `python3`.
+pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 /// One word for the line of `shell`: single quotes for sh, double quotes for cmd.
 ///
 /// cmd keeps everything between double quotes as one word, so `&`, `|` and `>` inside lose their meaning. A double
