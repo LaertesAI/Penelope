@@ -797,8 +797,8 @@ const FILE_KEYS: &[&str] = &["name", "role", "thinking", "goal", "model", "langu
 /// the first line of the agent's memory file, because the registry holds no goal. `virtual_desktop: true` asks for a
 /// desktop; it is switched on only when `desktop` is true (`--desktop`) and the capacity test of this PC passes, and the
 /// answer says which happened. A file names MCP servers (`mcp`) only when `mcp` is true (`--mcp`) and every name is a
-/// configured server. An agent that exists is refused.
-pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> Result<String, String> {
+/// configured server. Vault sites (`vault_sites`) are taken only when `vault` is true (`--vault`). An agent that exists is refused.
+pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool, vault: bool) -> Result<String, String> {
     let file = if path.is_dir() { path.join("agent.json") } else { path.to_path_buf() };
     let text = fs::read_to_string(&file).map_err(|e| format!("NOT added. Cannot read {}: {}", file.display(), e))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("NOT added. {} is no JSON: {}", file.display(), e))?;
@@ -836,10 +836,15 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
             parts.push(format!("tools=\"{}\"", list.join(",")));
         }
     }
-    if let Some(arr) = v["vault_sites"].as_array() {
+    // Logins of the vault are the person's: a file from anywhere gets them only with `--vault`.
+    let sites: Vec<String> = v["vault_sites"].as_array().map(|l| l.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    if let Some(bad) = sites.iter().find(|s| vault && *s != "*" && !crate::vault::valid_slug(s)) {
+        return Err(format!("NOT added. {} is no valid vault site slug.", bad));
+    }
+    if let Some(arr) = v["mcp_blocked"].as_array() {
         let list: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
         if !list.is_empty() {
-            parts.push(format!("vault_sites=\"{}\"", list.join(",")));
+            parts.push(format!("mcp_blocked=\"{}\"", list.join(",")));
         }
     }
     for k in ["max_sub_agents", "max_parallel", "max_steps", "budget_eur"] {
@@ -869,7 +874,8 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
         }
         parts.push(format!("mcp=\"{}\"", list.join(",")));
     }
-    let spec = parse(&format!("${}({})", name, parts.join(",")))?;
+    let mut spec = parse(&format!("${}({})", name, parts.join(",")))?;
+    if vault { spec.vault_sites = sites.clone(); }
     let mail = v["mail_access"].as_str().unwrap_or("none").trim().to_lowercase();
     if !["none", "ask"].contains(&mail.as_str()) {
         return Err("NOT added. mail_access in a file is none or ask. Only the person sets allow, with the desktop app or the terminal interface.".to_string());
@@ -925,6 +931,9 @@ pub fn add_file(ctx: &Ctx, path: &std::path::Path, desktop: bool, mcp: bool) -> 
                 Err(e) => out.push_str(&format!("\nvirtual desktop: asked for, not switched on ({}). penelope agents desktop NAME on tries again.", e)),
             }
         }
+    }
+    if !vault && !sites.is_empty() {
+        out.push_str(&format!("\nThe vault sites of the file ({}) are dropped: add --vault to allow them.", sites.join(", ")));
     }
     Ok(out)
 }
@@ -2579,11 +2588,16 @@ pub(crate) fn claude_live(ctx: &Ctx, system: &str, text: &str, role: &'static st
     }
     let status = child.wait();
     let _ = reader.join();
+    // A stopped or broken turn has spent its tokens too: what the stream reported is booked.
+    let spent = || { crate::cost::record_claude(ctx, role, model["model"].as_str().unwrap_or(""), &stream.usage_so_far()); };
     if stopped {
+        spent();
         return Err("stopped".to_string());
     }
-    let v = stream.result().cloned().ok_or_else(|| format!("the claude command ended with {} and no result",
-        status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())))?;
+    let Some(v) = stream.result().cloned() else {
+        spent();
+        return Err(format!("the claude command ended with {} and no result", status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())));
+    };
     let (tokens_in, tokens_out, _) = crate::cost::record_claude(ctx, role, model["model"].as_str().unwrap_or(""), &v["usage"]);
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
@@ -3301,6 +3315,51 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_file_keeps_its_blocked_servers_and_takes_vault_sites_only_with_the_flag() {
+        let dir = std::env::temp_dir().join(format!("penelope-blob-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let add = |name: &str, vault: bool| {
+            let file = dir.join(format!("{name}.json"));
+            fs::write(&file, format!(r#"{{"name":"{name}","role":"worker","mcp_blocked":["slack"],"vault_sites":["*"]}}"#)).unwrap();
+            let said = super::add_file(&ctx, &file, false, false, vault).unwrap();
+            (said, super::load(&ctx, name).unwrap())
+        };
+        let (said, spec) = add("plain", false);
+        assert_eq!(spec.mcp_blocked, ["slack"]);
+        assert!(spec.vault_sites.is_empty() && said.contains("--vault"), "{said}");
+        let (said, spec) = add("trusted", true);
+        assert_eq!(spec.vault_sites, ["*"]);
+        assert!(!said.contains("--vault"), "{said}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_claude_turn_books_the_usage_the_stream_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penelope-stopped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".penelope")).unwrap();
+        let script = dir.join("claude");
+        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}],\"usage\":{\"input_tokens\":700,\"cache_read_input_tokens\":50,\"output_tokens\":30}}}'\nsleep 20\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["claude"] = json!({"command": script.to_string_lossy()});
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let out = super::claude_live(&ctx, "s", "t", "worker", &json!({"model": "haiku"}), Some(&cancel), &mut |ev| {
+            if matches!(ev, crate::backend::Event::Usage { .. }) { cancel.store(true, std::sync::atomic::Ordering::SeqCst); }
+        });
+        assert_eq!(out.err().as_deref(), Some("stopped"));
+        let usage = fs::read_to_string(dir.join(".penelope/usage.json")).unwrap_or_default();
+        let usage: Value = serde_json::from_str(&usage).unwrap_or_default();
+        let row = usage["models"].as_object().and_then(|m| m.values().next()).cloned().unwrap_or_default();
+        assert_eq!((row["in"].as_u64(), row["out"].as_u64(), row["cache_read"].as_u64()), (Some(700), Some(30), Some(50)), "{usage}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn seed_stores_the_five_defaults_once_and_never_again() {
         let ctx = temp_ctx("seed-once");
         super::seed_defaults(&ctx);
@@ -3386,7 +3445,7 @@ mod tests {
             assert!(!super::has_model_override(&ctx, "eva"), "nothing stored for {}", body);
             let file = std::env::temp_dir().join(format!("penelope-exfil-file-{}.json", std::process::id()));
             std::fs::write(&file, serde_json::json!({"name": "fay", "role": "lead", "model": setting}).to_string()).unwrap();
-            let err = super::add_file(&ctx, &file, false, false).unwrap_err();
+            let err = super::add_file(&ctx, &file, false, false, false).unwrap_err();
             assert!(err.contains("NOT added"), "{} {}", body, err);
             assert!(super::entry(&ctx, "fay").is_none(), "{}", body);
         }
@@ -3463,23 +3522,23 @@ mod tests {
         let ctx = crate::config::load(&dir.join(".penelope"));
         let write = |name: &str, body: &str| { let p = dir.join(name); std::fs::write(&p, body).unwrap(); p };
         let ok = write("a.json", r#"{"name": "rev", "role": "judge", "goal": "Review the repo.", "budget_eur": 0.5, "verify": false, "mail_access": "ask", "virtual_desktop": true}"#);
-        let out = super::add_file(&ctx, &ok, false, false).unwrap();
+        let out = super::add_file(&ctx, &ok, false, false, false).unwrap();
         assert!(out.contains("added $rev") && out.contains("not switched on"), "{}", out);
         let e = super::entry(&ctx, "rev").unwrap();
         assert_eq!((e["role"].as_str(), e["mail_access"].as_str(), e["virtual_desktop"].as_bool(), e["created_by"].as_str()), (Some("judge"), Some("ask"), Some(false), Some("person")));
         assert!(crate::agentchat::memory_of(&ctx, "rev").contains("Review the repo."));
-        assert!(super::add_file(&ctx, &ok, false, false).unwrap_err().contains("exists"));
+        assert!(super::add_file(&ctx, &ok, false, false, false).unwrap_err().contains("exists"));
         for (body, word) in [(r#"{"name": "x1", "role": "lead", "mail_access": "allow"}"#, "mail_access"), (r#"{"name": "x2", "role": "lead", "allowed_apps": ["terminal"]}"#, "allowed_apps"),
                              (r#"{"name": "x3", "role": "lead", "user_desktop": true}"#, "Unknown key"), (r#"{"name": "x4"}"#, "role is required"),
                              (r#"{"name": "x5", "role": "lead", "mcp": ["docs"]}"#, "--mcp"), (r#"{"name": "x6", "role": "lead", "max_steps": "4\",role=\"worker"}"#, "is a number"), ("[1]", "one JSON object")] {
-            let err = super::add_file(&ctx, &write("b.json", body), false, false).unwrap_err();
+            let err = super::add_file(&ctx, &write("b.json", body), false, false, false).unwrap_err();
             assert!(err.contains(word), "{} {}", body, err);
         }
         // with --mcp a name must be a configured server, and a quote in a name is no name
         let m = write("m.json", r#"{"name": "x7", "role": "lead", "mcp": ["ghost"]}"#);
-        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("No MCP server named"));
+        assert!(super::add_file(&ctx, &m, false, true, false).unwrap_err().contains("No MCP server named"));
         let m = write("m2.json", r#"{"name": "x8", "role": "lead", "mcp": ["a\",role=\"worker"]}"#);
-        assert!(super::add_file(&ctx, &m, false, true).unwrap_err().contains("no MCP server name"));
+        assert!(super::add_file(&ctx, &m, false, true, false).unwrap_err().contains("no MCP server name"));
         assert!(super::entry(&ctx, "x1").is_none() && super::entry(&ctx, "x3").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4250,7 +4309,7 @@ mod tests {
             "vault_sites": ["x-renelaertes"],
             "mail_access": "none"
         }"#).unwrap();
-        let added = add_file(&ctx, &file, false, false).expect("add_file should accept web-pilot agent.json");
+        let added = add_file(&ctx, &file, false, false, true).expect("add_file should accept web-pilot agent.json");
         assert!(added.contains("web-pilot"), "{added}");
         let loaded = load(&ctx, "web-pilot").expect("load should return saved Spec");
         assert_eq!(loaded.budget_period, "daily");

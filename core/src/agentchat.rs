@@ -2305,7 +2305,7 @@ mod tests {
         let ctx = crate::config::load(&dir.join(".penelope"));
         let file = dir.join("agent.json");
         std::fs::write(&file, r#"{"name": "waiter", "role": "worker", "browser_show": false}"#).unwrap();
-        crate::agents::add_file(&ctx, &file, false, false).unwrap();
+        crate::agents::add_file(&ctx, &file, false, false, false).unwrap();
         assert!(!crate::agents::browser_show_of(&ctx, "waiter"));
         assert!(super::waiting_for_human(&ctx).is_empty());
         assert!(super::resume_after_human(&ctx, "waiter").unwrap_err().contains("does not wait"));
@@ -3132,17 +3132,17 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let f = dir.join("agent.json");
         fs::write(&f, r#"{"name": "fia", "role": "lead", "model": {"provider": "openai", "model": "gpt-5.6-luna"}, "effort": "max"}"#).unwrap();
-        crate::agents::add_file(&ctx, &f, false, false).unwrap();
+        crate::agents::add_file(&ctx, &f, false, false, false).unwrap();
         let e = crate::agents::entry(&ctx, "fia").unwrap();
         assert_eq!(e["model_cfg"]["model"], "gpt-5.6-luna");
         assert_eq!(e["effort"], "max");
         // an address in a file is the person's: the file is refused, even for a local server
         fs::write(&f, r#"{"name": "fic", "role": "lead", "model": {"kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3:8b"}}"#).unwrap();
-        assert!(crate::agents::add_file(&ctx, &f, false, false).unwrap_err().contains("person's"));
+        assert!(crate::agents::add_file(&ctx, &f, false, false, false).unwrap_err().contains("person's"));
         assert!(crate::agents::entry(&ctx, "fic").is_none());
         fs::write(&f, r#"{"name": "fib", "role": "lead", "effort": "turbo", "model": "weak"}"#).unwrap();
         // a slot name works in a file; a level the model does not accept is refused
-        let err = crate::agents::add_file(&ctx, &f, false, false).unwrap_err();
+        let err = crate::agents::add_file(&ctx, &f, false, false, false).unwrap_err();
         assert!(err.contains("effort"), "{err}");
         assert!(crate::agents::entry(&ctx, "fib").is_none());
     }

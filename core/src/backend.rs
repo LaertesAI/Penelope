@@ -676,6 +676,10 @@ impl ClaudeStream {
     pub(crate) fn feed(&mut self, v: &Value, on: &mut dyn FnMut(Event)) {
         self.0.feed(v, on)
     }
+    /// The tokens of the messages so far, in the shape of the `usage` of a `result` line.
+    pub(crate) fn usage_so_far(&self) -> Value {
+        json!({"input_tokens": self.0.step_in, "output_tokens": self.0.step_out, "cache_read_input_tokens": self.0.step_cached})
+    }
     /// The final `result` line, once the run sent it.
     pub(crate) fn result(&self) -> Option<&Value> {
         self.0.result.as_ref()
