@@ -562,6 +562,12 @@ pub fn adopt_plain_state(folder: &Path) -> usize {
         if let Some(parent) = to.parent() { let _ = std::fs::create_dir_all(parent); }
         let _ = std::fs::copy(&from, &to);
     };
+    // The memory of the project: only with its index beside the notes, the way Penelope writes it.
+    if folder.join("memory/index.db").is_file() {
+        names.extend(["index.db", "blob-reflections.json", "journal.json", "map.json", "paths.json", "uses.json"].map(|n| format!("memory/{}", n)));
+        let notes = std::fs::read_dir(folder.join("memory/notes")).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+        names.extend(notes.filter(|n| n.ends_with(".md")).map(|n| format!("memory/notes/{}", n)));
+    }
     names.iter().for_each(|n| copy(n));
     copy("sessions.json");          // last: this file says that the folder was adopted
     if state.join("sessions.json").exists() { ids.len() } else { 0 }
@@ -665,7 +671,11 @@ mod state_dir_tests {
         std::fs::write(dir.join("sessions/api-1.json"), "[]").unwrap();
         std::fs::write(dir.join("sessions/yoga.txt"), "mine").unwrap();
         std::fs::write(dir.join("config.json"), r#"{"port": 80}"#).unwrap();
+        std::fs::create_dir_all(dir.join("memory/notes")).unwrap();
+        std::fs::write(dir.join("memory/index.db"), "db").unwrap();
+        std::fs::write(dir.join("memory/notes/a-note.md"), "a note").unwrap();
         assert_eq!(adopt_plain_state(&dir), 1);
+        assert_eq!(std::fs::read_to_string(dir.join(".penelope/memory/notes/a-note.md")).unwrap(), "a note");
         let state = dir.join(".penelope");
         assert!(state.join("sessions/api-1.json").exists() && state.join("sessions.json").exists());
         assert!(!state.join("config.json").exists() && !state.join("sessions/yoga.txt").exists());

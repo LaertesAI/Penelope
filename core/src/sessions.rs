@@ -68,11 +68,13 @@ fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
 
 /// `in` counts new input, `cached` the cache reads. Until 25.12.2026 `in` held both for every provider but the claude
 /// command, so one session showed 12.6 million tokens in one place and 0.2 million in the other. An entry of that time
-/// has no `in_new`; it held both when `in` is at least as large as `cached`.
+/// has no `in_new`; it held both when `in` is at least as large as `cached`. Chats of the claude command (their ids do
+/// not start with `api-`) always counted apart.
 fn count_new_input(entry: &mut Value) {
     if entry["in_new"] == json!(true) || !entry.is_object() { return; }
+    let endpoint = entry["id"].as_str().is_some_and(|id| id.starts_with("api-"));
     if let (Some(all), Some(cached)) = (entry["in"].as_u64(), entry["cached"].as_u64()) {
-        if cached > 0 && all >= cached { entry["in"] = json!(all - cached); }
+        if endpoint && cached > 0 && all >= cached { entry["in"] = json!(all - cached); }
     }
     entry["in_new"] = json!(true);
 }
@@ -837,15 +839,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let ctx = Ctx { root: dir.clone(), cfg: crate::config::default_config() };
         fs::write(dir.join("sessions.json"), json!([
-            {"id": "deepseek", "started": 1, "in": 12_614_491, "cached": 12_436_928, "out": 68_039},
-            {"id": "claude", "started": 2, "in": 5_000, "cached": 900_000, "out": 10},
+            {"id": "api-deepseek", "started": 1, "in": 12_614_491, "cached": 12_436_928, "out": 68_039},
+            {"id": "claude", "started": 2, "in": 20_000, "cached": 15_000, "out": 10},
         ]).to_string()).unwrap();
         let of = |id: &str| all(&ctx).into_iter().find(|s| s["id"] == id).unwrap()["in"].as_u64().unwrap();
-        assert_eq!((of("deepseek"), of("claude")), (177_563, 5_000));
+        assert_eq!((of("api-deepseek"), of("claude")), (177_563, 20_000));
         // A write keeps the corrected number, and a new entry with little cache is left alone.
-        record(&ctx, "fresh", "a task", 1, (50_000, 5)).unwrap();
-        set_usage(&ctx, "fresh", 0, Some(20_000)).unwrap();
-        assert_eq!((of("deepseek"), of("claude"), of("fresh")), (177_563, 5_000, 50_000));
+        record(&ctx, "api-fresh", "a task", 1, (50_000, 5)).unwrap();
+        set_usage(&ctx, "api-fresh", 0, Some(20_000)).unwrap();
+        assert_eq!((of("api-deepseek"), of("claude"), of("api-fresh")), (177_563, 20_000, 50_000));
         let _ = fs::remove_dir_all(&dir);
     }
 

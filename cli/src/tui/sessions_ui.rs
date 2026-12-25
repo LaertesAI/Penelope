@@ -87,7 +87,7 @@ impl App {
                 self.streaming = false;
                 self.thinking.clear();
                 self.items.clear();
-                let mut fresh = super::person_chat();
+                let mut fresh = super::next_chat();
                 fresh.mode = self.mode.clone();
                 self.chat = Some(fresh);
                 self.session_id = None;
