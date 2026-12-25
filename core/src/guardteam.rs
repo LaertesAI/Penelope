@@ -361,7 +361,7 @@ fn sandbox_available() -> bool {
 
 /// One check command. In bubblewrap: no network, a read-only root, only `work` writable, the folders with keys hidden
 /// and an environment without them.
-fn run_one(host: &dyn Host, work: &Path, dir: &Path, command: &[String], sandbox: bool) -> Result<(bool, String), String> {
+fn run_one(host: &dyn Host, work: &Path, dir: &Path, command: &[String], sandbox: bool) -> Result<Ran, String> {
     let pen = work.join("home-penelope");
     let _ = fs::create_dir_all(&pen);
     let _ = fs::create_dir_all(work.join("target"));
@@ -408,7 +408,20 @@ fn run_one(host: &dyn Host, work: &Path, dir: &Path, command: &[String], sandbox
     let all = format!("{}\n{}", x.out, x.err);
     let line = all.lines().find(|l| l.starts_with("error") || l.contains("FAILED") || l.starts_with("not ok") || l.starts_with("✖"))
         .or_else(|| all.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("").chars().take(160).collect();
-    Ok((x.code == 0, line))
+    // The names of the failed tests (cargo, node): a test that failed before is not a new break.
+    let failed = all.lines().filter_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")).or_else(|| l.strip_prefix("---- ").and_then(|r| r.strip_suffix(" stdout ----")))
+            .or_else(|| l.strip_prefix("✖ ").map(|r| r.split(" (").next().unwrap_or(r)))
+            .map(String::from)
+    }).collect();
+    Ok(Ran { ok: x.code == 0, line, failed })
+}
+
+struct Ran {
+    ok: bool,
+    line: String,
+    failed: std::collections::BTreeSet<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -559,8 +572,9 @@ fn chat_text(full: &str) -> String {
 
 /// Where the clone of one repository lives. Outside every folder a model may write.
 fn work_dir(ctx: &Ctx, repo: &str) -> PathBuf {
-    let base = match ctx.cfg["_guard_home"].as_str() {
-        Some(p) => PathBuf::from(p),
+    // The environment variable is for tests and trial runs; a model may not start `penelope agents` at all.
+    let base = match ctx.cfg["_guard_home"].as_str().map(PathBuf::from).or_else(|| std::env::var_os("PENELOPE_GUARD_DIR").map(PathBuf::from)) {
+        Some(p) => p,
         None => crate::platform::penelope_home().join("blob-guard"),
     };
     let key = crate::brief::sha256_hex(format!("{}\n{}", ctx.root.display(), repo).as_bytes());
@@ -650,17 +664,25 @@ pub fn check_states(host: &dyn Host, ctx: &Ctx, ask: &Ask, cancel: &AtomicBool) 
             }
             let shown = if ask.custom.is_empty() { command.join(" ") } else { ask.custom.to_string() };
             checkout(host, &dir, &head)?;
-            let (ok, line) = run_one(host, &work, &dir, command, sandbox)?;
-            if ok {
+            let now = run_one(host, &work, &dir, command, sandbox)?;
+            if now.ok {
                 notes.push(pick(lang, format!("Passed: {shown}"), format!("Bestanden: {shown}"), format!("Superado: {shown}")));
                 continue;
             }
             checkout(host, &dir, &base)?;
-            let (base_ok, _) = run_one(host, &work, &dir, command, sandbox)?;
-            let (severity, text) = if base_ok {
-                (Severity::Breaking, pick(lang, format!("{shown} fails, it passed before: {line}"), format!("{shown} scheitert, vorher bestanden: {line}"), format!("{shown} falla, antes pasaba: {line}")))
+            let before = run_one(host, &work, &dir, command, sandbox)?;
+            let new: Vec<&str> = now.failed.difference(&before.failed).map(String::as_str).take(3).collect();
+            // Without test names (a compile error) only the exit of the base tells old from new.
+            if !before.ok && new.is_empty() && !before.failed.is_empty() {
+                let n = now.failed.len();
+                notes.push(pick(lang, format!("No new failure: {shown} ({n} test(s) failed before too)"), format!("Kein neuer Fehlschlag: {shown} ({n} Test(s) scheiterten schon vorher)"), format!("Sin fallos nuevos: {shown} ({n} prueba(s) ya fallaban)")));
+                continue;
+            }
+            let what = if new.is_empty() { now.line.clone() } else { new.join(", ") };
+            let (severity, text) = if before.ok || !new.is_empty() {
+                (Severity::Breaking, pick(lang, format!("{shown} has a new failure: {what}"), format!("{shown} hat einen neuen Fehlschlag: {what}"), format!("{shown} tiene un fallo nuevo: {what}")))
             } else {
-                (Severity::Attention, pick(lang, format!("{shown} fails before and after: {line}"), format!("{shown} scheitert vorher und nachher: {line}"), format!("{shown} falla antes y después: {line}")))
+                (Severity::Attention, pick(lang, format!("{shown} fails before and after: {what}"), format!("{shown} scheitert vorher und nachher: {what}"), format!("{shown} falla antes y después: {what}")))
             };
             found.push(Finding { role: Role::Breaking, severity, key: format!("check {shown}"), file: "tests".into(), line: 0, text, weakened: false });
         }

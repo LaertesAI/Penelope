@@ -54,7 +54,8 @@ growths add up against the accepted version until you accept them: `penelope age
 Run for new commits of the watched branch, not for pull request heads (nobody reviewed that code). Fixed commands:
 `cargo test --offline` for the changed crates, `node --test ui/*.test.js`, `node scripts/check-locales.mjs`. `--check CMD`
 replaces them. On Linux they run in bubblewrap: no network, read-only file system, key folders hidden. Without
-bubblewrap only your own `--check` command runs. A command that fails now and passed before is `breaking`.
+bubblewrap only your own `--check` command runs. A test that fails now and passed before is `breaking`. Tests that
+failed before and fail again are one note in the report. The clones and build folders take about 1 GB per Rust repository.
 
 ## Commands
 
