@@ -3020,7 +3020,7 @@ fn suggest_command(input: &str) -> Option<&'static str> {
 /// `penelope mod ...`: the same verbs as `/mod` in the interface. `on` checks the whole mod (manifest, colours, keys)
 /// before it remembers the name, so a broken mod leaves the old look; the interface applies it when it starts.
 fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
-    const VERBS: &str = "list, new TEXT, on NAME, off, remove NAME, show, components";
+    const VERBS: &str = "list, new NAME, on NAME, off [NAME], remove NAME, show, components";
     let verb = args.first().map(String::as_str).unwrap_or("list");
     let arg = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
     let arg = arg.trim();
@@ -3039,6 +3039,11 @@ fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
                                   module.theme.len(), if module.theme.len() == 1 { "" } else { "s" }, module.keys.len(), if module.keys.len() == 1 { "" } else { "s" });
             for warning in &module.warnings { out.push_str(&format!("  ! {}\n", warning)); }
             Ok(out)
+        }
+        // a code mod is named; without a name the look mod goes off
+        "off" if !arg.is_empty() && mods::open(ctx, arg).is_ok_and(|m| m.main.is_some()) => {
+            penelope_core::modhost::disable(ctx, arg)?;
+            Ok(format!("mod {} off", arg))
         }
         "off" => match mods::active(ctx) {
             Some(name) => {
