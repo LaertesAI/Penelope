@@ -2006,6 +2006,10 @@ fn input_extra(args: &Value, mut body: Value) -> Value {
     body
 }
 
+/// The actions of the `screen` tool, in the order of its description.
+const ACTIONS: [&str; 23] = ["open", "snapshot", "click", "type", "insert_text", "upload", "fill_secret", "origin", "wait_human", "select", "key", "scroll",
+    "zoom", "zoom_dirty", "image", "video", "watch", "desktop", "desktop_click", "confirm", "launch", "call", "tools"];
+
 /// The ScreenCodec tools that a raw `call` may use: they look and change nothing.
 const READ_ONLY_TOOLS: [&str; 6] = ["screen", "zoom", "zoom_dirty", "image", "desktop_watch", "video"];
 
@@ -2701,8 +2705,15 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             // Every tool that acts (open, click, type, select, key, scroll, desktop, desktop_click, confirm) has a typed
             // action that carries the release and the confirm gate. The raw call reads only.
             if !READ_ONLY_TOOLS.contains(&tool) {
-                return Err(format!("NOT done. A raw call may use only the read-only tools {}. Use the action {} of the screen tool, not a raw call: \
-                                    the release of the cursor and the confirm gate apply there.", READ_ONLY_TOOLS.join(", "), tool));
+                // Name an action that exists: a model sent to the action `screenshot` was refused there again.
+                let action = crate::eurykleia::screen_synonym(tool).unwrap_or(tool);
+                return Err(if ACTIONS.contains(&action) {
+                    format!("NOT done. Use the action {} of the screen tool, not a raw call: the release of the cursor and the confirm gate apply there. \
+                             A raw call may use only the read-only tools {}.", action, READ_ONLY_TOOLS.join(", "))
+                } else {
+                    format!("NOT done. ScreenCodec has no tool {}. A raw call may use only the read-only tools {}; every other step is an action: {}.",
+                            if tool.is_empty() { "(none named)" } else { tool }, READ_ONLY_TOOLS.join(", "), ACTIONS.join(", "))
+                });
             }
             let arguments = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
             if tool == "desktop_watch" {
@@ -2713,7 +2724,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             call(ctx, tool, arguments)
         }
-        other => Err(format!("NOT done. action {} is none of open, snapshot, click, type, insert_text, upload, fill_secret, origin, wait_human, select, key, scroll, zoom, zoom_dirty, image, video, watch, desktop, desktop_click, confirm, launch, call, tools.", if other.is_empty() { "(none)" } else { other })),
+        other => Err(format!("NOT done. action {} is none of {}.", if other.is_empty() { "(none)" } else { other }, ACTIONS.join(", "))),
     }
 }
 
@@ -3531,6 +3542,23 @@ for line in sys.stdin:
         assert_eq!(stats["screen"]["snapshot"]["default"]["chars"], json!(10));
         assert_eq!(stats["screen"]["click"]["lean"]["calls"], json!(1));
         assert_eq!(stats["screen"]["click"]["lean"]["chars"], json!(11));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run of 25.12.: the refusal of a raw call named the action `screenshot`, which the tool does not have.
+    #[test]
+    fn a_refused_raw_call_names_an_action_that_exists() {
+        let dir = std::env::temp_dir().join(format!("penelope-raw-call-{}", std::process::id()));
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let ask = |name: &str| tool_inner(&ctx, &json!({"action": "call", "tool": name}), &Actor::agent("raw-call", None)).unwrap_err();
+        assert!(ask("screenshot").contains("Use the action snapshot of"), "{}", ask("screenshot"));
+        assert!(ask("click").contains("Use the action click of"), "{}", ask("click"));
+        assert!(ask("teleport").contains("has no tool teleport"), "{}", ask("teleport"));
+        let schema: Value = serde_json::from_str(crate::spec::TOOLS.iter().find(|t| t.name == "screen").unwrap().schema).unwrap();
+        let told: Vec<&str> = schema["properties"]["action"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(told, ACTIONS, "the schema and the refusals name the same actions");
+        let fixed = crate::eurykleia::guard_and_repair(&ctx, "screen", &json!({"action": "screenshot"})).unwrap().0.unwrap();
+        assert_eq!(fixed["action"], "snapshot");
         let _ = fs::remove_dir_all(&dir);
     }
 

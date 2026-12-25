@@ -201,7 +201,7 @@ pub fn read(ctx: &Ctx, path: &str, offset: usize, limit: usize, cwd: &str) -> St
     }
     let bytes = match fs::read(&p) {
         Ok(b) => b,
-        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, blob_missing_file_hint()),
+        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, missing_file_hint(ctx, &p, &e)),
     };
     if crate::pdf::is_pdf(&p, &bytes) {
         let res = match crate::pdf::read_and_redact_bytes(ctx, &bytes) {
@@ -881,6 +881,38 @@ pub fn blob_missing_file_hint() -> String {
     )
 }
 
+/// Where a file of this name lies in the project, so a wrong folder costs no search of its own. The look takes at most
+/// 150 ms; "no file" is said only after a complete look.
+fn missing_file_hint(ctx: &Ctx, p: &Path, e: &std::io::Error) -> String {
+    if active_blob_scope().is_some() || e.kind() != std::io::ErrorKind::NotFound {
+        return blob_missing_file_hint();
+    }
+    let Some(name) = p.file_name() else { return String::new() };
+    let root = crate::config::workspace_root(ctx);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    let mut folders = std::collections::VecDeque::from([root.clone()]);
+    let mut hits: Vec<String> = Vec::new();
+    while let Some(dir) = folders.pop_front() {
+        if hits.len() == 3 { break; }
+        if std::time::Instant::now() > until {
+            if hits.is_empty() { return String::new(); }
+            break;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !SKIP.contains(&entry.file_name().to_string_lossy().as_ref()) && !crate::protect::is_handle_dir(&path) { folders.push_back(path); }
+            } else if kind.is_file() && entry.file_name() == name && hits.len() < 3 && !crate::mcpauth::is_secret_path(&path)
+                && crate::protect::path_refusal(ctx, &path).is_none() {
+                hits.push(show(&path));
+            }
+        }
+    }
+    if hits.is_empty() { format!(" No file named {} is in {}.", name.to_string_lossy(), show(&root)) }
+    else { format!(" Files of this name: {}", hits.join(", ")) }
+}
+
 fn is_eval_interpreter(cmd: &str) -> bool {
     let base = Path::new(cmd)
         .file_name()
@@ -1326,7 +1358,7 @@ pub fn edit(ctx: &Ctx, path: &str, replacements: &[Replacement], cwd: &str) -> S
     }
     let raw = match fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, blob_missing_file_hint()),
+        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, missing_file_hint(ctx, &p, &e)),
     };
     if replacements.is_empty() {
         return "nothing to do: give old and new, or a list edits with old and new per entry".to_string();
@@ -1968,7 +2000,7 @@ pub fn outline(ctx: &Ctx, path: &str, cwd: &str) -> String {
     }
     let text = match fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, blob_missing_file_hint()),
+        Err(e) => return format!("cannot read {}: {}{}", show(&p), e, missing_file_hint(ctx, &p, &e)),
     };
     let markdown = matches!(p.extension().and_then(|e| e.to_str()), Some("md") | Some("markdown") | Some("txt"));
     let hits: Vec<String> = text.lines().enumerate().filter(|(_, l)| {
@@ -2102,6 +2134,26 @@ mod tests {
 
     fn one(old: &str, new: &str) -> Vec<Replacement> {
         vec![(old.to_string(), new.to_string(), false)]
+    }
+
+    #[test]
+    fn a_missing_file_names_the_place_of_its_namesake() {
+        let dir = std::env::temp_dir().join(format!("penelope-missing-hint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("app/src")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        fs::write(dir.join("app/src/audit.rs"), "one\n").unwrap();
+        fs::write(dir.join("node_modules/x/only-here.js"), "one\n").unwrap();
+        let mut ctx = crate::config::load(&dir.join(".penelope"));
+        ctx.cfg["_project_dir"] = serde_json::json!(dir.display().to_string());
+        let at = |p: &str| dir.join(p).display().to_string();
+        let said = read(&ctx, &at("core/src/audit.rs"), 0, 0, "");
+        assert!(said.starts_with("cannot read") && said.contains("Files of this name:") && said.contains("app/src/audit.rs"), "{}", said);
+        let said = read(&ctx, &at("only-here.js"), 0, 0, "");
+        assert!(said.contains("No file named only-here.js"), "installed packages are no project files: {}", said);
+        let said = edit(&ctx, &at("core/src/audit.rs"), &[("one".to_string(), "two".to_string(), false)], "");
+        assert!(said.contains("app/src/audit.rs"), "{}", said);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -531,6 +531,13 @@ pub fn state_dir(root: &Path) -> PathBuf {
     }
 }
 
+/// The state folder of a project folder the person chose: always its `.penelope`. `state_dir` takes a folder without
+/// `.git` and without `.penelope` for the state folder itself, so sessions, settings and counters landed between the
+/// files of a plain project folder, and every file there counted as state: pictures of the project could not be read.
+pub fn project_state(folder: &Path) -> PathBuf {
+    if folder.file_name().map(|n| n == ".penelope").unwrap_or(false) { folder.to_path_buf() } else { folder.join(".penelope") }
+}
+
 /// Merges the saved settings over the defaults, one level deeper for objects. A new setting reaches an old folder
 /// without dropping the settings of the person; a value of the person always wins.
 fn merge(base: &mut Value, user: Value) {
@@ -606,6 +613,15 @@ mod state_dir_tests {
         let _ = fs::remove_dir_all(&plain);
         assert_eq!(load(&plain).root, plain);
         assert_eq!(state_dir(&dir.join(".penelope")), dir.join(".penelope"));
+        // A folder the person chose is a project, with or without git.
+        let chosen = std::env::temp_dir().join(format!("penelope-state-chosen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&chosen);
+        fs::create_dir_all(&chosen).unwrap();
+        assert_eq!(load(&project_state(&chosen)).root, chosen.join(".penelope"));
+        let names: Vec<_> = fs::read_dir(&chosen).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(".penelope")], "nothing between the project files");
+        assert_eq!(project_state(&chosen.join(".penelope")), chosen.join(".penelope"));
+        let _ = fs::remove_dir_all(&chosen);
     }
 
     #[test]
