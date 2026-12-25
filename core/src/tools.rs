@@ -2770,8 +2770,11 @@ pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value>
     out
 }
 
-/// Reads the persisted plan items from `.penelope/plan.json`.
+/// The plan of this chat, else the last plan of the project from `.penelope/plan.json`.
 pub fn read_plan_items(ctx: &Ctx) -> Vec<serde_json::Value> {
+    if let Some(own) = crate::plan::flat_of_chat(ctx) {
+        return own;
+    }
     fs::read_to_string(ctx.root.join("plan.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())

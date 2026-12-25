@@ -88,8 +88,55 @@ fn weight(size: &str) -> u32 {
     match size { "S" => 1, "L" => 8, _ => 3 }
 }
 
+/// A session id as a file name.
+fn clean(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(120).collect()
+}
+
+/// The chat this call belongs to. A sub-session has a plan of its own, so the chat that only lends its grants does not
+/// count. Empty when nobody named one: the terminal command, an outside MCP client, the first turn of the `claude` command.
+fn chat_of(ctx: &Ctx) -> String {
+    let own = ctx.cfg["_session"].as_str().unwrap_or("").to_string();
+    let live = || Some(crate::gates::live_session()).filter(|s| !s.is_empty());
+    let env = || std::env::var("PENELOPE_SESSION").ok();
+    clean(&Some(own).filter(|s| !s.is_empty()).or_else(live).or_else(env).unwrap_or_default())
+}
+
+/// Every chat has its own plan. With one file for the project a new chat began with the done steps of an old one, and two
+/// chats at the same time wrote into each other's plan.
+fn file_of(ctx: &Ctx, chat: &str) -> std::path::PathBuf {
+    if chat.is_empty() { ctx.root.join("plan-steps.json") } else { ctx.root.join("plans").join(format!("{}.json", chat)) }
+}
+
 fn path(ctx: &Ctx) -> std::path::PathBuf {
-    ctx.root.join("plan-steps.json")
+    file_of(ctx, &chat_of(ctx))
+}
+
+/// The chat goes on under another session id: its plan moves with it.
+pub fn carry(ctx: &Ctx, old: &str, new: &str) {
+    let (old, new) = (clean(old), clean(new));
+    if !old.is_empty() && !new.is_empty() && old != new {
+        let to = file_of(ctx, &new);
+        if !to.exists() { let _ = fs::rename(file_of(ctx, &old), to); }
+    }
+}
+
+/// The first turn of the `claude` command learns its session id only at the end. A plan written since `began` is its own.
+pub fn adopt(ctx: &Ctx, new: &str, began: std::time::SystemTime) {
+    let (from, to) = (file_of(ctx, ""), file_of(ctx, &clean(new)));
+    let fresh = from.metadata().and_then(|m| m.modified()).map(|t| t >= began).unwrap_or(false);
+    if from != to && fresh && !to.exists() {
+        if let Some(dir) = to.parent() { let _ = fs::create_dir_all(dir); }
+        let _ = fs::rename(from, to);
+    }
+}
+
+/// Plans of chats that nobody touched for 30 days go away.
+fn sweep(dir: &std::path::Path) {
+    let old = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 30 * 86_400).unwrap_or(false);
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().map(|x| x == "json").unwrap_or(false) && old(&e.path()) { let _ = fs::remove_file(e.path()); }
+    }
 }
 
 /// The stored steps. None when the plan was cleared: the terminal and `plan` with an empty list remove `plan.json`, and
@@ -105,12 +152,25 @@ pub fn load(ctx: &Ctx) -> Option<Vec<Step>> {
 }
 
 fn save(ctx: &Ctx, steps: &[Step]) {
-    let _ = fs::create_dir_all(&ctx.root);
+    let file = path(ctx);
+    if let Some(dir) = file.parent() {
+        let _ = fs::create_dir_all(dir);
+        if !file.exists() && dir.ends_with("plans") { sweep(dir); }
+    }
     let body = json!({"steps": steps.iter().map(Step::to_json).collect::<Vec<_>>()});
-    let _ = crate::fslock::write_atomic(&path(ctx), serde_json::to_string_pretty(&body).unwrap().as_bytes());
+    let _ = crate::fslock::write_atomic(&file, serde_json::to_string_pretty(&body).unwrap().as_bytes());
     // The flat list for the side panel and the terminal.
-    let items: Vec<Value> = steps.iter().map(|s| json!({"text": format!("{}: {}", s.id, s.goal), "state": s.state})).collect();
+    let items = flat(steps);
     let _ = crate::fslock::write_atomic(&ctx.root.join("plan.json"), serde_json::to_string_pretty(&items).unwrap().as_bytes());
+}
+
+fn flat(steps: &[Step]) -> Vec<Value> {
+    steps.iter().map(|s| json!({"text": format!("{}: {}", s.id, s.goal), "state": s.state})).collect()
+}
+
+/// The steps of this chat as the flat list of the side panel. None when this chat has no plan with steps.
+pub fn flat_of_chat(ctx: &Ctx) -> Option<Vec<Value>> {
+    if chat_of(ctx).is_empty() { None } else { load(ctx).map(|s| flat(&s)) }
 }
 
 /// Waves of the plan: wave 1 holds the steps without needs, wave n the steps whose needs all sit in earlier waves.
@@ -560,6 +620,32 @@ mod tests {
         assert!(compact_note(&c).contains("1/4 done") && compact_note(&c).contains("ready: b,c"), "{}", compact_note(&c));
         fs::remove_file(c.root.join("plan.json")).unwrap();
         assert!(load(&c).is_none() && compact_note(&c).is_empty());
+    }
+
+    #[test]
+    fn a_new_chat_starts_its_plan_from_zero_and_two_chats_do_not_mix() {
+        let one = Ctx { cfg: json!({"_session": "api-1"}), ..ctx("chats") };
+        let two = Ctx { cfg: json!({"_session": "api-2"}), root: one.root.clone() };
+        tool(&one, &big());
+        tool(&one, &json!({"set": [{"id": "a", "state": "done"}]}));
+        assert!(compact_note(&two).is_empty(), "the plan of another chat is no context of this one");
+        assert!(tool(&two, &json!({"set": [{"id": "a", "state": "done"}]})).starts_with("NOT changed. No plan on file"));
+        assert!(tool(&two, &big()).contains("0/4 done"), "the same ids in a new chat are new steps");
+        assert_eq!(crate::tools::read_plan_items(&one)[0]["state"], "done");
+        assert_eq!(crate::tools::read_plan_items(&two)[0]["state"], "pending");
+        crate::permissions::carry_session(&one, "api-1", "claude-9");
+        let moved = Ctx { cfg: json!({"_session": "claude-9"}), root: one.root.clone() };
+        assert_eq!(load(&moved).unwrap()[0].state, "done", "the plan goes on with the chat");
+        assert!(load(&one).is_none());
+        // The first turn of the claude command has no name yet.
+        let nameless = Ctx { cfg: json!({}), root: one.root.clone() };
+        let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        tool(&nameless, &big());
+        adopt(&nameless, "claude-10", began + std::time::Duration::from_secs(60));
+        assert!(load(&nameless).is_some(), "an older plan stays where it is");
+        adopt(&nameless, "claude-10", began);
+        assert!(load(&nameless).is_none());
+        assert_eq!(load(&Ctx { cfg: json!({"_session": "claude-10"}), root: one.root.clone() }).unwrap().len(), 4);
     }
 
     #[test]

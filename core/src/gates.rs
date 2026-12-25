@@ -1199,10 +1199,10 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
             "snapshot" | "tools" | "origin" | "wait_human" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
             "click" | "type" | "insert_text" | "upload" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
-            action => match if active().is_some() { crate::screen::plain_input(ctx, args) } else { None } {
+            _ => match if active().is_some() { crate::screen::plain_input(ctx, args) } else { None } {
                 Some(url) if url.is_empty() => None,
                 Some(url) => get(&url, &Value::Null, "screen follow"),
-                None => Some(Risk { class: "desktop", what: format!("screen {}", action) }),
+                None => Some(Risk { class: "desktop", what: crate::screen::deed(args) }),
             },
         },
         "cursor" => (args["click"].as_bool() == Some(true) && crate::cursor::input_allowed(ctx, "").is_err())
@@ -1457,6 +1457,7 @@ pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk
     match ask(&risk, &source) {
         Some(true) => {
             record(ctx, risk.class, "allowed");
+            if name == "screen" { crate::screen::person_said_yes(args); }
             if risk.class == "runner_after_l0" {
                 lift_files(ctx);
             }

@@ -1753,6 +1753,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
     }
 
     fn claude_attempt_inner(&mut self, ctx: &Ctx, user: &str, stable: &str, dynamic: &str, on: &mut dyn FnMut(Event), note: &str, mid_compacts: u8) -> Result<String, String> {
+        let began = std::time::SystemTime::now();
         if !self.history.is_empty() {
             // The session ran through an endpoint. The claude command cannot read its messages, so the words go along
             // as one block in front of the request and the chat goes on in a claude session of its own. The stored
@@ -1974,6 +1975,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         };
         if let Some(s) = v["session_id"].as_str() {
             crate::permissions::carry_session(ctx, self.session.as_deref().unwrap_or(""), s);
+            if self.session.is_none() { crate::plan::adopt(ctx, s, began); }
             self.session = Some(s.to_string());
         }
         let (tin, tout, tcached) = crate::cost::record_claude(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), &v["usage"]);

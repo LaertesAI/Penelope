@@ -195,6 +195,7 @@ pub fn carry_session(ctx: &Ctx, old: &str, new: &str) {
     if old.is_empty() || new.is_empty() || old == new {
         return;
     }
+    crate::plan::carry(ctx, old, new);
     let mut keys: HashSet<String> = YES.lock().ok().and_then(|s| s.as_ref().map(|set| {
         set.iter().filter(|(o, _)| *o == Owner::Chat(old.to_string())).map(|(_, k)| k.clone()).collect()
     })).unwrap_or_default();

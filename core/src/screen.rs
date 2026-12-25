@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ struct Bridge {
     signature: String,
     /// The `SDL_MCP_CONFIRM_DIR` passed when this bridge was spawned; shared by all actors using this bridge.
     confirm_dir: PathBuf,
+    /// The last line the program wrote to stderr.
+    last_words: Arc<Mutex<String>>,
     tools: Vec<Value>,
 }
 
@@ -262,7 +264,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         .env("SDL_MCP_UPLOAD_DIR", &upload_dir)
         .env("PENELOPE_STATE_DIR", &state_dir)
         .env("PENELOPE_ACTOR", &actor_json)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("NOT done. ScreenCodec could not start ({}): {}. Person: check screencodec.command in config.json or install screencodec-mcp. \
 Instead: read files with read and pages with fetch, and tell the person that a visual check is missing.", command, e))?;
     let input = child.stdin.take().ok_or("ScreenCodec has no stdin")?;
@@ -278,10 +280,24 @@ Instead: read files with read and pages with fetch, and tell the person that a v
             }
         }
     });
+    // The last words of the program, for the message when it ends by itself.
+    let last_words = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let keep = last_words.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                if !line.is_empty() {
+                    *keep.lock().unwrap_or_else(|e| e.into_inner()) = line.chars().take(300).collect();
+                }
+            }
+        });
+    }
     let mut bridge = Bridge {
         child,
         input: Some(input),
         rx,
+        last_words,
         next: 0,
         signature: signature_of(ctx, actor),
         confirm_dir: confirm.clone(),
@@ -330,9 +346,19 @@ impl Bridge {
                     return Ok(v["result"].clone());
                 }
                 Ok(_) => continue,                     // an answer to a request that already timed out
-                Err(_) => return Err(format!("ScreenCodec gave no answer to {} within {} s", method, seconds)),
+                Err(RecvTimeoutError::Timeout) => return Err(format!("ScreenCodec gave no answer to {} within {} s", method, seconds)),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.ended()),
             }
         }
+    }
+
+    /// The program is gone: says so at once, with its last line.
+    fn ended(&mut self) -> String {
+        std::thread::sleep(Duration::from_millis(100));     // its last line may still be on the way
+        let why = self.last_words.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let code = self.child.try_wait().ok().flatten().and_then(|s| s.code()).map(|c| format!(" with code {}", c)).unwrap_or_default();
+        format!("NOT done. ScreenCodec ended{}{}. Person: start the command in screencodec.command once by hand to see why.",
+                code, if why.is_empty() { String::new() } else { format!(": {}", why) })
     }
 
     fn call(&mut self, tool: &str, args: Value) -> Result<String, String> {
@@ -1241,6 +1267,32 @@ fn plain_key(args: &Value) -> String {
     ["action", "target", "id", "text", "key"].iter().map(|k| args[*k].as_str().unwrap_or("")).collect::<Vec<_>>().join("\u{1}")
 }
 
+/// A screen action in words for the question to the person: what it does, on which control, where. The label comes from
+/// a page, so it stands in quotes, on one line and cut.
+pub(crate) fn deed(args_in: &Value) -> String {
+    let actor = crate::cursor::current();
+    let args = resolved(args_in, &actor);
+    let line = |s: &str, n: usize| -> String {
+        let one = s.split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '[', ']'], "'");
+        if one.chars().count() > n { format!("{}…", one.chars().take(n).collect::<String>()) } else { one }
+    };
+    let text = |k: &str| args[k].as_str().unwrap_or("");
+    let action = text("action");
+    let pane = args["target"].as_str() == Some("browser");
+    let mut out = format!("screen {}", action);
+    if !text("text").is_empty() { out += &format!(" \"{}\"", line(text("text"), 80)); }
+    if !text("key").is_empty() { out += &format!(" {}", line(text("key"), 24)); }
+    if !text("program").is_empty() { out += &format!(" {}", line(text("program"), 80)); }
+    let id = text("id");
+    if !id.is_empty() {
+        match label_of(&actor, id, pane).filter(|l| !l.trim().is_empty()) {
+            Some(label) => out += &format!(" on \"{}\"", line(&label, 60)),
+            None => out += &format!(" on {}", line(id, 24)),
+        }
+    } else if !text("find").is_empty() { out += &format!(" on \"{}\"", line(text("find"), 60)); }
+    out
+}
+
 /// Marks a click or a text for an id that the latest screen did not show.
 const GONE: &str = "gone:";
 
@@ -1366,12 +1418,30 @@ fn helper_hint(ctx: &Ctx, actor: &Actor) -> Option<String> {
         .then(|| "\n[If more than three steps are left, give the rest to `computer` with url and task: a cheaper model does it.]".to_string())
 }
 
-/// Before a call goes to the browser of the app: the person allowed the website, and an input has the release of the cursor.
-fn pane_gate(ctx: &Ctx, actor: &Actor, action: &str) -> Result<(), String> {
+thread_local! {
+    /// The one input the person has just said yes to in the question of the gate, and when. The gate and the tool run on
+    /// the same thread, one after the other.
+    static SAID_YES: std::cell::RefCell<Option<(String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn person_said_yes(args: &Value) {
+    let key = plain_key(&resolved(args, &crate::cursor::current()));
+    SAID_YES.with(|y| *y.borrow_mut() = Some((key, std::time::Instant::now())));
+}
+
+/// Takes that yes: it counts once, for the same call, and only right away.
+fn take_yes(args: &Value) -> bool {
+    SAID_YES.with(|y| y.borrow_mut().take()).map(|(k, at)| k == plain_key(args) && at.elapsed() < Duration::from_secs(60)).unwrap_or(false)
+}
+
+/// Before a call goes to the browser of the app: the person allowed the website, and an input has the release of the
+/// cursor, or the person has just said yes to this one input.
+fn pane_gate(ctx: &Ctx, actor: &Actor, args: &Value) -> Result<(), String> {
+    let action = args["action"].as_str().unwrap_or("");
     if !crate::autoroute::state_dir().join("pane.json").is_file() {
         return Err("NOT done. The browser of the app is not there: Penelope Desktop is not running. Use target page.".to_string());
     }
-    if !matches!(action, "open" | "snapshot" | "origin" | "scroll") {
+    if !matches!(action, "open" | "snapshot" | "origin" | "scroll") && !take_yes(args) {
         crate::cursor::input_allowed(ctx, "An input in the browser of the app")?;
     }
     if action != "open" {
@@ -2148,7 +2218,7 @@ pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     }
     let args = &with_default_level(ctx, resolved(&asked, &actor));
     if let Some(s) = &scope { scope_check(s, args)?; }
-    let out = if args["target"].as_str() == Some("browser") { pane_gate(ctx, &actor, args["action"].as_str().unwrap_or("")) } else { Ok(()) }
+    let out = if args["target"].as_str() == Some("browser") { pane_gate(ctx, &actor, args) } else { Ok(()) }
         .and_then(|_| tool_inner(ctx, args, &actor));
     if let Ok(text) = &out {
         remember_target(&actor, args_in);
@@ -2646,6 +2716,19 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yes_of_the_person_counts_once_and_only_for_that_input() {
+        let click = |id: &str| json!({"action": "click", "id": id, "target": "browser"});
+        assert!(!take_yes(&click("link1")));
+        person_said_yes(&click("link1"));
+        assert!(!take_yes(&click("link2")), "another control was not asked about");
+        assert!(!take_yes(&click("link1")), "a call in between uses it up");
+        person_said_yes(&click("link1"));
+        assert!(take_yes(&click("link1")));
+        assert!(!take_yes(&click("link1")));
+        assert_eq!(deed(&json!({"action": "type", "target": "browser", "id": "field9", "text": "a\nb]"})), "screen type \"a b'\" on field9");
+    }
     use std::fs;
 
     fn who(name: &str) -> Actor {
