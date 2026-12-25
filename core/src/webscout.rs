@@ -65,7 +65,7 @@ impl Net for Live<'_> {
     }
 
     fn search(&self, query: &str) -> Vec<(String, String)> {
-        let opts = crate::search::Options { limit: 8, engine: None, fresh: false, recency: String::new() };
+        let opts = crate::search::Options { limit: 8, engine: None, fresh: false, recency: String::new(), topic: String::new() };
         match crate::search::search_hits(self.ctx, query, &opts) {
             Ok((hits, _)) => hits.into_iter().map(|h| (h.url, h.title)).collect(),
             Err(_) => Vec::new(),
@@ -306,9 +306,14 @@ pub fn run(ctx: &Ctx, question: &str) -> String {
     task.web = true;
     let decision = delegate::decide(ctx, &task);
     if decision.action == Action::Main {
-        let opts = crate::search::Options { limit: 6, engine: None, fresh: false, recency: String::new() };
+        let opts = crate::search::Options { limit: 6, engine: None, fresh: false, recency: String::new(), topic: String::new() };
         return match crate::search::search_hits(ctx, question, &opts) {
-            Ok((hits, engines)) => format!("one direct search, no scouts: {}\n{}", decision.reason, crate::tools::guard(ctx, &crate::search::format_hits(&hits, question, &engines))),
+            Ok((mut hits, engines)) => {
+                if crate::permissions::level(ctx, "fetch") == crate::permissions::Level::Allow {
+                    crate::laertes::add_passages(ctx, &mut hits, question);
+                }
+                format!("one direct search, no scouts: {}\n{}", decision.reason, crate::tools::guard(ctx, &crate::search::format_hits(&hits, question, &engines)))
+            }
             Err(e) => format!("NOT searched. {}", e),
         };
     }

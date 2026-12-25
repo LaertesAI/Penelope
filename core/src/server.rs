@@ -352,6 +352,7 @@ fn search(state: &State, body: &Value) -> (u16, Value) {
         engine: None,
         fresh: body["fresh"].as_bool().unwrap_or(false),
         recency,
+        topic: body["topic"].as_str().unwrap_or("").to_string(),
     };
     match crate::search::search_hits(&ctx, query, &opts) {
         Ok((hits, engines)) => {

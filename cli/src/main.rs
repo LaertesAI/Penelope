@@ -226,8 +226,9 @@ penelope board show ID       one entry in full, with its readers
 penelope board consolidate [--dry-run]
                               move pinned entries, twice-read decisions and facts and open questions into the memory, archive the board
 penelope board wipe [--yes]  delete every entry of the board without moving anything (asks first)
-penelope search [--engine E] [--fresh] WORDS
-                              search several engines, cache, rank, print up to 8 results
+penelope search [--engine E] [--fresh] [--topic web|science|code|news] [--recency day|week|month|year] WORDS
+                              our own engine (laertes): several sources, merged, ranked, up to 8 results
+penelope search engine        ask every part of the own engine once: ms and hits per source
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]
                               the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs, `search instances add URL` adds one)
@@ -1750,22 +1751,29 @@ fn main() {
             Some("add") if args.len() >= 4 => println!("{}", search::instances_add(&ctx, &args[3])),
             _ => print!("{}", search::instances(&ctx)),
         },
+        "search" if args.get(1).map(String::as_str) == Some("engine") => print!("{}", penelope_core::laertes::status(&ctx)),
         "search" => {
             let mut engine = None;
             let mut fresh = false;
+            let (mut topic, mut recency) = (String::new(), String::new());
             let mut words = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--engine" => { engine = args.get(i + 1).cloned(); i += 2; }
                     "--fresh" => { fresh = true; i += 1; }
+                    "--topic" => { topic = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+                    "--recency" => { recency = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
                     other => { words.push(other.to_string()); i += 1; }
                 }
             }
-            let opts = search::Options { engine, fresh, ..Default::default() };
+            let opts = search::Options { engine, fresh, topic, recency, ..Default::default() };
             let q = words.join(" ");
             match search::search_hits(&ctx, &q, &opts) {
-                Ok((hits, engines)) => println!("{}", search::format_hits(&hits, &q, &engines)),
+                Ok((mut hits, engines)) => {
+                    penelope_core::laertes::add_passages(&ctx, &mut hits, &q);
+                    println!("{}", search::format_hits(&hits, &q, &engines))
+                }
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }

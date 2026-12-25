@@ -93,7 +93,7 @@ pub fn run(ctx: &Ctx, question: &str, depth: &str, max_pages: usize, recency: &s
     let origin = crate::ask::thread_origin();
     let answers: Vec<_> = std::thread::scope(|s| {
         let running: Vec<_> = queries.iter().map(|q| {
-            let (opts, origin) = (crate::search::Options { limit: 10, engine: None, fresh: false, recency: recency.to_string() }, origin.clone());
+            let (opts, origin) = (crate::search::Options { limit: 10, engine: None, fresh: false, recency: recency.to_string(), topic: String::new() }, origin.clone());
             s.spawn(move || { crate::ask::adopt_origin(origin); crate::search::search_hits(ctx, q, &opts) })
         }).collect();
         running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the search stopped with an error".to_string()))).collect()
