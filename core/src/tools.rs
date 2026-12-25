@@ -2479,7 +2479,8 @@ pub fn run_detail(ctx: &Ctx, id: u64, pattern: &str) -> String {
 pub fn fetch(ctx: &Ctx, url: &str, question: &str) -> String {
     let page = match crate::scrape::fetch_cached(ctx, url) {
         Ok(p) => p,
-        Err(e) => return e,
+        // `NOT ` marks a failed call: a page that did not load is no answer.
+        Err(e) => return format!("NOT loaded: {}", e),
     };
     let question = if question.trim().is_empty() { "What is this page about, and what are its main facts?" } else { question };
     let safe_url = guard(ctx, &page.final_url);
@@ -3954,6 +3955,14 @@ mod tests {
         let stats: serde_json::Value = serde_json::from_str(&fs::read_to_string(ctx.root.join("stats.json")).unwrap()).unwrap();
         assert_eq!((stats["lazy"]["schema_returned"].as_u64(), stats["lazy"]["describe"].as_u64()), (Some(1), Some(1)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_that_does_not_load_is_a_failed_call() {
+        let ctx = crate::config::load(std::path::Path::new("/nonexistent-fetch"));
+        let said = fetch(&ctx, "ftp://example.org/x", "");
+        assert_eq!(said, "NOT loaded: only http and https addresses are read");
+        assert!(ok_text_is_failure(&said));
     }
 
     #[test]
