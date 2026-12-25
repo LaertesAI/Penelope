@@ -1193,7 +1193,7 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // the answer comes through the confirm channel in `screen-confirm/`, and no agent finishes a purchase. Without
         // the display and without the release the old rule stays: a person must say yes. `launch`, `confirm` and the
         // capture keep the class `desktop` in every case.
-        "screen" => match args["action"].as_str().unwrap_or("") {
+        "screen" => match crate::screen::resolved(args, &crate::cursor::current())["action"].as_str().unwrap_or("") {
             "snapshot" | "tools" | "origin" | "wait_human" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
             "click" | "type" | "insert_text" | "upload" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,

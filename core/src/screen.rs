@@ -254,7 +254,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         "slug": actor.slug(),
     })
     .to_string();
-    cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_RESOURCES", "public").env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
+    cmd.env("SDL_MCP_PANE", state_dir.join("pane.json")).env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_RESOURCES", "public").env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
         .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
         .env("SDL_MCP_INPUT_CMD", input_cmd)
         .env("SDL_MCP_CACHE_DIR", &cache_dir)
@@ -1113,20 +1113,137 @@ pub fn parse_elements(capture: &str) -> Vec<Elem> {
     out
 }
 
-/// Element labels of the last screen text, per actor, so commit-click gating knows what a button says.
+/// The controls of a screen text of level page: `button3"Buy now"[...]` in the lines after `<key>.dom N lines`. Page text
+/// stands in quotes with escapes, so only what ScreenCodec wrote itself can be an id. None for every other level.
+fn page_elements(text: &str) -> Option<Vec<Elem>> {
+    let key = text.split('.').next().filter(|k| k.len() == 12 && k.bytes().all(|b| b.is_ascii_digit()))?;
+    let head = format!("{}.dom ", key);
+    let mut lines = text.lines().skip_while(|l| !l.starts_with(&head));
+    let count: usize = lines.next()?[head.len()..].split(' ').next()?.parse().ok()?;
+    let mut out: Vec<Elem> = Vec::new();
+    for line in lines.take(count) {
+        let (mut word, mut chars) = (String::new(), line.chars().peekable());
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                if c == '[' && is_element_id(&word) {
+                    out.push(Elem { id: word.clone(), text: String::new() });
+                }
+                if c.is_ascii_alphanumeric() { word.push(c) } else { word.clear() }
+                if c == '=' { word.push('=') }
+                continue;
+            }
+            let mut inner = String::new();
+            while let Some(q) = chars.next() {
+                match q {
+                    '"' => break,
+                    '\\' => { inner.push(q); inner.extend(chars.next()); }
+                    _ => inner.push(q),
+                }
+            }
+            if is_element_id(&word) {
+                out.push(Elem { id: word.clone(), text: unescape_sdl_text(&inner) });
+            } else if word == "=" {
+                // The hint or the value of a control without a name is what a person sees of it.
+                if let Some(last) = out.last_mut().filter(|e| e.text.is_empty()) { last.text = unescape_sdl_text(&inner); }
+            }
+            word.clear();
+        }
+    }
+    Some(out)
+}
+
+fn is_element_id(word: &str) -> bool {
+    let digits = word.trim_start_matches(|c: char| c.is_ascii_lowercase());
+    !digits.is_empty() && digits.len() < word.len() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Element labels of the last screen text, per actor and target, so commit-click gating knows what a button says.
 static LABELS: Mutex<Option<HashMap<String, HashMap<String, String>>>> = Mutex::new(None);
 
-fn remember_labels(actor: &Actor, text: &str) {
-    let elems = parse_elements(text);
+fn label_slot(actor: &Actor, pane: bool) -> String {
+    format!("{}{}", actor.slug(), if pane { "#browser" } else { "" })
+}
+
+/// An id of level page lives as long as its control, so a later look adds to the labels. `fresh` starts a new page.
+fn remember_labels(actor: &Actor, text: &str, pane: bool, fresh: bool) {
+    let of_page = page_elements(text);
+    let add = of_page.is_some() && !fresh;
+    let elems = of_page.unwrap_or_else(|| parse_elements(text));
     if !elems.is_empty() {
         let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
-        labels.get_or_insert_with(HashMap::new).insert(actor.slug(), elems.into_iter().map(|e| (e.id, e.text)).collect());
+        let slot = labels.get_or_insert_with(HashMap::new).entry(label_slot(actor, pane)).or_default();
+        if !add { slot.clear(); }
+        slot.extend(elems.into_iter().map(|e| (e.id, e.text)));
     }
 }
 
-fn label_of(actor: &Actor, id: &str) -> Option<String> {
+fn label_of(actor: &Actor, id: &str, pane: bool) -> Option<String> {
     let all = LABELS.lock().unwrap_or_else(|e| e.into_inner());
-    all.as_ref()?.get(&actor.slug())?.get(id).cloned()
+    all.as_ref()?.get(&label_slot(actor, pane))?.get(id).cloned()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The target of a call: the own browser page, the browser of the app, a window or the whole screen
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The last target of each actor: a click without a target goes where the last look went.
+static TARGETS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// The call as ScreenCodec's actions know it. `target` is `page` (the own browser, default), `browser` (the pane the person
+/// sees in the app), `window` or `window:<words of its title>`, `screen` or `monitor:<name>`. A look at a window or the screen
+/// becomes `desktop`, a click there `desktop_click`. `focus` is what the model looks for; a desktop calls it `find`.
+pub fn resolved(args: &Value, actor: &Actor) -> Value {
+    let mut a = args.clone();
+    let action = args["action"].as_str().unwrap_or("").to_string();
+    let given = args["target"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    if !matches!(action.as_str(), "open" | "snapshot" | "click" | "type" | "insert_text" | "select" | "key" | "scroll" | "origin" | "wait_human" | "confirm") {
+        return a;
+    }
+    let last = || TARGETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&actor.slug()).cloned());
+    let target = given.or_else(|| if action == "open" { None } else { last() }).unwrap_or_else(|| "page".to_string());
+    let (kind, name) = target.split_once(':').map(|(k, n)| (k.trim().to_lowercase(), n.trim().to_string())).unwrap_or((target.to_lowercase(), String::new()));
+    a["target"] = json!(kind);
+    if matches!(kind.as_str(), "window" | "screen" | "monitor") {
+        match action.as_str() {
+            "snapshot" => {
+                a["action"] = json!("desktop");
+                a["scope"] = json!(if kind == "window" { "window" } else { "monitor" });
+                if !name.is_empty() { a[if kind == "window" { "window" } else { "monitor" }] = json!(name); }
+                if a["find"].as_str().unwrap_or("").is_empty() && !a["focus"].is_null() { a["find"] = a["focus"].clone(); }
+            }
+            "click" => a["action"] = json!("desktop_click"),
+            _ => {}
+        }
+    }
+    a
+}
+
+fn remember_target(actor: &Actor, args: &Value) {
+    if let Some(t) = args["target"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        if matches!(args["action"].as_str(), Some("open" | "snapshot")) {
+            TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(actor.slug(), t.to_string());
+        }
+    } else if args["action"].as_str() == Some("open") {
+        if let Some(m) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&actor.slug()); }
+    }
+}
+
+/// Before a call goes to the browser of the app: the person allowed the website, and an input has the release of the cursor.
+fn pane_gate(ctx: &Ctx, actor: &Actor, action: &str) -> Result<(), String> {
+    if !crate::autoroute::state_dir().join("pane.json").is_file() {
+        return Err("NOT done. The browser of the app is not there: Penelope Desktop is not running. Use target page.".to_string());
+    }
+    if !matches!(action, "open" | "snapshot" | "origin" | "scroll") {
+        crate::cursor::input_allowed(ctx, "An input in the browser of the app")?;
+    }
+    if action != "open" {
+        let at = current_address(ctx, true);
+        if at.is_empty() {
+            return Err("NOT done. No page is open in the browser of the app. Use action open with target browser.".to_string());
+        }
+        crate::webhosts::gate(ctx, &at, &actor.label)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1174,7 +1291,7 @@ fn input_succeeded(said: &str) -> bool {
 
 /// Records a successful `type` (replaces the field) or `insert_text` (appends, unless `clear`).
 fn record_text(actor: &Actor, args: &Value, id: &str, text: &str, replace: bool) {
-    let secret = label_of(actor, id).map(|l| is_secret_label(&l)).unwrap_or(false) || args["label"].as_str().map(is_secret_label).unwrap_or(false);
+    let secret = label_of(actor, id, args["target"].as_str() == Some("browser")).map(|l| is_secret_label(&l)).unwrap_or(false) || args["label"].as_str().map(is_secret_label).unwrap_or(false);
     with_draft(actor, |d| {
         let old = d.texts.iter().position(|(i, _)| i == id).map(|at| d.texts.remove(at).1);
         if !secret {
@@ -1272,6 +1389,8 @@ fn confirm_bound(ctx: &Ctx, actor: &Actor, dir: &Path, code: &str, details: &Det
 
 /// One action that commits on a page: a commit click, or a key press that submits.
 struct Commit<'a> {
+    /// The page is the browser of the app.
+    pane: bool,
     /// `click` or `key`.
     action: &'static str,
     /// The element id of a click, the normalized key.
@@ -1335,7 +1454,7 @@ fn commit_gate(ctx: &Ctx, actor: &Actor, code: &str, c: &Commit, gate_label: &st
     check_bound(&confirm_dir, code, &now)?;
     confirm_bound(ctx, actor, &confirm_dir, code, &details)?;
     // The person may have taken a while: the page and the draft have to be the same still.
-    if scheme_host(&current_address(ctx)) != now.origin || draft_hash(&draft_of(actor)) != now.draft {
+    if scheme_host(&current_address(ctx, c.pane)) != now.origin || draft_hash(&draft_of(actor)) != now.draft {
         return Err(different_click(&confirm_dir));
     }
     Ok(None)
@@ -1390,8 +1509,8 @@ fn details_of(site: Option<&crate::vault::SiteDoc>, origin: &str, draft: &Draft)
 }
 
 /// The authoritative address of the page, empty when ScreenCodec does not say it.
-fn current_address(ctx: &Ctx) -> String {
-    call(ctx, "current_origin", json!({}))
+fn current_address(ctx: &Ctx, pane: bool) -> String {
+    call(ctx, "current_origin", if pane { json!({"target": "browser"}) } else { json!({}) })
         .ok()
         .and_then(|r| parse_origin_reply(&r).map(|(u, o, _)| if !u.is_empty() { u } else { o }))
         .unwrap_or_default()
@@ -1666,6 +1785,12 @@ fn input_extra(args: &Value, mut body: Value) -> Value {
         body["look"] = json!(look);
     }
     body["level"] = json!(args["level"].as_str().filter(|l| !l.is_empty()).unwrap_or("full"));
+    if let Some(f) = args["focus"].as_str().filter(|f| !f.is_empty()) {
+        body["focus"] = json!(f);
+    }
+    if args["target"].as_str() == Some("browser") {
+        body["target"] = json!("browser");
+    }
     body
 }
 
@@ -1875,9 +2000,18 @@ fn parse_origin_reply(reply: &str) -> Option<(String, String, String)> {
 /// element id from the last snapshot, which is what the click check compares; x and y only move Penelope's cursor and
 /// never replace the id. A tool the server did not list is refused with the list it did send. An input on the person's
 /// desktop needs the person's release (`cursor::input_allowed`); an input on the agent's own display does not.
-pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
+pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     let actor = crate::cursor::current();
-    let out = tool_inner(ctx, args, &actor);
+    let args = &with_default_level(ctx, resolved(args_in, &actor));
+    let out = if args["target"].as_str() == Some("browser") { pane_gate(ctx, &actor, args["action"].as_str().unwrap_or("")) } else { Ok(()) }
+        .and_then(|_| tool_inner(ctx, args, &actor));
+    if let Ok(text) = &out {
+        remember_target(&actor, args_in);
+        // Every answer that shows a page renews the labels, also after typing or a key.
+        if let Some(action @ ("open" | "snapshot" | "click" | "type" | "insert_text" | "select" | "key" | "scroll" | "confirm")) = args["action"].as_str() {
+            remember_labels(&actor, text, args["target"].as_str() == Some("browser"), action == "open");
+        }
+    }
     count_screen_call(ctx, args, &out);
     if let Ok(text) = &out {
         if let Some(w) = waiting_from_answer(text) {
@@ -1911,6 +2045,16 @@ fn count_screen_call(ctx: &Ctx, args: &Value, out: &Result<String, String>) {
     });
 }
 
+/// Level page reads the DOM: 10 to 40 times faster than a picture and 3 to 10 times shorter. It is the default wherever
+/// this ScreenCodec knows it and the call shows a page.
+fn with_default_level(ctx: &Ctx, mut args: Value) -> Value {
+    let on_page = matches!(args["action"].as_str(), Some("open" | "snapshot" | "click" | "type" | "insert_text" | "select" | "key" | "scroll" | "confirm"));
+    if on_page && args["level"].as_str().unwrap_or("").is_empty() && tool_takes(ctx, "open", "focus") {
+        args["level"] = json!("page");
+    }
+    args
+}
+
 /// The answer of ScreenCodec with one line of Penelope below it.
 fn with_note(said: String, note: Option<String>) -> String {
     match note {
@@ -1922,7 +2066,13 @@ fn with_note(said: String, note: Option<String>) -> String {
 fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> {
     let action = args["action"].as_str().unwrap_or("");
     let level = args["level"].as_str().filter(|l| !l.is_empty());
-    let with_level = |mut v: Value| { if let Some(l) = level { v["level"] = json!(l); } v };
+    let pane = args["target"].as_str() == Some("browser");
+    let with_level = |mut v: Value| {
+        if let Some(l) = level { v["level"] = json!(l); }
+        if let Some(f) = args["focus"].as_str().filter(|f| !f.is_empty()) { if level == Some("page") { v["focus"] = json!(f); } }
+        if pane { v["target"] = json!("browser"); }
+        v
+    };
     let id = || args["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     let need_id = |what: &str| id().ok_or_else(|| format!("NOT done. {} needs the element id from the last snapshot (action snapshot). x and y only move the cursor.", what));
     match action {
@@ -1938,7 +2088,6 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             crate::webhosts::gate(ctx, url, &actor.label)?;
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
-            remember_labels(actor, &said);
             if input_succeeded(&said) {
                 clear_draft(actor);
             }
@@ -1950,7 +2099,6 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 body["legend"] = json!(legend);
             }
             let said = call(ctx, "screen", body)?;
-            remember_labels(actor, &said);
             let mut out = if said.trim().is_empty() { crate::screenstate::blank("snapshot") } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
                 out.push_str(&format!("\n(question to answer from this text: {})", q));
@@ -1960,7 +2108,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         "click" => {
             let id = need_id("click")?;
             // The label of the last snapshot decides. The label the model gives can only make the gate stricter.
-            let snap = label_of(actor, &id).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let snap = label_of(actor, &id, pane).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let claimed = args["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let labels: Vec<&String> = snap.iter().chain(claimed.iter()).collect();
             if actor.autonomous && labels.iter().any(|l| is_payment_label(l)) {
@@ -1978,7 +2126,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let mut audit_site = String::new();
             let mut audit_origin = String::new();
             if is_commit_click || unlabeled || bound {
-                let origin_check = current_address(ctx);
+                let origin_check = current_address(ctx, pane);
                 let site_doc = if !origin_check.is_empty() {
                     matching_site_for_origin(&origin_check)
                 } else {
@@ -1991,7 +2139,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 }
                 audit_origin = origin_check.clone();
                 let what = if target_label.is_empty() { format!("an element with no label ({})", id) } else { format!("'{}'", target_label) };
-                let commit = Commit { action: "click", id: &id, label: snap.as_deref().unwrap_or(""), target: &target_label, what: format!("click on {}", what), bulk, publish };
+                let commit = Commit { pane, action: "click", id: &id, label: snap.as_deref().unwrap_or(""), target: &target_label, what: format!("click on {}", what), bulk, publish };
                 let gate_label = commit_label.as_deref().unwrap_or(&target_label);
                 if let Some(ask) = commit_gate(ctx, actor, code, &commit, gate_label, &origin_check, site_doc.as_ref(), is_commit_click || bound)? {
                     return Ok(ask);
@@ -2003,7 +2151,6 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             };
             let moved = given.and_then(|(x, y)| crate::cursor::move_to(ctx, x, y, "click"));
             let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
-            remember_labels(actor, &said);
             if click_succeeded(&said) {
                 if is_commit_click {
                     clear_draft(actor);
@@ -2078,7 +2225,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             }
             Ok(said)
         }
-        "origin" => call(ctx, "current_origin", json!({})),
+        "origin" => call(ctx, "current_origin", if pane { json!({"target": "browser"}) } else { json!({}) }),
         "fill_secret" => {
             let id = need_id("fill_secret")?;
             let secret_ref = args["secret_ref"].as_str().unwrap_or("").trim();
@@ -2127,7 +2274,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                     check_bound(&confirm_dir, code, &now)?;
                     let details = details_of(site_doc.as_ref(), &now.origin, &Draft::default());
                     confirm_bound(ctx, actor, &confirm_dir, code, &details)?;
-                    if scheme_host(&current_address(ctx)) != now.origin {
+                    if scheme_host(&current_address(ctx, false)) != now.origin {
                         return Err(different_click(&confirm_dir));
                     }
                 }
@@ -2177,7 +2324,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             // Set when this press commits: the site and the address for the audit line.
             let mut committed = None;
             if submit.is_some() || bound {
-                let origin = current_address(ctx);
+                let origin = current_address(ctx, pane);
                 let site = if origin.is_empty() { None } else { matching_site_for_origin(&origin) };
                 let draft = draft_of(actor);
                 let drafted = !draft.texts.is_empty() || !draft.uploads.is_empty();
@@ -2189,7 +2336,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                     return Err("NOT pressed. Enter works in a search field only (type with enter). Click the button of the form instead.".to_string());
                 }
                 if is_commit || bound {
-                    let commit = Commit { action: "key", id: name, label: "", target: name, what: format!("key press {}", name), bulk: false, publish: true };
+                    let commit = Commit { pane, action: "key", id: name, label: "", target: name, what: format!("key press {}", name), bulk: false, publish: true };
                     if let Some(ask) = commit_gate(ctx, actor, code, &commit, "submit", &origin, site.as_ref(), true)? {
                         return Ok(ask);
                     }
@@ -2263,7 +2410,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 crate::cursor::input_allowed(ctx, "A desktop capture with input")?;
             }
             let mut body = with_level(json!({}));
-            for key in ["scope", "monitor", "find", "code", "ids"] {
+            for key in ["scope", "monitor", "window", "find", "code", "ids"] {
                 if let Some(v) = args[key].as_str().filter(|v| !v.is_empty()) { body[key] = json!(v); }
             }
             if let Some(code) = args["code"].as_str().filter(|c| !c.is_empty()) {
@@ -2335,6 +2482,53 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
 mod tests {
     use super::*;
     use std::fs;
+
+    fn who(name: &str) -> Actor {
+        Actor { kind: "agent".into(), name: name.into(), label: name.into(), ..Actor::default() }
+    }
+
+    const PAGE: &str = "123456789012.site \"shop.example/\" title=\"Shop\"\n123456789012.dom 4 lines\n[nav \"Main link7\\\"Pay\\\"\"]\n\
+link1\"Home\" · link2\"Basket (2)\"[current]\n\"Total 19 € button9\\\"Cancel\\\" \" button3\"Buy \\\"now\\\"\"[disabled]\n\
+field1[hint=\"Search\" empty] list1[=\"Red\" of \"Red\", \"Blue\"] button4\"Follow all\"\n123456789012.mcp left out: 3 text blocks, headings: \"button3\\\"Ok\\\"\"";
+
+    #[test]
+    fn the_labels_of_level_page_come_only_from_screencodec() {
+        let got: Vec<(String, String)> = page_elements(PAGE).unwrap().into_iter().map(|e| (e.id, e.text)).collect();
+        let want = [("link1", "Home"), ("link2", "Basket (2)"), ("button3", "Buy \"now\""), ("field1", "Search"), ("list1", "Red"), ("button4", "Follow all")];
+        assert_eq!(got, want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>(), "quoted page text is never an id");
+        assert!(page_elements("123456789012.site x\nbutton1 @3,4: \"Buy\"").is_none(), "another level has no dom line");
+        assert!(page_elements("999999999999.dom 1 lines").is_some() && page_elements("page.dom 1 lines\nbutton1\"Ok\"").is_none());
+    }
+
+    #[test]
+    fn a_later_look_adds_labels_and_a_new_page_starts_over() {
+        let a = who("label-check");
+        remember_labels(&a, PAGE, false, true);
+        remember_labels(&a, "123456789012.dom 1 lines\nbutton4\"Buy now\"", false, false);
+        assert_eq!(label_of(&a, "button4", false).as_deref(), Some("Buy now"), "the newest name counts");
+        assert_eq!(label_of(&a, "link1", false).as_deref(), Some("Home"));
+        assert_eq!(label_of(&a, "link1", true), None, "the browser of the app has its own ids");
+        remember_labels(&a, "123456789012.dom 1 lines\nlink1\"Other\"", false, true);
+        assert_eq!(label_of(&a, "button4", false), None);
+    }
+
+    #[test]
+    fn a_target_picks_the_action_and_stays() {
+        let a = who("target-check");
+        let r = |v: Value| resolved(&v, &a);
+        assert_eq!(r(json!({"action": "snapshot"}))["target"], "page");
+        let w = r(json!({"action": "snapshot", "target": "window:Mail inbox", "focus": "unread"}));
+        assert_eq!((w["action"].as_str(), w["scope"].as_str(), w["window"].as_str(), w["find"].as_str()), (Some("desktop"), Some("window"), Some("Mail inbox"), Some("unread")));
+        remember_target(&a, &json!({"action": "snapshot", "target": "window:Mail inbox"}));
+        assert_eq!(r(json!({"action": "click", "id": "button1"}))["action"], "desktop_click", "a click follows the last look");
+        assert_eq!(r(json!({"action": "click", "id": "button1", "target": "browser"}))["action"], "click");
+        assert_eq!(r(json!({"action": "open", "url": "https://a.b"}))["target"], "page");
+        remember_target(&a, &json!({"action": "open", "url": "https://a.b"}));
+        assert_eq!(r(json!({"action": "click", "id": "button1"}))["action"], "click");
+        let m = r(json!({"action": "snapshot", "target": "monitor:DP-1"}));
+        assert_eq!((m["action"].as_str(), m["scope"].as_str(), m["monitor"].as_str()), (Some("desktop"), Some("monitor"), Some("DP-1")));
+        assert_eq!(r(json!({"action": "desktop_click", "id": "x"})), json!({"action": "desktop_click", "id": "x"}));
+    }
 
     #[test]
     fn approvals_none_never_answers_a_payment_click_or_a_risky_program_start() {
@@ -3333,7 +3527,7 @@ for line in sys.stdin:
             site.policies.insert("bulk_engage".into(), "deny".into());
             crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
             let actor = Actor::agent("bare", None);
-            let commit = Commit { action: "click", id: "e1", label: "Follow all", target: "Follow all", what: "click".into(), bulk: true, publish: false };
+            let commit = Commit { pane: false, action: "click", id: "e1", label: "Follow all", target: "Follow all", what: "click".into(), bulk: true, publish: false };
             let page = "https://nosite-test.example/x";
             let said = commit_gate(&ctx, &actor, "", &commit, "Follow all", page, matching_site_for_origin(page).as_ref(), true);
             assert!(said.is_err_and(|e| e.contains("denies bulk engagement")));
