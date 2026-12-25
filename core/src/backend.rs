@@ -1017,14 +1017,30 @@ impl Chat {
         chat.output_tokens = entry["out"].as_u64().unwrap_or(0);
         chat.cached_tokens = entry["cached"].as_u64().unwrap_or(0);
         chat.cached_unknown = entry["cached_unknown"] == true || (entry["cached"].is_null() && chat.input_tokens > 0);
-        // A session stored before the context was: the estimate of its message history. 0 means unknown.
-        chat.context_tokens = entry["context"].as_u64().unwrap_or_else(|| crate::compact::estimate_tokens(&chat.history));
+        // A session stored before the context was: what the claude command kept of it, else the estimate of its message
+        // history. 0 means unknown.
+        chat.context_tokens = entry["context"].as_u64().unwrap_or(0);
+        if entry["context"].is_null() {
+            chat.context_tokens = crate::compact::estimate_tokens(&chat.history);
+            let kept = chat.session.as_deref().filter(|_| chat.history.is_empty()).and_then(crate::claudecli::stored_usage);
+            if let Some((context, cached)) = kept {
+                chat.context_tokens = context;
+                if chat.cached_unknown && entry["cached_unknown"] != true {
+                    (chat.cached_tokens, chat.cached_unknown) = (cached, false);
+                }
+            }
+        }
         chat
     }
 
     /// The input tokens of the largest step of the last turn: how full the context of the model was.
     pub fn context_tokens(&self) -> u64 {
         self.context_tokens
+    }
+
+    /// The cache reads of the whole session, None when earlier turns did not store them.
+    pub fn cached(&self) -> Option<u64> {
+        (!self.cached_unknown).then_some(self.cached_tokens)
     }
 
     /// The line that offers a factory after the third identical request, once.
@@ -1237,6 +1253,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::spent_here(ctx));
         let eur_turn_start = crate::cost::spent_here(ctx);
+        let used_before = (self.input_tokens, self.cached_tokens, self.output_tokens);
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
             return Err(stop);          // monthly_budget_eur or session_budget_eur is used up: no model call, no tool
         }
@@ -1558,15 +1575,15 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             if let (Some(id), Some(p)) = (&self.session, &inbox) {
                 crate::inbox::mark_delivered(ctx, id, &p.ids);
             }
-            if !crate::eval::in_eval_task() {
-                if let Some(id) = &self.session {
-                    let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
-                    let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
-                    let cached = (!self.cached_unknown).then_some(self.cached_tokens);
-                    let _ = crate::sessions::set_usage(ctx, id, self.context_tokens, cached);
-                    if self.screen_used {
-                        let _ = crate::sessions::set_flag(ctx, id, "screen_used");
-                    }
+        }
+        // A turn that was stopped or failed after a request is booked too: it used tokens and cost money.
+        if (out.is_ok() || used_before != (self.input_tokens, self.cached_tokens, self.output_tokens)) && !crate::eval::in_eval_task() {
+            if let Some(id) = &self.session {
+                let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
+                let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                let _ = crate::sessions::set_usage(ctx, id, self.context_tokens, self.cached());
+                if self.screen_used {
+                    let _ = crate::sessions::set_flag(ctx, id, "screen_used");
                 }
             }
         }
@@ -3886,6 +3903,8 @@ done
         assert!(err.starts_with("BUDGET: the session budget") && err.contains("session_budget_eur"), "{}", err);
         assert_eq!(seen.lock().unwrap().len(), 1, "the loop went on after the budget was crossed");
         assert!(chat.history().is_empty(), "a stopped turn leaves no half exchange");
+        let booked = crate::sessions::all(&ctx);
+        assert!(booked.len() == 1 && booked[0]["in"].as_u64().unwrap() >= 400_000 && booked[0]["eur"].as_f64().unwrap() > 1.0, "the cost of the failed turn is on the session: {:?}", booked);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
