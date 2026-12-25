@@ -31,7 +31,7 @@ pub const TOOLS: &[Tool] = &[
         schema: r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"# },
     Tool { name: "fetch",
         description: "Load a web page, turn the main article into Markdown (scripts, navigation and cookie banners removed) and let a weaker model answer a question from it. The page itself does not enter your context.",
-        schema: r#"{"type":"object","properties":{"as":{"type":"string","enum":["handle"],"description":"handle: result stays out of context, you get a $hN token"},"url":{"type":"string"},"question":{"type":"string"}},"required":["url","question"]}"# },
+        schema: r#"{"type":"object","properties":{"as":{"type":"string","enum":["handle"],"description":"handle: result stays out of context, you get a $hN token"},"url":{"type":"string"},"question":{"type":"string","description":"What to find out. Without one: a summary."}},"required":["url"]}"# },
     Tool { name: "web_search",
         description: "Search the web. Ranked hits with address and date; the best carry page text, so fetch is rarely needed.",
         schema: r#"{"type":"object","properties":{"as":{"type":"string","enum":["handle"],"description":"handle: result stays out of context, you get a $hN token"},"query":{"type":"string"},"topic":{"type":"string","enum":["web","science","code","news"]},"recency":{"type":"string","enum":["day","week","month","year"]},"engine":{"type":"string"},"fresh":{"type":"boolean","description":"Skip the cache."},"limit":{"type":"integer","description":"1 to 20."}},"required":["query"]}"# },
