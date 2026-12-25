@@ -115,6 +115,7 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | A31 | new | A plan grows during a run. `plan` with `set` adds a step when the id is new and a goal comes with it; the other steps keep their state. A message sent into a running turn asks the model to add a step for new work while a plan is open. Seen on 26.12.: the model did the second request and the list on screen stayed at its first 3 steps. |
 | A32 | fixed | A search for `window.PenelopeVoice` was refused as a walk through `.penelope`. The check now wants `.penelope` as a whole folder name; `.penelope/`, `.penelope*` and `.penelope` alone are refused as before. |
 | A33 | new | `attachment_read` with `offset` and `limit`, the way `read` takes a range, runs as `lines: [first, last]` and costs no second call. |
+| A34 | new | A chat ends only its own programs (`core/src/ending.rs`). Every shell command carries `PENELOPE_STARTED_BY`, its children inherit it. `pkill`, `killall`, `kill` with a list (`ps`, `pgrep`, `lsof`, `xargs`) and `fuser -k` run when all hits are of this chat, else the refusal names the numbers of its own programs. `kill NUMBER` of a foreign program asks the person. Seen on 26.12.: a run ended every process with `chrom` in its name with `kill -9` and hit another job. Linux knows whose program it is; macOS and Windows refuse by name and leave numbers to the access level. |
 
 ## Goals for 0.12
 

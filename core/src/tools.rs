@@ -816,7 +816,7 @@ pub fn desktop_external_browser_refusal(command: &str) -> Option<String> {
 
 /// Strips heredoc bodies (`<<EOF ... EOF`) from a shell command so text/data lines inside a heredoc
 /// (for example a test fixture containing the word "firefox" or "open") are never misparsed as shell commands.
-fn strip_heredoc_bodies(command: &str) -> String {
+pub(crate) fn strip_heredoc_bodies(command: &str) -> String {
     let mut out = Vec::new();
     let mut active_delim: Option<String> = None;
     for line in command.lines() {
@@ -911,6 +911,15 @@ pub fn permit_command(ctx: &Ctx, command: &str, cwd: &str) -> Option<String> {
     if (crate::scout::inside() || crate::route::current_role() == "scout") && !safe_here(ctx, command) {
         return Some("NOT run. A scout runs commands of the safe list only: read-only and build commands without shell operators. \
                      Report that this command is needed; the lead runs it.".to_string());
+    }
+    match crate::ending::verdict(ctx, command) {
+        crate::ending::Verdict::Free => {}
+        crate::ending::Verdict::Refuse(text) => return Some(text),
+        crate::ending::Verdict::Ask(why) => return match ask_person(command, cwd, "command", &why) {
+            Some(true) => None,
+            Some(false) => Some("NOT run. The user declined this command.".to_string()),
+            None => Some(format!("NOT run. {} The person decides that, and nobody can answer here.", why)),
+        },
     }
     if ctx.cfg["run_policy"].as_str() == Some("ask") && !crate::scout::inside() && crate::route::current_role() != "scout" {
         // Access level `every`: each command of the lead asks, also one of the safe list. A yes counts for this call only.

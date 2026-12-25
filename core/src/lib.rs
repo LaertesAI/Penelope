@@ -93,6 +93,7 @@ pub mod guardscan;
 pub mod guardteam;
 pub mod inbox;
 pub mod jobs;
+pub mod ending;
 pub mod laertes;
 pub mod llm;
 pub mod llmstream;

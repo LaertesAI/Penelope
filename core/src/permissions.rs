@@ -140,8 +140,9 @@ pub fn owner_env(ctx: &Ctx) -> Option<(&'static str, String)> {
 
 /// For a shell command of a turn. A process that works for another chat (a workflow run) names that chat in its
 /// environment; a Penelope program in the shell of a stored agent must ask for the agent. A command of a guardian review
-/// gets a Penelope folder of its own. Elsewhere nothing is added.
+/// gets a Penelope folder of its own. Every command carries the mark by which `ending` knows the programs of a chat.
 pub fn own_shell(ctx: &Ctx, cmd: &mut std::process::Command) {
+    cmd.env(crate::ending::MARK, crate::ending::owner(ctx));
     if ctx.cfg["_task_workspace"].is_string() {
         cmd.env("PENELOPE_HOME", crate::blobtasks::review_home());
     }
