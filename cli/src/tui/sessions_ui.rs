@@ -55,7 +55,7 @@ pub fn rows(app: &App, archived: bool) -> Rc<Vec<Value>> {
             return rows.clone();
         }
     }
-    let rows = Rc::new(sessions::list_json(&app.ctx, archived)["sessions"].as_array().cloned().unwrap_or_default());
+    let rows = Rc::new(sessions::tree_rows(sessions::list_json(&app.ctx, archived)["sessions"].as_array().map(Vec::as_slice).unwrap_or_default()));
     *cache = RowCache { stamp, archived, rows: Some(rows.clone()) };
     rows
 }
@@ -282,13 +282,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, sel: usize, archived: bool, as
         let pinned = e["pinned"] == Value::Bool(true);
         let gone = e["archived"] == Value::Bool(true);
         put(f, row, inner.x, y, if pinned { "★" } else { " " }, on(if chosen { INK } else { CLAY }, bg));
-        let meta = format!("{}  {:>3} turns", sessions::stamp(e["updated"].as_u64().unwrap_or(0)), e["turns"].as_u64().unwrap_or(0));
+        let meta = match e["turns"].as_u64().unwrap_or(0) {
+            1 => format!("{}    1 turn ", sessions::stamp_local(e["updated"].as_u64().unwrap_or(0))),
+            n => format!("{}  {:>3} turns", sessions::stamp_local(e["updated"].as_u64().unwrap_or(0)), n),
+        };
         put(f, row, inner.x + 2, y, &meta, on(side, bg));
         let title_x = inner.x + 4 + width(&meta) as u16;
         let editing = match (chosen, ask) { (true, Ask::Rename(text)) => Some(text.clone()), _ => None };
         let title = match &editing {
             Some(text) => format!("{}▏", text),
-            None => e["title"].as_str().unwrap_or("").to_string(),
+            None => {
+                let level = e["level"].as_u64().unwrap_or(0) as usize;
+                let branch = if level == 0 { String::new() } else { format!("{}└ ", "  ".repeat(level - 1)) };
+                format!("{}{}", branch, e["title"].as_str().unwrap_or(""))
+            }
         };
         let tail = if gone { "archived" } else if open { "open" } else { "" };
         let room = (inner.right().saturating_sub(title_x) as usize).saturating_sub(width(tail) + 2);

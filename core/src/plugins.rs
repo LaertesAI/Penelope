@@ -37,6 +37,7 @@ fn save(ctx: &Ctx, reg: &Value) -> Result<(), String> {
 /// in another one. Without the lock an import in the background and a switch of the person overwrite each other.
 /// `change` must be short: folders are read and checked before. The list of removed plugins follows the registry here.
 fn edit<T>(ctx: &Ctx, change: impl FnOnce(&mut Value) -> T) -> Result<T, String> {
+    crate::mcpapproval::adopt(ctx);
     let _ = fs::create_dir_all(&ctx.root);
     let _lock = crate::fslock::Lock::take(&ctx.root, "plugins.lock")?;
     let mut reg = load(ctx);
@@ -1422,8 +1423,9 @@ pub fn tool_server(name: &str) -> String {
 pub fn allowed(ctx: &Ctx) -> Vec<String> {
     let reg = active(ctx);
     let mut out = Vec::new();
-    for p in reg["plugins"].as_array().unwrap() {
-        for (k, s) in p["mcpServers"].as_object().unwrap() {
+    // the gate of the MCP servers reads this before every change: a registry without the list must not panic
+    for p in reg["plugins"].as_array().into_iter().flatten() {
+        for (k, s) in p["mcpServers"].as_object().into_iter().flatten() {
             let default = s["allow"].as_bool().unwrap_or_else(|| p["allow"].as_bool().unwrap_or(false));
             if default {
                 out.push(format!("mcp__{}__*", tool_server(k)));
@@ -2754,13 +2756,18 @@ pub fn server_entry(ctx: &Ctx, name: &str) -> Option<(Value, bool)> {
         }
     }
     let reg = active(ctx);
-    for p in reg["plugins"].as_array().unwrap() {
+    for p in reg["plugins"].as_array().into_iter().flatten() {
         if let Some(server) = p["mcpServers"].as_object().and_then(|o| o.get(name)) {
             // A server may carry its own switch (`mcp allow NAME`); without one the plugin's switch holds.
             return Some((server.clone(), server["allow"].as_bool().unwrap_or_else(|| p["allow"].as_bool().unwrap_or(false))));
         }
     }
     None
+}
+
+/// The plugin that holds the server of this name.
+pub fn plugin_of_server(ctx: &Ctx, name: &str) -> Option<String> {
+    active(ctx)["plugins"].as_array()?.iter().find(|p| p["mcpServers"].get(name).is_some())?["name"].as_str().map(str::to_string)
 }
 
 fn mcp_registry(ctx: &Ctx) -> PathBuf {
@@ -2773,6 +2780,7 @@ pub fn mcp_load(ctx: &Ctx) -> Value {
 }
 
 fn mcp_save(ctx: &Ctx, value: &Value) -> Result<(), String> {
+    crate::mcpapproval::adopt(ctx);
     fs::write(mcp_registry(ctx), serde_json::to_string_pretty(value).unwrap()).map_err(|e| format!("cannot write {}: {}", mcp_registry(ctx).display(), e))
 }
 
@@ -2926,6 +2934,7 @@ pub fn mcp_remove(ctx: &Ctx, name: &str) -> String {
     if servers.remove(name).is_none() {
         return format!("no standalone MCP server named {}. penelope mcp list shows the names.", name);
     }
+    crate::mcpapproval::forget(ctx, name);
     match mcp_save(ctx, &reg) {
         Ok(_) => format!("MCP server {} removed", name),
         Err(e) => format!("NOT removed. {}", e),
@@ -2990,8 +2999,9 @@ pub fn mcp_set_tool_allow(ctx: &Ctx, name: &str, tool: &str, allow: bool) -> Str
 pub fn servers(ctx: &Ctx) -> Value {
     let reg = active(ctx);
     let mut out = json!({});
-    for p in reg["plugins"].as_array().unwrap() {
-        for (k, s) in p["mcpServers"].as_object().unwrap() {
+    // the gate of the MCP servers reads this before every change: a registry without the list must not panic
+    for p in reg["plugins"].as_array().into_iter().flatten() {
+        for (k, s) in p["mcpServers"].as_object().into_iter().flatten() {
             out[k] = s.clone();
         }
     }

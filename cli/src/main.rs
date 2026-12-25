@@ -149,7 +149,7 @@ penelope workflow run NAME|FILE [--yes] [--resume ID] [--args JSON] [--budget EU
 penelope models [PROVIDER]   the chat models the provider reports, with its effort levels
 penelope provider use NAME|auto [--role main|weak|scout] [--model MODEL] [--workspace ID] [--base-url URL]
                               write one model setting from the table to config.json (NAME laertes needs laertes_server.enabled)
-penelope sessions [--all]     list the stored sessions, newest first; --all adds the archived ones
+penelope sessions [--all]     list the stored sessions, newest first, subsessions indented; --all adds the archived ones
 penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes
                               manage a session; ID is a full id, an id prefix that only one session has, or #N for
                               line N of the list; fork copies the transcript and the history of a session (a claude
@@ -171,6 +171,8 @@ penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--fol
                               it works in DIR, without --folder in a folder of its own below .penelope/blobs
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
+penelope agents persist NAME [on|off] [--daily-eur 1]  keep the Blob running as its own process
+penelope agents guard-team [REPO]  a team of Blobs checks every update for breaking changes (guard-team help)
 penelope teams new NAME --members a,b
                               a team of stored agents with one chat: .penelope/teams/NAME/chat.krk (compact) and chat.md (readable)
 penelope teams list | show NAME | rm NAME | add NAME AGENT | remove NAME AGENT
@@ -184,6 +186,7 @@ penelope teams pump NAME [--rounds N]
                               wake the members for N rounds (default 6) on the open chat lines, without a new task
 penelope teams translate NAME [--yes]
                               opt-in: the weaker model reads the chat lines the local decoder could not (without --yes it only says the cost)
+penelope teams persist NAME [on|off] [--daily-eur 1]   keep the team running as its own process
 penelope teams measure [--real]
                               tokens of a 10-message exchange in the compact chat form and in plain prose; --real counts them on the weaker model
 penelope agents import --list | --from claude,codex,gemini
@@ -224,8 +227,9 @@ penelope board show ID       one entry in full, with its readers
 penelope board consolidate [--dry-run]
                               move pinned entries, twice-read decisions and facts and open questions into the memory, archive the board
 penelope board wipe [--yes]  delete every entry of the board without moving anything (asks first)
-penelope search [--engine E] [--fresh] WORDS
-                              search several engines, cache, rank, print up to 8 results
+penelope search [--engine E] [--fresh] [--topic web|science|code|news] [--recency day|week|month|year] WORDS
+                              our own engine (laertes): several sources, merged, ranked, up to 8 results
+penelope search engine        ask every part of the own engine once: ms and hits per source
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]
                               the last call of each engine (`search probe` probes engines, `search instances` lists SearXNG URLs, `search instances add URL` adds one)
@@ -268,6 +272,8 @@ penelope price MODEL IN OUT   set a price in dollars per million tokens
 penelope tools                every tool with its arguments and the roles that may call it
 penelope screen tools         the tools ScreenCodec really offers
 penelope screen demo URL      open a page and read it as text in one process
+penelope screen hosts [add|remove HOST]
+                              the websites the browser may open (* for every public one); a new one is asked for
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
@@ -314,6 +320,7 @@ penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow]
                               register a standalone MCP server
 penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]
                               register a remote MCP server (https, or http on localhost)
+penelope mcp connect NAME     approve on the website, then confirm here: only then does a server start
 penelope mcp remove NAME      remove a standalone MCP server
 penelope mcp allow|deny NAME  put its tools on or off the allow list; allow reads and scans its tool list
 penelope mcp scan NAME        scan the tool names, descriptions and schemas of a server for hidden orders
@@ -482,6 +489,8 @@ fn main() {
         config::load(&config::find_root(root_arg.as_deref()))
     };
     claudecli::configure(&ctx.cfg);
+    // servers allowed before the approval record existed are taken over once, before anything can add one
+    penelope_core::mcpapproval::adopt(&ctx);
     reports::install_panic_hook();
     ask_for_reports(&mut ctx, cmd);
     // The sender does not start for `reports` (a switch-off must run before anything leaves) or for help and version.
@@ -619,6 +628,19 @@ fn main() {
                 std::process::exit(2);
             } else if action == "status" {
                 println!("{}", cursor::status_text());
+            } else if action == "hosts" {
+                let entry = args.get(3).cloned().unwrap_or_default();
+                let done = match args.get(2).map(String::as_str) {
+                    None | Some("list") => Ok(webhosts::entries(&ctx).join(",")),
+                    Some("add") => webhosts::add(&ctx, &entry),
+                    Some("remove") => webhosts::remove(&ctx, &entry),
+                    Some(_) => Err("usage: penelope screen hosts [list | add HOST | remove HOST]   (HOST: example.org, *.example.org, or * for every public website)".to_string()),
+                };
+                match done {
+                    Ok(list) if list.is_empty() => println!("no websites yet; the browser asks for each new one"),
+                    Ok(list) => println!("{}", list.replace(',', "\n")),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
             } else if action == "launch" {
                 let program = args[2..].join(" ");
                 match screen::tool(&ctx, &serde_json::json!({"action": "launch", "program": program})) {
@@ -939,6 +961,12 @@ fn main() {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
         },
+        "agents" | "teams" | "team" if matches!(args.get(1).map(String::as_str), Some("persist" | "serve")) => {
+            match penelope_core::blobservice::command(&ctx, cmd, &args[1..]) {
+                Ok(text) => if !text.is_empty() { println!("{}", text) },
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "agents" if args.get(1).map(String::as_str) == Some("chat") => {
             let name = args.get(2).map(String::as_str).unwrap_or("").trim_start_matches('$').to_string();
             if name.is_empty() {
@@ -973,6 +1001,10 @@ fn main() {
             }
         }
         "teams" | "team" => teams_command(&ctx, &args[1..]),
+        "agents" if args.get(1).map(String::as_str) == Some("guard-team") => match penelope_core::guardteam::cli(&ctx, &args[2..]) {
+            Ok(text) => println!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "agents" if args.get(1).map(String::as_str) == Some("import") => match penelope_core::agentfiles::cli(&ctx, &args[2..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }
@@ -1515,6 +1547,12 @@ fn main() {
                 }
             }
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("connect") && args.len() >= 3 => {
+            match mcp_connect(&ctx, &args[2]) {
+                Ok(said) => println!("{}", said),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("remove") && args.len() >= 3 => {
             let said = plugins::mcp_remove(&ctx, &args[2]);
             if said.ends_with("removed") { toolscan::forget(&ctx, &args[2]); }
@@ -1581,7 +1619,7 @@ fn main() {
         }
         "mcp" if args.len() > 1 => {
             // A mistyped or incomplete `mcp` verb must not start the stdio server, which would wait on stdin.
-            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | login NAME [--client-id ID] [--scope S] | login --list | logout NAME | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
+            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | login NAME [--client-id ID] [--scope S] | login --list | logout NAME | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | connect NAME | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
             std::process::exit(2);
         }
         "mcp" => {
@@ -1718,22 +1756,29 @@ fn main() {
             Some("add") if args.len() >= 4 => println!("{}", search::instances_add(&ctx, &args[3])),
             _ => print!("{}", search::instances(&ctx)),
         },
+        "search" if args.get(1).map(String::as_str) == Some("engine") => print!("{}", penelope_core::laertes::status(&ctx)),
         "search" => {
             let mut engine = None;
             let mut fresh = false;
+            let (mut topic, mut recency) = (String::new(), String::new());
             let mut words = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--engine" => { engine = args.get(i + 1).cloned(); i += 2; }
                     "--fresh" => { fresh = true; i += 1; }
+                    "--topic" => { topic = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+                    "--recency" => { recency = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
                     other => { words.push(other.to_string()); i += 1; }
                 }
             }
-            let opts = search::Options { engine, fresh, ..Default::default() };
+            let opts = search::Options { engine, fresh, topic, recency, ..Default::default() };
             let q = words.join(" ");
             match search::search_hits(&ctx, &q, &opts) {
-                Ok((hits, engines)) => println!("{}", search::format_hits(&hits, &q, &engines)),
+                Ok((mut hits, engines)) => {
+                    penelope_core::laertes::add_passages(&ctx, &mut hits, &q);
+                    println!("{}", search::format_hits(&hits, &q, &engines))
+                }
                 Err(e) => { loom::warn(&e); std::process::exit(2); }
             }
         }
@@ -2140,6 +2185,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
             emit(serde_json::json!({"event": "compact", "note": note, "path": path, "tokens_before": before, "tokens_after": after})),
         backend::Event::Notice(text) => emit(serde_json::json!({"event": "notice", "text": text})),
         backend::Event::Plan(items) => emit(serde_json::json!({"event": "plan", "items": items})),
+        backend::Event::Bind { .. } => {}
         backend::Event::Steered(text) => emit(serde_json::json!({"event": "steered", "text": text})),
         backend::Event::Usage { context, output, session, .. } => emit(serde_json::json!({"event": "usage", "context": context, "out": output, "session": session})),
     });
@@ -2407,7 +2453,17 @@ fn repl(mut ctx: config::Ctx, resume: Option<backend::Chat>) {
     let mut chat = resume.unwrap_or_else(backend::Chat::new);
     chat.mode = ctx.cfg["_start_mode"].as_str().filter(|m| cli_mode_allowed(m)).map(String::from).unwrap_or_else(|| "code".to_string());
     let stdin = std::io::stdin();
+    let mut suggest_seen = (String::new(), 0u64);
     loop {
+        if let Some(id) = chat.session.clone() {
+            if suggest_seen.0 != id {
+                suggest_seen = (id.clone(), 0);
+            }
+            if let Some((text, newest)) = penelope_core::suggest::listing(&ctx, &id, suggest_seen.1) {
+                suggest_seen.1 = newest;
+                println!("{}", text);
+            }
+        }
         print!("you> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -2521,6 +2577,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
                 Err(e) => loom::warn(&e),
             }
         }
+        "suggest" => repl_suggest(ctx, chat, rest, std::io::stdin().is_terminal()),
         "sessions" => {
             let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
             match sessions::cli(ctx, &args) {
@@ -2599,6 +2656,7 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
              /model, /providers  show active models or provider table (/auth, /login [NAME])\n\
              /undo, /diff        undo last file edit, or show git diff\n\
              /sessions, /inbox   list stored sessions or inbox events\n\
+             /suggest [N]        the suggestions of this chat; N starts one, drop N dismisses it\n\
              /tasks, /board      durable task board or shared whiteboard\n\
              /map, /brain, /note memory map, graph, or store a project note\n\
              /rules, /cost       shared rules or token/euro cost report\n\
@@ -2610,6 +2668,35 @@ fn repl_command(ctx: &mut config::Ctx, chat: &mut backend::Chat, line: &str) -> 
         other => loom::warn(&format!("no command /{} in the plain chat (use the full screen interface)", other)),
     }
     true
+}
+
+/// `/suggest` in the plain chat. A suggestion starts only for a person at a terminal: input from a pipe is refused,
+/// so a command a model runs cannot start one.
+fn repl_suggest(ctx: &config::Ctx, chat: &mut backend::Chat, rest: &str, terminal: bool) {
+    use penelope_core::suggest::{self, Typed};
+    let dismisses_or_lists = rest.is_empty() || rest.starts_with("drop");
+    if !terminal && !dismisses_or_lists {
+        loom::warn("NOT started. A suggestion starts only from a terminal.");
+        return;
+    }
+    match suggest::typed(ctx, chat.session.as_deref().unwrap_or(""), rest) {
+        Err(e) => loom::warn(&e),
+        Ok(Typed::Said(text)) => println!("{}", text),
+        Ok(Typed::Start(start)) => match start.kind.as_str() {
+            // The plain chat has no input line to fill: the text is shown, and sending it is up to the person.
+            "next_step" => println!("next step, send it or change it:\n{}", start.prompt),
+            "task" => match start.file_task(ctx) {
+                Ok(said) => println!("{}", said),
+                Err(e) => loom::warn(&e),
+            },
+            _ => {
+                *chat = backend::Chat::new();
+                start.prepare(chat);
+                println!("subsession: {} (in mode {})", start.title, start.mode);
+                answer(ctx, chat, &start.prompt);
+            }
+        },
+    }
 }
 
 /// `penelope teams ...`: create, look at and run teams of agents.
@@ -2996,7 +3083,7 @@ fn suggest_command(input: &str) -> Option<&'static str> {
 /// `penelope mod ...`: the same verbs as `/mod` in the interface. `on` checks the whole mod (manifest, colours, keys)
 /// before it remembers the name, so a broken mod leaves the old look; the interface applies it when it starts.
 fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
-    const VERBS: &str = "list, new TEXT, on NAME, off, remove NAME, show, components";
+    const VERBS: &str = "list, new NAME, on NAME, off [NAME], remove NAME, show, components";
     let verb = args.first().map(String::as_str).unwrap_or("list");
     let arg = args.get(1..).map(|a| a.join(" ")).unwrap_or_default();
     let arg = arg.trim();
@@ -3015,6 +3102,11 @@ fn mod_cli(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
                                   module.theme.len(), if module.theme.len() == 1 { "" } else { "s" }, module.keys.len(), if module.keys.len() == 1 { "" } else { "s" });
             for warning in &module.warnings { out.push_str(&format!("  ! {}\n", warning)); }
             Ok(out)
+        }
+        // a code mod is named; without a name the look mod goes off
+        "off" if !arg.is_empty() && mods::open(ctx, arg).is_ok_and(|m| m.main.is_some()) => {
+            penelope_core::modhost::disable(ctx, arg)?;
+            Ok(format!("mod {} off", arg))
         }
         "off" => match mods::active(ctx) {
             Some(name) => {
@@ -3088,6 +3180,21 @@ mod tests {
         assert!(HELP.contains("penelope inbox [list|unread|read ID|read-all|clear|json]") && HELP.contains("penelope message TO TEXT")
                 && HELP.contains("penelope runs [--json]") && HELP.contains("penelope sessions rename ID TITLE | archive ID | unarchive ID | pin ID | unpin ID | fork ID | delete ID --yes"), "{}", HELP);
         assert!(HELP.contains("--cron \"MIN HOUR DOM MON DOW\"") && HELP.contains("penelope sessions [--all]"), "{}", HELP);
+    }
+
+    #[test]
+    fn a_suggestion_does_not_start_from_piped_input() {
+        let root = std::env::temp_dir().join(format!("penelope-cli-suggest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = config::load(&root);
+        ctx.cfg["_caller_session"] = serde_json::json!("api-p");
+        penelope_core::suggest::tool(&ctx, &serde_json::json!({"title": "t", "prompt": "p", "kind": "subsession"})).unwrap();
+        let mut chat = backend::Chat::new();
+        chat.session = Some("api-p".to_string());
+        repl_suggest(&ctx, &mut chat, "1", false);
+        assert_eq!(penelope_core::suggest::open(&ctx, "api-p").len(), 1);
+        assert!(chat.child_of.is_none() && chat.session.as_deref() == Some("api-p"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3309,7 +3416,56 @@ fn run_mcp_add(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
         let extra: Vec<String> = cmd_args.iter().skip(1).cloned().collect();
         plugins::mcp_add_full(ctx, &args[2], &command, &extra, &opts, allow)
     };
-    Ok(if allow { toolscan::after_allow(ctx, &args[2], &said) } else { said })
+    let said = if allow { toolscan::after_allow(ctx, &args[2], &said) } else { said };
+    Ok(if said.starts_with("NOT") { said } else { format!("{said}\nIt starts after your approval: penelope mcp connect {}", args[2]) })
+}
+
+/// `penelope mcp connect NAME`: the approval on the website, then the person's own yes in this terminal. A model has no
+/// terminal and `protect::self_call_refusal` refuses the command in its shell.
+fn mcp_connect(ctx: &config::Ctx, name: &str) -> Result<String, String> {
+    use penelope_core::mcpapproval as approval;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err("NOT connected. Connecting an MCP server needs you at a terminal. Run penelope mcp connect NAME yourself.".to_string());
+    }
+    let request = approval::request(ctx, name)?;
+    let site = penelope_core::cloud::site_url(ctx, None);
+    if !penelope_core::cloud::trusted_host(&site) {
+        return Err(format!("NOT connected. {site} is not the Laertes server of this build."));
+    }
+    let token = penelope_core::cloud::sign_in_tokens().into_iter().next()
+        .ok_or("NOT connected. Sign in first: penelope login laertes")?;
+    let spec = request.web_spec("allow", String::new());
+    let start = approval::start_mcp_approval(&site, &token, &spec)?;
+    println!("Approve on the website: {}\nCode: {}", start.verification_uri, start.user_code);
+    let _ = penelope_core::mcpauth::open_browser(&start.verification_uri);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(start.expires_in);
+    let mut wait = start.interval.max(2);
+    let grant = loop {
+        if std::time::Instant::now() > until {
+            return Err("NOT connected. The code expired.".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        match approval::poll_grant(&site, &token, &start, &request)? {
+            approval::Step::Granted(grant) => break grant,
+            approval::Step::Waiting(approval::McpChallengePoll::Pending) => {}
+            approval::Step::Waiting(approval::McpChallengePoll::SlowDown(secs)) => wait = secs,
+            approval::Step::Waiting(approval::McpChallengePoll::Denied) => return Err("NOT connected. You declined it on the website.".to_string()),
+            approval::Step::Waiting(approval::McpChallengePoll::Error(e)) => return Err(format!("NOT connected. {e}")),
+            approval::Step::Waiting(_) => return Err("NOT connected. The code expired.".to_string()),
+        }
+    };
+    println!("\nName:      {}\nOrigin:    {}\nCommand:   {}\nVariables: {}", request.name, request.origin,
+             if request.url.is_empty() { format!("{} {}", request.command, request.args.join(" ")) } else { approval::redact_url(&request.url) },
+             if request.env_names.is_empty() { "none".to_string() } else { request.env_names.join(", ") });
+    print!("Connect? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja") {
+        return Err("NOT connected.".to_string());
+    }
+    approval::confirm(ctx, grant)?;
+    Ok(toolscan::after_allow(ctx, name, &plugins::mcp_set_allow(ctx, name, true)))
 }
 
 fn login_wants_laertes(ctx: &config::Ctx, args: &[String], interactive_tty: bool) -> bool {

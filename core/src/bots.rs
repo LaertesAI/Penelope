@@ -1537,6 +1537,12 @@ pub fn launchd_plist(exe: &str, workdir: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>ai.laertes.penelope-bot</string>\n  <key>ProgramArguments</key><array><string>{exe}</string><string>bot</string><string>run</string></array>\n  <key>WorkingDirectory</key><string>{workdir}</string>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict>\n</plist>\n")
 }
 
+/// A text as its header says it is stored: the task file of Windows declares UTF-16, and `schtasks` refuses another one.
+pub(crate) fn file_bytes(text: &str) -> Vec<u8> {
+    if !text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>") { return text.as_bytes().to_vec(); }
+    std::iter::once(0xFEFFu16).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+}
+
 pub fn task_xml(exe: &str, workdir: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>\n  <Actions Context=\"Author\"><Exec><Command>{exe}</Command><Arguments>bot run</Arguments><WorkingDirectory>{workdir}</WorkingDirectory></Exec></Actions>\n</Task>\n")
 }
@@ -1579,7 +1585,7 @@ pub fn write_unit(ctx: &Ctx) -> Result<(std::path::PathBuf, String), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    std::fs::write(&path, file_bytes(&text)).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     Ok((path, text))
 }
 
@@ -1778,6 +1784,19 @@ fn run_one(ctx: &Ctx, kind: &'static str) -> Result<String, String> {
     };
     let _ = std::fs::remove_file(pidfile(ctx, kind));
     r.map(|_| "bot ended".to_string()).map_err(|e| redact(&e, &[]))
+}
+
+/// One line to every chat paired with the Telegram bot. Ok(0) when there is no token or no paired chat.
+pub fn notify_paired(ctx: &Ctx, text: &str) -> Result<usize, String> {
+    let chats = read_state(ctx)["telegram"]["paired"].as_array().cloned().unwrap_or_default();
+    if chats.is_empty() || token(ctx, "telegram", "bot").is_none() {
+        return Ok(0);
+    }
+    let (t, secrets, _) = make_transport(ctx, "telegram")?;
+    for p in &chats {
+        t.send(p["chat"].as_str().unwrap_or(""), text, &[]).map_err(|e| format!("telegram: {}", redact(&e, &secrets)))?;
+    }
+    Ok(chats.len())
 }
 
 fn test_cmd(ctx: &Ctx) -> Result<String, String> {
@@ -2233,6 +2252,15 @@ mod tests {
         ctx.cfg["bots"]["telegram"]["enabled"] = json!(false);
         assert_eq!(report(&ctx, "off"), 0, "a bot that is switched off sends nothing");
         std::env::remove_var("PENELOPE_TEST_REPORT_TOKEN");
+    }
+
+    #[test]
+    fn the_task_file_of_windows_is_stored_as_utf_16() {
+        let bytes = file_bytes(&task_xml("C:\\Jörg\\p.exe", "C:\\"));
+        assert_eq!(bytes[..4], [0xFF, 0xFE, b'<', 0]);
+        let units: Vec<u16> = bytes[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert!(String::from_utf16(&units).unwrap().contains("Jörg"));
+        assert_eq!(file_bytes("[Unit]\n"), b"[Unit]\n");
     }
 
     #[test]

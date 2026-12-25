@@ -2742,7 +2742,7 @@ pub fn learn(ctx: &Ctx, user: &str, answer: &str) -> Vec<String> {
 /// Normalizes raw plan items into canonical `{text, state}` entries.
 pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    for item in items.as_array().cloned().unwrap_or_default().iter().take(12) {
+    for item in items.as_array().cloned().unwrap_or_default().iter().take(40) {
         let raw_text = item["text"]
             .as_str()
             .or_else(|| item["title"].as_str())
@@ -2770,8 +2770,11 @@ pub fn normalize_plan_items(items: &serde_json::Value) -> Vec<serde_json::Value>
     out
 }
 
-/// Reads the persisted plan items from `.penelope/plan.json`.
+/// The plan of this chat, else the last plan of the project from `.penelope/plan.json`.
 pub fn read_plan_items(ctx: &Ctx) -> Vec<serde_json::Value> {
+    if let Some(own) = crate::plan::flat_of_chat(ctx) {
+        return own;
+    }
     fs::read_to_string(ctx.root.join("plan.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -3057,15 +3060,47 @@ pub fn clipboard(ctx: &Ctx, action: &str, text: &str) -> String {
 
 /// The tool role takes a computer task. A smaller model sees only `screen`, `cursor` and the plugin MCP tools, so a
 /// long sequence of clicks does not spend the lead's context.
-pub fn computer(ctx: &Ctx, task: &str, max_steps: usize) -> String {
+pub fn computer(ctx: &Ctx, args: &serde_json::Value) -> String {
+    let arg = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
+    let task = arg("task");
+    if task.is_empty() {
+        return "NOT started. Say in task what to do and what counts as done.".to_string();
+    }
     if crate::agents::depth() > 0 {
         return "NOT started. A subagent cannot start a computer task of its own.".to_string();
     }
-    match crate::agents::free_task(ctx, "tool", task, if max_steps == 0 { 8 } else { max_steps }) {
-        Ok(text) => {
-            let short: String = text.chars().take(4000).collect();
-            format!("the tool model finished the computer task. Its steps stay out of your context.\n{}", guard(ctx, &short))
-        }
+    let steps = args["max_steps"].as_u64().unwrap_or(0).clamp(0, 30) as usize;
+    let steps = if steps == 0 { 12 } else { steps };
+    let target = { let t = arg("target"); if t.is_empty() { "page".to_string() } else { t } };
+    if target == "plugins" {        // the MCP servers of plugins, with the full tool set of the role
+        return match crate::agents::free_task(ctx, "tool", &task, steps) {
+            Ok(text) => format!("the tool model finished the computer task. Its steps stay out of your context.\n{}", guard(ctx, &text.chars().take(4000).collect::<String>())),
+            Err(e) => format!("the tool model could not take the task: {}", e),
+        };
+    }
+    let kind = target.split(':').next().unwrap_or("page").trim().to_lowercase();
+    if !matches!(kind.as_str(), "page" | "browser" | "window" | "screen" | "monitor") {
+        return "NOT started. target is page, browser, window, window:<words of the title>, screen, monitor:<name> or plugins.".to_string();
+    }
+    if ctx.cfg["_blob_tools"].as_array().map(|l| !l.iter().any(|t| matches!(t.as_str(), Some("screen" | "*")))).unwrap_or(false) {
+        return "NOT started. The tool screen is not in the list of this agent, so its helper cannot have it either.".to_string();
+    }
+    // The own browser may be used at once. On what the person sees, a helper only looks unless the call says act.
+    let act = match arg("rights").as_str() { "act" => true, "read" => false, _ => kind == "page" };
+    let mut own = ctx.clone();
+    own.cfg["_screen_scope"] = serde_json::json!({"id": format!("{}-{}", std::process::id(), crate::agentlive::now_ms()), "target": kind, "full": target, "act": act, "steps": steps,
+                                            "taint": crate::gates::snapshot().map(|t| t.source)});
+    own.cfg["_blob_tools"] = serde_json::json!(["screen", "attachment_read"]);
+    let url = arg("url");
+    let order = format!("Work on target {} with the tool screen. {}{} Give focus with every look, a few words of what you need, and use the ids of the last answer. \
+Stop as soon as the task is done. When a step waits for a confirmation, stop and report its code and summary word for word. \
+Answer in at most 5 short sentences: the result, the facts with the address they come from, and what is missing.\n\nTask: {}",
+        target,
+        if url.is_empty() { String::new() } else { format!("Start with action open and url {}. ", url) },
+        if act { "You may click and type." } else { "You may only look, open and scroll." },
+        task);
+    match crate::agents::screen_task(&own, &order, &task, steps) {
+        Ok(done) => format!("the tool model finished the computer task. Its steps stay out of your context.\n{}", guard(ctx, &done.text.chars().take(4000).collect::<String>())),
         Err(e) => format!("the tool model could not take the task: {}", e),
     }
 }
@@ -4096,11 +4131,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["roles"] = serde_json::json!({"tool": {"kind": "openai", "base_url": format!("{}/v1", address), "model": "tool-test", "api_key_env": ""}});
-        let said = computer(&ctx, "Open the page and click Increase", 4);
+        let said = computer(&ctx, &serde_json::json!({"task": "Open the page and click Increase", "max_steps": 4}));
         assert!(said.contains("tool model finished") && said.contains("clicked the button"), "{}", said);
         let sent = seen.lock().unwrap()[0].body.clone();
         let names: Vec<&str> = sent["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"screen") && names.contains(&"cursor") && !names.contains(&"write"), "{:?}", names);
+        assert!(names.contains(&"screen") && !names.contains(&"mcp_call") && !names.contains(&"write"), "{:?}", names);
         let usage: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join(".penelope/usage.json")).unwrap()).unwrap();
         assert_eq!(usage["models"]["tool|tool-test"]["calls"], 1);
         let _ = fs::remove_dir_all(&dir);

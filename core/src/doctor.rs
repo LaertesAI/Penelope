@@ -121,6 +121,7 @@ pub fn text(ctx: &Ctx) -> String {
         ),
     );
     line("web search", true, search::kind(ctx).to_string());
+    if search::kind(ctx) == "laertes" { line("laertes search", true, crate::laertes::summary(ctx)); }
     line("search API", true, search::api_status(ctx));
     let reader = ctx.cfg["reader"]["url"].as_str().filter(|u| !u.is_empty());
     line(

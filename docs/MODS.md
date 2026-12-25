@@ -1,6 +1,119 @@
 # Mods
 
-A mod is a folder `.penelope/mods/NAME/` with a manifest `.penelope-mod.json` (or `mod.json`). One mod is active at a time. `/mod on NAME` applies it, `/mod off` restores everything from before. A mod runs no code.
+A mod is a folder `.penelope/mods/NAME/` with a manifest `.penelope-mod.json` (or `mod.json`). There are two kinds.
+
+- A look mod changes colours, texts and order. One is active at a time: `/mod on NAME`, `/mod off`. It runs no code.
+- A function mod names `main`, a JavaScript file. Any number of them run beside the look mod, in Penelope Desktop only.
+
+## First example
+
+`penelope mod new hello` writes this. Then switch it on in Penelope Desktop under Einstellungen > Mods.
+
+`.penelope/mods/hello/.penelope-mod.json`:
+
+```json
+{"name": "hello", "version": "1.0.0", "description": "shows the last answer time",
+ "main": "main.js", "permissions": ["events", "ui"]}
+```
+
+`.penelope/mods/hello/main.js`:
+
+```js
+penelope.on("answer_end", ({ ok, ms }) => {
+  penelope.ui.set("status", { text: (ms / 1000).toFixed(1) + " s", title: ok ? "Last answer" : "Failed" });
+});
+```
+
+`penelope mod new NAME --look` writes a look mod instead. Two examples with a use lie in `mods/`: `turn-meter` (time, tokens and cost per answer and per day) and `snippets` (`/snip save NAME TEXT`, one click into the input).
+
+## Places
+
+| Slot | Where | Right |
+| --- | --- | --- |
+| `sidebar` | above Einstellungen in the side bar | `ui` |
+| `header` | the top bar, before Overview | `ui` |
+| `composer` | the bar under the input; the icons of the input stay | `ui` |
+| `status` | a line under the input | `ui` |
+| `message` | an entry in the right-click menu of a message | `ui` |
+| `panel` | a box in the side bar with a title, lines and buttons | `panels` |
+
+`penelope.ui.set(slot, item)` draws, `penelope.ui.set(slot, null)` removes. `slot/ID` adds a second item in one slot, 12 items per mod at most. An item is `{text, title, badge, disabled}` (80, 200 and 8 characters). A panel is `{title, lines: [text], buttons: [{id, text}]}` (20 lines, 12 buttons). Everything is shown as text; a mod sends no HTML.
+
+A slash command is `penelope.commands.register(name, description, fn)` with the right `commands`. A built-in name stays built in.
+
+### Icons
+
+`ui.icons` maps a place to an SVG file of the mod, for a look mod and a function mod.
+
+```json
+"ui": {"icons": {"nav.memory": "brain.svg", "slot.status": "clock.svg"}}
+```
+
+The places: `nav.blobs`, `nav.factories`, `nav.memory`, `nav.apps`, `nav.settings`, `header.sidebar`, `header.menu` replace an icon of the app. `slot.sidebar`, `slot.header`, `slot.composer`, `slot.status`, `slot.message`, `slot.panel` give the items of the mod an icon (the message menu shows text only).
+
+The SVG is read and written again by the core. Allowed elements: `svg`, `g`, `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon`. Allowed attributes: shapes, sizes, stroke, fill, opacity, transform. Refused: `script`, `style`, event attributes, `href`, `url(`, entities, declarations, text. At most 8 KB and 200 elements. Every colour becomes `currentColor`.
+
+## Events
+
+`penelope.on(name, fn)` and `penelope.off(name, fn)`. App events need the right `events`.
+
+| Event | Data |
+| --- | --- |
+| `session_open` | `{session}` |
+| `answer_start` | `{session}` |
+| `answer_end` | `{session, ok, ms, tokens_in, tokens_out, eur}`, with `read:messages` also `text` |
+| `tool_start` | `{name}` |
+| `tool_end` | `{name, ok}` |
+| `message_sent` | `{length}`, with `read:messages` also `text` |
+| `blob_state` | `{agent, state}` |
+| `team_message` | `{from}` |
+| `theme_changed` | `{theme}` |
+| `project_changed` | `{name}`, the folder name without its path |
+| `click` | `{slot, id}`, in the message menu also `message: {role}`, with `read:messages` also `message.text` |
+| `command` | the arguments go to the function given to `commands.register` |
+
+`blob_state` and `team_message` come from what the window reads: agent turns it streams, and the agent and team lists while the Blobs view or the Overview is open. A change nobody looks at is not reported.
+
+Own events: `penelope.emit("done", data)` reaches every mod that listens to `mod:NAME:done`, where `NAME` is the folder of the sender.
+
+## API
+
+| Call | Right | Effect |
+| --- | --- | --- |
+| `penelope.on`, `off` | `events` for app events | listen |
+| `penelope.emit(name, data)` | none | own event |
+| `penelope.ui.set(slot, item)` | `ui`, `panels` | draw or remove |
+| `penelope.ui.toast(text)` | none | short notice, one per 3 s |
+| `penelope.commands.register` | `commands` | slash command |
+| `penelope.storage.get(key)`, `set(key, value)` | `storage` | promise; 64 KB per mod; `null` removes a key |
+| `penelope.composer.insert(text)` | `composer` | adds text to the input within 10 s after a click or command of the person, once; never sends |
+
+## Rights
+
+The manifest lists them in `permissions`: `events`, `read:messages`, `ui`, `panels`, `commands`, `composer`, `storage`.
+
+- When a function mod goes on for the first time, Penelope Desktop shows each right as a sentence and asks.
+- The yes is for the hash of every file of the mod. One changed byte stops the mod at the next load and asks again.
+- The yes lies in the state folder (`~/.penelope/state/mods-consent.json`). No file tool of a model writes there, `/mod on` and `penelope mod on` refuse a mod with code, and a file in the project cannot switch code on.
+- The yes is given in the window. A model that controls the screen with the right `screen` could click it, like any other dialog.
+
+## Limits
+
+The code runs in a Web Worker inside an iframe with `sandbox="allow-scripts"` (no origin of its own) and `default-src 'none'; connect-src 'none'`. The worker has no `window`, `document`, Tauri, network, WebRTC, database or nested worker. `scripts/mod-sandbox-test.mjs` (Chromium) and `scripts/mod-sandbox-test.py` (WebKitGTK) in Penelope Desktop check this.
+
+Never possible: answering an approval, changing a safety setting, reading the vault, sending a prompt without a click of the person.
+
+A mod is stopped with a notice when it does not start or stops answering for three checks (about 8 s), sends more than 200 messages in a second (or 50 per second for longer), sends a message over 32 KB, or ends with a syntax error. A mod folder holds at most 100 files and 2 MB, no link, and `main` at most 256 KB. Without a running mod nothing is created; one flag is tested per command of the window.
+
+A function mod may not carry `theme`, `layout`, `keys`, `picture` or a `ui` field other than `icons`.
+
+## Terminal
+
+Function mods do not run in the terminal. It has no JavaScript engine with a closed frame, and the hooks of `config.json` are shell commands with the rights of the person. A mod that could add a hook would run any program without the sandbox above, so mods cannot name hooks. Hooks the person writes into `config.json` stay as before.
+
+## Look mods
+
+One mod is active at a time. `/mod off` restores everything from before.
 
 ```json
 {
@@ -21,6 +134,8 @@ A mod is a folder `.penelope/mods/NAME/` with a manifest `.penelope-mod.json` (o
 
 Commands: `/mod list`, `/mod show` (the ui block of the active mod), `/mod components` (the ids below), `penelope mod components`, `penelope mod show`.
 
+Penelope Desktop applies `tokens`, `css`, `icons`, and `hide` and `labels` for the parts its window still has: `header.brand`, `header.env`, `header.cost`, `rail`, `rail.chat`, `rail.cluster`, `rail.memory`, `rail.workflows`, `sessions`, `chat.modes`. It does not apply `order`, `density` or `panels` yet, and the other desktop ids of the table below have no part in the window. The terminal applies every field of its own ids.
+
 ## The `ui` block
 
 | Field | Value | Effect |
@@ -33,7 +148,7 @@ Commands: `/mod list`, `/mod show` (the ui block of the active mod), `/mod compo
 | `css` | a `.css` file inside the mod folder, at most 64 KB | Extra style for Penelope Desktop, checked as below. |
 | `panels` | up to 4 objects `id`, `title`, `app`, `place` (`side` or `bottom`) | Penelope Desktop shows an installed app in an extra panel. |
 
-An unknown id in `hide`, `labels` or `order` refuses the whole mod. The error names the valid ids. `composer` cannot be hidden, because the person needs it to leave a mod. Labels take effect on `home.logo`, `home.tagline`, `sidebar.header`, every `panel.*` section, `composer` (the placeholder) and `composer.meta` (the word Penelope) in the terminal. Penelope Desktop applies labels to every desktop id.
+An unknown id in `hide`, `labels` or `order` refuses the whole mod. The error names the valid ids. `composer` cannot be hidden, because the person needs it to leave a mod. Labels take effect on `home.logo`, `home.tagline`, `sidebar.header`, every `panel.*` section, `composer` (the placeholder) and `composer.meta` (the word Penelope) in the terminal. Penelope Desktop applies labels to the parts named above.
 
 ### Tokens
 
@@ -175,4 +290,4 @@ The core event carries the counts: `ToolEnd { id, ok, summary, path?, added?, re
 
 ## Sample mod and the sample test
 
-`mods/midnight-loom` is the example mod (theme, compact layout, one label, a CSS file). `cli/tests/samples_cli.rs` copies it into a temporary project and runs `penelope mod list`, `on`, `show`, `off`. The same test file installs the example apps in `apps/`, runs the factory profile in `factories/repo-health-check` once with a fake model and adds the three example agents in `agents/`, all without network and without a timer.
+`mods/midnight-loom` is the example look mod (theme, compact layout, one label, a CSS file). `cli/tests/samples_cli.rs` copies it into a temporary project and runs `penelope mod list`, `on`, `show`, `off`. The same test file installs the example apps in `apps/`, runs the factory profile in `factories/repo-health-check` once with a fake model and adds the three example agents in `agents/`, all without network and without a timer.

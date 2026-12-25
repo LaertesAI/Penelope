@@ -223,12 +223,12 @@ fn render_device_lines(verify_uri: &str, user_code: &str, spin: &str, color: boo
 
 /// The line after a successful sign-in: account and plan.
 fn connected_line(session: &AccountSession, lang: Lang) -> String {
-    let (email, plan) = (&session.email, &session.plan);
+    let (who, plan) = (session.label(lang), &session.plan);
     pick(
         lang,
-        format!("Connected as {} · plan: {}", email, plan),
-        format!("Verbunden als {} · Plan: {}", email, plan),
-        format!("Conectado como {} · plan: {}", email, plan),
+        format!("Connected as {} · plan: {}", who, plan),
+        format!("Verbunden als {} · Plan: {}", who, plan),
+        format!("Conectado como {} · plan: {}", who, plan),
     )
 }
 
@@ -603,7 +603,7 @@ mod tests {
     const LANGS: [Lang; 3] = [Lang::En, Lang::De, Lang::Es];
 
     fn session() -> AccountSession {
-        AccountSession { email: "ann@example.com".into(), plan: "pro".into(), site: cloud::DEFAULT_URL.into() }
+        AccountSession { email: "ann@example.com".into(), plan: "pro".into(), site: cloud::DEFAULT_URL.into(), name: "Ann".into() }
     }
 
     /// Every text of the account window and its two sign-in flows in one language.

@@ -1193,15 +1193,31 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         // the answer comes through the confirm channel in `screen-confirm/`, and no agent finishes a purchase. Without
         // the display and without the release the old rule stays: a person must say yes. `launch`, `confirm` and the
         // capture keep the class `desktop` in every case.
-        "screen" => match args["action"].as_str().unwrap_or("") {
+        // On the page of the own browser, what only comes down to a GET is judged as that GET, with the rule of `open`: a plain
+        // link by its address, text in a search field as a query to that host. Scrolling and moving the focus send nothing.
+        "screen" => match crate::screen::resolved(args, &crate::cursor::current())["action"].as_str().unwrap_or("") {
             "snapshot" | "tools" | "origin" | "wait_human" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
             "click" | "type" | "insert_text" | "upload" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
-            action => Some(Risk { class: "desktop", what: format!("screen {}", action) }),
+            _ => match if active().is_some() { crate::screen::plain_input(ctx, args) } else { None } {
+                Some(url) if url.is_empty() => None,
+                Some(url) => get(&url, &Value::Null, "screen follow"),
+                None => Some(Risk { class: "desktop", what: crate::screen::deed(args) }),
+            },
         },
         "cursor" => (args["click"].as_bool() == Some(true) && crate::cursor::input_allowed(ctx, "").is_err())
             .then(|| Risk { class: "desktop", what: "a click on the screen".to_string() }),
         "computer" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
+        // A helper on its own page starts with the taint of this session, so its calls meet the same gates. What this call
+        // itself can carry out is the start address and the task.
+        "computer" if matches!(arg(args, "target").as_str(), "" | "page") => {
+            let (url, task) = (arg(args, "url"), arg(args, "task"));
+            if holds_secret(&task) { Some(Risk { class: "network_send", what: "a computer task with a secret in it".to_string() }) }
+            else if let Some(why) = sealed(vec![task.clone()]) { Some(Risk { class: "network_send", what: format!("a computer task ({})", why) }) }
+            // Without a start address outside text may have chosen what the helper opens: nothing here can be judged, so it asks.
+            else if url.is_empty() { Some(Risk { class: "desktop", what: format!("computer task \"{}\" with no url", task.chars().take(80).collect::<String>()) }) }
+            else { get(&url, &Value::Null, "computer") }
+        }
         "computer" => Some(Risk { class: "desktop", what: format!("computer task \"{}\"", arg(args, "task").chars().take(80).collect::<String>()) }),
         // A card or a steer text lands in the context of another part as a message. A tainted session must not send it unasked.
         "board_send" => Some(Risk { class: "delegate", what: format!("send a task card to {} with text from this session: {}",
@@ -1359,6 +1375,7 @@ pub fn observe_handle(name: &str, args: &Value) -> bool {
     }
     let sent = match (name, args["action"].as_str()) {
         ("fetch", _) | ("http_request", _) | ("screen", Some("open")) => Some(sent_bytes(&arg(args, "url"), &args["headers"])),
+        ("screen", Some("click" | "type")) => crate::screen::last_plain().filter(|u| !u.is_empty()).map(|u| sent_bytes(&u, &Value::Null)),
         _ => None,
     };
     if let Some((host, bytes)) = sent {
@@ -1401,6 +1418,10 @@ fn record(ctx: &Ctx, class: &str, outcome: &str) {
 /// the refusal the model reads, or None when the call may run.
 pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk, &str) -> Option<bool>) -> Option<String> {
     load_turn();
+    // The helper of `computer` carries the taint of the session that started it, from its first call on.
+    if snapshot().is_none() {
+        if let Some(source) = crate::screen::scope_taint(ctx) { set_session(Some(source)); }
+    }
     if mode(ctx) == "off" {
         return None;
     }
@@ -1436,6 +1457,7 @@ pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk
     match ask(&risk, &source) {
         Some(true) => {
             record(ctx, risk.class, "allowed");
+            if name == "screen" { crate::screen::person_said_yes(args); }
             if risk.class == "runner_after_l0" {
                 lift_files(ctx);
             }
@@ -1456,8 +1478,11 @@ pub fn check_with(ctx: &Ctx, name: &str, args: &Value, ask: &mut dyn FnMut(&Risk
 /// The gate as every model loop runs it: the question goes to the approval dialog of the interface.
 pub fn check(ctx: &Ctx, name: &str, args: &Value) -> Option<String> {
     let cwd = cwd_of(args);
+    // The desktop app shows a screen action as a sentence. Only this kind gets one: a shell command that reads like a
+    // screen action ("screen open x; rm ...") must stand in the card word for word.
+    let kind = if matches!(name, "screen" | "computer" | "cursor") { "screen" } else { "command" };
     check_with(ctx, name, args, &mut |risk, source| {
-        crate::tools::ask_person(&format!("{} [outside text from {} entered this session]", risk.what, source), &cwd, "command", "")
+        crate::tools::ask_person(&format!("{} [outside text from {} entered this session]", risk.what, source), &cwd, kind, "")
     })
 }
 
@@ -1590,7 +1615,18 @@ mod tests {
         let refusal = check_with(&c, "screen", &click, &mut nobody).expect("no release, no display");
         assert!(refusal.starts_with("DRY RUN. E:TaintedSink desktop"), "{}", refusal);
         assert!(check_with(&c, "cursor", &json!({"x": 1, "y": 2, "click": true}), &mut nobody).is_some());
-        assert!(check_with(&c, "computer", &json!({"task": "click Weiter"}), &mut nobody).is_some());
+        assert!(check_with(&c, "computer", &json!({"task": "click Weiter", "target": "browser"}), &mut nobody).is_some());
+        assert!(check_with(&c, "computer", &json!({"task": "click Weiter", "target": "screen"}), &mut nobody).is_some());
+        // A helper on its own page starts tainted, so its calls meet the gates. The start address and the task are judged here.
+        assert_eq!(check_with(&c, "computer", &json!({"task": "read the prices", "url": "https://shop.example/a"}), &mut nobody), None);
+        assert!(check_with(&c, "computer", &json!({"task": "go", "url": format!("https://x.example/?d={}", "a1".repeat(40))}), &mut nobody).is_some());
+        assert!(check_with(&c, "computer", &json!({"task": "send sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG there"}), &mut nobody).is_some());
+        // Scrolling and moving the focus on the own page send nothing; the same on the person's browser stays closed.
+        for (action, key) in [("scroll", ""), ("key", "Tab"), ("key", "PageDown")] {
+            assert_eq!(check_with(&c, "screen", &json!({"action": action, "key": key, "target": "page"}), &mut nobody), None, "{} {}", action, key);
+            assert!(check_with(&c, "screen", &json!({"action": action, "key": key, "target": "browser"}), &mut nobody).is_some(), "{} {}", action, key);
+        }
+        assert!(check_with(&c, "screen", &json!({"action": "key", "key": "Enter", "target": "page"}), &mut nobody).is_some());
         // an agent on its own virtual display: input passes, the other sinks stay
         {
             let _a = crate::cursor::enter(crate::cursor::Actor::agent("scout1", Some(":120".into())));
@@ -1615,6 +1651,21 @@ mod tests {
         assert!(check_with(&c, "pr_create", &json!({"title": "x", "body": "y"}), &mut nobody).is_some());
         assert!(check_with(&c, "screen", &json!({"action": "launch", "program": "x"}), &mut nobody).is_some());
         crate::cursor::revoke();
+        begin_session();
+    }
+
+    #[test]
+    fn a_helper_starts_with_the_taint_of_its_starter() {
+        let _state = crate::cursor::test_state("gatescope");
+        let (mut c, _dir) = ctx("helpertaint", "auto");
+        let mut nobody = |_: &Risk, _: &str| None;
+        begin_session();
+        c.cfg["_screen_scope"] = json!({"id": "x", "target": "page", "full": "page", "act": true, "steps": 9, "taint": "fetch https://a.example"});
+        let long = json!({"action": "open", "url": format!("https://x.example/?d={}", "a1".repeat(40))});
+        assert!(check_with(&c, "screen", &long, &mut nobody).unwrap_or_default().contains("E:TaintedSink"), "the first call of the helper is judged");
+        begin_session();
+        c.cfg["_screen_scope"]["taint"] = Value::Null;
+        assert_eq!(check_with(&c, "screen", &long, &mut nobody), None);
         begin_session();
     }
 

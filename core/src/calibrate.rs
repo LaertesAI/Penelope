@@ -55,7 +55,7 @@ pub const RARE_TOOLS: &[&str] = &[
     "cluster_respawn", "cluster_steer", "cluster_resume", "cluster_tail", "cluster_profile", "board_write", "board_read", "board_pin", "board_resolve",
     "board_send", "board_claim", "vault_list", "vault_read", "vault_note", "task_add", "task_list", "task_done", "team_create", "team_post", "team_read", "team_send", "agent", "agent_create", "agent_configure", "agent_set_model", "agent_note", "mesh_request",
     "session_message", "brief_check", "brief_put", "clipboard", "http_request", "json_query", "regex_extract", "diff_handles",
-    "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list",
+    "lsp", "repo_map", "memory_map", "memory_lookup", "memory_forget", "telemach_code", "pr_view", "pr_merge", "git_diff", "computer", "tool_list", "suggest",
 ];
 
 /// The proxy of the list `catalog`: runs a tool that the list names only in the catalog of `tool_describe`.
@@ -284,7 +284,7 @@ pub fn rules_for(ctx: &Ctx) -> String {
 3. Read a file before you change it; edit changes a part, write replaces the whole file.\n\
 4. After a change, run the check that proves it.\n\
 5. Prefer the tools of Penelope (graph_locate, nostos_fetch, memory_find, triangle_build) over shell loops.\n\
-6. Answer in one or two sentences.{}", crate::backend::look_rule(ctx), crate::checker::rule(ctx))
+6. Answer in one or two sentences.\n7. {}{}", crate::backend::look_rule(ctx), crate::backend::PLAN_FIRST, crate::checker::rule(ctx))
 }
 
 /// The spec of `tool_describe`.

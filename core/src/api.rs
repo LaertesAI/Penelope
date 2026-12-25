@@ -670,7 +670,7 @@ pub fn screen_state(ctx: &Ctx) -> Value {
     }
     hint.extend(crate::screenstate::problems(ctx));
     json!({"installed": command.is_some(), "command": command.map(|p| p.display().to_string()), "desktop": desktop,
-           "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" "),
+           "hosts": crate::webhosts::entries(ctx), "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" "),
            "state": crate::screenstate::line(ctx).trim_start_matches("6. ")})
 }
 
@@ -700,6 +700,15 @@ pub fn screen_save(ctx: &mut Ctx, patch: &Value) -> Result<(), String> {
         cfg["screencodec"]["desktop_input"] = json!(mode);
         paths.push(&["screencodec", "desktop_input"]);
     }
+    // The websites Penelope opens in her own browser without asking.
+    for key in ["host_add", "host_remove"] {
+        if let Some(host) = patch.get(key).filter(|v| !v.is_null()) {
+            let host = host.as_str().unwrap_or("");
+            let list = if key == "host_add" { crate::webhosts::add(ctx, host)? } else { crate::webhosts::remove(ctx, host)? };
+            cfg["screencodec"]["hosts"] = json!(list);
+            ctx.cfg["screencodec"]["hosts"] = json!(list);
+        }
+    }
     if paths.is_empty() {
         return Ok(());
     }
@@ -720,6 +729,20 @@ mod tests {
         std::fs::create_dir_all(base.join("home")).unwrap();
         std::fs::create_dir_all(base.join("proj")).unwrap();
         (base.join("proj"), base.join("home"))
+    }
+
+    #[test]
+    fn a_website_is_added_and_removed_in_the_screen_settings() {
+        let (proj, _) = approvals_dirs("hosts");
+        let root = proj.join(".penelope");
+        let mut ctx = crate::config::load(&root);
+        screen_save(&mut ctx, &json!({"host_add": "https://Shop.example/cart"})).unwrap();
+        screen_save(&mut ctx, &json!({"host_add": "*.example.org"})).unwrap();
+        assert_eq!(screen_state(&ctx)["hosts"], json!(["shop.example", "*.example.org"]));
+        screen_save(&mut ctx, &json!({"host_remove": "shop.example"})).unwrap();
+        assert_eq!(screen_state(&ctx)["hosts"], json!(["*.example.org"]));
+        assert_eq!(screen_state(&crate::config::load(&root))["hosts"], json!(["*.example.org"]), "the file holds it");
+        assert!(screen_save(&mut ctx, &json!({"host_add": "no host"})).is_err());
     }
 
     #[test]

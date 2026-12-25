@@ -828,10 +828,16 @@ fn must_stay_inline(text: &str) -> bool {
     text.starts_with("NOT ") || text.contains(crate::tools::TEST_STOP)
 }
 
+/// The answer of level page is already cut to what the focus asked for. As an attachment it would cost one more round.
+fn cut_page(tool: &str, text: &str) -> bool {
+    let key = text.split('.').next().unwrap_or("");
+    tool == "screen" && text.len() < 9_000 && key.len() == 12 && key.bytes().all(|b| b.is_ascii_digit()) && text.contains(&format!("\n{}.dom ", key))
+}
+
 /// Penelope's own tool loop: a long result of a built-in tool becomes one compact line. The text is stored
 /// under the origin level of the tool. Any failure to store leaves the text as it is.
 pub fn for_model(ctx: &Ctx, tool: &str, text: String) -> String {
-    if !local_tool(tool) || !over_threshold(ctx, &text) || must_stay_inline(&text) {
+    if !local_tool(tool) || !over_threshold(ctx, &text) || must_stay_inline(&text) || cut_page(tool, &text) {
         return text;
     }
     match store_text(ctx, tool, crate::mitos::origin_level(tool), &text) {
@@ -842,7 +848,7 @@ pub fn for_model(ctx: &Ctx, tool: &str, text: String) -> String {
 
 /// Penelope as an MCP server for a client that announced `attachments`: the content of a `tools/call` result.
 pub fn for_client(ctx: &Ctx, tool: &str, text: &str, attach: bool) -> Value {
-    if attach && !never(tool) && over_threshold(ctx, text) {
+    if attach && !never(tool) && over_threshold(ctx, text) && !cut_page(tool, text) {
         if let Ok(att) = store_text(ctx, tool, crate::mitos::origin_level(tool), text) {
             return json!([att.resource_link()]);
         }
@@ -947,6 +953,18 @@ mod tests {
 
     fn big(lines: usize) -> String {
         (1..=lines).map(|i| format!("line {} of the output, see src/file{}.rs and https://example.org/p{}\n", i, i % 3, i % 4)).collect()
+    }
+
+    #[test]
+    fn a_page_cut_to_its_focus_stays_in_the_answer() {
+        let (c, dir) = ctx("cutpage");
+        let page = format!("123456789012.site \"a.example/\" title=\"A\"\n123456789012.dom 90 lines\n{}", big(70));
+        assert!(page.len() > 4096 && page.len() < 9_000);
+        assert_eq!(for_client(&c, "screen", &page, true)[0]["type"], "text");
+        assert_eq!(for_model(&c, "screen", page.clone()), page);
+        assert_eq!(for_client(&c, "fetch", &page, true)[0]["type"], "resource_link", "only the screen tool writes such a page");
+        assert_eq!(for_client(&c, "screen", &big(120), true)[0]["type"], "resource_link", "a picture as text is still stored");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

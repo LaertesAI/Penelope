@@ -214,7 +214,7 @@ pub fn resume_after_human(ctx: &Ctx, name: &str) -> Result<(), String> {
 // The turn lock: one live turn per agent
 // ---------------------------------------------------------------------------------------------------------------
 
-struct TurnLock(PathBuf);
+pub(crate) struct TurnLock(PathBuf);
 
 impl Drop for TurnLock {
     fn drop(&mut self) {
@@ -255,6 +255,10 @@ pub fn is_busy(ctx: &Ctx, name: &str) -> bool {
 
 /// Takes the lock file `dir/file` if no live process holds it. The check and the creation run under a short
 /// `fslock` lock, so two processes that both see a stale file cannot both delete and re-create it. None: a live holder.
+pub(crate) fn claim_file(dir: &std::path::Path, file: &str) -> Result<Option<TurnLock>, String> {
+    claim(dir, file)
+}
+
 fn claim(dir: &std::path::Path, file: &str) -> Result<Option<TurnLock>, String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create the agent folder: {}", e))?;
     let _guard = crate::fslock::Lock::take(dir, &format!("{}.take", file))?;
@@ -289,7 +293,7 @@ impl TurnLock {
 // A. The conversation
 // ---------------------------------------------------------------------------------------------------------------
 
-fn step_role(role: &str) -> &'static str {
+pub(crate) fn step_role(role: &str) -> &'static str {
     match role {
         "worker" => "worker",
         "judge" => "judge",
@@ -743,8 +747,16 @@ pub struct Report {
 }
 
 fn log_item(ctx: &Ctx, name: &str, mut item: Value) {
+    // A task run leaves one report (`blobtasks`) instead of its turn.
+    if ctx.cfg["_task_log"].as_bool() == Some(false) {
+        return;
+    }
     item["t"] = json!(now());
-    append_jsonl(&agent_dir(ctx, name).join("conversation.jsonl"), &item);
+    let dir = agent_dir(ctx, name);
+    let _ = fs::create_dir_all(&dir);
+    // A quiet report rewrites this file under the same lock (`blobtasks`). A line added in between would be lost.
+    let _lock = crate::fslock::Lock::take(&dir, "conversation.take");
+    append_jsonl(&dir.join("conversation.jsonl"), &item);
 }
 
 /// One turn of an agent's conversation. `person` is true when the person typed `text` (the gates then take its
@@ -758,12 +770,14 @@ fn run_turn(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, outside
     // The approval mode of the Blob narrows the permissions of the person for this turn (`agents::access`).
     let mode = crate::agents::access(ctx, name);
     let mut scoped = crate::permissions::scoped(ctx, crate::agents::access_permissions(&mode).as_ref());
-    // Only the person's own turn may ask; a wake from the inbox or a team gets a clear refusal instead.
-    if !person {
+    // Only the person's own turn may ask; a wake from the inbox or a team gets a clear refusal instead. A task run of
+    // the person's schedule may ask too: the question waits in the window or the web page.
+    let task = ctx.cfg["_task_ask"].as_bool() == Some(true);
+    if !person && !task {
         scoped.cfg["_ask_person"] = json!(false);
     }
     let ctx = &scoped;
-    let ask_person = person && ctx.cfg["_ask_person"].as_bool() == Some(true);
+    let ask_person = (person || task) && ctx.cfg["_ask_person"].as_bool() == Some(true);
     crate::ask::with_origin(&turn_origin(&crate::ask::origin(), name), || {
         crate::route::with_screen(screen, || {
             crate::route::with_web_grants(allow_search, allow_visit, || {
@@ -830,8 +844,10 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
     let _mcp = crate::agents::mcp_guard(&spec.mcp);
     let _mcp_block = crate::agents::mcp_block_guard(&spec.mcp_blocked);
     let _depth = crate::agents::depth_guard();
-    let (blob_ws_primary, blob_ws_extra) = crate::agents::workspace_scope(ctx, name)
-        .unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new()));
+    let (blob_ws_primary, blob_ws_extra) = match ctx.cfg["_task_workspace"].as_str() {
+        Some(dir) => (PathBuf::from(dir), Vec::new()),          // the clone of a guardian review
+        None => crate::agents::workspace_scope(ctx, name).unwrap_or_else(|_| (crate::agents::default_sandbox_dir(ctx, name), Vec::new())),
+    };
     let _ = fs::create_dir_all(&blob_ws_primary);
     let _blob_scope = crate::files::enter_blob_scope(name, &blob_ws_primary, &blob_ws_extra);
     let session = session_of(ctx, name).unwrap_or_else(|| format!("agent-{}", name));
@@ -1361,12 +1377,23 @@ fn run_turn_inner(ctx: &Ctx, name: &str, from: &str, text: &str, person: bool, o
 /// The person (or an interface for the person) sends a message to an agent and streams its turn. The events have the
 /// shape of a session turn (`backend::Event`). Returns the answer. Refuses while another turn of the agent runs.
 pub fn send_message(ctx: &Ctx, name: &str, text: &str, cancel: Option<&AtomicBool>, on: &mut dyn FnMut(Event)) -> Result<String, String> {
-    run_turn(ctx, name, "person", text, true, None, false, cancel, on).map(|r| r.text)
+    send_message_report(ctx, name, text, cancel, on).map(|r| r.text)
 }
 
 /// The same, with the tokens and the cost of the turn.
 pub fn send_message_report(ctx: &Ctx, name: &str, text: &str, cancel: Option<&AtomicBool>, on: &mut dyn FnMut(Event)) -> Result<Report, String> {
+    // A persistent Blob has its own process: the message goes to it instead of a second turn here.
+    if crate::blobservice::forwards(ctx, name) {
+        let answer = crate::blobservice::forward(ctx, name, text, cancel)?;
+        on(Event::Text(answer.clone()));
+        return Ok(Report { text: answer, ..Report::default() });
+    }
     run_turn(ctx, name, "person", text, true, None, false, cancel, on)
+}
+
+/// The turn of a task (`blobtasks`): not typed by the person, may ask, writes no conversation items of its own.
+pub(crate) fn run_task_turn(ctx: &Ctx, name: &str, text: &str, outside: Option<&str>, cancel: &AtomicBool, on: &mut dyn FnMut(Event)) -> Result<Report, String> {
+    run_turn(ctx, name, "task", text, false, outside, false, Some(cancel), on)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1528,6 +1555,9 @@ pub fn tool_replies(ctx: &Ctx, a: &Value) -> Result<String, String> {
 
 /// A message in a team chat wakes the members it names: `penelope teams pump TEAM` in the background.
 pub fn wake_team(ctx: &Ctx, team: &str) {
+    if crate::blobservice::serves_team(ctx, team) {
+        return;          // the instance of the persistent team reads the line itself
+    }
     let (c, t) = (ctx.clone(), team.to_string());
     spawn_self(ctx, &["teams".to_string(), "pump".to_string(), team.to_string()], Box::new(move || { let _ = pump_team(&c, &t, 6, None, &mut |_| {}); }));
 }
@@ -2373,7 +2403,7 @@ pub fn tool_visible(ctx: &Ctx, role: &str, tool: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_waiting_agent_is_listed_with_its_origin_and_resumed_once() {
         let dir = std::env::temp_dir().join(format!("penelope-handoff-{}", std::process::id()));
@@ -2401,7 +2431,7 @@ mod tests {
     use crate::cursor::{enter, Actor};
 
     /// A temp project with a fake OpenAI-compatible model on the roles lead, worker and judge.
-    fn project(name: &str, replies: Vec<(u16, String)>) -> (Ctx, std::sync::Arc<std::sync::Mutex<Vec<crate::llm::fake::Seen>>>) {
+    pub(crate) fn project(name: &str, replies: Vec<(u16, String)>) -> (Ctx, std::sync::Arc<std::sync::Mutex<Vec<crate::llm::fake::Seen>>>) {
         let (address, seen) = crate::llm::fake::serve(replies);
         let dir = std::env::temp_dir().join(format!("penelope-agentchat-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2416,17 +2446,17 @@ mod tests {
         (ctx, seen)
     }
 
-    fn say(text: &str) -> (u16, String) {
+    pub(crate) fn say(text: &str) -> (u16, String) {
         (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 120, "completion_tokens": 20}}).to_string())
     }
 
-    fn call(name: &str, args: Value) -> (u16, String) {
+    pub(crate) fn call(name: &str, args: Value) -> (u16, String) {
         (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
             "tool_calls": [{"id": format!("c-{}", name), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 10}}).to_string())
     }
 
-    fn store(ctx: &Ctx, names: &[&str]) {
+    pub(crate) fn store(ctx: &Ctx, names: &[&str]) {
         for n in names {
             crate::agents::save(ctx, &crate::agents::parse(&format!("${}(role=lead, max_steps=6, verify=false)", n)).unwrap()).unwrap();
         }

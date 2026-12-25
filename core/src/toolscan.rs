@@ -75,37 +75,11 @@ fn is_state_path_in(home: &Path, p: &Path) -> bool {
     real.starts_with(&real_base) || fold(p).starts_with(fold(&base))
 }
 
-/// An exclusive lock on the records of one root: a file made with `create_new`, which is atomic on every platform.
-/// A lock older than 30 seconds belongs to a dead process and is removed.
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(dir: &Path) -> Result<Lock, String> {
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-        let path = dir.join("state.lock");
-        for _ in 0..1000 {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Lock(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path).and_then(|m| m.modified()).ok()
-                        .and_then(|t| t.elapsed().ok()).map(|age| age.as_secs() > 30).unwrap_or(false);
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                }
-                Err(e) => return Err(format!("cannot lock {}: {}", path.display(), e)),
-            }
-        }
-        Err(format!("{} stayed locked for 5 seconds", path.display()))
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+/// An exclusive lock on the records of one root. The shared lock knows that Windows answers "access denied" for a
+/// moment while another process deletes the lock file.
+fn lock(dir: &Path) -> Result<crate::fslock::Lock, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    crate::fslock::Lock::take(dir, "state.lock")
 }
 
 fn fresh() -> Value {
@@ -268,7 +242,7 @@ pub fn word_diff(old: &str, new: &str) -> String {
 /// server may reach the model then. Every list read of `mcpclient` passes through here.
 pub fn gate(ctx: &Ctx, server: &str, tools: &[Value]) -> Result<(), String> {
     let hash = crate::mitos::list_hash(tools);
-    let _lock = Lock::take(&state_dir(ctx)).map_err(|e| format!("NOT listed. The tool scan of MCP server {} cannot keep its record: {}", server, e))?;
+    let _lock = lock(&state_dir(ctx)).map_err(|e| format!("NOT listed. The tool scan of MCP server {} cannot keep its record: {}", server, e))?;
     let mut state = load_for_write(ctx);
     let foreign = foreign(&state, server);
     let fhash = foreign_hash(&foreign);
@@ -354,7 +328,7 @@ penelope mcp scan {} shows the change word by word; penelope mcp trust {} accept
 /// Records a block found in a `mitos/describe` answer. A trust of the list ends: it covered the list, never this
 /// spec. `described` keeps the spec hash, so a later `penelope mcp trust NAME` accepts this exact spec too.
 fn record_block(ctx: &Ctx, server: &str, hash: &str, msg: &str, described: &str) {
-    let Ok(_lock) = Lock::take(&state_dir(ctx)) else { return };
+    let Ok(_lock) = lock(&state_dir(ctx)) else { return };
     let mut state = load_for_write(ctx);
     if !state["servers"][server].is_object() {
         state["servers"][server] = json!({"hash": hash, "at": now(), "rules": RULES_VERSION});
@@ -429,7 +403,7 @@ pub fn blocked(ctx: &Ctx, server: &str) -> bool {
 }
 
 fn edit(ctx: &Ctx, server: &str, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<bool, String> {
-    let _lock = Lock::take(&state_dir(ctx))?;
+    let _lock = lock(&state_dir(ctx))?;
     let mut state = load_for_write(ctx);
     let Some(rec) = state["servers"].get_mut(server).and_then(Value::as_object_mut) else { return Ok(false) };
     change(rec);
@@ -471,7 +445,7 @@ pub fn trust(ctx: &Ctx, server: &str) -> String {
 
 /// `penelope mcp remove NAME`: its record goes too, so its tool names stop counting as foreign.
 pub fn forget(ctx: &Ctx, server: &str) {
-    if let Ok(_lock) = Lock::take(&state_dir(ctx)) {
+    if let Ok(_lock) = lock(&state_dir(ctx)) {
         let mut state = load_for_write(ctx);
         if let Some(servers) = state["servers"].as_object_mut() {
             if servers.remove(server).is_some() {
@@ -534,7 +508,7 @@ const RETRY_SECS: u64 = 3600;
 /// A probe that read no list, such as a server that hangs or an `npx` package without network. Kept apart from the
 /// server records, so it adds no tool names and starts no change detection.
 fn note_probe_failed(ctx: &Ctx, server: &str) {
-    let Ok(_lock) = Lock::take(&state_dir(ctx)) else { return };
+    let Ok(_lock) = lock(&state_dir(ctx)) else { return };
     let mut state = load_for_write(ctx);
     state["probe_failed"][server] = json!(now());
     let _ = save(ctx, &state);
@@ -560,7 +534,7 @@ pub fn claude_servers(ctx: &Ctx) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let mut todo: Vec<(String, Value)> = Vec::new();
     for (name, entry) in all {
-        if entry["unvetted"].as_bool().unwrap_or(false) {
+        if entry["unvetted"].as_bool().unwrap_or(false) || crate::mcpapproval::check(ctx, &name, &entry).is_err() {
             continue;
         }
         if entry["command"].as_str().map(str::trim).unwrap_or("").is_empty() {

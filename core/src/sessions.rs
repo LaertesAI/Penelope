@@ -23,6 +23,12 @@ pub fn stamp(secs: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rest / 3600, rest % 3600 / 60)
 }
 
+/// The same in the time zone of this computer, for a person. The offset is the one of now, so a time from the other
+/// half of the year can be one hour off.
+pub fn stamp_local(secs: u64) -> String {
+    stamp(secs.saturating_add_signed(crate::platform::utc_offset()))
+}
+
 /// Sets one boolean field of a stored session to true, without changing its place in the list.
 pub fn set_flag(ctx: &Ctx, id: &str, key: &str) -> Result<(), String> {
     update(ctx, |all| match all.iter_mut().find(|s| s["id"].as_str() == Some(id)) {
@@ -74,6 +80,100 @@ fn update(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> bool) -> Result<(), Stri
     crate::fslock::write_atomic(&ctx.root.join("sessions.json"), text.as_bytes()).map_err(|e| format!("cannot write sessions.json: {}", e))
 }
 
+/// Levels of a session tree: a session without a parent is level 1, a subsession of a subsession is level 3.
+pub const MAX_LEVEL: usize = 3;
+
+fn parent_id<'a>(all: &'a [Value], id: &str) -> Option<&'a str> {
+    all.iter().find(|s| s["id"].as_str() == Some(id)).and_then(|s| s["parent"].as_str()).filter(|p| !p.is_empty())
+}
+
+/// The ancestors of `id`, nearest first. A loop in a damaged file ends the walk.
+fn ancestors<'a>(all: &'a [Value], id: &str) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut at = parent_id(all, id);
+    while let Some(p) = at {
+        if p == id || out.contains(&p) {
+            break;
+        }
+        out.push(p);
+        at = parent_id(all, p);
+    }
+    out
+}
+
+/// The level of a session: 1 without a parent. A parent that is not stored yet counts as level 1.
+fn level_in(all: &[Value], id: &str) -> usize {
+    ancestors(all, id).len() + 1
+}
+
+/// How many levels hang below and including `id`.
+fn height(all: &[Value], id: &str, seen: usize) -> usize {
+    if seen > MAX_LEVEL {
+        return seen;
+    }
+    1 + all.iter().filter(|s| s["parent"].as_str() == Some(id)).filter_map(|s| s["id"].as_str()).map(|c| height(all, c, seen + 1)).max().unwrap_or(0)
+}
+
+/// The level of a stored or not yet stored session.
+pub fn level(ctx: &Ctx, id: &str) -> usize {
+    level_in(&load(ctx), id)
+}
+
+/// Makes `child` a subsession of `parent`. Refused: itself, a loop, and a tree deeper than `MAX_LEVEL`. The parent may
+/// still be unstored (its first turn runs); the child then shows alone until the parent is listed.
+pub fn set_parent(ctx: &Ctx, child: &str, parent: &str, kind: &str) -> Result<(), String> {
+    if child.is_empty() || parent.is_empty() || child == parent {
+        return Err("NOT linked. A session cannot be its own subsession.".to_string());
+    }
+    let mut said = Err(format!("no session {}. penelope sessions lists them.", child));
+    update(ctx, |all| {
+        if ancestors(all, parent).contains(&child) {
+            said = Err("NOT linked. That would make a loop of subsessions.".to_string());
+            return false;
+        }
+        if level_in(all, parent) + height(all, child, 0) > MAX_LEVEL {
+            said = Err(format!("NOT linked. Subsessions are {} levels deep at most.", MAX_LEVEL));
+            return false;
+        }
+        match all.iter_mut().find(|s| s["id"].as_str() == Some(child)) {
+            Some(entry) => {
+                entry["parent"] = json!(parent);
+                entry["child_kind"] = json!(kind);
+                said = Ok(());
+                true
+            }
+            None => false,
+        }
+    })?;
+    said
+}
+
+/// `set_parent` for a link that must not get lost: where the tree would become too deep, the child hangs under the
+/// nearest ancestor of `parent` that still has room.
+pub fn attach(ctx: &Ctx, child: &str, parent: &str, kind: &str) -> Result<(), String> {
+    let all = load(ctx);
+    let mut chain = vec![parent];
+    chain.extend(ancestors(&all, parent));
+    let at = chain.iter().find(|p| level_in(&all, p) < MAX_LEVEL).copied().unwrap_or(parent);
+    set_parent(ctx, child, at, kind)
+}
+
+/// Before an entry leaves the list for good, its children move up one level.
+fn release_children(all: &mut [Value], gone: &Value) {
+    let (id, up) = (gone["id"].as_str().unwrap_or("").to_string(), gone["parent"].clone());
+    if id.is_empty() {
+        return;
+    }
+    for s in all.iter_mut().filter(|s| s["parent"].as_str() == Some(id.as_str())) {
+        if up.is_string() && up != s["id"] {
+            s["parent"] = up.clone();
+        } else if let Some(map) = s.as_object_mut() {
+            map.remove("parent");
+            map.remove("child_kind");
+        }
+    }
+}
+
 /// Writes or updates the entry of one conversation. The title is the first request, cut to 70 characters. A
 /// `sessions.json` that cannot be read stays as it is; the error comes back.
 pub fn record(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64, u64)) -> Result<(), String> {
@@ -110,7 +210,8 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         all.push(entry);                 // the list is ordered by the last turn, newest at the end
         while all.len() > 200 {          // the oldest entry goes; a pinned one stays while any other can go
             let at = all.iter().position(|s| s["pinned"] != json!(true)).unwrap_or(0);
-            all.remove(at);
+            let gone = all.remove(at);
+            release_children(all, &gone);
         }
         true
     })
@@ -159,21 +260,51 @@ pub fn list_with(ctx: &Ctx, include_archived: bool) -> String {
         return "no sessions yet. A session is stored after its first answer.\n".to_string();
     }
     let mut out = String::new();
-    let mut hidden = 0;
-    for (i, s) in all.iter().rev().enumerate() {
-        if s["archived"] == json!(true) && !include_archived {
-            hidden += 1;
-            continue;
-        }
+    let shown = |s: &Value| include_archived || s["archived"] != json!(true);
+    let newest: Vec<&Value> = all.iter().rev().collect();
+    let hidden = newest.iter().filter(|s| !shown(s)).count();
+    for (i, level) in tree_order(&all, &newest, &shown) {
+        let s = newest[i];
         let marks = format!("{}{}", if s["pinned"] == json!(true) { " [pinned]" } else { "" }, if s["archived"] == json!(true) { " [archived]" } else { "" });
-        out.push_str(&format!("{:>3}  {} UTC  {:<7}  {:>3} turns  {:>8} tokens in  {}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
-                              state_of(s), s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), s["title"].as_str().unwrap_or(""), marks));
+        let branch = if level == 0 { String::new() } else { format!("{}└ ", "  ".repeat(level - 1)) };
+        out.push_str(&format!("{:>3}  {} UTC  {:<7}  {:>3} turns  {:>8} tokens in  {}{}{}\n", i + 1, stamp(s["last"].as_u64().unwrap_or(0)),
+                              state_of(s), s["turns"].as_u64().unwrap_or(0), s["in"].as_u64().unwrap_or(0), branch, s["title"].as_str().unwrap_or(""), marks));
     }
     out.push_str("\npenelope chat --resume N goes on with session N.\n");
     if hidden > 0 {
         out.push_str(&format!("{} archived session{} hidden; penelope sessions --all shows them.\n", hidden, if hidden == 1 { "" } else { "s" }));
     }
     out
+}
+
+/// The nearest ancestor of `id` for which `shown` holds, or "". An archived parent is skipped, so its children show
+/// one level up and come back under it when it is restored.
+fn shown_parent<'a>(all: &'a [Value], id: &str, shown: &dyn Fn(&Value) -> bool) -> &'a str {
+    ancestors(all, id).into_iter().find(|p| all.iter().any(|s| s["id"].as_str() == Some(*p) && shown(s))).unwrap_or("")
+}
+
+/// `rows` as a tree: the index of each shown row with its level below its root (0), children right after their parent.
+fn tree_order(all: &[Value], rows: &[&Value], shown: &dyn Fn(&Value) -> bool) -> Vec<(usize, usize)> {
+    let parents: Vec<&str> = rows.iter().map(|s| if shown(s) { shown_parent(all, s["id"].as_str().unwrap_or(""), shown) } else { "" }).collect();
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, usize)> = (0..rows.len()).rev().filter(|&i| shown(rows[i]) && parents[i].is_empty()).map(|i| (i, 0)).collect();
+    while let Some((i, level)) = stack.pop() {
+        out.push((i, level));
+        let id = rows[i]["id"].as_str().unwrap_or("");
+        stack.extend((0..rows.len()).rev().filter(|&k| !id.is_empty() && parents[k] == id).map(|k| (k, level + 1)));
+    }
+    out
+}
+
+/// Rows of `list_json` in tree order: children right after their parent, each with its `level` below the root (0).
+pub fn tree_rows(rows: &[Value]) -> Vec<Value> {
+    let refs: Vec<&Value> = rows.iter().collect();
+    let links: Vec<Value> = rows.iter().map(|r| json!({"id": r["id"], "parent": r["parent"]})).collect();
+    tree_order(&links, &refs, &|_| true).into_iter().map(|(i, level)| {
+        let mut row = rows[i].clone();
+        row["level"] = json!(level);
+        row
+    }).collect()
 }
 
 /// Every stored conversation, oldest first by its start. The tabs of the interface keep this order.
@@ -236,9 +367,11 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
     }
     let mut found = false;
     let done = update(ctx, |all| {
-        let before = all.len();
-        all.retain(|s| s["id"].as_str() != Some(id));
-        found = all.len() != before;
+        while let Some(at) = all.iter().position(|s| s["id"].as_str() == Some(id)) {
+            let gone = all.remove(at);
+            release_children(all, &gone);
+            found = true;
+        }
         found
     });
     if found && done.is_ok() {
@@ -247,6 +380,7 @@ pub fn delete(ctx: &Ctx, id: &str) -> bool {
         crate::files::drop_session_undo(ctx, id);
         crate::gates::save_session(ctx, id, None);
         crate::sessindex::remove(ctx, id);
+        crate::suggest::drop_session(ctx, id);
     }
     found && done.is_ok()
 }
@@ -539,7 +673,9 @@ pub fn edit_last_user(ctx: &Ctx, id: &str, new_text: &str) -> Result<(), String>
 pub fn list_json(ctx: &Ctx, include_archived: bool) -> Value {
     let all = load(ctx);
     let archived = all.iter().filter(|s| s["archived"] == json!(true)).count();
-    let mut rows: Vec<Value> = all.iter().filter(|s| include_archived || s["archived"] != json!(true)).map(|s| json!({
+    let shown = |s: &Value| include_archived || s["archived"] != json!(true);
+    let mut rows: Vec<Value> = all.iter().filter(|s| shown(s)).map(|s| json!({
+        "parent": shown_parent(&all, s["id"].as_str().unwrap_or(""), &shown), "child_kind": s["child_kind"].as_str().unwrap_or(""),
         "id": s["id"].as_str().unwrap_or(""), "title": s["title"].as_str().unwrap_or(""),
         "created": s["started"].as_u64().unwrap_or(0), "updated": s["last"].as_u64().unwrap_or(0),
         "turns": s["turns"].as_u64().unwrap_or(0), "cost_eur": s["eur"].as_f64().unwrap_or(0.0),
@@ -655,6 +791,60 @@ pub fn pick(ctx: &Ctx, key: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tree_ctx(tag: &str, ids: &[&str]) -> Ctx {
+        let root = std::env::temp_dir().join(format!("penelope-sessions-tree-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ctx = crate::config::load(&root);
+        for id in ids {
+            record(&ctx, id, id, 1, (1, 1)).unwrap();
+        }
+        ctx
+    }
+
+    fn parents(ctx: &Ctx) -> std::collections::BTreeMap<String, String> {
+        list_json(ctx, false)["sessions"].as_array().unwrap().iter()
+            .map(|r| (r["id"].as_str().unwrap().to_string(), r["parent"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn children_follow_their_parent_in_the_list() {
+        let ctx = tree_ctx("order", &["a", "b", "c", "d"]);
+        set_parent(&ctx, "d", "a", "suggested").unwrap();
+        set_parent(&ctx, "b", "d", "hand_off").unwrap();
+        let lines: Vec<String> = list(&ctx).lines().take(4).map(str::to_string).collect();
+        assert!(lines[0].ends_with("c") && lines[1].ends_with(" a") && lines[2].ends_with("└ d") && lines[3].ends_with("  └ b"), "{:?}", lines);
+        assert_eq!(parents(&ctx)["b"], "d");
+        assert_eq!(list_json(&ctx, false)["sessions"].as_array().unwrap().iter().find(|r| r["id"] == "b").unwrap()["child_kind"], "hand_off");
+    }
+
+    #[test]
+    fn loops_and_a_fourth_level_are_refused() {
+        let ctx = tree_ctx("loop", &["a", "b", "c", "d"]);
+        assert!(set_parent(&ctx, "a", "a", "x").is_err());
+        set_parent(&ctx, "b", "a", "x").unwrap();
+        assert!(set_parent(&ctx, "a", "b", "x").unwrap_err().contains("loop"));
+        set_parent(&ctx, "c", "b", "x").unwrap();
+        assert!(set_parent(&ctx, "d", "c", "x").unwrap_err().contains("3 levels"));
+        assert!(set_parent(&ctx, "a", "d", "x").unwrap_err().contains("3 levels"), "a whole subtree counts");
+        attach(&ctx, "d", "c", "hand_off").unwrap();
+        assert_eq!(parents(&ctx)["d"], "b", "one level up where the tree is full");
+    }
+
+    #[test]
+    fn a_deleted_parent_moves_its_children_up_and_an_archived_one_keeps_them() {
+        let ctx = tree_ctx("gone", &["a", "b", "c"]);
+        set_parent(&ctx, "b", "a", "x").unwrap();
+        set_parent(&ctx, "c", "b", "x").unwrap();
+        archive(&ctx, "b", true).unwrap();
+        assert_eq!(parents(&ctx)["c"], "a", "shown one level up while the parent is archived");
+        archive(&ctx, "b", false).unwrap();
+        assert_eq!(parents(&ctx)["c"], "b");
+        assert!(delete(&ctx, "b"));
+        assert_eq!(parents(&ctx)["c"], "a");
+        assert!(delete(&ctx, "a"));
+        assert_eq!(parents(&ctx)["c"], "", "no parent is left: a normal session");
+    }
 
     #[test]
     fn stamps_and_picks() {

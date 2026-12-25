@@ -90,9 +90,8 @@ pub fn tool_specs_for(ctx: &Ctx, role: &str) -> Value {
     )
 }
 
-/// The tools the main model may call. With "delegate": "auto" every search belongs to the scout, so web_search, fetch,
-/// find and grep are missing here. "web" sends only web research to the scout. "offer" keeps all tools next to the
-/// scout, "off" has no scout.
+/// The tools the main model may call. With "delegate": "auto" and "offer" it has all of them next to the scout, and the
+/// rules in `look_rule` say what goes where. "off" has no scout.
 pub fn main_tools(ctx: &Ctx) -> Vec<&'static str> {
     use std::collections::HashSet;
     let hidden: HashSet<&str> = hidden_for_lead(ctx).into_iter().collect();
@@ -105,14 +104,14 @@ pub fn main_tools(ctx: &Ctx) -> Vec<&'static str> {
         .collect()
 }
 
-/// With "delegate": "auto" every search belongs to the scout, so the lead sees no search tools. "web" sends web
-/// research to the scout. "offer" keeps all tools next to the scout, "off" has no scout.
+/// The tools the lead does not see: only `scout` when there is none.
 fn hidden_for_lead(ctx: &Ctx) -> Vec<&'static str> {
     match ctx.cfg["delegate"].as_str().unwrap_or("auto") {
         "off" => vec!["scout"],
         "offer" => Vec::new(),
-        // One grep by the lead costs less than a scout that starts for it; long web pages stay with the scout.
-        _ => vec!["web_search", "fetch"],
+        // One grep or one web_search by the lead costs less than a scout that starts for it: a scout took 38 to 54 s for
+        // a current fact (measured 25.12.2026). fetch answers from a page without loading it into the context.
+        _ => Vec::new(),
     }
 }
 
@@ -179,6 +178,10 @@ fn auth_secret_call_refusal(name: &str, args: &Value) -> Option<String> {
 }
 
 fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
+    crate::suggest::as_tool_call(|| call_tool_raw(ctx, name, a))
+}
+
+fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     // The file with the MCP sign-in tokens is out of reach of every tool: files, search, shell.
     if let Some(refusal) = crate::mcpauth::protected_call(name, a) {
         return Err(refusal);
@@ -204,9 +207,15 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
     match name {
         "web_search" => {
             let opts = crate::search::Options { limit: n("limit").clamp(1, 20).max(if a["limit"].is_null() { 8 } else { 1 }), engine: a["engine"].as_str().filter(|e| !e.is_empty()).map(str::to_string),
-                                               fresh: a["fresh"].as_bool().unwrap_or(false), recency: String::new() };
+                                               fresh: a["fresh"].as_bool().unwrap_or(false), recency: s("recency"), topic: s("topic") };
             match crate::search::search_hits(ctx, &s("query"), &opts) {
-                Ok((hits, engines)) => Ok(crate::tools::guard(ctx, &crate::search::format_hits(&hits, &s("query"), &engines))),
+                Ok((mut hits, engines)) => {
+                    // Reading a page is what `fetch` does: the excerpts come only where this caller may fetch.
+                    if crate::route::may_call(&crate::route::current_role(), "fetch") && crate::permissions::level(ctx, "fetch") == crate::permissions::Level::Allow {
+                        crate::laertes::add_passages(ctx, &mut hits, &s("query"));
+                    }
+                    Ok(crate::tools::guard(ctx, &crate::search::format_hits(&hits, &s("query"), &engines)))
+                }
                 Err(e) => Err(e),
             }
         }
@@ -215,6 +224,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                                                a["max_pages"].as_u64().unwrap_or(4) as usize, a["recency"].as_str().unwrap_or(""))),
         "deep_research" => Ok(crate::deepresearch::run_tool(ctx, &s("question"), a["max_rounds"].as_u64())),
         "hand_off" => crate::modes::hand_off(ctx, a),
+        "suggest" => crate::suggest::tool(ctx, a),
         "session_message" => {
             // The sender is the chat session of this call: the session of this process, else the one the chat wrote into
             // the live turn file (a stream server gets no PENELOPE_SESSION), else the environment; a call without one
@@ -382,7 +392,7 @@ fn call_raw_inner(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "cluster_profile" if a["fields"].get("permissions").is_some() =>
             Err("NOT changed. The permissions of a profile change only through penelope factory permissions or the settings screen, by the person.".to_string()),
         "cluster_profile" => crate::clusters::profile_upsert(ctx, &s("name"), &a["fields"]),
-        "computer" => Ok(tools::computer(ctx, &s("task"), n("max_steps"))),
+        "computer" => Ok(tools::computer(ctx, a)),
         "screen" => crate::screen::tool(ctx, a).map(|text| tools::guard(ctx, &text)),
         "vault_list" => crate::vault::tool_list(ctx, a).map(|text| tools::guard(ctx, &text)),
         "vault_read" => crate::vault::tool_read(ctx, a).map(|text| tools::guard(ctx, &text)),
@@ -1685,5 +1695,17 @@ mod tests {
         assert!(auth_secret_call_refusal("job_start", &json!({"command": "secret-tool search --all service penelope"})).is_some());
         assert!(auth_secret_call_refusal("run", &json!({"command": "cargo test --workspace"})).is_none());
         assert!(auth_secret_call_refusal("read", &json!({"path": "core/src/auth.rs"})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod lead_search_tests {
+    #[test]
+    fn the_lead_searches_itself_next_to_the_scout() {
+        let dir = std::env::temp_dir().join(format!("penelope-lead-search-{}", std::process::id()));
+        let ctx = crate::config::load(&dir.join(".penelope"));
+        let tools = super::main_tools(&ctx);
+        assert!(tools.contains(&"web_search") && tools.contains(&"fetch") && tools.contains(&"scout"), "{:?}", tools);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

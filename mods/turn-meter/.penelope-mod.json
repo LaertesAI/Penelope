@@ -1,0 +1,8 @@
+{
+  "name": "turn-meter",
+  "version": "1.0.0",
+  "description": "Time, tokens and cost of the last answer in the status line, the sum of the day in a panel.",
+  "main": "main.js",
+  "permissions": ["events", "ui", "panels", "storage"],
+  "ui": {"icons": {"slot.status": "clock.svg"}}
+}

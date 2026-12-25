@@ -16,7 +16,7 @@ use std::sync::Mutex;
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// The one who drives the screen right now: an agent, a factory run, the person's session, or the person at the CLI.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Actor {
     /// `agent`, `factory`, `session` or `person`.
     pub kind: String,
@@ -554,6 +554,7 @@ pub fn global_of(list: &[crate::pointer::Monitor], key: &str, x: i64, y: i64) ->
 
 /// The tool `cursor`.
 pub fn tool(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    crate::screen::scope_allows_cursor(ctx)?;
     let x = args["x"].as_i64().unwrap_or(0);
     let y = args["y"].as_i64().unwrap_or(0);
     if !(-32_768..=100_000).contains(&x) || !(-32_768..=100_000).contains(&y) {

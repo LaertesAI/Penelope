@@ -171,6 +171,10 @@ pub(crate) fn mcp_block_guard(list: &[String]) -> McpBlockGuard {
 /// The display of a hosted agent is the one of its machine. The returned display stops when the guard drops.
 pub(crate) fn open_display(ctx: &Ctx, name: &str) -> (Option<crate::screen::VirtualDisplay>, Option<String>, String) {
     let mut note = String::new();
+    // The instance of a persistent Blob keeps its desktop alive and lends it to its turns.
+    if let Some(held) = ctx.cfg["_held_display"].as_str() {
+        return (None, Some(held.to_string()), note);
+    }
     let virtual_display = if wants_virtual_display(ctx, name) {
         match crate::screen::VirtualDisplay::start(ctx, name) {
             Ok(d) => Some(d),
@@ -493,7 +497,7 @@ pub fn entry(ctx: &Ctx, name: &str) -> Option<Value> {
 }
 
 /// The names of all stored agents, archived ones too.
-pub(crate) fn names(ctx: &Ctx) -> Vec<String> {
+pub fn names(ctx: &Ctx) -> Vec<String> {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     all.iter().filter_map(|a| a["name"].as_str().map(String::from)).collect()
 }
@@ -600,7 +604,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         } else if !p("vault_sites").is_null() {
             entry["vault_sites"] = p("vault_sites");
         }
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description", "persist"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }
@@ -1405,12 +1409,21 @@ pub fn set_access(ctx: &Ctx, name: &str, mode: &str) -> Result<Value, String> {
     Ok(rows_json(ctx))
 }
 
-/// Returns `(allow_web_search, allow_web_visit)` for a stored Blob (fail-closed `false` by default).
+/// The web search of a stored Blob. An explicit setting counts. Without one a worker or lead may search when the
+/// person's general permission `web` is `allow`; every other role may not.
+fn may_search(ctx: &Ctx, entry: &Value) -> bool {
+    entry["allow_web_search"].as_bool().unwrap_or_else(|| {
+        matches!(crate::agentchat::step_role(entry["role"].as_str().unwrap_or("")), "worker" | "lead")
+            && crate::permissions::level(ctx, "web_search") == crate::permissions::Level::Allow
+    })
+}
+
+/// Returns `(allow_web_search, allow_web_visit)` for a stored Blob. Page visits stay off until the person allows them.
 pub fn web_permissions(ctx: &Ctx, name: &str) -> (bool, bool) {
     entry_of(ctx, name)
         .map(|a| {
             (
-                a["allow_web_search"].as_bool().unwrap_or(false),
+                may_search(ctx, &a),
                 a["allow_web_visit"].as_bool().unwrap_or(false),
             )
         })
@@ -1572,6 +1585,10 @@ pub fn app_allowed_for_agent(ctx: &Ctx, name: &str, app_name: &str) -> Result<bo
 
 /// Removes a stored agent from `.penelope/agents.json`.
 pub fn remove(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let persistent = crate::blobservice::Target::Blob(name.to_string());
+    if crate::blobservice::persist_of(ctx, &persistent).on {
+        crate::blobservice::switch_off(ctx, &crate::blobservice::RealSystem, &persistent)?;
+    }
     with_registry(ctx, |all| {
         let before = all.len();
         all.retain(|a| a["name"].as_str() != Some(name));
@@ -1689,7 +1706,7 @@ pub fn rows_json(ctx: &Ctx) -> Value {
             "mail_access": a["mail_access"].as_str().unwrap_or("none"),
             "execution_host": a["execution_host"].as_str().unwrap_or("local"),
             "allowed_apps": a["allowed_apps"].as_array().cloned().unwrap_or_else(|| vec![json!("browser_sandbox")]),
-            "allow_web_search": a["allow_web_search"].as_bool().unwrap_or(false),
+            "allow_web_search": may_search(ctx, &a),
             "allow_web_visit": a["allow_web_visit"].as_bool().unwrap_or(false),
             "runs": counts.get(&name).copied().unwrap_or(0),
             "session": a["session"].as_str().unwrap_or(""),
@@ -2448,6 +2465,9 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
             env["PENELOPE_MCP_BLOCK"] = json!(s);
         }
     }
+    if ctx.cfg["_screen_scope"].is_object() {
+        env[crate::screen::SCOPE_ENV] = json!(ctx.cfg["_screen_scope"].to_string());
+    }
     if let Some(list) = ctx.cfg["_blob_tools"].as_array() {
         env[BLOB_TOOLS_ENV] = json!(json!(list).to_string());
     }
@@ -2618,6 +2638,33 @@ pub fn free_task(ctx: &Ctx, role: &str, task: &str, max_steps: usize) -> Result<
     free_task_cancel(ctx, role, task, max_steps, None).map(|d| d.text)
 }
 
+/// The task of `computer`: one step of the role `tool` with a journal, so the window shows what the helper does.
+pub(crate) fn screen_task(ctx: &Ctx, task: &str, shown: &str, max_steps: usize) -> Result<Done, String> {
+    let Some(model) = crate::route::model_for(ctx, "tool").cloned() else {
+        return Err("NOT run. No model is set for the role tool.".to_string());
+    };
+    if let Some(family) = crate::crew::family_of(&model) {
+        return Err(format!("{} 1 is in training and cannot take this task.", family));
+    }
+    let _deep = depth_guard();
+    let spec = Spec { name: "browser".into(), role: "worker".into(), thinking: "low".into(), goal: shown.to_string(), max_sub_agents: 1, max_parallel: 1,
+                      max_steps: max_steps + 2, budget_eur: 0.0, verify: false, language: "en".into(), ..Spec::default() };
+    let step = Step { name: "task".to_string(), role: "tool", text: task.to_string(), needs: Vec::new() };
+    let journal = crate::agentlive::Journal::start(ctx, "browser", None, json!({"role": "tool", "model": model["model"].as_str().unwrap_or(""),
+        "provider": crate::agentlive::provider_of(&model), "goal": shown, "folder": ctx.root.display().to_string()}));
+    let before = crate::cost::total_eur(ctx);
+    let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal.clone(), "task", "tool", &model));
+    sink.borrow().step_state("running", "");
+    let out = match model["kind"].as_str().unwrap_or("claude-cli") {
+        kind if crate::llm::is_api(kind) => api_task(ctx, &spec, &step, &model, "", None, &sink),
+        _ => claude_task_live(ctx, &spec, &step, &model, "", None, &mut |ev| feed_sink(&sink, ev)),
+    };
+    let (state, text) = match &out { Ok(d) => ("done", d.text.clone()), Err(e) => ("failed", e.clone()) };
+    sink.borrow().step_state(state, &text.chars().take(200).collect::<String>());
+    if let Some(j) = journal { j.done(state, &text, (crate::cost::total_eur(ctx) - before).max(0.0)); }
+    out
+}
+
 /// The order of the judge step, of a plan run and of a chat turn of an agent with `verify`.
 pub(crate) fn check_text(goal: &str) -> String {
     format!("Testing/Judge pass: verify the workers' integrated changes against the goal and the project's tests/checks. Answer PASS or FAIL with concrete evidence. Goal: {}", goal)
@@ -2719,7 +2766,7 @@ pub fn parallel_limit(ctx: &Ctx, wanted: usize, local: bool) -> usize {
 }
 
 /// A model that runs on this PC (an address on this machine), not in a cloud.
-fn is_local_model(model: &Value) -> bool {
+pub(crate) fn is_local_model(model: &Value) -> bool {
     !matches!(model["kind"].as_str().unwrap_or("claude-cli"), "claude-cli" | "anthropic")
         && model["base_url"].as_str().map(is_local_base).unwrap_or(false)
 }
@@ -3869,18 +3916,29 @@ mod tests {
     }
 
     #[test]
-    fn web_permissions_default_off_and_persist_across_save() {
+    fn a_worker_searches_by_default_and_an_explicit_no_stays() {
         let dir = std::env::temp_dir().join(format!("penelope-agent-web-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ctx = crate::config::load(&dir.join(".penelope"));
         let spec = parse("$webbot(role=worker)").unwrap();
         save(&ctx, &spec).unwrap();
+        // Without a setting a worker may search while the permission `web` is allow; page visits stay off.
+        assert_eq!(web_permissions(&ctx, "webbot"), (true, false));
+        assert_eq!(rows_json(&ctx)["agents"][0]["allow_web_search"], json!(true));
+        let mut asks = ctx.clone();
+        asks.cfg["permissions"] = json!({"web": "ask"});
+        assert_eq!(web_permissions(&asks, "webbot"), (false, false));
+        save(&ctx, &parse("$boss(role=lead)").unwrap()).unwrap();
+        save(&ctx, &parse("$umpire(role=judge)").unwrap()).unwrap();
+        assert_eq!((web_permissions(&ctx, "boss").0, web_permissions(&ctx, "umpire").0), (true, false));
+        set_web_permissions(&ctx, "webbot", false, false).unwrap();
+        save(&ctx, &spec).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (false, false));
 
         let rows = set_web_permissions(&ctx, "webbot", true, true).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (true, true));
-        assert_eq!(rows["agents"][0]["allow_web_search"], json!(true));
-        assert_eq!(rows["agents"][0]["allow_web_visit"], json!(true));
+        let row = rows["agents"].as_array().unwrap().iter().find(|r| r["name"] == "webbot").unwrap().clone();
+        assert_eq!((row["allow_web_search"].clone(), row["allow_web_visit"].clone()), (json!(true), json!(true)));
 
         save(&ctx, &spec).unwrap();
         assert_eq!(web_permissions(&ctx, "webbot"), (true, true));

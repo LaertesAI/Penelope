@@ -326,6 +326,17 @@ pub fn self_call_refusal(command: &str) -> Option<String> {
         if sub.as_deref() == Some("privacy") && rest.clone().any(|n| n == "policy") {
             return Some("NOT run. `penelope privacy policy` shows and tests the rules that keep text from the model. The person runs it, a model does not.".to_string());
         }
+        // `penelope screen hosts add|remove` decides which websites the browser may open: for the person only
+        if sub.as_deref() == Some("screen") && rest.clone().any(|n| n == "hosts") && rest.clone().any(|n| matches!(n.as_str(), "add" | "remove")) {
+            return Some("NOT run. `penelope screen hosts` changes which websites the browser may open. Call screen open: Penelope asks the person for a new website.".to_string());
+        }
+        // Adding, allowing and confirming an MCP server is for the person; a model has no tool for it either.
+        if sub.as_deref() == Some("mcp") {
+            let action = rest.clone().find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
+            if matches!(action.as_str(), "connect" | "add" | "allow" | "allow-tool" | "trust") {
+                return Some(format!("NOT run. `penelope mcp {}` decides which programs may run on this computer. The person does that in the app or in a terminal.", action));
+            }
+        }
         if let Some(sub) = sub.filter(|s| matches!(s.as_str(), "agents" | "agent" | "teams" | "team")) {
             let action = rest.find(|n| !n.starts_with('-')).cloned().unwrap_or_default();
             if !LOOKING.contains(&action.as_str()) {
@@ -395,6 +406,10 @@ mod tests {
             assert!(self_call_refusal(c).is_some(), "{}", c);
         }
         assert!(self_call_refusal("penelope privacy scan notes.txt").is_none(), "the other privacy commands stay");
+        for c in ["penelope screen hosts add evil.org", "penelope --root x screen hosts remove '*'"] {
+            assert!(self_call_refusal(c).is_some(), "{}", c);
+        }
+        assert!(self_call_refusal("penelope screen hosts").is_none(), "the list may be read");
     }
 
     #[test]

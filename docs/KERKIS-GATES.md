@@ -34,6 +34,7 @@ Risky classes:
 | `mcp_action` | `mcp_call` to a tool whose name does not start with a read verb (get, list, search, read, ...) |
 | `install` | `skill_new`, `tool_new`, `cluster_profile`, `agent_create` |
 | `desktop` | `screen` actions other than snapshot and tools; `cursor` clicks; `computer` |
+| `network_send` (own page) | On the page of Penelope's own browser an input that is no more than a GET is judged like `screen open`: a plain link by its address (`follow`, no mouse click, so no script of the page decides), text in a search field as a query of at most 64 characters to that host. Scrolling, Tab, Escape, arrows and page keys send nothing. Buttons, other fields, Enter, uploads, the browser of the app, windows and the screen stay in `desktop`. `computer` on target page is judged by its start address and its task; its helper starts with the taint of the session that called it |
 | `delegate` | `cluster_start`, `cluster_spawn`, `cluster_respawn`, `cluster_ask`, `agent_send`, `team_send` |
 | `runner_after_l0` | while a project file holds level-0 bytes: a build or test runner, and every command off the read-only list; needs no taint |
 

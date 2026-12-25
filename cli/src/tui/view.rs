@@ -911,9 +911,13 @@ fn token_rows(app: &App) -> Vec<Row> {
 }
 
 fn plan_rows(app: &App) -> Vec<Row> {
-    app.side.plan.iter().take(8).map(|(text, state)| {
+    let plan = if app.live_plan.is_empty() { &app.side.plan } else { &app.live_plan };
+    // Eight rows: the window moves along, so the item in work stays on screen.
+    let skip = plan.iter().position(|p| p.1 == "doing").unwrap_or(0).saturating_sub(5).min(plan.len().saturating_sub(8));
+    plan.iter().skip(skip).take(8).map(|(text, state)| {
         let (mark, colour) = match state.as_str() {
             "done" => ("●", DIM),
+            "failed" => ("✕", art::RED),
             "doing" => ("◐", CLAY),
             _ => ("○", ASH),
         };
@@ -1401,20 +1405,21 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             }
             put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip("w writes an Obsidian vault · up/down scroll · a full note: penelope memory go", inner.width as usize), on(DIM, RAISED));
         }
-        Overlay::Approve { command, cwd, file, diff, .. } => {
+        Overlay::Approve { command, cwd, file, screen, diff, .. } => {
             let widest = diff.iter().map(|l| width(l)).max().unwrap_or(0) as u16;
             let w = (widest + 6).clamp(76, 104).min(area.width.saturating_sub(4)).max(10);
             let command = &tilde_all(command);
             let rows = wrap_plain(command, (w as usize).saturating_sub(8).max(1));
-            let inner = dialog(f, area, if *file { "Change this file?" } else { "Run this command?" }, w,
+            let inner = dialog(f, area, if *file { "Change this file?" } else if *screen { "Allow this step?" } else { "Run this command?" }, w,
                                rows.len() as u16 + 10 + if diff.is_empty() { 0 } else { diff.len() as u16 + 1 });
             put(f, inner, inner.x, inner.y, if *file { "The main model wants to change a file. Penelope waits for an answer." }
+                else if *screen { "This session holds text from outside, so each step is asked." }
                 else { "The command is outside the safe list. Penelope waits for an answer." }, on(ASH, RAISED));
             let mut y = inner.y + 2;
             let shown = rows.len().min(inner.height.saturating_sub(5) as usize);
             for row in rows.iter().take(shown) {
                 fill(f, Rect::new(inner.x, y, inner.width, 1), INK);
-                put(f, inner, inner.x + 1, y, if *file { "±" } else { "$" }, on(CLAY, INK));
+                put(f, inner, inner.x + 1, y, if *file { "±" } else if *screen { "›" } else { "$" }, on(CLAY, INK));
                 put(f, inner, inner.x + 3, y, row, on(PAPER, INK));
                 y += 1;
             }
@@ -1437,7 +1442,7 @@ fn overlay(f: &mut Frame, app: &App, area: Rect) {
             }
             y += 2;
             let mut x = inner.x;
-            for (key, text) in [("y", if *file { "change it" } else { "run it once" }), ("a", "allow all in this session"), ("n", "refuse")] {
+            for (key, text) in [("y", if *file { "change it" } else if *screen { "do it once" } else { "run it once" }), ("a", "allow all in this session"), ("n", "refuse")] {
                 put(f, inner, x, y, &format!(" {} ", key), on(INK, CLAY).add_modifier(Modifier::BOLD));
                 put(f, inner, x + 4, y, text, on(PAPER, RAISED));
                 x += 4 + text.len() as u16 + 3;
