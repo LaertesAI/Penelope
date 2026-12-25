@@ -598,6 +598,15 @@ pub fn supports_effort(provider: &str, model: &str) -> bool {
     !efforts(provider, model).is_empty()
 }
 
+/// `level` as the model takes it: itself when listed or when the model lists none, else the nearest one, upward on a tie.
+pub fn nearest_effort<'a>(provider: &str, model: &str, level: &'a str) -> &'a str {
+    const ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let rank = |l: &str| ORDER.iter().position(|o| *o == l);
+    let list = efforts(provider, model);
+    let Some(want) = rank(level).filter(|_| !list.contains(&level)) else { return level };
+    list.iter().filter_map(|e| rank(e).map(|r| (r.abs_diff(want), r < want, *e))).min().map_or(level, |(_, _, e)| e)
+}
+
 /// The first effort to use when a model is chosen. Empty when the model has no effort field.
 pub fn default_effort(provider: &str, model: &str) -> &'static str {
     let list = efforts(provider, model);

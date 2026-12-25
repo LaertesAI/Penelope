@@ -588,6 +588,50 @@ pub fn provider_fallback_model(ctx: &Ctx, role: TriangleRole) -> Value {
 }
 
 pub fn resolve_triangle_role_model(ctx: &Ctx, role: TriangleRole) -> Value {
+    let mut cfg = role_model(ctx, role);
+    if cfg.is_object() && !is_local_model_cfg(&cfg) {
+        if let Some(level) = chosen_effort(ctx, role, &cfg) {
+            cfg["effort"] = json!(level); // the first pipeline sends the setting as it is
+            cfg["chosen_effort"] = json!(level);
+        }
+    }
+    cfg
+}
+
+/// The level the person chose for a role in `triangle.efforts.<role>`, as the model of the role takes it. It lives apart
+/// from the slot, so it stays when the slot follows the main model or gets another one.
+fn chosen_effort(ctx: &Ctx, role: TriangleRole, cfg: &Value) -> Option<String> {
+    let level = ctx.cfg["triangle"]["efforts"][role.as_str()].as_str().map(str::trim).filter(|l| !l.is_empty())?;
+    let provider = match crate::llm::kind_of(cfg) {
+        kind @ ("claude-cli" | "anthropic") => kind,
+        _ => crate::providers::of(cfg).map(|p| p.name).unwrap_or(""),
+    };
+    Some(crate::providers::nearest_effort(provider, cfg["model"].as_str().unwrap_or(""), level).to_string())
+}
+
+/// The setting one call runs on. Without a chosen level a cloud role thinks on `low`: hidden reasoning counts against
+/// `max_tokens`, and a deep one left no room for the answer (`finish=length`, empty text). A chosen level brings the
+/// room for its reasoning along; the limit costs nothing while it is not used.
+fn call_setting(mut cfg: Value, is_local: bool, max_tokens: u32) -> Value {
+    let mut room = 0;
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("reasoning_effort");
+        let chosen = obj.remove("chosen_effort").and_then(|v| v.as_str().map(str::to_string));
+        if is_local {
+            obj.remove("effort");
+        } else {
+            let level = chosen.unwrap_or_else(|| "low".to_string());
+            room = match level.as_str() { "medium" => 4_096, "high" => 8_192, "xhigh" | "max" => 16_384, _ => 0 };
+            obj.insert("effort".to_string(), json!(level));
+        }
+    }
+    if max_tokens > 0 {
+        cfg["max_tokens"] = json!(max_tokens + room);
+    }
+    cfg
+}
+
+fn role_model(ctx: &Ctx, role: TriangleRole) -> Value {
     // The same parser as the router, so the aliases (cloud, provider, nostos, local, both) mean the same in both places.
     let worker_mode = crate::triangle::router::worker_mode_from_ctx(ctx);
     if worker_mode == crate::triangle::router::TriangleWorkerMode::CloudProvider
@@ -736,17 +780,8 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
     }
 
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, String> {
-        let mut cfg = self.model_for(req.role).clone();
-        let is_local = is_local_model_cfg(&cfg);
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.remove("reasoning_effort");
-            if is_local {
-                obj.remove("effort");
-            } else {
-                // Prevent hidden reasoning tokens from starving DAG/slot JSON completions (`finish=length, len=0`)
-                obj.insert("effort".to_string(), json!("low"));
-            }
-        }
+        let is_local = is_local_model_cfg(self.model_for(req.role));
+        let mut cfg = call_setting(self.model_for(req.role).clone(), is_local, req.max_tokens);
         if is_local {
             let base = cfg["base_url"].as_str().unwrap_or("");
             let env_missing = cfg["api_key_env"].as_str().unwrap_or("").trim().is_empty();
@@ -768,9 +803,6 @@ impl LtpInferenceBackend for HttpOpenAiBackend {
             }
         }
         let is_anthropic = crate::llm::kind_of(&cfg) == "anthropic";
-        if req.max_tokens > 0 {
-            cfg["max_tokens"] = json!(req.max_tokens);
-        }
         if req.temperature.is_finite() && req.temperature >= 0.0 {
             cfg["temperature"] = json!(req.temperature);
         }
@@ -1122,6 +1154,28 @@ mod tests {
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.last().unwrap()["role"], "assistant");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chosen_level_reaches_the_call_of_its_role_and_nothing_else_does() {
+        let mut ctx = crate::config::load(std::path::Path::new("/nonexistent-triangle-effort"));
+        ctx.cfg["main"] = json!({"kind": "openai", "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                                 "model": "deepseek-v4.1-flash", "api_key_env": "DASHSCOPE_API_KEY", "effort": "max"});
+        ctx.cfg["triangle"]["slots"] = json!({"nostos": {"kind": "claude-cli", "model": "haiku", "effort": "high"}});
+        let sent = |ctx: &Ctx, role| call_setting(resolve_triangle_role_model(ctx, role), false, 360);
+        // The level of the main model or of a slot setting alone changes nothing: those were always there.
+        for role in [TriangleRole::Orchestrator, TriangleRole::Nostos] {
+            let cfg = sent(&ctx, role);
+            assert_eq!((&cfg["effort"], &cfg["max_tokens"]), (&json!("low"), &json!(360)), "{cfg}");
+        }
+        ctx.cfg["triangle"]["efforts"] = json!({"orchestrator": "xhigh", "nostos": "medium"});
+        let planner = sent(&ctx, TriangleRole::Orchestrator);
+        assert_eq!(planner["effort"], json!("max"), "the nearest level DeepSeek takes at Alibaba: {planner}");
+        assert_eq!(planner["max_tokens"], json!(360 + 16_384));
+        assert!(planner["chosen_effort"].is_null(), "an own field never leaves the program");
+        assert_eq!(sent(&ctx, TriangleRole::Nostos)["effort"], json!("medium"));
+        let local = call_setting(json!({"model": "telemach", "effort": "high", "chosen_effort": "max"}), true, 360);
+        assert!(local["effort"].is_null() && local["max_tokens"] == json!(360), "{local}");
     }
 
     #[test]
