@@ -1423,8 +1423,9 @@ pub fn tool_server(name: &str) -> String {
 pub fn allowed(ctx: &Ctx) -> Vec<String> {
     let reg = active(ctx);
     let mut out = Vec::new();
-    for p in reg["plugins"].as_array().unwrap() {
-        for (k, s) in p["mcpServers"].as_object().unwrap() {
+    // the gate of the MCP servers reads this before every change: a registry without the list must not panic
+    for p in reg["plugins"].as_array().into_iter().flatten() {
+        for (k, s) in p["mcpServers"].as_object().into_iter().flatten() {
             let default = s["allow"].as_bool().unwrap_or_else(|| p["allow"].as_bool().unwrap_or(false));
             if default {
                 out.push(format!("mcp__{}__*", tool_server(k)));
@@ -2755,7 +2756,7 @@ pub fn server_entry(ctx: &Ctx, name: &str) -> Option<(Value, bool)> {
         }
     }
     let reg = active(ctx);
-    for p in reg["plugins"].as_array().unwrap() {
+    for p in reg["plugins"].as_array().into_iter().flatten() {
         if let Some(server) = p["mcpServers"].as_object().and_then(|o| o.get(name)) {
             // A server may carry its own switch (`mcp allow NAME`); without one the plugin's switch holds.
             return Some((server.clone(), server["allow"].as_bool().unwrap_or_else(|| p["allow"].as_bool().unwrap_or(false))));
@@ -2998,8 +2999,9 @@ pub fn mcp_set_tool_allow(ctx: &Ctx, name: &str, tool: &str, allow: bool) -> Str
 pub fn servers(ctx: &Ctx) -> Value {
     let reg = active(ctx);
     let mut out = json!({});
-    for p in reg["plugins"].as_array().unwrap() {
-        for (k, s) in p["mcpServers"].as_object().unwrap() {
+    // the gate of the MCP servers reads this before every change: a registry without the list must not panic
+    for p in reg["plugins"].as_array().into_iter().flatten() {
+        for (k, s) in p["mcpServers"].as_object().into_iter().flatten() {
             out[k] = s.clone();
         }
     }
