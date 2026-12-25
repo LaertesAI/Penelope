@@ -232,7 +232,9 @@ pub(crate) fn connector(name: &str, cfg: &Value, query: &str) -> Result<Vec<Hit>
     let joined = encode(&words.join(" "));
     match name {
         "arxiv" => {
-            let all = words.iter().map(|w| format!("all:{}", encode(w))).collect::<Vec<_>>().join("+AND+");
+            // Every word must match here, so years and words about the search itself would empty the answer.
+            let all = keywords(query, 12).into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit()) && !matches!(w.as_str(), "submitted" | "recent" | "search" | "online" | "find"))
+                .take(4).map(|w| format!("all:{}", encode(&w))).collect::<Vec<_>>().join("+AND+");
             Ok(parse_arxiv(&get(&format!("https://export.arxiv.org/api/query?search_query={}&start=0&max_results=5", all))?))
         }
         "openalex" => Ok(parse_openalex(&json(&format!("https://api.openalex.org/works?search={}&per_page=5", joined))?)),
