@@ -214,6 +214,15 @@ pub(crate) fn tool_detail(input: &Value) -> String {
         tasks.iter().filter_map(|t| t["name"].as_str().or_else(|| t["goal"].as_str()).or_else(|| t["task"].as_str())).collect::<Vec<_>>().join(", ")
     } else if let Some(parts) = json_array_field(&input["parts"]).filter(|p| p.iter().any(|p| p["task"].is_string())) {          // the parts of a build
         parts.iter().filter_map(|p| p["task"].as_str()).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" · ")
+    } else if let Some(slices) = json_array_field(&input["slices"]).filter(|s| s.iter().any(|s| s["path"].is_string())) {          // parts of files: the files and their lines
+        slices.iter().filter_map(|s| Some(match (s["path"].as_str()?, s["start"].as_u64(), s["end"].as_u64()) {
+            (path, Some(from), Some(to)) => format!("{}:{}-{}", path, from, to),
+            (path, _, _) => path.to_string(),
+        })).collect::<Vec<_>>().join(", ")
+    } else if let Some(files) = json_array_field(&input["files"]).filter(|f| input["message"].is_null() && f.iter().any(|f| f["path"].is_string())) {          // one edit over several files
+        files.iter().filter_map(|f| f["path"].as_str()).collect::<Vec<_>>().join(", ")
+    } else if input["uri"].is_string() {          // a stored output has no name a person knows
+        String::new()
     } else if let (Some(to), Some(task)) = (input["to_mode"].as_str(), input["task"].as_str()) {          // a hand-off names its target
         format!("→ {}: {}", to, task.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -1652,7 +1661,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let out = match kind {
             kind if crate::llm::is_api(kind) => {
                 let cancel = self.cancel.clone();
-                crate::modes::with_cancel(&cancel, || self.turn_api(ctx, user, &stable, &dynamic, &mut watch))
+                let queue = self.steer.clone();
+                crate::livesteer::with_queue(&queue, || crate::modes::with_cancel(&cancel, || self.turn_api(ctx, user, &stable, &dynamic, &mut watch)))
             }
             _ => self.turn_claude(ctx, user, &stable, &dynamic, &mut watch),
         };
@@ -2068,6 +2078,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         }
         self.turn_is_booked(ctx);
         let (tin, tout, tcached) = crate::cost::record_claude(ctx, "lead", ctx.cfg["main"]["model"].as_str().unwrap_or(""), &v["usage"]);
+        crate::windows::learn_claude(ctx.cfg["main"]["model"].as_str().unwrap_or(""), &v["modelUsage"]);
         self.input_tokens += tin;
         self.cached_tokens += tcached;
         self.output_tokens += tout;
@@ -2312,7 +2323,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         let overhead = crate::compact::overhead_tokens(system, &tools);
         let plan = if self.history.is_empty() { crate::compact::Plan::Nothing } else { crate::compact::plan_with(ctx, &self.history, self.context_tokens, self.compacted, overhead) };
         if plan == crate::compact::Plan::Compact {
-            // Over `compact_at` percent of route_context_limit: the older turns become one summary before the request goes out.
+            // Over `compact_at` percent of the window: the older turns become one summary before the request goes out.
             on(Event::ToolStart { id: "compact".to_string(), name: "compact".to_string(), detail: "older turns into a summary".to_string() });
             match crate::compact::compact_with_cancel(ctx, &self.history, &self.cancel) {
                 Ok((shorter, summary)) => {
@@ -2349,10 +2360,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
             }
         }
         // Context preflight (Ablauf 4): the first request carries system prompt +
-        // tool schemas + history. When that total is over the route limit, compact
+        // tool schemas + history. When that total is over the window, compact
         // or clip *before* the provider answers with 400 context-length exceeded.
         {
-            let limit = crate::autoroute::limit(ctx);
+            let limit = crate::compact::effective_context_limit(ctx);
             let schemas = tools.iter().map(|t| t.to_string().chars().count() as u64).sum::<u64>() / 4;
             let total = system.chars().count() as u64 / 4 + schemas + crate::compact::estimate_tokens(&self.history);
             if total > limit {
@@ -2707,6 +2718,10 @@ mod tests {
     fn agents_spawn_gives_every_task_its_own_card() {
         let input = json!({"tasks": [{"name": "ui-cards", "goal": "Fix bug 2", "role": "worker", "model": "weak"}, {"name": "ui-scroll", "goal": "Fix bug 6"}]});
         assert_eq!(tool_detail(&input), "ui-cards, ui-scroll");
+        let slices = json!({"cwd": "/w/app", "slices": [{"path": "ui/a.js", "start": 3, "end": 9}, {"path": "ui/b.js"}]});
+        assert_eq!(tool_detail(&slices), "ui/a.js:3-9, ui/b.js");
+        assert_eq!(tool_detail(&json!({"files": [{"path": "a.rs", "edits": []}, {"path": "b.rs", "edits": []}]})), "a.rs, b.rs");
+        assert_eq!(tool_detail(&json!({"uri": "penelope-local://1535bd95"})), "");
         let mut parse = Parse::default();
         let mut events: Vec<Event> = Vec::new();
         let mut on = |e: Event| events.push(e);

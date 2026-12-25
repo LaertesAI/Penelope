@@ -2,7 +2,7 @@
 //! last 4 turns as they are and lets the weaker model write one summary of everything before them: decisions, open
 //! tasks and the files touched. Tool results stay out of the summary, so it is short and holds no stale output.
 //!
-//! A turn compacts when the history passes `compact_at` percent of `route_context_limit` (default 80). `remember`
+//! A turn compacts when the history passes `compact_at` percent of the window of the main model (default 80). `remember`
 //! keeps every summary: as a note in `.penelope/summaries/` (the format of `notes.rs`, linked to its session) and as one
 //! line at the waypoint `zusammenfassungen/...` of the memory map, so the Wissenskarte shows it and a recall finds it.
 
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Turns that stay word for word at the end of the history.
 pub const KEEP_TURNS: usize = 4;
-/// Share of `route_context_limit` at which a turn starts with a compaction, in percent, when `compact_at` is not set.
+/// Share of the window of the main model at which a turn starts with a compaction, in percent, when `compact_at` is not set.
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Characters of a summary that go into the line of the memory map; the note file keeps all of it.
 const MEMORY_LINE_MAX: usize = 1_500;
@@ -133,7 +133,7 @@ pub fn estimate_tokens(history: &[Value]) -> u64 {
     history.iter().map(|m| m.to_string().chars().count() as u64).sum::<u64>() / 4
 }
 
-/// The config `compact_at`: the share of `route_context_limit` in percent at which a turn compacts, 1 to 99. Any
+/// The config `compact_at`: the share of the window of the main model in percent at which a turn compacts, 1 to 99. Any
 /// other value counts as the default 80.
 pub fn threshold(ctx: &Ctx) -> u64 {
     let v = &ctx.cfg["compact_at"];
@@ -141,60 +141,20 @@ pub fn threshold(ctx: &Ctx) -> u64 {
         .filter(|p| (1..=99).contains(p)).unwrap_or(DEFAULT_COMPACT_AT)
 }
 
-/// Real context window of the active main model for mid-session/mid-turn auto-compaction.
-/// Prefers explicit `main.context_limit` (injected by Desktop/config), then `route_context_limit`,
-/// then model-family heuristics matching Desktop's `model_info::known_model_context_limit`.
-pub fn effective_context_limit(ctx: &Ctx) -> u64 {
-    if let Some(n) = ctx.cfg["main"]["context_limit"].as_u64().filter(|n| *n >= 1_024) {
-        return n;
-    }
-    if let Some(n) = ctx.cfg["route_context_limit"].as_u64().filter(|n| *n >= 1_024) {
-        return n;
-    }
-    let m = ctx.cfg["main"]["model"].as_str().unwrap_or("").to_ascii_lowercase();
-    if m.contains("deepseek") {
-        return if m.contains("v4") || m.contains("r2") { 1_000_000 } else { 128_000 };
-    }
-    if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|k| m.contains(k)) {
-        if m.contains("1m")
-            || m.contains("opus-5") || m.contains("opus 5")
-            || m.contains("opus-4-6") || m.contains("opus-4.6")
-            || m.contains("sonnet-5")
-            || m.contains("sonnet-4-6") || m.contains("sonnet-4.6")
-        {
-            return 1_000_000;
-        }
-        return 200_000;
-    }
-    if m.contains("gemini") || m.contains("gpt-4.1") {
-        return 1_000_000;
-    }
-    if m.contains("gpt-5") {
-        return 400_000;
-    }
-    if m.contains("llama-4") {
-        return 256_000;
-    }
-    if m.contains("qwen3") || m.contains("qwen-2.5") || m.contains("qwen2.5") {
-        return 131_072;
-    }
-    if ["gpt-4o", "mistral-large", "codestral"].iter().any(|k| m.contains(k)) {
-        return 128_000;
-    }
-    crate::autoroute::limit(ctx)
-}
+/// The context window of the main model, the measure of every automatic compaction (`windows`).
+pub fn effective_context_limit(ctx: &Ctx) -> u64 { crate::windows::main(ctx) }
 
 /// Token count at which mid-turn / mid-session auto-compact fires (`compact_at` %, default 80%).
 pub fn mid_turn_trigger_tokens(ctx: &Ctx) -> u64 {
     effective_context_limit(ctx).saturating_mul(threshold(ctx)) / 100
 }
 
-/// True when `tokens` is above `compact_at` percent of `route_context_limit`.
+/// True when `tokens` is above `compact_at` percent of the window of the main model.
 fn over(ctx: &Ctx, tokens: u64) -> bool {
-    tokens * 100 > crate::autoroute::limit(ctx) * threshold(ctx)
+    tokens * 100 > effective_context_limit(ctx) * threshold(ctx)
 }
 
-/// True when the history is above `compact_at` percent of `route_context_limit` and the config does not say
+/// True when the history is above `compact_at` percent of the window of the main model and the config does not say
 /// `"auto_compact": false`. `last_context` is the context size of the last request; a session of the claude command
 /// has no history here and passes an empty one.
 pub fn due(ctx: &Ctx, history: &[Value], last_context: u64) -> bool {

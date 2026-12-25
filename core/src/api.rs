@@ -96,6 +96,7 @@ pub fn set_provider(
 /// Stores one API key. It goes to the Secret Service, or to the 0600 file. The key is never returned.
 pub fn save_key(provider: &str, key: &str) -> Result<String, String> {
     let where_ = auth::store(provider, key)?;
+    crate::workers::wake(provider);
     Ok(format!(
         "{}: key stored in {}. It is never shown again.",
         provider, where_

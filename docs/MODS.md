@@ -280,7 +280,7 @@ The terminal side panel is a list of collapsible sections: `subagents`, `cluster
 - F8 marks the next section, F9 collapses or expands the marked one, a click on a title does the same. The choice is kept in `config.json`.
 - The mod ids `panel.*` in `ui.hide` and `ui.order.sidebar` apply on top of the config.
 - `api::panel_json(ctx)` returns `{"open", "side", "width", "sections": {id: bool}, "collapsed": [id], "order": [id], "ids": [id], "min_width", "max_width"}` with every default filled in. `api::panel_save(ctx, patch)` takes any of `open`, `side`, `width`, `sections` (merged), `collapsed`, `order` and writes nothing when one field is wrong.
-- The context bar uses `main.context_limit` when the config has it, 200000 for a Claude model, else `route_context_limit`.
+- The context bar shows the window of the main model: `main.context_limit`, else what the provider reported, else the shipped list; an unknown model gets `route_context_limit`.
 
 ## File changes in the chat
 

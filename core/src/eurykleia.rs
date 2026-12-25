@@ -1058,6 +1058,7 @@ mod tests {
         let f = check(&c, "read", &json!({"path": "a", "colour": "red"})).unwrap_err();
         assert_eq!(f.text, "NOT run. E_EXTRA colour: not an argument of read.");
         assert_eq!(code(check(&c, "plan", &json!({"items": [{"text": "a", "state": "done", "id": 1}]}))), "E_EXTRA items[0].id");
+        assert!(check(&c, "plan", &json!({"steps": [{"id": "a", "goal": "Read", "state": "done"}]})).is_ok(), "a plan written late may name what is done");
         // An open object takes any key.
         assert!(check(&c, "http_request", &json!({"url": "https://a.example", "headers": {"X-Any": "1"}})).is_ok());
     }

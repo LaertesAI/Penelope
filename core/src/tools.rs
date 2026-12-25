@@ -3203,7 +3203,7 @@ pub fn wait_for_agent(name: Option<&str>, limit: std::time::Duration) {
             if fresh || !runs { return; }
         }
         let stopped = cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
-        if stopped || std::time::Instant::now() >= end { return; }
+        if stopped || crate::livesteer::person_waits() || std::time::Instant::now() >= end { return; }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -3255,6 +3255,13 @@ fn default_agent_model(ctx: &Ctx, name: &str, role: &str) -> String {
     if crate::agents::has_model_override(ctx, name) { return String::new(); }
     if triangle_on(ctx) && crate::agents::model_slots(ctx).iter().any(|s| s == "cloud-worker") { return "cloud-worker".to_string(); }
     crate::workers::agent_offer(ctx, role)
+}
+
+/// The model of the call, or the next one when none is named or the subscription of its provider is over.
+fn living_model(ctx: &Ctx, name: &str, role: &str, named: String) -> String {
+    let model = if named.is_empty() { default_agent_model(ctx, name, role) } else { named };
+    if crate::workers::gone(&model).is_none() { return model; }
+    crate::workers::stand_in(ctx, role).unwrap_or(model)
 }
 
 /// True when the current caller may spawn subagents/workers (strict 2-level: depth 0 only).
@@ -3309,7 +3316,7 @@ pub fn agent(ctx: &Ctx, args: &serde_json::Value) -> String {
     if clean_name.is_empty() {
         return "NOT started. The name is lower case letters, digits, - or _.".to_string();
     }
-    let effective_model_arg = if explicit_model.is_empty() { default_agent_model(ctx, &clean_name, &role_str) } else { explicit_model };
+    let effective_model_arg = living_model(ctx, &clean_name, &role_str, explicit_model);
     let role_purpose = args["role_purpose"].as_str().or_else(|| args["purpose"].as_str()).unwrap_or("").trim();
     let mut full_goal = goal.to_string();
     if !role_purpose.is_empty() {
@@ -3503,12 +3510,11 @@ pub fn agents_spawn(ctx: &Ctx, args: &serde_json::Value) -> String {
                 Err(e) => return format!("NOT started. Task {} ('{}'): {}", no, name, e),
             }
         }
-        let mut model = task["model"].as_str().unwrap_or("").trim().to_string();
-        if model.is_empty() {
-            model = default_agent_model(ctx, &name, role);
-        } else if let Err(e) = crate::agents::agent_model(ctx, &model) {
-            return format!("{} (task {}, '{}')", e, no, name);
+        let named = task["model"].as_str().unwrap_or("").trim().to_string();
+        if !named.is_empty() {
+            if let Err(e) = crate::agents::agent_model(ctx, &named) { return format!("{} (task {}, '{}')", e, no, name); }
         }
+        let model = living_model(ctx, &name, role, named);
         let thinking = task["thinking"]
             .as_str()
             .or_else(|| task["effort"].as_str())
@@ -5053,6 +5059,22 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_message_of_the_person_ends_the_wait_for_an_agent() {
+        let name = "steer-wait-probe";
+        super::bg_agents().lock().unwrap().insert(name.into(), super::BgAgentStatus::Running { goal: "g".into(), started_at: std::time::Instant::now() });
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let person = queue.clone();
+        let writes = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(300)); person.lock().unwrap().push("how is it going".to_string()); });
+        let began = std::time::Instant::now();
+        crate::livesteer::with_queue(&queue, || wait_for_agent(Some(name), std::time::Duration::from_secs(20)));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(250) && began.elapsed() < std::time::Duration::from_secs(3), "{:?}", began.elapsed());
+        assert_eq!(queue.lock().unwrap().len(), 1, "the turn takes the message, the wait only looks");
+        assert!(!crate::livesteer::person_waits(), "outside the turn nothing waits");
+        writes.join().unwrap();
+        super::bg_agents().lock().unwrap().remove(name);
+    }
+
     #[test]
     fn a_background_agent_ends_after_silence_and_not_after_its_run_time() {
         let _guard = GATE_MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());          // a running agent changes what the gate allows

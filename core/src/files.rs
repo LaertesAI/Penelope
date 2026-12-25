@@ -761,6 +761,8 @@ pub struct BlobScope {
     pub agent: String,
     pub primary: PathBuf,
     pub extra: Vec<PathBuf>,
+    /// Single files the person named in the chat of the Blob: it may read them, nothing more.
+    pub files: Vec<PathBuf>,
 }
 
 impl BlobScope {
@@ -798,8 +800,49 @@ pub fn enter_blob_scope(agent: &str, primary: &Path, extra: &[PathBuf]) -> BlobS
         agent: agent.to_string(),
         primary: real_target(primary),
         extra: extra.iter().map(|p| real_target(p)).collect(),
+        files: Vec::new(),
     };
     BlobScopeGuard(BLOB_SCOPE.with(|cell| cell.replace(Some(scope))))
+}
+
+/// Lets the active Blob read these files besides its folders. The caller passes only files the person named.
+pub fn allow_blob_files(files: &[PathBuf]) {
+    BLOB_SCOPE.with(|cell| if let Some(scope) = cell.borrow_mut().as_mut() { scope.files = files.iter().map(|p| real_target(p)).collect(); });
+}
+
+/// The files of the project a text names: `src/app.py`, a full path, also one with spaces in it. Only files that exist
+/// inside the project folder or among the attachments the person pasted count.
+pub fn named_files(ctx: &Ctx, text: &str) -> Vec<PathBuf> {
+    const MOST: usize = 12;
+    let project = crate::config::workspace_root(ctx);
+    let places = [real_target(&project), real_target(&ctx.root.join("pasted")), real_target(&crate::platform::penelope_home().join("pasted"))];
+    let ends = |c: char| c.is_whitespace() || "`\"'„“”«»<>()[]{},;".contains(c);
+    let mut found: Vec<PathBuf> = Vec::new();
+    for line in text.lines().filter(|l| l.len() < 4_000) {
+        let mut from = 0;
+        while from < line.len() && found.len() < MOST {
+            let rest = &line[from..];
+            let Some(start) = rest.find(|c| !ends(c)).map(|i| from + i) else { break };
+            let word = line[start..].find(ends).map(|i| start + i).unwrap_or(line.len());
+            from = word;
+            // The longest text from here on that is a file: a folder of the path can have a space in its name. A plain word
+            // is looked at with its next three only, so a long message stays cheap.
+            let most = if line[start..word].contains(['/', '\\', '.']) { 24 } else { 4 };
+            let stops: Vec<usize> = line[start..].char_indices().filter(|(_, c)| ends(*c)).map(|(i, _)| start + i).take(most).chain([line.len()]).collect();
+            let hit = stops.iter().rev().find_map(|&end| {
+                let name = line[start..end].trim_end_matches(['.', ':', '!', '?']);
+                let path = if name.contains(['/', '\\', '.']) { resolve(name, &project.to_string_lossy()) } else { return None };
+                if !path.is_file() { return None; }
+                let real = real_target(&path);
+                places.iter().any(|p| real.starts_with(p)).then_some((real, end))
+            });
+            if let Some((real, end)) = hit {
+                from = end;
+                if !found.contains(&real) { found.push(real); }
+            }
+        }
+    }
+    found
 }
 
 impl Drop for BlobScopeGuard {
@@ -818,7 +861,7 @@ pub fn check_blob_path(op: &str, target: &Path) -> Result<(), String> {
     let Some(scope) = active_blob_scope() else {
         return Ok(());
     };
-    if scope.contains(target) {
+    if scope.contains(target) || (op == "read" && scope.files.contains(&real_target(target))) {
         return Ok(());
     }
     let lang = current();
@@ -2755,6 +2798,21 @@ mod tests {
             // Escape attempt is blocked with guidance that names the current folder.
             let refused_abs = read(&ctx, &outside.join("secret.txt").to_string_lossy(), 0, 0, "");
             assert!(refused_abs.starts_with("NOT read.") && refused_abs.contains("forgot to move me to the right folder") && refused_abs.contains(&sandbox.display().to_string()), "{refused_abs}");
+
+            // A file the person names in its chat opens for reading, the rest of that folder stays closed.
+            let pasted = proj.join(".penelope").join("pasted");
+            std::fs::create_dir_all(&pasted).unwrap();
+            std::fs::create_dir_all(proj.join("my docs")).unwrap();
+            for (path, text) in [(pasted.join("nachricht-1.txt"), "the task"), (pasted.join("other.txt"), "private"), (proj.join("my docs").join("plan 2.md"), "part two")] { std::fs::write(path, text).unwrap(); }
+            let said = format!("Lies „{}“ und dann my docs/plan 2.md. Danach {} und nichts.txt!", pasted.join("nachricht-1.txt").display(), outside.join("secret.txt").display());
+            let named = named_files(&ctx, &said);
+            assert_eq!(named, vec![real_target(&pasted.join("nachricht-1.txt")), real_target(&proj.join("my docs").join("plan 2.md"))], "outside the project a name opens nothing");
+            assert!(read(&ctx, &pasted.join("nachricht-1.txt").to_string_lossy(), 0, 0, "").starts_with("NOT read."));
+            allow_blob_files(&named);
+            assert!(read(&ctx, &pasted.join("nachricht-1.txt").to_string_lossy(), 0, 0, "").contains("the task"));
+            assert!(read(&ctx, &pasted.join("other.txt").to_string_lossy(), 0, 0, "").starts_with("NOT read."));
+            assert!(write(&ctx, &pasted.join("nachricht-1.txt").to_string_lossy(), "changed", "").starts_with("NOT written."));
+            allow_blob_files(&[]);
 
             let refused_rel = read(&ctx, "../../outside/secret.txt", 0, 0, "");
             assert!(refused_rel.starts_with("NOT read.") && refused_rel.contains("security reasons"), "{refused_rel}");

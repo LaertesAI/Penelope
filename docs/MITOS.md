@@ -58,7 +58,7 @@ Tool results were about 77 % of the input tokens in the lab's cluster run (about
 
 ### Server side
 
-A `tools/call` result goes out as an MCP `resource_link` content item, instead of its text, when the text is longer than `mitos.attach_over_bytes` (default 4,096; 0 switches attachments off) or the content is binary (image, PDF). Shorter results stay inline as in version 0. The server stores the content and answers:
+A `tools/call` result goes out as an MCP `resource_link` content item, instead of its text, when the text is longer than `mitos.attach_over_bytes` (default 8,192; 0 switches attachments off) or the content is binary (image, PDF). Shorter results stay inline as in version 0. The server stores the content and answers:
 
 ```json
 {"type": "resource_link", "uri": "mitos://attachment/<sha256>", "name": "run-3fa9c1d2", "mimeType": "text/plain",
@@ -105,7 +105,7 @@ The tool `attachment_read` takes `uri`, `lines` or `bytes`, and `server` when th
 
 Penelope's own tools use the same path without any server: `run`, `run_detail`, `read`, `grep`, `find`, `tree`, `outline`, `git_diff`, `json_query`, `http_request`, `job_read` and `lsp` return the compact line when their result is over the threshold. These stay inline: results under the threshold, refusals (`NOT ...`), the test-loop stop line, and reports the model has to read whole (`scout`, `scouts`, `research`, `fetch`, the cluster tools, the memory tools).
 
-Settings (all under `mitos` in `config.json`): `attach_over_bytes` 4096, `fetch_cap_bytes` 16384, `store_max_bytes` 524288000, `server_levels` (a map from server name to level, default 0 for every server).
+Settings (all under `mitos` in `config.json`): `attach_over_bytes` 8192, `fetch_cap_bytes` 16384, `store_max_bytes` 524288000, `server_levels` (a map from server name to level, default 0 for every server).
 
 ### Estimate on kept logs
 
@@ -122,7 +122,7 @@ Caveat for the numbers: the log keeps only the first 4,000 characters of a resul
 
 Per tool at the default threshold with log-cap hits counted: read 63,057 to 45,700 tokens, grep 18,687 to 15,974, outline 2,344 to 528; run, edit, git_diff and the rest do not change.
 
-What the numbers do not say: the real saving depends on how often the model fetches the content. A result the model fetches in full costs the line plus the content, so more than inline. The log holds each result once; the history re-sends it every round, so a result that is not fetched saves its size times the rounds left. A model that reads the content after every `read` saves nothing and pays one more call. The effect has to be measured in a run with `mitos.attach_over_bytes` at 4,096 against 0.
+What the numbers do not say: the real saving depends on how often the model fetches the content. A result the model fetches in full costs the line plus the content, so more than inline. The log holds each result once; the history re-sends it every round, so a result that is not fetched saves its size times the rounds left. A model that reads the content after every `read` saves nothing and pays one more call. Measured on 25 December 2026 over 439 stored chats of one computer: 18 results went out at 4,096 bytes, the model read 15 of them back in the next rounds, and 17 were under 8 KB. The default is 8,192 since then, and a stored 4,096 counts as the old default.
 
 ## Version 2: Mitos Bridge
 

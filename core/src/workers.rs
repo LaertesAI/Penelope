@@ -1,8 +1,9 @@
 //! Which model does a piece of work. Every provider the person is signed in to is a candidate. Of the models that do this
 //! kind of work well and are not much slower than the fastest, the cheapest one gets it.
 //!
-//! A subscription that is not the one of the lead counts a tenth of its list price: its tokens are paid already, and the
-//! limit of the lead's plan stays free for the lead. When a provider fails (quota, key, network), the next one takes the
+//! A subscription that is not the one of the lead counts a tenth of its list price, the one of Claude three tenths: its tokens are paid already, and the
+//! limit of the lead's plan stays free for the lead. The token plan of Alibaba counts a twentieth, also when it is the
+//! lead's: its quota is in tokens, and a light model hardly touches it. When a provider fails (quota, key, network), the next one takes the
 //! same call, and the failed one rests for a while. Every real call adds to `state/workers.json`: seconds and success.
 //!
 //! The setting `weak` = `{"model": "auto"}` puts this choice behind every helper: scouts, condensing, titles, judges.
@@ -84,6 +85,8 @@ const PLANS: &[&str] = &["alibaba-token-plan", "alibaba-coding-plan", "opencode"
 const TOKEN_PLAN: f64 = 0.05;
 /// A plan with a quota in dollars (OpenCode, Laertes).
 const OTHER_PLAN: f64 = 0.1;
+/// The Claude subscription: its weekly limit is the one the person works with in the claude command too.
+const CLAUDE_PLAN: f64 = 0.3;
 const LEAD_PLAN: f64 = 0.6;
 /// A model that needs more than this times the seconds of the fastest one is left out.
 const TOO_SLOW: f64 = 2.5;
@@ -143,9 +146,53 @@ pub fn wrong_share(o: &crate::triangle::swift::Outcome, parts: usize) -> f64 {
     (left as f64 + 0.1 * o.repaired.saturating_sub(left) as f64) / parts.max(1) as f64
 }
 
-/// The provider did not answer: it rests, an hour for a quota or key problem, five minutes for everything else.
+fn resting(stats: &Value, name: &str) -> bool { stats[name]["rest_until"].as_u64().unwrap_or(0) > now() }
+
+/// A new key ends the rest of a provider.
+pub fn wake(provider: &str) {
+    if stats()[provider].is_object() { change_stats(|v| { if let Some(map) = v.as_object_mut() { map.remove(provider); } }); }
+}
+
+/// True for the answer of a provider whose subscription is over: none of its models will answer.
+fn over(why: &str) -> bool {
+    let low = why.to_lowercase();
+    low.contains("subscription") && ["ended", "expired", "inactive", "cancelled", "canceled"].iter().any(|w| low.contains(w))
+}
+
+/// The provider an error text names as one whose subscription is over.
+pub fn ended(said: &str) -> Option<&'static crate::providers::Provider> {
+    if !said.contains(" answered with status 4") || !over(said) { return None; }
+    crate::providers::TABLE.iter().filter(|p| !p.base.is_empty() && said.contains(p.base)).max_by_key(|p| p.base.len())
+}
+
+/// Every model call reports its error here: a provider whose subscription is over leaves the choice at the first one.
+pub fn heard(said: &str) {
+    if let Some(p) = ended(said) { rest(&format!("{}:", p.name), said); }
+}
+
+/// The label of the provider of `provider:model` when its subscription is over. The model then would only fail again.
+pub fn gone(model: &str) -> Option<&'static str> {
+    let p = crate::providers::get(model.split_once(':')?.0.trim())?;
+    let stats = stats();
+    (resting(&stats, p.name) && over(stats[p.name]["why"].as_str().unwrap_or(""))).then_some(p.label)
+}
+
+/// The model that takes over an agent whose provider is gone, also when the settings name that provider.
+pub fn stand_in(ctx: &Ctx, role: &str) -> Option<String> {
+    Some(agent_offer(ctx, role)).filter(|m| !m.is_empty() && gone(m).is_none()).or_else(|| offers(ctx, Work::Code, true).first().map(Offer::name))
+}
+
+/// The provider did not answer: it rests, an hour for a quota or key problem, five minutes for everything else. After the
+/// end of a subscription the whole provider rests for a day, so its other models are not tried one after the other.
 fn rest(name: &str, why: &str) {
     let low = why.to_lowercase();
+    if let Some((provider, _)) = name.split_once(':').filter(|_| over(why)) {
+        change_stats(|v| {
+            v[provider]["rest_until"] = json!(now() + 86_400);
+            v[provider]["why"] = json!(why.chars().take(160).collect::<String>());
+        });
+        return;
+    }
     let long = ["quota", "insufficient", "arrear", "401", "402", "403", "unauthorized", "exceeded", "limit reached", "not found", "404"].iter().any(|w| low.contains(w));
     change_stats(|v| {
         v[name]["rest_until"] = json!(now() + if long { 3600 } else { 300 });
@@ -174,7 +221,7 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
     let mut all: Vec<Offer> = Vec::new();
     for p in crate::providers::TABLE.iter().filter(|p| (cross || p.name == lead) && !never.contains(&p.name)) {
         // A local server is the choice of the person (`triangle.worker_mode`), it never joins on its own.
-        if p.base.starts_with("http://localhost") || !ready(p) { continue; }
+        if p.base.starts_with("http://localhost") || !ready(p) || resting(stats, p.name) { continue; }
         let plan = PLANS.contains(&p.name);
         for (model, is_strong, pin, pout, secs, fail) in MODELS.iter().filter(|m| m.1 == strong) {
             if never.contains(model) || !served(ctx, p.name, model) { continue; }
@@ -182,13 +229,13 @@ fn offers_with(ctx: &Ctx, work: Work, strong: bool, stats: &Value, ready: &dyn F
             // Without a list price only a plan is safe: its tokens cost nothing more.
             if known.is_none() && !plan { continue; }
             let (i, o) = known.unwrap_or((*pin, *pout));
-            let weight = if !plan { 1.0 } else if p.name == lead { LEAD_PLAN } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else { OTHER_PLAN };
+            let weight = if !plan { 1.0 } else if p.name.starts_with("alibaba") { TOKEN_PLAN } else if p.name == lead { LEAD_PLAN } else if p.name == "claude-cli" { CLAUDE_PLAN } else { OTHER_PLAN };
             let Ok(mut cfg) = crate::providers::setting(p, Some(model), None, None) else { continue };
             if crate::providers::efforts(p.name, model).contains(&"low") { cfg["effort"] = json!("low"); }
             if let Some(body) = quick_body(p.name, model).filter(|_| !is_strong) { cfg["body"] = body; }
             let mut offer = Offer { provider: p.name, label: p.label, model: model.to_string(), cfg, plan, cost: weight * (3000.0 * i + 1200.0 * o) / 1e6, secs: *secs, fail: *fail, strong: *is_strong };
             let own = &stats[offer.name()];
-            if own["rest_until"].as_u64().unwrap_or(0) > now() { continue; }
+            if resting(stats, &offer.name()) { continue; }
             let e = &own[work.key()];
             // The first guesses against the calls of this PC.
             let (n, calls) = (e["n"].as_f64().unwrap_or(0.0).min(20.0), e["calls"].as_f64().unwrap_or(0.0).min(20.0));
@@ -287,14 +334,19 @@ pub fn table(ctx: &Ctx) -> String {
     out
 }
 
-/// The workers a lead may name, cheapest first. It uses the first guesses, so the text stays the same until a provider is
-/// added or removed; the choice without a name uses the numbers of this PC.
+/// The stronger workers a lead may name, cheapest first. The light ones are chosen without the lead: with their names in
+/// this text a lead on DeepSeek named Haiku four times on 25.12.2026, "cost unknown, haiku probably cheaper", and the
+/// parts took 4 to 6 minutes. The order uses the first guesses, so the text stays the same until a provider comes or goes.
 pub fn roster(ctx: &Ctx) -> String {
-    let names = |strong| offers_with(ctx, Work::Code, strong, &json!({}), &|p| crate::triangle::backend::provider_ready(p)).iter().take(4).map(Offer::name).collect::<Vec<_>>();
-    let (light, strong) = (names(false), names(true));
-    if light.len() + strong.len() < 2 { return String::new(); }
-    format!(" The cheapest worker that fits runs by itself. For a hard piece name one with model: {}{}{}.", light.join(", "),
-        if light.is_empty() || strong.is_empty() { "" } else { "; stronger: " }, strong.join(", "))
+    let all = stats();
+    let known: Value = all.as_object().into_iter().flatten().filter(|(k, _)| !k.contains(':')).map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>().into();
+    roster_with(ctx, &known, &|p| crate::triangle::backend::provider_ready(p))
+}
+
+fn roster_with(ctx: &Ctx, stats: &Value, ready: &dyn Fn(&crate::providers::Provider) -> bool) -> String {
+    let strong: Vec<String> = offers_with(ctx, Work::Code, true, stats, ready).iter().take(3).map(Offer::name).collect();
+    let own = " Leave model out of triangle_build and agents_spawn: the cheapest model that does the work well is chosen by itself.";
+    if strong.is_empty() { own.to_string() } else { format!("{} Only for a piece that failed there name a stronger one: {}.", own, strong.join(", ")) }
 }
 
 /// A backend that asks the best offer and moves on to the next one when a provider fails.
@@ -643,6 +695,40 @@ mod tests {
         let strong = offers_with(&c, Work::Code, true, &slow, &ready);
         assert_eq!(strong[0].name(), "opencode:kimi-k3.1-pro", "{:?}", strong.iter().map(Offer::name).collect::<Vec<_>>());
         assert!(strong[0].cfg["body"].is_null(), "a strong model keeps its thinking");
+    }
+
+    #[test]
+    fn a_lead_on_the_token_plan_gets_deepseek_and_never_reads_the_name_of_a_light_model() {
+        let c = ctx(json!({"kind": "openai", "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", "model": "deepseek-v4.1-flash-1214"}));
+        let ready = signed(&["claude-cli", "alibaba-token-plan"]);
+        let measured = json!({"alibaba-token-plan:deepseek-v4.1-flash": {"parts": {"calls": 221.0, "secs": 8.5, "n": 66.0, "fail": 0.057}},
+            "claude-cli:claude-haiku-5-5": {"parts": {"calls": 30.0, "secs": 12.9, "n": 10.0, "fail": 0.105}}});
+        for stats in [json!({}), measured] {
+            let light = offers_with(&c, Work::Code, false, &stats, &ready);
+            assert_eq!(light[0].name(), "alibaba-token-plan:deepseek-v4.1-flash", "{:?}", light.iter().map(|o| (o.name(), o.cost, o.secs)).collect::<Vec<_>>());
+        }
+        let text = roster_with(&c, &json!({}), &signed(&["claude-cli", "opencode", "alibaba-token-plan"]));
+        assert!(!text.contains("haiku") && !text.contains("flash"), "{}", text);
+        assert!(text.contains("Leave model out") && text.contains("kimi-k3.1-pro"), "{}", text);
+    }
+
+    #[test]
+    fn a_provider_whose_subscription_is_over_drops_out_with_all_its_models() {
+        let why = "https://opencode.ai/zen/go/v1/chat/completions answered with status 403: Your OpenCode Go subscription has ended. Get it back";
+        assert!(over(why) && !over("status 429: quota exceeded, your subscription renews on monday") && !over("status 500"));
+        let c = ctx(claude());
+        let ready = signed(&["claude-cli", "opencode"]);
+        let off = json!({"opencode": {"rest_until": now() + 100, "why": why}});
+        for strong in [false, true] { assert!(offers_with(&c, Work::Code, strong, &off, &ready).iter().all(|o| o.provider == "claude-cli")); }
+        assert!(!roster_with(&c, &off, &ready).contains("opencode:"));
+        assert_eq!(ended(&format!("$review · 1 step\nNOT done: {why}")).map(|p| p.name), Some("opencode"));
+        assert!(ended("The page says that the subscription has ended.").is_none() && ended(&why.replace("subscription has ended", "key is wrong")).is_none());
+        assert!(gone("opencode:kimi-k3.1-pro").is_none());
+        heard(why);
+        assert!(gone("opencode:kimi-k3.1-pro").is_some() && gone("claude-cli:claude-sonnet-5-6").is_none());
+        assert!(stand_in(&c, "judge").is_none_or(|m| !m.starts_with("opencode:")));
+        wake("opencode");
+        assert!(gone("opencode:kimi-k3.1-pro").is_none(), "a new key ends the rest");
     }
 
     #[test]

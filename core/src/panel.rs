@@ -173,18 +173,8 @@ pub fn apply_patch(cfg: &mut Value, patch: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The context window of the main model in tokens: the `context_limit` of the model entry when the config names one,
-/// 200,000 for a Claude model, else the routing limit `route_context_limit`.
-pub fn context_limit(cfg: &Value) -> u64 {
-    if let Some(n) = cfg["main"]["context_limit"].as_u64().filter(|n| *n > 0) {
-        return n;
-    }
-    let model = cfg["main"]["model"].as_str().unwrap_or("").to_ascii_lowercase();
-    if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| model.contains(m)) {
-        return 200_000;
-    }
-    cfg["route_context_limit"].as_u64().filter(|n| *n > 0).unwrap_or(crate::autoroute::DEFAULT_LIMIT)
-}
+/// The context window of the main model in tokens (`windows`).
+pub fn context_limit(cfg: &Value) -> u64 { crate::windows::of_main(cfg) }
 
 #[cfg(test)]
 mod tests {
@@ -226,9 +216,9 @@ mod tests {
     #[test]
     fn the_context_limit_follows_the_main_model() {
         let mut cfg = crate::config::default_config();
-        assert_eq!(context_limit(&cfg), 200_000);
-        cfg["main"] = json!({"kind": "openai", "model": "qwen3-coder"});
-        assert_eq!(context_limit(&cfg), 100_000);
+        assert_eq!(context_limit(&cfg), 1_000_000, "the claude command names its models sonnet, opus and haiku");
+        cfg["main"] = json!({"kind": "openai", "model": "my-own-model"});
+        assert_eq!(context_limit(&cfg), 100_000, "nobody knows this one");
         cfg["main"]["context_limit"] = json!(32768);
         assert_eq!(context_limit(&cfg), 32768);
     }

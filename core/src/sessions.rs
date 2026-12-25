@@ -256,6 +256,13 @@ pub fn set_limit(ctx: &Ctx, id: &str, eur: Option<f64>) -> Result<(), String> {
     })
 }
 
+/// The model a conversation ran its last message on: `{provider, model, effort, route}`. It goes on with this one after a
+/// restart, whatever the settings of the project say then.
+pub fn set_model(ctx: &Ctx, id: &str, pick: &Value) -> Result<(), String> {
+    if all(ctx).iter().any(|s| s["id"].as_str() == Some(id) && s["model"] == *pick) { return Ok(()); }
+    change(ctx, id, |entry| entry["model"] = pick.clone())
+}
+
 /// A request without the leading `[KI-CORTEX LEITPLANKEN]` or `[GEPINNTER KONTEXT]` blocks the window puts in front:
 /// each block ends at its first empty line. A text that is only blocks stays as it is.
 pub fn without_injected_blocks(request: &str) -> &str {

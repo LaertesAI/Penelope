@@ -239,7 +239,9 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             let filter = a["name"].as_str();
             // Waiting here costs nothing; every empty answer costs the lead a turn over its whole context.
             tools::wait_for_agent(filter, std::time::Duration::from_secs(a["wait"].as_u64().unwrap_or(90).min(240)));
-            let bg = tools::bg_agent_replies(filter);
+            let bg = tools::bg_agent_replies(filter).map(|t| if crate::livesteer::person_waits() {
+                format!("{t}\nThe wait ended early: the person wrote, the message follows. Answer it in the text of your next step, then go on.")
+            } else { t });
             match (crate::agentchat::tool_replies(ctx, a), bg) {
                 (Ok(stored), Some(bg_txt)) => Ok(tools::guard(ctx, &format!("{bg_txt}\n\n{stored}"))),
                 (Err(_), Some(bg_txt)) => Ok(tools::guard(ctx, &bg_txt)),
@@ -322,7 +324,11 @@ fn call_tool_raw(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
         "skill_new" if !ctx.cfg["skills"]["allow_skill_new"].as_bool().unwrap_or(false) => Err(
             "NOT written. A skill is written only when it pays off: a language the project had not used before, a long iteration the person accepted, or the same procedure three times. Penelope decides that after the turn (skillworth.rs). Do not retry. Keep the procedure in your answer or in a memory_note; the person can set skills.allow_skill_new to true to let a model write a skill by hand.".to_string()),
         "skill_new" => crate::skills::write(ctx, &s("name"), &s("description"), &s("body")),
-        "git_commit" => Ok(tools::git_commit(ctx, &a["files"], &s("message"), &s("cwd"))),
+        "git_commit" => {
+            let mut c = ctx.clone();
+            if a["coauthor"] == json!(false) { c.cfg["git"]["coauthor"] = json!(false); }
+            Ok(tools::git_commit(&c, &a["files"], &s("message"), &s("cwd")))
+        }
         "pr_create" => Ok(tools::pr_create_full(ctx, &s("title"), &s("body"), &s("base"), &s("cwd"), a["push"].as_bool().unwrap_or(false))),
         "pr_view" => Ok(crate::git::pr_view_tool(ctx, &s("pr"), &s("cwd"))),
         "pr_merge" => Ok(crate::git::pr_merge_tool(ctx, &s("pr"), &s("method"), &s("cwd"))),
@@ -1184,12 +1190,18 @@ fn hydrate_blob_env() -> BlobEnvGuards {
             parse_env_list(&raw).into_iter().map(std::path::PathBuf::from).collect()
         })
         .unwrap_or_default();
+    let blob_files: Vec<std::path::PathBuf> = std::env::var("PENELOPE_BLOB_FILES").ok().map(|raw| {
+        std::env::remove_var("PENELOPE_BLOB_FILES");
+        parse_env_list(&raw).into_iter().map(std::path::PathBuf::from).collect()
+    }).unwrap_or_default();
     let blob_scope = blob_ws.map(|ws| {
         let who = blob_actor_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("blob");
-        crate::files::enter_blob_scope(who, std::path::Path::new(&ws), &blob_extras)
+        let guard = crate::files::enter_blob_scope(who, std::path::Path::new(&ws), &blob_extras);
+        crate::files::allow_blob_files(&blob_files);
+        guard
     });
     BlobEnvGuards {
         _mcp_allow: mcp_allow,

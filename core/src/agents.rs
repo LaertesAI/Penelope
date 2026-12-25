@@ -2503,6 +2503,10 @@ pub(crate) fn claude_env(ctx: &Ctx, role: &str) -> Value {
                 env["PENELOPE_BLOB_EXTRA_DIRS"] = json!(s);
             }
         }
+        if !scope.files.is_empty() {
+            let files: Vec<String> = scope.files.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            env["PENELOPE_BLOB_FILES"] = json!(json!(files).to_string());
+        }
     }
     let actor = crate::cursor::current();
     if actor.kind == "agent" && !actor.name.is_empty() {
@@ -2822,9 +2826,18 @@ pub fn run_with_cancel(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic
 /// The same run under a journal id (see `agentlive`): a background agent reports this id before it starts. None makes one.
 pub fn run_with_id(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {
     let (allow_search, allow_visit) = web_permissions(ctx, &spec.name);
-    crate::route::with_screen(needs_screen(ctx, &spec.name), || {
+    let go = |spec: &Spec| crate::route::with_screen(needs_screen(ctx, &spec.name), || {
         crate::route::with_web_grants(allow_search, allow_visit, || run_steps(ctx, spec, cancel, run_id.clone()))
-    })
+    });
+    let first = go(spec);
+    // A subscription that is over fails at the first call. The task then goes to the next model, once.
+    let said = match &first { Ok(text) => text.split_once("NOT done: ").map(|(_, why)| why).unwrap_or(""), Err(why) => why };
+    let Some(provider) = crate::workers::ended(said).filter(|_| !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))) else { return first };
+    match crate::workers::stand_in(ctx, &spec.role).filter(|m| !m.starts_with(&format!("{}:", provider.name))) {
+        Some(model) => go(&Spec { model: model.clone(), ..spec.clone() })
+            .map(|text| format!("The subscription of {} is over, {} did the task.\n{}", provider.label, model, text)),
+        None => first,
+    }
 }
 
 fn run_steps(ctx: &Ctx, spec: &Spec, cancel: Option<&std::sync::atomic::AtomicBool>, run_id: Option<String>) -> Result<String, String> {

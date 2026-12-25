@@ -729,6 +729,7 @@ pub fn fetch_models(ctx: &Ctx, provider: &str, model: &Value) -> Result<Vec<Mode
     let mut list: Vec<ModelInfo> = Vec::new();
     for item in items {
         let Some(mut found) = info(&item) else { continue };
+        if let Some(n) = crate::windows::of_entry(&item) { crate::windows::learn(provider, &found.id, n); }
         if found.id.is_empty() || !chat_model(provider, &item, &found.id) || list.iter().any(|m| m.id == found.id) { continue; }
         if found.label == found.id {
             if let Some(label) = known_label(&found.id) { found.label = label.to_string(); }

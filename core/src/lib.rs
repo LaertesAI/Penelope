@@ -174,6 +174,7 @@ pub mod vet;
 pub mod webhosts;
 pub mod webscout;
 pub mod weak;
+pub mod windows;
 pub mod workers;
 pub mod workflows;
 pub mod work;

@@ -424,7 +424,9 @@ pub(crate) fn status_error(url: &str, code: u16, text: &str) -> String {
         404 => ". Check the address and the model name in config.json",
         _ => "",
     };
-    format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint)
+    let text = format!("{} answered with status {}: {}{}", url, code, said.chars().take(300).collect::<String>(), hint);
+    crate::workers::heard(&text);
+    text
 }
 
 /// One request to the model of a setting. `history` holds messages in the format of the setting's kind. `tools` are
@@ -1123,21 +1125,7 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
         history.extend(result_messages(result_kind, &results));
         // Mid-turn 80% auto-compaction & clipping so a long multi-round turn never suffers context rot.
         if round >= 2 {
-            let ctx_limit = model["context_limit"].as_u64().filter(|n| *n > 0).unwrap_or_else(|| {
-                let mname = model["model"].as_str().unwrap_or("").to_ascii_lowercase();
-                if mname.contains("1m")
-                    || mname.contains("opus-5") || mname.contains("opus-4-6") || mname.contains("opus-4.6")
-                    || mname.contains("sonnet-5") || mname.contains("sonnet-4-6") || mname.contains("sonnet-4.6")
-                    || (mname.contains("deepseek") && (mname.contains("v4") || mname.contains("r2")))
-                    || mname.contains("gemini") || mname.contains("gpt-4.1")
-                {
-                    1_000_000
-                } else if ["claude", "sonnet", "opus", "haiku", "fable"].iter().any(|m| mname.contains(m)) {
-                    200_000
-                } else {
-                    150_000
-                }
-            });
+            let ctx_limit = crate::windows::of(model).unwrap_or(150_000);
             let pct = model["compact_at"]
                 .as_u64()
                 .filter(|p| (1..=99).contains(p))
