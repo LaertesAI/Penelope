@@ -316,6 +316,7 @@ penelope mcp add NAME COMMAND [ARGS...] [--env KEY=VALUE] [--cwd DIR] [--allow]
                               register a standalone MCP server
 penelope mcp add NAME --url URL [--header KEY=VALUE] [--allow]
                               register a remote MCP server (https, or http on localhost)
+penelope mcp connect NAME     approve on the website, then confirm here: only then does a server start
 penelope mcp remove NAME      remove a standalone MCP server
 penelope mcp allow|deny NAME  put its tools on or off the allow list; allow reads and scans its tool list
 penelope mcp scan NAME        scan the tool names, descriptions and schemas of a server for hidden orders
@@ -484,6 +485,8 @@ fn main() {
         config::load(&config::find_root(root_arg.as_deref()))
     };
     claudecli::configure(&ctx.cfg);
+    // servers allowed before the approval record existed are taken over once, before anything can add one
+    penelope_core::mcpapproval::adopt(&ctx);
     reports::install_panic_hook();
     ask_for_reports(&mut ctx, cmd);
     // The sender does not start for `reports` (a switch-off must run before anything leaves) or for help and version.
@@ -1530,6 +1533,12 @@ fn main() {
                 }
             }
         }
+        "mcp" if args.get(1).map(String::as_str) == Some("connect") && args.len() >= 3 => {
+            match mcp_connect(&ctx, &args[2]) {
+                Ok(said) => println!("{}", said),
+                Err(e) => { loom::warn(&e); std::process::exit(2); }
+            }
+        }
         "mcp" if args.get(1).map(String::as_str) == Some("remove") && args.len() >= 3 => {
             let said = plugins::mcp_remove(&ctx, &args[2]);
             if said.ends_with("removed") { toolscan::forget(&ctx, &args[2]); }
@@ -1596,7 +1605,7 @@ fn main() {
         }
         "mcp" if args.len() > 1 => {
             // A mistyped or incomplete `mcp` verb must not start the stdio server, which would wait on stdin.
-            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | login NAME [--client-id ID] [--scope S] | login --list | logout NAME | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
+            loom::warn(&format!("usage: penelope mcp [--root DIR] | list [--probe] | login NAME [--client-id ID] [--scope S] | login --list | logout NAME | serve kerkis|vet | add NAME COMMAND [ARGS...] [--allow] | connect NAME | remove NAME | allow|deny NAME | allow-tool|deny-tool SERVER TOOL | call SERVER TOOL JSON (got: mcp {})", args[1..].join(" ")));
             std::process::exit(2);
         }
         "mcp" => {
@@ -3324,7 +3333,56 @@ fn run_mcp_add(ctx: &config::Ctx, args: &[String]) -> Result<String, String> {
         let extra: Vec<String> = cmd_args.iter().skip(1).cloned().collect();
         plugins::mcp_add_full(ctx, &args[2], &command, &extra, &opts, allow)
     };
-    Ok(if allow { toolscan::after_allow(ctx, &args[2], &said) } else { said })
+    let said = if allow { toolscan::after_allow(ctx, &args[2], &said) } else { said };
+    Ok(if said.starts_with("NOT") { said } else { format!("{said}\nIt starts after your approval: penelope mcp connect {}", args[2]) })
+}
+
+/// `penelope mcp connect NAME`: the approval on the website, then the person's own yes in this terminal. A model has no
+/// terminal and `protect::self_call_refusal` refuses the command in its shell.
+fn mcp_connect(ctx: &config::Ctx, name: &str) -> Result<String, String> {
+    use penelope_core::mcpapproval as approval;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err("NOT connected. Connecting an MCP server needs you at a terminal. Run penelope mcp connect NAME yourself.".to_string());
+    }
+    let request = approval::request(ctx, name)?;
+    let site = penelope_core::cloud::site_url(ctx, None);
+    if !penelope_core::cloud::trusted_host(&site) {
+        return Err(format!("NOT connected. {site} is not the Laertes server of this build."));
+    }
+    let token = penelope_core::cloud::sign_in_tokens().into_iter().next()
+        .ok_or("NOT connected. Sign in first: penelope login laertes")?;
+    let spec = request.web_spec("allow", String::new());
+    let start = approval::start_mcp_approval(&site, &token, &spec)?;
+    println!("Approve on the website: {}\nCode: {}", start.verification_uri, start.user_code);
+    let _ = penelope_core::mcpauth::open_browser(&start.verification_uri);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(start.expires_in);
+    let mut wait = start.interval.max(2);
+    let grant = loop {
+        if std::time::Instant::now() > until {
+            return Err("NOT connected. The code expired.".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        match approval::poll_grant(&site, &token, &start, &request)? {
+            approval::Step::Granted(grant) => break grant,
+            approval::Step::Waiting(approval::McpChallengePoll::Pending) => {}
+            approval::Step::Waiting(approval::McpChallengePoll::SlowDown(secs)) => wait = secs,
+            approval::Step::Waiting(approval::McpChallengePoll::Denied) => return Err("NOT connected. You declined it on the website.".to_string()),
+            approval::Step::Waiting(approval::McpChallengePoll::Error(e)) => return Err(format!("NOT connected. {e}")),
+            approval::Step::Waiting(_) => return Err("NOT connected. The code expired.".to_string()),
+        }
+    };
+    println!("\nName:      {}\nOrigin:    {}\nCommand:   {}\nVariables: {}", request.name, request.origin,
+             if request.url.is_empty() { format!("{} {}", request.command, request.args.join(" ")) } else { approval::redact_url(&request.url) },
+             if request.env_names.is_empty() { "none".to_string() } else { request.env_names.join(", ") });
+    print!("Connect? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja") {
+        return Err("NOT connected.".to_string());
+    }
+    approval::confirm(ctx, grant)?;
+    Ok(toolscan::after_allow(ctx, name, &plugins::mcp_set_allow(ctx, name, true)))
 }
 
 fn login_wants_laertes(ctx: &config::Ctx, args: &[String], interactive_tty: bool) -> bool {
