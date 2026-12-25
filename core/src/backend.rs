@@ -318,10 +318,9 @@ pub fn clarify_rule(ctx: &Ctx) -> &'static str {
     match ctx.cfg["ask"]["clarify"].as_str().unwrap_or("normal") {
         "rare" => "Ask with ask_user only when a wrong guess would waste much work or cannot be undone. Otherwise take the most logical reading and name it in the answer.",
         "often" => "Before you start, list what is unclear: goal, scope, files, format, limits, schedule, rights. If any of it would change the result, ask with ask_user first, \
-all questions in one call. Each question gets 2 to 4 options that are your best guesses, the most logical first with (Recommended) at the end of its label, \
-and a description of what the choice leads to. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
+all questions in one call, each one short sentence about one thing with your best guess as the first answer. Do not ask what the files, the memory or the request already answer. A small choice that is easy to undo you make yourself and name in the answer.",
         _ => "When the user already gave a concrete plan, file path, checklist, or clear multi-step task, start executing immediately without calling ask_user for redundant confirmations. \
-Only ask with ask_user when a genuine ambiguity would cause destructive or contradictory work; offer 2 to 4 concrete options, the most logical first with (Recommended) at the end of its label.",
+Only ask with ask_user when a genuine ambiguity would cause destructive or contradictory work, one short sentence per question.",
     }
 }
 

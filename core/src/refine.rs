@@ -14,8 +14,8 @@ use serde_json::Value;
 const SYSTEM: &str = "You check one request a person typed to a coding and work agent, before the agent starts. \
 Decide whether the request is specific enough to do well. It is not when the goal, the scope, the target (files, product, audience), \
 the format of the result or an important limit is missing and different readings would lead to different work. \
-Answer with JSON only: {\"specific\": true} or {\"specific\": false, \"questions\": [{\"header\": \"2 to 3 words\", \"question\": \"one sentence\", \
-\"options\": [{\"label\": \"short answer\", \"description\": \"what this choice leads to\"}], \"recommended\": 0}]}. \
+Answer with JSON only: {\"specific\": true} or {\"specific\": false, \"questions\": [{\"header\": \"2 to 3 words\", \"question\": \"one plain sentence, at most 12 everyday words, about one thing\", \
+\"options\": [{\"label\": \"1 to 4 words\", \"description\": \"what this choice leads to\"}], \"recommended\": 0}]}. \
 At most 4 questions, each with 2 to 4 options that are the most likely answers; `recommended` is the index of the most likely one. \
 Ask only what changes the result. Write the questions in the language of the request. \
 In Penelope an \"App\" is an extension inside Penelope: a small service with its own view, for example an AI cutting studio that makes motion graphics videos from a prompt, \
@@ -80,7 +80,7 @@ pub fn parse(answer: &str) -> Vec<Question> {
         first.label = format!("{} (Recommended)", first.label);
         opts.insert(0, first);
         let header = q["header"].as_str().unwrap_or(crate::i18n::pick(crate::i18n::current(), "Question", "Frage", "Pregunta")).trim().chars().take(24).collect();
-        out.push(Question::plain(question.chars().take(300).collect(), header, opts, false, true));
+        out.push(crate::ask::one_sentence(Question::plain(question.chars().take(600).collect(), header, opts, false, true)));
     }
     out
 }

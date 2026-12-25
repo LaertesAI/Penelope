@@ -156,7 +156,7 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
     let mut out = Vec::new();
     for (i, q) in list.iter().enumerate() {
         let n = i + 1;
-        let question = short(q["question"].as_str().unwrap_or(""), 4000);
+        let question = short(q["question"].as_str().unwrap_or(""), MAX_TEXT);
         if question.is_empty() {
             return Err(format!("question {} has no text", n));
         }
@@ -177,11 +177,120 @@ pub fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             options,
             multi_select: q["multi_select"].as_bool().unwrap_or(false),
             allow_text: q["allow_text"].as_bool().unwrap_or(true),
-            diff: short(q["diff"].as_str().unwrap_or(""), 4000),
+            // twice the question: the text moved out of a question plus the details of the model itself
+            diff: short(q["diff"].as_str().unwrap_or(""), 2 * MAX_TEXT + 2),
             cwd: short(q["cwd"].as_str().unwrap_or(""), 500),
         });
     }
     Ok(out)
+}
+
+/// The longest question text that is read, in characters.
+const MAX_TEXT: usize = 4000;
+
+/// A question longer than this is cut down to the sentences that ask.
+const PLAIN_QUESTION: usize = 120;
+
+/// The questions of a model. The person reads one plain sentence per question; what a model wrote around it moves to
+/// the details, which every front end shows smaller or closed. A request file is read with `parse_questions`, so an
+/// approval always shows its whole text.
+pub fn from_model(v: &Value) -> Result<Vec<Question>, String> {
+    Ok(parse_questions(v)?.into_iter().map(|mut q| { q.diff = short(&q.diff, MAX_TEXT); one_sentence(q) }).collect())
+}
+
+/// Keeps the sentences that ask as the question and puts the rest into `diff`. A question of fewer than four words
+/// ("Continue?") keeps the sentence before it, because that one says what it is about. A short question, and a text
+/// without a question mark, stay as they are.
+pub fn one_sentence(mut q: Question) -> Question {
+    let text = q.question.trim().to_string();
+    if text.chars().count() <= PLAIN_QUESTION && !text.contains('\n') {
+        return q;
+    }
+    let list: Vec<&str> = sentences(&text).into_iter().map(|(a, b)| &text[a..b]).collect();
+    let mut keep: Vec<bool> = list.iter().map(|s| s.trim_end().trim_end_matches(CLOSERS).ends_with(['?', '？', '؟'])).collect();
+    let Some(first) = keep.iter().position(|k| *k) else { return q };
+    let words: usize = list.iter().zip(&keep).filter(|(_, k)| **k)
+        .map(|(s, _)| s.split_whitespace().count() + s.chars().filter(|c| *c >= '\u{3040}').count() / 2).sum();       // Chinese and Japanese have no spaces
+    if words < 4 {
+        if let Some(before) = (0..first).rev().find(|i| !list[*i].trim().is_empty() && !is_item(list[*i])) {
+            keep[before] = true;
+        }
+    }
+    let asked = list.iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s.trim()).collect::<Vec<_>>().join(" ");
+    let mut rest = String::new();
+    for (i, s) in list.iter().enumerate().filter(|(i, _)| !keep[*i]) {
+        let after_a_gap = i > 0 && keep[i - 1];
+        if after_a_gap && !rest.is_empty() && !rest.ends_with('\n') {
+            rest.push('\n');
+        }
+        rest.push_str(if after_a_gap { s.strip_prefix([' ', '\n']).unwrap_or(s) } else { s });
+    }
+    let rest = rest.trim_matches('\n').trim_end().to_string();
+    if !rest.is_empty() {
+        q.question = asked;
+        q.diff = if q.diff.is_empty() { rest } else { format!("{}\n\n{}", rest, q.diff) };
+    }
+    q
+}
+
+/// Marks that may stand between the end of a sentence and the space after it: `**Which one?** `.
+const CLOSERS: [char; 11] = ['*', '_', '`', ')', ']', '"', '\'', '»', '“', '”', '’'];
+
+/// Words with a period that end no sentence, three letters or more. A capital letter may follow in German.
+const SHORT_WORDS: [&str; 22] = ["inkl", "exkl", "bzw", "ggf", "etc", "usw", "evtl", "vgl", "bspw", "sog", "max", "min", "abs", "art", "prof",
+    "incl", "approx", "resp", "zzgl", "abzgl", "ing", "dipl"];
+
+/// A line of a list: `- a`, `* a`, `• a`, `1. a`, `2) a`.
+fn is_item(line: &str) -> bool {
+    let line = line.trim_start();
+    let after = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") || (after.len() < line.len() && (after.starts_with(". ") || after.starts_with(") ")))
+}
+
+/// The byte ranges of the sentences of a text, without a gap between them. A line end closes a sentence only after a
+/// mark, before an empty line and around a line of a list, because a model also breaks a line inside a sentence. A
+/// period closes one only after a word of three letters or more that is no abbreviation, and before no small letter.
+fn sentences(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let end_of = |k: usize| chars.get(k + 1).map(|(i, _)| *i).unwrap_or(text.len());
+    let mut out = Vec::new();
+    let (mut from, mut word, mut k) = (0, String::new(), 0);
+    while k < chars.len() {
+        let c = chars[k].1;
+        let mut end = false;
+        if c == '\n' {
+            let (before, after) = (text[from..chars[k].0].trim_end(), &text[end_of(k)..]);
+            let next = after.split('\n').next().unwrap_or("");
+            let line = before.rsplit('\n').next().unwrap_or("");
+            end = before.is_empty() || before.trim_end_matches(CLOSERS).ends_with(['.', '?', '!', ':', '。', '？', '！']) || next.trim().is_empty() || is_item(next) || is_item(line);
+        } else if matches!(c, '？' | '！' | '。' | '؟') {
+            end = true;
+        } else if matches!(c, '?' | '!' | '.') {
+            let mut last = k;
+            while chars.get(last + 1).is_some_and(|(_, n)| CLOSERS.contains(n)) {
+                last += 1;
+            }
+            let after = &text[end_of(last)..];
+            end = after.is_empty() || after.starts_with(char::is_whitespace);
+            if c == '.' {
+                end = end && word.chars().count() >= 3 && !SHORT_WORDS.contains(&word.to_lowercase().as_str())
+                    && !after.trim_start().starts_with(char::is_lowercase);
+            }
+            if end {
+                k = last;
+            }
+        }
+        if end {
+            out.push((from, end_of(k)));
+            from = end_of(k);
+        }
+        if chars[k].1.is_alphanumeric() { word.push(chars[k].1) } else { word.clear() }
+        k += 1;
+    }
+    if from < text.len() {
+        out.push((from, text.len()));
+    }
+    out
 }
 
 pub fn questions_to_value(qs: &[Question]) -> Value {
@@ -1160,4 +1269,51 @@ mod tests {
         assert_eq!(thread_origin(), "", "the run ends with its block");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_person_reads_one_sentence_and_the_rest_becomes_details() {
+        let ask = |text: &str| from_model(&json!([{"question": text, "options": ["a", "b"]}])).unwrap().remove(0);
+        let long = ask("Ich habe mir das Projekt angesehen, z. B. den Ordner src, und dort liegen zwei Ansätze nebeneinander. Welche Datenbank soll das Projekt nutzen? SQLite braucht keinen Server, Postgres schon.");
+        assert_eq!(long.question, "Welche Datenbank soll das Projekt nutzen?");
+        assert!(long.diff.starts_with("Ich habe mir das Projekt angesehen, z. B. den Ordner src") && long.diff.ends_with("SQLite braucht keinen Server, Postgres schon."), "{}", long.diff);
+        let lines = ask("Stand:\n- Version 1.2 ist fertig\n\nSoll ich sie veröffentlichen?");
+        assert_eq!((lines.question.as_str(), lines.diff.as_str()), ("Soll ich sie veröffentlichen?", "Stand:\n- Version 1.2 ist fertig"));
+        // a line broken inside the sentence, an abbreviation, a mark in bold and a list stay whole
+        let broken = "Should I delete the old orders table\nand rebuild it from last week's dump?";
+        assert_eq!((ask(broken).question.as_str(), ask(broken).diff.as_str()), (broken, ""));
+        let short = "Soll ich für die Tabellen inkl. der alten Daten und ggf. Kopien der Bilder aus dem Archiv eine ganz neue Datei im Projekt anlegen?";
+        assert_eq!((ask(short).question.as_str(), ask(short).diff.as_str()), (short, ""));
+        let bold = ask("**Which database?** SQLite needs no server.\nShould old files move over (all of them?) Yes is slow.");
+        assert_eq!((bold.question.as_str(), bold.diff.as_str()), ("**Which database?** Should old files move over (all of them?)", "SQLite needs no server.\nYes is slow."));
+        let list = ask("Two ways:\n1. SQLite\n2. Postgres\nWhich one?\n```\nif x:\n    y()\n```");
+        assert_eq!((list.question.as_str(), list.diff.as_str()), ("Two ways: Which one?", "1. SQLite\n2. Postgres\n```\nif x:\n    y()\n```"));
+        assert_eq!(ask(&format!("{}要使用哪个数据库？", "项目里已经有一个草稿。".repeat(14))).question, "要使用哪个数据库？");
+        // nothing gets lost: every letter is in the question or in the details
+        for text in ["A b c d. E? F g.\n\n- h?\n- i\nJ k l m n o?", "Öäü ß? „Wirklich?“ sagt sie.\n\n\nUnd z. B. das? x", "?\n?\n.", "a?b https://x.test/?q=1 and more words here to go. Ok?"] {
+            let long = format!("{}\n{}", text, "Und noch ein Satz mehr hier. ".repeat(5));
+            let q = ask(&long);
+            let letters = |s: &str| { let mut l: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect(); l.sort_unstable(); l };
+            assert_eq!(letters(&format!("{}{}", q.question, q.diff)), letters(&long), "{:?}", q);
+        }
+        // the details of the model survive the request file next to a long text
+        let full = from_model(&json!([{"question": format!("Which one of these two?\n{}", "word ".repeat(790)), "options": ["a", "b"], "diff": format!("{}END", "x".repeat(3900))}])).unwrap();
+        assert!(parse_questions(&questions_to_value(&full)).unwrap()[0].diff.ends_with("END"));
+        // short, or nothing in it asks: unchanged
+        for text in ["Which database? SQLite is enough.", "Pick one"] {
+            assert_eq!((ask(text).question.as_str(), ask(text).diff.as_str()), (text, ""));
+        }
+        let plain = "Nenne die Farbe ".repeat(12);
+        assert_eq!((ask(&plain).question.as_str(), ask(&plain).diff.as_str()), (plain.trim(), ""));
+        // the details of the model itself stay behind the moved text, and "Go on?" keeps the sentence it is about
+        let both = from_model(&json!([{"question": format!("{}This deletes the old table. Go on?", "Background sentence here. ".repeat(6)), "options": ["a", "b"], "diff": "+ line"}])).unwrap().remove(0);
+        assert!(both.question == "This deletes the old table. Go on?" && both.diff.starts_with("Background") && both.diff.ends_with("\n\n+ line"), "{:?}", both);
+        // two sentences that ask both stay
+        let two = ask("Which database should the project use? The first draft had a file for each customer, and that got slow with many customers. Should old files move over?");
+        assert_eq!(two.question, "Which database should the project use? Should old files move over?");
+        assert_eq!(two.diff, "The first draft had a file for each customer, and that got slow with many customers.");
+        // a request file is never cut: an approval shows everything
+        let file = parse_questions(&questions_to_value(&[Question::approval("Run rm -r build? It deletes 12 files.\nReally?", "/tmp", "")])).unwrap();
+        assert_eq!(file[0].question, "Run rm -r build? It deletes 12 files.\nReally?");
+    }
+
 }

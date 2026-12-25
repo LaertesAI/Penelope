@@ -38,16 +38,21 @@ pub fn remaining_text(secs: u64) -> String {
 pub fn draw(f: &mut Frame, area: Rect, d: &Dialog, now: u64) {
     let w = 84u16.min(area.width.saturating_sub(4)).max(10);
     let inner_w = (w as usize).saturating_sub(6).max(1);
-    let (rows, option_rows) = if d.on_summary() {
+    // The question first, then its details in grey: closed they take three lines, PgDn opens them.
+    let (mut rows, option_rows) = if d.on_summary() {
         (Vec::new(), d.qs.len() * 2)
     } else {
         let q = &d.qs[d.tab];
         (wrap_plain(&q.question, inner_w), q.options.len() * 2 + usize::from(q.allow_text))
     };
+    let asked = rows.len();
+    if !d.on_summary() && !d.qs[d.tab].diff.trim().is_empty() {
+        rows.extend(wrap_plain(d.qs[d.tab].diff.trim(), inner_w));
+    }
     // A long question text scrolls with PgUp and PgDn. The options never scroll away.
     let max_inner = area.height.saturating_sub(6) as usize;
     let avail = max_inner.saturating_sub(option_rows + 6).max(1);
-    let shown = rows.len().min(avail);
+    let shown = rows.len().min(avail).min(if d.scroll == 0 { asked + 3 } else { usize::MAX });
     let start = d.scroll.min(rows.len().saturating_sub(shown));
     let inner = dialog(f, area, "The main model asks", w, (shown + option_rows) as u16 + 10);
     let strip = tabs(d);
@@ -68,8 +73,8 @@ pub fn draw(f: &mut Frame, area: Rect, d: &Dialog, now: u64) {
         }
     } else {
         let q = &d.qs[d.tab];
-        for row in rows.iter().skip(start).take(shown) {
-            put(f, inner, inner.x, y, row, on(PAPER, RAISED));
+        for (k, row) in rows.iter().enumerate().skip(start).take(shown) {
+            put(f, inner, inner.x, y, row, on(if k < asked { PAPER } else { ASH }, RAISED));
             y += 1;
         }
         if rows.len() > shown {
@@ -106,4 +111,31 @@ pub fn draw(f: &mut Frame, area: Rect, d: &Dialog, now: u64) {
         put(f, inner, inner.x, y + 1, &clip(&d.warn, inner.width as usize), on(GOLD, RAISED));
     }
     put(f, inner, inner.x, inner.bottom().saturating_sub(1), &clip(hint(d), inner.width as usize), on(DIM, RAISED));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penelope_core::ask::{Key, Opt, Question};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn screen(d: &Dialog) -> String {
+        let mut t = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        let frame = t.draw(|f| draw(f, f.area(), d, 0)).unwrap();
+        frame.buffer.content().chunks(90).map(|row| row.iter().map(|c| c.symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_question_stands_first_and_long_details_take_three_lines_until_page_down() {
+        let opt = |l: &str| Opt { label: l.to_string(), description: String::new() };
+        let mut q = Question::plain("Which database?".to_string(), "Base".to_string(), vec![opt("SQLite"), opt("Postgres")], false, true);
+        q.diff = (1..=9).map(|i| format!("detail {}", i)).collect::<Vec<_>>().join("\n");
+        let mut d = Dialog::new(vec![q], 100);
+        let shut = screen(&d);
+        assert!(shut.contains("Which database?") && shut.contains("detail 3") && !shut.contains("detail 4"), "{}", shut);
+        assert!(shut.contains("SQLite") && shut.contains("pgup and pgdn scroll"), "{}", shut);
+        d.key(Key::PageDown);
+        let open = screen(&d);
+        assert!(open.contains("detail 9") && open.contains("Postgres"), "{}", open);
+    }
 }

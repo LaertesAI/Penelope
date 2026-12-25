@@ -621,7 +621,7 @@ pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String 
         if !allowed {
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
-        return match crate::ask::parse_questions(&a["questions"]) {
+        return match crate::ask::from_model(&a["questions"]) {
             Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
             Err(e) => format!("NOT asked. {}", e),
         };

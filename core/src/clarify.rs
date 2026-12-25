@@ -47,7 +47,7 @@ use Kind::{Cluster as C, Factory as F, Workflow as W};
 
 /// The fields in the order they are asked.
 pub const FIELDS: &[Field] = &[
-    Field { key: "goal", header: "Goal", question: "What should it do? Describe the goal in one sentence.",
+    Field { key: "goal", header: "Goal", question: "What should it do?",
             opts: &[("Research and report", "read sources and write a report"), ("Change code in this project", "edit files and run the tests"), ("Watch and notify", "check something and tell me when it changes")],
             multi: false, kinds: &[C, F, W] },
     Field { key: "done", header: "Done when", question: "How does it know it is done?",
@@ -56,25 +56,25 @@ pub const FIELDS: &[Field] = &[
     Field { key: "abort", header: "Abort rule", question: "When should it give up?",
             opts: &[("Stuck for 3 reports", "stop after 3 reports without progress"), ("First failed check", "stop at the first failing check"), ("Budget is spent", "stop when the budget is used"), ("Never on its own", "only I stop it")],
             multi: false, kinds: &[C, F, W] },
-    Field { key: "budget", header: "Budget", question: "How much may it spend? Type tokens or euro for another value.",
+    Field { key: "budget", header: "Budget", question: "How much may it spend?",
             opts: &[("1 EUR", "small job"), ("5 EUR", "normal job"), ("20 EUR", "large job"), ("unlimited", "only count the cost")],
             multi: false, kinds: &[C, F, W] },
-    Field { key: "max_iterations", header: "Max rounds", question: "How many iterations or runs at most?",
+    Field { key: "max_iterations", header: "Max rounds", question: "How many rounds at most?",
             opts: &[("3 iterations", "a short loop"), ("10 iterations", "a normal loop"), ("30 iterations", "a long loop"), ("no limit", "until done or aborted")],
             multi: false, kinds: &[C, F, W] },
-    Field { key: "schedule", header: "Schedule", question: "When does it run? Type a cron schedule such as cron 0 9 * * 1-5 (Mon to Fri at 09:00) for another time.",
+    Field { key: "schedule", header: "Schedule", question: "When should it run?",
             opts: &[("every 1h", "once an hour"), ("every 6h", "four times a day"), ("every 24h", "once a day"), ("at 08:00", "every day at 08:00")],
             multi: false, kinds: &[F] },
-    Field { key: "rights", header: "Rights", question: "What may it do? Choose all that apply.",
+    Field { key: "rights", header: "Rights", question: "What may it do?",
             opts: &[("read-only", "read files and sources, change nothing"), ("write files", "edit files in the project"), ("network", "fetch pages and call APIs"), ("install packages", "run package installs")],
             multi: true, kinds: &[C, F, W] },
-    Field { key: "models", header: "Models", question: "Which models or roles should work on it?",
+    Field { key: "models", header: "Models", question: "Which models should work on it?",
             opts: &[("default profile", "the models of the profile"), ("cheap models only", "the weak role everywhere"), ("main model only", "one strong model"), ("strong planner, cheap workers", "mixed")],
             multi: false, kinds: &[C, F, W] },
     Field { key: "results_to", header: "Results", question: "Where do the results go?",
             opts: &[("show in the chat", "the transcript"), ("a file in the project", "a report file"), ("a pull request", "a branch with a PR"), ("only keep in .penelope", "stored, not shown")],
             multi: false, kinds: &[C, F, W] },
-    Field { key: "approve_each_run", header: "Approval", question: "Must a person approve each run before it starts?",
+    Field { key: "approve_each_run", header: "Approval", question: "Should it ask you before every run?",
             opts: &[("yes", "ask me before every run"), ("no", "run on its own")],
             multi: false, kinds: &[F, W] },
 ];
@@ -298,8 +298,16 @@ pub fn question_for(spec: &Spec, f: &Field) -> Question {
                     c.iter().map(|v| crate::ask::Opt { label: v.clone(), description: "named in the request".to_string() }).collect()),
         None => (f.question.to_string(), f.opts.iter().map(|(l, d)| crate::ask::Opt { label: l.to_string(), description: d.to_string() }).collect()),
     };
-    let goal = spec.get("goal").map(|g| format!("{}\n\n", g.chars().take(200).collect::<String>())).unwrap_or_default();
-    Question::plain(format!("{}{}", if f.key == "goal" { String::new() } else { goal }, text), f.header.to_string(), opts, f.multi, true)
+    let mut q = Question::plain(text, f.header.to_string(), opts, f.multi, true);
+    // The goal and the form of a typed answer are details: the question itself stays one short sentence.
+    let goal = spec.get("goal").filter(|_| f.key != "goal").map(|g| g.chars().take(200).collect::<String>());
+    let typed = match f.key {
+        "budget" => "Your own answer: a number of tokens or euro, for example 3 EUR.",
+        "schedule" => "Your own answer: a time or a cron schedule, for example cron 0 9 * * 1-5 (Mon to Fri at 09:00).",
+        _ => "",
+    };
+    q.diff = [goal.as_deref().unwrap_or(""), typed].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    q
 }
 
 /// Writes the answer to a field into the spec. A closed answer leaves it empty.
@@ -604,7 +612,8 @@ mod tests {
         let bad = Spec::from_request(Kind::Factory, "Check the board with cron 0 99 * * mon-fri", &no_preset());
         assert_eq!(bad.get("schedule"), None);
         assert!(bad.missing().iter().any(|m| m.key == "schedule"));
-        assert!(field("schedule").unwrap().question.contains("cron 0 9 * * 1-5"));
+        let asked = question_for(&bad, field("schedule").unwrap());
+        assert!(asked.question == "When should it run?" && asked.diff.contains("cron 0 9 * * 1-5"), "the form of a typed answer is a detail: {:?}", asked);
         let mut preset = Map::new();
         preset.insert("schedule".to_string(), json!("cron */15 * * * *"));
         assert_eq!(Spec::from_request(Kind::Factory, "Watch the queue", &preset).get("schedule"), Some("cron */15 * * * *"));
