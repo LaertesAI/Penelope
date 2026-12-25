@@ -584,6 +584,50 @@ fn clip_old_results_inner(history: &mut [Value], all: bool, save_goal_chars: Opt
     n
 }
 
+/// Rounds at the end of a running turn that `thin_old_rounds` leaves whole.
+const FRESH_ROUNDS: usize = 10;
+/// Characters of an older thought that stay. DeepSeek wants the field in every message with a tool call.
+const THOUGHT_KEEP: usize = 300;
+/// Tokens that have to become free before the older rounds are cut.
+const THIN_FROM: u64 = 12_000;
+/// A cut makes the provider read the rounds after it once without its cache. That may cost this share of what the turn has
+/// cost so far, so a turn that ends right after a cut loses little (at most 4.5 percent over two stored runs).
+const THIN_SHARE: u64 = 5;
+
+/// Every round of a turn sends all earlier rounds again. In a run of 25.12. 43 percent of that was old thinking of the
+/// model and 33 percent old tool results. Both get short here as soon as enough of it lies before the last
+/// `FRESH_ROUNDS` rounds. Words, tool calls and their arguments stay as they are. `spent` is the price of the turn so far in
+/// tokens of new input. Returns the tokens that became free.
+pub fn thin_old_rounds(history: &mut [Value], spent: u64) -> u64 {
+    let Some(end) = history.iter().enumerate().rev().filter(|(_, m)| m["role"] == "assistant").nth(FRESH_ROUNDS - 1).map(|(i, _)| i) else { return 0 };
+    let after = estimate_tokens(&history[end..]);
+    let old = &mut history[..end];
+    let long = |m: &Value| m["reasoning_content"].as_str().is_some_and(|t| t.chars().count() > THOUGHT_KEEP + 100);
+    let before = estimate_tokens(old);
+    let mut thin = old.to_vec();
+    clip_old_results(&mut thin, true);
+    for m in thin.iter_mut().filter(|m| long(m)) {
+        let head: String = m["reasoning_content"].as_str().unwrap_or("").chars().take(THOUGHT_KEEP).collect();
+        m["reasoning_content"] = json!(format!("{} [...]", head));
+    }
+    let free = before.saturating_sub(estimate_tokens(&thin));
+    if free < THIN_FROM {
+        return 0;
+    }
+    let first = old.iter().zip(&thin).position(|(a, b)| a != b).unwrap_or(0);
+    if (estimate_tokens(&thin[first..]) + after) * 100 > spent * THIN_SHARE {
+        return 0;
+    }
+    old.clone_from_slice(&thin);
+    THINNED.with(|t| t.set(true));
+    free
+}
+
+thread_local! { static THINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// True once after a cut on this thread: what a cache says is "already in context above" may be gone.
+pub fn take_thinned() -> bool { THINNED.with(|t| t.replace(false)) }
+
 /// True when the history alone, by the 4-characters-a-token estimate, is above the threshold.
 pub fn over_threshold(ctx: &Ctx, history: &[Value]) -> bool {
     over(ctx, estimate_tokens(history))
@@ -956,5 +1000,46 @@ mod tests {
         let fb = local_fallback_summary(&out, 50, "timeout ⏱️");
         assert!(!fb.is_empty());
         assert!(fb.chars().count() <= FALLBACK_SUMMARY_MAX, "fallback too long: {}", fb.chars().count());
+    }
+
+    /// One round: the model thinks, calls a tool and reads its result.
+    fn round(n: usize, thought: usize, result: usize) -> Vec<Value> {
+        vec![
+            json!({"role": "assistant", "content": null, "reasoning_content": format!("T{} {}", n, "t".repeat(thought)),
+                   "tool_calls": [{"id": format!("c{}", n), "type": "function", "function": {"name": "read", "arguments": format!("{{\"path\": \"f{}\"}}", n)}}]}),
+            json!({"role": "tool", "tool_call_id": format!("c{}", n), "content": format!("R{} {}", n, "r".repeat(result))}),
+        ]
+    }
+
+    #[test]
+    fn old_rounds_get_thin_once_enough_is_free_and_the_newest_stay_whole() {
+        let mut h = vec![json!({"role": "user", "content": "go"})];
+        let spent = 1_000_000;
+        for n in 0..10 { h.extend(round(n, 4_000, 4_000)); }
+        assert_eq!(thin_old_rounds(&mut h, spent), 0, "10 rounds are all fresh");
+        for n in 10..15 { h.extend(round(n, 4_000, 4_000)); }
+        let whole = h.clone();
+        assert_eq!(thin_old_rounds(&mut h, spent), 0, "five old rounds free too little");
+        for n in 15..19 { h.extend(round(n, 4_000, 4_000)); }
+        assert_eq!(h[..whole.len()], whole[..]);
+        assert_eq!(thin_old_rounds(&mut h, 100_000), 0, "reading 10 fresh rounds again costs too much for a cheap turn");
+        let before = estimate_tokens(&h);
+        let free = thin_old_rounds(&mut h, spent);
+        assert!(free >= THIN_FROM && estimate_tokens(&h) == before - free, "{}", free);
+        assert!(take_thinned() && !take_thinned(), "the caches hear of it once");
+        for (i, m) in h.iter().enumerate().skip(1) {
+            let old = i < h.len() - 20;
+            if m["role"] == "assistant" {
+                let t = m["reasoning_content"].as_str().unwrap();
+                assert!(t.starts_with(&format!("T{} ", (i - 1) / 2)), "the field stays, DeepSeek asks for it");
+                assert_eq!(t.len() < 400, old, "{}", i);
+                assert_eq!(m["tool_calls"][0]["function"]["arguments"], json!(format!("{{\"path\": \"f{}\"}}", (i - 1) / 2)));
+            } else {
+                assert_eq!(m["content"].as_str().unwrap().len() < 1_500, old, "{}", i);
+            }
+        }
+        let thin = h.clone();
+        assert_eq!(thin_old_rounds(&mut h, spent), 0);
+        assert_eq!(h, thin, "a second look changes nothing, so the cache of the provider holds");
     }
 }

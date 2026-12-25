@@ -2509,6 +2509,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 if hidden_screen.iter().any(|n| n == &call.name) {
                     screen_called.set(true);          // the next turns list the screen tools with their schemas
                 }
+                if crate::compact::take_thinned() { read_cache.borrow_mut().clear(); }          // "already in context above" may no longer hold
                 let cache_key = (matches!(call.name.as_str(), "read" | "outline") && allowed_names.iter().any(|n| n == &call.name))
                     .then(|| call.args["path"].as_str().filter(|p| !p.is_empty()).map(|p| (call.name.clone(), call.args.to_string(), p.to_string())))
                     .flatten();
@@ -2621,7 +2622,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.input_tokens += usage.tokens_in.saturating_sub(usage.cached);          // new input only, as the claude command counts it
         self.cached_tokens += usage.cached;
         self.output_tokens += usage.tokens_out;
-        self.context_tokens = usage.max_in;
+        self.context_tokens = if usage.last_in > 0 { usage.last_in } else { usage.max_in };          // the last request: older rounds may have been cut
         self.turn_is_booked(ctx);
         crate::cost::record_cached(ctx, "lead", &usage.model_name(m["model"].as_str().unwrap_or("")), usage.billed_in(), usage.tokens_out, usage.cached, 0);
         if out.is_err() {

@@ -981,6 +981,10 @@ fn append_steer_message(history: &mut Vec<Value>, wire_kind: &str, text: &str) {
     append_user_or_merge(history, wire_kind, &prompt);
 }
 
+/// Steps in a row with a single read each before the model is told to bundle them, and again after as many more. In a
+/// run of 25.12. 163 of 196 steps held one call, and 34 of them could have gone along with another read.
+const LONE_LOOKS: usize = 3;
+
 type RoundSink = Box<dyn FnMut(&[Value])>;
 thread_local! {
     static ROUND_SINK: std::cell::RefCell<Option<RoundSink>> = const { std::cell::RefCell::new(None) };
@@ -1004,6 +1008,10 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
     let kind = if model["tool_format"].as_str() == Some("text") { "text".to_string() } else { wire_kind.clone() };
     usage.cache_read_half |= model_uses_half_cache_rate(model);
     let mut round_sink = ROUND_SINK.with(|s| s.borrow_mut().take());
+    let mut lone_looks = 0usize;
+    // The rounds as they were before the last cut, until the provider has taken the shorter ones.
+    let mut whole: Option<Vec<Value>> = None;
+    let mut may_thin = true;
     // The tokens of a stream that broke off count too: they were spent. The wrapper keeps them out of the caller's way.
     let has_pieces = on_piece.is_some();
     let spent = std::cell::Cell::new((0u64, 0u64, false));
@@ -1029,9 +1037,16 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 usage.tokens_in += tokens_in;
                 usage.tokens_out += tokens_out;
                 usage.estimated |= estimated;
+                // A provider that wants every thought back word for word gets the whole rounds again, for the rest of the turn.
+                if let Some(old) = whole.take().filter(|_| e.contains(" answered with status 400")) {
+                    history[..old.len()].clone_from_slice(&old);
+                    may_thin = false;
+                    continue;
+                }
                 return Err(e);
             }
         };
+        whole = None;
         usage.estimated |= reply.estimated;
         if reply.served_model.is_some() { usage.served_model = reply.served_model.clone(); }
         usage.last_in = reply.tokens_in;
@@ -1117,12 +1132,23 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 results.push((call.id.clone(), text, ok));
             }
         }
+        lone_looks = if reply.calls.len() == 1 && crate::tools::only_looks(&reply.calls[0].name, &reply.calls[0].args) { lone_looks + 1 } else { 0 };
+        if lone_looks > 0 && lone_looks % LONE_LOOKS == 0 {
+            if let Some(last) = results.last_mut() {
+                last.1.push_str(&format!("\n\n[tip: {} steps in a row read one place each, and every step sends the whole conversation again ({} tokens). \
+Send the reads you still need in one message, or as slices of one nostos_fetch.]", lone_looks, usage.last_in));
+            }
+        }
         let result_kind = if reply.calls.first().is_some_and(|c| c.id.starts_with("text-call-")) {
             "text"
         } else {
             kind.as_str()
         };
         history.extend(result_messages(result_kind, &results));
+        let spent = usage.tokens_in.saturating_sub(usage.cached) + usage.cached / 10 + 4 * usage.tokens_out;
+        let before = if may_thin { history.clone() } else { Vec::new() };
+        let thinned = if may_thin { crate::compact::thin_old_rounds(history, spent) } else { 0 };
+        if thinned > 0 { whole = Some(before); }
         // Mid-turn 80% auto-compaction & clipping so a long multi-round turn never suffers context rot.
         if round >= 2 {
             let ctx_limit = crate::windows::of(model).unwrap_or(150_000);
@@ -1131,7 +1157,8 @@ pub fn run_loop_stream_steered(model: &Value, system: &str, history: &mut Vec<Va
                 .filter(|p| (1..=99).contains(p))
                 .unwrap_or(crate::compact::DEFAULT_COMPACT_AT);
             let clip_budget = ctx_limit.saturating_mul(pct) / 100;
-            let current_tokens = usage.max_in.max(crate::compact::estimate_tokens(history));
+            // The size of the last request, not of the largest one: after a cut that one is no longer true.
+            let current_tokens = usage.last_in.saturating_sub(thinned).max(crate::compact::estimate_tokens(history));
             if current_tokens >= clip_budget {
                 crate::compact::clip_old_results_to_budget(history, false, current_tokens, clip_budget);
                 let after_clip = crate::compact::estimate_tokens(history);
@@ -1574,6 +1601,60 @@ mod tests {
         let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
         assert_eq!(out, "finished 36 rounds");
         assert_eq!(usage.steps, 36);
+    }
+
+    #[test]
+    fn a_long_turn_sends_old_thinking_once_and_hears_that_single_reads_cost_a_step_each() {
+        std::env::set_var("PENELOPE_TEST_KEY_THIN", "test-key-thin-0123456789");
+        let call = |i: usize, name: &str| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "reasoning_content": format!("thought {} {}", i, "t".repeat(6_000)), "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": name, "arguments": "{\"path\":\"a\"}"}}]}}],
+            "usage": {"prompt_tokens": 40_000, "completion_tokens": 2}}).to_string());
+        let mut replies: Vec<(u16, String)> = (0..30).map(|i| call(i, if i == 3 { "write" } else { "read" })).collect();
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, seen) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_THIN"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        let seen = seen.lock().unwrap();
+        let sent: Vec<Vec<Value>> = seen.iter().map(|r| r.body["messages"].as_array().unwrap().clone()).collect();
+        // A request that does not start with the messages of the one before makes the provider read again.
+        let broken = sent.windows(2).filter(|w| w[1][..w[0].len()] != w[0][..]).count();
+        assert_eq!(broken, 2, "30 rounds of 1,500 tokens: one cut for every nine old rounds");
+        let last = sent.last().unwrap();
+        let thoughts: Vec<usize> = last.iter().filter_map(|m| m["reasoning_content"].as_str()).map(str::len).collect();
+        assert_eq!(thoughts.len(), 30, "no thought is missing");
+        assert!(thoughts[0] < 400 && thoughts[29] > 6_000 && thoughts[20] > 6_000, "{:?}", thoughts);
+        let tips: Vec<usize> = last.iter().filter(|m| m["role"] == "tool").enumerate().filter(|(_, m)| m["content"].as_str().unwrap().contains("steps in a row")).map(|(i, _)| i).collect();
+        assert_eq!(tips[..3], [2, 6, 9], "after three single reads, and the write in between starts the count again");
+    }
+
+    #[test]
+    fn a_provider_that_refuses_short_thoughts_gets_the_whole_ones_and_the_turn_goes_on() {
+        std::env::set_var("PENELOPE_TEST_KEY_WHOLE", "test-key-whole-0123456789");
+        let call = |i: usize| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
+            "reasoning_content": format!("thought {} {}", i, "t".repeat(20_000)), "tool_calls": [
+                {"id": format!("c{}", i), "type": "function", "function": {"name": "write", "arguments": "{}"}}]}}],
+            "usage": {"prompt_tokens": 200_000, "completion_tokens": 2}}).to_string());
+        // Three old rounds free 15,000 tokens: the cut comes after the 13th answer, and the 14th request is refused.
+        let mut replies: Vec<(u16, String)> = (0..13).map(call).collect();
+        replies.push((400, json!({"error": {"message": "The reasoning_content in the thinking mode must be passed back to the API."}}).to_string()));
+        replies.extend((13..20).map(call));
+        replies.push((200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}}).to_string()));
+        let (address, seen) = fake::serve(replies);
+        let model = json!({"kind": "openai", "base_url": format!("{}/v1", address), "model": "m", "api_key_env": "PENELOPE_TEST_KEY_WHOLE"});
+        let mut history = vec![user_message("go")];
+        let mut usage = Usage::default();
+        let out = run_loop_stream(&model, "", &mut history, &[], usize::MAX, None, &mut usage, &mut |_| None, &mut || None, &mut |_| ("ok".to_string(), true), &mut |_| {}, None).unwrap();
+        assert_eq!(out, "done");
+        let seen = seen.lock().unwrap();
+        let first = |i: usize| seen[i].body["messages"][1]["reasoning_content"].as_str().unwrap().len();
+        assert_eq!((first(12) > 20_000, first(13) < 400, first(14) > 20_000), (true, true, true));
+        assert!(first(seen.len() - 1) > 20_000, "no second try in this turn");
+        assert!(history.iter().filter_map(|m| m["reasoning_content"].as_str()).all(|t| t.len() > 20_000));
     }
 
     #[test]

@@ -972,6 +972,20 @@ pub(crate) fn only_reads(name: &str) -> bool {
     !matches!(name, "http_request" | "screen" | "cursor") && retryable(name, &serde_json::Value::Null)
 }
 
+/// True for a call that only looks something up: a reading tool, or a `run` whose whole chain reads. Builds and tests are
+/// no look, their result decides the next step.
+pub(crate) fn only_looks(name: &str, args: &serde_json::Value) -> bool {
+    if name != "run" { return only_reads(name); }
+    let cmd = args["command"].as_str().unwrap_or("");
+    const WORK: [&str; 12] = ["cargo", "npm", "npx", "pnpm", "yarn", "node", "pytest", "python", "python3", "go", "make", "tsc"];
+    // `sed -n` reads. It is no part of `is_safe`, which decides what runs without a question.
+    let sed = |words: &[String]| words.first().is_some_and(|w| w == "sed") && !words.iter().any(|w| w.starts_with("-i") || w.starts_with("--in-place") || has_operator(w));
+    split_chain(cmd).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|p| {
+        let words = plain_words(p);
+        !words.iter().any(|w| WORK.contains(&w.as_str())) && (is_safe_chain(p, &|_| true) || sed(&words))
+    }))
+}
+
 fn ok_text_is_failure(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("NOT ")
@@ -4232,6 +4246,14 @@ mod tests {
             Err("timeout".to_string())
         }, "write", &serde_json::json!({"path": "x", "text": "y"}));
         assert!(err.contains("timeout") && !ok && writes == 1);
+    }
+
+    #[test]
+    fn a_look_reads_and_a_test_or_a_change_is_none() {
+        let run = |c: &str| only_looks("run", &serde_json::json!({"command": c}));
+        for c in ["sed -n '10,40p' ui/app.js", "cd /w/app && grep -n foo ui/app.js | head -20; git log --oneline -3", "ls -la docs; sed -n 1,9p ui/app.js | cut -c1-90"] { assert!(run(c), "{}", c); }
+        for c in ["cargo test -p core", "cd /w && node --test ui/a.test.js 2>&1 | tail -5", "sed -i 's/a/b/' ui/app.js", "rm -r docs", "git commit -m x"] { assert!(!run(c), "{}", c); }
+        assert!(only_looks("nostos_fetch", &serde_json::Value::Null) && !only_looks("edit", &serde_json::Value::Null) && !only_looks("agent", &serde_json::Value::Null));
     }
 
     #[test]
