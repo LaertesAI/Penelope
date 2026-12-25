@@ -179,7 +179,7 @@ penelope teams log NAME       the readable chat.md of a team
 penelope teams send NAME [--to AGENT] [--kind ask|ans|info|done|block] [--no-wake] TEXT
                               write one line to the team chat as this terminal and wake the members (settings: agents.wake false stops every wake)
 penelope teams run NAME TEXT [--rounds N]
-                              give the team a task, wake its members round by round until one posts done; prints tokens and cost
+                              give the team a task, wake its members round by round until all have answered; prints tokens and cost
 penelope teams pump NAME [--rounds N]
                               wake the members for N rounds (default 6) on the open chat lines, without a new task
 penelope teams translate NAME [--yes]
@@ -2672,7 +2672,7 @@ fn teams_command(ctx: &config::Ctx, args: &[String]) {
                 }
                 return;
             }
-            match teams::post(ctx, &name, "session-cli", &to, &kind, &text) {
+            match teams::post_person(ctx, &name, "session-cli", &to, &kind, &text) {
                 Ok(id) => {
                     println!("M:{} written", id);
                     if !args.iter().any(|a| a == "--no-wake") { agentchat::wake_team(ctx, &name); }
@@ -2684,7 +2684,7 @@ fn teams_command(ctx: &config::Ctx, args: &[String]) {
             need("run");
             let rounds = flag("--rounds").and_then(|r| r.parse().ok()).unwrap_or(8usize);
             let text = args[2..].iter().enumerate().filter(|(i, a)| !(a.starts_with("--") || (*i > 0 && args[2 + i - 1] == "--rounds"))).map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(" ");
-            if let Err(e) = teams::post(ctx, &name, "session-cli", "*", "ask", &text) { fail(&e); }
+            if let Err(e) = teams::post_person(ctx, &name, "session-cli", "*", "ask", &text) { fail(&e); }
             match agentchat::pump_team_wait(ctx, &name, rounds, None, &mut |l| eprintln!("{}", l)) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());

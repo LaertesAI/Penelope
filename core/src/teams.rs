@@ -7,8 +7,10 @@
 //! Line format, a Kerkis variant (docs/TEAMS.md):
 //! `KRK:1|M:12|T:1764590000|F:alice|R:bob|K:ask|X:run the tests first?`
 //! M is the number of the message, T the unix time, F the sender, R the receiver (`*` for everyone), K the kind
-//! (ask, ans, info, done, block) and X the text, at most 300 characters. A `|` or `\` in the text is escaped as in
-//! `proof.rs`. The model never writes the line: `team_post` takes receiver, kind and text, the harness adds the rest.
+//! (ask, ans, info, done, block) and X the text: at most 300 characters from `team_post` or a session, at most 1,200 for
+//! the closing text of a turn, which the harness posts as the message of that member (`post_answer`). A `|`, a `\` or a
+//! line break in the text is escaped as in `proof.rs`. The model never writes the line: `team_post` takes receiver, kind
+//! and text, the harness adds the rest.
 //! `team_read` hands back only the lines for the reader, in the shorter form `alice ask: run the tests first?`
 //! (`alice done *: ...` when the line is for everyone).
 //!
@@ -29,6 +31,10 @@ use std::sync::OnceLock;
 
 pub const KINDS: [&str; 5] = ["ask", "ans", "info", "done", "block"];
 pub const TEXT_MAX: usize = 300;
+/// The closing text of a member turn is a message of the group chat: longer than a tool line, still one screen at most.
+pub const ANSWER_MAX: usize = 1200;
+/// A message the person typed. Every member reads it whole.
+pub const PERSON_MAX: usize = 4000;
 pub const READ_DEFAULT: usize = 12;
 pub const READ_MAX: usize = 30;
 /// The chat of one team stops here; the person archives it before it goes on.
@@ -255,13 +261,17 @@ pub struct Line {
 }
 
 impl Line {
-    /// True when the line gets a sleeping member woken. An answer or an info to everyone (`*`) from a member does not: it
-    /// is read at the member's next turn, but it starts none. Without this rule each answer to a question for all woke
-    /// every other member, and their answers woke the first again, up to the round limit of the pump. A line of the
-    /// person (a session or `person`) always wakes, a question to everyone wakes, a line to one member wakes.
+    /// True when the line gets a sleeping member woken. A line of a member to everyone (`*`) wakes only as a question:
+    /// answers, infos and a `done` or `block` are read at the next turn of a member, but they start none. Without this
+    /// rule each answer to a question for all woke every other member, and their answers woke the first again, up to the
+    /// round limit of the pump. A line of the person (a session or `person`) always wakes, a line to one member wakes.
     pub fn wakes(&self) -> bool {
-        let person = self.from.starts_with("session-") || self.from == "person";
-        person || self.to != "*" || !matches!(self.kind.as_str(), "ans" | "info")
+        self.of_person() || self.to != "*" || self.kind == "ask"
+    }
+
+    /// True for a line the person wrote: from a session (`session-…`) or the person directly.
+    pub fn of_person(&self) -> bool {
+        self.from.starts_with("session-") || self.from == "person"
     }
 }
 
@@ -273,8 +283,39 @@ pub fn format_line(l: &Line) -> String {
 /// The line a reader gets from `team_read`: `from kind: text`, and `from kind *: text` when the line is for everyone.
 /// The reader knows its own name, so the receiver is left out; version, number and time are left out too. Field keys
 /// and `|` cost one token each on a model's tokenizer, so this form needs about a tenth of the tokens of the stored line.
+/// A long message of a member is cut to `TEXT_MAX` characters here: every member pays for what it reads. The person's words
+/// stay whole.
 pub fn view_line(l: &Line) -> String {
-    format!("{} {}{}: {}", l.from, l.kind, if l.to == "*" { " *" } else { "" }, l.text)
+    format!("{} {}{}: {}", l.from, l.kind, if l.to == "*" { " *" } else { "" }, clip(&one_line(&l.text), if l.of_person() { PERSON_MAX } else { TEXT_MAX }))
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// At most `max` characters, cut at the end of a sentence or else of a word, with an ellipsis when something is left out.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(2)).collect();
+    let half = head.len() / 2;
+    let end = head.rfind(['.', '!', '?', '\n']).map(|i| i + 1).filter(|i| *i > half)
+        .or_else(|| head.rfind(' ').filter(|i| *i > half)).unwrap_or(head.len());
+    format!("{} …", head[..end].trim_end())
+}
+
+/// The text without the own name in front (`code-guardian: …`, `**Code Guardian:** …`): the chat shows the sender.
+fn without_own_name<'a>(name: &str, text: &'a str) -> &'a str {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let text = text.trim();
+    match text.split_once(':') {
+        Some((head, rest)) if head.chars().count() <= name.chars().count() + 8 && !plain(name).is_empty() && plain(head) == plain(name) => {
+            let rest = rest.trim_start_matches(['*', '_']).trim();
+            if rest.is_empty() { text } else { rest }
+        }
+        _ => text,
+    }
 }
 
 pub fn parse_line(raw: &str) -> Result<Line, String> {
@@ -313,7 +354,25 @@ pub fn parse_line(raw: &str) -> Result<Line, String> {
 
 /// Every readable line of the chat. A broken line is skipped here and shown by `render_all`.
 pub fn read_lines(ctx: &Ctx, team: &str) -> Vec<Line> {
-    fs::read_to_string(chat_path(ctx, team)).map(|t| t.lines().filter_map(|l| parse_line(l).ok()).collect()).unwrap_or_default()
+    fs::read_to_string(chat_path(ctx, team)).map(|t| parse_chat(&t)).unwrap_or_default()
+}
+
+/// The lines of a raw chat text. A line that does not parse, such as a half line at the start of a tail, is left out.
+pub fn parse_chat(text: &str) -> Vec<Line> {
+    text.lines().filter_map(|l| parse_line(l).ok()).collect()
+}
+
+/// True when `l` only closes the message right before it: a `done` of the same sender that names no number and no path.
+/// Chats from before 25.12.2026 have one after each answer.
+fn closes_only(before: Option<&Line>, l: &Line) -> bool {
+    l.kind == "done" && l.text.chars().count() <= 160 && !l.text.contains(|c: char| c.is_ascii_digit() || c == '/')
+        && before.is_some_and(|p| p.from == l.from && p.kind != "ask")
+}
+
+/// The chat as people read it: no own name in front of a text and no status line right after an answer.
+pub fn chat_view(lines: &[Line]) -> Vec<Line> {
+    lines.iter().enumerate().filter(|(i, l)| !closes_only(i.checked_sub(1).map(|p| &lines[p]), l))
+        .map(|(_, l)| Line { text: without_own_name(&l.from, &l.text).to_string(), ..l.clone() }).collect()
 }
 
 /// The identity of a session in a chat: `session-` and 8 hex digits of the session id (a hash, because ids are long).
@@ -348,7 +407,50 @@ fn clean_text(text: &str) -> Result<String, String> {
 
 /// Adds one line to the chat of a team and renders it into `chat.md`. `from` is a member or a `session-` label.
 pub fn post(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str) -> Result<u64, String> {
-    post_from(ctx, team, from, to, kind, text, false)
+    post_from(ctx, team, from, to, kind, clean_text(without_own_name(from, text))?, false)
+}
+
+/// The closing text of a member turn as its message in the group chat. It keeps its line breaks and is cut, never refused.
+/// A text that says nothing (`-`) is not posted: a member that was woken by another member may have nothing to add.
+pub fn post_answer(ctx: &Ctx, team: &str, from: &str, to: &str, text: &str) -> Result<Option<u64>, String> {
+    let text = without_own_name(from, text);
+    if !text.chars().any(char::is_alphanumeric) && !text.chars().any(|c| c as u32 > 0x2600) {
+        return Ok(None);
+    }
+    let (masked, _) = crate::privacy::mask(&tidy_lines(text));
+    post_from(ctx, team, from, to, "ans", clip(&masked, ANSWER_MAX), false).map(Some)
+}
+
+/// A message the person typed, from the window, the phone page or the terminal (`from` is a session label). It keeps its
+/// line breaks. The tools of a model write with `post`.
+pub fn post_person(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str) -> Result<u64, String> {
+    let (masked, _) = crate::privacy::mask(&tidy_lines(text));
+    if masked.is_empty() {
+        return Err("NOT posted. The text is empty.".to_string());
+    }
+    if masked.chars().count() > PERSON_MAX {
+        return Err(format!("NOT posted. A message to a team is at most {} characters. Put the rest in a file and name its path.", PERSON_MAX));
+    }
+    post_from(ctx, team, from, to, kind, masked, false)
+}
+
+/// The lines without spaces at their ends and with at most one empty line in a row.
+fn tidy_lines(text: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for l in text.lines().map(str::trim_end) {
+        if !l.is_empty() || lines.last().is_some_and(|p| !p.is_empty()) {
+            lines.push(l);
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// True when `member` already wrote its message to `to` after line `since`, with `team_post`. For everyone (`*`) that is a
+/// line to `*` or to a session that asks nothing, for one member any line to that member.
+pub fn said_since(ctx: &Ctx, team: &str, member: &str, since: u64, to: &str) -> bool {
+    read_lines(ctx, team).iter().any(|l| {
+        l.id > since && l.from == member && if to == "*" { (l.to == "*" || l.to.starts_with("session-")) && l.kind != "ask" } else { l.to == to }
+    })
 }
 
 /// The sender of the lines the harness writes itself, such as the `block` line of a failed member turn. No agent can
@@ -357,10 +459,10 @@ pub const HARNESS: &str = "penelope";
 
 /// One line from Penelope itself to the members (`*`) or to one of them.
 pub fn post_harness(ctx: &Ctx, team: &str, to: &str, kind: &str, text: &str) -> Result<u64, String> {
-    post_from(ctx, team, HARNESS, to, kind, text, true)
+    post_from(ctx, team, HARNESS, to, kind, clean_text(text)?, true)
 }
 
-fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str, harness: bool) -> Result<u64, String> {
+fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: String, harness: bool) -> Result<u64, String> {
     let list = members(ctx, team);
     if list.is_empty() {
         return Err(format!("NOT posted. No team '{}'.", team));
@@ -379,7 +481,6 @@ fn post_from(ctx: &Ctx, team: &str, from: &str, to: &str, kind: &str, text: &str
     if !KINDS.contains(&kind) {
         return Err(format!("NOT posted. The kind is one of {}.", KINDS.join(", ")));
     }
-    let text = clean_text(text)?;
     let dir = team_dir(ctx, team);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create the team folder: {}", e))?;
     let _l = crate::fslock::Lock::take(&dir, "chat.lock")?;
@@ -943,7 +1044,7 @@ pub fn render_line(l: &Line, translation: Option<&str>, lang: Lang) -> String {
     let who = |n: &str| if n == "*" { pick(lang, "all", "alle", "todos").to_string() } else { n.to_string() };
     let when = crate::sessions::stamp(l.t);
     let head = format!("**{}** · {} → {} · {}", when, who(&l.from), who(&l.to), kind_word(&l.kind, lang));
-    let d = decode_text_in(&l.text, lang);
+    let d = decode_text_in(&one_line(&l.text), lang);
     let body = match (d.readable, translation) {
         (true, _) => d.text,
         (false, Some(t)) => format!("{} *({})*", t.split_whitespace().collect::<Vec<_>>().join(" "), pick(lang, "translated", "übersetzt", "traducido")),
@@ -1334,6 +1435,67 @@ mod tests {
         assert_eq!(wake_count_for(&ctx, "w3", "carol"), 2, "ask to * and ans to carol");
         post(&ctx, "w3", "session-cli", "*", "info", "fyi der Person").unwrap();
         assert_eq!(wake_count_for(&ctx, "w3", "bob"), 2, "a line of the person always wakes");
+    }
+
+    #[test]
+    fn an_answer_is_a_chat_message_without_the_own_name_and_keeps_its_line_breaks() {
+        let ctx = ctx("answer");
+        crate::agents::save(&ctx, &crate::agents::parse("$code-guardian(role=lead)").unwrap()).unwrap();
+        create(&ctx, "wa", &["code-guardian".into(), "bob".into()], "person").unwrap();
+        for said in ["code-guardian: Mir geht es gut.", "**Code Guardian:** Mir geht es gut.", "$code-guardian : Mir geht es gut.", "Mir geht es gut."] {
+            let id = post_answer(&ctx, "wa", "code-guardian", "*", said).unwrap().unwrap();
+            let l = read_lines(&ctx, "wa").into_iter().find(|l| l.id == id).unwrap();
+            assert_eq!((l.kind.as_str(), l.text.as_str()), ("ans", "Mir geht es gut."), "{}", said);
+        }
+        post(&ctx, "wa", "code-guardian", "bob", "ask", "code-guardian: which file?").unwrap();
+        assert_eq!(read_lines(&ctx, "wa").last().unwrap().text, "which file?", "the same for team_post");
+        // another colon is text
+        post_answer(&ctx, "wa", "bob", "*", "Zwei Punkte:\n\n\n- a|b\n- c").unwrap();
+        let l = read_lines(&ctx, "wa").pop().unwrap();
+        assert_eq!(l.text, "Zwei Punkte:\n\n- a|b\n- c");
+        assert_eq!(view_line(&l), "bob ans *: Zwei Punkte: - a|b - c", "a reader pays for one line");
+        assert!(fs::read_to_string(readable_path(&ctx, "wa")).unwrap().contains("Zwei Punkte: - a|b - c"));
+        // nothing to add is no message
+        for empty in ["-", " – ", ""] {
+            assert_eq!(post_answer(&ctx, "wa", "bob", "*", empty).unwrap(), None);
+        }
+        // a long answer is cut at a sentence, the reader gets less of it
+        let long = "Das ist ein Satz mit einigen Worten. ".repeat(60);
+        post_answer(&ctx, "wa", "bob", "*", &long).unwrap();
+        let l = read_lines(&ctx, "wa").pop().unwrap();
+        assert!(l.text.chars().count() <= ANSWER_MAX && l.text.ends_with("Worten. …"), "{}", l.text);
+        assert!(view_line(&l).chars().count() <= TEXT_MAX + 20);
+    }
+
+    /// The stored chat of 16.12.2026 with a status line after the answer.
+    #[test]
+    fn the_reading_view_leaves_out_the_status_line_after_an_answer_and_keeps_a_result() {
+        let l = |id: u64, from: &str, kind: &str, text: &str| Line { id, t: 1, from: from.into(), to: "*".into(), kind: kind.into(), text: text.into() };
+        let old = [
+            l(1, "session-ea90e208", "ask", "Hallo wie geht es euch"),
+            l(2, "code-guardian", "ans", "code-guardian: Mir geht es gut, bereit."),
+            l(3, "code-guardian", "done", "code-guardian: Begrüßung beantwortet, keine weitere Aufgabe."),
+            l(4, "bob", "ans", "Tests laufen."),
+            l(5, "bob", "done", "42 grün, src/x.rs"),
+            l(6, "alice", "done", "Fertig."),
+        ];
+        let seen: Vec<(u64, String)> = chat_view(&old).into_iter().map(|l| (l.id, l.text)).collect();
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 2, 4, 5, 6]);
+        assert_eq!(seen[1].1, "Mir geht es gut, bereit.");
+    }
+
+    #[test]
+    fn a_message_of_the_person_may_be_long_and_reaches_the_members_whole() {
+        let ctx = ctx("person");
+        create(&ctx, "pm", &["alice".into(), "bob".into()], "person").unwrap();
+        let long = format!("Bitte prüft das:\n{}Ende", "Ein Satz mit Worten. ".repeat(60));
+        post_person(&ctx, "pm", "session-cli", "*", "ask", &long).unwrap();
+        let l = read_lines(&ctx, "pm").pop().unwrap();
+        assert!(l.text.starts_with("Bitte prüft das:\nEin Satz") && l.text.ends_with("Ende"), "{}", l.text);
+        assert!(view_line(&l).ends_with("Ende"), "no member reads half of it");
+        assert!(post_person(&ctx, "pm", "session-cli", "*", "ask", &"x".repeat(PERSON_MAX + 1)).unwrap_err().contains("at most 4000"));
+        assert!(post_person(&ctx, "pm", "session-cli", "*", "ask", " \n ").unwrap_err().contains("empty"));
+        assert!(post(&ctx, "pm", "session-cli", "*", "ask", &long).is_err(), "the tool of a model keeps its limit");
     }
 
     #[test]

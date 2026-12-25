@@ -319,6 +319,42 @@ impl Drop for Stream {
     }
 }
 
+/// The context after the last step and the cache reads of a whole session, from the file the claude command keeps of it.
+/// Only the token counts are read. None when it keeps none.
+pub fn stored_usage(session: &str) -> Option<(u64, u64)> {
+    let base = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.trim().is_empty()).map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::platform::home().join(".claude"));
+    stored_usage_in(&base, session)
+}
+
+fn stored_usage_in(base: &std::path::Path, session: &str) -> Option<(u64, u64)> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let name = format!("{}.jsonl", session);
+    let path = std::fs::read_dir(base.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file())?;
+    let (mut context, mut cached, mut seen) = (0, 0, std::collections::HashSet::new());
+    for line in BufReader::new(std::fs::File::open(path).ok()?).lines().map_while(Result::ok) {
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "assistant" || v["isSidechain"] == true {
+            continue;
+        }
+        let usage = &v["message"]["usage"];
+        let step = crate::autoroute::step_context(usage);
+        if step > 0 {
+            context = step;
+        }
+        // One message comes once per content block, each time with the same usage.
+        if seen.insert(v["message"]["id"].as_str().unwrap_or("").to_string()) {
+            cached += usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        }
+    }
+    (context > 0).then_some((context, cached))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +400,20 @@ mod tests {
             let code = text.split("#[cfg(test)]").next().unwrap();
             assert!(!code.contains("Command::new(\"claude\")"), "{} starts claude without the helper", name);
         }
+    }
+
+    #[test]
+    fn the_stored_usage_of_a_session_is_its_last_step_and_each_cache_read_once() {
+        let base = std::env::temp_dir().join(format!("penelope-claude-usage-{}", std::process::id()));
+        let dir = base.join("projects").join("-home-x");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |id: &str, side: bool, input: u64, read: u64| json!({"type": "assistant", "isSidechain": side, "message": {"id": id, "usage": {"input_tokens": input, "cache_read_input_tokens": read, "cache_creation_input_tokens": 10}}}).to_string();
+        let lines = [json!({"type": "user", "message": {"content": "the \"usage\" of x"}}).to_string(), step("a", false, 5, 100), step("a", false, 5, 100), step("s", true, 9, 9000), "{broken \"usage\"".to_string(), step("b", false, 7, 200)];
+        std::fs::write(dir.join("abc-1.jsonl"), lines.join("\n")).unwrap();
+        assert_eq!(stored_usage_in(&base, "abc-1"), Some((217, 300)));
+        assert_eq!(stored_usage_in(&base, "abc-2"), None);
+        assert_eq!(stored_usage_in(&base, "../-home-x/abc-1"), None);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

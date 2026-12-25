@@ -1498,7 +1498,7 @@ pub fn team_post_command(ctx: &Ctx, team: &str, from: &str, text: &str) -> Optio
     let result = team_command(ctx, text)?;
     let _ = crate::teams::post(ctx, team, from, "*", "info", text.trim());
     let line = match &result { Ok(t) | Err(t) => t.clone() };
-    let _ = crate::teams::post(ctx, team, "workflow", "*", if result.is_ok() { "info" } else { "block" }, &line);
+    let _ = crate::teams::post_harness(ctx, team, "*", if result.is_ok() { "info" } else { "block" }, &line);
     Some(result)
 }
 
