@@ -85,32 +85,51 @@ fn open_requests(dir: &Path, blob: &str) -> Vec<(String, Value)> {
 enum Shape {
     /// A command, a file change or a confirmation. `allow` is what an allow writes; None when only the PC can allow it.
     Approval { text: String, detail: String, allow: Option<&'static str>, deny: &'static str },
-    /// One question. `labels` are the options as the request holds them.
-    Question { text: String, labels: Vec<String>, free: bool, plain: bool },
-    /// Several questions at once: only the dialog on the PC takes their answers.
-    Several { text: String },
+    /// One question. `labels` are the options as the request holds them. Several questions of one request come one after
+    /// the other: `last` is true for the one whose answer completes the request.
+    Question { text: String, detail: String, labels: Vec<String>, free: bool, plain: bool, last: bool },
 }
 
-fn shape(body: &Value) -> Shape {
+/// The answers the page already gave to a request with several questions. They wait in `ID.part` until the last one.
+fn given(dir: &Path, id: &str) -> Vec<ask::Answer> {
+    let text = std::fs::read_to_string(dir.join(format!("{id}.part"))).unwrap_or_default();
+    let count = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["answers"].as_array().map(Vec::len)).unwrap_or(0);
+    match ask::parse_reply(&text, count) {
+        ask::Reply::Answers(a) => a,
+        _ => Vec::new(),
+    }
+}
+
+/// The id of the open question on the page: `ID` for the first one, `ID.1` for the second.
+fn step_id(id: &str, step: usize) -> String {
+    if step == 0 { id.to_string() } else { format!("{id}.{step}") }
+}
+
+/// `step` is the number of questions of this request the page already answered.
+fn shape(body: &Value, step: usize) -> Shape {
     let kind = body["kind"].as_str().unwrap_or("");
     if kind == "question" {
-        return Shape::Question { text: line(body["command"].as_str().unwrap_or(""), TEXT_MAX), labels: strings(&body["options"]), free: true, plain: true };
+        return Shape::Question {
+            text: line(body["command"].as_str().unwrap_or(""), TEXT_MAX), detail: block(body["diff"].as_str().unwrap_or(""), TEXT_MAX).0,
+            labels: strings(&body["options"]), free: true, plain: true, last: true,
+        };
     }
     if kind == "questions" {
         let list = body["questions"].as_array().cloned().unwrap_or_default();
-        let first = list.first().cloned().unwrap_or_default();
-        let question = first["question"].as_str().unwrap_or_else(|| body["command"].as_str().unwrap_or(""));
+        let open = list.get(step).or(list.first()).cloned().unwrap_or_default();
+        let question = open["question"].as_str().unwrap_or_else(|| body["command"].as_str().unwrap_or(""));
         // A confirmation and the permission for scouts grant something. They count as approvals.
-        if body["confirm"].as_bool() == Some(true) || first["header"].as_str() == Some("Scouts") {
+        if body["confirm"].as_bool() == Some(true) || list.iter().any(|q| q["header"].as_str() == Some("Scouts")) {
             let (detail, _) = block(question, TEXT_MAX);
             return Shape::Approval { text: line(question, TEXT_MAX), detail, allow: None, deny: "{}" };
         }
-        if list.len() != 1 {
-            return Shape::Several { text: line(&format!("{} Fragen, bitte am PC beantworten: {}", list.len(), question), TEXT_MAX) };
-        }
-        let labels = first["options"].as_array().map(|a| a.iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect()).unwrap_or_default();
-        let free = first["allow_text"].as_bool().or_else(|| first["allowText"].as_bool()).unwrap_or(true);
-        return Shape::Question { text: line(question, TEXT_MAX), labels, free, plain: false };
+        let labels = open["options"].as_array().map(|a| a.iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let free = open["allow_text"].as_bool().or_else(|| open["allowText"].as_bool()).unwrap_or(true);
+        let count = if list.len() > 1 { format!("{}/{} · ", step + 1, list.len()) } else { String::new() };
+        return Shape::Question {
+            text: line(&format!("{count}{question}"), TEXT_MAX), detail: block(open["diff"].as_str().unwrap_or(""), TEXT_MAX).0,
+            labels, free, plain: false, last: step + 1 >= list.len(),
+        };
     }
     let command = body["command"].as_str().unwrap_or("");
     let cwd = body["cwd"].as_str().unwrap_or("");
@@ -138,17 +157,17 @@ pub fn list(ctx: &Ctx, approvals: Option<&Path>, blob: &str, may_approve: bool) 
         .into_iter()
         .filter_map(|(id, body)| {
             let at = id.split_once('-').and_then(|(_, n)| n.parse::<u128>().ok()).map(|n| (n / 1_000_000_000) as u64).unwrap_or(0);
-            let ask = match shape(&body) {
+            let step = approvals.map(|dir| given(dir, &id).len()).unwrap_or(0);
+            let ask = match shape(&body, step) {
                 Shape::Approval { text, detail, allow, .. } => {
                     let approve = may_approve && allow.is_some();
                     let options = if approve { json!(["allow_once", "deny"]) } else { json!([]) };
                     json!({"id": id, "kind": "approval", "text": text, "detail": detail, "options": options, "approve": approve, "at": at})
                 }
-                Shape::Question { text, labels, .. } => {
+                Shape::Question { text, detail, labels, .. } => {
                     let options: Vec<String> = labels.iter().take(6).map(|l| line(l, OPTION_MAX)).collect();
-                    json!({"id": id, "kind": "question", "text": text, "detail": "", "options": options, "at": at})
+                    json!({"id": step_id(&id, step), "kind": "question", "text": text, "detail": detail, "options": options, "at": at})
                 }
-                Shape::Several { text } => json!({"id": id, "kind": "question", "text": text, "detail": "", "options": [], "at": at}),
             };
             (!ask["text"].as_str().unwrap_or("").is_empty()).then_some(ask)
         })
@@ -203,8 +222,10 @@ pub fn is_resume(ctx: &Ctx, blob: &str, reply: &Reply) -> Result<bool, String> {
 
 /// Answers one waiting request of this Blob. Everything is read again from the request file.
 pub fn answer(ctx: &Ctx, approvals: &Path, blob: &str, reply: &Reply, may_approve: bool) -> Result<String, String> {
-    let (id, body) = open_requests(approvals, blob).into_iter().find(|(id, _)| *id == reply.ask_id).ok_or(GONE)?;
-    let (content, done) = match shape(&body) {
+    // An answer to a question that is no longer the open one finds nothing: its id names the step.
+    let (id, body, mut before) = open_requests(approvals, blob).into_iter().map(|(id, body)| { let g = given(approvals, &id); (id, body, g) })
+        .find(|(id, _, given)| step_id(id, given.len()) == reply.ask_id).ok_or(GONE)?;
+    let (content, done) = match shape(&body, before.len()) {
         Shape::Approval { allow, deny, .. } => match reply.choice.as_str() {
             "deny" => (deny.to_string(), "Abgelehnt."),
             "allow_once" => match allow {
@@ -213,7 +234,7 @@ pub fn answer(ctx: &Ctx, approvals: &Path, blob: &str, reply: &Reply, may_approv
             },
             _ => return Err("Diese Auswahl gibt es nicht.".to_string()),
         },
-        Shape::Question { labels, free, plain, .. } => {
+        Shape::Question { labels, free, plain, last, .. } => {
             let (label, text) = if !reply.choice.is_empty() {
                 let label = labels.iter().find(|l| line(l, OPTION_MAX) == reply.choice).cloned();
                 (Some(label.ok_or("Diese Auswahl gibt es nicht.")?), None)
@@ -230,13 +251,18 @@ pub fn answer(ctx: &Ctx, approvals: &Path, blob: &str, reply: &Reply, may_approv
             let content = if plain {
                 label.or(text).unwrap_or_default()
             } else {
-                ask::answers_file(&[ask::Answer { labels: label.into_iter().collect(), text, closed: false }])
+                before.push(ask::Answer { labels: label.into_iter().collect(), text, closed: false });
+                ask::answers_file(&before)
             };
+            if !last {
+                crate::fslock::write_atomic(&approvals.join(format!("{id}.part")), content.as_bytes()).map_err(|e| format!("Die Antwort lässt sich nicht speichern: {e}"))?;
+                return Ok("Antwort übergeben.".to_string());
+            }
             (content, "Antwort übergeben.")
         }
-        Shape::Several { .. } => return Err("Mehrere Fragen: bitte am PC beantworten.".to_string()),
     };
     write_once(approvals, &id, &content)?;
+    let _ = std::fs::remove_file(approvals.join(format!("{id}.part")));
     Ok(done.to_string())
 }
 
@@ -359,6 +385,26 @@ mod tests {
         answer(&ctx, &dir, "kai", &reply(&set, "", "call it loom"), false).unwrap();
         let v: Value = serde_json::from_str(&written(&dir, &set).unwrap()).unwrap();
         assert_eq!(v["answers"][0]["text"], json!("call it loom"));
+    }
+
+    #[test]
+    fn several_questions_come_one_after_the_other() {
+        let (ctx, dir) = project("several");
+        let q = |text: &str| json!({"question": text, "header": "H", "options": [{"label": "a"}, {"label": "b"}], "diff": "why"});
+        let id = put(&dir, 1, json!({"kind": "questions", "origin": "blob:kai", "questions": [q("Which base?"), q("Which name?"), q("Which day?")]}));
+        let open = |n: usize| { let l = list(&ctx, Some(&dir), "kai", false); assert_eq!(l.len(), 1); assert_eq!(l[0]["options"], json!(["a", "b"]), "{n}"); l[0].clone() };
+        let first = open(1);
+        assert_eq!((first["id"].as_str(), first["text"].as_str(), first["detail"].as_str()), (Some(id.as_str()), Some("1/3 · Which base?"), Some("why")));
+        answer(&ctx, &dir, "kai", &reply(&id, "b", ""), false).unwrap();
+        assert_eq!(answer(&ctx, &dir, "kai", &reply(&id, "a", ""), false), Err(GONE.to_string()), "the first question is answered");
+        let second = open(2);
+        assert_eq!(second["text"], json!("2/3 · Which name?"));
+        answer(&ctx, &dir, "kai", &reply(second["id"].as_str().unwrap(), "", "loom"), false).unwrap();
+        assert_eq!(written(&dir, &id), None, "the asker gets all answers at once");
+        answer(&ctx, &dir, "kai", &reply(open(3)["id"].as_str().unwrap(), "a", ""), false).unwrap();
+        let v: Value = serde_json::from_str(&written(&dir, &id).unwrap()).unwrap();
+        assert_eq!((&v["answers"][0]["labels"], &v["answers"][1]["text"], &v["answers"][2]["labels"]), (&json!(["b"]), &json!("loom"), &json!(["a"])));
+        assert!(list(&ctx, Some(&dir), "kai", false).is_empty() && !dir.join(format!("{id}.part")).exists());
     }
 
     #[test]

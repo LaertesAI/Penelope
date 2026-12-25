@@ -242,7 +242,10 @@ fn permission_params(q: &crate::ask::Question, qi: usize, total: usize, picked: 
     } else {
         format!("Question from the model: {} ({}/{}): {}", q.header, qi + 1, total, q.question)
     };
-    let call = json!({"toolCallId": format!("ask-{}-{}", deadline, qi), "title": title, "kind": "other", "status": "pending"});
+    let mut call = json!({"toolCallId": format!("ask-{}-{}", deadline, qi), "title": title, "kind": "other", "status": "pending"});
+    if !q.diff.is_empty() {
+        call["content"] = json!([{"type": "content", "content": {"type": "text", "text": q.diff}}]);
+    }
     json!({"sessionId": session, "toolCall": call, "options": options})
 }
 

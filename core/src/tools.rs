@@ -569,12 +569,12 @@ pub fn ask_person_with(auto_yes: bool, command: &str, cwd: &str, kind: &str, dif
 
 /// Puts a question with fixed answers to the person at the interface. Returns the chosen answer, an empty text if the
 /// person closed the question, or None if nobody can answer. No answer within 5 minutes counts as closed.
-fn ask_choice(question: &str, options: &[String]) -> Option<String> {
+fn ask_choice(question: &str, details: &str, options: &[String]) -> Option<String> {
     let dir = std::path::PathBuf::from(std::env::var("PENELOPE_APPROVE_DIR").ok().filter(|d| !d.is_empty())?);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let id = format!("{}-{}", std::process::id(), nanos);
     let (req, ans, tmp) = (dir.join(format!("{}.req", id)), dir.join(format!("{}.ans", id)), dir.join(format!("{}.tmp", id)));
-    fs::write(&tmp, serde_json::json!({"kind": "question", "command": question, "options": options, "cwd": "", "origin": crate::ask::origin()}).to_string()).ok()?;
+    fs::write(&tmp, serde_json::json!({"kind": "question", "command": question, "diff": details, "options": options, "cwd": "", "origin": crate::ask::origin()}).to_string()).ok()?;
     fs::rename(&tmp, &req).ok()?;
     for _ in 0..1500 {
         if let Ok(answer) = fs::read_to_string(&ans) {
@@ -597,7 +597,8 @@ pub fn ask_user(question: &str, options: &serde_json::Value) -> String {
     if question.trim().is_empty() || options.len() < 2 {
         return "give a question and 2 to 6 answers to choose from".to_string();
     }
-    match ask_choice(question, &options) {
+    let q = crate::ask::one_sentence(crate::ask::Question::plain(question.to_string(), String::new(), Vec::new(), false, true));
+    match ask_choice(&q.question, &q.diff, &options) {
         Some(a) if !a.is_empty() => format!("the user chose: {}", a),
         Some(_) => "the user closed the question without an answer. Go on with the most careful choice and say which one you took.".to_string(),
         None => "nobody can answer outside the full screen interface. Go on with the most careful choice and say which one you took.".to_string(),
@@ -621,7 +622,7 @@ pub fn ask_user_in(ctx: &Ctx, a: &serde_json::Value, main_turn: bool) -> String 
         if !allowed {
             return "NOT asked. Only the main turn can ask the user. Report what is unclear in your result.".to_string();
         }
-        return match crate::ask::parse_questions(&a["questions"]) {
+        return match crate::ask::from_model(&a["questions"]) {
             Ok(qs) => crate::ask::reply_text(&qs, &crate::ask::ask_questions(&qs, crate::ask::timeout_secs(ctx))),
             Err(e) => format!("NOT asked. {}", e),
         };

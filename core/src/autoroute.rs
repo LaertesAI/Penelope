@@ -427,6 +427,10 @@ pub fn after_turn(ctx: &Ctx, rid: &RouteId, context_tokens: u64) -> Option<Strin
     let limit = limit(ctx);
     with(ctx, Some(&rid.id), |r| r.note_context(context_tokens, limit));
     write_log(ctx, &rid.id);
+    // `remove_dir` takes only an empty folder, so an event that came meanwhile stays. Without this every start of
+    // Penelope left one folder behind.
+    let _ = fs::remove_dir(&dir);
+    let _ = dir.parent().map(fs::remove_dir);
     fired
 }
 
@@ -436,21 +440,26 @@ fn event(ctx: &Ctx, kind: &str) {
         return;
     }
     let Some((dir, key)) = current() else { return };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
-    }
-    #[cfg(not(unix))]
-    let _ = fs::create_dir_all(&dir);
+    let make = || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        }
+        #[cfg(not(unix))]
+        let _ = fs::create_dir_all(&dir);
+    };
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{:032}-{:06}-{}", nanos, seq, std::process::id());
     // The text goes into a `.part` file first and the rename makes it visible whole: `after_turn` never takes a file
     // between its creation and its text.
     let part = dir.join(format!("{}.part", name));
-    let written = fs::OpenOptions::new().create_new(true).write(true).open(&part)
+    let write = || fs::OpenOptions::new().create_new(true).write(true).open(&part)
         .and_then(|mut f| write!(f, "{} {}", kind, sign(key, kind, &name)));
+    make();
+    // `after_turn` of another chat may remove an empty folder between the two steps: make it once more.
+    let written = write().or_else(|_| { make(); write() });
     if written.is_ok() {
         let _ = fs::rename(&part, dir.join(&name));
     } else {
@@ -754,7 +763,8 @@ mod tests {
         assert_eq!(after_turn(&c, &a, 1), None);
         tool(&c, &a, || note_test(&c, false));
         assert_eq!(after_turn(&c, &a, 1).as_deref(), Some("tests failed 2x"), "one failure per turn still counts to two");
-        assert_eq!(fs::read_dir(events_dir(&c, &a.id)).unwrap().count(), 0);
+        let dir = events_dir(&c, &a.id);
+        assert!(!dir.exists() && !dir.parent().unwrap().exists(), "nothing is left behind");
         let _ = fs::remove_dir_all(&c.root);
     }
 
