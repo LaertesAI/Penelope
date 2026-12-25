@@ -172,6 +172,7 @@ penelope agents new NAME [--role ROLE] [--thinking LEVEL] [--model MODEL] [--fol
 penelope agents chat NAME --inbox
                               one turn on the messages that sessions left for the agent (agent_send); started in the background
 penelope agents persist NAME [on|off] [--daily-eur 1]  keep the Blob running as its own process
+penelope agents guard-team [REPO]  a team of Blobs checks every update for breaking changes (guard-team help)
 penelope teams new NAME --members a,b
                               a team of stored agents with one chat: .penelope/teams/NAME/chat.krk (compact) and chat.md (readable)
 penelope teams list | show NAME | rm NAME | add NAME AGENT | remove NAME AGENT
@@ -1000,6 +1001,10 @@ fn main() {
             }
         }
         "teams" | "team" => teams_command(&ctx, &args[1..]),
+        "agents" if args.get(1).map(String::as_str) == Some("guard-team") => match penelope_core::guardteam::cli(&ctx, &args[2..]) {
+            Ok(text) => println!("{}", text),
+            Err(e) => { loom::warn(&e); std::process::exit(2); }
+        },
         "agents" if args.get(1).map(String::as_str) == Some("import") => match penelope_core::agentfiles::cli(&ctx, &args[2..]) {
             Ok(text) => print!("{}", if text.is_empty() || text.ends_with('\n') { text } else { format!("{}\n", text) }),
             Err(e) => { loom::warn(&e); std::process::exit(2); }

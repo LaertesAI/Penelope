@@ -24,6 +24,11 @@ the two Telegram keys of the file you name.
 It replaces `agents/code-guardian/guardian.sh` and its timer. While `code-guardian.timer` is on, the window offers
 "Alten Dienst abschalten". Nothing changes without that click.
 
+## Guard team
+
+`penelope agents guard-team` installs five read-only Blobs that check every update for breaking changes. See
+[GUARD-TEAM.md](GUARD-TEAM.md).
+
 ## Persistent Blobs and teams
 
 ```bash

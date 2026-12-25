@@ -1362,7 +1362,7 @@ fn scope_of(ctx: &Ctx) -> Option<Value> {
 static HELPER_STEPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// The limits of a helper: its target, looking or acting, and the number of steps.
-fn scope_check(scope: &Value, args: &Value) -> Result<(), String> {
+pub(crate) fn scope_check(scope: &Value, args: &Value) -> Result<(), String> {
     let action = args["action"].as_str().unwrap_or("");
     let looks = matches!(action, "open" | "snapshot" | "scroll" | "origin" | "zoom" | "zoom_dirty" | "image" | "video" | "watch" | "desktop" | "tools" | "wait_human");
     if !looks && scope["act"].as_bool() != Some(true) {
