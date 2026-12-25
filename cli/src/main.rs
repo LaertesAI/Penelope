@@ -2192,7 +2192,7 @@ fn answer_json(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str) -> bool 
     modes::bind_caller(ctx, chat.route_id(), chat.session.as_deref().unwrap_or(""));
     match result {
         Ok(answer) => {
-            emit(serde_json::json!({"event": "result", "text": answer, "tokens_in": chat.input_tokens, "tokens_out": chat.output_tokens,
+            emit(serde_json::json!({"event": "result", "text": answer, "tokens_in": chat.input_tokens + chat.cached().unwrap_or(0), "tokens_cached": chat.cached(), "tokens_out": chat.output_tokens,
                                     "tool_calls": chat.trace.len(), "masked": masked_request + masked_answer,
                                     "masked_request": masked_request, "masked_answer": masked_answer,
                                     "masked_summary": expanded.masked_summary, "session": chat.session,
@@ -2376,7 +2376,7 @@ fn answer_opts(ctx: &config::Ctx, chat: &mut backend::Chat, text: &str, quiet: b
             if masked > 0 {
                 note(&format!("privacy: {} items masked in the answer", masked));
             }
-            note(&format!("tokens so far: {} in, {} out", chat.input_tokens, chat.output_tokens));
+            note(&format!("tokens so far: {} new in, {} from the cache, {} out", chat.input_tokens, chat.cached().unwrap_or(0), chat.output_tokens));
             if let Some(id) = &chat.session {
                 note(&format!("session: {} (penelope ask --resume {} goes on with it)", id, id));
             }

@@ -227,6 +227,16 @@ fn split_chain(command: &str) -> Option<Vec<String>> {
 }
 
 /// The folder a `cd` names: a leading `~`, `$HOME` or `${HOME}` is the home folder, any other `$` is unknown.
+/// `/Users/NAME/rest` or `/home/NAME/rest` as the folder of this home, when only that one exists. A run of 25.12. lost a
+/// call on every second command to such a path.
+fn own_home(dir: &str, home: &std::path::Path) -> Option<String> {
+    let rest = dir.trim().strip_prefix("/Users/").or_else(|| dir.trim().strip_prefix("/home/"))?;
+    let (_, rest) = rest.split_once('/')?;
+    if rest.split('/').any(|p| p == "..") || std::path::Path::new(dir.trim()).exists() { return None; }
+    let here = home.join(rest);
+    here.is_dir().then(|| here.display().to_string())
+}
+
 fn expand_home(dir: &str) -> Option<String> {
     let home = crate::platform::home().display().to_string();
     for prefix in ["$HOME", "${HOME}", "~"] {
@@ -1250,7 +1260,9 @@ fn dispatch_unrecorded(ctx: &Ctx, role: &str, name: &str, args: &serde_json::Val
     };
     let args = repaired_args.as_ref().unwrap_or(args);
     // Results show the home folder as `~`, so a model hands it back that way; no program understands it as a folder.
-    let at_home = args["cwd"].as_str().filter(|c| c.starts_with('~')).and_then(expand_home).map(|dir| { let mut a = args.clone(); a["cwd"] = serde_json::json!(dir); a });
+    // A model also writes the home folder of another system (`/Users/NAME/project` on Linux): the same folder here is meant.
+    let at_home = args["cwd"].as_str().and_then(|c| if c.starts_with('~') { expand_home(c) } else { own_home(c, &crate::platform::home()) })
+        .map(|dir| { let mut a = args.clone(); a["cwd"] = serde_json::json!(dir); a });
     let args = at_home.as_ref().unwrap_or(args);
     if let Some(dir) = args["cwd"].as_str().map(str::trim).filter(|c| matches!(name, "run" | "check") && std::path::Path::new(c).has_root() && !std::path::Path::new(c).is_dir()) {
         return (format!("NOT run. There is no folder {}. Leave cwd out: commands run in the project folder {}.", dir, crate::git::project_dir(ctx).display()), false);
@@ -3828,6 +3840,19 @@ mod tests {
         assert!(!ok && text.contains("There is no folder /no-such-folder-here") && text.contains(&dir.display().to_string()), "{}", text);
         let (text, _) = super::dispatch_unrecorded(&ctx, "lead", "run", &serde_json::json!({"command": "echo here", "cwd": "~"}));
         assert!(!text.contains("could not start"), "{}", text);
+    }
+
+    #[test]
+    fn the_home_folder_of_another_system_means_this_home() {
+        let home = std::env::temp_dir().join(format!("penelope-own-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("my project/app")).unwrap();
+        let there = home.join("my project/app").display().to_string();
+        assert_eq!(super::own_home("/Users/someone/my project/app", &home), Some(there.clone()));
+        assert_eq!(super::own_home("/home/someone-else/my project/app", &home), Some(there.clone()));
+        assert_eq!(super::own_home("/Users/someone/missing", &home), None, "a folder that is nowhere is still named");
+        assert_eq!(super::own_home("/Users/someone/../my project", &home), None);
+        assert_eq!(super::own_home(&there, &home), None, "an existing folder stays as written");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

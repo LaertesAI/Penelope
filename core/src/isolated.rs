@@ -43,10 +43,25 @@ pub fn ensure(ctx: &Ctx, chat_session: Option<&str>) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-/// True when a turn worktree can be made here: a git checkout with a commit. `git init` alone has no HEAD to branch from.
+/// True when a turn worktree can be made here: the chosen folder is part of the last commit of its repository.
+/// `git init` alone has no HEAD to branch from. A folder that a larger repository around it ignores is missing in every
+/// worktree of that repository, so its files would be written into an empty copy and never reach the project.
 pub fn possible(ctx: &Ctx) -> bool {
-    project_dir(ctx).map(|p| std::process::Command::new("git").arg("-C").arg(&p).args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .output().map(|o| o.status.success()).unwrap_or(false)).unwrap_or(false)
+    std::process::Command::new("git").arg("-C").arg(chosen(ctx)).args(["rev-parse", "--verify", "--quiet", "HEAD:./"])
+        .output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// The folder the person works in. It can be a subfolder of the repository.
+fn chosen(ctx: &Ctx) -> PathBuf {
+    let dir = crate::git::project_dir(ctx);
+    let dir = if dir.is_absolute() { dir } else { std::env::current_dir().unwrap_or_default().join(dir) };
+    std::fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+/// True when `path` belongs to another repository inside the project (a nested checkout, a submodule, a worktree). The
+/// turn worktree holds none of its files, so the change happens in place and the person is asked, as outside the project.
+fn other_repository(canonical_project: &Path, path: &Path) -> bool {
+    path.ancestors().take_while(|dir| *dir != canonical_project && dir.starts_with(canonical_project)).any(|dir| dir.join(".git").exists())
 }
 
 /// The project root: the git toplevel above the current folder.
@@ -92,39 +107,35 @@ pub fn redirect_path(ctx: &Ctx, chat_session: Option<&str>, path: &str, cwd: &st
         return Err("NOT isolated. No turn worktree is active; refusing live-tree write under edit_policy: worktree.".to_string());
     }
     let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
-    let new_cwd = map_cwd_to_tree(&canonical_project, &tree, cwd);
+    let new_cwd = map_cwd_to_tree(&canonical_project, &tree, &chosen(ctx), cwd);
     let new_path = if p_trimmed.is_empty() || !Path::new(p_trimmed).is_absolute() {
         path.to_string()
     } else {
         let p_real = crate::files::real_target(Path::new(p_trimmed));
-        if let Ok(rel) = p_real.strip_prefix(&canonical_project) {
-            tree.join(rel).display().to_string()
-        } else {
-            path.to_string()
+        match p_real.strip_prefix(&canonical_project) {
+            Ok(rel) if !other_repository(&canonical_project, &p_real) => tree.join(rel).display().to_string(),
+            _ => path.to_string(),
         }
     };
     Ok((new_path, new_cwd))
 }
 
-fn map_cwd_to_tree(canonical_project: &Path, tree: &Path, cwd: &str) -> String {
+/// An empty or relative `cwd` counts from the chosen folder, as it does without a worktree.
+fn map_cwd_to_tree(canonical_project: &Path, tree: &Path, chosen: &Path, cwd: &str) -> String {
     let trimmed = cwd.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
-        return tree.display().to_string();
-    }
-    let candidate = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        canonical_project.join(trimmed)
+    let base = if chosen.starts_with(canonical_project) { chosen } else { canonical_project };
+    let candidate = match trimmed {
+        "" | "." | "./" => base.to_path_buf(),
+        _ if Path::new(trimmed).is_absolute() => PathBuf::from(trimmed),
+        _ => base.join(trimmed),
     };
     let c_real = crate::files::real_target(&candidate);
     if c_real == canonical_project {
         tree.display().to_string()
+    } else if other_repository(canonical_project, &c_real) {
+        c_real.display().to_string()
     } else if let Ok(rel) = c_real.strip_prefix(canonical_project) {
-        if rel.as_os_str().is_empty() {
-            tree.display().to_string()
-        } else {
-            tree.join(rel).display().to_string()
-        }
+        tree.join(rel).display().to_string()
     } else {
         cwd.to_string()
     }
@@ -146,7 +157,7 @@ pub fn redirect_cwd(ctx: &Ctx, chat_session: Option<&str>, cwd: &str) -> Result<
         return Err("NOT isolated. No turn worktree is active; refusing live-tree run under edit_policy: worktree.".to_string());
     }
     let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
-    Ok(map_cwd_to_tree(&canonical_project, &tree, cwd))
+    Ok(map_cwd_to_tree(&canonical_project, &tree, &chosen(ctx), cwd))
 }
 
 /// The diff of the turn worktree for the judge verdict and the one approval.
@@ -295,6 +306,53 @@ mod tests {
         assert!(!empty.exists());
         let branches = std::process::Command::new("git").arg("-C").arg(&dir).args(["branch", "--list", "agent/turn-sess-2"]).output().unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run of 25.12.: the chosen folder lay inside a larger repository that ignores it, and held checkouts of its own.
+    /// Every write went into an empty copy of the larger repository.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_folder_and_a_nested_checkout_are_edited_in_place() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("penelope-isolated-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("part/src")).unwrap();
+        std::fs::create_dir_all(dir.join("private/app")).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let git = |at: &Path, args: &[&str]| { std::process::Command::new("git").arg("-C").arg(at).args(args).output().unwrap(); };
+        let start = |at: &Path| { git(at, &["init", "-q"]); git(at, &["config", "user.email", "t@example.org"]); git(at, &["config", "user.name", "T"]); };
+        start(&dir);
+        std::fs::write(dir.join(".gitignore"), "private/\n.penelope/\n").unwrap();
+        std::fs::write(dir.join("part/src/a.txt"), "live\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "a"]);
+        start(&dir.join("private/app"));
+        std::fs::write(dir.join("private/app/b.txt"), "live\n").unwrap();
+        git(&dir.join("private/app"), &["add", "."]);
+        git(&dir.join("private/app"), &["commit", "-q", "-m", "b"]);
+        let of = |folder: &str| {
+            let mut c = crate::config::load(&crate::config::project_state(&dir.join(folder)));
+            c.cfg["edit_policy"] = json!("worktree");
+            c
+        };
+        assert!(!possible(&of("private")), "the larger repository ignores this folder");
+        assert!(!possible(&of("new")), "no commit holds this folder yet");
+        assert!(possible(&of("private/app")) && possible(&of("part")) && possible(&of("")));
+
+        // A chosen subfolder stays the starting point inside the worktree.
+        let part = of("part");
+        let tree = ensure(&part, Some("s")).unwrap();
+        assert_eq!(redirect_cwd(&part, Some("s"), "").unwrap(), tree.join("part").display().to_string());
+        assert_eq!(redirect_cwd(&part, Some("s"), "src").unwrap(), tree.join("part/src").display().to_string());
+
+        // A checkout inside the project is another repository: its files keep their place.
+        let whole = of("");
+        let app = dir.join("private/app").display().to_string();
+        let file = dir.join("private/app/docs/new.md").display().to_string();
+        assert_eq!(redirect_cwd(&whole, Some("s"), &app).unwrap(), app);
+        assert_eq!(redirect_path(&whole, Some("s"), &file, "").unwrap(), (file, tree.display().to_string()));
+        let own = dir.join("part/src/a.txt").display().to_string();
+        assert_eq!(redirect_path(&whole, Some("s"), &own, "").unwrap().0, tree.join("part/src/a.txt").display().to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

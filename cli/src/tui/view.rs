@@ -899,14 +899,17 @@ fn context_rows(app: &App, width: usize) -> Vec<Row> {
 
 fn token_rows(app: &App) -> Vec<Row> {
     let model = app.ctx.cfg["main"]["model"].as_str().unwrap_or("").to_string();
-    let euro = |tin: u64, tout: u64| match penelope_core::cost::euro_for(&app.ctx, &model, tin, tout) {
-        Some(e) => format!("{:.3} EUR", e),
-        None => "unpriced".to_string(),
+    let row = |tin: u64, tout: u64, cached: u64| {
+        let euro = match penelope_core::cost::euro_for(&app.ctx, &model, 1, 1) {
+            Some(_) => format!("{:.3} EUR", penelope_core::cost::euro_for_cached(&app.ctx, &model, tin, tout, cached)),
+            None => "unpriced".to_string(),
+        };
+        if cached > 0 { format!("{} + {} cached · {}", num(tin + tout), num(cached), euro) } else { format!("{} · {}", num(tin + tout), euro) }
     };
     let last = (app.tokens.0.saturating_sub(app.turn_base.0), app.tokens.1.saturating_sub(app.turn_base.1));
     vec![
-        ("session".into(), format!("{} · {}", num(app.tokens.0 + app.tokens.1), euro(app.tokens.0, app.tokens.1)), SEA),
-        ("last turn".into(), format!("{} · {}", num(last.0 + last.1), euro(last.0, last.1)), SEA),
+        ("session".into(), row(app.tokens.0, app.tokens.1, app.cached.0), SEA),
+        ("last turn".into(), row(last.0, last.1, app.cached.0.saturating_sub(app.cached.1)), SEA),
     ]
 }
 

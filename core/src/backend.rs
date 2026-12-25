@@ -953,9 +953,20 @@ pub struct Chat {
     compacted: Option<crate::compact::Mark>,
 }
 
-/// The messages of a turn that the person stopped, cut so that no tool call is left without its result, plus a
-/// closing line of the agent. None when the turn holds no message of the person.
-fn stopped_turn(partial: &mut Vec<Value>, kind: &str) -> Option<Vec<Value>> {
+const PERSON_STOPPED: &str = "The person stopped this turn";
+const CONNECTION_BROKE: &str = "The connection to the model broke and ended this turn";
+
+/// Why a turn ended early although its messages are sound: the person, a limit, or the connection. Any other error may
+/// come from the messages themselves (too long, refused), and keeping those would fail every later turn as well.
+fn cut_short(error: &str) -> Option<&'static str> {
+    if error == "stopped" { return Some(PERSON_STOPPED); }
+    if error.starts_with("BUDGET:") { return Some("A spending limit ended this turn"); }
+    crate::llm::is_transient_transport(error).then_some(CONNECTION_BROKE)
+}
+
+/// The messages of a turn that ended early, cut so that no tool call is left without its result, plus a
+/// closing line of the agent that says `why` it ended. None when the turn holds no message of the person.
+fn stopped_turn(partial: &mut Vec<Value>, kind: &str, why: &str) -> Option<Vec<Value>> {
     let result_message = |m: &Value| m["role"] == "tool" || (m["role"] == "user" && !crate::compact::starts_turn(m));
     while partial.len() > 1 {
         let last = partial.last().unwrap();
@@ -969,7 +980,12 @@ fn stopped_turn(partial: &mut Vec<Value>, kind: &str) -> Option<Vec<Value>> {
         return None;
     }
     let mut kept = std::mem::take(partial);
-    let said = "(The person stopped this turn before the answer was finished. The tool calls above did run and their changes stay. Go on from there when asked.)";
+    if why == CONNECTION_BROKE && !kept.iter().any(result_message) {
+        *partial = kept;
+        return None;          // no tool round finished: the request is sent again as a whole
+    }
+    let ran = if kept.iter().any(result_message) { " The tool calls above did run and their changes stay." } else { "" };
+    let said = format!("({} before the answer was finished.{} Go on from there when asked.)", why, ran);
     kept.push(if kind == "anthropic" { json!({"role": "assistant", "content": [{"type": "text", "text": said}]}) } else { json!({"role": "assistant", "content": said}) });
     Some(kept)
 }
@@ -1300,7 +1316,18 @@ impl Chat {
             return Err(format!("The main model is {} 1, one of the Laertes families. It is in training and cannot answer yet. \
 Choose a hosted model: penelope provider use NAME --role main.", family));
         }
-        let eur_base = *self.eur_base.get_or_insert_with(|| crate::cost::spent_here(ctx));
+        // The limit of a chat counts the whole chat, also what it spent before this program started.
+        let eur_base = match self.eur_base {
+            Some(base) => base,
+            None => {
+                let stored = self.session.as_deref().and_then(|id| crate::sessions::all(ctx).into_iter().find(|s| s["id"].as_str() == Some(id)));
+                if let Some(s) = stored.as_ref().filter(|_| crate::ask::main_turn_here()) {
+                    crate::cost::set_chat_limit(&crate::ask::origin(), s["limit_eur"].as_f64());
+                }
+                crate::cost::spent_here(ctx) - stored.as_ref().and_then(|s| s["eur"].as_f64()).unwrap_or(0.0)
+            }
+        };
+        self.eur_base = Some(eur_base);
         let eur_turn_start = crate::cost::spent_here(ctx);
         let used_before = (self.input_tokens, self.cached_tokens, self.output_tokens);
         if let Some(stop) = crate::cost::budget_stop(ctx, 0.0, eur_base) {
@@ -1652,6 +1679,9 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 crate::modes::bind_caller(ctx, &self.route.id, id);
                 crate::suggest::bind(ctx, &self.route.id, id);
                 let _ = crate::sessions::set_usage(ctx, id, self.context_tokens, self.cached());
+                if let Some(limit) = crate::cost::chat_limit(&crate::ask::origin()).filter(|_| crate::ask::main_turn_here()) {
+                    let _ = crate::sessions::set_limit(ctx, id, Some(limit));          // set before the chat had an id
+                }
                 if self.screen_used {
                     let _ = crate::sessions::set_flag(ctx, id, "screen_used");
                 }
@@ -2506,7 +2536,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         self.read_cache = read_cache.into_inner();
         self.screen_used |= screen_called.get();
         self.gate_taint = crate::gates::snapshot().map(|t| t.source);
-        self.input_tokens += usage.tokens_in;
+        self.input_tokens += usage.tokens_in.saturating_sub(usage.cached);          // new input only, as the claude command counts it
         self.cached_tokens += usage.cached;
         self.output_tokens += usage.tokens_out;
         self.context_tokens = usage.max_in;
@@ -2514,10 +2544,10 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if out.is_err() {
             let mut partial = self.history.split_off(before);          // a failed turn leaves no half exchange behind
             let id = self.session.get_or_insert_with(crate::sessions::new_id).clone();
-            if matches!(&out, Err(e) if e == "stopped") {
-                // The person stopped the turn: the request and the tool rounds that finished stay, so "continue" has
-                // something to continue. The files the tools changed are changed either way.
-                if let Some(kept) = stopped_turn(&mut partial, &kind) {
+            if let Some(why) = out.as_ref().err().and_then(|e| cut_short(e)) {
+                // The person, a limit or a broken connection ended the turn: the request and the tool rounds that finished
+                // stay, so "continue" has something to continue. The files the tools changed are changed either way.
+                if let Some(kept) = stopped_turn(&mut partial, &kind, why) {
                     self.history.extend(kept);
                     crate::sessions::save_history(ctx, &id, &kind, m["model"].as_str().unwrap_or(""), &self.history);
                     return out;
@@ -3721,7 +3751,7 @@ done
         let answer = chat.turn_with(&ctx, "What does note.txt say?", "", &mut collect(&mut events)).unwrap();
         assert_eq!(answer, "The note says hello.");
         assert!(names(&events).starts_with("text I will read the note. | start read note.txt | end true "), "{}", names(&events));
-        assert_eq!((chat.input_tokens, chat.output_tokens), (240, 39));
+        assert_eq!((chat.input_tokens, chat.cached_tokens, chat.output_tokens), (230, 10, 39), "input counts new tokens, cache reads stand apart");
         {
             let seen = seen.lock().unwrap();
             assert_eq!((seen.len(), seen[0].path.as_str()), (2, "/v1/messages"));
@@ -3977,9 +4007,10 @@ done
         ctx.cfg["session_budget_eur"] = json!(1.0);                                      // 400,000 tokens in cost 1.2 EUR
         let mut chat = Chat::new();
         let err = chat.turn_with(&ctx, "first request please answer", "", &mut |_| {}).unwrap_err();
-        assert!(err.starts_with("BUDGET: the session budget") && err.contains("session_budget_eur"), "{}", err);
+        assert!(err.starts_with("BUDGET: the limit of this chat") && err.contains("session_budget_eur"), "{}", err);
         assert_eq!(seen.lock().unwrap().len(), 1, "the loop went on after the budget was crossed");
-        assert!(chat.history().is_empty(), "a stopped turn leaves no half exchange");
+        let kept = Value::Array(chat.history().to_vec()).to_string();
+        assert!(kept.contains("first request please answer") && !kept.contains("call_1"), "the request stays for the next message, a call without its result does not: {}", kept);
         let booked = crate::sessions::all(&ctx);
         assert!(booked.len() == 1 && booked[0]["in"].as_u64().unwrap() >= 400_000 && booked[0]["eur"].as_f64().unwrap() > 1.0, "the cost of the failed turn is on the session: {:?}", booked);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4352,6 +4383,38 @@ done
         assert_eq!(chat.turn_with(&ctx, "continue", "", &mut |_| {}).unwrap(), "continued after the stop");
         let sent = seen.lock().unwrap()[1].body["messages"].to_string();
         assert!(sent.contains("list the folder and then fix the bug") && sent.contains("marker-file.txt") && sent.contains("continue"), "{}", sent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_that_the_limit_ends_goes_on_after_the_limit_is_raised() {
+        let call = |id: &str, tokens: u64| (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": "plan", "arguments": "{}"}}]}}], "usage": {"prompt_tokens": tokens, "completion_tokens": 10}}).to_string());
+        let (address, seen) = crate::llm::fake::serve(vec![call("call_1", 10), call("call_2", 1_000_000), answer("went on", 10)]);
+        let (mut ctx, dir) = api_ctx("limitgoeson", &address);
+        let model = ctx.cfg["main"]["model"].as_str().unwrap().to_string();
+        ctx.cfg["prices"] = json!({model: [1.0, 1.0]});
+        let run = format!("limit-goes-on-{}", std::process::id());
+        crate::ask::with_origin(&run, || {
+            crate::cost::set_chat_limit(&run, Some(0.5));
+            let mut chat = Chat::new();
+            let err = chat.turn_with(&ctx, "build the whole plan", "", &mut |_| {}).unwrap_err();
+            assert!(err.starts_with("BUDGET: the limit of this chat"), "{}", err);
+            let kept = Value::Array(chat.history().to_vec()).to_string();
+            assert!(kept.contains("build the whole plan") && kept.contains("call_1") && !kept.contains("call_2") && kept.contains("A spending limit ended this turn"), "{}", kept);
+            let id = chat.session.clone().unwrap();
+            let entry = crate::sessions::all(&ctx).into_iter().find(|s| s["id"] == json!(id)).unwrap();
+            assert_eq!(entry["limit_eur"], json!(0.5), "the limit is stored with the chat");
+            // After a restart the chat knows its limit and what it spent; a higher limit lets it go on.
+            crate::cost::set_chat_limit(&run, None);
+            let mut again = Chat::resume(&ctx, &entry);
+            assert!(again.turn_with(&ctx, "continue", "", &mut |_| {}).unwrap_err().starts_with("BUDGET:"));
+            assert_eq!(seen.lock().unwrap().len(), 2, "no call to the model over the limit");
+            crate::cost::set_chat_limit(&run, Some(0.0));
+            assert_eq!(again.turn_with(&ctx, "continue", "", &mut |_| {}).unwrap(), "went on");
+            assert!(seen.lock().unwrap()[2].body["messages"].to_string().contains("build the whole plan"));
+            crate::cost::set_chat_limit(&run, None);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

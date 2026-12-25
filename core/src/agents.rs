@@ -2370,7 +2370,7 @@ Keep your report concise (at most 15 short lines): answer first, then facts and 
         let call = &unwrapped;
         let run = || crate::tools::dispatch_retry(ctx, step.role, &call.name, &call.args);
         // `tool_describe` is answered from the full list; an indexed tool called without it is checked against its schema.
-        sink.borrow_mut().tool_start(&call.id, &call.name, &call.args.to_string().chars().take(200).collect::<String>());
+        sink.borrow_mut().tool_start(&call.id, &call.name, &call.args.to_string().chars().take(1000).collect::<String>());          // a cut JSON text cannot be read
         let result = match lazy.as_mut() {
             Some(l) => l.call(ctx, &call.name, &call.args, run),
             None => run(),

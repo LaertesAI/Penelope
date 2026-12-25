@@ -495,6 +495,17 @@ fn known_aliases(key: &str) -> &'static [&'static str] {
     }
 }
 
+/// The action of the `screen` tool that a model means by the name another browser tool uses. Only names with one
+/// meaning: a look, or a page to open.
+pub(crate) fn screen_synonym(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "screenshot" | "take_screenshot" | "capture" | "look" => Some("snapshot"),
+        "navigate" | "goto" | "go_to" | "visit" => Some("open"),
+        "press" | "press_key" => Some("key"),
+        _ => None,
+    }
+}
+
 /// Typestate-Eurykleia (Paper 106): deterministic, lossless, zero-roundtrip argument repair.
 /// Repairs only 100% unambiguous cases:
 /// - Exact scalar coercion (`"42"` -> `42`, `42.0` -> `42`, `"3.14"` -> `3.14`, `"true"` -> `true`)
@@ -714,6 +725,9 @@ fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<Stri
                     log.push(format!("{}: enum-synonym '{}'->'{}'", path, s, fixed));
                     *value = json!(fixed);
                 }
+            } else if let Some(fixed) = screen_synonym(s).filter(|f| list.iter().any(|v| v.as_str() == Some(*f)) && list.iter().any(|v| v.as_str() == Some("zoom_dirty"))) {
+                log.push(format!("{}: enum-synonym '{}'->'{}'", path, s, fixed));
+                *value = json!(fixed);
             }
         }
     }

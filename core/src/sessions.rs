@@ -53,7 +53,10 @@ fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
     }
     // A file that is no UTF-8 is no list either; it is kept like any other unreadable list.
     match serde_json::from_slice::<Vec<Value>>(&bytes) {
-        Ok(list) => Ok(list),
+        Ok(mut list) => {
+            list.iter_mut().for_each(count_new_input);
+            Ok(list)
+        }
         Err(e) => {
             let bak = ctx.root.join("sessions.json.bak");
             let _ = fs::write(&bak, &bytes);
@@ -61,6 +64,19 @@ fn load_checked(ctx: &Ctx) -> Result<Vec<Value>, String> {
                         e, bak.display()))
         }
     }
+}
+
+/// `in` counts new input, `cached` the cache reads. Until 25.12.2026 `in` held both for every provider but the claude
+/// command, so one session showed 12.6 million tokens in one place and 0.2 million in the other. An entry of that time
+/// has no `in_new`; it held both when `in` is at least as large as `cached`. Chats of the claude command (their ids do
+/// not start with `api-`) always counted apart.
+fn count_new_input(entry: &mut Value) {
+    if entry["in_new"] == json!(true) || !entry.is_object() { return; }
+    let endpoint = entry["id"].as_str().is_some_and(|id| id.starts_with("api-"));
+    if let (Some(all), Some(cached)) = (entry["in"].as_u64(), entry["cached"].as_u64()) {
+        if endpoint && cached > 0 && all >= cached { entry["in"] = json!(all - cached); }
+    }
+    entry["in_new"] = json!(true);
 }
 
 fn load(ctx: &Ctx) -> Vec<Value> {
@@ -76,6 +92,7 @@ fn update(ctx: &Ctx, f: impl FnOnce(&mut Vec<Value>) -> bool) -> Result<(), Stri
     if !f(&mut all) {
         return Ok(());
     }
+    all.iter_mut().filter(|s| s.is_object()).for_each(|s| s["in_new"] = json!(true));
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
     crate::fslock::write_atomic(&ctx.root.join("sessions.json"), text.as_bytes()).map_err(|e| format!("cannot write sessions.json: {}", e))
 }
@@ -228,6 +245,14 @@ pub fn set_usage(ctx: &Ctx, id: &str, context: u64, cached: Option<u64>) -> Resu
             Some(n) => entry["cached"] = json!(n),
             None => entry["cached_unknown"] = json!(true),
         }
+    })
+}
+
+/// The limit `/limit` set for one conversation. 0 is "no limit here", None takes the entry back to the setting.
+pub fn set_limit(ctx: &Ctx, id: &str, eur: Option<f64>) -> Result<(), String> {
+    change(ctx, id, |entry| match eur {
+        Some(v) => entry["limit_eur"] = json!(v),
+        None => { if let Some(map) = entry.as_object_mut() { map.remove("limit_eur"); } }
     })
 }
 
@@ -805,6 +830,25 @@ mod tests {
     fn parents(ctx: &Ctx) -> std::collections::BTreeMap<String, String> {
         list_json(ctx, false)["sessions"].as_array().unwrap().iter()
             .map(|r| (r["id"].as_str().unwrap().to_string(), r["parent"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn an_old_entry_with_the_cache_in_its_input_shows_new_input_once() {
+        let dir = std::env::temp_dir().join(format!("penelope-sessions-new-input-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx { root: dir.clone(), cfg: crate::config::default_config() };
+        fs::write(dir.join("sessions.json"), json!([
+            {"id": "api-deepseek", "started": 1, "in": 12_614_491, "cached": 12_436_928, "out": 68_039},
+            {"id": "claude", "started": 2, "in": 20_000, "cached": 15_000, "out": 10},
+        ]).to_string()).unwrap();
+        let of = |id: &str| all(&ctx).into_iter().find(|s| s["id"] == id).unwrap()["in"].as_u64().unwrap();
+        assert_eq!((of("api-deepseek"), of("claude")), (177_563, 20_000));
+        // A write keeps the corrected number, and a new entry with little cache is left alone.
+        record(&ctx, "api-fresh", "a task", 1, (50_000, 5)).unwrap();
+        set_usage(&ctx, "api-fresh", 0, Some(20_000)).unwrap();
+        assert_eq!((of("api-deepseek"), of("claude"), of("api-fresh")), (177_563, 20_000, 50_000));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
