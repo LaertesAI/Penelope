@@ -643,7 +643,11 @@ mod tests {
         let prog = dir.join("sh");
         std::fs::copy("/bin/sh", &prog).unwrap();
         // The copy must run before anything is replaced; this separates a broken copy from a broken /proc start.
-        let copy = Command::new(&prog).arg0("sh").args(["-c", "exit 0"]).output().unwrap();
+        // Another test that starts a program while the copy is open for writing holds it for a moment ("Text file busy").
+        let copy = (0..200).find_map(|_| match Command::new(&prog).arg0("sh").args(["-c", "exit 0"]).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => { std::thread::sleep(std::time::Duration::from_millis(10)); None }
+            done => Some(done.unwrap()),
+        }).expect("the copy stayed busy for 2 s");
         assert!(copy.status.success(), "the copied shell does not start: {:?} {}", copy.status, String::from_utf8_lossy(&copy.stderr));
         let mut child = Command::new(&prog).arg0("sh").args(["-c", "sleep 20; sleep 20"]).spawn().unwrap();
         // Under a loaded parallel test run the entry may still name the test program for a moment: wait for the exec.
