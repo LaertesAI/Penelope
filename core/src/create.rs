@@ -127,6 +127,8 @@ fn target_dir(ctx: &Ctx, kind: Kind, name: &str) -> PathBuf {
 pub struct PluginParts {
     pub skill: bool,
     pub mcp: bool,
+    /// `mod new --look`: a theme mod instead of a mod with code.
+    pub look: bool,
 }
 
 fn pretty(value: &Value) -> String {
@@ -150,6 +152,12 @@ rl.on('line', (line) => {
 });
 "#;
 
+const MOD_MAIN: &str = r#"// Shows how long the last answer took. `penelope` is the only object a mod has: no page, no files, no network.
+penelope.on("answer_end", ({ ok, ms }) => {
+  penelope.ui.set("status", { text: (ms / 1000).toFixed(1) + " s", title: ok ? "Last answer" : "Last answer failed" });
+});
+"#;
+
 /// The files of a skeleton as (relative path, text). `dir` is the final folder, for the MCP server's working folder.
 pub fn skeleton(kind: Kind, name: &str, parts: PluginParts, dir: &Path) -> Vec<(String, String)> {
     match kind {
@@ -170,6 +178,13 @@ pub fn skeleton(kind: Kind, name: &str, parts: PluginParts, dir: &Path) -> Vec<(
             }
             files
         }
+        Kind::Mod if !parts.look => vec![
+            (crate::mods::MANIFEST.to_string(), pretty(&json!({
+                "name": name, "version": "1.0.0", "description": format!("The {} mod, written by penelope mod new.", name),
+                "main": "main.js", "permissions": ["events", "ui"]}))),
+            ("main.js".to_string(), MOD_MAIN.to_string()),
+            ("README.md".to_string(), format!("# {}\n\nmain.js runs in a closed worker of Penelope Desktop. Switch the mod on under Einstellungen > Mods; the app shows its rights first, and asks again after every change of a file here. Events, places, API and rights: docs/MODS.md.\n", name)),
+        ],
         Kind::Mod => vec![
             (crate::mods::MANIFEST.to_string(), pretty(&json!({
                 "name": name, "version": "1.0.0", "description": format!("The {} mod, written by penelope mod new.", name),
@@ -196,6 +211,7 @@ pub fn new_cli(ctx: &Ctx, kind: Kind, args: &[String]) -> Result<String, String>
         match arg.as_str() {
             "--skill" if kind == Kind::Plugin => parts.skill = true,
             "--mcp" if kind == Kind::Plugin => parts.mcp = true,
+            "--look" if kind == Kind::Mod => parts.look = true,
             flag if flag.starts_with("--") => return Err(format!("NOT created. {} is no setting of {} new.", flag, kind.word())),
             other if name.is_empty() => name = other.to_string(),
             other => return Err(format!("NOT created. {} is one word too many; the name is {}.", other, name)),
@@ -203,7 +219,7 @@ pub fn new_cli(ctx: &Ctx, kind: Kind, args: &[String]) -> Result<String, String>
     }
     let usage = match kind {
         Kind::Plugin => "penelope plugin new NAME [--skill] [--mcp]",
-        Kind::Mod => "penelope mod new NAME",
+        Kind::Mod => "penelope mod new NAME [--look]",
         Kind::App => "penelope app new NAME",
         Kind::Factory => return Err("NOT created. A factory needs a base profile: penelope factory new NAME --profile P --every 3h".to_string()),
     };
@@ -233,7 +249,8 @@ pub fn new_cli(ctx: &Ctx, kind: Kind, args: &[String]) -> Result<String, String>
     let lines = result?;
     let next = match kind {
         Kind::Plugin => format!("penelope plugin add {}   (its MCP tools stay denied until penelope plugin allow {})", crate::files::show(&target), name),
-        Kind::Mod => format!("/mod on {}", name),
+        Kind::Mod if parts.look => format!("/mod on {}", name),
+        Kind::Mod => format!("switch {} on in Penelope Desktop: Einstellungen > Mods", name),
         Kind::App => format!("/app on {}", name),
         Kind::Factory => String::new(),
     };
@@ -451,7 +468,7 @@ fn inspect_dir(kind: Kind, name: &str, stage: &Path) -> Result<Vec<String>, Stri
                 Value::Object(o) => !o.is_empty(),
                 _ => false,
             };
-            if !["theme", "picture", "layout", "keys", "startup", "ui"].iter().any(|k| says(k)) {
+            if !["theme", "picture", "layout", "keys", "startup", "ui", "main"].iter().any(|k| says(k)) {
                 return Err("NOT created. The mod manifest changes nothing: it has no theme, picture, layout, keys, startup or ui. Say what the mod changes.".to_string());
             }
             if let Some(css) = &m.ui.css {
@@ -988,8 +1005,8 @@ mod tests {
     #[test]
     fn every_skeleton_parses_and_passes_the_local_check() {
         let (ctx, dir) = ctx();
-        for (kind, name, parts) in [(Kind::Plugin, "plain", PluginParts::default()), (Kind::Plugin, "withskill", PluginParts { skill: true, mcp: false }),
-                                    (Kind::Plugin, "withmcp", PluginParts { skill: true, mcp: true }), (Kind::Mod, "calm", PluginParts::default()),
+        for (kind, name, parts) in [(Kind::Plugin, "plain", PluginParts::default()), (Kind::Plugin, "withskill", PluginParts { skill: true, mcp: false, look: false }),
+                                    (Kind::Plugin, "withmcp", PluginParts { skill: true, mcp: true, look: false }), (Kind::Mod, "calm", PluginParts::default()),
                                     (Kind::App, "tiny", PluginParts::default())] {
             let stage = dir.join("skel").join(name);
             write_files(&stage, &skeleton(kind, name, parts, &stage)).unwrap();
@@ -1003,8 +1020,10 @@ mod tests {
         assert!(crate::plugins::load(&ctx)["plugins"].as_array().unwrap().is_empty(), "plugin new registered the plugin");
         assert!(crate::plugins::add(&ctx, &ctx.root.join("plugins/demo").to_string_lossy()).starts_with("plugin demo registered"));
         let said = new_cli(&ctx, Kind::Mod, &["calm".to_string()]).unwrap();
-        assert!(said.contains("next: /mod on calm"), "{}", said);
-        assert!(crate::mods::open(&ctx, "calm").is_ok());
+        assert!(said.contains("next: switch calm on") && said.contains("main.js"), "{}", said);
+        assert_eq!(crate::mods::open(&ctx, "calm").unwrap().main.as_deref(), Some("main.js"));
+        let said = new_cli(&ctx, Kind::Mod, &["dim".to_string(), "--look".to_string()]).unwrap();
+        assert!(said.contains("next: /mod on dim"), "{}", said);
         let said = new_cli(&ctx, Kind::App, &["tiny".to_string()]).unwrap();
         assert!(said.contains("next: /app on tiny"), "{}", said);
         assert_eq!(crate::apps::find(&ctx, "tiny").map(|a| a.name), Some("tiny".to_string()));
