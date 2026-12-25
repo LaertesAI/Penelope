@@ -224,6 +224,20 @@ fn session_has(ctx: &Ctx, key: &str) -> bool {
     !id.is_empty() && read_grants(ctx)[&id]["keys"].as_array().map(|a| a.iter().any(|k| k.as_str() == Some(key))).unwrap_or(false)
 }
 
+/// The keys with this prefix that the person said yes to in this chat, without the prefix and sorted.
+pub fn session_keys(ctx: &Ctx, prefix: &str) -> Vec<String> {
+    let id = session_id(ctx);
+    let mut out: Vec<String> = YES.lock().ok().and_then(|s| s.as_ref().map(|set| {
+        set.iter().filter(|(o, _)| *o == Owner::Chat(id.clone())).filter_map(|(_, k)| k.strip_prefix(prefix).map(str::to_string)).collect()
+    })).unwrap_or_default();
+    if !id.is_empty() {
+        out.extend(read_grants(ctx)[&id]["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()?.strip_prefix(prefix).map(str::to_string)));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// True when this process wrote `allow` for the field that asks and this chat's copy of the settings is older. The file
 /// must still say allow, since another process or an editor can take it back. The layers of a profile or a parent
 /// process still narrow.

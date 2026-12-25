@@ -268,6 +268,8 @@ penelope price MODEL IN OUT   set a price in dollars per million tokens
 penelope tools                every tool with its arguments and the roles that may call it
 penelope screen tools         the tools ScreenCodec really offers
 penelope screen demo URL      open a page and read it as text in one process
+penelope screen hosts [add|remove HOST]
+                              the websites the browser may open (* for every public one); a new one is asked for
 penelope screen ACTION JSON   one ScreenCodec action, for example snapshot
 penelope screen desktop-click TEXT
                               capture the real screen, click the element whose text matches TEXT, capture again
@@ -619,6 +621,19 @@ fn main() {
                 std::process::exit(2);
             } else if action == "status" {
                 println!("{}", cursor::status_text());
+            } else if action == "hosts" {
+                let entry = args.get(3).cloned().unwrap_or_default();
+                let done = match args.get(2).map(String::as_str) {
+                    None | Some("list") => Ok(webhosts::entries(&ctx).join(",")),
+                    Some("add") => webhosts::add(&ctx, &entry),
+                    Some("remove") => webhosts::remove(&ctx, &entry),
+                    Some(_) => Err("usage: penelope screen hosts [list | add HOST | remove HOST]   (HOST: example.org, *.example.org, or * for every public website)".to_string()),
+                };
+                match done {
+                    Ok(list) if list.is_empty() => println!("no websites yet; the browser asks for each new one"),
+                    Ok(list) => println!("{}", list.replace(',', "\n")),
+                    Err(e) => { loom::warn(&e); std::process::exit(2); }
+                }
             } else if action == "launch" {
                 let program = args[2..].join(" ");
                 match screen::tool(&ctx, &serde_json::json!({"action": "launch", "program": program})) {

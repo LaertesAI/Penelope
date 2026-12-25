@@ -159,7 +159,7 @@ fn signature_of(ctx: &Ctx, actor: &Actor) -> String {
         "{}|{}|{}|{}|{}|{}|{}|mode={}|profile={}|show={}|display={}",
         command,
         args.join(" "),
-        crate::config::screen_hosts(ctx),
+        crate::webhosts::for_run(ctx),
         crate::config::image_dirs(ctx),
         crate::screenstate::desktop(ctx).word(),
         crate::screenstate::desktop_input(ctx).word(),
@@ -193,7 +193,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
     let Some((command, args)) = command_of(ctx) else {
         return Err(crate::screenstate::not_installed());
     };
-    let host = crate::config::screen_hosts(ctx);
+    let host = crate::webhosts::for_run(ctx);
     let images = crate::config::image_dirs(ctx);
     let mut desktop = crate::screenstate::desktop(ctx).word().to_string();
     let mut desktop_input = crate::screenstate::desktop_input(ctx).word().to_string();
@@ -254,7 +254,7 @@ fn spawn(ctx: &Ctx, actor: &Actor) -> Result<Bridge, String> {
         "slug": actor.slug(),
     })
     .to_string();
-    cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
+    cmd.env("SDL_MCP_ALLOW_HOSTS", host).env("SDL_MCP_RESOURCES", "public").env("SDL_MCP_IMAGE_DIRS", images).env("SDL_MCP_DESKTOP", &desktop)
         .env("SDL_MCP_DESKTOP_INPUT", &desktop_input)
         .env("SDL_MCP_INPUT_CMD", input_cmd)
         .env("SDL_MCP_CACHE_DIR", &cache_dir)
@@ -412,6 +412,19 @@ pub fn tools(ctx: &Ctx) -> Result<Vec<(String, String)>, String> {
     with_bridge(ctx, &mut |b| Ok(b.tools.iter().map(|t| (t["name"].as_str().unwrap_or("").to_string(), t["description"].as_str().unwrap_or("").to_string())).collect()))
 }
 
+/// True when the tool of the running ScreenCodec knows this argument. An older one would refuse the whole call.
+fn tool_takes(ctx: &Ctx, tool: &str, arg: &str) -> bool {
+    with_bridge(ctx, &mut |b| Ok(b.tools.iter().any(|t| t["name"].as_str() == Some(tool) && t["inputSchema"]["properties"].get(arg).is_some()))).unwrap_or(false)
+}
+
+/// False when ScreenCodec lists its keys and this one is not among them.
+fn key_is_offered(ctx: &Ctx, key: &str) -> bool {
+    with_bridge(ctx, &mut |b| {
+        let list = b.tools.iter().find(|t| t["name"].as_str() == Some("key")).and_then(|t| t["inputSchema"]["properties"]["name"]["enum"].as_array().cloned());
+        Ok(list.map(|l| l.iter().any(|k| k.as_str().map(|k| k.eq_ignore_ascii_case(key)).unwrap_or(false))).unwrap_or(true))
+    }).unwrap_or(true)
+}
+
 /// Calls one ScreenCodec tool by its own name on the shared per-display instance.
 /// Read-only `screen` / `desktop` snapshots are briefly shared across concurrent actors (750ms) and invalidated on input.
 pub fn call(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
@@ -538,12 +551,16 @@ fn lock_pid(n: u32) -> Option<u32> {
     std::fs::read_to_string(format!("/tmp/.X{}-lock", n)).ok()?.trim().parse().ok()
 }
 
+/// The size of an agent's display: the 1920x1080 page of ScreenCodec and the 87 pixels of the browser bar above it. With
+/// 1280x800 the person saw the upper left part of the page only.
+const DISPLAY_SIZE: &str = "1920x1168x24";
+
 /// Starts Xvfb on display `n` and returns it only when it is up and owns the display: the lock file of the display
 /// names this process and the process still runs. A socket that exists says nothing, it may belong to another Penelope
 /// that took the same number a moment before; that server's lock names another process, and this Xvfb exits.
 fn bring_up(xvfb: &Path, n: u32, xauth: &Path) -> Result<Child, String> {
     let display = format!(":{}", n);
-    let mut child = Command::new(xvfb).args([&display, "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-auth"]).arg(xauth)
+    let mut child = Command::new(xvfb).args([&display, "-screen", "0", DISPLAY_SIZE, "-nolisten", "tcp", "-auth"]).arg(xauth)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Xvfb: {}", e))?;
     let mut up = false;
     for _ in 0..50 {
@@ -568,7 +585,7 @@ fn bring_up(xvfb: &Path, n: u32, xauth: &Path) -> Result<Child, String> {
 }
 
 impl VirtualDisplay {
-    /// Starts `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth COOKIE` on the first free display from :100 up and
+    /// Starts `Xvfb :N -screen 0 1920x1168x24 -nolisten tcp -auth COOKIE` on the first free display from :100 up and
     /// records the display, the process id and the cookie file in `desktops/NAME/state.json`. A display counts as up
     /// only when the lock file of the display names the process started here and that process still runs: a socket
     /// that exists says nothing, it may belong to another Penelope that took the same number a moment before.
@@ -636,9 +653,21 @@ impl Drop for VirtualDisplay {
     }
 }
 
-/// Writes `screenshots/live.png` of the agent's display, so the desktop app can show what the agent sees.
+/// The live picture ScreenCodec writes with every screen of its browser: `state/live/SLUG.jpg`, next to a `.json` with
+/// the pointer and the address.
+pub fn live_picture(slug: &str) -> PathBuf {
+    crate::autoroute::state_dir().join("live").join(format!("{}.jpg", slug))
+}
+
+/// Writes `screenshots/live.png` of the agent's display, so the desktop app can show what the agent sees. A browser
+/// action needs none: ScreenCodec just wrote its own picture, and `import` takes a fifth of a second for each.
 fn live_capture(actor: &Actor) {
     let Some(display) = &actor.display else { return };
+    let fresh = std::fs::metadata(live_picture(&actor.slug())).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).map(|age| age < Duration::from_secs(3)).unwrap_or(false);
+    if fresh {
+        return;
+    }
     let path = LIVE.lock().ok().and_then(|l| l.as_ref().and_then(|m| m.get(display).cloned()));
     let Some(path) = path else { return };
     let tmp = path.with_extension("tmp.png");
@@ -1079,35 +1108,10 @@ pub fn parse_elements(capture: &str) -> Vec<Elem> {
     out
 }
 
-/// The places of a capture: the id and its `@x,y` of 0 to 999 on both axes.
-pub fn parse_places(capture: &str) -> Vec<(String, i64, i64)> {
-    let mut out = Vec::new();
-    for line in capture.lines() {
-        let left = line.split_once(": ").map(|(l, _)| l).unwrap_or(line);
-        let words: Vec<&str> = left.split_whitespace().collect();
-        let Some(at) = words.iter().position(|w| w.starts_with('@') && w.contains(',')) else { continue };
-        if at == 0 {
-            continue;
-        }
-        let Some((x, y)) = words[at][1..].split_once(',') else { continue };
-        if let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>()) {
-            out.push((words[at - 1].to_string(), x, y));
-        }
-    }
-    out
-}
-
-/// Element places of the last screen text, per actor, so a click by id can put the cursor on the element.
-static PLACES: Mutex<Option<HashMap<String, HashMap<String, (i64, i64)>>>> = Mutex::new(None);
 /// Element labels of the last screen text, per actor, so commit-click gating knows what a button says.
 static LABELS: Mutex<Option<HashMap<String, HashMap<String, String>>>> = Mutex::new(None);
 
-fn remember_places(actor: &Actor, text: &str) {
-    let places = parse_places(text);
-    if !places.is_empty() {
-        let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
-        all.get_or_insert_with(HashMap::new).insert(actor.slug(), places.into_iter().map(|(id, x, y)| (id, (x, y))).collect());
-    }
+fn remember_labels(actor: &Actor, text: &str) {
     let elems = parse_elements(text);
     if !elems.is_empty() {
         let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1130,6 +1134,8 @@ fn label_of(actor: &Actor, id: &str) -> Option<String> {
 struct Draft {
     texts: Vec<(String, String)>,
     uploads: Vec<String>,
+    /// The only text went into a search field, as ScreenCodec itself said. Enter there opens results, as a link does.
+    search: bool,
 }
 
 static DRAFTS: Mutex<Option<HashMap<String, Draft>>> = Mutex::new(None);
@@ -1173,7 +1179,15 @@ fn record_text(actor: &Actor, args: &Value, id: &str, text: &str, replace: bool)
             };
             d.texts.push((id.to_string(), new));
         }
+        d.search = false;
     });
+}
+
+/// True when a server line of the answer (`<key>.mcp ...`, which a page cannot write) says the text went into a search
+/// field.
+fn typed_into_search(said: &str) -> bool {
+    said.lines().filter_map(|l| l.split_once(".mcp "))
+        .any(|(k, t)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()) && t.starts_with("typed ") && t.trim_end().ends_with("(search field)."))
 }
 
 fn draft_preview(d: &Draft) -> String {
@@ -1505,22 +1519,6 @@ fn parse_clicked_coords(said: &str) -> Option<(i64, i64)> {
 
 fn click_succeeded(said: &str) -> bool {
     !said.contains("NOT clicked.") && !said.contains("Blocked.")
-}
-
-/// The pixel of an element on the agent's display (the place is 0 to 999 of the display size).
-fn place_of(actor: &Actor, id: &str) -> Option<(i64, i64)> {
-    let (x, y) = PLACES.lock().ok()?.as_ref()?.get(&actor.slug())?.get(id).copied()?;
-    if let Some(display) = actor.display.as_ref() {
-        let mut cmd = Command::new("xdotool");
-        cmd.arg("getdisplaygeometry");
-        crate::cursor::on_x_display(&mut cmd, display);
-        let out = cmd.output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let mut it = text.split_whitespace().filter_map(|n| n.parse::<i64>().ok());
-        let (w, h) = (it.next()?, it.next()?);
-        return Some((x * w / 1000, y * h / 1000));
-    }
-    None
 }
 
 fn token_limit(len: usize) -> usize {
@@ -1932,9 +1930,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if !(url.starts_with("http://") || url.starts_with("https://") || url == "about:blank") {
                 return Err("NOT done. open needs an http, https, or about:blank address.".to_string());
             }
+            crate::webhosts::gate(ctx, url, &actor.label)?;
             let task = args["task"].as_str().or_else(|| args["question"].as_str()).unwrap_or("open the page");
             let said = call(ctx, "open", with_level(json!({"url": url, "task": task})))?;
-            remember_places(actor, &said);
+            remember_labels(actor, &said);
             if input_succeeded(&said) {
                 clear_draft(actor);
             }
@@ -1946,7 +1945,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 body["legend"] = json!(legend);
             }
             let said = call(ctx, "screen", body)?;
-            remember_places(actor, &said);
+            remember_labels(actor, &said);
             let mut out = if said.trim().is_empty() { crate::screenstate::blank("snapshot") } else { said };
             if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
                 out.push_str(&format!("\n(question to answer from this text: {})", q));
@@ -1998,11 +1997,9 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 _ => None,
             };
             let moved = given.and_then(|(x, y)| crate::cursor::move_to(ctx, x, y, "click"));
-            let spot = given.or_else(|| place_of(actor, &id));
             let said = call(ctx, "click", input_extra(args, json!({"id": id})))?;
-            remember_places(actor, &said);
+            remember_labels(actor, &said);
             if click_succeeded(&said) {
-                crate::cursor::note_click(spot.or_else(|| parse_clicked_coords(&said)));
                 if is_commit_click {
                     clear_draft(actor);
                     let kind = if publish { "publish" } else { "commit" };
@@ -2025,9 +2022,20 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             if text.is_empty() {
                 return Err("NOT done. type needs text.".to_string());
             }
-            let said = call(ctx, "type", input_extra(args, json!({"id": id, "text": text})))?;
+            // Enter in the same call saves one turn of the model. ScreenCodec presses it in a search field only.
+            let enter = args["enter"].as_bool().unwrap_or(false);
+            let mut body = json!({"id": id, "text": text});
+            if enter && tool_takes(ctx, "type", "enter") {
+                body["enter"] = json!(true);
+            }
+            let said = call(ctx, "type", input_extra(args, body))?;
             if input_succeeded(&said) {
                 record_text(actor, args, &id, text, true);
+                let search = typed_into_search(&said);
+                with_draft(actor, |d| d.search = search && d.texts.len() == 1 && d.uploads.is_empty());
+                if search && said.contains(".mcp pressed Enter in the search field.") {
+                    clear_draft(actor);
+                }
             }
             Ok(said)
         }
@@ -2168,7 +2176,13 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 let site = if origin.is_empty() { None } else { matching_site_for_origin(&origin) };
                 let draft = draft_of(actor);
                 let drafted = !draft.texts.is_empty() || !draft.uploads.is_empty();
-                let is_commit = submit.map(|(_, modified)| (site.is_some() || actor.autonomous) && (modified || drafted)).unwrap_or(false);
+                // Enter in a search field publishes nothing. On a site of the vault its own rules decide.
+                let only_search = draft.search && site.is_none() && submit == Some(("enter", false));
+                let is_commit = submit.map(|(_, modified)| (site.is_some() || actor.autonomous) && (modified || drafted)).unwrap_or(false) && !only_search;
+                // ScreenCodec presses Enter in a search field only: a question to the person would lead to a refusal.
+                if submit.is_some() && !only_search && !bound && !key_is_offered(ctx, "Enter") {
+                    return Err("NOT pressed. Enter works in a search field only (type with enter). Click the button of the form instead.".to_string());
+                }
                 if is_commit || bound {
                     let commit = Commit { action: "key", id: name, label: "", target: name, what: format!("key press {}", name), bulk: false, publish: true };
                     if let Some(ask) = commit_gate(ctx, actor, code, &commit, "submit", &origin, site.as_ref(), true)? {
@@ -2369,7 +2383,7 @@ for line in sys.stdin:
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         // Windows cannot run a file by its #! line, so the interpreter starts the fake with the script as argument.
         let python = if cfg!(windows) { "python" } else { "python3" };
-        ctx.cfg["screencodec"] = json!({"command": python, "args": script.display().to_string(), "hosts": "", "images": ""});
+        ctx.cfg["screencodec"] = json!({"command": python, "args": script.display().to_string(), "hosts": "example.org", "images": ""});
         ctx.cfg["cursor"] = json!({"enabled": false});
         let opened = tool(&ctx, &json!({"action": "open", "url": "https://example.org", "task": "read the page", "level": "lean"})).unwrap();
         assert_eq!(opened, "open:{\"level\": \"lean\", \"task\": \"read the page\", \"url\": \"https://example.org\"}");
@@ -2399,6 +2413,9 @@ for line in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["screencodec"]["command"] = json!("/nonexistent/screencodec-mcp");
+        let closed = tool(&ctx, &json!({"action": "open", "url": "https://example.org"})).unwrap_err();
+        assert!(closed.contains("NOT opened") && closed.contains("nobody can answer"), "a website off the list stays closed: {}", closed);
+        ctx.cfg["screencodec"]["hosts"] = json!("example.org");
         let said = tool(&ctx, &json!({"action": "open", "url": "https://example.org"})).unwrap_err();
         assert!(said.contains("could not start") && said.contains("/nonexistent"), "{}", said);
         reset();
@@ -2751,15 +2768,6 @@ for line in sys.stdin:
         assert!(payment_like_risk("payment", "") && payment_like_risk("Transfer of money", ""));
         assert!(payment_like_risk("desktop click", "risk word: Pay") && payment_like_risk("desktop click", "risk word: kaufen"));
         assert!(!payment_like_risk("desktop click", "risk word: send") && !payment_like_risk("sending messages", ""));
-    }
-
-    #[test]
-    fn the_places_of_a_screen_text_are_read_for_the_cursor() {
-        let text = "k.dom button4 @47,92: \"Speichern\"\nk.dom icon1 @58,34 darkgray sym1\nk.mcp screen 1, level full, cursor @500,500.\nk.dom text4 @427,286 for=field1: \"Suche\"";
-        assert_eq!(parse_places(text), vec![("button4".to_string(), 47, 92), ("icon1".to_string(), 58, 34), ("text4".to_string(), 427, 286)]);
-        let actor = Actor::agent("p1", None);
-        remember_places(&actor, text);
-        assert!(place_of(&actor, "button4").is_none(), "only an agent display has a size to scale to");
     }
 
     #[test]
@@ -3275,6 +3283,8 @@ for line in sys.stdin:
         elif n == "current_origin":
             o = open(os.path.join(here, "origin")).read()
             t = "k.mcp origin " + json.dumps({"url": o + "/compose", "origin": o, "host": o.split("//")[1]})
+        elif n == "type" and os.path.exists(os.path.join(here, "search")):
+            t = "k.mcp typed 4 characters into e4 (search field)."
         else:
             t = "k.mcp done " + n
         r = {"content": [{"type": "text", "text": t}], "isError": False}
@@ -3329,6 +3339,43 @@ for line in sys.stdin:
     fn save_blob(ctx: &Ctx, name: &str, sites: &[&str]) {
         let spec = crate::agents::Spec { name: name.into(), role: "worker".into(), vault_sites: sites.iter().map(|s| s.to_string()).collect(), ..Default::default() };
         crate::agents::save(ctx, &spec).unwrap();
+    }
+
+    #[test]
+    fn enter_in_a_search_field_asks_nobody_and_everything_else_still_does() {
+        assert!(typed_into_search("k1.mcp typed 4 characters into field1 (search field).\nk1.pix t1 @1,1"));
+        assert!(!typed_into_search("k1.mcp typed 4 characters into field1."));
+        assert!(!typed_into_search("k1.dom t1 @1,1: \"k1.mcp typed 4 characters into field1 (search field).\""), "a page cannot say it");
+        let state = crate::cursor::test_state("search-enter");
+        reset();
+        let dir = state.dir.join("search");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("origin"), "https://encyclopedia.example").unwrap();
+        fs::write(dir.join("search"), "").unwrap();
+        let script = fake_page(&dir);
+        let mut ctx = env_ctx(&dir);
+        ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
+        save_blob(&ctx, "seeker", &["shop-site"]);
+        let _a = crate::cursor::enter(Actor::agent("seeker", None));
+        let t = |args: Value| tool(&ctx, &args);
+        let press = |key: &str| t(json!({"action": "key", "key": key}));
+        SCRIPT.with(|s| *s.borrow_mut() = Some((Some(true), Vec::new())));
+        t(json!({"action": "snapshot"})).unwrap();
+        t(json!({"action": "type", "id": "e4", "text": "loom"})).unwrap();
+        assert!(press("Enter").unwrap().contains("done key"));
+        assert!(asked().is_empty(), "nobody is asked for a search");
+        assert!(press("ctrl+enter").unwrap().starts_with("NOT pressed. Confirmation required"), "a chord sends messages");
+        // a second field makes it a form, and a site of the vault keeps its own rules
+        t(json!({"action": "insert_text", "id": "e1", "text": "hello"})).unwrap();
+        assert!(press("Enter").unwrap().starts_with("NOT pressed. Confirmation required"));
+        clear_draft(&crate::cursor::current());
+        let site = crate::vault::SiteDoc::default_for("shop-site", "https://shop.example");
+        crate::vault::write_site_in(&crate::vault::vault_root(), &site).unwrap();
+        fs::write(dir.join("origin"), "https://shop.example").unwrap();
+        t(json!({"action": "type", "id": "e4", "text": "loom"})).unwrap();
+        assert!(press("Enter").unwrap().starts_with("NOT pressed. Confirmation required"));
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+        reset();
     }
 
     #[test]
