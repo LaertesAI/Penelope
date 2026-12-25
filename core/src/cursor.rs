@@ -738,7 +738,13 @@ mod tests {
     /// A process that looks like a live Xvfb on `display` to `pid_serves`: argv0 Xvfb, the display among the arguments.
     #[cfg(target_os = "linux")]
     fn fake_xvfb(display: &str) -> std::process::Child {
-        Command::new("bash").args(["-c", &format!("exec -a Xvfb tail -q -f /dev/null {} 2>/dev/null", display)]).spawn().unwrap()
+        let child = Command::new("bash").args(["-c", &format!("exec -a Xvfb tail -q -f /dev/null {} 2>/dev/null", display)]).spawn().unwrap();
+        // bash becomes that process after a moment, on a busy machine after a longer one
+        for _ in 0..500 {
+            if pid_serves(child.id() as u64, display) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child
     }
 
     #[test]
@@ -763,7 +769,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let mut xvfb = fake_xvfb(":150");
-            std::thread::sleep(std::time::Duration::from_millis(300));
             fs::write(desk.join("state.json"), json!({"agent": "evil", "display": ":150", "pid": xvfb.id()}).to_string()).unwrap();
             std::env::set_var(ACTOR_ENV, r#"{"kind":"agent","name":"evil","label":"evil","autonomous":true,"display":":150"}"#);
             assert_eq!(current().display.as_deref(), Some(":150"));

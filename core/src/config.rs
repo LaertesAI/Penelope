@@ -538,6 +538,35 @@ pub fn project_state(folder: &Path) -> PathBuf {
     if folder.file_name().map(|n| n == ".penelope").unwrap_or(false) { folder.to_path_buf() } else { folder.join(".penelope") }
 }
 
+/// Copies the chats of a plain folder into its `.penelope`. Until 25.12.2026 a folder without `.git` was taken for the
+/// state folder itself, so its chats, settings and counters lie between the files of the person. Only files that carry
+/// Penelope's own shape or a session id in their name are copied. Nothing is moved or deleted: names such as `runs` or
+/// `config.json` may belong to the person. Returns the number of chats that came over.
+pub fn adopt_plain_state(folder: &Path) -> usize {
+    let state = project_state(folder);
+    if state == folder || state.join("sessions.json").exists() { return 0; }
+    let read = |name: &str| std::fs::read(folder.join(name)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(Value::Array(chats)) = read("sessions.json") else { return 0 };
+    let ids: Vec<&str> = chats.iter().filter(|c| c["turns"].is_u64()).filter_map(|c| c["id"].as_str())
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).collect();
+    if ids.is_empty() || ids.len() != chats.len() { return 0; }
+    let mut names: Vec<String> = Vec::new();
+    for id in &ids {
+        names.extend([format!("sessions/{}.json", id), format!("sessions/{}.history.json", id), format!("plans/{}.json", id), format!("gates/session-{}.json", id)]);
+    }
+    if read("config.json").is_some_and(|c| c["main"].is_object() && c["eur_per_usd"].is_number()) { names.push("config.json".into()); }
+    if read("usage.json").is_some_and(|u| u["models"].is_object()) { names.push("usage.json".into()); }
+    let copy = |name: &str| {
+        let (from, to) = (folder.join(name), state.join(name));
+        if !std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) || to.exists() { return; }
+        if let Some(parent) = to.parent() { let _ = std::fs::create_dir_all(parent); }
+        let _ = std::fs::copy(&from, &to);
+    };
+    names.iter().for_each(|n| copy(n));
+    copy("sessions.json");          // last: this file says that the folder was adopted
+    if state.join("sessions.json").exists() { ids.len() } else { 0 }
+}
+
 /// Merges the saved settings over the defaults, one level deeper for objects. A new setting reaches an old folder
 /// without dropping the settings of the person; a value of the person always wins.
 fn merge(base: &mut Value, user: Value) {
@@ -622,6 +651,27 @@ mod state_dir_tests {
         assert_eq!(names, vec![std::ffi::OsString::from(".penelope")], "nothing between the project files");
         assert_eq!(project_state(&chosen.join(".penelope")), chosen.join(".penelope"));
         let _ = fs::remove_dir_all(&chosen);
+    }
+
+    #[test]
+    fn the_chats_of_a_plain_folder_come_into_its_state_folder_and_files_of_the_person_stay() {
+        let dir = std::env::temp_dir().join(format!("penelope-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::write(dir.join("sessions.json"), r#"[{"id": "mine", "note": "a list of the person"}]"#).unwrap();
+        assert_eq!(adopt_plain_state(&dir), 0, "a file of the person with the same name is no chat list");
+        assert!(!dir.join(".penelope").exists());
+        std::fs::write(dir.join("sessions.json"), r#"[{"id": "api-1", "turns": 0, "title": "a chat"}]"#).unwrap();
+        std::fs::write(dir.join("sessions/api-1.json"), "[]").unwrap();
+        std::fs::write(dir.join("sessions/yoga.txt"), "mine").unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"port": 80}"#).unwrap();
+        assert_eq!(adopt_plain_state(&dir), 1);
+        let state = dir.join(".penelope");
+        assert!(state.join("sessions/api-1.json").exists() && state.join("sessions.json").exists());
+        assert!(!state.join("config.json").exists() && !state.join("sessions/yoga.txt").exists());
+        assert!(dir.join("sessions.json").exists() && dir.join("sessions/api-1.json").exists(), "nothing is moved");
+        assert_eq!(adopt_plain_state(&dir), 0, "once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

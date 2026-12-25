@@ -516,7 +516,7 @@ pub struct StepSink {
     model: String,
     provider: String,
     started: Instant,
-    pending: HashMap<String, (Instant, String)>,
+    pending: HashMap<String, (Instant, String, String)>,
     text: String,
 }
 
@@ -558,7 +558,7 @@ impl StepSink {
     }
 
     pub fn tool_start(&mut self, id: &str, name: &str, detail: &str) {
-        let new = self.pending.insert(id.to_string(), (Instant::now(), name.to_string())).is_none();
+        let new = self.pending.insert(id.to_string(), (Instant::now(), name.to_string(), detail.to_string())).is_none();
         if let Some(c) = clock() { c.change(0, new as isize); }
         self.line(json!({"type": "step", "id": id, "step": self.step, "role": self.role, "model": self.model,
             "tool": name, "detail": detail, "state": "running", "ms": 0, "summary": ""}));
@@ -567,10 +567,11 @@ impl StepSink {
     pub fn tool_end(&mut self, id: &str, ok: bool, summary: &str) {
         let found = self.pending.remove(id);
         if let Some(c) = clock() { c.change(0, -(found.is_some() as isize)); }
-        let (since, name) = found.unwrap_or_else(|| (self.started, String::new()));
+        // The end line replaces the start line of the same call in a reader, so it says again what the call worked on.
+        let (since, name, detail) = found.unwrap_or_else(|| (self.started, String::new(), String::new()));
         let short: String = summary.chars().take(240).collect();
         self.line(json!({"type": "step", "id": id, "step": self.step, "role": self.role, "model": self.model,
-            "tool": name, "detail": "", "state": if ok { "done" } else { "failed" },
+            "tool": name, "detail": detail, "state": if ok { "done" } else { "failed" },
             "ms": since.elapsed().as_millis() as u64, "summary": short}));
     }
 
@@ -655,7 +656,7 @@ mod tests {
         assert_eq!(v["tokens_in"], json!(120));
         assert_eq!(v["report"], json!("all good"));
         let steps = v["steps"].as_array().unwrap();
-        assert!(steps.iter().any(|s| s["tool"] == json!("read") && s["state"] == json!("done")));
+        assert!(steps.iter().any(|s| s["tool"] == json!("read") && s["state"] == json!("done") && s["detail"] == json!("README.md")), "a finished step still names its file");
         assert!(steps.iter().any(|s| s["id"] == json!("work") && s["state"] == json!("done")));
         assert!(steps.iter().any(|s| s["text"] == json!("Found it.")));
         let _ = fs::remove_dir_all(&dir);

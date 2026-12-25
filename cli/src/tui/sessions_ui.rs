@@ -92,6 +92,7 @@ impl App {
                 self.chat = Some(fresh);
                 self.session_id = None;
                 self.tokens = (0, 0);
+                self.cached = (0, 0);
                 self.turns = 0;
                 self.tool_calls = 0;
                 self.trail.clear();
@@ -251,6 +252,7 @@ impl App {
         if let Some(entry) = sessions::all(&self.ctx).into_iter().find(|e| e["id"].as_str() == Some(id.as_str())) {
             let chat = Chat::resume(&self.ctx, &entry);
             self.tokens = (chat.input_tokens, chat.output_tokens);
+            self.cached = (chat.cached().unwrap_or(0), chat.cached().unwrap_or(0));
             self.turns = chat.turns;
             self.chat = Some(chat);
         }

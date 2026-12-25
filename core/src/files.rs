@@ -2147,11 +2147,11 @@ mod tests {
         let mut ctx = crate::config::load(&dir.join(".penelope"));
         ctx.cfg["_project_dir"] = serde_json::json!(dir.display().to_string());
         let at = |p: &str| dir.join(p).display().to_string();
-        let said = read(&ctx, &at("core/src/audit.rs"), 0, 0, "");
+        let said = read(&ctx, &at("core/src/audit.rs"), 0, 0, "").replace('\\', "/");          // Windows writes its own separator
         assert!(said.starts_with("cannot read") && said.contains("Files of this name:") && said.contains("app/src/audit.rs"), "{}", said);
         let said = read(&ctx, &at("only-here.js"), 0, 0, "");
         assert!(said.contains("No file named only-here.js"), "installed packages are no project files: {}", said);
-        let said = edit(&ctx, &at("core/src/audit.rs"), &[("one".to_string(), "two".to_string(), false)], "");
+        let said = edit(&ctx, &at("core/src/audit.rs"), &[("one".to_string(), "two".to_string(), false)], "").replace('\\', "/");
         assert!(said.contains("app/src/audit.rs"), "{}", said);
         let _ = fs::remove_dir_all(&dir);
     }

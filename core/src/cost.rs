@@ -220,9 +220,37 @@ pub fn euro_for_cached(ctx: &Ctx, model: &str, uncached_in: u64, out: u64, cache
     (uncached_in as f64 * i + out as f64 * o + cache_read as f64 * i * factor) / 1_000_000.0 * rate
 }
 
-/// The hard limit of one whole session in euro. 0 means no limit.
+/// The limits the person set for single chats with `/limit`, by the name of the run (`ask::with_origin`). They live
+/// beside the chat, so a limit can be raised while a turn of that chat runs. `sessions.json` keeps them as `limit_eur`.
+static CHAT_LIMITS: Mutex<std::collections::BTreeMap<String, f64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Sets the limit of the chat that runs as `run`: 0 is "no limit in this chat", None goes back to the setting.
+pub fn set_chat_limit(run: &str, eur: Option<f64>) {
+    let mut all = CHAT_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    match eur.filter(|v| v.is_finite() && *v >= 0.0) {
+        Some(v) => { all.insert(run.to_string(), v); }
+        None => { all.remove(run); }
+    }
+}
+
+/// The limit of one chat, None when the person set none for it.
+pub fn chat_limit(run: &str) -> Option<f64> {
+    CHAT_LIMITS.lock().unwrap_or_else(|e| e.into_inner()).get(run).copied()
+}
+
+/// An amount a person typed after `/limit`: `2`, `2,50`, `2.50 €`, `off`. None for anything else.
+pub fn parse_limit(text: &str) -> Option<f64> {
+    let t = text.trim().to_lowercase();
+    if ["off", "none", "no", "aus", "kein", "keins", "ohne", "offen"].contains(&t.as_str()) {
+        return Some(0.0);
+    }
+    let t = t.trim_end_matches("euro").trim_end_matches("eur").trim_end_matches('€').trim().replace(',', ".");
+    t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// The hard limit of one whole session in euro: what `/limit` set for this chat, else the setting. 0 means no limit.
 pub fn session_budget(ctx: &Ctx) -> f64 {
-    ctx.cfg["session_budget_eur"].as_f64().unwrap_or(0.0).max(0.0)
+    chat_limit(&crate::ask::origin()).unwrap_or_else(|| ctx.cfg["session_budget_eur"].as_f64().unwrap_or(0.0).max(0.0))
 }
 
 /// The text of a used-up monthly budget, else `None`. `pending` is the euro of a loop that is not in `usage.json` yet.
@@ -250,8 +278,8 @@ pub fn budget_stop(ctx: &Ctx, pending: f64, session_before: f64) -> Option<Strin
     if session > 0.0 {
         let spent = (spent_here(ctx) - session_before).max(0.0) + pending;
         if spent >= session {
-            return Some(format!("BUDGET: the session budget is used up: {:.4} of {:.2} EUR (session_budget_eur). \
-Raise it with \"session_budget_eur\" in .penelope/config.json, or set it to 0 for no limit, or start a new session.", spent, session));
+            return Some(format!("BUDGET: the limit of this chat is used up: {:.4} of {:.2} EUR. \
+Raise it with /limit EUR, or /limit off for no limit in this chat. The limit of all chats is the setting \"session_budget_eur\", 0 is no limit.", spent, session));
         }
     }
     None
@@ -588,8 +616,22 @@ mod tests {
         assert!(budget_stop(&ctx, 0.0, 3.0).is_none(), "nothing spent since the session began");
         let usage = crate::llm::Usage { tokens_in: 0, tokens_out: 100_000, steps: 1, max_in: 0, estimated: false, ..Default::default() };                // 1.5 EUR in the running loop
         let stop = turn_stop(&ctx, "claude-sonnet-5", &usage, 3.0).expect("1.5 EUR in the loop is over 1 EUR");
-        assert!(stop.starts_with("BUDGET: the session budget") && stop.contains("session_budget_eur"), "{}", stop);
+        assert!(stop.starts_with("BUDGET: the limit of this chat") && stop.contains("session_budget_eur") && stop.contains("/limit"), "{}", stop);
         assert!(turn_stop(&ctx, "unpriced-model", &usage, 3.0).is_none(), "a model without a price adds nothing");
+        // `/limit` counts for one chat: it wins over the setting, 0 opens this chat, and another chat keeps the setting.
+        let run = format!("limit-test-{}", std::process::id());
+        crate::ask::with_origin(&run, || {
+            set_chat_limit(&run, Some(0.0));
+            assert_eq!(session_budget(&ctx), 0.0);
+            set_chat_limit(&run, Some(2.5));
+            assert_eq!(session_budget(&ctx), 2.5);
+        });
+        assert_eq!(crate::ask::with_origin("another-chat", || session_budget(&ctx)), 1.0);
+        set_chat_limit(&run, None);
+        assert_eq!(crate::ask::with_origin(&run, || session_budget(&ctx)), 1.0);
+        for (text, value) in [("2", Some(2.0)), ("2,50 €", Some(2.5)), ("0.75 EUR", Some(0.75)), ("aus", Some(0.0)), ("off", Some(0.0)), ("-1", None), ("viel", None), ("", None)] {
+            assert_eq!(parse_limit(text), value, "{}", text);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
