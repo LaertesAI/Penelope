@@ -88,7 +88,7 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         let mut entry = match all.iter().position(|s| s["id"].as_str() == Some(id)) {
             Some(i) => all.remove(i),
             None => {
-                let title: String = request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
+                let title: String = without_injected_blocks(request).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
                 let dir = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
                 json!({"id": id, "title": title, "dir": dir, "started": now()})
             }
@@ -114,6 +114,33 @@ pub fn record_full(ctx: &Ctx, id: &str, request: &str, turns: u64, tokens: (u64,
         }
         true
     })
+}
+
+/// The context of the last turn and the cache reads of the whole session, so a resume shows them again. `cached` is
+/// None for a session whose earlier turns did not store it.
+pub fn set_usage(ctx: &Ctx, id: &str, context: u64, cached: Option<u64>) -> Result<(), String> {
+    change(ctx, id, |entry| {
+        if context > 0 {
+            entry["context"] = json!(context);
+        }
+        match cached {
+            Some(n) => entry["cached"] = json!(n),
+            None => entry["cached_unknown"] = json!(true),
+        }
+    })
+}
+
+/// A request without the leading `[KI-CORTEX LEITPLANKEN]` or `[GEPINNTER KONTEXT]` blocks the window puts in front:
+/// each block ends at its first empty line. A text that is only blocks stays as it is.
+pub fn without_injected_blocks(request: &str) -> &str {
+    let mut rest = request.trim_start();
+    while rest.starts_with("[KI-CORTEX") || rest.starts_with("[GEPINNTER KONTEXT]") {
+        match rest.split_once("\n\n") {
+            Some((_, after)) if !after.trim().is_empty() => rest = after.trim_start(),
+            _ => break,
+        }
+    }
+    rest
 }
 
 /// The conversations, newest first, one line each. Archived sessions are left out; `penelope sessions --all` shows them.
@@ -878,6 +905,28 @@ mod tests {
         let err = edit_last_user(&ctx, "api-b", "x").unwrap_err();
         assert!(err.contains("no transcript messages"), "{}", err);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_resume_gets_back_the_context_and_the_cache_count_of_its_session() {
+        let (ctx, dir) = two_sessions("resume-usage");
+        record_full(&ctx, "u1", "count it", 1, (900, 10), 0.1, "code").unwrap();
+        save_history(&ctx, "u1", "openai", "m", &[json!({"role": "user", "content": "x".repeat(400)})]);
+        let entry = |id: &str| all(&ctx).into_iter().find(|s| s["id"] == id).unwrap();
+        let old = crate::backend::Chat::resume(&ctx, &entry("u1"));
+        assert!(old.context_tokens() >= 100, "an old session: estimated from its history");
+        set_usage(&ctx, "u1", 1234, Some(700)).unwrap();
+        let chat = crate::backend::Chat::resume(&ctx, &entry("u1"));
+        assert_eq!((chat.context_tokens(), chat.cached_tokens), (1234, 700));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_title_of_a_session_skips_the_injected_rule_block() {
+        let (ctx, dir) = two_sessions("block-title");
+        record(&ctx, "t1", "[KI-CORTEX LEITPLANKEN]\n- be brief\n\nFix the parser", 1, (1, 1)).unwrap();
+        assert_eq!(all(&ctx).into_iter().find(|s| s["id"] == "t1").unwrap()["title"], "Fix the parser");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
