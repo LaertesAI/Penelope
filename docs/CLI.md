@@ -95,7 +95,8 @@ penelope consolidate          take the lasting rules of the last session into th
 ```text
 penelope input [install|enable|status]
                               a native Wayland pointer for ScreenCodec, without ydotool
-penelope search [--engine E] [--fresh] WORDS
+penelope search [--engine E] [--topic web|science|code|news] [--recency day|week|month|year] [--fresh] WORDS
+penelope search engine          every part of our own engine (laertes): ms and hits per source
                               search several engines, cache, rank, print up to 8 results
 penelope search fanout on|off  ask every configured engine at once and merge the results
 penelope search health [--probe]

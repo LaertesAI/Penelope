@@ -12,9 +12,33 @@ question ── guard ── cache ── engines in parallel ── canonical U
                                               └─ weaker model: cited report
 ```
 
+## Laertes, the own engine
+
+`laertes` is part of the core (`core/src/laertes.rs`). It starts no process and needs no install step. Its connectors
+for papers, code and Wikipedia are ported from [laertes-search](https://github.com/LaertesAI/laertes-search) (MIT).
+
+One query picks its sources by word rules, or by the `topic` the caller names:
+
+| Topic | Sources besides Startpage, DuckDuckGo, Bing and SearXNG |
+|---|---|
+| `web` | Wikipedia in the language of the question |
+| `science` | arXiv, OpenAlex, Europe PMC, Crossref, Wikipedia |
+| `code` | GitHub, Hacker News; crates.io, PyPI, MDN when the words name them |
+| `news` | none |
+
+The sources run side by side. After 2.5 s the late ones are dropped; when no general engine has answered, the search
+waits for the first one up to 6 s. The best 3 hits get a passage of up to 500 characters from their page (public
+addresses only, 2.5 s for all three). Passages need the permission to `fetch`; `search.passages: false` turns them off.
+The whole answer is at most 6,000 bytes. `recency` reaches Startpage, DuckDuckGo, SearXNG, Hacker News and the keyed
+APIs.
+
+`penelope search engine` asks every source once and prints ms and hits. `doctor` prints the last counters without a
+request. A SearXNG is found in `search.url`/`urls`, `SEARXNG_URL`, `127.0.0.1:8888` or `127.0.0.1:8088`; none is needed.
+
 ## Engines
 
-Ten sources, one row per source. `auto` uses the keyed and server sources in the order below, then the keyless ones.
+`auto` asks `laertes` first, then the server API and the keyed engines that are set up. Each source of `laertes` can
+also be named alone with `engine`.
 
 | Engine | Key | What it is | Status |
 |---|---|---|---|
@@ -23,11 +47,12 @@ Ten sources, one row per source. `auto` uses the keyed and server sources in the
 | `exa` | `EXA_API_KEY` | neural search with highlights | code and shape tested, no key here |
 | `brave` | `BRAVE_API_KEY` | Brave Search API | code and shape tested, no key here |
 | `firecrawl` | `FIRECRAWL_API_KEY` | search plus optional scraping | code and shape tested, no key here |
+| `laertes` | none | the own engine above | default |
 | `searxng` | own instance | JSON API of `search.url` or `search.urls` | works when an instance is set |
 | `startpage` | none | HTML results, direct links | works, good general results |
 | `duckduckgo` | none | HTML page, lite fallback | works, rate limited after a few queries |
 | `bing` | none | HTML `b_algo` results, tracking links decoded | works, rate limited; can serve unrelated news |
-| `wikipedia` | none | MediaWiki search API | fallback when both HTML engines refuse |
+| `wikipedia` | none | MediaWiki search API | part of `laertes`, fallback when the rest fails |
 
 `penelope login tavily`, `exa`, `firecrawl`, `brave`, `search`, `rerank` and `reader` store service keys in the
 same Secret Service as the model keys. The environment variable still wins. `penelope auth` lists them under `search and reader keys`.
@@ -58,11 +83,10 @@ The defaults are in `config.json`:
 }
 ```
 
-- `fanout: true` calls every configured engine at once and merges. With no keyless engine set this is Startpage,
-  DuckDuckGo and Bing. With paid keys it calls those too; set `fanout: false` to use the first working source only.
+- `fanout: true` calls `laertes` and every keyed engine at once and merges. `false` uses the first working one.
 - `cache` keeps one JSON file per query and option set under `.penelope/search/cache/`. `fresh: true` or
   `penelope search --fresh` skips it.
-- `wikipedia` is off in the normal fanout. It is the last resort when both HTML engines refuse.
+- `wikipedia` is kept for old configs; `laertes` asks Wikipedia on its own.
 - `jina` sends a page address to `r.jina.ai` for a JavaScript page. It is off by default because that is a third party.
 
 ## A server search API
@@ -122,10 +146,11 @@ the lexical score described below and nothing is hidden.
 ## Ranking
 
 1. Canonical URL: fragment removed, `utm_*`, `ref`, `fbclid`, `gclid` and similar tracking removed, trailing slash
-   normalised. The first hit wins; later duplicates are dropped.
-2. Score: engine weight + overlap of the query words with title and snippet + provider score.
+   normalised. A page from two engines is one hit, gets +0.2 per further engine and keeps the longer excerpt.
+2. Score: engine weight + words of the query in title and snippet + more for words in the title + place in the
+   engine's list. A question that asks for something new adds 0.25 for a date of this year, 0.1 for the last one.
 3. Diversity: a second result from the same host loses 0.18.
-4. Sort, take `limit` (8 by default), show engine, score and published date when known.
+4. Sort, take `limit` (8 by default), show engine and date.
 
 This is deliberately explainable: with the optional reranker off, no model is in the path. The score is in the
 result, so a person can see why a page came first. With the reranker on, its scores replace the local ones and the
