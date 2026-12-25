@@ -2481,6 +2481,7 @@ pub fn fetch(ctx: &Ctx, url: &str, question: &str) -> String {
         Ok(p) => p,
         Err(e) => return e,
     };
+    let question = if question.trim().is_empty() { "What is this page about, and what are its main facts?" } else { question };
     let safe_url = guard(ctx, &page.final_url);
     let text = guard(ctx, &page.render(60_000));
     if text.chars().count() <= 1800 {

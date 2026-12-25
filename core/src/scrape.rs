@@ -525,6 +525,18 @@ pub fn fetch_public(ctx: &Ctx, url: &str) -> Result<Page, String> {
     fetch_with(ctx, url, true)
 }
 
+/// The name the reader gives itself. Wikimedia answers 429 to a program that calls itself a browser and asks for a
+/// name with an address, so its sites get the real one.
+fn agent_name(url: &str) -> &'static str {
+    const WIKI: [&str; 10] = ["wikipedia.org", "wikimedia.org", "wikidata.org", "wiktionary.org", "wikibooks.org", "wikiquote.org",
+                              "wikisource.org", "wikivoyage.org", "wikiversity.org", "mediawiki.org"];
+    let host = url.split("://").nth(1).unwrap_or("").split(['/', ':', '?', '#']).next().unwrap_or("").to_lowercase();
+    if WIKI.iter().any(|w| host == *w || host.strip_suffix(w).is_some_and(|h| h.ends_with('.'))) {
+        return concat!("penelope/", env!("CARGO_PKG_VERSION"), " (+https://laertes.ai)");
+    }
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+}
+
 fn fetch_with(ctx: &Ctx, url: &str, public_only: bool) -> Result<Page, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("only http and https addresses are read".to_string());
@@ -537,7 +549,7 @@ fn fetch_with(ctx: &Ctx, url: &str, public_only: bool) -> Result<Page, String> {
             return Err("the reader refuses a private, loopback or unresolved address".to_string());
         }
         let r = agent.get(&at)
-            .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+            .set("User-Agent", agent_name(&at))
             .set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5")
             .call();
         match r {
@@ -616,6 +628,24 @@ fn fetch_with(ctx: &Ctx, url: &str, public_only: bool) -> Result<Page, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wikimedia_gets_the_real_name_and_no_other_host_does() {
+        for url in ["https://en.wikipedia.org/wiki/Loom", "https://de.m.wikipedia.org:443/wiki/Webstuhl", "https://wikipedia.org?x=1"] {
+            assert!(agent_name(url).starts_with("penelope/"), "{}", url);
+        }
+        for url in ["https://notwikipedia.org/", "https://example.org/en.wikipedia.org", "https://wikipedia.org.evil.example/"] {
+            assert!(agent_name(url).starts_with("Mozilla/"), "{}", url);
+        }
+    }
+
+    #[test]
+    #[ignore = "asks the real Wikipedia"]
+    fn wikipedia_answers_live() {
+        let ctx = crate::config::load(std::path::Path::new("/nonexistent-wiki"));
+        assert!(fetch(&ctx, "https://en.wikipedia.org/wiki/Loom").unwrap().markdown.contains("weav"));
+        assert!(fetch(&ctx, "https://en.wikipedia.org/wiki/Google_Stitch").unwrap_err().contains("404"));
+    }
 
     #[test]
     fn an_article_becomes_markdown_and_the_noise_is_gone() {
