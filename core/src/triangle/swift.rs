@@ -613,7 +613,10 @@ pub fn run(ctx: &Ctx, backend: &dyn LtpInferenceBackend, root: &Path, build: &Bu
         let at = root.join(lead_at);
         let ran = cd_of(lead).map(|d| at.join(d)).unwrap_or(at);
         if let (Ok(ran), Ok(base)) = (ran.canonicalize(), root.canonicalize()) {
-            out.elsewhere = !out.files.iter().any(|(p, _)| root.join(p).canonicalize().is_ok_and(|f| f.starts_with(&ran)));
+            // A check in `tests/` or `core/` speaks for its whole repo; without a repo only for the files below it.
+            let repo = |p: &Path| p.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
+            let about = |f: &Path| f.starts_with(&ran) || repo(&ran).is_some_and(|r| repo(f) == Some(r));
+            out.elsewhere = !out.files.iter().any(|(p, _)| root.join(p).canonicalize().is_ok_and(|f| about(&f)));
             out.ran_in = ran.strip_prefix(&base).unwrap_or(&ran).to_string_lossy().to_string();
         }
     }
@@ -985,6 +988,11 @@ mod tests {
             &["=== FILE z.js ===\nconst z = 1;\n=== END ==="]);
         assert!(!said.lines().next().unwrap().contains("check passed"), "{}", said);
         assert!(said.contains("ran in other/, but the files were written to the project folder: the check says nothing about them"), "{}", said);
+        // A folder of the same repo speaks for the whole repo.
+        std::fs::create_dir_all(dir.join("app/tests")).unwrap();
+        let (_, said, _) = run_call(&ctx, &dir, json!({"task": "add", "files": ["app/ui/composer.js"], "check_cmd": "cd app/tests && true"}),
+            &["=== FILE ui/y.js ===\nconst y = 1;\n=== END ==="]);
+        assert!(said.lines().next().unwrap().contains("check passed"), "{}", said);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3470,15 +3470,15 @@ mod tests {
         let call = |n: usize, name: &str, args: serde_json::Value| (200, serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
             "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
-        let read = |n: usize| call(n, "read", serde_json::json!({"path": format!("n{n}.txt")}));
         let end = (200, serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "All parts are done."}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string());
         for writes in [true, false] {
             let mut ctx = temp_ctx(if writes { "span-writes" } else { "span-reads" });
             let root = crate::git::project_dir(&ctx);
             for n in 0..70 { std::fs::write(root.join(format!("n{n}.txt")), format!("note {n}\n")).unwrap(); }
+            let read = |n: usize| call(n, "read", serde_json::json!({"path": root.join(format!("n{n}.txt"))}));
             let mut replies: Vec<_> = (0..super::WORK_STEPS).map(read).collect();
-            if writes { replies[5] = call(5, "write", serde_json::json!({"path": "new.txt", "content": "one\n"})); }
+            if writes { replies[5] = call(5, "write", serde_json::json!({"path": root.join("new.txt"), "content": "one\n"})); }
             if writes { replies.push(read(65)); }
             replies.push(end.clone());
             let (asked, (addr, seen)) = (replies.len(), crate::llm::fake::serve(replies));
@@ -3486,11 +3486,11 @@ mod tests {
             ctx.cfg["main"] = m.clone();
             ctx.cfg["weak"] = m.clone();
             ctx.cfg["roles"] = serde_json::json!({"lead": m.clone(), "worker": m.clone(), "judge": m});
-            ctx.cfg["write_policy"] = serde_json::json!("all");
+            ctx.cfg["edit_policy"] = serde_json::json!("all");
             let spec = super::Spec { name: "helper".into(), role: "worker".into(), goal: "sort the notes".into(), verify: false, max_steps: super::WORK_STEPS, ..Default::default() };
             let out = super::run_with_id(&ctx, &spec, None, Some("span-1".into())).unwrap();
-            assert!(out.contains("All parts are done."), "{out}");
             let seen = seen.lock().unwrap();
+            assert!(out.contains("All parts are done."), "{out}");
             assert_eq!(seen.len(), asked);
             let last = seen.last().unwrap().body["messages"].to_string();
             assert_eq!(last.contains("Round limit reached"), !writes, "a run at work gets more rounds");
