@@ -670,7 +670,7 @@ pub fn screen_state(ctx: &Ctx) -> Value {
     }
     hint.extend(crate::screenstate::problems(ctx));
     json!({"installed": command.is_some(), "command": command.map(|p| p.display().to_string()), "desktop": desktop,
-           "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" "),
+           "hosts": crate::webhosts::entries(ctx), "desktop_input": desktop_input, "wayland": wayland, "input_tool": input_tool, "hint": hint.join(" "),
            "state": crate::screenstate::line(ctx).trim_start_matches("6. ")})
 }
 

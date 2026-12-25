@@ -160,6 +160,7 @@ pub mod toolsearch;
 pub mod triangle;
 pub mod vault;
 pub mod vet;
+pub mod webhosts;
 pub mod webscout;
 pub mod weak;
 pub mod workers;

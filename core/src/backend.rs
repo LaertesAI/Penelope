@@ -806,7 +806,8 @@ fn extra_servers(ctx: &Ctx, servers: &mut Value, allowed: &mut Vec<String>, want
         })
         .to_string();
         let mut env = json!({
-            "SDL_MCP_ALLOW_HOSTS": crate::config::screen_hosts(ctx),
+            "SDL_MCP_ALLOW_HOSTS": crate::webhosts::for_run(ctx),
+            "SDL_MCP_RESOURCES": "public",
             "SDL_MCP_IMAGE_DIRS": crate::config::image_dirs(ctx),
             "SDL_MCP_DESKTOP": "off",
             "SDL_MCP_DESKTOP_INPUT": "off",
