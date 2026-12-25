@@ -497,7 +497,7 @@ pub fn entry(ctx: &Ctx, name: &str) -> Option<Value> {
 }
 
 /// The names of all stored agents, archived ones too.
-pub(crate) fn names(ctx: &Ctx) -> Vec<String> {
+pub fn names(ctx: &Ctx) -> Vec<String> {
     let all: Vec<Value> = fs::read_to_string(registry(ctx)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     all.iter().filter_map(|a| a["name"].as_str().map(String::from)).collect()
 }
