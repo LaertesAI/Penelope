@@ -87,7 +87,7 @@ enum Shape {
     Approval { text: String, detail: String, allow: Option<&'static str>, deny: &'static str },
     /// One question. `labels` are the options as the request holds them. Several questions of one request come one after
     /// the other: `last` is true for the one whose answer completes the request.
-    Question { text: String, detail: String, labels: Vec<String>, free: bool, plain: bool, last: bool },
+    Question { text: String, detail: String, labels: Vec<String>, free: bool, plain: bool, many: bool, last: bool },
 }
 
 /// The answers the page already gave to a request with several questions. They wait in `ID.part` until the last one.
@@ -97,6 +97,15 @@ fn given(dir: &Path, id: &str) -> Vec<ask::Answer> {
     match ask::parse_reply(&text, count) {
         ask::Reply::Answers(a) => a,
         _ => Vec::new(),
+    }
+}
+
+/// Removes the first answers of requests that are gone: answered on the PC, closed or timed out.
+fn drop_parts(dir: &Path) {
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "part")) {
+        if !path.with_extension("req").exists() || path.with_extension("ans").exists() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -111,7 +120,7 @@ fn shape(body: &Value, step: usize) -> Shape {
     if kind == "question" {
         return Shape::Question {
             text: line(body["command"].as_str().unwrap_or(""), TEXT_MAX), detail: block(body["diff"].as_str().unwrap_or(""), TEXT_MAX).0,
-            labels: strings(&body["options"]), free: true, plain: true, last: true,
+            labels: strings(&body["options"]), free: true, plain: true, many: false, last: true,
         };
     }
     if kind == "questions" {
@@ -126,9 +135,15 @@ fn shape(body: &Value, step: usize) -> Shape {
         let labels = open["options"].as_array().map(|a| a.iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         let free = open["allow_text"].as_bool().or_else(|| open["allowText"].as_bool()).unwrap_or(true);
         let count = if list.len() > 1 { format!("{}/{} · ", step + 1, list.len()) } else { String::new() };
+        let many = open["multi_select"].as_bool().unwrap_or(false);
+        let mut detail = open["diff"].as_str().unwrap_or("").to_string();
+        if many {
+            // The page sends one button or words, so several answers come as words.
+            detail = format!("Mehrere möglich: Schreib die Antworten mit Komma dazwischen.\n{detail}");
+        }
         return Shape::Question {
-            text: line(&format!("{count}{question}"), TEXT_MAX), detail: block(open["diff"].as_str().unwrap_or(""), TEXT_MAX).0,
-            labels, free, plain: false, last: step + 1 >= list.len(),
+            text: line(&format!("{count}{question}"), TEXT_MAX), detail: block(&detail, TEXT_MAX).0,
+            labels, free, plain: false, many, last: step + 1 >= list.len(),
         };
     }
     let command = body["command"].as_str().unwrap_or("");
@@ -151,6 +166,9 @@ fn shape(body: &Value, step: usize) -> Shape {
 
 /// The open asks of one Blob for the heartbeat: at most five.
 pub fn list(ctx: &Ctx, approvals: Option<&Path>, blob: &str, may_approve: bool) -> Vec<Value> {
+    if let Some(dir) = approvals {
+        drop_parts(dir);
+    }
     let mut out: Vec<Value> = approvals
         .map(|dir| open_requests(dir, blob))
         .unwrap_or_default()
@@ -234,10 +252,14 @@ pub fn answer(ctx: &Ctx, approvals: &Path, blob: &str, reply: &Reply, may_approv
             },
             _ => return Err("Diese Auswahl gibt es nicht.".to_string()),
         },
-        Shape::Question { labels, free, plain, last, .. } => {
+        Shape::Question { labels, free, plain, many, last, .. } => {
+            let find = |words: &str| labels.iter().find(|l| line(l, OPTION_MAX).eq_ignore_ascii_case(words.trim())).cloned();
+            let several: Option<Vec<String>> = many.then(|| reply.text.split(',').map(find).collect()).flatten();
             let (label, text) = if !reply.choice.is_empty() {
                 let label = labels.iter().find(|l| line(l, OPTION_MAX) == reply.choice).cloned();
-                (Some(label.ok_or("Diese Auswahl gibt es nicht.")?), None)
+                (vec![label.ok_or("Diese Auswahl gibt es nicht.")?], None)
+            } else if let Some(all) = several {
+                (all, None)
             } else {
                 if !free || reply.text.is_empty() {
                     return Err("Wähle eine der Antworten.".to_string());
@@ -246,12 +268,12 @@ pub fn answer(ctx: &Ctx, approvals: &Path, blob: &str, reply: &Reply, may_approv
                 if let Some(why) = crate::policy::refuse_turn(ctx, &reply.text) {
                     return Err(why);
                 }
-                (None, Some(crate::tools::guard(ctx, &reply.text)))
+                (Vec::new(), Some(crate::tools::guard(ctx, &reply.text)))
             };
             let content = if plain {
-                label.or(text).unwrap_or_default()
+                label.into_iter().next().or(text).unwrap_or_default()
             } else {
-                before.push(ask::Answer { labels: label.into_iter().collect(), text, closed: false });
+                before.push(ask::Answer { labels: label, text, closed: false });
                 ask::answers_file(&before)
             };
             if !last {
@@ -405,6 +427,16 @@ mod tests {
         let v: Value = serde_json::from_str(&written(&dir, &id).unwrap()).unwrap();
         assert_eq!((&v["answers"][0]["labels"], &v["answers"][1]["text"], &v["answers"][2]["labels"]), (&json!(["b"]), &json!("loom"), &json!(["a"])));
         assert!(list(&ctx, Some(&dir), "kai", false).is_empty() && !dir.join(format!("{id}.part")).exists());
+        // several answers to one question come as words with commas, and an answer on the PC drops what the page had
+        let mut many = q("Which targets?");
+        many["multi_select"] = json!(true);
+        let id = put(&dir, 2, json!({"kind": "questions", "origin": "blob:kai", "questions": [many, q("Which name?")]}));
+        assert!(list(&ctx, Some(&dir), "kai", false)[0]["detail"].as_str().unwrap().starts_with("Mehrere möglich"));
+        answer(&ctx, &dir, "kai", &reply(&id, "", "A, b"), false).unwrap();
+        let part = dir.join(format!("{id}.part"));
+        assert!(std::fs::read_to_string(&part).unwrap().contains(r#""labels":["a","b"]"#));
+        std::fs::write(dir.join(format!("{id}.ans")), "{}").unwrap();
+        assert!(list(&ctx, Some(&dir), "kai", false).is_empty() && !part.exists());
     }
 
     #[test]
