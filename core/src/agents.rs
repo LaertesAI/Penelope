@@ -2735,7 +2735,7 @@ pub fn agent_model(ctx: &Ctx, text: &str) -> Result<Value, String> {
     // PROVIDER:MODEL names a model of any provider that has a key, for example deepseek:deepseek-chat under a Claude head.
     if let Some((p, id)) = name.split_once(':').and_then(|(p, id)| Some((crate::providers::get(p.trim())?, id.trim()))) {
         if p.name != provider && !crate::triangle::backend::cross_provider_enabled(ctx) {
-            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}.", name, provider));
+            return Err(format!("NOT started. '{}' runs on another provider, and triangle.cross_provider or the privacy mode keeps every text on {}. Leave model empty: the cheapest model there that fits is picked.", name, provider));
         }
         if !crate::triangle::backend::provider_ready(p) {
             return Err(format!("NOT started. {} has no key. The person stores one with: penelope login {}", p.label, p.name));

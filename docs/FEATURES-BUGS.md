@@ -116,6 +116,7 @@ Each row was checked against the code first. All 16 claims held. Every fix has a
 | A32 | fixed | A search for `window.PenelopeVoice` was refused as a walk through `.penelope`. The check now wants `.penelope` as a whole folder name; `.penelope/`, `.penelope*` and `.penelope` alone are refused as before. |
 | A33 | new | `attachment_read` with `offset` and `limit`, the way `read` takes a range, runs as `lines: [first, last]` and costs no second call. |
 | A34 | new | A chat ends only its own programs (`core/src/ending.rs`). Every shell command carries `PENELOPE_STARTED_BY`, its children inherit it. `pkill`, `killall`, `kill` with a list (`ps`, `pgrep`, `lsof`, `xargs`) and `fuser -k` run when all hits are of this chat, else the refusal names the numbers of its own programs. `kill NUMBER` of a foreign program asks the person. Seen on 26.12.: a run ended every process with `chrom` in its name with `kill -9` and hit another job. Linux knows whose program it is; macOS and Windows refuse by name and leave numbers to the access level. |
+| A35 | new | One entry without its list is accepted: `agents_spawn {"prompt": ...}` becomes `{"tasks": [{"goal": ...}]}`, `multi_edit {"path", "edits"}` becomes one file (`wrap_single_entry` in `core/src/eurykleia.rs`). A run of 26.12. needed three calls to start one agent. An unknown key stays an error. The refusal for a model of another provider now says to leave `model` empty. |
 
 ## Goals for 0.12
 

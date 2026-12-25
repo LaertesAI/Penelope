@@ -516,6 +516,7 @@ pub(crate) fn screen_synonym(name: &str) -> Option<&'static str> {
 pub fn repair_args(schema: &Value, args: &Value) -> Option<(Value, Vec<String>)> {
     let mut out = args.clone();
     let mut log = Vec::new();
+    wrap_single_entry(schema, &mut out, &mut log);
     repair_walk(schema, &mut out, "", &mut log);
     if log.is_empty() { None } else { Some((out, log)) }
 }
@@ -612,6 +613,26 @@ fn parse_tolerant_json(raw: &str, expect_array: bool) -> Option<Value> {
         }
     }
     None
+}
+
+/// One entry given without its list: `{"prompt": "..."}` for a tool that wants `{"tasks": [{"goal": "..."}]}`. The keys
+/// that the tool itself does not know become the first entry of the only required list. An agent without a name gets one.
+fn wrap_single_entry(schema: &Value, args: &mut Value, log: &mut Vec<String>) {
+    let (Some(props), Some(required), Some(obj)) = (schema["properties"].as_object(), schema["required"].as_array(), args.as_object_mut()) else { return };
+    let missing: Vec<&str> = required.iter().filter_map(Value::as_str).filter(|r| !obj.contains_key(*r)).collect();
+    let [list] = missing[..] else { return };
+    let item = &props[list]["items"];
+    let (Some("array"), Some(fields)) = (props[list]["type"].as_str(), item["properties"].as_object()) else { return };
+    let stray: Vec<String> = obj.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
+    let known = |k: &String| fields.contains_key(k) || known_aliases(k).iter().any(|t| fields.contains_key(*t));
+    if stray.is_empty() || !stray.iter().all(known) { return; }
+    let mut entry: serde_json::Map<String, Value> = stray.iter().filter_map(|k| obj.remove(k).map(|v| (k.clone(), v))).collect();
+    if item["required"].as_array().is_some_and(|r| r.contains(&json!("name")) && r.contains(&json!("goal"))) && !entry.contains_key("name") {
+        let text = serde_json::to_string(&entry).unwrap_or_default();
+        entry.insert("name".to_string(), json!(format!("agent-{}", &crate::brief::sha256_hex(text.as_bytes())[..4])));
+    }
+    log.push(format!("{}: one entry without its list ({})", list, stray.join(", ")));
+    obj.insert(list.to_string(), json!([entry]));
 }
 
 fn repair_walk(schema: &Value, value: &mut Value, path: &str, log: &mut Vec<String>) {
@@ -1403,5 +1424,15 @@ mod tests {
         let fs = rep_spawn.expect("agents_spawn aliases should repair");
         assert_eq!(fs["tasks"][0]["goal"], json!("do it"));
         assert_eq!(fs["tasks"][0]["worktree"], json!("sub"));
+
+        // 6. One entry without its list: a run of 26.12. lost a round with it.
+        let (one, _) = guard_and_repair(&c, "agents_spawn", &json!({"prompt": "Check package B", "cwd": "sub"})).unwrap();
+        let one = one.expect("a single task becomes the list");
+        assert_eq!((&one["tasks"][0]["goal"], &one["tasks"][0]["worktree"]), (&json!("Check package B"), &json!("sub")));
+        assert!(one["tasks"][0]["name"].as_str().is_some_and(|n| n.starts_with("agent-") && n.len() == 10), "{}", one);
+        let (one, _) = guard_and_repair(&c, "multi_edit", &json!({"cwd": "sub", "path": "a.js", "edits": [{"old": "a", "new": "b"}]})).unwrap();
+        assert_eq!(one.unwrap(), json!({"cwd": "sub", "files": [{"path": "a.js", "edits": [{"old": "a", "new": "b"}]}]}));
+        begin_turn();
+        assert!(guard_and_repair(&c, "agents_spawn", &json!({"prompt": "x", "colour": 1})).is_err(), "an unknown key stays an error");
     }
 }
