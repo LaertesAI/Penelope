@@ -453,7 +453,7 @@ pub fn note_turn(ctx: &Ctx, id: &str, mut note: Value) {
     let Some(path) = turn_note_path(ctx, id) else { return };
     note["pid"] = json!(std::process::id());
     let _ = fs::create_dir_all(ctx.root.join("sessions"));
-    let _ = fs::write(path, note.to_string());
+    let _ = crate::fslock::write_atomic(&path, note.to_string().as_bytes());
 }
 
 /// The turn ended here and is booked the normal way.
@@ -487,40 +487,43 @@ fn close_cut_turn(ctx: &Ctx, id: &str) -> bool {
 }
 
 pub(crate) fn book_lost_turns_now(ctx: &Ctx) -> usize {
-    let mut booked = 0;
-    for file in fs::read_dir(ctx.root.join("sessions")).into_iter().flatten().flatten() {
-        let name = file.file_name().to_string_lossy().to_string();
-        let Some(id) = name.strip_suffix(".turn.json") else { continue };
-        let note: Value = fs::read_to_string(file.path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        let pid = note["pid"].as_u64().unwrap_or(0);
-        if pid == u64::from(std::process::id()) || crate::platform::process_alive(pid, "penelope") { continue; }
-        // The one that takes the file books it: two windows may start at the same time.
-        let mine = file.path().with_extension(format!("{}.booked", std::process::id()));
-        if fs::rename(file.path(), &mine).is_err() { continue; }
-        let _ = fs::remove_file(&mine);
-        let n = |k: &str| note[k].as_u64().unwrap_or(0);
-        let model = note["model"].as_str().unwrap_or("");
-        if n("in") + n("cached") + n("out") == 0 || model.is_empty() { continue; }
-        let before = crate::cost::total_eur(ctx);
-        if note["claude"] == true {
-            crate::cost::record_cached(ctx, "lead", model, n("in"), n("out"), 0, n("cached"));
-        } else {
-            // As `Usage::billed_in` books a turn that ended: a cache read counts with its share of the input price.
-            let read = n("cached") / if note["half"] == true { 2 } else { 10 };
-            crate::cost::record_cached(ctx, "lead", model, n("in") + read, n("out"), n("cached"), 0);
-        }
-        let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
-        let context = note["claude"] == true || close_cut_turn(ctx, id);
-        let _ = change(ctx, id, |s| {
-            for (key, more) in [("in", n("in")), ("out", n("out"))] { s[key] = json!(s[key].as_u64().unwrap_or(0) + more); }
-            if s["cached_unknown"] != true { s["cached"] = json!(s["cached"].as_u64().unwrap_or(0) + n("cached")); }
-            if context && n("context") > 0 { s["context"] = json!(n("context")); }
-            if eur > 0.0 { s["eur"] = json!(s["eur"].as_f64().unwrap_or(0.0) + eur); }
-            if s["state"] == "running" { s["state"] = json!("stopped"); }
-        });
-        booked += 1;
+    fs::read_dir(ctx.root.join("sessions")).into_iter().flatten().flatten()
+        .filter_map(|f| f.file_name().to_string_lossy().strip_suffix(".turn.json").map(str::to_string))
+        .filter(|id| book_lost_turn(ctx, id).is_some()).count()
+}
+
+/// Books the turn of one conversation that ended with its process: its new input, cache reads and output. None when there
+/// is nothing to book. The command line has no look over all conversations, so a chat does this when it goes on.
+pub fn book_lost_turn(ctx: &Ctx, id: &str) -> Option<[u64; 3]> {
+    let path = turn_note_path(ctx, id)?;
+    let note: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).unwrap_or(Value::Null);
+    let pid = note["pid"].as_u64().unwrap_or(0);
+    if pid == u64::from(std::process::id()) || crate::platform::process_alive(pid, "penelope") { return None; }
+    // The one that takes the file books it: two windows may start at the same time.
+    let mine = path.with_extension(format!("{}.booked", std::process::id()));
+    fs::rename(&path, &mine).ok()?;
+    let _ = fs::remove_file(&mine);
+    let n = |k: &str| note[k].as_u64().unwrap_or(0);
+    let model = note["model"].as_str().unwrap_or("");
+    if n("in") + n("cached") + n("out") == 0 || model.is_empty() { return None; }
+    let before = crate::cost::total_eur(ctx);
+    if note["claude"] == true {
+        crate::cost::record_cached(ctx, "lead", model, n("in"), n("out"), 0, n("cached"));
+    } else {
+        // As `Usage::billed_in` books a turn that ended: a cache read counts with its share of the input price.
+        let read = n("cached") / if note["half"] == true { 2 } else { 10 };
+        crate::cost::record_cached(ctx, "lead", model, n("in") + read, n("out"), n("cached"), 0);
     }
-    booked
+    let eur = (crate::cost::total_eur(ctx) - before).max(0.0) + note["helpers_eur"].as_f64().unwrap_or(0.0).max(0.0);
+    let context = note["claude"] == true || close_cut_turn(ctx, id);
+    let _ = change(ctx, id, |s| {
+        for (key, more) in [("in", n("in")), ("out", n("out"))] { s[key] = json!(s[key].as_u64().unwrap_or(0) + more); }
+        if s["cached_unknown"] != true { s["cached"] = json!(s["cached"].as_u64().unwrap_or(0) + n("cached")); }
+        if context && n("context") > 0 { s["context"] = json!(n("context")); }
+        if eur > 0.0 { s["eur"] = json!(s["eur"].as_f64().unwrap_or(0.0) + eur); }
+        if s["state"] == "running" { s["state"] = json!("stopped"); }
+    });
+    Some([n("in"), n("cached"), n("out")])
 }
 
 /// The state to show: a `running` turn whose process no longer lives counts as `stopped`. An entry from before the
@@ -632,6 +635,35 @@ fn history_from_transcript(items: &[Value]) -> Vec<Value> {
         json!({"k": k, "t": i[text_field(i)].as_str().unwrap_or("")})
     }).collect();
     crate::histconv::from_transcript(&kt)
+}
+
+/// The messages of a chat through an endpoint whose history was never stored, because its turn failed before the first
+/// answer: the request, the calls that ran with their targets, the plan and why it ended. The results of the calls are
+/// left out, they may hold text from outside. Empty when the transcript holds no request.
+pub(crate) fn history_from_failed_turn(ctx: &Ctx, id: &str) -> Vec<Value> {
+    let items = load_transcript(ctx, id);
+    let Some(last) = items.iter().rposition(is_user_item) else { return Vec::new() };
+    if items[last..].iter().any(is_answer_item) { return history_from_transcript(&items); }
+    let cut = |v: &Value, n: usize| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+    let mut out = history_from_transcript(&items[..last]);
+    out.push(json!({"role": "user", "content": items[last][text_field(&items[last])].as_str().unwrap_or("")}));
+    let calls: Vec<String> = items[last..].iter().filter(|i| i["k"] == "tool")
+        .map(|i| format!("- {} {}{}", cut(&i["name"], 40), cut(&i["detail"], 140), if i["state"] == "failed" { " (failed)" } else { "" })).collect();
+    let mut said = "(This turn ended before an answer.".to_string();
+    if let Some(e) = items[last..].iter().rev().find(|i| i["k"] == "error") { said.push_str(&format!(" {}", cut(&e["t"], 200))); }
+    if !calls.is_empty() {
+        let from = calls.len().saturating_sub(120);
+        said.push_str(&format!(" {} calls ran and their changes stay. Their results are not here any more: read a file again before you change it.", calls.len()));
+        if from > 0 { said.push_str(&format!(" The last {}:", calls.len() - from)); }
+        said.push_str(&format!("\n{}", calls[from..].join("\n")));
+    }
+    if let Some(plan) = items[last..].iter().rev().find(|i| i["k"] == "plan").and_then(|p| p["items"].as_array()) {
+        let steps: Vec<String> = plan.iter().map(|s| format!("- [{}] {}", cut(&s["state"], 20), cut(&s["text"], 200))).collect();
+        said.push_str(&format!("\nThe plan:\n{}", steps.join("\n")));
+    }
+    said.push(')');
+    out.push(json!({"role": "assistant", "content": said}));
+    out
 }
 
 /// True for an item of the transcript that holds an answer of the agent.

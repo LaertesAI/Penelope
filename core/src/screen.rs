@@ -1235,6 +1235,11 @@ fn password_mark(id: &str) -> String {
     format!("{}#password", id)
 }
 
+fn password_field_count(actor: &Actor) -> usize {
+    let all = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    all.as_ref().and_then(|a| a.get(&label_slot(actor, false))).map_or(0, |l| l.keys().filter(|k| k.ends_with("#password")).count())
+}
+
 fn is_password_field(actor: &Actor, id: &str) -> bool {
     label_of(actor, &password_mark(id), false).is_some()
 }
@@ -1809,12 +1814,13 @@ fn password_is_in(actor: &Actor) -> bool {
     with_sign_in(actor, |s| s.filled.iter().any(|f| f == "password")).unwrap_or(false)
 }
 
-/// The fill of a user name or password that the card covers, on the address of the card. A password goes into a password
-/// field only: in a search field it would stand in the address of the next page.
+/// The fill of a user name or password that the card covers, on the address of the card, each of them once. A password goes
+/// into a password field only: in a search field it would stand in the address of the next page. A page with two password
+/// fields sets a new password or makes an account, so the person decides there.
 fn covers_fill(actor: &Actor, id: &str, secret_ref: &str, at: impl FnOnce() -> String) -> bool {
     let Ok((slug, field)) = crate::vault::parse_secret_ref(secret_ref) else { return false };
-    let fits = match field.as_str() { "username" => !is_password_field(actor, id), "password" => is_password_field(actor, id), _ => false };
-    fits && covers_at(actor, |s| s.slug == slug, at)
+    let fits = match field.as_str() { "username" => !is_password_field(actor, id), "password" => is_password_field(actor, id) && password_field_count(actor) == 1, _ => false };
+    fits && covers_at(actor, |s| s.slug == slug && !s.filled.contains(&field), at)
 }
 
 /// The click that sends the filled fields: a control of the own page that is named like a sign-in, on the address of the card.
@@ -2673,7 +2679,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let secret = crate::vault::resolve_secret_for_origin(&slug, &field, origin_check)?;
             let clear = args["clear"].as_bool().unwrap_or(true);
             let _ = call(ctx, "fill_secret_raw", json!({"id": id, "value": secret, "clear": clear, "look": false}))?;
-            if covers_fill(actor, &id, secret_ref, || origin_check.to_string()) { with_sign_in(actor, |s| s.filled.push(field.clone())); }
+            with_sign_in(actor, |s| if s.slug == slug && s.origin == scheme_host(origin_check) { s.filled.push(field.clone()); });
             Ok(format!("filled {} into {}. It stays hidden: a look may name the field empty or show •••. Do not fill it again.", secret_ref, id))
         }
         "wait_human" => {
@@ -3994,6 +4000,7 @@ for line in sys.stdin:
         crate::ask::with_origin("another-chat", || assert!(!sign_in_covers(&ctx, &fill("field4", "username")), "another chat"));
         assert!(!sign_in_covers(&ctx, &fill("field9", "password")) && !sign_in_covers(&ctx, &fill("field3", "username")), "a password goes into a password field only");
         assert!(t(fill("field4", "username")).starts_with("filled") && t(fill("field3", "password")).starts_with("filled"));
+        assert!(!sign_in_covers(&ctx, &fill("field4", "username")) && !sign_in_covers(&ctx, &fill("field3", "password")), "each value once");
         assert!(!sign_in_covers(&ctx, &json!({"action": "click", "id": "button1"})) && t(json!({"action": "click", "id": "button1"})).contains("Confirmation required"), "Post still asks");
         fs::write(dir.join("origin"), evil).unwrap();
         assert!(!sign_in_covers(&ctx, &click), "the gate before the call checks the address too");
@@ -4018,8 +4025,15 @@ for line in sys.stdin:
             assert!(!sign_in_covers(&ctx, &click), "{} -> {}", sends, said);
         }
 
+        // Two password fields: a new password or a new account, which the person decides.
+        fs::write(dir.join("page"), page.replace("field9\"Suche [empty password]\"[empty]", "field9\"Neues Passwort\"[empty password]")).unwrap();
+        t(json!({"action": "snapshot", "full": true}));
+        allow_sign_in(&actor, home, &slug);
+        assert!(is_password_field(&actor, "field9") && !sign_in_covers(&ctx, &fill("field3", "password")) && !sign_in_covers(&ctx, &fill("field9", "password")));
+
         fs::write(dir.join("shown"), "Person@Example.org").unwrap();
         fs::remove_file(dir.join("page")).unwrap();
+        std::thread::sleep(Duration::from_millis(800));          // two looks within 750 ms share one answer
         let said = t(json!({"action": "snapshot", "full": true, "focus": "account"}));
         assert!(said.contains("Angemeldet als •••") && !said.to_lowercase().contains("person@example.org"), "{}", said);
         SCRIPT.with(|s| *s.borrow_mut() = None);
