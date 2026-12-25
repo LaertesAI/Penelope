@@ -568,6 +568,11 @@ fn bring_up(xvfb: &Path, n: u32, xauth: &Path) -> Result<Child, String> {
 }
 
 impl VirtualDisplay {
+    /// False once the Xvfb process has ended.
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Starts `Xvfb :N -screen 0 1280x800x24 -nolisten tcp -auth COOKIE` on the first free display from :100 up and
     /// records the display, the process id and the cookie file in `desktops/NAME/state.json`. A display counts as up
     /// only when the lock file of the display names the process started here and that process still runs: a socket

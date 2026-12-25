@@ -155,6 +155,14 @@ pub fn create(ctx: &Ctx, name: &str, members: &[String], created_by: &str) -> Re
     Ok(team)
 }
 
+/// Changes a stored team record under the lock. Used for the switch of a persistent team.
+pub(crate) fn patch(ctx: &Ctx, name: &str, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let _l = lock(ctx)?;
+    let mut team = load(ctx, name).ok_or_else(|| format!("NOT done. No team '{}'.", name))?;
+    f(&mut team);
+    write_json(&team_file(ctx, name), &team)
+}
+
 pub fn add_member(ctx: &Ctx, name: &str, agent: &str) -> Result<Value, String> {
     let agent = agent.trim().trim_start_matches('$').to_lowercase();
     check_agent(ctx, &agent)?;

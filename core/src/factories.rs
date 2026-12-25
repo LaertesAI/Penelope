@@ -338,7 +338,7 @@ fn append_locked(dir: &Path, file: &str, text: &str) {
 }
 
 /// Seconds the local time is ahead of UTC. 0 where it cannot be read (the next run is then shown in UTC).
-fn local_offset() -> i64 {
+pub(crate) fn local_offset() -> i64 {
     #[cfg(unix)]
     {
         let text = run_cmd("date", &["+%z"]).unwrap_or_default();

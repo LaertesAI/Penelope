@@ -171,6 +171,10 @@ pub(crate) fn mcp_block_guard(list: &[String]) -> McpBlockGuard {
 /// The display of a hosted agent is the one of its machine. The returned display stops when the guard drops.
 pub(crate) fn open_display(ctx: &Ctx, name: &str) -> (Option<crate::screen::VirtualDisplay>, Option<String>, String) {
     let mut note = String::new();
+    // The instance of a persistent Blob keeps its desktop alive and lends it to its turns.
+    if let Some(held) = ctx.cfg["_held_display"].as_str() {
+        return (None, Some(held.to_string()), note);
+    }
     let virtual_display = if wants_virtual_display(ctx, name) {
         match crate::screen::VirtualDisplay::start(ctx, name) {
             Ok(d) => Some(d),
@@ -600,7 +604,7 @@ pub fn save(ctx: &Ctx, spec: &Spec) -> Result<(), String> {
         } else if !p("vault_sites").is_null() {
             entry["vault_sites"] = p("vault_sites");
         }
-        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description"] {
+        for k in ["session", "created_by", "created_at", "billing", "auto_route", "last_sync", "workspace_dir", "extra_dirs", "route_mode", "allow_web_search", "allow_web_visit", "model_cfg", "effort", "browser_profile", "description", "persist"] {
             if !p(k).is_null() {
                 entry[k] = p(k);
             }

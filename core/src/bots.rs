@@ -1780,6 +1780,19 @@ fn run_one(ctx: &Ctx, kind: &'static str) -> Result<String, String> {
     r.map(|_| "bot ended".to_string()).map_err(|e| redact(&e, &[]))
 }
 
+/// One line to every chat paired with the Telegram bot. Ok(0) when there is no token or no paired chat.
+pub fn notify_paired(ctx: &Ctx, text: &str) -> Result<usize, String> {
+    let chats = read_state(ctx)["telegram"]["paired"].as_array().cloned().unwrap_or_default();
+    if chats.is_empty() || token(ctx, "telegram", "bot").is_none() {
+        return Ok(0);
+    }
+    let (t, secrets, _) = make_transport(ctx, "telegram")?;
+    for p in &chats {
+        t.send(p["chat"].as_str().unwrap_or(""), text, &[]).map_err(|e| format!("telegram: {}", redact(&e, &secrets)))?;
+    }
+    Ok(chats.len())
+}
+
 fn test_cmd(ctx: &Ctx) -> Result<String, String> {
     let mut out = Vec::new();
     for kind in ["telegram", "slack"] {
