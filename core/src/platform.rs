@@ -397,12 +397,22 @@ mod hypr_tests {
         std::fs::create_dir_all(base.join("old")).unwrap();
         std::fs::create_dir_all(base.join("live")).unwrap();
         // The old socket file exists, but nothing listens on it any more.
+        // A child that another test forks just now holds a closed socket until its exec, so wait until it refuses.
+        let silent = |name: &str| {
+            let path = base.join(name).join(".socket.sock");
+            for _ in 0..200 {
+                if std::os::unix::net::UnixStream::connect(&path).is_err() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
         drop(std::os::unix::net::UnixListener::bind(base.join("old/.socket.sock")).unwrap());
+        silent("old");
         let _live = std::os::unix::net::UnixListener::bind(base.join("live/.socket.sock")).unwrap();
         assert_eq!(live_hypr_signature_in(&base, Some("old")).as_deref(), Some("live"));
         assert_eq!(live_hypr_signature_in(&base, Some("live")).as_deref(), Some("live"));
         assert_eq!(live_hypr_signature_in(&base, Some("../x")).as_deref(), Some("live"));
         drop(_live);
+        silent("live");
         assert_eq!(live_hypr_signature_in(&base, None), None);
         let _ = std::fs::remove_dir_all(&base);
     }
