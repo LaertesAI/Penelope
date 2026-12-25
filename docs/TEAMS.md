@@ -2,6 +2,8 @@
 
 A team is a named list of at least two stored agents that share one chat. The chat is the only channel between agents: an agent outside a team has no tool that reaches another agent. The person creates teams; no tool does.
 
+For the person the chat is a group chat like in a messenger: a message to the team gets one plain message of every member.
+
 Code: `core/src/teams.rs` (records, chat line, reading, decoder), `core/src/agentchat.rs` (turns, wake, tools), CLI `penelope teams ...`.
 
 ## Files
@@ -31,17 +33,33 @@ KRK:1|M:12|T:1796154905|F:alice|R:bob|K:ask|X:run the tests first?
 | `F` | sender: a member name, or `session-` and 8 hex digits (a hash of the session id) for a session |
 | `R` | receiver: a member name, `*` for everyone, or a `session-` label |
 | `K` | kind: `ask`, `ans`, `info`, `done`, `block` |
-| `X` | text, at most 300 characters, whitespace collapsed to single spaces, secrets masked by the privacy filter |
+| `X` | text, secrets masked by the privacy filter. From a tool of a model (`team_post`, `team_send`): at most 300 characters, whitespace collapsed to single spaces. A message the person typed: at most 4,000 characters with its line breaks. The closing text of a member turn: at most 1,200 characters with its line breaks, cut at a sentence when it is longer |
 
-A `|` or `\` inside `X` is written `\|` or `\\` (the rule of `proof.rs`); a line break cannot occur. The model never writes this line. `team_post` takes receiver, kind and text, and the harness adds `KRK`, `M`, `T` and `F`. The file holds at most 5,000 lines; then a post fails until the person archives it.
+A `|` or `\` inside `X` is written `\|` or `\\` (the rule of `proof.rs`), a line break is written `\n`. An own name in front of the text (`alice: ...`, `**Alice:** ...`) is removed, because the line names its sender. The model never writes this line. `team_post` takes receiver, kind and text, and the harness adds `KRK`, `M`, `T` and `F`. The file holds at most 5,000 lines; then a post fails until the person archives it.
 
-`done` sent to `*` or to a session ends a `teams run`. `block` says the sender cannot go on; sent to `*` or to a session it ends the run too (`"blocked": true` in the report), because waking the other members for it costs a full turn each and changes nothing.
+`done` sent to `*` or to a session ends the run. `block` says the sender cannot go on; sent to `*` or to a session it ends the run too (`"blocked": true` in the report). Both wait until every member that still owes the person an answer had its turn. The tool no longer offers `done`: a run ends on its own when nobody has a line to answer. The kind stays valid for chats from before 25 December 2026.
+
+## A turn is a message
+
+The closing text of a member turn is posted by the harness as `ans`. The member needs no `team_post` for it, so an answer costs one model request; before 25 December 2026 it cost two, and often a third line of kind `done`.
+
+| What woke the member | Where its message goes |
+|---|---|
+| a line of the person | to everyone (`*`) |
+| an `ask` of another member | to that member |
+| any other line | to everyone, which wakes nobody |
+
+A member that wrote its message with `team_post` during the turn (to the person or to everyone, no question) gets no second one. A closing text without a letter, such as `-`, is not posted.
+
+Small talk and short questions of the person ("Hallo, wie geht es euch?") run all members at the same time. A message that asks for work goes from member to member: the second one reads what the first one did, so two members do not change the same file. The check is a fixed word list plus the intent check of the router (`is_talk` in `agentchat.rs`), no model; in doubt a message counts as work.
+
+A greeting or a thanks (at most 10 words, a fixed list in three languages) takes the `weak` model of the `claude` command for a Blob whose model choice is automatic. Measured on 25 December 2026 with three Blobs and "Hallo wie geht es euch", list prices: before 16.0 s, 0.130 EUR and four lines (one run), after 3.1 s, 0.017 EUR and three messages (mean of two runs).
 
 ## Tools
 
 | Tool | Who has it | What it does |
 |---|---|---|
-| `team_post(to, kind?, text, team?)` | an agent that is in a team | writes one line; answers `M:12` |
+| `team_post(to, kind?, text, team?)` | an agent that is in a team | writes one line to another member during a turn; answers `M:12` |
 | `team_read(team?, n?)` | an agent in a team; every session | the lines after the reader's last read that are for the reader or for `*`, at most `n` (default 12, at most 30); moves the cursor |
 | `team_send(team, text, to?, kind?)` | sessions in chat, code, work and agents mode | writes one line with `F:session-<hash>`; `to` defaults to `*`, `kind` to `ask`; wakes the members |
 | `agent_send(name, text)` | sessions | puts a message in the inbox of one agent and wakes it |
@@ -66,7 +84,8 @@ bob done *: fixed parser.rs:88. tests 42/42
 Nothing polls. A line wakes the members it names:
 
 - `team_send` (a session) and `penelope teams send` start `penelope teams pump NAME` in the background.
-- `pump` gives each member with unread lines one turn, round after round (at most 6 rounds, `--rounds N`), until nobody has unread lines, a member posts `done` to `*` or to a session, or the rounds are used up.
+- `pump` gives each member with unread lines one turn, round after round (at most 6 rounds, `--rounds N`), until nobody has unread lines, a member posts `done` or `block` to `*` or to a session, or the rounds are used up.
+- A line of the person wakes, a line to one member wakes, a question (`ask`) of a member to `*` wakes. An `ans`, `info`, `done` or `block` of a member to `*` is read at the next turn and starts none.
 - The harness reads the unread lines for the member and puts them in its message (`Team NAME, new lines for you: ...`), so the member needs no tool call to read them. `team_read` stays for lines beyond the first 12.
 - `penelope teams run NAME TEXT` posts the task as `session-cli` and runs the pump in the foreground; it prints the tokens and the cost of every turn.
 
@@ -84,6 +103,10 @@ Setting `agents.wake: false` stops every background wake; messages then wait for
 Team lines are model output. `team_read` and `agent_replies` have origin level 0 in `gates.rs`, the level of a web page. A session or an agent that read a line is tainted: `run` outside the read-only list, `write` outside the project, `http_request` with a body, `memory_note`, `agent_create`, `agent_send` and `team_send` need the person's yes, or run as a dry run when nobody can answer (`DRY RUN. E:TaintedSink ...`). The lines that the pump puts into a member's message taint that member the same way (`team chat NAME`), and the taint is stored under the agent's session id, so it lasts for the whole conversation. A message from a session that was tainted taints the receiving agent.
 
 `team_post` is not gated: a tainted agent still answers its team. `agent_note` is gated as a memory write.
+
+## How the chat is shown
+
+Penelope Desktop and the web console draw `chat.krk` as bubbles: the person on the right, each member on the left with its Blob, the time in the bubble, a line between two days, dots for a member that is writing. They show no kind word. `teams::chat_view` (core) and `messages` in `ui/team-chat.js` (window) leave out a `done` right after an answer of the same sender when it names no number and no path; chats from before 25 December 2026 have one after each answer. The line stays in the file.
 
 ## The readable view
 
