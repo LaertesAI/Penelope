@@ -103,7 +103,7 @@ The code runs in a Web Worker inside an iframe with `sandbox="allow-scripts"` (n
 
 Never possible: answering an approval, changing a safety setting, reading the vault, sending a prompt without a click of the person.
 
-A mod is stopped with a notice when it does not start within 5 s, stops answering for 5 s, sends more than 200 messages in a second (or 50 per second for longer), sends a message over 32 KB, or ends with a syntax error. A mod folder holds at most 100 files and 2 MB, no link, and `main` at most 256 KB. Without a running mod nothing is created; one flag is tested per command of the window.
+A mod is stopped with a notice when it does not start or stops answering for three checks (about 8 s), sends more than 200 messages in a second (or 50 per second for longer), sends a message over 32 KB, or ends with a syntax error. A mod folder holds at most 100 files and 2 MB, no link, and `main` at most 256 KB. Without a running mod nothing is created; one flag is tested per command of the window.
 
 A function mod may not carry `theme`, `layout`, `keys`, `picture` or a `ui` field other than `icons`.
 
