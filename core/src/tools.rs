@@ -631,6 +631,7 @@ fn login_results(ctx: &Ctx, qs: &[crate::ask::Question], reply: &crate::ask::Rep
             out.push(format!("No login for {} is available. Do not ask for it as text.", login.url));
             continue;
         };
+        crate::screen::allow_sign_in(&crate::cursor::current(), &login.url, &slug);
         if !login.agent.is_empty() {
             let mut sites = crate::agents::vault_sites_of(ctx, &login.agent);
             if !crate::vault::site_is_permitted(&sites, &slug) {

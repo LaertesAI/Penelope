@@ -1198,6 +1198,8 @@ pub fn risk(ctx: &Ctx, name: &str, args: &Value) -> Option<Risk> {
         "screen" => match crate::screen::resolved(args, &crate::cursor::current())["action"].as_str().unwrap_or("") {
             "snapshot" | "tools" | "origin" | "wait_human" => None,
             "open" => get(&arg(args, "url"), &Value::Null, "screen open"),
+            // The person said yes to this one sign-in on the login card, which named the address and who signs in.
+            "fill_secret" | "click" if crate::screen::sign_in_covers(args) => None,
             "click" | "type" | "insert_text" | "upload" | "select" | "key" | "scroll" | "desktop_click" if crate::cursor::input_allowed(ctx, "").is_ok() => None,
             _ => match if active().is_some() { crate::screen::plain_input(ctx, args) } else { None } {
                 Some(url) if url.is_empty() => None,

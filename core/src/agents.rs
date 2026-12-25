@@ -3333,8 +3333,9 @@ fn run_plan(
     let spent = crate::cost::total_eur(ctx) - before;
     let ran = log.iter().filter(|l| l["ok"].as_bool().unwrap_or(false)).count();
     out.push_str(&format!("\n{} steps ran, {} tokens in and {} out, {:.4} EUR this run.\n", ran, spent_tokens.0, spent_tokens.1, spent));
-    // The lead gets one short result and goes on; the files the agent changed stay as they are.
-    if stop.by_person() {
+    // The lead gets one short result and goes on; the files the agent changed stay as they are. A stop that comes after the
+    // last step changes nothing: the finished report counts.
+    if stop.by_person() && (stopped_early || log.iter().any(|l| !l["ok"].as_bool().unwrap_or(false))) {
         let mut note = format!("${}: stopped by the person. What it already wrote stays in place. Go on without it and do not start it again on your own.", spec.name);
         if let Some(j) = &journal {
             let wrote = crate::agentlive::written(ctx, j.run_id(), 600);

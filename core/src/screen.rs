@@ -1720,6 +1720,81 @@ fn details_of(site: Option<&crate::vault::SiteDoc>, origin: &str, draft: &Draft)
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// One sign-in, allowed by the person on the login card
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The card names the address and who may sign in there. Its yes covers that one sign-in: the two stored values into fields
+/// of this address and the click that sends them. Everything else on the page asks as before.
+struct SignIn {
+    actor: String,
+    origin: String,
+    slug: String,
+    filled: Vec<String>,
+    clicks: u8,
+    until: std::time::Instant,
+}
+
+static SIGN_INS: Mutex<Vec<SignIn>> = Mutex::new(Vec::new());
+const SIGN_IN_SECS: u64 = 600;
+/// A sign-in in steps: the user name, "Next", the password, "Sign in".
+const SIGN_IN_CLICKS: u8 = 3;
+const SIGN_IN_WORDS: &[&str] = &["anmelden", "einloggen", "log in", "login", "sign in", "signin", "weiter", "continue", "next"];
+
+/// Called with the person's answer to a login card, never with anything a model says.
+pub(crate) fn allow_sign_in(actor: &Actor, url: &str, slug: &str) {
+    let mut list = SIGN_INS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|s| s.actor != actor.slug() && s.until > std::time::Instant::now());
+    let origin = scheme_host(url);
+    if origin.is_empty() { return; }
+    list.push(SignIn { actor: actor.slug(), origin, slug: slug.to_string(), filled: Vec::new(), clicks: 0,
+                       until: std::time::Instant::now() + Duration::from_secs(SIGN_IN_SECS) });
+}
+
+fn with_sign_in<T>(actor: &Actor, f: impl FnOnce(&mut SignIn) -> T) -> Option<T> {
+    let mut list = SIGN_INS.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter_mut().find(|s| s.actor == actor.slug() && s.until > std::time::Instant::now()).map(f)
+}
+
+/// The fill of a user name or password that the card covers. `at` is the address of the page; None leaves it unchecked,
+/// for the question before the call: the call itself checks it.
+fn covers_fill(actor: &Actor, secret_ref: &str, at: Option<&str>) -> bool {
+    let Ok((slug, field)) = crate::vault::parse_secret_ref(secret_ref) else { return false };
+    matches!(field.as_str(), "username" | "password")
+        && with_sign_in(actor, |s| s.slug == slug && at.map(|a| scheme_host(a) == s.origin).unwrap_or(true)).unwrap_or(false)
+}
+
+/// The click that sends the filled fields: a control of the own page that is named like a sign-in, on the address of the card.
+fn covers_click(actor: &Actor, id: &str, pane: bool, at: Option<&str>) -> bool {
+    let label = label_of(actor, id, pane).map(|l| fold(&l)).unwrap_or_default();
+    !pane && SIGN_IN_WORDS.contains(&label.trim())
+        && with_sign_in(actor, |s| !s.filled.is_empty() && s.clicks < SIGN_IN_CLICKS && at.map(|a| scheme_host(a) == s.origin).unwrap_or(true)).unwrap_or(false)
+}
+
+/// True when the login card already is the person's yes for this call, so no second question is due.
+pub(crate) fn sign_in_covers(args_in: &Value) -> bool {
+    let actor = crate::cursor::current();
+    let args = resolved(args_in, &actor);
+    let pane = args["target"].as_str() == Some("browser");
+    match args["action"].as_str().unwrap_or("") {
+        "fill_secret" => !pane && covers_fill(&actor, args["secret_ref"].as_str().unwrap_or("").trim(), None),
+        "click" => covers_click(&actor, args["id"].as_str().unwrap_or(""), pane, None),
+        _ => false,
+    }
+}
+
+/// ScreenCodec asks once more before a sign-in. The card answered that, as long as ScreenCodec names it a sign-in without a
+/// flagged check; a payment, another site or a hidden field still goes to the person.
+fn finish_sign_in(ctx: &Ctx, actor: &Actor, args: &Value, said: String) -> Result<String, String> {
+    let Some(w) = waiting_from_answer(&said).filter(|w| w.risk == "sign-in") else { return Ok(said) };
+    let summary = said.lines().filter_map(|l| l.split_once(".mcp | ").map(|(_, t)| t.trim_end())).collect::<Vec<_>>().join("\n");
+    if !summary.contains("Flagged checks: 0.") { return Ok(said); }
+    let dir = active_confirm_dir(ctx, actor);
+    remember_waiting(&dir, w.clone());
+    confirm_gate_in(ctx, &dir, actor, &w.code, &mut |_| Some(true))?;
+    call(ctx, "confirm", input_extra(args, json!({"code": w.code, "summary": summary})))
+}
+
 /// The authoritative address of the page, empty when ScreenCodec does not say it.
 fn current_address(ctx: &Ctx, pane: bool) -> String {
     call(ctx, "current_origin", if pane { json!({"target": "browser"}) } else { json!({}) })
@@ -2252,10 +2327,12 @@ pub fn tool(ctx: &Ctx, args_in: &Value) -> Result<String, String> {
     if actor.display.is_some() && args["action"].as_str() != Some("tools") {
         live_capture(&actor);
     }
-    match (&scope, helper_hint(ctx, &actor)) {
+    let out = match (&scope, helper_hint(ctx, &actor)) {
         (None, Some(hint)) => out.map(|t| format!("{}{}", t, hint)),
         _ => out,
-    }
+    };
+    // Last step, after labels and codes were read from the real text: a model never reads a stored value from a page.
+    out.map(|t| crate::vault::hide(&t)).map_err(|e| crate::vault::hide(&e))
 }
 
 /// Counts one `screen` call per action and level in `stats.json` (`screen.<action>.<level>`: calls, chars of the answer
@@ -2355,6 +2432,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let bound = !code.is_empty() && is_bound(&confirm_dir, code);
             let unlabeled = snap.is_none() && actor.autonomous;
             let mut is_commit_click = commit_label.is_some();
+            let signs_in = covers_click(actor, &id, pane, None) && covers_click(actor, &id, pane, Some(&current_address(ctx, pane)));
             let mut audit_site = String::new();
             let mut audit_origin = String::new();
             if is_commit_click || unlabeled || bound {
@@ -2373,7 +2451,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 let what = if target_label.is_empty() { format!("an element with no label ({})", id) } else { format!("'{}'", target_label) };
                 let commit = Commit { pane, action: "click", id: &id, label: snap.as_deref().unwrap_or(""), target: &target_label, what: format!("click on {}", what), bulk, publish };
                 let gate_label = commit_label.as_deref().unwrap_or(&target_label);
-                if let Some(ask) = commit_gate(ctx, actor, code, &commit, gate_label, &origin_check, site_doc.as_ref(), is_commit_click || bound)? {
+                if let Some(ask) = commit_gate(ctx, actor, code, &commit, gate_label, &origin_check, site_doc.as_ref(), (is_commit_click || bound) && !signs_in)? {
                     return Ok(ask);
                 }
             }
@@ -2391,6 +2469,12 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
                 }
                 None => call(ctx, "click", input_extra(args, json!({"id": id})))?,
             };
+            let said = if signs_in { finish_sign_in(ctx, actor, args, said)? } else { said };
+            if signs_in && click_succeeded(&said) {
+                // Both values are sent: the yes of the card is used up.
+                let done = with_sign_in(actor, |s| { s.clicks += 1; ["username", "password"].iter().all(|f| s.filled.iter().any(|x| x == f)) });
+                if done == Some(true) { SIGN_INS.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s.actor != actor.slug()); }
+            }
             if click_succeeded(&said) {
                 if is_commit_click {
                     clear_draft(actor);
@@ -2492,6 +2576,7 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let site_doc = crate::vault::read_site_in(&crate::vault::vault_root(), &slug).ok();
             match browser_action_gate(site_doc.as_ref(), "fill_secret", origin_check, secret_ref) {
                 GateDecision::Deny(msg) => return Err(msg),
+                GateDecision::Ask { .. } if covers_fill(actor, secret_ref, Some(origin_check)) => {}
                 GateDecision::Ask { reason, summary } => {
                     let confirm_dir = active_confirm_dir(ctx, actor);
                     let code = args["code"].as_str().unwrap_or("").trim();
@@ -2526,7 +2611,8 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
             let secret = crate::vault::resolve_secret_for_origin(&slug, &field, origin_check)?;
             let clear = args["clear"].as_bool().unwrap_or(true);
             let _ = call(ctx, "fill_secret_raw", json!({"id": id, "value": secret, "clear": clear, "look": false}))?;
-            Ok(format!("filled {} into {}", secret_ref, id))
+            if covers_fill(actor, secret_ref, Some(origin_check)) { with_sign_in(actor, |s| s.filled.push(field.clone())); }
+            Ok(format!("filled {} into {}. It stays hidden: a look may name the field empty or show •••. Do not fill it again.", secret_ref, id))
         }
         "wait_human" => {
             if let Some(reason) = args["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2684,7 +2770,10 @@ fn tool_inner(ctx: &Ctx, args: &Value, actor: &Actor) -> Result<String, String> 
         }
         "confirm" => {
             let code = args["code"].as_str().unwrap_or("");
-            let summary = args["summary"].as_str().unwrap_or("");
+            // The model read the summary without the stored values, ScreenCodec compares it with them.
+            let kept = read_pending(&active_confirm_dir(ctx, actor)).filter(|p| p.code == code.trim()).map(|p| p.summary);
+            let given = args["summary"].as_str().unwrap_or("");
+            let summary = kept.as_deref().filter(|k| given.contains("•••") && crate::vault::hide(k) == given).unwrap_or(given);
             if code.is_empty() || summary.is_empty() {
                 return Err("NOT done. confirm needs the code and the summary that ScreenCodec returned.".to_string());
             }
@@ -3781,11 +3870,18 @@ for line in sys.stdin:
     if method == "initialize":
         r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}}
     elif method == "tools/list":
-        r = {"tools": [{"name": n, "description": n} for n in ["open", "screen", "click", "insert_text", "type", "upload_file", "current_origin", "fill_secret_raw", "key"]]}
+        r = {"tools": [{"name": n, "description": n} for n in ["open", "screen", "click", "insert_text", "type", "upload_file", "current_origin", "fill_secret_raw", "key", "confirm"]]}
     elif method == "tools/call":
         n = m["params"]["name"]
         if n == "screen":
-            t = 'k.dom e1 @1,1: "Post"\nk.dom e2 @2,2: "Next"\nk.dom e3 @3,3: "Password"\nk.dom e4 @4,4: "Composer"\nk.dom e5 @5,5\nk.dom e6 @6,6: "Jetzt kaufen"'
+            t = 'k.dom e1 @1,1: "Post"\nk.dom e2 @2,2: "Next"\nk.dom e3 @3,3: "Password"\nk.dom e4 @4,4: "Composer"\nk.dom e5 @5,5\nk.dom e6 @6,6: "Jetzt kaufen"\nk.dom e7 @7,7: "Anmelden"'
+            if os.path.exists(os.path.join(here, "shown")): t += '\nk.dom e8 @8,8: "Angemeldet als ' + open(os.path.join(here, "shown")).read() + '"'
+        elif n == "click" and m["params"]["arguments"].get("id") == "e7":
+            flags = open(os.path.join(here, "flags")).read() if os.path.exists(os.path.join(here, "flags")) else "0"
+            t = "k.mcp NOT clicked. This click needs the user's confirmation (risk class: sign-in).\nk.mcp After a yes, call confirm with code 123456 and the summary text.\nk.mcp summary:\nk.mcp | Confirm: sign-in.\nk.mcp | Flagged checks: " + flags + "."
+        elif n == "confirm":
+            a = m["params"]["arguments"]
+            t = "k.mcp clicked e7 after the user's confirmation." if (a["code"], a["summary"]) == ("123456", "Confirm: sign-in.\nFlagged checks: 0.") else "k.mcp NOT clicked. wrong summary"
         elif n == "current_origin":
             o = open(os.path.join(here, "origin")).read()
             t = "k.mcp origin " + json.dumps({"url": o + "/compose", "origin": o, "host": o.split("//")[1]})
@@ -3799,6 +3895,52 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#).unwrap();
         script
+    }
+
+    #[test]
+    fn the_yes_on_the_login_card_covers_one_sign_in_on_that_address_and_nothing_else() {
+        let state = crate::cursor::test_state("card-yes");
+        reset();
+        let dir = state.dir.join("card");
+        fs::create_dir_all(&dir).unwrap();
+        let (home, evil) = ("https://card-test.example", "https://evil.example");
+        fs::write(dir.join("origin"), home).unwrap();
+        let script = fake_page(&dir);
+        let mut ctx = env_ctx(&dir);
+        ctx.cfg["screencodec"]["args"] = json!(script.display().to_string());
+        let slug = crate::vault::save_login(home, "person@example.org", "hunter2-secret").unwrap();
+        save_blob(&ctx, "signer", &[&slug]);
+        let actor = Actor::agent("signer", None);
+        let _a = crate::cursor::enter(actor.clone());
+        SCRIPT.with(|s| *s.borrow_mut() = Some((Some(true), Vec::new())));
+        let t = |args: Value| tool(&ctx, &args).unwrap_or_else(|e| e);
+        let fill = |id: &str, field: &str| json!({"action": "fill_secret", "id": id, "secret_ref": format!("vault:{}.{}", slug, field)});
+        let click = json!({"action": "click", "id": "e7"});
+        t(json!({"action": "snapshot"}));
+        assert!(!sign_in_covers(&fill("e4", "username")) && t(fill("e4", "username")).contains("Confirmation required"), "no card, no yes");
+
+        allow_sign_in(&actor, &format!("{}/login", home), &slug);
+        assert!(!sign_in_covers(&click), "nothing is filled yet");
+        assert!(sign_in_covers(&fill("e4", "username")) && !sign_in_covers(&fill("e4", "token")));
+        assert!(!sign_in_covers(&json!({"action": "fill_secret", "id": "e4", "secret_ref": "vault:bind-site.password"})), "another site");
+        { let _b = crate::cursor::enter(Actor::agent("other", None)); assert!(!sign_in_covers(&fill("e4", "username")), "another Blob"); }
+        assert!(t(fill("e4", "username")).starts_with("filled") && t(fill("e3", "password")).starts_with("filled"));
+        assert!(!sign_in_covers(&json!({"action": "click", "id": "e1"})) && t(json!({"action": "click", "id": "e1"})).contains("Confirmation required"), "Post still asks");
+        fs::write(dir.join("origin"), evil).unwrap();
+        assert!(t(click.clone()).starts_with("NOT clicked.") && !t(fill("e3", "password")).starts_with("filled"), "another address");
+        fs::write(dir.join("origin"), home).unwrap();
+        fs::write(dir.join("flags"), "1").unwrap();
+        assert!(t(click.clone()).contains("NOT clicked."), "a flagged check goes to the person");
+        fs::write(dir.join("flags"), "0").unwrap();
+        assert!(sign_in_covers(&click) && t(click.clone()).contains("clicked e7 after"), "the sign-in runs");
+        assert!(asked().is_empty(), "the person was asked again: {:?}", asked());
+        assert!(!sign_in_covers(&click) && !sign_in_covers(&fill("e3", "password")), "the yes is used up");
+
+        fs::write(dir.join("shown"), "Person@Example.org").unwrap();
+        let said = t(json!({"action": "snapshot", "full": true, "focus": "account"}));
+        assert!(said.contains("Angemeldet als •••") && !said.to_lowercase().contains("person@example.org"), "{}", said);
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+        reset();
     }
 
     #[test]

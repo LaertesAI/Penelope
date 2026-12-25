@@ -681,7 +681,7 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
         }
         (result, spent)
     }));
-    if stop.by_person() {
+    if stop.by_person() && result.is_err() {
         let note = "the scout was stopped by the person. Go on without it and do not start it again on your own.";
         crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
         if let Some(j) = &journal {

@@ -753,6 +753,50 @@ pub fn all_secret_values() -> Vec<String> {
     all_secret_values_in(&secret_store_dir())
 }
 
+/// The text without any stored value: a page shows a user name in its field after `fill_secret`, and greets with it
+/// after the sign-in. A value counts in any case of its letters, as ScreenCodec escapes it, and cut by ScreenCodec
+/// (`\+N`). A user name counts as a whole word only, so a name like "admin" leaves "administrator" alone.
+pub fn hide_in(stored: &BTreeMap<String, String>, text: &str) -> String {
+    let escaped = |v: &str| v.chars().map(|c| match c {
+        '"' | '\\' => format!("\\{}", c),
+        ' '..='~' => c.to_string(),
+        c => format!("\\u{{{:x}}}", c as u32),
+    }).collect::<String>();
+    let mut list: Vec<(String, bool)> = stored.iter().map(|(k, v)| (v.trim(), k.ends_with(".username"))).filter(|(v, _)| v.chars().count() >= 4)
+        .flat_map(|(v, name)| [(v.to_string(), name), (escaped(v), name)]).collect();
+    list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    list.dedup();
+    let mut out = text.to_string();
+    for (value, name) in &list {
+        let needle = value.to_ascii_lowercase();
+        let (mut done, mut rest) = (String::new(), out.as_str());
+        loop {
+            let low = rest.to_ascii_lowercase();
+            let whole = low.find(&needle).map(|at| (at, needle.len()));
+            // The start of the value right before the mark of a cut.
+            let cut = low.match_indices("\\+").find_map(|(end, _)| {
+                (6..needle.len()).rev().filter(|n| needle.is_char_boundary(*n)).find(|n| low[..end].ends_with(&needle[..*n])).map(|n| (end - n, n))
+            });
+            let Some((at, len)) = [whole, cut].into_iter().flatten().min() else { break };
+            let word = |c: Option<char>| c.map(|c| c.is_alphanumeric()).unwrap_or(false);
+            let inside = *name && (word(rest[..at].chars().next_back()) || word(rest[at + len..].chars().next()));
+            done.push_str(&rest[..at]);
+            done.push_str(if inside { &rest[at..at + len] } else { "•••" });
+            rest = &rest[at + len..];
+        }
+        done.push_str(rest);
+        out = done;
+    }
+    out
+}
+
+pub fn hide(text: &str) -> String {
+    match load_secret_map_in(&secret_store_dir()) {
+        Ok(stored) if !stored.is_empty() => hide_in(&stored, text),
+        _ => text.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Origin-Binding Verifier (blocks phishing & cross-origin secret exfiltration)
 // ---------------------------------------------------------------------------
@@ -805,6 +849,9 @@ pub fn resolve_secret_for_origin_in(
         .host_str()
         .ok_or_else(|| format!("NOT filled. Current origin '{}' has no host.", current_origin))?
         .to_lowercase();
+    if parsed.scheme() == "http" && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(format!("NOT filled. {} is open without encryption (http). A login goes to an https page only.", host));
+    }
     if !host_matches_allowed(&host, &doc.allowed_hosts) {
         return Err(format!(
             "NOT filled. Origin-binding refused vault:{}.{}: current host '{}' is not in allowed_hosts ({:?}) of {}.md.",
@@ -1290,8 +1337,11 @@ fn login_slug_in(vault_root: &Path, url: &str) -> Result<String, String> {
     let host = check_base_url(url)?.host_str().unwrap_or("").to_lowercase();
     let known = list_sites_in(vault_root)?.into_iter().find(|s| host_matches_allowed(&host, &s.allowed_hosts));
     if let Some(site) = known { return Ok(site.site); }
-    let slug: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(64).collect();
-    if valid_slug(&slug) { Ok(slug) } else { Err(format!("NOT saved. No site name for {}.", host)) }
+    let name: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(60).collect();
+    // `my.bank.com` and `my-bank.com` make the same name: a name that belongs to another host gets a number.
+    (1..100).map(|n| if n == 1 { name.clone() } else { format!("{}-{}", name, n) })
+        .find(|slug| valid_slug(slug) && !site_path_in(vault_root, slug).exists())
+        .ok_or_else(|| format!("NOT saved. No site name for {}.", host))
 }
 
 /// Stores what the person typed into a login question. Both values are secrets: the user name is not written into the
@@ -1370,7 +1420,27 @@ mod tests {
         assert_ne!(save_login_in(&v, &s, "https://example.org/", "a", "b").unwrap(), slug);
         assert!(save_login_in(&v, &s, "http://example.org/", "a", "b").is_err());
         assert!(save_login_in(&v, &s, url, "a", "").is_err());
+        // Two hosts that make the same name stay two sites, and neither sees the login of the other.
+        let first = save_login_in(&v, &s, "https://my.bank.com/", "one@example.org", "first-pass").unwrap();
+        assert!(login_refs_in(&v, &s, "https://my-bank.com/").is_none());
+        let second = save_login_in(&v, &s, "https://my-bank.com/", "two@example.org", "second-pass").unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("my-bank-com", "my-bank-com-2"));
+        assert_eq!(resolve_secret_for_origin_in(&v, &s, &first, "password", "https://my.bank.com/in").unwrap(), "first-pass");
+        assert!(resolve_secret_for_origin_in(&v, &s, &first, "password", "http://my.bank.com/in").unwrap_err().contains("http"));
+        assert!(resolve_secret_for_origin_in(&v, &s, &first, "password", "https://my-bank.com/in").is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_page_text_loses_every_stored_value_and_nothing_else() {
+        let stored: BTreeMap<String, String> = [("a.username", "admin"), ("a.password", "Gr\u{fc}n\"9\\x"), ("b.username", "person@example.org"), ("b.pin", "123")]
+            .map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let hide = |t: &str| hide_in(&stored, t);
+        assert_eq!(hide("Hi Person@Example.org, person@example.org"), "Hi •••, •••");
+        assert_eq!(hide("admin, administrator, superadmin"), "•••, administrator, superadmin");
+        assert_eq!(hide("k.dom f1: \"Gr\\u{fc}n\\\"9\\\\x\" and Gr\u{fc}n\"9\\x"), "k.dom f1: \"•••\" and •••");
+        assert_eq!(hide("k.dom f1: \"mail person@exam\\+9\""), "k.dom f1: \"mail •••\\+9\"");
+        assert_eq!(hide("code 123 \u{201e}\u{fc}\u{201c}"), "code 123 \u{201e}\u{fc}\u{201c}");
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
