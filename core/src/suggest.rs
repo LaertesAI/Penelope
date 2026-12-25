@@ -165,6 +165,43 @@ pub fn drop_session(ctx: &Ctx, session: &str) {
     }
 }
 
+fn newest_id(ctx: &Ctx, session: &str) -> u64 {
+    load(ctx, session).iter().filter_map(|c| c["id"].as_u64()).max().unwrap_or(0)
+}
+
+/// The open cards of a session newer than card `after`, numbered for the terminal, with the newest number. None when
+/// there is nothing new.
+pub fn listing(ctx: &Ctx, session: &str, after: u64) -> Option<(String, u64)> {
+    let lines: Vec<String> = open(ctx, session).iter().filter(|c| c["id"].as_u64().unwrap_or(0) > after).map(|c| {
+        let why = c["why"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" · {}", w)).unwrap_or_default();
+        format!("{}. {} ({}){}", c["id"], c["title"].as_str().unwrap_or(""), c["kind"].as_str().unwrap_or("").replace('_', " "), why)
+    }).collect();
+    (!lines.is_empty()).then(|| (format!("{}\n/suggest N starts one, /suggest drop N dismisses it", lines.join("\n")), newest_id(ctx, session)))
+}
+
+/// What `/suggest [N | drop N]` in the terminal leads to.
+pub enum Typed {
+    Said(String),
+    Start(Start),
+}
+
+pub fn typed(ctx: &Ctx, session: &str, rest: &str) -> Result<Typed, String> {
+    if session.is_empty() {
+        return Err("no suggestion yet: this session has no answer.".to_string());
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let number = |w: &str| w.trim_start_matches('#').parse::<u64>().map_err(|_| "usage: /suggest [N | drop N]".to_string());
+    match words.as_slice() {
+        [] => Ok(Typed::Said(listing(ctx, session, 0).map(|(t, _)| t).unwrap_or_else(|| "no open suggestion.".to_string()))),
+        ["drop", n] => {
+            dismiss(ctx, session, number(n)?)?;
+            Ok(Typed::Said("dismissed".to_string()))
+        }
+        [n] => take(ctx, session, number(n)?).map(Typed::Start),
+        _ => Err("usage: /suggest [N | drop N]".to_string()),
+    }
+}
+
 /// What a front end needs to carry out a card the person started.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Start {
@@ -187,6 +224,12 @@ pub struct ChildOf {
 }
 
 impl Start {
+    /// A card of kind `task` becomes a card of the task board, marked when its text followed outside text.
+    pub fn file_task(&self, ctx: &Ctx) -> Result<String, String> {
+        let card = crate::tasks::add_tainted(ctx, &self.title, &self.prompt, &[], "", self.tainted.as_deref().unwrap_or(""))?;
+        Ok(format!("task card {} added: {}", card.id, card.title))
+    }
+
     /// Makes `chat` the subsession of this card: the mode and the taint of the parent, and the link to it.
     pub fn prepare(&self, chat: &mut crate::backend::Chat) {
         chat.mode = self.mode.clone();

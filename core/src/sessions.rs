@@ -290,6 +290,17 @@ fn tree_order(all: &[Value], rows: &[&Value], shown: &dyn Fn(&Value) -> bool) ->
     out
 }
 
+/// Rows of `list_json` in tree order: children right after their parent, each with its `level` below the root (0).
+pub fn tree_rows(rows: &[Value]) -> Vec<Value> {
+    let refs: Vec<&Value> = rows.iter().collect();
+    let links: Vec<Value> = rows.iter().map(|r| json!({"id": r["id"], "parent": r["parent"]})).collect();
+    tree_order(&links, &refs, &|_| true).into_iter().map(|(i, level)| {
+        let mut row = rows[i].clone();
+        row["level"] = json!(level);
+        row
+    }).collect()
+}
+
 /// Every stored conversation, oldest first by its start. The tabs of the interface keep this order.
 pub fn all(ctx: &Ctx) -> Vec<Value> {
     let mut all = load(ctx);
