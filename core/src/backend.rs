@@ -962,9 +962,9 @@ const CONNECTION_BROKE: &str = "The connection to the model broke and ended this
 /// come from the messages themselves (too long, refused), and keeping those would fail every later turn as well.
 /// How often a running turn writes its messages to disk, at most.
 #[cfg(not(test))]
-const ROUND_SAVE_SECS: u64 = 10;
+const ROUND_SAVE: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
-const ROUND_SAVE_SECS: u64 = 0;
+const ROUND_SAVE: std::time::Duration = std::time::Duration::ZERO;
 
 fn cut_short(error: &str) -> Option<&'static str> {
     if error == "stopped" { return Some(PERSON_STOPPED); }
@@ -2422,7 +2422,7 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
         if let Some(id) = self.session.clone().filter(|_| crate::ask::main_turn_here() && !crate::eval::in_eval_task()) {
             let (ctx, kind, model, on_disk) = (ctx.clone(), kind.clone(), m["model"].as_str().unwrap_or("").to_string(), on_disk.clone());
             let mut last = std::time::Instant::now();
-            crate::llm::on_round(move |messages| if last.elapsed().as_secs() >= ROUND_SAVE_SECS {
+            crate::llm::on_round(move |messages| if last.elapsed() >= ROUND_SAVE {
                 crate::sessions::save_history(&ctx, &id, &kind, &model, messages);
                 on_disk.set(true);
                 last = std::time::Instant::now();
