@@ -208,6 +208,94 @@ pub fn steer(ctx: &Ctx, run_id: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn stop_file(ctx: &Ctx, run_id: &str) -> PathBuf {
+    dir(ctx).join(format!("{}.stop", run_id))
+}
+
+/// The person stops one running subagent: `key` is a run id, the id of its tool call or its name. The run can live in
+/// another process (the MCP child of the claude command), so the wish is a marker file next to its journal.
+pub fn stop(ctx: &Ctx, key: &str) -> Result<(), String> {
+    let run = read(ctx, key);
+    if run["state"].as_str() != Some("running") {
+        return Err("NOT stopped. This agent does not run any more.".to_string());
+    }
+    let id = run["run_id"].as_str().filter(|r| valid_name(r)).ok_or("NOT stopped. This run has no journal.")?;
+    fs::write(stop_file(ctx, id), "person").map_err(|e| format!("NOT stopped. {}", e))
+}
+
+/// The stop flag of one run. It follows the stop of its caller and the stop of the person for this run alone; the flag
+/// of the caller is never written, so a stopped subagent does not end the turn.
+pub struct RunStop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    person: std::sync::atomic::AtomicBool,
+    file: Option<PathBuf>,
+}
+
+impl RunStop {
+    pub fn new(ctx: &Ctx, run_id: Option<&str>) -> RunStop {
+        RunStop { flag: Default::default(), person: Default::default(), file: run_id.filter(|r| valid_name(r)).map(|r| stop_file(ctx, r)) }
+    }
+
+    pub fn flag(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool> {
+        &self.flag
+    }
+
+    pub fn by_person(&self) -> bool {
+        self.person.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Takes over a stop that came in. True when the run has to end.
+    pub fn check(&self, caller: &[Option<&std::sync::atomic::AtomicBool>]) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if caller.iter().flatten().any(|c| c.load(SeqCst)) {
+            self.flag.store(true, SeqCst);
+        } else if !self.flag.load(SeqCst) && self.file.as_ref().is_some_and(|f| f.is_file()) {
+            self.person.store(true, SeqCst);
+            self.flag.store(true, SeqCst);
+        }
+        self.flag.load(SeqCst)
+    }
+
+    /// Runs `f` while a helper thread watches for a stop. The thread ends with `f`.
+    pub fn watch<T>(&self, caller: &[Option<&std::sync::atomic::AtomicBool>], f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct End<'a>(&'a AtomicBool, std::thread::Thread);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+                self.1.unpark();
+            }
+        }
+        let done = AtomicBool::new(false);
+        self.check(caller);
+        std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(SeqCst) && !self.check(caller) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                }
+            });
+            let _end = End(&done, watcher.thread().clone());
+            f()
+        })
+    }
+}
+
+impl Drop for RunStop {
+    fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            let _ = fs::remove_file(f);
+        }
+    }
+}
+
+/// The last `max` characters the agent of a run wrote next to its tool calls.
+pub fn written(ctx: &Ctx, run_id: &str, max: usize) -> String {
+    let run = read(ctx, run_id);
+    let text = run["steps"].as_array().into_iter().flatten().filter_map(|s| s["text"].as_str()).collect::<Vec<_>>().join("\n");
+    let chars: Vec<char> = text.trim().chars().collect();
+    chars[chars.len().saturating_sub(max)..].iter().collect()
+}
+
 const NOTE_MARK: &str = "[Note from the person while you work";
 
 /// The tool result as the agent of `run_id` gets it: waiting notes of the person are taken and appended. Text of the
@@ -558,6 +646,7 @@ impl StepSink {
     }
 
     pub fn tool_start(&mut self, id: &str, name: &str, detail: &str) {
+        self.flush_text();
         let new = self.pending.insert(id.to_string(), (Instant::now(), name.to_string(), detail.to_string())).is_none();
         if let Some(c) = clock() { c.change(0, new as isize); }
         self.line(json!({"type": "step", "id": id, "step": self.step, "role": self.role, "model": self.model,
@@ -575,7 +664,8 @@ impl StepSink {
             "ms": since.elapsed().as_millis() as u64, "summary": short}));
     }
 
-    /// Text the model wrote. Pieces are collected and written as one `text` line when the step ends.
+    /// Text the model wrote. Pieces are collected and written as one `text` line before the next tool call, so a
+    /// watcher reads it while the agent works, and at the end of the step.
     pub fn text_piece(&mut self, piece: &str) {
         beat();
         if self.text.chars().count() < MAX_ENTRY_CHARS {
@@ -583,12 +673,16 @@ impl StepSink {
         }
     }
 
-    /// Writes the collected text and the usage of the step.
-    pub fn usage(&mut self, tokens_in: u64, tokens_out: u64) {
+    fn flush_text(&mut self) {
         let text = std::mem::take(&mut self.text);
         if !text.trim().is_empty() {
             self.line(json!({"type": "text", "step": self.step, "text": text}));
         }
+    }
+
+    /// Writes the collected text and the usage of the step.
+    pub fn usage(&mut self, tokens_in: u64, tokens_out: u64) {
+        self.flush_text();
         self.line(json!({"type": "usage", "in": tokens_in, "out": tokens_out}));
     }
 }

@@ -8,7 +8,6 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 
 /// Hard safety limits so a weak scout model cannot burn tens of thousands of tokens on huge directory trees.
@@ -85,8 +84,12 @@ fn claude(ctx: &Ctx, task: &str, cwd: &str) -> Result<Report, String> {
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
     }
-    let out = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output().map_err(|e| format!("cannot start the claude command: {}", e))?;
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| format!("the claude command ended with {} and no result", out.status))?;
+    // Watched: a stop of the turn or of this scout ends the command and what it started.
+    let out = crate::tools::run_watched(cmd, 0, crate::modes::current_cancel()).map_err(|e| format!("cannot start the claude command: {}", e))?;
+    if out.stopped.is_some() {
+        return Err("stopped".to_string());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| format!("the claude command ended with exit code {} and no result", out.code.unwrap_or(-1)))?;
     if v["is_error"].as_bool().unwrap_or(false) {
         return Err(v["result"].as_str().unwrap_or("the claude command reported an error").trim().to_string());
     }
@@ -637,37 +640,53 @@ pub fn run_confirmed(ctx: &Ctx, task: &str, cwd: &str) -> String {
     let sink = std::cell::RefCell::new(crate::agentlive::StepSink::new(journal.clone(), "scout", "scout", primary));
     let before = crate::cost::total_eur(ctx);
     let ctx = &watched;
-    let (mut result, spent) = if primary_is_api {
-        api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "", &sink)
-    } else {
-        (claude(ctx, &task, cwd), Spent::default())
-    };
-
-    let should_escalate = primary_is_api
-        && can_escalate_to_main(ctx, primary)
-        && match &result {
-            Err(_) => true,
-            Ok(r) => is_incomplete_scout_reply(&task, &r.text),
+    // The scout stops with the turn, and when the person stops it alone.
+    let stop = crate::agentlive::RunStop::new(ctx, journal.as_ref().map(|j| j.run_id()));
+    let turn = crate::modes::current_cancel();
+    let callers = [turn.as_deref()];
+    let (result, spent) = stop.watch(&callers, || crate::modes::with_cancel(stop.flag(), || {
+        let (mut result, spent) = if primary_is_api {
+            api_with_model(ctx, primary, &task, cwd, SCOUT_MAX_STEPS, "", &sink)
+        } else {
+            (claude(ctx, &task, cwd), Spent::default())
         };
-    if should_escalate {
-        // The main model starts with the digest of what the weaker scout read. The tokens of the weaker attempt were booked
-        // nowhere before: only the report that is kept was.
-        let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
-        sink.borrow_mut().set_model(&ctx.cfg["main"]);
-        let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
-        match escalated {
-            Ok(r_main) => {
-                crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
-                used_model_name = main_name;
-                result = Ok(r_main);
-            }
-            Err(_) => {
-                crate::cost::record(ctx, "scout", &main_name, esc_spent.tokens_in, esc_spent.tokens_out);
-                if result.is_err() {
+
+        let should_escalate = primary_is_api
+            && !stop.check(&callers)
+            && can_escalate_to_main(ctx, primary)
+            && match &result {
+                Err(_) => true,
+                Ok(r) => is_incomplete_scout_reply(&task, &r.text),
+            };
+        if should_escalate {
+            // The main model starts with the digest of what the weaker scout read. The tokens of the weaker attempt were booked
+            // nowhere before: only the report that is kept was.
+            let main_name = ctx.cfg["main"]["model"].as_str().unwrap_or(&used_model_name).to_string();
+            sink.borrow_mut().set_model(&ctx.cfg["main"]);
+            let (escalated, esc_spent) = api_with_model(ctx, &ctx.cfg["main"], &task, cwd, 10, &spent.digest, &sink);
+            match escalated {
+                Ok(r_main) => {
                     crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
+                    used_model_name = main_name;
+                    result = Ok(r_main);
+                }
+                Err(_) => {
+                    crate::cost::record(ctx, "scout", &main_name, esc_spent.tokens_in, esc_spent.tokens_out);
+                    if result.is_err() {
+                        crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
+                    }
                 }
             }
         }
+        (result, spent)
+    }));
+    if stop.by_person() {
+        let note = "the scout was stopped by the person. Go on without it and do not start it again on your own.";
+        crate::cost::record(ctx, "scout", &used_model_name, spent.tokens_in, spent.tokens_out);
+        if let Some(j) = &journal {
+            j.done("stopped", note, (crate::cost::total_eur(ctx) - before).max(0.0));
+        }
+        return note.to_string();
     }
 
     match result {
