@@ -848,6 +848,8 @@ pub struct Chat {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    /// A resumed session stored before the cache count was: its total stays unknown.
+    cached_unknown: bool,
     pub turns: u64,
     /// Set by another thread to stop the running turn.
     pub cancel: Arc<AtomicBool>,
@@ -967,7 +969,7 @@ impl Chat {
     }
 
     pub fn new() -> Chat {
-        Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0,
+        Chat { session: None, history: Vec::new(), history_kind: String::new(), input_tokens: 0, output_tokens: 0, cached_tokens: 0, cached_unknown: false, turns: 0,
                cancel: Arc::new(AtomicBool::new(false)), steer: Arc::new(std::sync::Mutex::new(Vec::new())), pid: Arc::new(AtomicU32::new(0)), trace: Vec::new(),
                eur_base: None, routed: false, context_tokens: 0, route: crate::autoroute::RouteId::new(), gate_taint: None, mode: String::new(), refine: false, failed_turn: Vec::new(), stream: None, live_seq: 0, mcp_pidfile: None, screen_missing: false, screen_used: false, inbox_block: String::new(), hint: None, skill_start: None, skill_checked: false, loaded_skills: std::collections::BTreeSet::new(), last_turn_words: std::collections::BTreeSet::new(), last_memory_digest: String::new(), read_cache: std::collections::HashMap::new(), compacted: None }
     }
@@ -1013,6 +1015,10 @@ impl Chat {
         chat.screen_used = entry["screen_used"].as_bool().unwrap_or(false);
         chat.input_tokens = entry["in"].as_u64().unwrap_or(0);
         chat.output_tokens = entry["out"].as_u64().unwrap_or(0);
+        chat.cached_tokens = entry["cached"].as_u64().unwrap_or(0);
+        chat.cached_unknown = entry["cached_unknown"] == true || (entry["cached"].is_null() && chat.input_tokens > 0);
+        // A session stored before the context was: the estimate of its message history. 0 means unknown.
+        chat.context_tokens = entry["context"].as_u64().unwrap_or_else(|| crate::compact::estimate_tokens(&chat.history));
         chat
     }
 
@@ -1556,6 +1562,8 @@ Choose a hosted model: penelope provider use NAME --role main.", family));
                 if let Some(id) = &self.session {
                     let eur = (crate::cost::spent_here(ctx) - eur_turn_start).max(0.0);
                     let _ = crate::sessions::record_full(ctx, id, user, self.turns, (self.input_tokens, self.output_tokens), eur, &self.mode);
+                    let cached = (!self.cached_unknown).then_some(self.cached_tokens);
+                    let _ = crate::sessions::set_usage(ctx, id, self.context_tokens, cached);
                     if self.screen_used {
                         let _ = crate::sessions::set_flag(ctx, id, "screen_used");
                     }
